@@ -20,6 +20,7 @@ import { profiler } from "../../core/profiler";
 import { readbackCounters } from "../../modules/ddraw/surface-sync";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
+import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
 import { d3d9LockCounters, d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import { prefetchCounters } from "../../modules/ddraw/surface-readback-prefetch";
 import { drawCostProfiler } from "../../backends/webgpu/ddraw/draw-cost-profiler";
@@ -1123,6 +1124,36 @@ export function registerPerfCommands(svc: HarnessService): void {
             invalidCombos: c.invalidCombos,
         };
         if (opts.reset) c.reset();
+        return snapshot;
+    });
+
+    /** d3d8Census({reset?}) — the D3D8 boundary census (modules/d3d8/census.ts): fences by
+     *  kind with how many were served from the GPU, draws and the guest bytes they consume,
+     *  buffer/texture Lock traffic, setter and lifetime calls. Counters are cumulative; read
+     *  it twice and divide the delta by `counters.presents` for per-frame figures. `ffp` and
+     *  `readback` are the shared FFP-executor and surface-sync counters (DDraw feeds them too). */
+    svc.register("d3d8Census", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const snapshot = {
+            atMs: Math.round(performance.now()),
+            counters: snapshotD3D8Census(),
+            ffp: {
+                vertexSourceUploads: { ...ffpVertexSourceUploadStats },
+                direct: { ...ffpDirectVertexStats },
+                retainedVertex: { ...ffpRetainedVertexStats },
+                retainedIndex: { ...ffpRetainedIndexStats },
+            },
+            readback: {
+                calls: readbackCounters.calls,
+                callsFromPrefetch: readbackCounters.callsFromPrefetch,
+                roundTrips: readbackCounters.roundTrips,
+                pixelsDownloaded: readbackCounters.pixelsDownloaded,
+                scratchHits: readbackCounters.scratchHits,
+                memoHits: readbackCounters.memoHits,
+                prefetchAwaitedInflight: prefetchCounters.awaitedInflight,
+            },
+        };
+        if (opts.reset) resetD3D8Census();
         return snapshot;
     });
 

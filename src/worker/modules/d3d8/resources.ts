@@ -42,6 +42,7 @@ import { lockCostProfiler, LP, LC } from '../ddraw/lock-cost-profiler';
 import { decideD3D8LockSync, noteD3D8Lock } from './lock-flags';
 import { noteReadLockCandidate, awaitInflightPrefetch } from '../ddraw/surface-readback-prefetch';
 import { noteReadLockServedStale } from '../ddraw/lock-flags';
+import { d3d8Census, noteD3D8BufferLock } from './census';
 
 import {
     D3DFMT_UNKNOWN,
@@ -219,6 +220,8 @@ function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface): void {
     const srcBytes = pitch * rows;
     const start = surface.surfacePtr;
     if (start + srcBytes > guestMem.length) return;
+    d3d8Census.texUploads++;
+    d3d8Census.texUploadBytes += srcBytes;
 
     const pixelSize = surface.width * surface.height * 4;
 
@@ -304,7 +307,8 @@ function lockRenderSurfaceRect(
     };
     const decision = decideD3D8LockSync(shape, flags, rect);
     noteD3D8Lock(shape, flags, rect, decision);
-    if (decision.invalid) return D3DERR_INVALIDCALL;
+    d3d8Census.rtLocks++;
+    if (decision.invalid) { d3d8Census.rtLockInvalid++; return D3DERR_INVALIDCALL; }
 
     // Tracks the lock Unlock will answer for. `undefined` means "no lock is outstanding",
     // so an Unlock that never had a Lock (or one whose Lock failed before this point)
@@ -337,6 +341,7 @@ function lockRenderSurfaceRect(
             const rowStart = surface.surfacePtr + row * surface.pitch;
             mem.fill(0, rowStart, rowStart + rowBytes);
         }
+        d3d8Census.rtLockDiscard++;
         lockCostProfiler.add(LP.setup, lcSetup, lockClass);
         return finish();
     }
@@ -347,6 +352,7 @@ function lockRenderSurfaceRect(
 
     const lcScratch = lockCostProfiler.now();
     if (surfaceSyncManager.syncToCPUFromScratch(surface, mem)) {
+        d3d8Census.rtLockScratch++;
         lockCostProfiler.add(LP.scratch, lcScratch, lockClass);
         return finish();
     }
@@ -356,6 +362,7 @@ function lockRenderSurfaceRect(
     const needed = surfaceSyncManager.needsCPUSync(surface).needed;
     lockCostProfiler.add(LP.decide, lcDecide, lockClass);
     if (!decision.read || !needed) {
+        d3d8Census.rtLockCpuCurrent++;
         lockCostProfiler.add(LP.setup, lcSetup, lockClass);
         return finish();
     }
@@ -372,16 +379,25 @@ function lockRenderSurfaceRect(
     // readbacksCompared > 0.
     if ((globalThis as { __d3d8NoReadLockReadback?: boolean }).__d3d8NoReadLockReadback === true) {
         noteReadLockServedStale(surface, surface.version);
+        d3d8Census.rtLockServedStale++;
         void adapter.renderer.syncSurfaceToMemory(surface, box);
         lockCostProfiler.add(LP.setup, lcSetup, lockClass);
         return finish();
     }
 
     const lcReadback = lockCostProfiler.now();
+    d3d8Census.rtLockGpuWaits++;
     // A prefetch already in flight for THIS version is the readback this Lock needs;
     // awaiting it pays only the remainder. A mismatched one is never served.
     return awaitInflightPrefetch(surface)
-        .then((served) => (served && !box ? null : adapter.renderer.syncSurfaceToMemory(surface, box)))
+        .then((served) => {
+            if (served && !box) { d3d8Census.rtLockPrefetchServed++; return null; }
+            const bpp = Math.max(1, Math.floor(surface.format.bpp / 8));
+            d3d8Census.rtLockReadbackBytes += box
+                ? (box.right - box.left) * (box.bottom - box.top) * bpp
+                : surface.pitch * surface.height;
+            return adapter.renderer.syncSurfaceToMemory(surface, box);
+        })
         .then(() => {
             lockCostProfiler.add(LP.readback, lcReadback, lockClass);
             return finish();
@@ -556,6 +572,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         }
 
         Mem.writeUint32(ppTexture, texPtr);
+        d3d8Census.createTexture++;
 
         const FMT_NAMES: Record<number, string> = {
             0: 'UNKNOWN', 20: 'R8G8B8', 21: 'A8R8G8B8', 22: 'X8R8G8B8',
@@ -616,6 +633,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         device.markBufferAllDirty("vb", vbPtr, Length);
 
         Mem.writeUint32(ppVB, vbPtr);
+        d3d8Census.createVertexBuffer++;
 
         Logger.log(LogCategory.SYSTEM, `D3D8 CreateVertexBuffer(${Length}, FVF=0x${FVF.toString(16)}) -> 0x${vbPtr.toString(16)}`);
         return D3D_OK;
@@ -669,6 +687,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         device.markBufferAllDirty("ib", ibPtr, Length);
 
         Mem.writeUint32(ppIB, ibPtr);
+        d3d8Census.createIndexBuffer++;
 
         Logger.log(LogCategory.SYSTEM, `D3D8 CreateIndexBuffer(${Length}, fmt=${Format}) -> 0x${ibPtr.toString(16)}`);
         return D3D_OK;
@@ -696,6 +715,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         }
 
         if (!Mem.writeUint32(ppData, vb.guestPtr + Offset)) return D3DERR_INVALIDCALL;
+        noteD3D8BufferLock(false, Flags);
         // D3DLOCK_READONLY is unambiguous: the caller promised not to write, so the next
         // draw's upload can be skipped. Any other flags (or none) take the conservative,
         // always-dirty path — a wrongly-skipped upload is silent corruption.
@@ -706,6 +726,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     };
 
     exports['IDirect3DVertexBuffer8_Unlock'] = (_ctx, _mem, args) => {
+        d3d8Census.vbUnlocks++;
         const ptr = args[0] >>> 0;
         resourceToDevice.get(ptr)?.unlockGeometryBuffer("vb", ptr);
         return D3D_OK;
@@ -750,6 +771,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         }
 
         if (!Mem.writeUint32(ppData, ib.guestPtr + Offset)) return D3DERR_INVALIDCALL;
+        noteD3D8BufferLock(true, Flags);
         // See VB Lock above: D3DLOCK_READONLY is the one unambiguous "skip the upload" case.
         if ((Flags & D3DLOCK_READONLY) === 0) {
             device.markBufferDirty("ib", pIB, Offset, lockSize, ib.size);
@@ -758,6 +780,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     };
 
     exports['IDirect3DIndexBuffer8_Unlock'] = (_ctx, _mem, args) => {
+        d3d8Census.ibUnlocks++;
         const ptr = args[0] >>> 0;
         resourceToDevice.get(ptr)?.unlockGeometryBuffer("ib", ptr);
         return D3D_OK;
@@ -949,6 +972,8 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const offset = lockRectOffsetBits(surface, info.d3dFormat, surface.surfacePtr, pRect, mem);
         if (!offset) return D3DERR_INVALIDCALL;
         writeLockedRect(mem, pLockedRect, offset.pitch, offset.pBits);
+        d3d8Census.texLocks++;
+        if ((Flags & D3DLOCK_READONLY) !== 0) d3d8Census.texLockReadOnly++;
         bitmapLockReadOnly.set(pSurf, (Flags & D3DLOCK_READONLY) !== 0);
         return D3D_OK;
     };
@@ -987,6 +1012,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
             surface.gpuDirty = true;
             surface.mode = 'CPU';
             surface.everLocked = true;
+            d3d8Census.rtUnlockWrites++;
             lockCostProfiler.add(LP.ustate, lcState, lockClass);
             Logger.log(LogCategory.SYSTEM, `D3D8 UnlockRect on render_surface 0x${args[0].toString(16)}: marked CPU-dirty, version=${surface.version}`);
         }
@@ -1036,17 +1062,19 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     };
 
     exports['IDirect3DTexture8_Release'] = (_ctx, _mem, args) => {
+        d3d8Census.releases++;
         const pTex = args[0];
         const refCount = releaseComRef(pTex);
         if (refCount === undefined) return 0;
         if (refCount > 0) return refCount;
 
+        d3d8Census.destroys++;
         releaseTextureStorage(pTex);
         return 0;
     };
 
-    exports['IDirect3DVertexBuffer8_Release'] = (_ctx, _mem, args) => releaseBufferReference(args[0], "vb");
-    exports['IDirect3DIndexBuffer8_Release'] = (_ctx, _mem, args) => releaseBufferReference(args[0], "ib");
+    exports['IDirect3DVertexBuffer8_Release'] = (_ctx, _mem, args) => { d3d8Census.releases++; return releaseBufferReference(args[0], "vb"); };
+    exports['IDirect3DIndexBuffer8_Release'] = (_ctx, _mem, args) => { d3d8Census.releases++; return releaseBufferReference(args[0], "ib"); };
 
     exports['IDirect3DSurface8_AddRef'] = (_ctx, _mem, args) => {
         const pSurf = args[0];
@@ -1060,6 +1088,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     };
 
     exports['IDirect3DSurface8_Release'] = (_ctx, _mem, args) => {
+        d3d8Census.releases++;
         const pSurf = args[0];
         const info = surfaceInfo.get(pSurf);
 
@@ -1068,6 +1097,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
             const refCount = releaseComRef(info.texturePtr);
             if (refCount === undefined) return 0;
             if (refCount === 0) {
+                d3d8Census.destroys++;
                 releaseTextureStorage(info.texturePtr);
             }
             return refCount;
@@ -1088,6 +1118,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
             }
         }
 
+        d3d8Census.destroys++;
         clearRenderTargetOverrideForSurface(pSurf);
         surfaceInfo.delete(pSurf);
         resourceToDevice.delete(pSurf);
@@ -1145,6 +1176,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         });
 
         Mem.writeUint32(ppSurface, surfPtr);
+        d3d8Census.createSurface++;
         Logger.log(LogCategory.SYSTEM, `D3D8 CreateRenderTarget(${w}x${h}, fmt=${Format}) -> 0x${surfPtr.toString(16)}`);
         return D3D_OK;
     };
@@ -1190,6 +1222,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         });
 
         Mem.writeUint32(ppSurface, surfPtr);
+        d3d8Census.createSurface++;
         Logger.log(LogCategory.SYSTEM, `D3D8 CreateDepthStencilSurface(${w}x${h}, fmt=${Format}) -> 0x${surfPtr.toString(16)}`);
         return D3D_OK;
     };
@@ -1237,6 +1270,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         });
 
         Mem.writeUint32(ppSurface, surfPtr);
+        d3d8Census.createSurface++;
         return D3D_OK;
     };
     exports['IDirect3DDevice8_CopyRects'] = (_ctx, mem, args) => {
@@ -1285,6 +1319,9 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (!process) return D3DERR_INVALIDCALL;
         const guestMem = process.getCurrentMemory();
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        d3d8Census.copyRects++;
+        if (isRenderSurface(srcSurface)) d3d8Census.copyRectsFromRt++;
+        if (isRenderSurface(dstSurface)) d3d8Census.copyRectsToRt++;
 
         // Format equality (checked above) already implies bpp equality.
         const srcBytesPerPixel = bytesPerPixelFromBpp(srcSurface.format.bpp);
@@ -1369,6 +1406,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
                     }
                     guestMem.set(guestMem.subarray(srcRow, srcRow + rowBytesC), dstRow);
                 }
+                d3d8Census.copyRectsBytes += blockRows * rowBytesC;
                 continue;
             }
 
@@ -1389,6 +1427,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
                 }
                 guestMem.set(guestMem.subarray(srcRow, srcRow + rowBytes), dstRow);
             }
+            d3d8Census.copyRectsBytes += copyHeight * rowBytes;
         }
 
         if (isRenderSurface(dstSurface)) {
@@ -1411,6 +1450,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const srcParent = srcDevice?.texSurfaces.get(pSrcTexture);
         const dstParent = dstDevice?.texSurfaces.get(pDstTexture);
         if (!srcDevice || !dstDevice || !srcParent || !dstParent) return D3DERR_INVALIDCALL;
+        d3d8Census.updateTexture++;
         if (srcParent.surfaceType !== 'bitmap_texture' || dstParent.surfaceType !== 'bitmap_texture') {
             return D3DERR_INVALIDCALL;
         }

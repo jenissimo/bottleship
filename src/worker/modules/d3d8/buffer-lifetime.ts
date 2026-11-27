@@ -3,6 +3,7 @@ import type { D3D8DeviceAdapter } from "../../backends/webgpu/d3d8/d3d8-device-a
 import { System } from "../../core/system";
 import { freeComObject } from "../../core/com/com-memory";
 import { forgetComObject, getComRefCount, releaseComRef, resourceToDevice } from "./shared-state";
+import { d3d8Census } from "./census";
 
 export type BufferKind = "vb" | "ib";
 
@@ -22,6 +23,7 @@ function retireBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: number):
     const store = kind === "vb" ? device.vbData : device.ibData;
     const data = store.get(ptr);
     if (!data || data.internalRefs || getComRefCount(ptr) !== 0) return;
+    d3d8Census.destroys++;
     device.releaseBuffer(kind, ptr);
     const process = System.getInstance().process;
     if (process) process.memory.free(data.guestPtr);

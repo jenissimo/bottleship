@@ -21,6 +21,7 @@ import {
 import { decodeSurfaceFormatToRgba8 } from '../../backends/webgpu/shared/texture-formats';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
+import { d3d8Census } from './census';
 
 const D3D_OK = 0;
 const D3DFMT_A8R8G8B8 = 21;
@@ -453,6 +454,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         }
 
         const vp = sanitizeViewport(raw, rt.width, rt.height);
+        d3d8Census.setViewport++;
         if (device.recordingStateBlock) {
             device.recordStateBlock({ op: 'viewport', vp });
             return D3D_OK;
@@ -839,6 +841,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const devicePtr = args[0];
         const device = devices.get(devicePtr);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.setRenderTarget++;
 
         const pRenderTarget = args[1] >>> 0;
         const pZStencil = args[2] >>> 0;
@@ -1009,6 +1012,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
         const result = device.shaders.createVertexShader(args[1], args[2], mem);
+        d3d8Census.createShader++;
         if (args[3]) Mem.writeUint32(args[3], result.handle);
         return result.hr;
     };
@@ -1020,6 +1024,8 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_SetVertexShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.vsConstantCalls++;
+        d3d8Census.vsConstantBytes += (args[3] >>> 0) * 16;
         if (device.recordingStateBlock) {
             const data = readConstantsForRecording(mem, args[2], args[3]);
             if (!data) return D3DERR_INVALIDCALL;
@@ -1054,6 +1060,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
         const result = device.shaders.createPixelShader(args[1], mem);
+        d3d8Census.createShader++;
         if (args[2]) Mem.writeUint32(args[2], result.handle);
         return result.hr;
     };
@@ -1082,6 +1089,8 @@ export function createStateExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_SetPixelShaderConstant'] = (_ctx, mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
+        d3d8Census.psConstantCalls++;
+        d3d8Census.psConstantBytes += (args[3] >>> 0) * 16;
         if (device.recordingStateBlock) {
             const data = readConstantsForRecording(mem, args[2], args[3]);
             if (!data) return D3DERR_INVALIDCALL;

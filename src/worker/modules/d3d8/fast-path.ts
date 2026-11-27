@@ -25,6 +25,7 @@ import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
 import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
+import { d3d8Census, noteD3D8BufferLock } from './census';
 import { D3DLOCK_READONLY } from './lock-flags';
 import { readD3DLight8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
@@ -204,6 +205,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                 minZ: view.getFloat32(pVP + 16, true),
                 maxZ: view.getFloat32(pVP + 20, true),
             }, rt.width, rt.height);
+            d3d8Census.setViewport++;
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'viewport', vp }); return D3D_OK; }
             device.viewport = vp;
             return D3D_OK;
@@ -251,9 +253,11 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (vbLock === null) return null;
             if (ppData + 4 > mem.length) return null;
             view.setUint32(ppData, (vb.guestPtr + offset) >>> 0, true);
+            const flags = view.getUint32(esp + 20, true);
+            noteD3D8BufferLock(false, flags);
             // The upload path keys on this mark, so a fast path that skipped it would leave
             // the buffer's new vertices on the CPU side and draw the previous frame's.
-            if ((view.getUint32(esp + 20, true) & D3DLOCK_READONLY) === 0) {
+            if ((flags & D3DLOCK_READONLY) === 0) {
                 device.markBufferDirty("vb", pVB, offset, vbLock, vb.size);
             }
             return D3D_OK;
@@ -275,7 +279,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (ibLock === null) return null;
             if (ppData + 4 > mem.length) return null;
             view.setUint32(ppData, (ib.guestPtr + offset) >>> 0, true);
-            if ((view.getUint32(esp + 20, true) & D3DLOCK_READONLY) === 0) {
+            const flags = view.getUint32(esp + 20, true);
+            noteD3D8BufferLock(true, flags);
+            if ((flags & D3DLOCK_READONLY) === 0) {
                 device.markBufferDirty("ib", pIB, offset, ibLock, ib.size);
             }
             return D3D_OK;
@@ -284,12 +290,14 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
     dispatcher.registerFastPath('d3d8', 'IDirect3DVertexBuffer8_Unlock',
         (esp: number, view: DataView): number => {
             const ptr = view.getUint32(esp + 4, true);
+            d3d8Census.vbUnlocks++;
             resourceToDevice.get(ptr)?.unlockGeometryBuffer("vb", ptr);
             return D3D_OK;
         }, { trivial: true });
     dispatcher.registerFastPath('d3d8', 'IDirect3DIndexBuffer8_Unlock',
         (esp: number, view: DataView): number => {
             const ptr = view.getUint32(esp + 4, true);
+            d3d8Census.ibUnlocks++;
             resourceToDevice.get(ptr)?.unlockGeometryBuffer("ib", ptr);
             return D3D_OK;
         }, { trivial: true });
