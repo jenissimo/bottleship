@@ -2,6 +2,8 @@
 import { expect, test } from "bun:test";
 import { io, type Socket } from "socket.io-client";
 import { createPublicLanServer as createLanServer } from "./public-server";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 import { encodeDatagram, PROTO_UDP, type ClientEvents, type ServerEvents, type LanReady } from "../src/protocol";
 
 type Client = Socket<ServerEvents, ClientEvents>;
@@ -15,7 +17,7 @@ function multicast(group = G, payload = Uint8Array.of(7), iface = 2, ttl = 1): U
     return bytes;
 }
 function client(url: string, id: number, room: string, transport: "websocket" | "polling"): Client {
-    return io(url, {autoConnect: false, forceNew: true, reconnection: false, timeout: 2000,
+    return io(url, {autoConnect: false, forceNew: true, agent: relayAgent as never, reconnection: false, timeout: 2000,
         transports: [transport], auth: {version: 1, room, node: [...node(id)], clientId: "multicast-test-" + id.toString().padStart(8, "0")}});
 }
 async function ready(socket: Client): Promise<LanReady> {

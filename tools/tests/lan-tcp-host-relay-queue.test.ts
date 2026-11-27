@@ -5,6 +5,7 @@ import {PROTO_TCP} from "../../packages/lan/src/protocol";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import type {TcpHostLeaseRpc} from "../../src/worker/net/tcp-host-lease-rpc";
+import {relayClientAgent} from "../../packages/lan/test/relay-client-agent";
 
 const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check:()=>boolean,label:string) {
@@ -27,8 +28,8 @@ for (const transport of ["websocket","polling"] as const) test("dormant TCP Host
         socket.on("cancelTcpHost",id=>{seen.push(["cancel",id]);});
         socket.on("releaseTcpHost",id=>{seen.push(["release",id]);});
     });
-    const port=await server.listen();
-    const net=new LanNetwork(Uint8Array.of(2,0,0,0,0,1)),link=new RelayLink("http://127.0.0.1:"+port,"tcp-host-queue",net,{transports:[transport]});
+    const port=await server.listen(),agent=relayClientAgent();
+    const net=new LanNetwork(Uint8Array.of(2,0,0,0,0,1)),link=new RelayLink("http://127.0.0.1:"+port,"tcp-host-queue",net,{transports:[transport],agent});
     net.attach(link);
     let blocked:{writable:boolean}|undefined;
     const endpoint={deliver(){}};
@@ -68,6 +69,6 @@ for (const transport of ["websocket","polling"] as const) test("dormant TCP Host
     } finally {
         if(blocked)blocked.writable=true;
         net.reset();net.attach(null);link.close();
-        await server.close();
+        agent.destroy();await server.close();
     }
 },15000);

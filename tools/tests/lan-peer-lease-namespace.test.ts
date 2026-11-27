@@ -4,6 +4,8 @@ import { createPublicLanServer as createLanServer } from "../../packages/lan/tes
 import {RootNetworkNamespace,ChildProcessNetworkNamespace} from "../../src/worker/core/network-namespace";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check:()=>boolean,label:string){const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error(label);await sleep(2);}}
 for(const transport of ["websocket","polling"] as const)test("UDP peer permissions cross process namespaces with one relay, "+transport,async()=>{
@@ -12,12 +14,12 @@ for(const transport of ["websocket","polling"] as const)test("UDP peer permissio
  const remotePort=native.address().port,ip=[203,0,113,222],requests:any[]=[],releases:number[]=[];let connections=0;
  const server=createLanServer({port:0,gateway:{routes:[{host:"127.0.0.1",address:ip.join("."),ports:[remotePort],protocols:["udp"]}]}});
  server.io.on("connection",socket=>{connections++;socket.on("leaseUdpPeer",(id,request)=>requests.push({id,request}));socket.on("releaseUdpPeer",id=>releases.push(id));});
- const serverPort=await server.listen(),network=new LanNetwork(),host=new RootNetworkNamespace(network,16,91001);
+ const serverPort=await server.listen(),network=new LanNetwork(),host=new RootNetworkNamespace(network,16,91001,relayAgent);
  const childLease=host.createChild(91002),childNetwork=new LanNetwork(),child=new ChildProcessNetworkNamespace(childNetwork,childLease.boot);
  const rootEndpoint={deliver(){}},childEndpoint={deliver(){}};
  try{
   const broker=host as any;
-  const link=new RelayLink("http://127.0.0.1:"+serverPort,"peer-namespace",broker.backplane,{transports:[transport]});
+  const link=new RelayLink("http://127.0.0.1:"+serverPort,"peer-namespace",broker.backplane,{transports:[transport],agent:relayAgent});
   broker.active={key:"peer-test",link};broker.backplane.attach(link);await link.ready;
   expect(link.socket.io.engine.transport.name).toBe(transport);
   await until(()=>childNetwork.connected,"child relay readiness");

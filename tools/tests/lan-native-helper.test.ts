@@ -5,6 +5,8 @@ import { createServer, type Socket as NativeSocket } from "node:net";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 import { buildNativeForTests } from "../../packages/lan/native/testing";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 
@@ -32,7 +34,7 @@ for (const initialInline of [false, true]) for (const transport of ["websocket",
         { host: "127.0.0.1", address: "203.0.113.70", ports: [nativePort], protocols: ["tcp"] },
     ] } });
     const port = await server.listen(), network = new LanNetwork(Uint8Array.of(2,0,0,7,7,1));
-    const link = new RelayLink("http://127.0.0.1:" + port, "urgent", network, { transports: [transport] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "urgent", network, { transports: [transport], agent: relayAgent });
     network.attach(link); const table = new WsaSocketTable(network);
     try {
         await link.ready;
@@ -81,7 +83,7 @@ test("helper TCP uses bounded credit for large streams and closes native flows o
         { host: "127.0.0.1", address: "203.0.113.71", ports: [nativePort], protocols: ["tcp"] },
     ] } });
     const port = await server.listen(), network = new LanNetwork();
-    const link = new RelayLink("http://127.0.0.1:" + port, "helper-stream", network, { transports: ["polling"] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "helper-stream", network, { transports: ["polling"], agent: relayAgent });
     network.attach(link); const table = new WsaSocketTable(network);
     try {
         await link.ready;

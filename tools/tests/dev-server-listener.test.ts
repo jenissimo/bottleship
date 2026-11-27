@@ -14,13 +14,19 @@ async function server() {
     return { child, url: `http://localhost:${port}/` };
 }
 
+// Real process work: two fixture servers, a synchronous lsof/netstat listener query, and up to
+// EXIT_WAIT_MS for the kill to land; the budget must exceed that wait so a listener that was
+// never stopped fails the exit assertion rather than bun's default 5 s timeout.
+const EXIT_WAIT_MS = 5000;
+const PROCESS_TEST_TIMEOUT_MS = 20_000;
+
 test("restarting one dev listener leaves another checkout's server alive", async () => {
     const selected = await server(), other = await server();
     try {
         expect(await (await fetch(selected.url)).text()).toBe("alive");
         expect(await (await fetch(other.url)).text()).toBe("alive");
         stopDevServerListener(selected.url);
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + EXIT_WAIT_MS;
         while (selected.child.exitCode === null && selected.child.signalCode === null && Date.now() < deadline) await Bun.sleep(20);
         expect(selected.child.exitCode !== null || selected.child.signalCode !== null).toBe(true);
         expect(await (await fetch(other.url)).text()).toBe("alive");
@@ -28,7 +34,7 @@ test("restarting one dev listener leaves another checkout's server alive", async
         selected.child.kill(); other.child.kill();
         await Promise.all([selected.child.exited, other.child.exited]);
     }
-});
+}, PROCESS_TEST_TIMEOUT_MS);
 
 test.skipIf(process.platform === "win32")("missing lsof reports the problem without killing a listener or throwing", async () => {
     const selected = await server(), emptyPath = mkdtempSync(join(tmpdir(), "bs-no-tools-"));
@@ -43,4 +49,4 @@ test.skipIf(process.platform === "win32")("missing lsof reports the problem with
         selected.child.kill(); await selected.child.exited;
         rmSync(emptyPath, { recursive: true, force: true });
     }
-});
+}, PROCESS_TEST_TIMEOUT_MS);
