@@ -15,6 +15,7 @@ import { DDPF_FOURCC } from "./constants";
 import { lockCostProfiler, LP } from "./lock-cost-profiler";
 import type { DirectDrawSurfaceState } from "./com-objects";
 import { beforeQueueWrite } from "../../backends/webgpu/shared/queue-write-guard";
+import { readTextureRegion } from "../../backends/webgpu/shared/gpu-readback";
 
 // ============================================================================
 // PRE-COMPUTED LOOKUP TABLES (initialized once at module load)
@@ -1633,36 +1634,34 @@ export async function readSurfaceStateRGBA(
     const queue = backend.getQueue();
     if (!device || !queue) return { err: "no device/queue" };
     flush?.();
-    const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
+    const rgba = new Uint8Array(w * h * 4);
+    const swizzle = state.gpuTextureFormat === "bgra8unorm";
     device.pushErrorScope("validation");
-    const buf = device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    const enc = device.createCommandEncoder();
-    enc.copyTextureToBuffer({ texture: state.gpuTexture }, { buffer: buf, bytesPerRow }, { width: w, height: h, depthOrArrayLayers: 1 });
-    queue.submit([enc.finish()]);
+    // The copy is submitted before readTextureRegion first awaits, so the scope covers it.
+    const landing = readTextureRegion(device, {
+        owner: state, texture: state.gpuTexture, region: { x: 0, y: 0, width: w, height: h },
+    }, (padded, bytesPerRow) => {
+        for (let y = 0; y < h; y++) {
+            const src = y * bytesPerRow;
+            const dst = y * w * 4;
+            for (let x = 0; x < w; x++) {
+                const so = src + x * 4, doff = dst + x * 4;
+                if (swizzle) {
+                    rgba[doff] = padded[so + 2]; rgba[doff + 1] = padded[so + 1]; rgba[doff + 2] = padded[so]; rgba[doff + 3] = padded[so + 3];
+                } else {
+                    rgba[doff] = padded[so]; rgba[doff + 1] = padded[so + 1]; rgba[doff + 2] = padded[so + 2]; rgba[doff + 3] = padded[so + 3];
+                }
+            }
+        }
+        return true;
+    });
     const verr = await device.popErrorScope();
     if (verr) {
         recordGpuError("scope", "ddrawTextureReadback", verr.message);
-        buf.destroy();
+        await landing;
         return { err: `validation: ${verr.message}` };
     }
-    await buf.mapAsync(GPUMapMode.READ);
-    const padded = new Uint8Array(buf.getMappedRange());
-    const rgba = new Uint8Array(w * h * 4);
-    const swizzle = state.gpuTextureFormat === "bgra8unorm";
-    for (let y = 0; y < h; y++) {
-        const src = y * bytesPerRow;
-        const dst = y * w * 4;
-        for (let x = 0; x < w; x++) {
-            const so = src + x * 4, doff = dst + x * 4;
-            if (swizzle) {
-                rgba[doff] = padded[so + 2]; rgba[doff + 1] = padded[so + 1]; rgba[doff + 2] = padded[so]; rgba[doff + 3] = padded[so + 3];
-            } else {
-                rgba[doff] = padded[so]; rgba[doff + 1] = padded[so + 1]; rgba[doff + 2] = padded[so + 2]; rgba[doff + 3] = padded[so + 3];
-            }
-        }
-    }
-    buf.unmap();
-    buf.destroy();
+    if (!await landing) return { err: "readback did not land" };
     return { w, h, rgba, source: "gpu" };
 }
 

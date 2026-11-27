@@ -354,6 +354,7 @@ describe("validate-queue-writes", () => {
     const SCOPE = [
         "src/worker/backends/webgpu/ddraw", "src/worker/modules/ddraw",
         "src/worker/backends/webgpu/shared/texture-converter.ts",
+        "src/worker/backends/webgpu/shared/gpu-readback.ts",
     ];
 
     function copyScope(to: string): void {

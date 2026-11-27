@@ -1095,6 +1095,9 @@ export function registerPerfCommands(svc: HarnessService): void {
             memoHits: readbackCounters.memoHits,
             scratchHits: readbackCounters.scratchHits,
             redundant: readbackCounters.redundant,
+            // Lock decisions the GPU-write ledger would have answered the other way: must
+            // stay 0 before the ledger may decide on its own (the split front).
+            ledgerDisagreements: readbackCounters.ledgerDisagreements,
         };
         if (opts.reset) readbackCounters.reset();
         return snapshot;

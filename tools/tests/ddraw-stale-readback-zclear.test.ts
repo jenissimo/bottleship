@@ -13,7 +13,7 @@ function surface(): RenderSurface {
         surfaceType: "render_surface", width: W, height: H, pitch: W * 4, caps: 0, surfacePtr: PTR,
         surfacePtrAllocated: true, attachedSurfaceAddr: 0,
         format: { flags: 0x41, bpp: 32, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0xff000000 },
-        gpuTexture: {} as GPUTexture, gpuTextureFormat: "bgra8unorm", mode: "GPU_ONLY", version: 0,
+        gpuTexture: { format: "bgra8unorm" } as GPUTexture, gpuTextureFormat: "bgra8unorm", mode: "GPU_ONLY", version: 0,
         gpuDirty: false, everLocked: false, lastUploadVersion: -1, writeGeneration: 0,
     } as unknown as RenderSurface;
 }
@@ -40,11 +40,12 @@ describe("a GPU readback that finishes after the guest wrote the surface lands n
             unmap: () => undefined,
             destroy: () => undefined,
         };
+        const queue = { submit: () => undefined } as unknown as GPUQueue;
         const device = {
             createBuffer: () => buffer,
             createCommandEncoder: () => ({ copyTextureToBuffer: () => undefined, finish: () => ({}) }),
+            queue,
         } as unknown as GPUDevice;
-        const queue = { submit: () => undefined } as unknown as GPUQueue;
         return { device, queue, finish: () => finishMap() };
     }
 
