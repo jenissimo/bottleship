@@ -30,7 +30,8 @@ import { generateMegaBatchShaderCode, generateShaderCode } from "../../src/worke
 import { DEFAULT_DEBUG_FLAGS } from "../../src/worker/backends/webgpu/ddraw/types";
 import { D3D_TRANSFORM_POSITION_WGSL } from "../../src/worker/backends/webgpu/shared/d3d-position";
 import { writeMvpWithPixelCenter } from "../../src/worker/backends/webgpu/pixel-center";
-import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { D3D8DeviceAdapter, D3D8DrawPlan } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { D3D8FfpVertexPlanner } from "../../src/worker/backends/webgpu/d3d8/d3d8-draw-planner";
 import { GpuWriteLedger } from "../../src/worker/core/gpu/gpu-write-ledger";
 import { D3D8ProgrammableRenderer } from "../../src/worker/backends/webgpu/d3d8/d3d8-programmable-draw";
 import { D3D8ShaderRegistry } from "../../src/worker/backends/webgpu/d3d8/d3d8-shader-registry";
@@ -397,12 +398,9 @@ function terrainAdapter(lighting: number) {
     const calls: string[] = [];
     const shaders = registerTerrainShaders();
     const programmable = Object.assign(Object.create(D3D8ProgrammableRenderer.prototype), {
-        ffpMemoState: new Int32Array(64),
-        ffpMemoVs: -1,
-        ffpMemoPs: -1,
-        ffpMemoResult: null,
+        ffpLastPlan: undefined,
+        ffpLastStage: null,
         ffpVertexStages: new Map(),
-        ffpVertexRefusals: new Set(),
         resolveProgrammablePipeline: () => { calls.push("pipeline"); return 1; },
         captureDrawState: () => 0,
         drawViewport: () => ({ x: 0, y: 0, width: 640, height: 480, minZ: 0, maxZ: 1 }),
@@ -424,10 +422,17 @@ function terrainAdapter(lighting: number) {
         renderTarget: {},
         shaders,
         programmable,
+        programmableLinkAvailable: true,
+        ffpVertexPlanner: new D3D8FfpVertexPlanner(),
+        drawPlan: new D3D8DrawPlan(),
         renderStates,
         textureStates,
         streamSources: [{ vb: 1, stride: 24 }, { vb: 2, stride: 4 }, { vb: 3, stride: 8 }],
-        vbData: new Map([[1, { guestPtr: 0, size: 24 * 64, fvf: 0 }]]),
+        vbData: new Map([
+            [1, { guestPtr: 0, size: 24 * 64, fvf: 0 }],
+            [2, { guestPtr: 0x600, size: 4 * 64, fvf: 0 }],
+            [3, { guestPtr: 0x700, size: 8 * 64, fvf: 0 }],
+        ]),
         frameSnapshot: { drawCalls: 0 },
         frameIdCounter: 0,
         drawDiagMaxPerFrame: 0,
@@ -495,7 +500,7 @@ describe("D3D8 decl-only draws with a pixel shader bound", () => {
         adapter.renderStates[151] = 1;
         const p = (adapter as any).programmable;
         expect(p.resolveFfpVertexStage(adapter, (adapter as any).shaders)).toBeNull();
-        expect([...p.ffpVertexRefusals]).toEqual(["vertex blending with a programmable pixel shader"]);
+        expect([...adapter.ffpVertexPlanner.refusals]).toEqual(["vertex blending with a programmable pixel shader"]);
     });
 });
 
