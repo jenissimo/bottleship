@@ -7,6 +7,7 @@ import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address } from "../..
 import { DirectPlaySession, DP, type SessionDesc } from "../../src/worker/modules/dplayx/session";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { parseIpv6 } from "../../packages/lan/src/ip-address";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, description: string): Promise<void> {
@@ -223,7 +224,7 @@ test("child death cancels native TCP flows and a reused port cannot inherit an o
         if(packet?.kind===RST)cancels++;
     }));
     const port=await server.listen(),config={serverUrl:"http://127.0.0.1:"+port,room:"process-native"};
-    const network=new LanNetwork(),host=new RootNetworkNamespace(network,64);
+    const network=new LanNetwork(),agent=relayClientAgent(),host=new RootNetworkNamespace(network,64,1234,agent);
     await host.configure(config);
     const first=child(host,config);let second:ReturnType<typeof child>|null=null;
     try{
@@ -254,7 +255,7 @@ test("child death cancels native TCP flows and a reused port cannot inherit an o
             await until(()=>sockets.size===0,"cancel-before-SYNACK releases native socket");
         }finally{await cancelling.close();}
     }finally{
-        await first.close();if(second)await second.close();await host.close();await server.close();
+        await first.close();if(second)await second.close();await host.close();agent.destroy();await server.close();
         for(const socket of sockets)socket.destroy();
         await new Promise<void>(resolve=>native.close(()=>resolve()));
     }

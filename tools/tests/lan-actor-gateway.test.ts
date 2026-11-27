@@ -7,6 +7,8 @@ import {createWsaActorTable} from "../../src/worker/modules/wsa-actor-table";
 import {WsaFailure,WSA,ipv4Address,ipv6Address} from "../../src/worker/modules/wsa-network";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {parseIpv6} from "../../packages/lan/src/ip-address";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check:()=>boolean,reason:string):Promise<void>{
     const deadline=Date.now()+10000;while(!check()){if(Date.now()>deadline)throw new Error("Timed out: "+reason);await pause(3);}
@@ -30,7 +32,7 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
     const server=createLanServer({port:0,transports:transport==="websocket"?["polling","websocket"]:["polling"],gateway:{routes:[
         {host,address,...(scopeId?{scopeId}:{}),names:["actor.gateway.test"],protocols:["udp","tcp"],ports:[udpPort,tcpPort,refusedPort]},
     ]}});
-    const port=await server.listen(),network=new LanNetwork(),namespace=new RootNetworkNamespace(network,16,18000+family);
+    const port=await server.listen(),network=new LanNetwork(),namespace=new RootNetworkNamespace(network,16,18000+family,relayAgent);
     const actor=createWsaActorTable(network,()=>namespace.socketActorClient());
     try{
         await namespace.configure({serverUrl:"http://127.0.0.1:"+port,room:"actor-gateway-"+family});

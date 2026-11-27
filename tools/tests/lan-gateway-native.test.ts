@@ -4,6 +4,8 @@ import { createSocket } from "node:dgram";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { LanNetwork, NetResolveError } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 import { parseIpv6 } from "../../packages/lan/src/ip-address";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address } from "../../src/worker/modules/wsa-network";
 
@@ -54,7 +56,7 @@ for (const transport of ["websocket", "polling"] as const) test("native UDP/TCP 
     ] } });
     const port = await server.listen();
     const net = new LanNetwork(Uint8Array.of(2, 0, 0, 7, 0, 1));
-    const link = new RelayLink("http://127.0.0.1:" + port, "gateway", net, { transports: [transport] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "gateway", net, { transports: [transport], agent: relayAgent });
     net.attach(link);
     const table = new WsaSocketTable(net);
     try {
@@ -176,7 +178,7 @@ for (const transport of ["websocket", "polling"] as const) test("native IPv6 UDP
     ] } });
     const port = await server.listen();
     const net = new LanNetwork(Uint8Array.of(2, 0, 0, 7, 0, 6));
-    const link = new RelayLink("http://127.0.0.1:" + port, "gateway6", net, { transports: [transport] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "gateway6", net, { transports: [transport], agent: relayAgent });
     net.attach(link);
     const table = new WsaSocketTable(net);
     try {
