@@ -21,6 +21,7 @@ import { readbackCounters } from "../../modules/ddraw/surface-sync";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
+import { textureReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import { d3d9LockCounters, d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import { prefetchCounters } from "../../modules/ddraw/surface-readback-prefetch";
 import { drawCostProfiler } from "../../backends/webgpu/ddraw/draw-cost-profiler";
@@ -1131,7 +1132,8 @@ export function registerPerfCommands(svc: HarnessService): void {
      *  kind with how many were served from the GPU, draws and the guest bytes they consume,
      *  buffer/texture Lock traffic, setter and lifetime calls. Counters are cumulative; read
      *  it twice and divide the delta by `counters.presents` for per-frame figures. `ffp` and
-     *  `readback` are the shared FFP-executor and surface-sync counters (DDraw feeds them too). */
+     *  `readback` are the shared FFP-executor and surface-sync counters (DDraw feeds them too);
+     *  `textureReadback` is the shared readback service D3D8's readbacks go through. */
     svc.register("d3d8Census", (args) => {
         const opts = (args[0] ?? {}) as { reset?: boolean };
         const snapshot = {
@@ -1151,6 +1153,13 @@ export function registerPerfCommands(svc: HarnessService): void {
                 scratchHits: readbackCounters.scratchHits,
                 memoHits: readbackCounters.memoHits,
                 prefetchAwaitedInflight: prefetchCounters.awaitedInflight,
+            },
+            textureReadback: {
+                roundTrips: textureReadbackCounters.roundTrips,
+                bytesLanded: textureReadbackCounters.bytesLanded,
+                stagingCreated: textureReadbackCounters.stagingCreated,
+                dropped: textureReadbackCounters.dropped,
+                failed: textureReadbackCounters.failed,
             },
         };
         if (opts.reset) resetD3D8Census();

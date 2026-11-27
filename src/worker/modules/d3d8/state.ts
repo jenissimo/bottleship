@@ -22,6 +22,7 @@ import { decodeSurfaceFormatToRgba8 } from '../../backends/webgpu/shared/texture
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
 import { d3d8Census } from './census';
+import { deviceWindowClientOrigin } from '../../runtime/windowing/fullscreen-window';
 
 const D3D_OK = 0;
 const D3DFMT_A8R8G8B8 = 21;
@@ -94,47 +95,53 @@ function writeRequiredUint32(ptr: number, value: number): boolean {
  * struct layout has ONE definition — a divergence here would only ever surface as a
  * wrongly-lit scene.
  */
-export function readD3DLight8(view: DataView, pLight: number): D3DLight7Data {
-    const light: D3DLight7Data = {
-        type: view.getUint32(pLight + 0, true),
-        diffuse: {
-            r: view.getFloat32(pLight + 4, true),
-            g: view.getFloat32(pLight + 8, true),
-            b: view.getFloat32(pLight + 12, true),
-            a: view.getFloat32(pLight + 16, true),
-        },
-        specular: {
-            r: view.getFloat32(pLight + 20, true),
-            g: view.getFloat32(pLight + 24, true),
-            b: view.getFloat32(pLight + 28, true),
-            a: view.getFloat32(pLight + 32, true),
-        },
-        ambient: {
-            r: view.getFloat32(pLight + 36, true),
-            g: view.getFloat32(pLight + 40, true),
-            b: view.getFloat32(pLight + 44, true),
-            a: view.getFloat32(pLight + 48, true),
-        },
-        position: {
-            x: view.getFloat32(pLight + 52, true),
-            y: view.getFloat32(pLight + 56, true),
-            z: view.getFloat32(pLight + 60, true),
-        },
-        direction: {
-            x: view.getFloat32(pLight + 64, true),
-            y: view.getFloat32(pLight + 68, true),
-            z: view.getFloat32(pLight + 72, true),
-        },
-        range: view.getFloat32(pLight + 76, true),
-        falloff: view.getFloat32(pLight + 80, true),
-        attenuation0: view.getFloat32(pLight + 84, true),
-        attenuation1: view.getFloat32(pLight + 88, true),
-        attenuation2: view.getFloat32(pLight + 92, true),
-        theta: view.getFloat32(pLight + 96, true),
-        phi: view.getFloat32(pLight + 100, true),
-    };
-    return light;
+export function readD3DLight8(view: DataView, pLight: number, out: D3DLight7Data = blankD3DLight()): D3DLight7Data {
+    out.type = view.getUint32(pLight + 0, true);
+    out.diffuse.r = view.getFloat32(pLight + 4, true);
+    out.diffuse.g = view.getFloat32(pLight + 8, true);
+    out.diffuse.b = view.getFloat32(pLight + 12, true);
+    out.diffuse.a = view.getFloat32(pLight + 16, true);
+    out.specular.r = view.getFloat32(pLight + 20, true);
+    out.specular.g = view.getFloat32(pLight + 24, true);
+    out.specular.b = view.getFloat32(pLight + 28, true);
+    out.specular.a = view.getFloat32(pLight + 32, true);
+    out.ambient.r = view.getFloat32(pLight + 36, true);
+    out.ambient.g = view.getFloat32(pLight + 40, true);
+    out.ambient.b = view.getFloat32(pLight + 44, true);
+    out.ambient.a = view.getFloat32(pLight + 48, true);
+    out.position.x = view.getFloat32(pLight + 52, true);
+    out.position.y = view.getFloat32(pLight + 56, true);
+    out.position.z = view.getFloat32(pLight + 60, true);
+    out.direction.x = view.getFloat32(pLight + 64, true);
+    out.direction.y = view.getFloat32(pLight + 68, true);
+    out.direction.z = view.getFloat32(pLight + 72, true);
+    out.range = view.getFloat32(pLight + 76, true);
+    out.falloff = view.getFloat32(pLight + 80, true);
+    out.attenuation0 = view.getFloat32(pLight + 84, true);
+    out.attenuation1 = view.getFloat32(pLight + 88, true);
+    out.attenuation2 = view.getFloat32(pLight + 92, true);
+    out.theta = view.getFloat32(pLight + 96, true);
+    out.phi = view.getFloat32(pLight + 100, true);
+    return out;
 }
+
+export function blankD3DLight(): D3DLight7Data {
+    return {
+        type: 0,
+        diffuse: { r: 0, g: 0, b: 0, a: 0 },
+        specular: { r: 0, g: 0, b: 0, a: 0 },
+        ambient: { r: 0, g: 0, b: 0, a: 0 },
+        position: { x: 0, y: 0, z: 0 },
+        direction: { x: 0, y: 0, z: 0 },
+        range: 0, falloff: 0, attenuation0: 0, attenuation1: 0, attenuation2: 0, theta: 0, phi: 0,
+    };
+}
+
+/** Call-time copies of a guest matrix / light; the device copies them into its own storage,
+ *  and a state-block entry takes its own copy, so one per handler is enough. */
+// @transient(call-time scratch, fully rewritten before every use)
+const transformScratch = new Float32Array(16);
+const lightScratch = blankD3DLight();
 
 /** One-shot: SetViewport now faithfully rejects a viewport that doesn't fit the active
  *  render target (see the handler below) instead of silently clamping it. That can newly
@@ -251,13 +258,13 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
 
         const pMatrix = args[2];
-        const matrix = new Float32Array(16);
+        const matrix = transformScratch;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         for (let i = 0; i < 16; i++) {
             matrix[i] = view.getFloat32(pMatrix + i * 4, true);
         }
         if (device.recordingStateBlock) {
-            device.recordStateBlock({ op: 'transform', state: args[1], matrix });
+            device.recordStateBlock({ op: 'transform', state: args[1], matrix: new Float32Array(matrix) });
             return D3D_OK;
         }
         device.setTransform(args[1], matrix);
@@ -625,17 +632,19 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         return D3DERR_INVALIDCALL;
     };
 
-    // Front buffer
-    exports['IDirect3DDevice8_GetFrontBuffer'] = async (_ctx, _mem, args) => {
+    // Front buffer. Windowed, the front buffer is the desktop and the device's picture sits
+    // at its window's client origin; fullscreen it is the screen.
+    exports['IDirect3DDevice8_GetFrontBuffer'] = (_ctx, _mem, args): number | Promise<number> => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
         const pDestSurface = args[1];
         if (!pDestSurface) return D3DERR_INVALIDCALL;
         const destInfo = surfaceInfo.get(pDestSurface);
         if (!destInfo || !isBitmapTexture(destInfo.surface)) return D3DERR_INVALIDCALL;
-        return (await device.readRenderTargetToBitmapSurface(destInfo.surface))
-            ? D3D_OK
-            : D3DERR_INVALIDCALL;
+        const origin = device.presentsExclusiveFullscreen ? null : deviceWindowClientOrigin(device.presentWindow);
+        const result = device.getFrontBuffer(destInfo.surface, origin?.x ?? 0, origin?.y ?? 0);
+        if (typeof result === 'boolean') return result ? D3D_OK : D3DERR_INVALIDCALL;
+        return result.then((ok) => (ok ? D3D_OK : D3DERR_INVALIDCALL));
     };
 
     // Material & lighting
@@ -714,12 +723,11 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         if (!device) return D3DERR_INVALIDCALL;
         const index = args[1], pLight = args[2];
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const light = readD3DLight8(view, pLight);
         if (device.recordingStateBlock) {
-            device.recordStateBlock({ op: 'light', index, light });
+            device.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, pLight) });
             return D3D_OK;
         }
-        device.setLight(index, light);
+        device.setLight(index, readD3DLight8(view, pLight, lightScratch));
         return D3D_OK;
     };
 
@@ -821,7 +829,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const pMatrix = args[2];
         if (!pMatrix) return D3DERR_INVALIDCALL;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const matrix = new Float32Array(16);
+        const matrix = transformScratch;
         for (let i = 0; i < 16; i++) matrix[i] = view.getFloat32(pMatrix + i * 4, true);
         device.multiplyTransform(args[1], matrix);
         return D3D_OK;
