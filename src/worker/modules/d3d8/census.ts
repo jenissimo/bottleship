@@ -67,6 +67,15 @@ function zeroedCounters() {
         fanGatherBytes: 0,
         declInterleaveBytes: 0,
         paletteDecodeBytes: 0,
+        /** `__d3d8SourceCheck` only (d3d8-source-check.ts): VB/IB ranges draws named, compared
+         *  against the bytes last published at Unlock. A changed range is a guest write the
+         *  Lock/Unlock bracket did not cover. */
+        sourceCheckRanges: 0,
+        sourceCheckBytes: 0,
+        sourceDrawsWhileLocked: 0,
+        sourceChangedVb: 0,
+        sourceChangedIb: 0,
+        sourceChangedBytes: 0,
 
         // ── Geometry buffers ─────────────────────────────────────────────────────
         vbLocks: 0,

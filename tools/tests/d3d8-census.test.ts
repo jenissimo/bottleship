@@ -13,6 +13,7 @@ import { createStateExports } from "../../src/worker/modules/d3d8/state";
 import { KeyedStateBlockRecorder } from "../../src/worker/backends/webgpu/shared/state-block-recorder";
 import { d3d8EntryKey, type D3D8StateBlockEntry } from "../../src/worker/backends/webgpu/d3d8/d3d8-state-block";
 import { createComObject, devices, forgetComObject, resourceToDevice } from "../../src/worker/modules/d3d8/shared-state";
+import { checkDrawSource } from "../../src/worker/backends/webgpu/d3d8/d3d8-source-check";
 import {
     d3d8Census, noteD3D8BufferLock, resetD3D8Census, snapshotD3D8Census,
 } from "../../src/worker/modules/d3d8/census";
@@ -104,4 +105,27 @@ test("a setter counts once per applied call on all three dispatch routes", () =>
     wbuf.get("IDirect3DDevice8_SetStreamSource")!(mem, new Uint32Array(mem.buffer), 0x400);
     expect(d3d8Census.setStreamSource).toBe(3);
     adapter.setStreamSource(0, 0, 16);
+});
+
+test("source check flags VB bytes that changed outside Lock/Unlock, once per write", () => {
+    const flags = globalThis as { __d3d8SourceCheck?: boolean };
+    flags.__d3d8SourceCheck = true;
+    try {
+        const vb = vertexBuffer();
+        const data = adapter.vbData.get(vb);
+        const draw = () => checkDrawSource(data, 0, 64, false, false, mem);
+        draw();                                                   // baseline
+        expect(api.IDirect3DVertexBuffer8_Lock!({} as never, mem, [vb, 0, 32, 0x300, 0])).toBe(0);
+        mem[data.guestPtr + 4] = 0x55;                            // inside the locked range
+        expect(api.IDirect3DVertexBuffer8_Unlock!({} as never, mem, [vb])).toBe(0);
+        draw();
+        expect(d3d8Census.sourceChangedVb).toBe(0);
+        mem[data.guestPtr + 40] = 0x66;                           // after Unlock, outside any lock
+        draw(); draw();
+        expect(d3d8Census).toMatchObject({ sourceCheckRanges: 4, sourceChangedVb: 1, sourceChangedBytes: 1 });
+        checkDrawSource(data, 0, 64, false, true, mem);
+        expect(d3d8Census.sourceDrawsWhileLocked).toBe(1);
+    } finally {
+        delete flags.__d3d8SourceCheck;
+    }
 });

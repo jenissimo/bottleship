@@ -138,6 +138,7 @@ import { D3D8ShaderRegistry, D3D8VsObject } from './d3d8-shader-registry';
 import { D3D8ProgrammableRenderer } from './d3d8-programmable-draw';
 import { retainBuffer, releaseBuffer } from "../../../modules/d3d8/buffer-lifetime";
 import { d3d8Census } from "../../../modules/d3d8/census";
+import { checkDrawSource, noteSourceLock, noteSourceUnlock, sourceCheckEnabled } from "./d3d8-source-check";
 import { KeyedStateBlockRecorder } from '../shared/state-block-recorder';
 import type { D3D8StateBlockEntry } from './d3d8-state-block';
 import {
@@ -623,6 +624,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         if (resource) {
             const locks = D3D8DeviceAdapter.geometryWriteLocks;
             locks.set(resource, (locks.get(resource) ?? 0) + 1);
+            if (sourceCheckEnabled()) noteSourceLock(resource, offset, end, this.getMemoryView());
         }
         this.invalidateGeometryVersion(kind, ptr);
         const map = kind === "vb" ? this.vbDirty : this.ibDirty;
@@ -671,6 +673,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         } else {
             locks.delete(resource);
             this.invalidateGeometryVersion(kind, ptr);
+            if (sourceCheckEnabled()) noteSourceUnlock(resource, this.getMemoryView());
         }
     }
 
@@ -2105,6 +2108,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             return 0x8876086c;
         }
         d3d8Census.vbDrawVertexBytes += vertexBytes;
+        if (sourceCheckEnabled()) {
+            checkDrawSource(vb, vertexByteOffset, vertexBytes, false,
+                D3D8DeviceAdapter.geometryWriteLocks.has(vb), this.getMemoryView());
+        }
 
         const mem = this.getMemoryView();
 
@@ -2357,6 +2364,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         }
         d3d8Census.vbDrawVertexBytes += numVertices * sourceStride;
         d3d8Census.ibDrawIndexBytes += indexBytes;
+        if (sourceCheckEnabled()) {
+            const locks = D3D8DeviceAdapter.geometryWriteLocks, m = this.getMemoryView();
+            checkDrawSource(vb, baseVertexByteOffset + minVertexIndex * sourceStride, numVertices * sourceStride,
+                false, locks.has(vb), m);
+            checkDrawSource(ib, indexByteOffset, indexBytes, true, locks.has(ib), m);
+        }
 
         const mem = this.getMemoryView();
 
