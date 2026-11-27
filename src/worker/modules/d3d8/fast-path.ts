@@ -27,7 +27,7 @@ import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
 import { d3d8Census, noteD3D8BufferLock } from './census';
 import { D3DLOCK_READONLY } from './lock-flags';
-import { readD3DLight8 } from './state';
+import { blankD3DLight, readD3DLight8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
 import {
     peekDxDepthStencilMatch,
@@ -38,6 +38,16 @@ import {
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
 const D3DLIGHT8_SIZE = 104;
+
+/** Call-time copies of a guest matrix / light: the device copies them into its own storage,
+ *  so these setters allocate nothing outside state-block recording. */
+// @transient(call-time scratch, fully rewritten before every use)
+const transformScratch = new Float32Array(16);
+const lightScratch = blankD3DLight();
+// @transient(call-time scratch, fully rewritten before every use)
+const drainTransform = new Float32Array(16);
+// @transient(view of drainTransform)
+const drainTransformBits = new Uint32Array(drainTransform.buffer);
 
 export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
     if (!dispatcher || typeof dispatcher.registerFastPath !== 'function') return;
@@ -132,9 +142,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (!device) return D3DERR_INVALIDCALL;
             const state = view.getUint32(esp + 8, true), pMatrix = view.getUint32(esp + 12, true) >>> 0;
             if (!pMatrix || pMatrix + 64 > mem.length) return null; // bad ptr → slow thunk
-            const matrix = new Float32Array(16);
+            const matrix = transformScratch;
             for (let i = 0; i < 16; i++) matrix[i] = view.getFloat32(pMatrix + i * 4, true);
-            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'transform', state, matrix }); return D3D_OK; }
+            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'transform', state, matrix: new Float32Array(matrix) }); return D3D_OK; }
             device.setTransform(state, matrix);
             return D3D_OK;
         }, { trivial: true });
@@ -312,9 +322,8 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             const pLight = view.getUint32(esp + 12, true) >>> 0;
             if (!pLight) return D3DERR_INVALIDCALL;
             if (pLight + D3DLIGHT8_SIZE > mem.length) return null; // bad ptr → slow thunk
-            const light = readD3DLight8(view, pLight);
-            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'light', index, light }); return D3D_OK; }
-            device.setLight(index, light);
+            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, pLight) }); return D3D_OK; }
+            device.setLight(index, readD3DLight8(view, pLight, lightScratch));
             return D3D_OK;
         }, { trivial: true });
 
@@ -414,11 +423,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
                 const d = devices.get(m32[ptr >> 2]);
                 if (!d) return;
-                const f = new Float32Array(16);
-                const u = new Uint32Array(f.buffer);
                 const w = (ptr + 12) >> 2;
-                for (let i = 0; i < 16; i++) u[i] = m32[w + i];
-                d.setTransform(m32[(ptr + 4) >> 2], f);
+                for (let i = 0; i < 16; i++) drainTransformBits[i] = m32[w + i];
+                d.setTransform(m32[(ptr + 4) >> 2], drainTransform);
             });
     }
 

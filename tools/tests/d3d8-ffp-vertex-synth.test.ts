@@ -31,6 +31,7 @@ import { DEFAULT_DEBUG_FLAGS } from "../../src/worker/backends/webgpu/ddraw/type
 import { D3D_TRANSFORM_POSITION_WGSL } from "../../src/worker/backends/webgpu/shared/d3d-position";
 import { writeMvpWithPixelCenter } from "../../src/worker/backends/webgpu/pixel-center";
 import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { GpuWriteLedger } from "../../src/worker/core/gpu/gpu-write-ledger";
 import { D3D8ProgrammableRenderer } from "../../src/worker/backends/webgpu/d3d8/d3d8-programmable-draw";
 import { D3D8ShaderRegistry } from "../../src/worker/backends/webgpu/d3d8/d3d8-shader-registry";
 
@@ -423,6 +424,8 @@ function terrainAdapter(lighting: number) {
         textureStates[stage * 32 + 24] = 2;       // D3DTTFF_COUNT2
     }
     const adapter = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
+        gpuWrites: new GpuWriteLedger(),
+        renderTarget: {},
         shaders,
         programmable,
         renderStates,

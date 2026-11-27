@@ -1946,6 +1946,15 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
     }
 
+    /** The texture a readback of `state` copies from, with every recorded write to it
+     *  submitted ahead of the copy. Null without a device. */
+    prepareSurfaceReadback(state: DirectDrawSurfaceState): GPUTexture | null {
+        if (this.deviceLost) return null;
+        this.flush();
+        this.ensureSurfaceGPUResources(state);
+        return state.gpuTexture ?? null;
+    }
+
     syncSurfaceToMemoryFromScratch(state: DirectDrawSurfaceState, mem?: Uint8Array): boolean {
         const targetMem = mem ?? System.getInstance()?.process?.getCurrentMemory();
         if (!targetMem) {

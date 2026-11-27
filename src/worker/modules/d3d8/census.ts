@@ -17,31 +17,37 @@ function zeroedCounters() {
         rtLocks: 0,
         rtLockInvalid: 0,
         rtLockDiscard: 0,
-        /** From a readback the CPU already holds (scratch copy). */
-        rtLockScratch: 0,
         /** No readback needed: write-only lock, or the CPU copy is current. */
         rtLockCpuCurrent: 0,
         /** `__d3d8NoReadLockReadback`: answered from CPU bytes, readback started anyway. */
         rtLockServedStale: 0,
         /** Returned a Promise: the guest thread parked until a GPU->CPU copy landed. */
         rtLockGpuWaits: 0,
-        /** Of rtLockGpuWaits: the in-flight prefetch was the whole readback. */
-        rtLockPrefetchServed: 0,
-        rtLockReadbackBytes: 0,
-        /** GetFrontBuffer (readRenderTargetToBitmapSurface). */
+        /** GetFrontBuffer, and the calls that parked on a readback. */
         frontBufferReads: 0,
-        frontBufferScratch: 0,
         frontBufferGpuWaits: 0,
-        /** CopyRects is served from guest memory on both sides; a render-surface source is
-         *  where a faithful copy would need the GPU's pixels. */
+        /** CopyRects; a render-surface source (or a destination it does not cover) whose
+         *  pixels are on the GPU parks the call on a readback (`copyRectsGpuWaits`). */
         copyRects: 0,
         copyRectsFromRt: 0,
         copyRectsToRt: 0,
         copyRectsBytes: 0,
+        copyRectsGpuWaits: 0,
         updateTexture: 0,
-        /** Present always returns a Promise (frame pacing); `presentPacedWaits` counts the
-         *  ones whose wait actually took >= 0.5 ms. Pacing waits on the display, not the GPU. */
+        /** D3D8DeviceAdapter.readbackSurface, the one readback path of the three callers
+         *  above: answered from guest memory (the GPU had not written since), GPU round trips
+         *  started (`readbackPrefetches` of them speculative), requests a prefetch already in
+         *  flight served, and bytes landed. */
+        readbackCpuServed: 0,
+        readbackGpuTrips: 0,
+        readbackPrefetches: 0,
+        readbackPrefetchServed: 0,
+        readbackBytes: 0,
+        /** Presents, and the ones that parked the guest thread because the frame pacer had a
+         *  wait (`presentPacedWaits`: of any kind, the ones that took >= 0.5 ms). Pacing waits
+         *  on the display, not the GPU. */
         presents: 0,
+        presentParks: 0,
         presentPacedWaits: 0,
         presentPacedUs: 0,
 
@@ -67,9 +73,9 @@ function zeroedCounters() {
         fanGatherBytes: 0,
         declInterleaveBytes: 0,
         paletteDecodeBytes: 0,
-        /** `__d3d8SourceCheck` only (d3d8-source-check.ts): VB/IB ranges draws named, compared
-         *  against the bytes last published at Unlock. A changed range is a guest write the
-         *  Lock/Unlock bracket did not cover. */
+        /** `__d3d8SourceCheck` only (d3d8-source-check.ts): VB/IB ranges draws named — every
+         *  stream a draw reads, and its index range — compared against the bytes last published
+         *  at Unlock. A changed range is a guest write the Lock/Unlock bracket did not cover. */
         sourceCheckRanges: 0,
         sourceCheckBytes: 0,
         sourceDrawsWhileLocked: 0,
