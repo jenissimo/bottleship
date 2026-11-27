@@ -1,16 +1,16 @@
 /**
- * Split D3D9 — the render twin's side of the call stream: decode a recorded call, run it on the
- * twin, and check the twin answered what the front did. Used in-process (the twin next to the
- * front) and by the render worker, which has no dispatcher and no guest memory.
+ * The render twin's side of the split call stream: decode a recorded call, run it on the twin
+ * of its slot, and check the twin answered what the front did. Used in-process (the twin next to
+ * the front) and by the render worker, which has no dispatcher and no guest memory.
  *
  * Record layout (a WBUF payload entry; the handler's ptr is its first header word):
  *   h0 method index, h1 device slot, h2 reserved, h3 reserved, byte count, then the codec bytes:
  *   [front's comparable answer][argc][args…].
  */
 
-import { SplitDecoder, type SplitRefTable } from "./split-codec";
-import type { D3D9Device } from "./d3d9-device";
-import { Logger, LogCategory } from "../../../core/logger";
+import { SplitDecoder, type SplitRefTable } from "./codec";
+import type { SplitDevice } from "./types";
+import { Logger, LogCategory } from "../../core/logger";
 
 type Fn = (...args: unknown[]) => unknown;
 
@@ -55,7 +55,9 @@ const noRefs: SplitRefTable = { idOf: () => undefined, twinOf: () => undefined }
 export class SplitReplayer {
     /** Method index -> name, as the front numbered them. */
     readonly methodNames: string[] = [];
-    readonly twins = new Map<number, D3D9Device>();
+    readonly twins = new Map<number, SplitDevice>();
+    /** Each slot's API log category, for its divergences and replay errors. */
+    private readonly categories = new Map<number, LogCategory>();
     stats: SplitReplayStats = emptyReplayStats();
     /** Async replays (GPU readbacks) not yet settled, and the last answer each method gave. */
     private readonly pending = new Set<Promise<unknown>>();
@@ -66,13 +68,20 @@ export class SplitReplayer {
         while (this.pending.size) await Promise.allSettled([...this.pending]);
     }
 
+    addTwin(slot: number, twin: SplitDevice, category: LogCategory): void {
+        this.twins.set(slot, twin);
+        this.categories.set(slot, category);
+    }
+
     replayRecord(m8: Uint8Array, m32: Uint32Array, ptr: number): void {
         const methodIndex = m32[ptr >> 2];
         const name = this.methodNames[methodIndex];
-        const twin = this.twins.get(m32[(ptr + 4) >> 2]);
+        const slot = m32[(ptr + 4) >> 2];
+        const twin = this.twins.get(slot);
         const len = m32[(ptr + 16) >> 2];
+        const category = this.categories.get(slot) ?? LogCategory.SYSTEM;
         if (name === undefined || !twin) {
-            this.noteError(`#${methodIndex}`, new Error("record names no known method or twin"));
+            this.noteError(`#${methodIndex}`, new Error("record names no known method or twin"), category);
             return;
         }
         let expected: unknown;
@@ -84,7 +93,7 @@ export class SplitReplayer {
             args = new Array(argc);
             for (let i = 0; i < argc; i++) args[i] = dec.value();
         } catch (e) {
-            this.noteError(name, e);
+            this.noteError(name, e, category);
             return;
         }
         twin.splitFrontResult = expected;
@@ -92,7 +101,7 @@ export class SplitReplayer {
         try {
             actual = (twin as unknown as Record<string, Fn>)[name].apply(twin, args);
         } catch (e) {
-            this.noteError(name, e);
+            this.noteError(name, e, category);
             return;
         } finally {
             twin.splitFrontResult = undefined;
@@ -102,7 +111,7 @@ export class SplitReplayer {
         if (actual !== null && typeof actual === "object" && typeof (actual as Promise<unknown>).then === "function") {
             const settling: Promise<unknown> = (actual as Promise<unknown>).then(
                 (answer) => { this.lastAsyncAnswer.set(name, answer); },
-                (e) => { this.lastAsyncAnswer.set(name, undefined); this.noteError(name, e); },
+                (e) => { this.lastAsyncAnswer.set(name, undefined); this.noteError(name, e, category); },
             ).finally(() => this.pending.delete(settling));
             this.pending.add(settling);
             return;
@@ -113,15 +122,15 @@ export class SplitReplayer {
             if (this.stats.divergences[name] <= 3) {
                 const msg = `DIVERGENCE ${name}: front answered ${JSON.stringify(expected)}, twin ${JSON.stringify(got)}`;
                 this.stats.samples[`divergence:${name}`] ??= msg;
-                Logger.error(LogCategory.D3D9, `[split] ${msg}`);
+                Logger.error(category, `[split] ${msg}`);
             }
         }
     }
 
-    private noteError(name: string, e: unknown): void {
+    private noteError(name: string, e: unknown, category: LogCategory): void {
         this.stats.replayErrors[name] = (this.stats.replayErrors[name] ?? 0) + 1;
         this.stats.samples[`replay:${name}`] ??= String((e as Error)?.stack ?? e).slice(0, 600);
-        if (this.stats.replayErrors[name] <= 3) Logger.error(LogCategory.D3D9, `[split] replay ${name} threw: ${String(e)}`);
+        if (this.stats.replayErrors[name] <= 3) Logger.error(category, `[split] replay ${name} threw: ${String(e)}`);
     }
 
     takeStats(reset: boolean): SplitReplayStats {

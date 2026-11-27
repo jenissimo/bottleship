@@ -121,7 +121,7 @@ export type HleDispatcher = FastPathRegistrar & Record<string, any>;
  */
 export type WriteBufHandler = (mem8: Uint8Array, mem32: Uint32Array, dataPtr: number) => void;
 
-/** The split D3D9 call stream's side of the WBUF queue (modules/d3d9/split.ts). */
+/** The split engine's call stream side of the WBUF queue (render/split/stream.ts). */
 export interface WbufSplitClient {
     armed(): boolean;
     /** Bracket the front's own drain of the guest ring: calls it makes are not recorded. */

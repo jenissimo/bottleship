@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import { SplitDecoder, SplitEncoder, SPLIT_MAX_TYPED_BYTES, type SplitRefTable } from '../../src/worker/backends/webgpu/d3d9/split-codec';
+import { SplitDecoder, SplitEncoder, SPLIT_MAX_TYPED_BYTES, type SplitRefTable } from '../../src/worker/render/split/codec';
 
 const noRefs: SplitRefTable = { idOf: () => undefined, twinOf: () => undefined };
 
