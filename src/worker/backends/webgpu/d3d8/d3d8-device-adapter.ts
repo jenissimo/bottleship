@@ -163,6 +163,8 @@ import {
 import { declToSyntheticFvf, DeclStreamCopy } from './decl-to-ffp';
 import { isValidAddress } from '../../../core/memory/address-guard';
 import { collectExtraStreamBindings, declStreamMask, type StreamVertexBinding } from '../shared/vertex-streams';
+import type { SplitDevice, SplitRole, SplitTextureFetch } from '../../../render/split/types';
+import type { RemoteGpuLifecycle } from '../../../render/split/remote-state';
 
 // D3D transform types
 const D3DTS_VIEW       = 2;
@@ -307,8 +309,21 @@ export function createD3D8DefaultTextureStates(): Int32Array {
     return states;
 }
 
-export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
+export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, SplitDevice {
     readonly suppressGdiOverlay = true;
+
+    /** Split rendering (render/split/types.ts). 'both' is the single device; 'front' answers
+     *  the guest without GPU work; 'render' is its twin, replaying the front's calls. */
+    role: SplitRole = "both";
+    renderTwin: D3D8DeviceAdapter | null = null;
+    /** On a twin replaying a call: the front's answer, adopted where it is guest-owned. */
+    splitFrontResult: unknown = undefined;
+    splitFramesRemote = false;
+    splitPresentGate: (() => Promise<void>) | null = null;
+    splitFetchTexture: SplitTextureFetch | null = null;
+    /** On a remote front: the render worker's GPUDevice, whose loss is this device's loss. */
+    private splitLossSource: RemoteGpuLifecycle | null = null;
+    private unregisterGpuObserver: (() => void) | null = null;
 
     /** D3DPRESENT_PARAMETERS.Windowed, from CreateDevice and every Reset. */
     private deviceIsWindowed = true;
@@ -451,14 +466,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         if (backend) {
             this.programmable = new D3D8ProgrammableRenderer(backend);
         }
-        // The two buffer maps are the only device-derived state this adapter owns directly;
-        // both are refilled from guest memory by uploadVb/uploadIb on the next draw.
-        registerGpuDeviceObserver("d3d8-adapter", {
-            onDeviceLost: () => {
-                this.vbGpuBuffers.clear();
-                this.ibGpuBuffers.clear();
-                this.programmable?.onDeviceLost();
-            },
+        this.unregisterGpuObserver = registerGpuDeviceObserver("d3d8-adapter", {
+            onDeviceLost: () => this.dropDeviceDerivedState(),
         });
         // A D3D8 texture's surface state is NOT a ddraw COM object, so the COM walk never sees
         // it — this device's own texture map and its render target are the only route to them.
@@ -466,6 +475,54 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     }
 
     private static nextSourceId = 0;
+
+    /** The two buffer maps are the only device-derived state this adapter owns directly;
+     *  both are refilled from guest memory by uploadVb/uploadIb on the next draw. */
+    private dropDeviceDerivedState(): void {
+        this.vbGpuBuffers.clear();
+        this.ibGpuBuffers.clear();
+        this.programmable?.onDeviceLost();
+    }
+
+    /** A split front whose twin renders on the render worker's GPUDevice: that device's loss
+     *  is this device's loss. */
+    adoptSplitLossSource(source: RemoteGpuLifecycle): void {
+        this.unregisterGpuObserver?.();
+        this.splitLossSource = source;
+        this.unregisterGpuObserver = source.subscribe({ onDeviceLost: () => this.dropDeviceDerivedState() });
+    }
+
+    getSplitLossSource(): RemoteGpuLifecycle | null {
+        return this.splitLossSource;
+    }
+
+    /** Guest heap belongs to the front: the render twin takes the address the front's call
+     *  returned (a bare pointer, or the `ptr` of a result object) and allocates nothing. */
+    private guestAlloc(bytes: number): number {
+        if (this.role === "render") {
+            const r = this.splitFrontResult;
+            const ptr = typeof r === "number" ? r : (r as { ptr?: unknown } | null | undefined)?.ptr;
+            if (typeof ptr !== "number" || ptr <= 0) throw new Error("d3d8 split twin: no front allocation to adopt");
+            return ptr;
+        }
+        return System.getInstance().process!.memory.alloc(bytes);
+    }
+
+    private guestFree(ptr: number): void {
+        if (this.role === "render") return;
+        System.getInstance().process?.memory.free(ptr);
+    }
+
+    /** The level-0 bytes of a texture in its guest layout, copied (what a split front adopts
+     *  after a twin-side readback). */
+    copyTextureShadow(texPtr: number): Uint8Array | null {
+        const surface = this.texSurfaces.get(texPtr >>> 0);
+        if (!surface?.surfacePtr) return null;
+        const bytes = surfaceStorageBytes(surface);
+        const mem = this.getMemoryView();
+        if (bytes <= 0 || surface.surfacePtr + bytes > mem.length) return null;
+        return mem.slice(surface.surfacePtr, surface.surfacePtr + bytes);
+    }
 
     private *ownedSurfaces(): Iterable<{ state: DirectDrawSurfaceState }> {
         yield { state: this.renderTarget };
@@ -3392,6 +3449,18 @@ export interface SurfaceReadbackTarget {
     pitch: number;
     format: FormatInfo;
     opaque: boolean;
+}
+
+/** Bytes of a surface's guest storage: the D3D layout of a texture level (whole blocks for
+ *  a compressed one), pitch × height for a render surface. */
+function surfaceStorageBytes(surface: DirectDrawSurfaceState): number {
+    if (surface.surfaceType === "bitmap_texture") {
+        const bmp = surface as BitmapTextureSurface;
+        const layout = getD3DTextureLayout(bmp.d3dFormat ?? bmp.dxtFormat ?? 22, bmp.width, bmp.height);
+        return (bmp.pitch || layout.pitch) * (layout.compressed ? layout.rows : bmp.height);
+    }
+    const bpp = Math.max(1, surface.format.bpp >> 3);
+    return Math.max(surface.pitch, surface.width * bpp) * surface.height;
 }
 
 function ownReadbackTarget(surface: RenderSurface, region: TextureRegion): SurfaceReadbackTarget {
