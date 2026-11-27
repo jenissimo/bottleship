@@ -35,7 +35,8 @@ export async function compileAbi11Pe(request: PeAotCompileRequest,
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         return await new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
-            timer = setTimeout(() => reject(new PeAotCompileTimeoutError(COLD_COMPILE_BUDGET_MS)), COLD_COMPILE_BUDGET_MS);
+            const budget = (globalThis as { __wwtPeAotBudgetMs?: number }).__wwtPeAotBudgetMs ?? COLD_COMPILE_BUDGET_MS;
+            timer = setTimeout(() => reject(new PeAotCompileTimeoutError(budget)), budget);
             worker.onmessage = (event: MessageEvent<PeAotCompileMessage>) => {
                 const message = event.data;
                 switch (message.type) {

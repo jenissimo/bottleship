@@ -72,8 +72,11 @@ export class BottleShipMachine implements WwtMachine {
     private readonly words;
     private readonly allocatedL2 = new Map<number, number>();
     private readonly entriesByPage = new Map<number, Set<number>>();
+    // Direct-JMP entries that take their target's slot, keyed by the target's page.
+    private readonly aliasesByTargetPage = new Map<number, Set<number>>();
+    private aliasDepth = 0;
     private readonly recycledCpus: number[] = [];
-    readonly translationStats = { compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0 };
+    readonly translationStats = { compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0 };
     private cursor: number;
     private guestMmio = false;
     private kernelRun!: WasmFn;
@@ -212,6 +215,7 @@ export class BottleShipMachine implements WwtMachine {
         for (const page of module.entryPages) {
             this.setL1(page, this.zeroL2);
             this.entriesByPage.delete(page);
+            this.dropAliasesTargeting(page);
         }
         for (let slot = module.firstSlot; slot < module.firstSlot + module.slotCount; slot++) {
             this.table.set(slot, null);
@@ -234,6 +238,7 @@ export class BottleShipMachine implements WwtMachine {
         first = Math.max(0, first - Math.max(1, reach));
         end = Math.min(PAGE_COUNT, end + reach);
         for (let page = first; page < end; page++) {
+            if (this.dropAliasesTargeting(page)) invalidated = true;
             if (this.l1At(page) !== this.zeroL2) {
                 this.setL1(page, this.zeroL2);
                 invalidated = true;
@@ -330,10 +335,59 @@ export class BottleShipMachine implements WwtMachine {
         this.table.set(slot, wrapped.exports.enter as WasmFn);
     }
 
+    private dropAliasesTargeting(page: number): boolean {
+        const aliases = this.aliasesByTargetPage.get(page);
+        if (!aliases) return false;
+        this.aliasesByTargetPage.delete(page);
+        for (const pc of aliases) {
+            const l2 = this.l1At(pc >>> 12);
+            if (l2 !== this.zeroL2) this.words[l2 / 4 + (pc & (PAGE - 1))] = 0;
+            this.entriesByPage.get(pc >>> 12)?.delete(pc);
+        }
+        return true;
+    }
+
+    /**
+     * A miss on a direct JMP reuses its target's translation. Translated, the JMP is an
+     * exit from its own region whenever the target lies outside it, and an exit returns the
+     * target to the caller, which then unwinds every frame to the dispatcher. HLE export
+     * bodies redirected to inline stubs are exactly that shape, on the hottest calls.
+     */
+    private aliasJump(cpu: number, address: number): number {
+        if (!this.wallClock || this.aliasDepth >= 4 || (address & (PAGE - 1)) > PAGE - 5) return 0;
+        const b = this.bytes;
+        let target: number;
+        if (b[address] === 0xe9) {
+            target = (address + 5 + (b[address + 1] | (b[address + 2] << 8) | (b[address + 3] << 16) | (b[address + 4] << 24))) >>> 0;
+        } else if (b[address] === 0xeb) {
+            target = (address + 2 + ((b[address + 1] << 24) >> 24)) >>> 0;
+        } else {
+            return 0;
+        }
+        if (target === address || target < this.abi.null_limit || target >= this.guestLimit ||
+            (this.canExecute && !this.canExecute(target))) return 0;
+        let slot = this.lookup(target);
+        if (!slot) {
+            this.aliasDepth++;
+            try { slot = this.translateAt(cpu, target); } finally { this.aliasDepth--; }
+        }
+        if (slot <= 1) return 0;
+        this.installEntry(address, slot);
+        let aliases = this.aliasesByTargetPage.get(target >>> 12);
+        if (!aliases) this.aliasesByTargetPage.set(target >>> 12, aliases = new Set());
+        aliases.add(address);
+        this.translationStats.jumpAliases++;
+        return slot;
+    }
+
     private translateAt(cpu: number, address: number): number {
         if (address >= this.guestLimit || (this.canExecute && !this.canExecute(address))) {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ACCESS_VIOLATION_EXECUTE, address, address);
             return 1;
+        }
+        if (!(globalThis as { __wwtNoJumpAlias?: boolean }).__wwtNoJumpAlias) {
+            const alias = this.aliasJump(cpu, address);
+            if (alias) return alias;
         }
         let end = Math.min(address + this.regionWindow, this.codeEnd?.(address) ?? this.guestLimit, this.guestLimit);
         let known: number[] = [];

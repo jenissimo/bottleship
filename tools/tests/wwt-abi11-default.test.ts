@@ -3,6 +3,8 @@ import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { resolveWwtMode } from "../../src/worker/wwt/mode";
 import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/translator";
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 
 const GUEST_LIMIT = 4 << 20;
 const PARK = 0x20000;
@@ -358,5 +360,117 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         } finally {
             machine.dispose();
         }
+    });
+
+    // call [IAT] -> export body `jmp rel32` -> distant stub `mov eax,id; mov edx,0xb077; out dx,eax; ret 4`.
+    // With `timer`, every HLE call advances the WWT clock 1 ms and the timer wheel shortens
+    // each slice to `sliceMs`; `budget` is what serving the due timers in place answers.
+    async function runHleCalls(flags: { __wwtNoInlineReturn?: boolean; __wwtNoJumpAlias?: boolean; __wwtNoInbandTimers?: boolean },
+        timer?: { sliceMs: number; budget: number }) {
+        const { machine } = await fastMachine();
+        const g = globalThis as typeof flags;
+        Object.assign(g, flags);
+        try {
+            const cpuStateBase = machine.nativeAlloc(4096, 4096);
+            const asset = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();
+            const hypercall = await installWwtHypercall(machine, GUEST_LIMIT, cpuStateBase,
+                { hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm") });
+            const core = new WwtCpu(machine, GUEST_LIMIT, hypercall, cpuStateBase);
+            const view = new DataView(machine.memory.buffer);
+            const pc = PARK, stub = 0x80000, exported = 0x300000, iat = 0x31000;
+            core.mem8.set([0xb8, 1, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], stub);
+            core.mem8[exported] = 0xe9;
+            view.setInt32(exported + 1, stub - (exported + 5), true);
+            view.setUint32(iat, exported, true);
+            const iterations = timer ? 10 : 3;
+            const tick = new Uint32Array(machine.memory.buffer, machine.tickAddr, 1);
+            Atomics.store(tick, 0, 1000);
+            let polls = 0;
+            if (timer) {
+                core.setTimerSliceMs(timer.sliceMs);
+                core.onTimerDeadline = () => { polls++; return timer.budget; };
+            }
+            core.mem8.set([
+                0xb9, iterations, 0, 0, 0,          // mov ecx, iterations
+                0x31, 0xdb,                         // xor ebx, ebx
+                0x51,                               // L: push ecx
+                0x6a, 21,                           // push 21
+                0xff, 0x15, 0, 0x10, 0x03, 0,       // call [iat]
+                0x59,                               // pop ecx
+                0x01, 0xc3,                         // add ebx, eax
+                0x49,                               // dec ecx
+                0x75, 0xf1,                         // jnz L
+                0x89, 0xd8,                         // mov eax, ebx
+                0xba, 0x34, 0x12, 0, 0,             // mov edx, 0x1234
+                0xef,                               // out dx, eax
+                0xf4,
+            ], pc);
+            const doubled: number[] = [];
+            core.io.register_write(0xb077, null, undefined, undefined, () => {
+                const arg = view.getUint32((core.reg32[4] >>> 0) + 4, true);
+                doubled.push(arg);
+                core.reg32[0] = arg * 2;
+                if (timer) Atomics.add(tick, 0, 1);
+            });
+            const reported: number[] = [];
+            core.io.register_write(0x1234, null, undefined, undefined, value => {
+                reported.push(value);
+                core.requestYield();
+            });
+            core.instruction_pointer[0] = pc;
+            core.reg32[4] = STACK;
+            let slices = 0;
+            while (!reported.length && slices < 64) {
+                core.main_loop();
+                slices++;
+            }
+            return { core, machine, doubled, reported, slices, polls, esp: core.reg32[4] >>> 0,
+                stubTail: machine.lookup(stub + 11), continuation: machine.lookup(pc + 16) };
+        } finally {
+            delete g.__wwtNoInlineReturn;
+            delete g.__wwtNoJumpAlias;
+            delete g.__wwtNoInbandTimers;
+            machine.dispose();
+        }
+    }
+
+    test("an HLE stub reached through a JMP export returns into its translated caller", async () => {
+        const inline = await runHleCalls({});
+        expect(inline.doubled).toEqual([21, 21, 21]);
+        expect(inline.reported).toEqual([126]);
+        expect(inline.esp).toBe(STACK);
+        const stats = inline.core.getTranslationStats();
+        expect(stats.contract).toMatchObject({ thunks: 4, inlineReturns: 3, unwinds: 1 });
+        expect(stats.jumpAliases).toBe(1);
+        // The caller continued inside its own translation: neither the stub's RET nor the
+        // instruction after the CALL was ever an entry of its own.
+        expect(inline.stubTail).toBe(0);
+        expect(inline.continuation).toBe(0);
+
+        const unwound = await runHleCalls({ __wwtNoInlineReturn: true, __wwtNoJumpAlias: true });
+        expect(unwound.reported).toEqual([126]);
+        expect(unwound.esp).toBe(STACK);
+        expect(unwound.core.getTranslationStats().contract).toMatchObject({ thunks: 4, inlineReturns: 0, unwinds: 4 });
+        expect(unwound.continuation).not.toBe(0);
+    });
+
+    test("a slice shortened for host timers continues in place unless a timer leaves boundary work", async () => {
+        const extended = await runHleCalls({}, { sliceMs: 2, budget: 2 });
+        expect(extended.reported).toEqual([420]);
+        expect(extended.slices).toBe(1);
+        expect(extended.polls).toBeGreaterThanOrEqual(4);
+        expect(extended.core.getTranslationStats().contract)
+            .toMatchObject({ thunkYields: 1, preemptYields: 0, timerExtensions: extended.polls });
+
+        const unwound = await runHleCalls({ __wwtNoInbandTimers: true }, { sliceMs: 2, budget: 2 });
+        expect(unwound.reported).toEqual([420]);
+        expect(unwound.slices).toBeGreaterThan(3);
+        expect(unwound.polls).toBe(0);
+
+        const woken = await runHleCalls({}, { sliceMs: 2, budget: -1 });
+        expect(woken.reported).toEqual([420]);
+        expect(woken.slices).toBeGreaterThan(3);
+        expect(woken.polls).toBeGreaterThan(0);
+        expect(woken.core.getTranslationStats().contract.timerExtensions).toBe(0);
     });
 });

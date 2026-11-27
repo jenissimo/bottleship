@@ -3342,6 +3342,13 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
           const capTimers = !urgentExit && !(globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap;
           if (v86 instanceof WwtEmulator && v86.cpu.wallClockQuantumMs !== undefined) {
             v86.cpu.setTimerSliceMs(capTimers ? system.scheduler.timerSliceBudgetMs() : 0);
+            v86.cpu.timerFiredByKind ??= () => system.scheduler.timerWheel.firedByKind;
+            v86.cpu.onTimerDeadline ??= () => {
+              const scheduler = system.scheduler;
+              scheduler.timerWheel.poll(TimeService.getInstance().nowMs());
+              if (scheduler.hasRunnableThread()) return -1;
+              return (globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap ? 0 : scheduler.timerSliceBudgetMs();
+            };
           } else if (capTimers) {
             preemptionManager.capSliceForTimerDeadline(system.scheduler.timerSliceBudgetInsns());
           }

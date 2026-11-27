@@ -170,6 +170,21 @@ export class WwtCpu {
     private readonly recentMisses = new Uint32Array(12);
     private missCursor = 0;
     private readonly retirePortIo = () => this.retireEmulatedInstruction(this.cpu);
+    // Executing the stub's RET in the host hands the translated caller its own return
+    // address, so it continues inline instead of unwinding every frame to the dispatcher.
+    private inlineReturn = true;
+    private readonly contract = { thunks: 0, integerThunks: 0, inlineReturns: 0, unwinds: 0, thunkYields: 0, preemptYields: 0,
+        missAfterCall: 0, missOther: 0, missRepeat: 0, missSinceResume: 0, timerExtensions: 0 };
+    private readonly missedOnce = new Set<number>();
+    private resumedSlice = false;
+    private readonly yieldCauses = { slices: 0, timerCappedSlices: 0, requested: 0 };
+    timerFiredByKind?: () => readonly number[];
+    /** Serves due timers without ending the slice. Returns the next timer's budget in ms, 0 for
+     *  none, or -1 when they left work that only a slice boundary can do (a thread to run). */
+    onTimerDeadline?: () => number;
+    private sliceStart = 0;
+    private sliceCapped = false;
+    private inbandTimers = true;
 
     constructor(
         private readonly machine: WwtMachine,
@@ -255,6 +270,7 @@ export class WwtCpu {
             machine.onMiss = (cpu, address) => {
                 this.recentMisses[this.missCursor++ % this.recentMisses.length] = address;
                 this.profileRecorder?.miss(address);
+                this.classifyMiss(address >>> 0);
                 return translateMiss(cpu, address);
             };
         }
@@ -446,9 +462,13 @@ export class WwtCpu {
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
     }
 
-    getTranslationStats() { return { ...this.machine.translationStats, peAotCache: peAotCacheStats() }; }
+    getTranslationStats() {
+        return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
+            yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() } };
+    }
 
     requestYield(): void {
+        if (this.running && !this.yieldRequested) this.yieldCauses.requested++;
         this.yieldRequested = true;
     }
 
@@ -459,6 +479,10 @@ export class WwtCpu {
     main_loop(): number {
         if (this.running || this.in_hlt[0] || this.cycleBudget[0] === 0) return 0;
         this.yieldRequested = false;
+        // Diagnostic switches back to the unwinding contract, for same-build A/B.
+        const flags = globalThis as { __wwtNoInlineReturn?: boolean; __wwtNoInbandTimers?: boolean };
+        this.inlineReturn = !flags.__wwtNoInlineReturn;
+        this.inbandTimers = !flags.__wwtNoInbandTimers;
         const clock = this.machine.wallClock;
         if (clock) {
             clock.setRunning(true);
@@ -466,6 +490,10 @@ export class WwtCpu {
             const deadline = clock.arm(duration);
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
+            this.sliceStart = deadline - Math.ceil(duration);
+            this.sliceCapped = duration < WWT_WALL_QUANTUM_MS;
+            if (this.sliceCapped) this.yieldCauses.timerCappedSlices++;
+            this.yieldCauses.slices++;
         } else {
             this.sliceDeadline = performance.now() + SLICE_MS;
         }
@@ -484,6 +512,7 @@ export class WwtCpu {
             }
             this.applyHostState(this.cpu);
             const eip = this.instruction_pointer[0] >>> 0;
+            this.resumedSlice = true;
             const result = this.machine.run(this.cpu, eip);
             if (result === this.machine.stopAddress) {
                 this.publishGuestState(this.cpu, eip);
@@ -656,10 +685,39 @@ export class WwtCpu {
         return clock ? clock.now() >= this.wallDeadline : performance.now() >= this.sliceDeadline;
     }
 
+    /**
+     * True when the slice must end here. Ending it unwinds every translated frame, and the
+     * thread later re-enters at return addresses that need translations of their own; a
+     * deadline the timer wheel set only to fire host timers is served in place instead.
+     * `publish` is false where the host registers are already the current state.
+     */
+    private yieldAtDeadline(cpu: number, eip: number, publish: boolean): boolean {
+        if (!this.shouldYield()) return false;
+        const clock = this.machine.wallClock;
+        if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
+            || !this.inbandTimers) return true;
+        const now = clock.now();
+        const end = this.sliceStart + WWT_WALL_QUANTUM_MS;
+        if (now >= end) return true;
+        if (publish) this.publishGuestState(cpu, eip);
+        const ip = this.instruction_pointer[0], sp = this.reg32[4], fs = this.segment_offsets[4];
+        const budget = this.onTimerDeadline();
+        // A timer that redirected this thread or woke another needs the boundary.
+        if (budget < 0 || this.yieldRequested || ip !== this.instruction_pointer[0] || sp !== this.reg32[4]
+            || fs !== this.segment_offsets[4]) return true;
+        const next = budget > 0 ? Math.min(end, now + Math.ceil(budget)) : end;
+        this.sliceCapped = next < end;
+        this.wallDeadline = next;
+        this.setCpuWord(cpu, this.machine.abi.cpu.PREEMPT_AT, next);
+        this.contract.timerExtensions++;
+        return false;
+    }
+
     private preempt(cpu: number, eip: number): boolean {
         const A = this.machine.abi.cpu;
         if (this.machine.wallClock) {
-            if (!this.shouldYield()) return false;
+            if (!this.yieldAtDeadline(cpu, eip, true)) return false;
+            this.contract.preemptYields++;
             this.publishGuestState(cpu, eip);
             return true;
         }
@@ -679,9 +737,29 @@ export class WwtCpu {
         if (retired !== undefined) this.setCpuWord(cpu, retired, this.instruction_counter[0]);
     }
 
+    /** Diagnostic: a return address, a first-time target, or code translated before. */
+    private classifyMiss(a: number): void {
+        const m = this.mem8;
+        const afterCall = (a >= 5 && m[a - 5] === 0xe8) || (a >= 6 && m[a - 6] === 0xff && (m[a - 5] & 0x38) === 0x10)
+            || (a >= 2 && m[a - 2] === 0xff && (m[a - 1] & 0xf8) === 0xd0)
+            || (a >= 3 && m[a - 3] === 0xff && (m[a - 2] & 0xf8) === 0x50);
+        if (afterCall) this.contract.missAfterCall++; else this.contract.missOther++;
+        if (this.missedOnce.has(a)) this.contract.missRepeat++; else this.missedOnce.add(a);
+        if (this.resumedSlice) this.contract.missSinceResume++;
+    }
+
+    /** Bytes a RET at `at` pops after the return address, or -1 when `at` holds no RET. */
+    private returnPop(at: number): number {
+        if (at + 3 > this.mem8.length) return -1;
+        const opcode = this.mem8[at];
+        if (opcode === 0xc3) return 0;
+        return opcode === 0xc2 ? this.mem8[at + 1] | (this.mem8[at + 2] << 8) : -1;
+    }
+
     /** Exact OUT DX,EAX used by the BottleShip thunk stubs. Leaves that only
-     *  consume integer state can stay in the native WWT register file. */
-    private dispatchIntegerPort(cpu: number, eip: number): boolean | null {
+     *  consume integer state can stay in the native WWT register file.
+     *  Returns the next guest address, false when declined, null when not a stub. */
+    private dispatchIntegerPort(cpu: number, eip: number): number | false | null {
         if (this.mem8[eip] !== 0xef || !this.io.ports[0xb077]?.write32) return null;
         const A = this.machine.abi.cpu;
         const regs = (cpu + A.GPR) >>> 2;
@@ -701,20 +779,35 @@ export class WwtCpu {
             return dispatched;
         }
         this.words[regs] = this.reg32[0];
-        this.setCpuWord(cpu, A.EIP, eip + 1);
-        if (retired !== undefined) this.setCpuWord(cpu, retired, nextCounter);
-        return true;
+        let next = eip + 1;
+        let counter = nextCounter;
+        const pop = this.inlineReturn ? this.returnPop(next) : -1;
+        const esp = this.words[regs + 4] >>> 0;
+        if (pop >= 0 && esp + 4 <= this.mem8.length) {
+            next = this.data.getUint32(esp, true);
+            this.words[regs + 4] = esp + 4 + pop;
+            this.instruction_counter[0] = counter = (counter + 1) >>> 0;
+            this.contract.inlineReturns++;
+        }
+        this.contract.integerThunks++;
+        this.setCpuWord(cpu, A.EIP, next);
+        if (retired !== undefined) this.setCpuWord(cpu, retired, counter);
+        return next;
     }
 
     private handleFault(cpu: number, code: number, eip: number, info: number): number | undefined {
+        // Misses between a slice resuming and its first HLE call are mostly the outer frames
+        // of an unwound stack re-entering at their return addresses.
+        this.resumedSlice = false;
         const F = this.machine.abi.fault;
         const directDeclined = code === F.PORT_OUT32 && (info | 0) < 0;
         if (code === F.PORT_OUT32) code = F.PRIVILEGED_INSTRUCTION;
         const portable = directDeclined ? false
             : code === F.PRIVILEGED_INSTRUCTION ? this.dispatchIntegerPort(cpu, eip) : null;
-        if (portable) {
-            if (!this.shouldYield()) return eip + 1;
-            this.publishGuestState(cpu, eip + 1);
+        if (typeof portable === "number") {
+            if (!this.yieldAtDeadline(cpu, portable, true)) return portable;
+            this.contract.thunkYields++;
+            this.publishGuestState(cpu, portable);
             this.previous_ip[0] = eip;
             return this.machine.yieldAddress;
         }
@@ -744,8 +837,31 @@ export class WwtCpu {
         } else if (privileged) {
             this.retireEmulatedInstruction(cpu);
         }
+        if (portIo) {
+            this.contract.thunks++;
+            // A handler that completed synchronously leaves EIP on the instruction after OUT.
+            // Running that RET here is what the guest would execute next, including a parked
+            // thunk whose [ESP] now names the spin loop.
+            const after = (eip + 1) >>> 0;
+            const pop = this.inlineReturn && this.mem8[eip] === 0xef && (this.instruction_pointer[0] >>> 0) === after
+                ? this.returnPop(after) : -1;
+            const esp = this.reg32[4] >>> 0;
+            if (pop >= 0 && esp + 4 <= this.mem8.length) {
+                this.instruction_pointer[0] = this.data.getUint32(esp, true);
+                this.reg32[4] = esp + 4 + pop;
+                this.retireEmulatedInstruction(cpu);
+                this.contract.inlineReturns++;
+            } else {
+                this.contract.unwinds++;
+            }
+        }
+        const yieldNow = this.in_hlt[0] !== 0 || this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false);
         this.applyHostState(cpu);
-        return this.in_hlt[0] || this.shouldYield() ? this.machine.yieldAddress : this.instruction_pointer[0] >>> 0;
+        if (yieldNow) {
+            if (portIo) this.contract.thunkYields++;
+            return this.machine.yieldAddress;
+        }
+        return this.instruction_pointer[0] >>> 0;
     }
 
     private logGuestFault(code: number, eip: number, info: number): void {
