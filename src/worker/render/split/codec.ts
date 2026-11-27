@@ -1,5 +1,5 @@
 /**
- * Argument codec for the split D3D9 call stream (front device -> render twin).
+ * Argument codec for the split call stream (front device -> render twin), for every API profile.
  *
  * Only plain data crosses: numbers, booleans, null/undefined, strings, typed arrays (COPIED at
  * encode time — the guest may overwrite the source the moment the call returns), plain objects
@@ -20,7 +20,7 @@ const T_ARRAY = 8;
 const T_OBJECT = 9;
 const T_REF = 10;
 
-/** Larger than any single D3D9 payload (a 4096^2 RGBA level is 64 MiB); a view over guest
+/** Larger than any single recorded payload (a 4096^2 RGBA level is 64 MiB); a view over guest
  *  memory is gigabytes and must never be copied. */
 export const SPLIT_MAX_TYPED_BYTES = 64 * 1024 * 1024;
 

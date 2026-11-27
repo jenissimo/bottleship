@@ -39,7 +39,7 @@ import { getWasmGrowthStats } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
 import { preemptionManager } from "../../core/cpu/preemption-manager";
 import { compareScenes, probeScene, type SceneProbe } from "./scene";
-import type { SplitReplayStats } from "../../backends/webgpu/d3d9/split-replay";
+import type { SplitReplayStats } from "../../render/split/replay";
 
 /** Compact a category record to ms (drop zero buckets) for terse output. */
 function categoriesMs(categories: Record<string, number>): Record<string, number> {
@@ -1426,7 +1426,7 @@ export function registerPerfCommands(svc: HarnessService): void {
         // the await, and a later read counts calls the worker's answer cannot include. The flush
         // ships what the front holds, so the answer (in stream order) covers every record counted.
         split.d3d9SplitFlush();
-        const { emptyReplayStats } = await import("../../backends/webgpu/d3d9/split-replay");
+        const { emptyReplayStats } = await import("../../render/split/replay");
         const front = split.d3d9SplitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
         const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
         const stream = front && report?.replay ? { ...front, ...report.replay } : front;

@@ -1,10 +1,10 @@
 /**
- * Split D3D9: what the render worker reports back that the front answers from SYNCHRONOUSLY —
- * query results and the lifecycle of the worker's GPUDevice. GetData and TestCooperativeLevel
- * are polled by the guest, so both are tables fed by messages and never awaited.
+ * Split engine: what the render worker reports back that a front answers from SYNCHRONOUSLY —
+ * query results and the lifecycle of the worker's GPUDevice. Query results and cooperative
+ * level are polled by the guest, so both are tables fed by messages and never awaited.
  */
 
-import type { DeviceLossSource } from "../core/gpu/gpu-device-loss-contract";
+import type { DeviceLossSource } from "../../core/gpu/gpu-device-loss-contract";
 
 /** One Issue(END) generation's result, as the render worker's query manager resolved it. */
 export interface SplitQueryResult {
@@ -117,7 +117,8 @@ export class SplitQueryResultTable {
     }
 }
 
-/** What query.ts talks to on a front whose twin is in the render worker (built in split.ts). */
+/** What a profile's query module talks to on a front whose twin is in the render worker
+ *  (built in stream.ts). */
 export interface SplitQueryChannel {
     /** CreateQuery(TIMESTAMP) support, as the worker's device answers it. */
     timestampSupported(): boolean;

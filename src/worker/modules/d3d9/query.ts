@@ -48,7 +48,7 @@ import { initReturnPtr } from '../../backends/webgpu/shared/dx-com-helpers';
 import { IID_IUNKNOWN, readD3D9GuidKey } from './object-contracts';
 import type { D3D9QueryManager } from './query-manager';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
-import type { SplitQueryChannel } from '../../render/d3d9-remote-state';
+import type { SplitQueryChannel } from '../../render/split/remote-state';
 
 const D3D_OK = 0;
 const E_NOINTERFACE = 0x80004002;

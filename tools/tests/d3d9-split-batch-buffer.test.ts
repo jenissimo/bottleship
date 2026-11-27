@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { fillSplitBatchBuffer } from "../../src/worker/render/d3d9-render-client";
+import { fillSplitBatchBuffer } from "../../src/worker/render/split/render-client";
 
 const queue = (n: number, seed: number) => Uint8Array.from({ length: n }, (_, i) => (i * 7 + seed) & 0xff);
 
@@ -56,7 +56,7 @@ describe("split batch buffer", () => {
     });
 
     test("the worker returns every batch buffer, transferred", () => {
-        const src = require("node:fs").readFileSync("src/worker/render/d3d9-render-worker.ts", "utf8") as string;
+        const src = require("node:fs").readFileSync("src/worker/render/split/render-worker.ts", "utf8") as string;
         expect(src).toMatch(/type: "retired"[\s\S]{0,200}bytes: msg\.bytes,\s*\}, \[msg\.bytes\]\)/);
     });
 });

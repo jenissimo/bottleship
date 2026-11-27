@@ -970,8 +970,7 @@
     "FENCES",
     "READBACK_FENCES",
     "UNSUPPORTED",
-    "blockPointers",
-    "stream"
+    "blockPointers"
   ],
   "src/worker/modules/d3d9/state-block-shadow-window.ts": [
     "elided",
@@ -1201,24 +1200,25 @@
   "src/worker/net/relay-link.ts": [
     "clientIds"
   ],
-  "src/worker/render/d3d9-render-client.ts": [
+  "src/worker/render/split/render-client.ts": [
     "client",
     "renderWorkerFailed"
   ],
-  "src/worker/render/d3d9-render-worker.ts": [
+  "src/worker/render/split/render-worker.ts": [
     "argCounts",
     "chain",
     "gpuSnapshot",
     "handlerTable",
     "handlersByName",
-    "makeTwin",
     "pendingGpuErrors",
-    "perfSnapshot",
     "presentCanvas",
     "queryDrainScheduled",
     "renderBackend",
     "replayer",
     "unknownIds"
+  ],
+  "src/worker/render/split/stream.ts": [
+    "stream"
   ],
   "src/worker/runtime/archive/unpack-buffered.ts": [
     "initPromise"

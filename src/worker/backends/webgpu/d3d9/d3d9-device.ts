@@ -34,7 +34,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
-import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/d3d9-remote-state";
+import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
 import { copyD3D9SurfaceRectCpu, isD3D9CpuCopyDestinationFormat, writeD3D9Pixel } from "./copy-cpu";
@@ -635,7 +635,7 @@ export interface D3D9ResetParams {
 
 export interface D3D9ViewportValues { x: number; y: number; width: number; height: number; minZ: number; maxZ: number }
 
-/** True inside the split D3D9 render worker (render/d3d9-render-worker.ts). */
+/** True inside the split engine's render worker (set by modules/d3d9/split-twin-kind.ts). */
 function inRenderWorker(): boolean {
     return (globalThis as { __d3d9RenderWorker?: boolean }).__d3d9RenderWorker === true;
 }

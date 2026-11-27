@@ -20,7 +20,7 @@ import {
     D3D9QueryManager, observeQueryBatchSettled, type QueryManagerDevice, type QueryManagerQueue, type QueryCommandEncoder, type QueryPassEncoder,
 } from "../../src/worker/modules/d3d9/query-manager";
 import { SplitQueryHost } from "../../src/worker/backends/webgpu/d3d9/split-query-host";
-import { SplitQueryResultTable, type SplitQueryChannel } from "../../src/worker/render/d3d9-remote-state";
+import { SplitQueryResultTable, type SplitQueryChannel } from "../../src/worker/render/split/remote-state";
 
 const D3D_OK = 0;
 const S_FALSE = 1;
