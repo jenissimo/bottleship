@@ -331,6 +331,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** D3DPRESENT_PARAMETERS.hDeviceWindow (or the focus window): where a Present without
      *  hDestWindowOverride goes. */
     presentWindow = 0;
+    setPresentWindow(hwnd: number): void { this.presentWindow = hwnd >>> 0; }
     /** RenderActive: a fullscreen device owns the display like a DDraw flip chain. */
     get presentsExclusiveFullscreen(): boolean { return !this.deviceIsWindowed; }
 
@@ -420,6 +421,29 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     // Bound depth-stencil surface COM ptr (0 = none)
     depthStencilSurfacePtr = 0;
+    setDepthStencilSurfacePtr(ptr: number): void { this.depthStencilSurfacePtr = ptr >>> 0; }
+
+    /** BeginScene: the viewport is forced valid for the back buffer. */
+    beginScene(): void {
+        const rt = this.renderTarget;
+        this.viewport = sanitizeViewport(this.viewport, rt.width, rt.height);
+    }
+
+    /** EndScene: the frame's pixels are final here, and a title that read-Locks the finished
+     *  frame does so between this call and Present, the only kick early enough. */
+    endScene(): void {
+        this.pumpLockReadbackPrefetch("endScene");
+    }
+
+    /** SetViewport, already fit-checked against the active render target by the caller. */
+    setViewportValues(vp: Viewport): void {
+        this.viewport = vp;
+    }
+
+    /** Harness/debug toggles of the executor this device draws through. */
+    setDebugToggle(toggle: string, enabled: boolean, value?: number | string): void {
+        this.renderer.setDebugToggle(toggle, enabled, value);
+    }
 
     // Swap-chain back buffer — Present always composites THIS surface.
     renderTarget: RenderSurface;
@@ -709,6 +733,58 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     markBufferAllDirty(kind: "vb" | "ib", ptr: number, totalSize: number): void {
         this.invalidateGeometryVersion(kind, ptr);
         (kind === "vb" ? this.vbDirty : this.ibDirty).set(ptr, { start: 0, end: totalSize });
+    }
+
+    /** Guest storage of a new resource, allocated before its COM object exists. 0 = out of memory. */
+    allocateResourceStorage(bytes: number): number {
+        try {
+            return this.guestAlloc(bytes) || 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /** CreateVertexBuffer: `guestPtr` from allocateResourceStorage. */
+    registerVertexBuffer(vbPtr: number, guestPtr: number, size: number, fvf: number, usage: number, pool: number): void {
+        this.vbData.set(vbPtr, { guestPtr, size, fvf: fvf >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        // A recycled COM pointer can land on a GPU buffer big enough to be reused, whose bytes
+        // belong to the dead resource: the new buffer's first upload must be whole.
+        this.markBufferAllDirty("vb", vbPtr, size);
+    }
+
+    registerIndexBuffer(ibPtr: number, guestPtr: number, size: number, format: number, usage: number, pool: number): void {
+        this.ibData.set(ibPtr, { guestPtr, size, format: format >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        this.markBufferAllDirty("ib", ibPtr, size);
+    }
+
+    /** A binding or state-block reference that keeps a buffer alive past its public count. */
+    addBufferInternalRef(kind: "vb" | "ib", ptr: number): void {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        if (data) data.internalRefs = (data.internalRefs ?? 0) + 1;
+    }
+
+    /** False when the buffer is unknown. */
+    dropBufferInternalRef(kind: "vb" | "ib", ptr: number): boolean {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        if (!data) return false;
+        data.internalRefs = Math.max(0, (data.internalRefs ?? 0) - 1);
+        return true;
+    }
+
+    /** Known and held by no binding or state block (the public count is the module's). */
+    bufferUnreferenced(kind: "vb" | "ib", ptr: number): boolean {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        return data !== undefined && !data.internalRefs;
+    }
+
+    /** Final release: GPU allocation, bindings, guest storage, the record. */
+    destroyBuffer(kind: "vb" | "ib", ptr: number): void {
+        const store = kind === "vb" ? this.vbData : this.ibData;
+        const data = store.get(ptr);
+        if (!data) return;
+        this.releaseBuffer(kind, ptr);
+        this.guestFree(data.guestPtr);
+        store.delete(ptr);
     }
 
     /** @transient(unique renderer cache tokens can keep increasing across guest sessions) */
@@ -1099,6 +1175,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.textureHandles[stage] >>> 0;
     }
 
+    /** CreateTexture: the texture's level-0 surface. */
+    registerTexture(texPtr: number, surface: DirectDrawSurfaceState): void {
+        this.texSurfaces.set(texPtr >>> 0, surface);
+    }
+
+    /** Final texture release: unbound from every stage, forgotten. */
+    releaseTexture(texPtr: number): void {
+        const ptr = texPtr >>> 0;
+        const surface = this.texSurfaces.get(ptr);
+        if (surface) {
+            for (let i = 0; i < this.textures.length; i++) {
+                if (this.textures[i] === surface) this.textures[i] = null;
+            }
+        }
+        this.texSurfaces.delete(ptr);
+        this.invalidateTextureComPtr(ptr);
+    }
+
     /** Drop a released texture from every stage that still references it. */
     invalidateTextureComPtr(texComPtr: number): void {
         const ptr = texComPtr >>> 0;
@@ -1201,6 +1295,26 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     getPixelShaderHandle(): number {
         return this.pixelShaderHandle >>> 0;
+    }
+
+    /** CreateVertexShader from its captured declaration tokens (through D3DVSD_END) and
+     *  function tokens (null: declaration-only). */
+    createVertexShader(declTokens: Uint32Array, fnTokens: Uint32Array | null): { hr: number; handle: number } {
+        return this.shaders.createVertexShaderFromTokens(declTokens, fnTokens);
+    }
+
+    createPixelShader(fnTokens: Uint32Array): { hr: number; handle: number } {
+        return this.shaders.createPixelShaderFromTokens(fnTokens);
+    }
+
+    /** Set{Vertex,Pixel}ShaderConstant: `count` vec4 registers from `bits` (the guest's raw
+     *  dwords, so NaN payloads survive), `bits` holding at least count × 4 entries. */
+    setVertexShaderConstant(start: number, count: number, bits: Uint32Array): number {
+        return this.shaders.setVertexShaderConstantBits(start, count, bits);
+    }
+
+    setPixelShaderConstant(start: number, count: number, bits: Uint32Array): number {
+        return this.shaders.setPixelShaderConstantBits(start, count, bits);
     }
 
     /** DeleteVertexShader: registry delete + retire its cached pipelines (hygiene). */
@@ -1337,6 +1451,41 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 ok || this.startReadback(surface, region, ownReadbackTarget(surface, region), true, false));
         }
         return this.startReadback(surface, region, ownReadbackTarget(surface, region), true, false);
+    }
+
+    /** A render surface's guest storage, allocated on first need (a Lock or CopyRects of a
+     *  GPU-only target). */
+    ensureSurfaceGuestStorage(surface: RenderSurface): number {
+        if (surface.surfacePtr > 0) return surface.surfacePtr;
+        const bpp = Math.max(1, Math.floor(surface.format.bpp / 8));
+        const pitch = Math.max(surface.pitch, surface.width * bpp);
+        const ptr = this.allocateResourceStorage(pitch * surface.height);
+        if (!ptr) return 0;
+        surface.surfacePtr = ptr;
+        surface.pitch = pitch;
+        return ptr;
+    }
+
+    /** The guest wrote a render surface's CPU copy (a writable Unlock, a CopyRects into it):
+     *  that copy is now the authority the next draw or Present uploads. */
+    noteRenderSurfaceCpuWrite(surface: RenderSurface): void {
+        surface.version++;
+        surface.gpuDirty = true;
+        surface.mode = 'CPU';
+        surface.everLocked = true;
+        this.gpuWrites.noteCpuWrite(surface);
+    }
+
+    /** The guest rewrote a texture level's storage (a writable Unlock, CopyRects,
+     *  UpdateTexture): decode it for the next upload. */
+    noteTextureCpuWrite(surface: BitmapTextureSurface): void {
+        syncBitmapSurfaceFromGuest(surface, this.getMemoryView());
+    }
+
+    /** Bytes another subsystem (a video decoder) wrote straight into a texture's storage,
+     *  in its own format: uploaded as they are, no decode. */
+    markSurfaceWritten(surface: DirectDrawSurfaceState): void {
+        if (surface.surfaceType === 'bitmap_texture') surface.gpuNeedsUpload = true;
     }
 
     /** The guest read-Locked this surface: keep it on the prefetch list. */
@@ -3449,6 +3598,39 @@ export interface SurfaceReadbackTarget {
     pitch: number;
     format: FormatInfo;
     opaque: boolean;
+}
+
+/** Decode a texture level's guest bytes into its RGBA upload copy. */
+function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array): void {
+    surface.gpuNeedsUpload = true;
+    // The pixels changed (BitmapTextureSurface.contentVersion). Bumped before any early
+    // return: a caller that skips the decode still rewrote guest memory.
+    surface.contentVersion = (surface.contentVersion ?? 0) + 1;
+    if (!surface.surfacePtr) return;
+
+    // DXT/BC textures hold compressed 4×4 blocks (declared 32bpp by the surface-format
+    // fallback); the shared decoder expands them.
+    const d3dFormat = surface.d3dFormat ?? surface.dxtFormat ?? 22 /* D3DFMT_X8R8G8B8 */;
+    const layout = getD3DTextureLayout(d3dFormat, surface.width, surface.height);
+    const pitch = surface.pitch || layout.pitch;
+    const rows = layout.compressed ? layout.rows : surface.height;
+    const srcBytes = pitch * rows;
+    const start = surface.surfacePtr;
+    if (start + srcBytes > guestMem.length) return;
+    d3d8Census.texUploads++;
+    d3d8Census.texUploadBytes += srcBytes;
+
+    const pixelSize = surface.width * surface.height * 4;
+    if (surface.rgbaScratch.length !== pixelSize) surface.rgbaScratch = new Uint8Array(pixelSize);
+
+    decodeD3DTextureToRgba8(guestMem, start, surface.width, surface.height, d3dFormat, {
+        pitch,
+        out: surface.rgbaScratch,
+        surfaceFormat: surface.format,
+        // P8/A8P8 decode against the palette the draw-time bake stamped on the surface;
+        // undefined before any SetCurrentTexturePalette, re-decoded at draw time.
+        palette: surface.palette,
+    });
 }
 
 /** Bytes of a surface's guest storage: the D3D layout of a texture level (whole blocks for

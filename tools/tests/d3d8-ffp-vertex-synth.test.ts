@@ -386,12 +386,8 @@ function registerTerrainShaders(): D3D8ShaderRegistry {
         0xffffffff,
     ];
     const ps = terrainPs11();
-    const mem = new Uint8Array(4096);
-    const view = new DataView(mem.buffer);
-    decl.forEach((t, i) => view.setUint32(0x100 + i * 4, t >>> 0, true));
-    ps.forEach((t, i) => view.setUint32(0x400 + i * 4, t, true));
-    shaders.activeVsHandle = shaders.createVertexShader(0x100, 0, mem).handle;
-    shaders.activePsHandle = shaders.createPixelShader(0x400, mem).handle;
+    shaders.activeVsHandle = shaders.createVertexShaderFromTokens(Uint32Array.from(decl, (t) => t >>> 0), null).handle;
+    shaders.activePsHandle = shaders.createPixelShaderFromTokens(Uint32Array.from(ps)).handle;
     return shaders;
 }
 

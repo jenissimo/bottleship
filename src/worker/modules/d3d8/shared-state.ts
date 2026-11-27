@@ -231,6 +231,19 @@ export function resolveD3D8TextureSurface(addr: number): BitmapTextureSurface | 
     return null;
 }
 
+/** A D3D8 texture level another subsystem wrote straight into: its device uploads the new
+ *  bytes. False when no D3D8 device owns the surface. */
+export function markD3D8SurfaceWritten(surface: DirectDrawSurfaceState): boolean {
+    for (const [ptr, info] of surfaceInfo) {
+        if (info.surface !== surface) continue;
+        const device = resourceToDevice.get(ptr);
+        if (!device) continue;
+        device.markSurfaceWritten(surface);
+        return true;
+    }
+    return false;
+}
+
 export function resetD3D8SharedState(): void {
     resetDeviceCursor();
     vtables = null;

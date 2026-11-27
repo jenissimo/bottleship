@@ -217,7 +217,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             }, rt.width, rt.height);
             d3d8Census.setViewport++;
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'viewport', vp }); return D3D_OK; }
-            device.viewport = vp;
+            device.setViewportValues(vp);
             return D3D_OK;
         }, { trivial: true });
 

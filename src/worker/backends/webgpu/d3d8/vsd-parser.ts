@@ -105,6 +105,12 @@ export function declTypeSize(declType: number): number {
     }
 }
 
+/** A D3DVSD declaration's tokens through D3DVSD_END (at most `maxTokens`), copied out of
+ *  guest memory. */
+export function readVsdDeclarationTokens(mem: Uint8Array, ptr: number, maxTokens = 256): Uint32Array {
+    return readTokenStream(mem, ptr, maxTokens);
+}
+
 function readTokenStream(mem: Uint8Array, ptr: number, maxTokens = 256): Uint32Array {
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const tokens: number[] = [];

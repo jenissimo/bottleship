@@ -425,27 +425,32 @@ Quality Gate (`bun run gate`, mandatory order)
      container. D3D9 conflated them and rendered a 640x480 game into the top-left corner of a
      1557x1168 canvas. Reading the canvas is a pinned census of file+member: the present pass
      and the internal-scale resolver, nothing else)
- 21. bun tools/validate-wgsl-calls.ts            (every call to a WGSL helper we wrote passes the
+ 21. bun tools/validate-d3d8-adapter-surface.ts   (code outside backends/webgpu/d3d8/ reaches the
+     D3D8 adapter only through its methods: no field write, no mutation of a collection or
+     sub-object it owns, no `.renderer`, no upload flag set behind its device. The split engine
+     records the method boundary, so anything else is state a render twin never sees. Pinned
+     per file and rule, shrink-only; the matcher is checked against planted bypasses every run)
+ 22. bun tools/validate-wgsl-calls.ts            (every call to a WGSL helper we wrote passes the
      arity that helper declares — our shaders are template strings, invisible to the typechecker,
      and one bad call blackens a whole pass)
- 22. bun tools/validate-d3d9-arena-abi.ts        (LayoutIdx order/length matches the owned Rust
+ 23. bun tools/validate-d3d9-arena-abi.ts        (LayoutIdx order/length matches the owned Rust
      LAYOUT_TABLE and the exports and private memory of the shipped WWT arena)
- 23. bun tools/validate-d3d9-capability-contracts.ts   (the MSAA/float/volume contracts are measured
+ 24. bun tools/validate-d3d9-capability-contracts.ts   (the MSAA/float/volume contracts are measured
      from the live device, not read off globalThis, and the probe is AWAITED as an unconditional
      statement before the device is published)
- 24. bun tools/d3d9-parity/validate-caps.ts      (`bun run validate-d3d9-caps` — the name no longer
+ 25. bun tools/d3d9-parity/validate-caps.ts      (`bun run validate-d3d9-caps` — the name no longer
      predicts the path: the checked-in reference D3DCAPS9 blob AND the caps we answer with)
- 25. bun tools/validate-snapshots.ts             (every toMatchSnapshot() has a TRACKED .snap: bun
+ 26. bun tools/validate-snapshots.ts             (every toMatchSnapshot() has a TRACKED .snap: bun
      writes a missing snapshot and exits 0, so without the file the assertion asserts nothing)
- 26. bun run gate:d3d9-capture                   (differential native-D3D9 capture. `report:d3d9-capture`
+ 27. bun run gate:d3d9-capture                   (differential native-D3D9 capture. `report:d3d9-capture`
      is reporting-only and exits 0 for everything; this wrapper fails on an unreadable/invalid
      capture and on any divergence NOT recorded in tools/d3d9-capture-expected.json — the
      intentional ones of plan/dx9c-review-findings-2026-08-26.md §B2. Record a new intentional
      one with `--update-baseline`)
- 27. bun run report:d3d9-wgsl-validator          (with BS_REQUIRE_WGSL_VALIDATOR=1, so a missing
+ 28. bun run report:d3d9-wgsl-validator          (with BS_REQUIRE_WGSL_VALIDATOR=1, so a missing
      naga is an error instead of a silent skip)
- 28. bun run typecheck
- 29. bun run test                                (also with BS_REQUIRE_WGSL_VALIDATOR=1 — otherwise
+ 29. bun run typecheck
+ 30. bun run test                                (also with BS_REQUIRE_WGSL_VALIDATOR=1 — otherwise
      every describe.skipIf in wgsl-smoke.test.ts vanishes and the suite is green without it)
 
 The default CI job runs `bun run gate` on a checkout without the v86 submodule. It verifies the

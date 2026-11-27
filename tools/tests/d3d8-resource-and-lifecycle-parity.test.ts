@@ -398,8 +398,9 @@ describe("D3D8 UpdateTexture copies every mip level (§3.4)", () => {
             textureMeta.set(pDstTex, { width: 4, height: 4, levels: 2, usage: 0, pool: 0, format: D3DFMT_A8R8G8B8 });
             usedPtrs.push(pSrcTex, pDstTex);
 
-            resourceToDevice.set(pSrcTex, { texSurfaces: new Map([[pSrcTex, srcParent]]) } as unknown as D3D8DeviceAdapter);
-            resourceToDevice.set(pDstTex, { texSurfaces: new Map([[pDstTex, dstParent]]) } as unknown as D3D8DeviceAdapter);
+            const noteTextureCpuWrite = () => {};
+            resourceToDevice.set(pSrcTex, { texSurfaces: new Map([[pSrcTex, srcParent]]), noteTextureCpuWrite } as unknown as D3D8DeviceAdapter);
+            resourceToDevice.set(pDstTex, { texSurfaces: new Map([[pDstTex, dstParent]]), noteTextureCpuWrite } as unknown as D3D8DeviceAdapter);
             usedPtrs.push(pSrcTex, pDstTex);
 
             // Pre-seed the per-level COM-ptr cache so the handler's ensureTextureLevelSurface

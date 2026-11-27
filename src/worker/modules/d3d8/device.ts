@@ -7,7 +7,7 @@ import { Logger, LogCategory, LogLevel } from '../../core/logger';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
-import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
+
 import { devices, deviceBoundDepthStencil, addComRef, isComObjectLive, deviceRenderTargetOverride, surfaceInfo } from './shared-state';
 import { ensureBackBufferSurface } from './device-lifecycle';
 import type { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
@@ -59,17 +59,14 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
     exports['IDirect3DDevice8_BeginScene'] = (_ctx, _mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
-        const rt = device.renderTarget;
-        device.viewport = sanitizeViewport(device.viewport, rt.width, rt.height);
+        device.beginScene();
         return D3D_OK;
     };
 
     exports['IDirect3DDevice8_EndScene'] = (_ctx, _mem, args) => {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
-        // The frame's pixels are final here, and a title that read-Locks the finished
-        // frame does so between this call and Present — the only kick early enough.
-        device.pumpLockReadbackPrefetch("endScene");
+        device.endScene();
         return D3D_OK;
     };
 
@@ -262,7 +259,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
         let bound = device.depthStencilSurfacePtr || deviceBoundDepthStencil.get(args[0]) || 0;
         if (bound !== 0 && !isComObjectLive(bound)) {
-            device.depthStencilSurfacePtr = 0;
+            device.setDepthStencilSurfacePtr(0);
             deviceBoundDepthStencil.delete(args[0]);
             bound = 0;
         }
