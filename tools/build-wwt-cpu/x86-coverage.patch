@@ -1,0 +1,554 @@
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+index 27e9d4e..380f19d 100644
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -199,6 +199,8 @@ pub mod fault {
+     pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
+     pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+     pub const INTEGER_OVERFLOW: u32 = 0xC000_0095;
++    /// `bound` with an index outside the bounds (#BR).
++    pub const ARRAY_BOUNDS_EXCEEDED: u32 = 0xC000_008C;
+     pub const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+     pub const PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
+     pub const BREAKPOINT: u32 = 0x8000_0003;
+@@ -436,6 +438,7 @@ pub fn abi_json() -> String {
+         ("ACCESS_VIOLATION", fault::ACCESS_VIOLATION),
+         ("INTEGER_DIVIDE_BY_ZERO", fault::INTEGER_DIVIDE_BY_ZERO),
+         ("INTEGER_OVERFLOW", fault::INTEGER_OVERFLOW),
++        ("ARRAY_BOUNDS_EXCEEDED", fault::ARRAY_BOUNDS_EXCEEDED),
+         ("ILLEGAL_INSTRUCTION", fault::ILLEGAL_INSTRUCTION),
+         ("PRIVILEGED_INSTRUCTION", fault::PRIVILEGED_INSTRUCTION),
+         ("BREAKPOINT", fault::BREAKPOINT),
+diff --git a/crates/wwt/src/fpu_helpers.rs b/crates/wwt/src/fpu_helpers.rs
+index 96178ba..2cd7cb0 100644
+--- a/crates/wwt/src/fpu_helpers.rs
++++ b/crates/wwt/src/fpu_helpers.rs
+@@ -10,6 +10,8 @@ pub fn gen(h: Helper, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+     match h {
+         Helper::F64ToF80Lo | Helper::F64ToF80Hi => f64_to_f80(h == Helper::F64ToF80Lo, out, locals),
+         Helper::F80ToF64 => f80_to_f64(out, locals),
++        Helper::BcdToBin => bcd_to_bin(out, locals),
++        Helper::BinToBcd => bin_to_bcd(out, locals),
+         _ => unreachable!("not an FPU helper"),
+     }
+ }
+@@ -198,3 +200,62 @@ fn f80_to_f64(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+         W::Select,
+     ]);
+ }
++
++/// param 0: packed digits (i64). Locals: 1 value (i64), 2 shift (i64).
++fn bcd_to_bin(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
++    locals.extend([ValType::I64, ValType::I64]);
++    out.extend([
++        W::I64Const(60),
++        W::LocalSet(2),
++        W::Loop(BlockType::Empty),
++        // value = value * 10 + digit, most significant digit first.
++        W::LocalGet(1),
++        W::I64Const(10),
++        W::I64Mul,
++        W::LocalGet(0),
++        W::LocalGet(2),
++        W::I64ShrU,
++        W::I64Const(15),
++        W::I64And,
++        W::I64Add,
++        W::LocalSet(1),
++        W::LocalGet(2),
++        W::I64Const(4),
++        W::I64Sub,
++        W::LocalTee(2),
++        W::I64Const(0),
++        W::I64GeS,
++        W::BrIf(0),
++        W::End,
++        W::LocalGet(1),
++    ]);
++}
++
++/// param 0: value (i64). Locals: 1 digits (i64), 2 shift (i64).
++fn bin_to_bcd(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
++    locals.extend([ValType::I64, ValType::I64]);
++    out.extend([
++        W::Loop(BlockType::Empty),
++        W::LocalGet(1),
++        W::LocalGet(0),
++        W::I64Const(10),
++        W::I64RemU,
++        W::LocalGet(2),
++        W::I64Shl,
++        W::I64Or,
++        W::LocalSet(1),
++        W::LocalGet(0),
++        W::I64Const(10),
++        W::I64DivU,
++        W::LocalSet(0),
++        W::LocalGet(2),
++        W::I64Const(4),
++        W::I64Add,
++        W::LocalTee(2),
++        W::I64Const(64),
++        W::I64LtU,
++        W::BrIf(0),
++        W::End,
++        W::LocalGet(1),
++    ]);
++}
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 3d07741..da194d0 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -513,6 +513,11 @@ pub enum Helper {
+     /// (previous) -> the time stamp counter: the host's millisecond tick at
+     /// a nominal 3 GHz, and always past the previous value.
+     Tsc,
++    /// (16 packed-BCD digits) -> their value; a nibble above 9 counts at
++    /// its own weight.
++    BcdToBin,
++    /// (value) -> its 16 low decimal digits, packed BCD.
++    BinToBcd,
+ }
+ 
+ impl Helper {
+@@ -529,6 +534,7 @@ impl Helper {
+             EvalCond64 => (&[I32, I32, I64, I64, I64, I64], I32),
+             DivU128 => (&[I64, I64, I64], I64),
+             Tsc => (&[I64], I64),
++            BcdToBin | BinToBcd => (&[I64], I64),
+         }
+     }
+ }
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index fa437e7..15024d6 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -51,6 +51,7 @@ pub fn only_faults(i: &Instruction) -> bool {
+ }
+ 
+ mod fpu;
++mod legacy;
+ mod simd;
+ 
+ #[derive(Debug, Clone)]
+@@ -1537,8 +1538,7 @@ impl<'a> Lifter<'a> {
+                 let size = i.immediate16() as u32;
+                 let level = i.immediate8_2nd() as u32 & 31;
+                 if level != 0 {
+-                    self.unsupported(i, "enter with nesting level");
+-                    return false;
++                    return self.lift_legacy(i);
+                 }
+                 let ebp = self.copy(EBP);
+                 self.push_val(ebp, self.word());
+@@ -1710,6 +1710,9 @@ impl<'a> Lifter<'a> {
+                 });
+                 return false;
+             }
++            M::Daa | M::Das | M::Aaa | M::Aas | M::Aam | M::Aad | M::Salc | M::Arpl | M::Bound => {
++                return self.lift_legacy(i);
++            }
+             _ => {
+                 if simd::is_simd(i) {
+                     return self.lift_simd(i);
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 456b01d..f803126 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -328,7 +328,8 @@ impl<'a> Lifter<'a> {
+             }};
+         }
+         match m {
+-            M::Wait | M::Fnop => {}
++            // The 8087/287 mode controls execute as fnop on the 387 and later.
++            M::Wait | M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
+             M::Fninit => {
+                 self.emit_to(FPU_CW, Op::Const(0x37f));
+                 self.emit_to(FPU_SW, Op::Const(0));
+@@ -388,13 +389,13 @@ impl<'a> Lifter<'a> {
+                 let v = self.f64c(c);
+                 self.fpush(v);
+             }
+-            M::Fst | M::Fstp | M::Fist | M::Fistp | M::Fisttp => {
++            M::Fst | M::Fstp | M::Fstpnce | M::Fist | M::Fistp | M::Fisttp => {
+                 let v = self.st(0);
+                 match i.op0_kind() {
+                     OpKind::Register => {
+                         let d = sti(i.op0_register());
+                         self.set_st(d, v);
+-                        if d != 0 || m == M::Fstp {
++                        if d != 0 || m != M::Fst {
+                             // fst st(i) marks the target valid.
+                             let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
+                             let t = self.bini(BinOp::I32Add, FPU_TOP, d);
+@@ -412,7 +413,7 @@ impl<'a> Lifter<'a> {
+                     }
+                     _ => bail!(),
+                 }
+-                if matches!(m, M::Fstp | M::Fistp | M::Fisttp) {
++                if matches!(m, M::Fstp | M::Fstpnce | M::Fistp | M::Fisttp) {
+                     self.fpop();
+                 }
+             }
+@@ -599,7 +600,7 @@ impl<'a> Lifter<'a> {
+                 let x = self.bin(BinOp::I32Or, x, s);
+                 self.set_cc(x, C0 | C1 | C2 | C3);
+             }
+-            M::Ffree => {
++            M::Ffree | M::Ffreep => {
+                 let j = sti(i.op0_register());
+                 let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
+                 let t = self.bini(BinOp::I32Add, FPU_TOP, j);
+@@ -609,6 +610,9 @@ impl<'a> Lifter<'a> {
+                 let inv = self.bini(BinOp::I32Xor, bit, 0xff);
+                 let n = self.bin(BinOp::I32And, tag, inv);
+                 self.store_native(n, 1, cpu::FPU_TAG);
++                if m == M::Ffreep {
++                    self.fpop();
++                }
+             }
+             M::Fincstp | M::Fdecstp => {
+                 let t = if m == M::Fincstp {
+@@ -745,6 +749,21 @@ impl<'a> Lifter<'a> {
+                 self.set_st(0, ef);
+                 self.fpush(sig);
+             }
++            M::Fbld => {
++                let (a, sp) = self.ea(i);
++                let lo = self.emit(Ty::I64, Op::Load { addr: a, mem: self.mem(8, sp) });
++                let a8 = self.addr_add(a, 8);
++                let hi = self.load(a8, 2, sp);
++                let v = self.bcd_value(lo, hi);
++                let f = self.un(UnOp::F64ConvertI64S, v);
++                self.fpush(f);
++            }
++            M::Fbstp => {
++                let v = self.st(0);
++                let parts = self.bcd_parts(v);
++                self.store_bcd(i, parts);
++                self.fpop();
++            }
+             M::Fnstenv | M::Fldenv | M::Fnsave | M::Frstor => {
+                 self.lift_fpu_env(i);
+             }
+@@ -754,6 +773,63 @@ impl<'a> Lifter<'a> {
+         true
+     }
+ 
++    /// The value of an 80-bit packed-BCD integer. As in BottleShip's v86,
++    /// each nibble weighs its decimal place (so a digit above 9 loads as
++    /// that weight) and a negative zero loads as zero.
++    fn bcd_value(&mut self, lo: V, hi: V) -> V {
++        let low = self.emit(Ty::I64, Op::CallHelper(Helper::BcdToBin, vec![lo]));
++        let top = self.bini(BinOp::I32And, hi, 0xff);
++        let top = self.un(UnOp::I64ExtendI32U, top);
++        let top = self.emit(Ty::I64, Op::CallHelper(Helper::BcdToBin, vec![top]));
++        let k = self.c64(10_000_000_000_000_000);
++        let t = self.bin(BinOp::I64Mul, top, k);
++        let mag = self.bin(BinOp::I64Add, t, low);
++        let z = self.c64(0);
++        let neg = self.bin(BinOp::I64Sub, z, mag);
++        let sign = self.bini(BinOp::I32And, hi, 0x8000);
++        self.select(sign, neg, mag)
++    }
++
++    /// st(0) rounded by the control word, as (in range, negative, magnitude)
++    /// for a packed-BCD store. 18 digits stay below 10^18; NaN, infinities
++    /// and larger values are out of range. The sign is st(0)'s, so a
++    /// negative value that rounds to zero stores negative zero.
++    fn bcd_parts(&mut self, v: V) -> (V, V, V) {
++        let r = self.fround(v);
++        let abs = self.un(UnOp::F64Abs, r);
++        let lim = self.f64c(1e18);
++        let ok = self.fbin(BinOp::F64Lt, abs, lim);
++        let mag = self.un(UnOp::I64TruncSatF64S, abs);
++        let bits = self.un(UnOp::I64ReinterpretF64, v);
++        let k63 = self.c64(63);
++        let s = self.bin(BinOp::I64ShrU, bits, k63);
++        let neg = self.un(UnOp::I32WrapI64, s);
++        (ok, neg, mag)
++    }
++
++    /// fbstp's store: 18 packed digits and the sign byte, or the packed-BCD
++    /// indefinite with the invalid-operation flag when out of range.
++    fn store_bcd(&mut self, i: &Instruction, (ok, neg, mag): (V, V, V)) {
++        let (a, sp) = self.ea(i);
++        let k = self.c64(10_000_000_000_000_000);
++        let low = self.bin(BinOp::I64RemU, mag, k);
++        let low = self.emit(Ty::I64, Op::CallHelper(Helper::BinToBcd, vec![low]));
++        let top = self.bin(BinOp::I64DivU, mag, k);
++        let top = self.emit(Ty::I64, Op::CallHelper(Helper::BinToBcd, vec![top]));
++        let top = self.un(UnOp::I32WrapI64, top);
++        let sign = self.bini(BinOp::I32Shl, neg, 15);
++        let hi = self.bin(BinOp::I32Or, top, sign);
++        let ind_lo = self.c64(0xc000_0000_0000_0000);
++        let ind_hi = self.c32(0xffff);
++        let lo = self.select(ok, low, ind_lo);
++        let hi = self.select(ok, hi, ind_hi);
++        self.effect(Op::Store { addr: a, val: lo, mem: self.mem(8, sp) });
++        let a8 = self.addr_add(a, 8);
++        self.store(a8, hi, 2, sp);
++        let invalid = self.is_zero(ok);
++        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
++    }
++
+     /// fnstenv/fldenv (and the register-less parts of fnsave/frstor) using
+     /// the 32-bit protected-mode layout.
+     fn lift_fpu_env(&mut self, i: &Instruction) {
+diff --git a/crates/wwt/src/lift/legacy.rs b/crates/wwt/src/lift/legacy.rs
+new file mode 100644
+index 0000000..6762fe0
+--- /dev/null
++++ b/crates/wwt/src/lift/legacy.rs
+@@ -0,0 +1,215 @@
++//! Decimal adjustments and the remaining 8086/286 instructions that 32-bit
++//! user code can execute: `daa`, `das`, `aaa`, `aas`, `aam`, `aad`, `salc`,
++//! `arpl`, `bound` and `enter` with a nesting level. Flags follow the
++//! BottleShip v86 reference: the adjustments define CF and AF, set SF, ZF
++//! and PF from AL, and leave OF as it was.
++
++use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
++
++use super::Lifter;
++use crate::abi::{fault, flags as fl};
++use crate::ir::*;
++
++impl<'a> Lifter<'a> {
++    /// SF, ZF and PF of an 8-bit result.
++    fn szp8(&mut self, v: V) -> V {
++        let z = self.is_zero(v);
++        let zf = self.bini(BinOp::I32Shl, z, 6);
++        let sf = self.bini(BinOp::I32And, v, fl::SF);
++        let pop = self.un(UnOp::I32Popcnt, v);
++        let even = self.bini(BinOp::I32And, pop, 1);
++        let even = self.bini(BinOp::I32Xor, even, 1);
++        let pf = self.bini(BinOp::I32Shl, even, 2);
++        let t = self.bin(BinOp::I32Or, zf, sf);
++        self.bin(BinOp::I32Or, t, pf)
++    }
++
++    /// Low-nibble test shared by the decimal adjustments: AL & 15 > 9 or AF.
++    fn low_digit_carry(&mut self, al: V, e: V) -> V {
++        let lo = self.bini(BinOp::I32And, al, 15);
++        let big = self.bini(BinOp::I32GtU, lo, 9);
++        let af = self.bini(BinOp::I32ShrU, e, 4);
++        let af = self.bini(BinOp::I32And, af, 1);
++        self.bin(BinOp::I32Or, big, af)
++    }
++
++    pub(super) fn lift_legacy(&mut self, i: &Instruction) -> bool {
++        use Mnemonic as M;
++        match i.mnemonic() {
++            M::Daa | M::Das => {
++                let sub = i.mnemonic() == M::Das;
++                let al = self.read_reg(Register::AL);
++                let e = self.eflags();
++                let cf = self.bini(BinOp::I32And, e, 1);
++                let c1 = self.low_digit_carry(al, e);
++                let op = if sub { BinOp::I32Sub } else { BinOp::I32Add };
++                let adj = self.bini(op, al, 6);
++                let al1 = self.select(c1, adj, al);
++                // das: the low adjustment borrows when AL < 6.
++                let cf1 = if sub {
++                    let borrow = self.bini(BinOp::I32LtU, al, 6);
++                    let b = self.bin(BinOp::I32Or, cf, borrow);
++                    let z = self.c32(0);
++                    self.select(c1, b, z)
++                } else {
++                    self.c32(0)
++                };
++                let big = self.bini(BinOp::I32GtU, al, 0x99);
++                let c2 = self.bin(BinOp::I32Or, big, cf);
++                let adj = self.bini(op, al1, 0x60);
++                let al2 = self.select(c2, adj, al1);
++                let al2 = self.bini(BinOp::I32And, al2, 0xff);
++                self.write_reg(Register::AL, al2);
++                let cf = self.bin(BinOp::I32Or, cf1, c2);
++                let af = self.bini(BinOp::I32Shl, c1, 4);
++                let of = self.bini(BinOp::I32And, e, fl::OF);
++                let szp = self.szp8(al2);
++                let t = self.bin(BinOp::I32Or, cf, af);
++                let t = self.bin(BinOp::I32Or, t, of);
++                let t = self.bin(BinOp::I32Or, t, szp);
++                self.set_flags_explicit(t);
++            }
++            M::Aaa | M::Aas => {
++                let op = if i.mnemonic() == M::Aas { BinOp::I32Sub } else { BinOp::I32Add };
++                let al = self.read_reg(Register::AL);
++                let e = self.eflags();
++                let c = self.low_digit_carry(al, e);
++                // AX ± 6, then AH ± 1 (a carry out of AL reaches AH too).
++                let ax = self.read_reg(Register::AX);
++                let a = self.bini(op, ax, 6);
++                let a = self.bini(op, a, 0x100);
++                let ax = self.select(c, a, ax);
++                let hi = self.bini(BinOp::I32And, ax, 0xff00);
++                let lo = self.bini(BinOp::I32And, ax, 0x0f);
++                let ax = self.bin(BinOp::I32Or, hi, lo);
++                self.write_reg(Register::AX, ax);
++                let keep = self.bini(BinOp::I32And, e, !(fl::CF | fl::AF) & fl::ARITH);
++                let af = self.bini(BinOp::I32Shl, c, 4);
++                let t = self.bin(BinOp::I32Or, keep, c);
++                let t = self.bin(BinOp::I32Or, t, af);
++                self.set_flags_explicit(t);
++            }
++            M::Aam => {
++                let base = i.immediate8() as u32;
++                if base == 0 {
++                    self.terminate(Term::Fault {
++                        code: fault::INTEGER_DIVIDE_BY_ZERO,
++                        eip: self.eip,
++                    });
++                    return false;
++                }
++                let al = self.read_reg(Register::AL);
++                let q = self.bini(BinOp::I32DivU, al, base);
++                let r = self.bini(BinOp::I32RemU, al, base);
++                let hi = self.bini(BinOp::I32Shl, q, 8);
++                let ax = self.bin(BinOp::I32Or, hi, r);
++                self.write_reg(Register::AX, ax);
++                let t = self.szp8(r);
++                self.set_flags_explicit(t);
++            }
++            M::Aad => {
++                let base = i.immediate8() as u32;
++                let al = self.read_reg(Register::AL);
++                let ah = self.read_reg(Register::AH);
++                let m = self.bini(BinOp::I32Mul, ah, base);
++                let s = self.bin(BinOp::I32Add, al, m);
++                let s = self.bini(BinOp::I32And, s, 0xff);
++                self.write_reg(Register::AX, s);
++                let t = self.szp8(s);
++                self.set_flags_explicit(t);
++            }
++            M::Salc => {
++                let e = self.eflags();
++                let cf = self.bini(BinOp::I32And, e, 1);
++                let z = self.c32(0);
++                let v = self.bin(BinOp::I32Sub, z, cf);
++                self.write_reg(Register::AL, v);
++            }
++            M::Arpl => {
++                // A register destination is the low word of the register iced names.
++                let reg = (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register32());
++                let dst = match reg {
++                    Some(r) => {
++                        let full = self.read_reg(r);
++                        self.bini(BinOp::I32And, full, 0xffff)
++                    }
++                    None => {
++                        let d = self.loc(i, 0);
++                        self.read(d, 16)
++                    }
++                };
++                let src = self.read_reg(i.op1_register());
++                let drpl = self.bini(BinOp::I32And, dst, 3);
++                let srpl = self.bini(BinOp::I32And, src, 3);
++                let raise = self.bin(BinOp::I32LtU, drpl, srpl);
++                let sel = self.bini(BinOp::I32And, dst, 0xfffc);
++                let up = self.bin(BinOp::I32Or, sel, srpl);
++                let v = self.select(raise, up, dst);
++                match reg {
++                    Some(r) => {
++                        let full = self.read_reg(r);
++                        let hi = self.bini(BinOp::I32And, full, 0xffff_0000);
++                        let n = self.bin(BinOp::I32Or, hi, v);
++                        self.write_reg(r, n);
++                    }
++                    None => {
++                        let d = self.loc(i, 0);
++                        self.write(d, v, 16);
++                    }
++                }
++                let e = self.eflags();
++                let keep = self.bini(BinOp::I32And, e, !fl::ZF & fl::ARITH);
++                let zf = self.bini(BinOp::I32Shl, raise, 6);
++                let t = self.bin(BinOp::I32Or, keep, zf);
++                self.set_flags_explicit(t);
++            }
++            M::Bound => {
++                if i.op1_kind() != OpKind::Memory {
++                    self.terminate(Term::Fault {
++                        code: fault::ILLEGAL_INSTRUCTION,
++                        eip: self.eip,
++                    });
++                    return false;
++                }
++                let r = i.op0_register();
++                let w = r.size() as u32 * 8;
++                let idx = self.read_reg(r);
++                let idx = self.sext(idx, w);
++                let (a, sp) = self.ea(i);
++                let mut m = self.mem(w / 8, sp);
++                m.signed = true;
++                let lo = self.emit(Ty::I32, Op::Load { addr: a, mem: m });
++                let a2 = self.addr_add(a, w / 8);
++                let hi = self.emit(Ty::I32, Op::Load { addr: a2, mem: m });
++                let below = self.bin(BinOp::I32LtS, idx, lo);
++                let above = self.bin(BinOp::I32GtS, idx, hi);
++                let out = self.bin(BinOp::I32Or, below, above);
++                self.fault_if(out, fault::ARRAY_BOUNDS_EXCEEDED, idx);
++            }
++            M::Enter => {
++                let size = i.immediate16() as u64;
++                let level = i.immediate8_2nd() as u32 & 31;
++                let sz = if i.code() == Code::Enterw_imm16_imm8 { 2 } else { 4 };
++                let ebp = self.copy(EBP);
++                self.push_val(ebp, sz);
++                let frame = self.copy(ESP);
++                let mut bp = ebp;
++                for _ in 1..level {
++                    bp = self.aopi(BinOp::I32Sub, bp, sz as u64);
++                    let v = self.load(bp, sz, Space::Trusted);
++                    self.push_val(v, sz);
++                }
++                self.push_val(frame, sz);
++                if sz == 2 {
++                    self.write_reg(Register::BP, frame);
++                } else {
++                    self.set_gpr(EBP, frame);
++                }
++                let s = self.aopi(BinOp::I32Sub, ESP, size);
++                self.set_gpr(ESP, s);
++            }
++            _ => unreachable!("not a legacy instruction"),
++        }
++        true
++    }
++}
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 327b7a2..eb67d86 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -1053,6 +1053,31 @@ impl<'a> Lifter<'a> {
+             }
+             M::Fxsave | M::Fxsave64 => self.lift_fxsave(i, true),
+             M::Fxrstor | M::Fxrstor64 => self.lift_fxsave(i, false),
++            M::Maskmovq | M::Maskmovdqu if !self.x64() => {
++                // Stores the bytes of the first register whose mask byte (in
++                // the second) has its top bit set, at ds:[edi].
++                let regs: Vec<u32> =
++                    (0..i.op_count()).filter(|&n| i.op_kind(n) == OpKind::Register).collect();
++                let data = src!(regs[0]);
++                let mask = src!(regs[1]);
++                let n = if m == M::Maskmovq { 8 } else { 16 };
++                let mut a = self.copy(EDI);
++                let seg = i.memory_segment();
++                if seg == Register::FS || seg == Register::GS {
++                    let base = if seg == Register::FS { FS_BASE } else { GS_BASE };
++                    a = self.bin(BinOp::I32Add, a, base);
++                }
++                let mem = self.mem(n, Space::Guest);
++                let old = self.emit(Ty::V128, Op::Load { addr: a, mem });
++                let z = self.vzero();
++                let sel = self.vbin(VBin::I8x16GtS, z, mask);
++                let v = self.vblend(sel, data, old);
++                let val = if n == 8 { self.vop(VecOp::Extract(Lane::I64, 0), &[v]) } else { v };
++                self.effect(Op::Store { addr: a, val, mem });
++                if Self::uses_mmx(i) {
++                    self.mmx_touch();
++                }
++            }
+             M::Maskmovq | M::Maskmovdqu => bail!("masked stores"),
+             _ => bail!("SIMD instruction not supported"),
+         }
