@@ -27,7 +27,7 @@ import { recordGpuError } from '../../../core/gpu-error-log';
 import { registerGpuDeviceObserver } from '../../../core/gpu/gpu-device-lifecycle';
 import { registerDDrawSurfaceSource } from '../../../modules/ddraw/surface-device-loss';
 import type { RenderActive } from '../../../runtime/runtime-services';
-import { createRenderTarget } from '../shared/surface-factory';
+import { createRenderTarget, createTextureSurface } from '../shared/surface-factory';
 import { createPresentPlan, resolvePresentPlan, type PresentRegion } from '../shared/present-region';
 import { decodeD3DTextureToRgba8, getD3DTextureLayout, D3DFMT_P8, D3DFMT_A8P8 } from '../shared/texture-formats';
 import { TexturePaletteStore } from '../shared/texture-palette-store';
@@ -561,13 +561,61 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.rtOverride ?? this.renderTarget;
     }
 
+    // ── Surface identity ────────────────────────────────────────────────────────────
+    // Calls name a surface by its COM pointer, which is the same on the front and on a
+    // render twin; the objects behind it are each side's own. A number entry aliases
+    // another id: a texture's level-0 wrapper names the texture, the back-buffer wrapper
+    // names BACK_BUFFER_ID, which always resolves to the live back buffer.
+    static readonly BACK_BUFFER_ID = 0;
+    private readonly surfaces = new Map<number, DirectDrawSurfaceState | number>();
+
+    /** CreateRenderTarget / CreateDepthStencilSurface / CreateImageSurface / a texture mip
+     *  level: `guestPtr` from allocateResourceStorage, 0 for a GPU-only render target. */
+    registerSurface(surfaceId: number, desc: D3D8SurfaceDesc, guestPtr: number): DirectDrawSurfaceState {
+        const surface = desc.renderTarget
+            ? createRenderTarget(desc.width, desc.height, desc.format)
+            : createTextureSurface(desc.width, desc.height, desc.format);
+        if (guestPtr) surface.surfacePtr = guestPtr;
+        this.surfaces.set(surfaceId >>> 0, surface);
+        return surface;
+    }
+
+    /** A surface wrapper over storage another id names (a texture, BACK_BUFFER_ID). */
+    registerSurfaceAlias(surfaceId: number, targetId: number): void {
+        this.surfaces.set(surfaceId >>> 0, targetId >>> 0);
+    }
+
+    releaseSurface(surfaceId: number): void {
+        this.surfaces.delete(surfaceId >>> 0);
+    }
+
+    /** The surface an id names on this side: a registered surface, a texture's level 0, or
+     *  the live back buffer. */
+    surfaceById(surfaceId: number): DirectDrawSurfaceState | null {
+        let id = surfaceId >>> 0;
+        for (let hop = 0; hop < 2; hop++) {
+            if (id === D3D8DeviceAdapter.BACK_BUFFER_ID) return this.renderTarget;
+            const entry = this.surfaces.get(id);
+            if (entry === undefined) return this.texSurfaces.get(id) ?? null;
+            if (typeof entry !== "number") return entry;
+            id = entry;
+        }
+        return null;
+    }
+
+    private renderSurfaceById(surfaceId: number): RenderSurface | null {
+        const surface = this.surfaceById(surfaceId);
+        return surface?.surfaceType === 'render_surface' ? surface : null;
+    }
+
     /**
-     * Retarget rendering (IDirect3DDevice8::SetRenderTarget). null restores the back
-     * buffer. Pending programmable draws are flushed first so they land in the OLD
-     * target. Real D3D8 resets the viewport to cover the whole new target.
+     * Retarget rendering (IDirect3DDevice8::SetRenderTarget). BACK_BUFFER_ID (or any id
+     * naming the back buffer) restores it. Pending programmable draws are flushed first so
+     * they land in the OLD target. Real D3D8 resets the viewport to cover the whole new target.
      */
-    setRenderTargetOverride(surface: RenderSurface | null): void {
-        const next = surface ?? null;
+    setRenderTargetOverride(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        const next = surface && surface !== this.renderTarget ? surface : null;
         if (next !== this.rtOverride) {
             this.flushProgrammablePending();
             this.rtOverride = next;
@@ -1161,12 +1209,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return any ? this.texMatricesScratch : null;
     }
 
-    setTexture(stage: number, surface: DirectDrawSurfaceState | null, texComPtr = 0): void {
+    /** SetTexture by COM pointer (0 unbinds). An unknown pointer binds no surface but keeps
+     *  the handle GetTexture answers with. */
+    setTextureByPtr(stage: number, texComPtr: number): void {
         d3d8Census.setTexture++;
-        if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: texComPtr >>> 0 }); return; }
+        const ptr = texComPtr >>> 0;
+        if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: ptr }); return; }
         if (stage >= 0 && stage < 8) {
-            this.textures[stage] = surface;
-            this.textureHandles[stage] = texComPtr >>> 0;
+            this.textures[stage] = ptr === 0 ? null : (this.texSurfaces.get(ptr) ?? null);
+            this.textureHandles[stage] = ptr;
         }
     }
 
@@ -1175,9 +1226,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.textureHandles[stage] >>> 0;
     }
 
-    /** CreateTexture: the texture's level-0 surface. */
-    registerTexture(texPtr: number, surface: DirectDrawSurfaceState): void {
+    /** CreateTexture: builds the level-0 surface (a render target for D3DUSAGE_RENDERTARGET),
+     *  over `guestPtr` from allocateResourceStorage (0 for a render target). */
+    registerTexture(texPtr: number, desc: D3D8SurfaceDesc, guestPtr: number): DirectDrawSurfaceState {
+        const surface = desc.renderTarget
+            ? createRenderTarget(desc.width, desc.height, desc.format)
+            : createTextureSurface(desc.width, desc.height, desc.format);
+        if (guestPtr) surface.surfacePtr = guestPtr;
         this.texSurfaces.set(texPtr >>> 0, surface);
+        return surface;
     }
 
     /** Final texture release: unbound from every stage, forgotten. */
@@ -1216,8 +1273,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      *  ({peRed,peGreen,peBlue,peFlags}) verbatim — that byte order already matches the
      *  RGBA the shared decoder expects (peFlags = alpha for P8). A fresh array per call
      *  makes the draw-time identity check re-decode textures bound to a swapped palette. */
-    setPaletteEntries(paletteNumber: number, pEntries: number, mem: Uint8Array): void {
-        this.texturePalettes.setPaletteEntries(paletteNumber, pEntries, mem);
+    setPaletteEntries(paletteNumber: number, entries: Uint32Array): void {
+        this.texturePalettes.setPalette(paletteNumber, entries);
     }
 
     getPaletteEntries(paletteNumber: number, pEntries: number, mem: Uint8Array): boolean {
@@ -1362,25 +1419,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.presentInterval = decodeD3DPresentInterval(rawInterval);
     }
 
-    reset(pPresentationParameters: number, mem: Uint8Array): number {
-        if (!pPresentationParameters) return 0x8876086c;
+    /** Reset with the D3DPRESENT_PARAMETERS fields it reads (null: no parameters). */
+    reset(params: D3D8ResetParams | null): number {
+        if (!params) return 0x8876086c;
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const width = Math.max(1, view.getUint32(pPresentationParameters + 0, true) || 800);
-        const height = Math.max(1, view.getUint32(pPresentationParameters + 4, true) || 600);
-        // D3DPRESENT_PARAMETERS.MultiSampleType is at offset +16 (D3D8 has no MultiSampleQuality).
-        if (!this.applyPresentMultiSampleType(view.getUint32(pPresentationParameters + 16, true))) {
+        const width = Math.max(1, params.width || 800);
+        const height = Math.max(1, params.height || 600);
+        if (!this.applyPresentMultiSampleType(params.multiSampleType)) {
             return D3DERR_NOTAVAILABLE;
         }
-        // FullScreen_PresentationInterval @ +48 — re-declared by every Reset.
-        this.setPresentationInterval(view.getUint32(pPresentationParameters + 48, true));
+        // FullScreen_PresentationInterval is re-declared by every Reset.
+        this.setPresentationInterval(params.presentationInterval);
 
         Logger.log(LogCategory.SYSTEM, `D3D8 Reset(${width}x${height}, interval=${this.presentInterval})`);
 
         this.flushProgrammablePending();
-        // Windowed @ +28 (d3d8): only a fullscreen Reset sets the display mode.
-        this.setWindowed(view.getUint32(pPresentationParameters + 28, true) !== 0);
-        const resetDeviceWindow = view.getUint32(pPresentationParameters + 24, true) >>> 0;
+        // Only a fullscreen Reset sets the display mode.
+        this.setWindowed(params.windowed);
+        const resetDeviceWindow = params.deviceWindow >>> 0;
         if (resetDeviceWindow) this.presentWindow = resetDeviceWindow;
         System.getInstance().requestHostResize(width, height, {
             modeSet: this.presentsExclusiveFullscreen,
@@ -1429,7 +1485,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      * Answers synchronously when guest memory already holds the pixels (the GPU has not
      * written since the CPU copy was current), otherwise with a promise of the landing.
      */
-    readbackSurface(surface: RenderSurface, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
+    readbackSurface(surfaceId: number, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
+        const surface = this.renderSurfaceById(surfaceId);
+        return surface ? this.readbackRenderSurface(surface, rect, into) : false;
+    }
+
+    private readbackRenderSurface(surface: RenderSurface, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
         const region = regionOfBox(clipLockRect(rect, surface.width, surface.height), surface.width, surface.height);
         const dirty = this.gpuWrites.needsReadback(surface);
         if (into) {
@@ -1455,7 +1516,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** A render surface's guest storage, allocated on first need (a Lock or CopyRects of a
      *  GPU-only target). */
-    ensureSurfaceGuestStorage(surface: RenderSurface): number {
+    ensureSurfaceGuestStorage(surfaceId: number): number {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (!surface) return 0;
         if (surface.surfacePtr > 0) return surface.surfacePtr;
         const bpp = Math.max(1, Math.floor(surface.format.bpp / 8));
         const pitch = Math.max(surface.pitch, surface.width * bpp);
@@ -1468,7 +1531,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** The guest wrote a render surface's CPU copy (a writable Unlock, a CopyRects into it):
      *  that copy is now the authority the next draw or Present uploads. */
-    noteRenderSurfaceCpuWrite(surface: RenderSurface): void {
+    noteRenderSurfaceCpuWrite(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (!surface) return;
         surface.version++;
         surface.gpuDirty = true;
         surface.mode = 'CPU';
@@ -1478,19 +1543,22 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** The guest rewrote a texture level's storage (a writable Unlock, CopyRects,
      *  UpdateTexture): decode it for the next upload. */
-    noteTextureCpuWrite(surface: BitmapTextureSurface): void {
-        syncBitmapSurfaceFromGuest(surface, this.getMemoryView());
+    noteTextureCpuWrite(surfaceId: number): void {
+        const surface = this.surfaceById(surfaceId);
+        if (surface?.surfaceType === 'bitmap_texture') syncBitmapSurfaceFromGuest(surface, this.getMemoryView());
     }
 
     /** Bytes another subsystem (a video decoder) wrote straight into a texture's storage,
      *  in its own format: uploaded as they are, no decode. */
-    markSurfaceWritten(surface: DirectDrawSurfaceState): void {
-        if (surface.surfaceType === 'bitmap_texture') surface.gpuNeedsUpload = true;
+    markSurfaceWritten(surfaceId: number): void {
+        const surface = this.surfaceById(surfaceId);
+        if (surface?.surfaceType === 'bitmap_texture') surface.gpuNeedsUpload = true;
     }
 
     /** The guest read-Locked this surface: keep it on the prefetch list. */
-    noteReadLockCandidate(surface: RenderSurface): void {
-        this.readLockCandidates.set(surface, this.prefetchEpoch);
+    noteReadLockCandidate(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (surface) this.readLockCandidates.set(surface, this.prefetchEpoch);
     }
 
     private startReadback(
@@ -1644,8 +1712,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      * at (originX, originY) — the device window's client origin on the desktop when
      * windowed, (0,0) fullscreen — and clipped to `dest`. False = INVALIDCALL.
      */
-    getFrontBuffer(dest: BitmapTextureSurface, originX: number, originY: number): boolean | Promise<boolean> {
+    getFrontBuffer(destSurfaceId: number, originX: number, originY: number): boolean | Promise<boolean> {
         d3d8Census.frontBufferReads++;
+        const dest = this.surfaceById(destSurfaceId);
+        if (dest?.surfaceType !== 'bitmap_texture') return false;
         if (!dest.surfacePtr || !FRONT_BUFFER_DEST_FORMATS.has(detectPixelFormat(dest.format))) return false;
         const source = this.frontBufferSource();
         const x0 = Math.max(0, originX), y0 = Math.max(0, originY);
@@ -1655,7 +1725,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (width <= 0 || height <= 0) return true;
         const bpp = Math.max(1, dest.format.bpp >> 3);
         const pitch = dest.pitch || dest.width * bpp;
-        const result = this.readbackSurface(source, { left: sx, top: sy, right: sx + width, bottom: sy + height },
+        const result = this.readbackRenderSurface(source, { left: sx, top: sy, right: sx + width, bottom: sy + height },
             { ptr: dest.surfacePtr + y0 * pitch + x0 * bpp, pitch, format: dest.format, opaque: true });
         if (typeof result !== "boolean") d3d8Census.frontBufferGpuWaits++;
         return result;
@@ -3589,6 +3659,24 @@ export function buildFanIndices(
         out[i * 3 + 2] = gather ? gather[i + 2] : i + 2;
     }
     return out;
+}
+
+/** What a surface is made of: extent, D3DFORMAT, and whether it is a GPU render target. */
+export interface D3D8SurfaceDesc {
+    width: number;
+    height: number;
+    format: number;
+    renderTarget: boolean;
+}
+
+/** The D3DPRESENT_PARAMETERS fields Reset reads. */
+export interface D3D8ResetParams {
+    width: number;
+    height: number;
+    multiSampleType: number;
+    deviceWindow: number;
+    windowed: boolean;
+    presentationInterval: number;
 }
 
 /** Where a readback lands: guest address of the region's first texel, the row pitch there,

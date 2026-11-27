@@ -167,13 +167,15 @@ function backBufferCom(): number {
     const p = createComObject(0x20000); created.push(p);
     resourceToDevice.set(p, adapter);
     surfaceInfo.set(p, { texturePtr: 0, level: 0, surface: adapter.renderTarget, d3dFormat: D3DFMT_X8R8G8B8, role: "backbuffer" } as never);
+    adapter.registerSurfaceAlias(p, D3D8DeviceAdapter.BACK_BUFFER_ID);
     return p;
 }
 
 function imageSurfaceCom(width: number, height: number, format = D3DFMT_X8R8G8B8): { ptr: number; surface: BitmapTextureSurface } {
-    const surface = createTextureSurface(width, height, format) as BitmapTextureSurface;
-    surface.surfacePtr = next; next += surface.pitch * height + 16;
+    const probe = createTextureSurface(width, height, format) as BitmapTextureSurface;
+    const storage = next; next += probe.pitch * height + 16;
     const p = createComObject(0x20000); created.push(p);
+    const surface = adapter.registerSurface(p, { width, height, format, renderTarget: false }, storage) as BitmapTextureSurface;
     resourceToDevice.set(p, adapter);
     surfaceInfo.set(p, { texturePtr: 0, level: 0, surface, d3dFormat: format, pool: 2 } as never);
     return { ptr: p, surface };
@@ -294,7 +296,7 @@ describe("GetFrontBuffer", () => {
         paint(backTexture(), 0x70);
         adapter.clear(D3DCLEAR_TARGET, 0, 1, 0);
         expect(await adapter.present()).toBe(0);
-        expect(await adapter.getFrontBuffer(desk.surface, 3, 1)).toBe(true);
+        expect(await adapter.getFrontBuffer(desk.ptr, 3, 1)).toBe(true);
         const got = rows(desk.surface.surfacePtr, desk.surface.pitch, 6, 3);
         expect(got[0]).toEqual(new Array(24).fill(0));
         expect(got[1]!.slice(12, 24)).toEqual(texRows(backTexture())[0]!.slice(0, 12).map((v, i) => (i % 4 === 3 ? 0xff : v)));

@@ -73,7 +73,7 @@ class FakeD3D8Device {
     getTextureStageState(stage: number, type: number): number { return this.tss[stage]?.[type] ?? 0; }
     setTextureStageState(stage: number, type: number, value: number): void { this.tss[stage]![type] = value; }
     getTextureComPtr(stage: number): number { return this.textureComPtrs[stage] ?? 0; }
-    setTexture(stage: number, _surface: unknown, texPtr: number): void { this.textureComPtrs[stage] = texPtr; }
+    setTextureByPtr(stage: number, texPtr: number): void { this.textureComPtrs[stage] = texPtr; }
     getStreamSource(stream: number): { vb: number; stride: number } { return this.streams[stream] ?? { vb: 0, stride: 0 }; }
     setStreamSource(stream: number, vb: number, stride: number): void { this.streams[stream] = { vb, stride }; }
     setIndices(ib: number, baseVertex: number): void { this.indexIB = ib; this.baseVertexIndex = baseVertex; }
@@ -187,7 +187,7 @@ describe("D3D8 state-block NULL-member capture/restore (F3)", () => {
 
         // Something else binds stage 1 / stream 1 after Capture, before Apply.
         fake.texSurfaces.set(0x9999, {});
-        fake.setTexture(1, fake.texSurfaces.get(0x9999), 0x9999);
+        fake.setTextureByPtr(1, 0x9999);
         fake.setStreamSource(1, 0x8888, 16);
         expect(fake.textureComPtrs[1]).toBe(0x9999);
         expect(fake.streams[1]!.vb).toBe(0x8888);

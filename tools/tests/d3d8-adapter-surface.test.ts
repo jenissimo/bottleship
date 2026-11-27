@@ -84,6 +84,33 @@ test("CreateVertexShader / CreatePixelShader compile from tokens captured at the
     expect(api.IDirect3DDevice8_CreatePixelShader!({} as never, mem, [DEVICE, 0, 0x388])).toBe(0x8876086c);
 });
 
+test("surfaces are named by COM id: aliases follow a texture and the live back buffer", () => {
+    const tex = adapter.registerTexture(0x500, { width: 16, height: 16, format: 21, renderTarget: true }, 0);
+    adapter.registerSurfaceAlias(0x510, 0x500);
+    adapter.registerSurfaceAlias(0x520, D3D8DeviceAdapter.BACK_BUFFER_ID);
+    const image = adapter.registerSurface(0x530, { width: 4, height: 4, format: 21, renderTarget: false }, 0x6000);
+    expect(adapter.surfaceById(0x510)).toBe(tex);
+    expect(adapter.surfaceById(0x500)).toBe(tex);
+    expect(adapter.surfaceById(0x530)).toBe(image);
+    expect(image.surfacePtr).toBe(0x6000);
+    const before = adapter.renderTarget;
+    expect(adapter.surfaceById(0x520)).toBe(before);
+
+    adapter.setRenderTargetOverride(0x510);
+    expect(adapter.activeRenderTarget).toBe(tex);
+    expect(adapter.viewport).toMatchObject({ width: 16, height: 16 });
+    adapter.setRenderTargetOverride(0x530);                    // not a render target: back buffer
+    expect(adapter.activeRenderTarget).toBe(before);
+    adapter.setRenderTargetOverride(0x510);
+    adapter.setRenderTargetOverride(0x520);
+    expect(adapter.activeRenderTarget).toBe(before);
+
+    adapter.releaseSurface(0x530);
+    expect(adapter.surfaceById(0x530)).toBeNull();
+    adapter.releaseTexture(0x500);
+    expect(adapter.surfaceById(0x510)).toBeNull();
+});
+
 test("BeginScene forces the viewport valid for the back buffer; SetViewport goes through the adapter", () => {
     adapter.setViewportValues({ x: 0, y: 0, width: 4096, height: 4096, minZ: 0, maxZ: 1 });
     adapter.beginScene();

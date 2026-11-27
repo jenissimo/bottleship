@@ -108,7 +108,7 @@ export function clearRenderTargetOverrideForSurface(surfPtr: number): void {
     for (const [devPtr, boundSurf] of deviceRenderTargetOverride) {
         if (boundSurf === ptr) {
             deviceRenderTargetOverride.delete(devPtr);
-            devices.get(devPtr)?.setRenderTargetOverride(null);
+            devices.get(devPtr)?.setRenderTargetOverride(D3D8DeviceAdapter.BACK_BUFFER_ID);
         }
     }
 }
@@ -119,6 +119,7 @@ export function clearTextureLevelSurfaces(pTex: number): void {
     if (!levels) return;
     for (const surfPtr of levels.values()) {
         clearRenderTargetOverrideForSurface(surfPtr);
+        resourceToDevice.get(surfPtr)?.releaseSurface(surfPtr);
         surfaceInfo.delete(surfPtr);
         resourceToDevice.delete(surfPtr);
         forgetComObject(surfPtr);
@@ -238,7 +239,7 @@ export function markD3D8SurfaceWritten(surface: DirectDrawSurfaceState): boolean
         if (info.surface !== surface) continue;
         const device = resourceToDevice.get(ptr);
         if (!device) continue;
-        device.markSurfaceWritten(surface);
+        device.markSurfaceWritten(ptr);
         return true;
     }
     return false;
