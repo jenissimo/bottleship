@@ -21,6 +21,7 @@ import type { DirectDrawSurfaceObject } from "./com-objects";
 import type { Rect } from "./helpers";
 import { DDSCAPS_FLIP, DDSCAPS_ZBUFFER } from "./constants";
 import { leaseRegistry } from "../../core/memory/lease-registry";
+import { ddrawGpuWrites } from "./ddraw-gpu-writes";
 
 /** Everything that belongs to the PIXELS rather than to the surface identity.
  *  Identity (caps, dimensions, pixel format, attachment links, Lock leases, colour
@@ -183,6 +184,7 @@ export function rotateFlipChain(
         putStorage(states[i], takeStorage(states[i + 1]));
     }
     putStorage(states[n - 1], front);
+    ddrawGpuWrites.rotate(states, n);
     if (!onMove) return;
     for (let i = 0; i < n; i++) {
         onMove({ to: states[i], from: states[(i + 1) % n], previousPtr: previousPtr[i] });

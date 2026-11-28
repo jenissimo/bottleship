@@ -65,5 +65,28 @@ export class GpuWriteLedger {
     changedSince(resource: object, serial: number): boolean {
         return this.gpuWroteSince(resource, serial) || this.cpuWroteSince(resource, serial);
     }
+
+    /**
+     * The storage behind `resources[0..count-1]` moved one position towards the front
+     * (a DirectDraw Flip): each takes its successor's record and the first's lands on the
+     * last, so the record follows the pixels rather than the identity that names them.
+     */
+    rotate(resources: readonly object[], count = resources.length): void {
+        const n = Math.min(count, resources.length);
+        if (n < 2) return;
+        this.lastGpuWritten = null;
+        for (const map of [this.gpuWrittenAt, this.cpuCurrentAt, this.cpuWrittenAt]) {
+            const first = map.get(resources[0]!);
+            for (let i = 0; i < n - 1; i++) moveEntry(map, resources[i + 1]!, resources[i]!);
+            if (first === undefined) map.delete(resources[n - 1]!);
+            else map.set(resources[n - 1]!, first);
+        }
+    }
+}
+
+function moveEntry(map: WeakMap<object, number>, from: object, to: object): void {
+    const value = map.get(from);
+    if (value === undefined) map.delete(to);
+    else map.set(to, value);
 }
 

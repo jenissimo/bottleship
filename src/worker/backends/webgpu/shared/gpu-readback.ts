@@ -244,9 +244,10 @@ export interface TextureRegion {
 
 /**
  * Receives one readback. Row r of the region starts at `r * stride` in `rows` and holds
- * `rowBytes` bytes in `format`. It runs after an await, which is where WASM growth detaches
- * a plain guest view, so any guest view it writes through must be derived inside the call.
- * False reports a refused landing (bounds, protection).
+ * `rowBytes` bytes in `format` (with a `convert` hook: in the conversion's output layout,
+ * and `format` still names the source texture). It runs after an await, which is where WASM
+ * growth detaches a plain guest view, so any guest view it writes through must be derived
+ * inside the call. False reports a refused landing (bounds, protection).
  */
 export type ReadbackSink = (
     rows: Uint8Array, stride: number, rowBytes: number, height: number, format: GPUTextureFormat,
@@ -263,6 +264,28 @@ export interface TextureReadbackRequest {
     /** Re-checked once the map resolves; false drops bytes that belong to a superseded
      *  generation of the resource (rewritten, retextured or torn down meanwhile). */
     stillCurrent?: () => boolean;
+    /** Convert on the GPU before the copy out, so the sink receives the caller's pixel
+     *  layout instead of the texture's. */
+    convert?: ReadbackConversion;
+}
+
+/** A conversion pass's result: `size` bytes (a multiple of 4) in `buffer` (COPY_SRC), the
+ *  region's rows packed `rowBytes` apart. */
+export interface ReadbackConversionOutput {
+    buffer: GPUBuffer;
+    size: number;
+    rowBytes: number;
+}
+
+/**
+ * A GPU-side format conversion run inside a readback: `encode` records a pass that writes
+ * `region` of `texture`, already converted, into a buffer it owns; the service then copies
+ * that buffer to its staging and maps it. `release` runs once the mapping is gone, so the
+ * conversion can pool its output buffer.
+ */
+export interface ReadbackConversion {
+    encode(encoder: GPUCommandEncoder, texture: GPUTexture, region: TextureRegion): ReadbackConversionOutput | null;
+    release(output: ReadbackConversionOutput): void;
 }
 
 export const textureReadbackCounters = {
@@ -338,24 +361,40 @@ export function releaseReadbackStaging(owner: object): void {
 export async function readTextureRegion(
     device: GPUDevice, request: TextureReadbackRequest, sink: ReadbackSink,
 ): Promise<boolean> {
-    const { texture, region } = request;
+    const { texture, region, convert } = request;
     const texelBytes = readbackTexelBytes(texture.format);
-    if (!gpuDeviceLifecycle.isUsable() || texelBytes === null || region.width <= 0 || region.height <= 0) {
+    if (!gpuDeviceLifecycle.isUsable() || (texelBytes === null && convert === undefined) ||
+        region.width <= 0 || region.height <= 0) {
         textureReadbackCounters.failed++;
         return false;
     }
-    const rowBytes = region.width * texelBytes;
-    const stride = Math.ceil(rowBytes / 256) * 256;
-    const size = stride * region.height;
     const generation = gpuDeviceLifecycle.generation();
-    const staging = acquireStaging(device, request.owner, size, generation);
+    let converted: ReadbackConversionOutput | null = null;
+    let staging: { buffer: GPUBuffer; release: () => void } | null = null;
     try {
         const encoder = device.createCommandEncoder();
-        encoder.copyTextureToBuffer(
-            { texture, mipLevel: request.mipLevel ?? 0, origin: { x: region.x, y: region.y, z: request.layer ?? 0 } },
-            { buffer: staging.buffer, bytesPerRow: stride },
-            { width: region.width, height: region.height, depthOrArrayLayers: 1 },
-        );
+        let rowBytes: number, stride: number, size: number;
+        if (convert !== undefined) {
+            converted = convert.encode(encoder, texture, region);
+            if (converted === null) {
+                textureReadbackCounters.failed++;
+                return false;
+            }
+            rowBytes = stride = converted.rowBytes;
+            size = converted.size;
+            staging = acquireStaging(device, request.owner, size, generation);
+            encoder.copyBufferToBuffer(converted.buffer, 0, staging.buffer, 0, size);
+        } else {
+            rowBytes = region.width * texelBytes!;
+            stride = Math.ceil(rowBytes / 256) * 256;
+            size = stride * region.height;
+            staging = acquireStaging(device, request.owner, size, generation);
+            encoder.copyTextureToBuffer(
+                { texture, mipLevel: request.mipLevel ?? 0, origin: { x: region.x, y: region.y, z: request.layer ?? 0 } },
+                { buffer: staging.buffer, bytesPerRow: stride },
+                { width: region.width, height: region.height, depthOrArrayLayers: 1 },
+            );
+        }
         device.queue.submit([encoder.finish()]);
         textureReadbackCounters.roundTrips++;
         await staging.buffer.mapAsync(GPUMapMode.READ, 0, size);
@@ -375,6 +414,7 @@ export async function readTextureRegion(
         textureReadbackCounters.failed++;
         return false;
     } finally {
-        staging.release();
+        staging?.release();
+        if (converted !== null) convert!.release(converted);
     }
 }
