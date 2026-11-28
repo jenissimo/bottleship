@@ -3807,6 +3807,11 @@ export class Scheduler {
         return this.syncObjects.resetEvent(handle);
     }
 
+    /** An object outside the kernel-object table (registerExternalWaitable) became signalled. */
+    signalExternalWaitable(handle: number): void {
+        if (this.waitEngine.getHandleWaiters(handle >>> 0).length > 0) this.wakeWaitingThreadsForHandle(handle >>> 0);
+    }
+
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
         const ok = this.syncObjects.setEvent(handle);
