@@ -162,9 +162,10 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
 };
 
 /** Split a D3D8 device the factory just created; P2 has an in-process twin only. */
+/** False: the stream replays in this worker and `twin` was null; attach again with one. */
 export function attachD3D8Split(front: D3D8DeviceAdapter, twin: D3D8DeviceAdapter | null, dispatcher: SplitDispatcher,
-    remote: SplitRemote | null = null): void {
-    attachSplit(d3d8SplitProfile, front, twin, dispatcher, remote);
+    remote: SplitRemote | null = null): boolean {
+    return attachSplit(d3d8SplitProfile, front, twin, dispatcher, remote);
 }
 
 /** d3d8SplitAudit for fronts whose twins are in the render worker. */

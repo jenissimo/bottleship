@@ -112,3 +112,26 @@ test("the remote audit compares the front with the twin's answers and names a ge
     const differs = await d3d8SplitAuditRemote([front], request);
     expect(differs.differences.some((d) => d.startsWith("getAllRenderStates"))).toBe(true);
 });
+
+const newFront = () => new D3D8DeviceAdapter(splitFrontExecutor(), 32, 32, undefined, "front");
+
+test("a stream that replays here gives a later render-worker request an in-process twin instead", () => {
+    const queue = dispatcher();
+    expect(attachD3D8Split(newFront(), newFront(), queue as never, null)).toBe(true);
+    const later = newFront();
+    const twin = newFront();
+    expect(attachD3D8Split(later, null, queue as never, remote() as never)).toBe(false);
+    expect(later.splitFramesRemote).toBe(false);
+    expect(attachD3D8Split(later, twin, queue as never, null)).toBe(true);
+    expect(later.renderTwin).toBe(twin);
+});
+
+test("a stream that ships to the render worker takes every later device's twin there", () => {
+    const queue = dispatcher();
+    const worker = remote();
+    expect(attachD3D8Split(newFront(), null, queue as never, worker as never)).toBe(true);
+    const later = newFront();
+    expect(attachD3D8Split(later, newFront(), queue as never, null)).toBe(true);
+    expect(later.renderTwin).toBeNull();
+    expect(later.splitFramesRemote).toBe(true);
+});

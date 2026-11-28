@@ -310,6 +310,11 @@ class SplitStream {
         d.length = 0;
     }
 
+    /** The render worker this stream ships to; null when it replays in this worker. */
+    shipsTo(): SplitRemote | null {
+        return this.remote;
+    }
+
     slotOf(front: SplitDevice): number | undefined {
         return this.slots.get(front);
     }
@@ -396,13 +401,26 @@ interface RecordSite {
 
 let stream: SplitStream | null = null;
 
-/** Split a device the modules just created: an in-process twin, or (remote) the render worker's.
- *  The first attach picks the stream's dispatcher and remote for every later one. */
+/**
+ * Split a device the modules just created: an in-process twin, or (remote) the render worker's.
+ * The first attach picks the stream's dispatcher and remote: one queue carries every kind, so
+ * it replays in one place. A later device follows it — its twin is the render worker's when
+ * the stream ships there, whatever it asked — and false means it asked for the render worker
+ * of a stream that replays here: the caller attaches again with an in-process twin.
+ */
 export function attachSplit<F extends SplitDevice>(profile: SplitProfile<F>, front: F, twin: F | null,
-    dispatcher: SplitDispatcher, remote: SplitRemote | null): void {
+    dispatcher: SplitDispatcher, remote: SplitRemote | null): boolean {
     stream ??= new SplitStream(dispatcher, remote);
-    stream.attach(profile as unknown as SplitProfile, front, twin);
-    Logger.log(profile.logCategory, `[split] ${twin ? "in-process" : "render-worker"} twin attached; the front records, the twin draws`);
+    const shipsTo = stream.shipsTo();
+    if (shipsTo && remote !== shipsTo) {
+        Logger.warn(profile.logCategory, `[split] the stream ships to the render worker: this ${profile.kind} device's twin is that worker's too`);
+    } else if (!shipsTo && !twin) {
+        Logger.warn(profile.logCategory, `[split] the stream replays in this worker: this ${profile.kind} device gets an in-process twin`);
+        return false;
+    }
+    stream.attach(profile as unknown as SplitProfile, front, shipsTo ? null : twin);
+    Logger.log(profile.logCategory, `[split] ${shipsTo ? "render-worker" : "in-process"} twin attached; the front records, the twin draws`);
+    return true;
 }
 
 /** A front of the live stream: twin-only records may name it. */
