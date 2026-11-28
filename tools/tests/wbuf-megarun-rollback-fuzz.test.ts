@@ -235,6 +235,9 @@ describe('WBUF pair-run fusion — the ledger is identical however the run is co
     it('600 random producer sequences agree across all three arms', () => {
         let sawFusion = 0, sawDecline = 0;
         for (let seed = 1; seed <= 600; seed++) {
+            // Each drain builds a dispatcher with ~2 MB of typed arrays. In a long-lived suite process
+            // the collector lets that garbage reach gigabytes before it runs, so collect as we go.
+            if (seed % 50 === 0) Bun.gc(true);
             const len = 2 + (seed % 23);
             const seq = randomSequence(seed, len);
             const off = runDrain(seq, 'off');
