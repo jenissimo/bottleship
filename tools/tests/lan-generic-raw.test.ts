@@ -52,7 +52,11 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
             if(first.get(raw).error)return true;
             while(first.bytesAvailable(raw)){
                 const item=first.receive(raw,65535),offset=family===4?(item.data[0]&15)*4:0;
-                if(item.data[offset]===(family===4?0:129)){received=item;return true;}
+                if(item.data[offset]===(family===4?0:129)){
+                    // A raw socket sees every echo reply on the host; another process's are not ours.
+                    if(item.data[offset+4]!==0x77||item.data[offset+5]!==0x88)continue;
+                    received=item;return true;
+                }
                 expect(item.data[offset]).toBe(family===4?8:128); // Native loopback may also capture the request.
             }
             return false;

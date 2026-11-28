@@ -80,7 +80,9 @@ export class GatewayRoutes {
     private readonly ipv6Nodes = new Map<string, Uint8Array>();
     private readonly ipv6Addresses = new Map<string, string>();
     private nextIpv6 = 1;
-    private nextEcho = 1;
+    // Raw ICMP sockets see every echo reply on the host, so this id space is shared with every
+    // other gateway and ping there: a fixed start makes two of them claim each other's replies.
+    private nextEcho = 1 + Math.floor(Math.random() * 65535);
     private readonly echoIds = new Set<number>();
     private readonly nativePolicy=new NativeDestinationPolicy();
     readonly tcpCapacity:TcpHostCapacity;
