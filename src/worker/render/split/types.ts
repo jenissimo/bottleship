@@ -30,6 +30,8 @@ export interface SplitDevice {
     splitFramesRemote: boolean;
     /** Awaited by the front's Present: resolves once few enough frames are in flight. */
     splitPresentGate: (() => Promise<void>) | null;
+    /** splitPresentGate's synchronous check: true when Present need not wait for it. */
+    splitPresentReady?: (() => boolean) | null;
     /** On a front: the twin's level-0 shadow of a texture once its readbacks settled, and the
      *  last answer `method` gave there. */
     splitFetchTexture: SplitTextureFetch | null;

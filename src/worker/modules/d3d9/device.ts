@@ -1263,7 +1263,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
         Logger.verbose(LogCategory.D3D9, 'Present');
         // Return Promise so dispatcher awaits → guest blocks during throttle wait (no "infinite FPS" spin).
-        return device.present().then((hr) => {
+        const afterPresent = (hr: number): number => {
             if (hr !== D3D_OK) return hr;
             const recorded = recordDevicePresent(
                 pDevice >>> 0,
@@ -1277,7 +1277,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (recorded !== D3D_OK) return recorded;
             notifyDeviceSubmission(pDevice >>> 0);
             return hr;
-        }) as any;
+        };
+        const presented = device.present();
+        return typeof presented === "number" ? afterPresent(presented) : presented.then(afterPresent) as any;
     };
 
     exports['IDirect3DDevice9_DrawPrimitive'] = (ctx, mem, args) => {

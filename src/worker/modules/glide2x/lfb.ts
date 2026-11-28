@@ -368,6 +368,47 @@ export function destroyLfbSurfaces(context: GlideContext): void {
     context.activeLfbLock = null;
 }
 
+let logicalMirror: Uint8Array | null = null;
+
+/**
+ * Box-resolve an RGBA frame rendered at `srcW x srcH` to the guest's `dstW x dstH`: each
+ * logical pixel averages the render samples its footprint covers, so a read lock at any
+ * internal scale sees the whole frame at logical size. Same size returns the input.
+ */
+export function resolveMirrorToLogical(
+    rgba: Uint8Array, srcW: number, srcH: number, dstW: number, dstH: number,
+): { rgba: Uint8Array; width: number; height: number } {
+    if ((srcW === dstW && srcH === dstH) || dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0) {
+        return { rgba, width: srcW, height: srcH };
+    }
+    const bytes = dstW * dstH * 4;
+    if (!logicalMirror || logicalMirror.length !== bytes) logicalMirror = new Uint8Array(bytes);
+    const out = logicalMirror;
+    const sx = srcW / dstW, sy = srcH / dstH;
+    for (let y = 0; y < dstH; y++) {
+        const y0 = Math.min(srcH - 1, Math.floor(y * sy));
+        const y1 = Math.max(y0 + 1, Math.min(srcH, Math.ceil((y + 1) * sy)));
+        for (let x = 0; x < dstW; x++) {
+            const x0 = Math.min(srcW - 1, Math.floor(x * sx));
+            const x1 = Math.max(x0 + 1, Math.min(srcW, Math.ceil((x + 1) * sx)));
+            let r = 0, g = 0, b = 0, a = 0;
+            for (let yy = y0; yy < y1; yy++) {
+                let s = (yy * srcW + x0) * 4;
+                for (let xx = x0; xx < x1; xx++, s += 4) {
+                    r += rgba[s]!; g += rgba[s + 1]!; b += rgba[s + 2]!; a += rgba[s + 3]!;
+                }
+            }
+            const n = (y1 - y0) * (x1 - x0);
+            const d = (y * dstW + x) * 4;
+            out[d] = (r / n + 0.5) | 0;
+            out[d + 1] = (g / n + 0.5) | 0;
+            out[d + 2] = (b / n + 0.5) | 0;
+            out[d + 3] = (a / n + 0.5) | 0;
+        }
+    }
+    return { rgba: out, width: dstW, height: dstH };
+}
+
 /**
  * Publish the rendered frame into an LFB surface before the guest reads it.
  *
@@ -395,8 +436,11 @@ export function syncSurfaceFromRenderedFrame(
     context.lfbRgbaSource = 0;
     context.lfbContentVersion++;
     executor.enableFramebufferMirror();
-    const mirror = executor.getFramebufferMirror();
-    if (!mirror) return;
+    const rendered = executor.getFramebufferMirror();
+    if (!rendered) return;
+    // The mirror is at the internal render scale; the guest reads its own logical pixels.
+    const mirror = resolveMirrorToLogical(rendered.rgba, rendered.width, rendered.height,
+        context.width, context.height);
 
     const width = Math.min(surface.width, mirror.width);
     const height = Math.min(surface.height, mirror.height);

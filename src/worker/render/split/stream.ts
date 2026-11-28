@@ -144,6 +144,7 @@ class SplitStream {
             front.splitFramesRemote = true;
             const depth = profile.presentDepth();
             front.splitPresentGate = () => remote.waitForBacklog(depth);
+            front.splitPresentReady = () => remote.presentBacklogWithin(depth);
             front.splitFetchTexture = (texPtr, method) => {
                 this.flush();
                 return remote.fetchTexture(slot, texPtr, method);
