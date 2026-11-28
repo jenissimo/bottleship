@@ -102,6 +102,14 @@ CLI invocation reconnects without it.
 - A Win32 FRONT-END presents nothing — its dialogs run before the render device does. Gate on
   `waitForControl("New Game")`, never `tickFrames`, or you wait on presents that never come and
   it reads exactly like a hang.
+  `report().awaitingInput` names that case after the fact: non-null means a UI thread is
+  blocked on its message queue in front of a window with enabled controls (listed) - a
+  launcher or setup dialog waiting for a click, not a stall at the last present serial.
+- A guest that EXITS CLEANLY while a wait is parked (tickFrames, stepFrames, sleep, waitUntil,
+  waitForControl, waitForEvent) ends that wait with `{guestExited:{exitCode, presentSerial,
+  lastOutput, lastOutputLine, report}}` instead of an error, and `run()` carries it as
+  `guestExited` - assert on `exitCode`. Input and expect* verbs after the exit still fail with
+  EXITED; a crash is still CRASHED. `exitOutcome()` reads the same record at any time.
 - DEAD control (the click does nothing) → `hitTest(x,y)` before anything else. It prints the
   window a mouse message is ADDRESSED to next to the control the container hit-test finds, and
   `agrees:false` is a routing bug the pixels cannot show: every control we drive ourselves keeps

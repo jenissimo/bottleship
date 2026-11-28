@@ -106,6 +106,21 @@ export const HarnessErrorCode = {
 } as const;
 export type HarnessErrorCodeName = (typeof HarnessErrorCode)[keyof typeof HarnessErrorCode];
 
+/**
+ * How a guest that exited cleanly ended. A wait verb the exit ended RESOLVES with
+ * `{ guestExited: GuestExitOutcome }`: a self-checking program reaches its verdict and
+ * returns from main, and that is the run's result, not a failure of the wait.
+ */
+export interface GuestExitOutcome {
+    exitCode: number | null;
+    presentSerial: number | null;
+    /** The guest's last OutputDebugString lines, oldest first. */
+    lastOutput: string[];
+    lastOutputLine: string | null;
+    /** The harness report taken at ExitProcess, before teardown; null when none was. */
+    report: unknown;
+}
+
 /** Thrown by command handlers to carry a stable code into the reply envelope. */
 export class HarnessError extends Error {
     code: string;

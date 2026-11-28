@@ -1012,6 +1012,13 @@ export class MessageQueue {
         return this.waiters.length > 0;
     }
 
+    /** Threads currently parked in waitForMessage (0 = an untagged caller). */
+    waiterThreadIds(): number[] {
+        const ids: number[] = [];
+        for (const w of this.waiters) if (!w.settled) ids.push(w.threadId);
+        return ids;
+    }
+
     waitForMessage(callerThreadId = 0, msgMin = 0, msgMax = 0): Promise<Message> {
         // Check all sources: discrete input, coalesced mouse moves, pending paint.
         // GetMessageW processes one message per call then returns to frame work —
