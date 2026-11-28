@@ -232,6 +232,18 @@ describe("file handles are waitable", () => {
         expect(await poll(h)).toBe(WAIT_TIMEOUT);
     });
 
+    test("an overlapped read at end of file fails with ERROR_HANDLE_EOF and leaves Internal pending", async () => {
+        create("C:\\save\\eof.dat");
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\eof.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
+        const dv = new DataView(mem.buffer);
+        dv.setUint32(OUT, 0xDEAD, true);
+        expect(await call(fileIo, "ReadFile", h, BUF, 16, OUT, overlapped(0))).toBe(0);
+        expect(sched.getLastError()).toBe(38);
+        expect(dv.getUint32(OUT, true)).toBe(0);
+        expect(dv.getUint32(OVL, true)).toBe(0x103);                  // STATUS_PENDING: the IOSB is not written
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+    });
+
     test("fast I/O on a cached synchronous file object leaves the event as it was", async () => {
         create("C:\\save\\data.dat", 8);
         const h = await call(fileIo, "CreateFileA", str("C:\\save\\data.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, 0x80, 0);

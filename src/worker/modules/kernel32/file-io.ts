@@ -122,6 +122,9 @@ export function logGuestWriteContent(filename: string, mem: Uint8Array, lpBuffer
 }
 
 const FILE_FLAG_OVERLAPPED = 0x40000000;
+const STATUS_PENDING = 0x103;
+const STATUS_END_OF_FILE = 0xC0000011;
+const ERROR_HANDLE_EOF = 38;
 const FILE_FLAG_NO_BUFFERING = 0x20000000;
 const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
 
@@ -207,8 +210,13 @@ class FileHandleWrapper {
      * completion sets it again: for an overlapped handle with its own hEvent that event is set
      * instead. An end-of-file read is an error status, so it leaves the event clear.
      */
+    /** NtReadFile/NtWriteFile take the fast I/O path (FO_SYNCHRONOUS_IO with a PrivateCacheMap). */
+    get fastIo(): boolean {
+        return !this.overlapped && this.cacheMapped;
+    }
+
     noteIo(hFile: number, status: 'ok' | 'eof', hasUserEvent: boolean): void {
-        if (!this.overlapped && this.cacheMapped) return;
+        if (this.fastIo) return;
         this.ioSignaled = false;
         if (status !== 'ok') return;
         if (!this.noBuffering) this.cacheMapped = true;
@@ -1328,13 +1336,25 @@ const fileIoModule = (() => {
             `ReadFile(h=0x${hFile.toString(16)}, buf=${fmtPtr(lpBuffer)}, size=${nNumberOfBytesToRead}, bytesReadPtr=${fmtPtr(lpNumberOfBytesRead)})`);
 
         /** Signal overlapped completion: write Internal/InternalHigh fields and SetEvent. */
-        const signalOverlapped = (bytesRead: number) => {
-            if (fileHandle instanceof FileHandleWrapper) {
-                fileHandle.noteIo(hFile, bytesRead === 0 && nNumberOfBytesToRead > 0 ? 'eof' : 'ok', overlappedHEvent !== 0);
-            }
-            if (!lpOverlapped || lpOverlapped + 20 > mem.length) return;
+        /** Returns true when the read failed at end of file (overlapped form only). */
+        const signalOverlapped = (bytesRead: number): boolean => {
+            const atEof = bytesRead === 0 && nNumberOfBytesToRead > 0;
+            const fast = fileHandle instanceof FileHandleWrapper && fileHandle.fastIo;
+            if (fileHandle instanceof FileHandleWrapper) fileHandle.noteIo(hFile, atEof ? 'eof' : 'ok', overlappedHEvent !== 0);
+            if (!lpOverlapped || lpOverlapped + 20 > mem.length) return false;
             const freshMem = Mem.getView() || mem;
             const ovView = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
+            if (atEof) {
+                // kernel32 ReadFile (ReactOS kernel32/client/file/rw.c) stores STATUS_PENDING in Internal before
+                // NtReadFile and fails STATUS_END_OF_FILE with ERROR_HANDLE_EOF; only fast I/O writes the IOSB back.
+                ovView.setUint32(lpOverlapped, fast ? STATUS_END_OF_FILE : STATUS_PENDING, true);
+                if (fast) {
+                    ovView.setUint32(lpOverlapped + 4, 0, true);
+                    if (overlappedHEvent) System.getInstance().scheduler.setEvent(overlappedHEvent);
+                }
+                System.getInstance().scheduler.setLastError(ERROR_HANDLE_EOF);
+                return true;
+            }
             ovView.setUint32(lpOverlapped, 0, true);            // Internal = STATUS_SUCCESS (0)
             ovView.setUint32(lpOverlapped + 4, bytesRead, true); // InternalHigh = bytes transferred
             if (overlappedHEvent) {
@@ -1343,6 +1363,7 @@ const fileIoModule = (() => {
             // A handle bound to a completion port also gets a packet: that, not the
             // event, is what an I/O worker pool is waiting on.
             postFileIoCompletion(hFile, bytesRead, lpOverlapped);
+            return false;
         };
 
         const cleanup = () => {
@@ -1441,9 +1462,9 @@ const fileIoModule = (() => {
                     );
                 }
                 System.getInstance().scheduler.setLastError(0);
-                signalOverlapped(bytesReadSync);
+                const failedSync = signalOverlapped(bytesReadSync);
                 cleanup();
-                return 1;
+                return failedSync ? 0 : 1;
             }
         }
 
@@ -1478,9 +1499,9 @@ const fileIoModule = (() => {
             Logger.verbose(LogCategory.KERNEL32,
                 `ReadFile OK (sync): h=0x${hFile.toString(16)} read=${writeLen}/${nNumberOfBytesToRead}`);
             System.getInstance().scheduler.setLastError(0);
-            signalOverlapped(writeLen);
+            const failedSync = signalOverlapped(writeLen);
             cleanup();
-            return 1;
+            return failedSync ? 0 : 1;
         }
 
         const fh = fileHandle as FileHandleWrapper;
@@ -1510,10 +1531,11 @@ const fileIoModule = (() => {
                 );
 
                 System.getInstance().scheduler.setLastError(0);
-                signalOverlapped(bytesRead);
+                const failedAsync = signalOverlapped(bytesRead);
 
                 cleanup();
                 Mem.popWriteWatchRange(asyncWatchHandle);
+                if (failedAsync) return { value: 0, stackCleanup: 20 };
 
                 // Use deferred writes - they're applied in _restoreAsyncContext BEFORE simulating RET
                 // This ensures writes happen when ESP is still at original position
