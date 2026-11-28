@@ -148,8 +148,9 @@ export type WriteBufPairRunHandler = (
 ) => boolean;
 
 /** Ring owners whose drain handlers read only their own entry (d3d9: every handler indexes
- *  from its entry pointer, including the struct and shader-constant captures). */
-const WBUF_TRANSPORT_SAFE_MODULES = new Set(['d3d9']);
+ *  from its entry pointer, including the struct and shader-constant captures; d3d8: likewise,
+ *  including SetTransform's captured matrix — tools/tests/d3d8-wbuf-transport-handlers). */
+const WBUF_TRANSPORT_SAFE_MODULES = new Set(['d3d9', 'd3d8']);
 
 /** Modules whose traps neither read nor change graphics back-end state, so deferred execution
  *  (`__wbufDefer`) lets the queue stay pending across them. Anything not listed is a fence. */
