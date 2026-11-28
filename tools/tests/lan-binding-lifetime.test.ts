@@ -8,14 +8,13 @@ import { LanNetwork } from "../../src/worker/net/lan-network";
 import { encodeTcpFrame, RST } from "../../packages/lan/src/tcp-protocol";
 import { RelayLink } from "../../src/worker/net/relay-link";
 import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const relayAgent = relayClientAgent();
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
-    const deadline = Date.now() + 10000;
-    while (!await check()) { if (Date.now() >= deadline) throw Error("Timeout: " + label); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 10000 });
 async function send(operation: () => number): Promise<number> {
     let count = 0;
     await until(() => {

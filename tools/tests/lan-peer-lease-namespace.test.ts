@@ -5,9 +5,10 @@ import {RootNetworkNamespace,ChildProcessNetworkNamespace} from "../../src/worke
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const relayAgent = relayClientAgent();
-const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,label:string){const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error(label);await sleep(2);}}
+const until = waitOn(lanTraffic);
 for(const transport of ["websocket","polling"] as const)test("UDP peer permissions cross process namespaces with one relay, "+transport,async()=>{
  const native=createSocket("udp4");let nativePayloads=0;native.on("message",()=>nativePayloads++);
  await new Promise<void>(resolve=>native.bind(0,"127.0.0.1",resolve));

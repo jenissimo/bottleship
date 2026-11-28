@@ -5,15 +5,14 @@ import { createPublicLanServer as createLanServer } from "../../packages/lan/tes
 import { LanNetwork, NetResolveError } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
 import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const relayAgent = relayClientAgent();
 import { parseIpv6 } from "../../packages/lan/src/ip-address";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address } from "../../src/worker/modules/wsa-network";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, description: string): Promise<void> {
-    const deadline = Date.now() + 8000;
-    while (!check()) { if (Date.now() > deadline) throw new Error("Timed out: " + description); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(operation: () => unknown): number {
     try { operation(); return 0; } catch (error) { if (error instanceof WsaFailure) return error.code; throw error; }
 }

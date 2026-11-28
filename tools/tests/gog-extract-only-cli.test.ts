@@ -2,6 +2,8 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 /** Run the real CLI after a synthetic streaming decoder writes real files. A child-local
  * fs guard refuses to reload any extracted payload, without allocating a multi-GB fixture.

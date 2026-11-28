@@ -8,12 +8,11 @@ import { DirectPlaySession, DP, type SessionDesc } from "../../src/worker/module
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { parseIpv6 } from "../../packages/lan/src/ip-address";
 import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const relayAgent = relayClientAgent();
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean | Promise<boolean>, description: string): Promise<void> {
-    const deadline = Date.now() + 8000;
-    while (!(await check())) { if (Date.now() > deadline) throw new Error("Timed out: " + description); await sleep(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function child(host: RootNetworkNamespace, config: any = null) {
     const lease = host.createChild();
     const worker = new Worker(new URL("./fixtures/network-namespace-worker.ts", import.meta.url).href, { type: "module" });
@@ -53,7 +52,7 @@ const desc: SessionDesc = { instance: "0".repeat(32), application: "b".repeat(32
 
 test("separate workers share an offline identity, atomic ports, local UDP/TCP/DirectPlay and process cleanup", async () => {
     const network = new LanNetwork(Uint8Array.of(2, 0, 0, 9, 0, 1));
-    const host = new RootNetworkNamespace(network, 64), table = new WsaSocketTable(network);
+    const host = new RootNetworkNamespace(network, 64, undefined, relayAgent), table = new WsaSocketTable(network);
     const first = child(host), second = child(host);
     const rootDp = new DirectPlaySession(network, 3000);
     try {
@@ -152,7 +151,7 @@ test("a process family uses one relay connection and delegates DNS/config/reconn
     ] } });
     const port = await server.listen(), config = { serverUrl: "http://127.0.0.1:" + port, room: "family" };
     let joins = 0; server.io.on("connection", () => joins++);
-    const network = new LanNetwork(Uint8Array.of(2,0,0,9,0,2)), host = new RootNetworkNamespace(network, 64);
+    const network = new LanNetwork(Uint8Array.of(2,0,0,9,0,2)), host = new RootNetworkNamespace(network, 64, undefined, relayAgent);
     await host.configure(config);
     const a = child(host, config), b = child(host, config), local = new WsaSocketTable(network);
     try {
@@ -189,7 +188,7 @@ test("a process family uses one relay connection and delegates DNS/config/reconn
 }, 20_000);
 
 test("shared port reservations support more than 31 process slots", async () => {
-    const network = new LanNetwork(Uint8Array.of(2,0,0,9,0,3)), host = new RootNetworkNamespace(network, 64);
+    const network = new LanNetwork(Uint8Array.of(2,0,0,9,0,3)), host = new RootNetworkNamespace(network, 64, undefined, relayAgent);
     const leases: ReturnType<typeof host.createChild>[] = [], adapters: LanNetwork[] = [], clients: ChildProcessNetworkNamespace[] = [];
     try {
         for (let i = 0; i < 40; i++) {
@@ -262,7 +261,7 @@ test("child death cancels native TCP flows and a reused port cannot inherit an o
 },30000);
 
 test("RAW actual and wildcard protocols fan out across process workers without duplicate delivery",async()=>{
-    const network=new LanNetwork(),host=new RootNetworkNamespace(network,16),table=new WsaSocketTable(network);
+    const network=new LanNetwork(),host=new RootNetworkNamespace(network,16,undefined,relayAgent),table=new WsaSocketTable(network);
     const a=child(host),b=child(host);
     try {
         await Promise.all([a.ready,b.ready]);

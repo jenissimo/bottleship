@@ -8,11 +8,10 @@ import {WsaFailure,WSA,ipv4Address,ipv6Address} from "../../src/worker/modules/w
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {parseIpv6} from "../../packages/lan/src/ip-address";
 import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const relayAgent = relayClientAgent();
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,reason:string):Promise<void>{
-    const deadline=Date.now()+10000;while(!check()){if(Date.now()>deadline)throw new Error("Timed out: "+reason);await pause(3);}
-}
+const until = waitOn(lanTraffic, { idleMs: 10000 });
 for(const family of [4,6] as const)for(const transport of ["websocket","polling"] as const)test("actor DNS and immediate native IPv"+family+" UDP/TCP routing over "+transport,async()=>{
     const host=family===4?"127.0.0.1":"::1",udp=createSocket(family===4?"udp4":"udp6");
     udp.on("message",(bytes,remote)=>udp.send(bytes,remote.port,remote.address));
