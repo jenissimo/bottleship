@@ -3,10 +3,11 @@
  * D3D8-SPLIT-PLAN.md, D3D8-PROFILE-DRAFT.md). The engine records the front adapter's API
  * surface and replays it on the render twin; this file says what that surface is.
  *
- * P2 runs the twin in this worker (`__d3d8Split`, boot-time, default off). The twin owns its
- * own executor and draws from its own arena (D3D8TwinArena): the front never touches the GPU,
- * the twin never reads guest memory, and a DirectDraw device sharing the process keeps the
- * executor it had.
+ * `__d3d8Split` (boot-time, default on; `false` opts out) splits every device. The twin runs in
+ * the shared render worker, or in this worker when `__d3d8SplitWorker` is false or the render
+ * worker is unavailable. The twin owns its own executor and draws from its own arena
+ * (D3D8TwinArena): the front never touches the GPU, the twin never reads guest memory, and a
+ * DirectDraw device sharing the process keeps the executor it had.
  */
 
 import type { D3D8DeviceAdapter } from "../../backends/webgpu/d3d8/d3d8-device-adapter";
@@ -21,7 +22,7 @@ import { muteD3D8CensusForReplay } from "./census";
 import { beginD3D8SplitReplay, endD3D8SplitReplay } from "./shared-state";
 
 export function d3d8SplitWanted(): boolean {
-    return (globalThis as { __d3d8Split?: boolean }).__d3d8Split === true;
+    return (globalThis as { __d3d8Split?: boolean }).__d3d8Split !== false;
 }
 
 /** API calls that change device state: recorded, then replayed on the twin. */
