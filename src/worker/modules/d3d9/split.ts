@@ -208,7 +208,10 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
     unsupported: UNSUPPORTED,
     audited: AUDITED,
     presentDepth: splitPresentDepth,
-    twinOptions: (front) => ({ isExtended: front.isExtended }),
+    twinOptions: (front) => ({
+        isExtended: front.isExtended,
+        skipCleanLockReadback: front.skipCleanLockReadback,
+    }),
     attachRemote: (front, link) => {
         // The per-present questions the screen is asked are the layer's to answer.
         const f = front as unknown as Record<string, unknown>;

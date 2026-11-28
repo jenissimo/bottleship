@@ -40,6 +40,7 @@ export const d3d9RenderTwinKind: RenderTwinKind = {
                 const twin = new D3D9Device(host.backend());
                 twin.role = "render";
                 twin.isExtended = options.isExtended === true;
+                twin.skipCleanLockReadback = options.skipCleanLockReadback === true;
                 // Each present leaves as a pre-PostFx ImageBitmap; the emulator worker composites it.
                 twin.getBackendExecutor().setFrameSink((bitmap, meta) => host.postFrame(slot, bitmap, meta));
                 return twin;

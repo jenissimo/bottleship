@@ -3,6 +3,7 @@ import { WebGPUBackend } from "../webgpu-backend";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
 import { LruCache } from "../../../core/collections/lru-cache";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
+import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
@@ -52,7 +53,7 @@ import {
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { makeD3D9Unorm16Upload, normalized16TexturePolicy } from "../shared/unorm16-texture-policy";
 import { decodeD3d9Sampler, d3d9SamplerStateDefault } from "./d3d9-sampler";
-import { readGpuTextureRgba, readGpuTextureStats } from "../shared/gpu-readback";
+import { readGpuTextureRgba, readGpuTextureStats, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import {
     buildColorTargetState, computeBlendKey, buildDepthStencilState, computeDepthKey,
     D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDFACTOR,
@@ -2029,6 +2030,7 @@ export class D3D9Device {
     }
 
     releaseComBindings(): void {
+        releaseReadbackStaging(this);
         this.activeVertexShaderComPtr = this.replaceHeldComRef(this.activeVertexShaderComPtr, 0);
         this.activePixelShaderComPtr = this.replaceHeldComRef(this.activePixelShaderComPtr, 0);
         this.activeVertexDeclComPtr = this.replaceHeldComRef(this.activeVertexDeclComPtr, 0);
@@ -2216,6 +2218,7 @@ export class D3D9Device {
 
     private onDeviceLost(): void {
         this.gpuResourceGeneration++;
+        releaseReadbackStaging(this);
         this.gpuQueryManager?.destroy();
         this.gpuQueryManager = null;
         this.backendExecutor.dropDeviceResources();
@@ -5049,6 +5052,16 @@ export class D3D9Device {
         return true;
     }
 
+    skipCleanLockReadback = (globalThis as { __d3d9SkipCleanLockReadback?: boolean }).__d3d9SkipCleanLockReadback === true;
+    private renderTargetWriteLedger: GpuWriteLedger | null = null;
+    private readonly renderTargetShadowSerials = new WeakMap<GPUTexture, number>();
+
+    private noteRenderTargetWrite(index: number): void {
+        if (!this.renderTargetWriteLedger) return;
+        const texture = this.textures.getGpuTexture(index);
+        if (texture) this.renderTargetWriteLedger.noteGpuWrite(texture);
+    }
+
     /**
      * Copy one level-0 GPU image into a CPU (`data`) store, converted to the destination's D3D
      * format layout. The one downloader behind both GetRenderTargetData and the read-lock of a
@@ -5067,8 +5080,7 @@ export class D3D9Device {
     ): Promise<boolean> {
         const gpuTex = this.textures.getGpuTexture(srcIdx);
         const device = this.backend.getDevice();
-        const queue = this.backend.getQueue();
-        if (!gpuTex || !device || !queue) return false;
+        if (!gpuTex || !device || !/^(bgra|rgba)8unorm(-srgb)?$/.test(gpuTex.format)) return false;
 
         if (srcLevel < 0 || srcLevel >= this.textures.getLevels(srcIdx) ||
             (srcFace >= 0 && (!this.textures.isCubeMap(srcIdx) || srcFace >= 6))) return false;
@@ -5103,30 +5115,24 @@ export class D3D9Device {
         // (no-op when the recorder is empty).
         this.submitFrame(false);
 
-        const padded = Math.ceil(width * 4 / 256) * 256;
-        const readback = device.createBuffer({
-            size: padded * height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-        try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                {
-                    texture: gpuTex,
-                    mipLevel: srcLevel,
-                    origin: { x: 0, y: 0, z: srcFace >= 0 ? srcFace : 0 },
-                },
-                { buffer: readback, bytesPerRow: padded },
-                { width, height, depthOrArrayLayers: 1 },
-            );
-            queue.submit([encoder.finish()]);
-            d3d9NoteFence("textureReadback");
-            await readback.mapAsync(GPUMapMode.READ);
-            const mapped = new Uint8Array(readback.getMappedRange());
-
-            const dstData = this.textures.getData(dstIdx);
-            if (!dstData) return false;
-            const dstPitch = this.textures.getPitch(dstIdx);
+        const dstData = this.textures.getData(dstIdx);
+        if (!dstData) return false;
+        const dstPitch = this.textures.getPitch(dstIdx);
+        const dstSerial = this.textures.getDataSerial(dstIdx);
+        const ledger = srcIdx === dstIdx && srcLevel === 0 && srcFace < 0
+            ? this.renderTargetWriteLedger : null;
+        const checkpoint = ledger?.checkpoint();
+        d3d9NoteFence("textureReadback");
+        return readTextureRegion(device, {
+            owner: this,
+            texture: gpuTex,
+            mipLevel: srcLevel,
+            layer: srcFace >= 0 ? srcFace : 0,
+            region: { x: 0, y: 0, width, height },
+            stillCurrent: () => this.textures.getGpuTexture(srcIdx) === gpuTex &&
+                this.textures.getData(dstIdx) === dstData &&
+                this.textures.getDataSerial(dstIdx) === dstSerial,
+        }, (mapped, padded) => {
             if (dstIs32) {
                 // D3D 32-bit [A|X]RGB is B,G,R,A little-endian.
                 for (let y = 0; y < height; y++) {
@@ -5162,18 +5168,19 @@ export class D3D9Device {
                     }
                 }
             }
-            readback.unmap();
             // The CPU copy moved, so the guest buffer no longer mirrors it and the next Lock
             // republishes. NOT setDirty: these pixels came FROM the GPU and must not be
             // uploaded straight back to it.
             this.textures.noteDataWritten(dstIdx);
             if (!this.publishBorrowedTexturePixels(this.textures.getHandle(dstIdx), dstData)) return false;
+            if (ledger && checkpoint !== undefined) {
+                ledger.completeReadback(gpuTex, checkpoint);
+                this.renderTargetShadowSerials.set(gpuTex, this.textures.getDataSerial(dstIdx));
+            }
             d3d9ReadbackCounters.downloads++;
             d3d9ReadbackCounters.downloadedPixels += width * height;
             return true;
-        } finally {
-            readback.destroy();
-        }
+        });
     }
 
     /** GetRenderTargetData: read the src texture's GPU pixels back into the dst texture's
@@ -5325,7 +5332,22 @@ export class D3D9Device {
             d3d9ReadbackCounters.lockReadbacks++;
             return this.adoptTwinReadback(texPtr, "textureReadbackForLock").then((answer) => answer === true);
         }
-        if (!this.textures.isRenderTarget(index) || !this.textures.getGpuTexture(index)) return null;
+        const texture = this.textures.getGpuTexture(index);
+        if (!this.textures.isRenderTarget(index) || !texture) return null;
+        if (this.skipCleanLockReadback && !this.textures.isCubeMap(index) && !this.borrowedTextureMemory?.has(texPtr)) {
+            const ledger = this.renderTargetWriteLedger ??= new GpuWriteLedger();
+            const shadow = this.renderTargetShadowSerials.get(texture);
+            if (shadow !== undefined) {
+                // Queued draws can target this texture. Flush before checking the ledger.
+                this.submitFrame(false);
+                if (!ledger.needsReadback(texture) && this.textures.getGpuTexture(index) === texture &&
+                    shadow === this.textures.getDataSerial(index)) {
+                    d3d9ReadbackCounters.lockReadbacksSkipped++;
+                    // A recorded split readback still owes its front a successful answer.
+                    return this.role === "render" ? Promise.resolve(true) : null;
+                }
+            }
+        }
         d3d9ReadbackCounters.lockReadbacks++;
         return this.downloadGpuTextureIntoData(index, index);
     }
@@ -6516,6 +6538,7 @@ export class D3D9Device {
                         : gpuTex.createView())
                     : null;
                 if (!view || !format) { ok = false; break; }
+                this.noteRenderTargetWrite(index);
                 const width = this.textures.getWidth(index);
                 const height = this.textures.getHeight(index);
                 for (const rect of rects) {
@@ -9634,6 +9657,8 @@ export class D3D9Device {
         const source = src ? resolve(src) : null;
         const destination = dst ? resolve(dst) : null;
         if ((src && !source) || (dst && !destination)) return false;
+        const dstIndex = dst ? this.textures.getIndex(dst.texturePtr) : null;
+        if (dstIndex !== null) this.noteRenderTargetWrite(dstIndex);
         return this.backendExecutor.stretchRect(source, destination, srcRect, dstRect, linear);
     }
 
@@ -9678,6 +9703,7 @@ export class D3D9Device {
             this.submitFrame(false);
             const targetFormat = this.renderTargetGpuFormats.get(index) ?? this.backend.getFormat();
             if (!targetFormat) return false;
+            this.noteRenderTargetWrite(index);
             if (!full) {
                 return this.backendExecutor.colorFillRect(
                     gpuTex.createView(), targetFormat, w, h,
@@ -12518,6 +12544,13 @@ export class D3D9Device {
             this.backendExecutor.drainArenaVerifyOnly();
         }
 
+        // Includes every MRT and its resolve image. Conservatively invalidate if
+        // the executor later drops the pass or the color write mask was empty.
+        if (hasExplicitTarget && this.renderTargetWriteLedger) {
+            for (const index of this.renderTargetIndices) {
+                if (index !== null) this.noteRenderTargetWrite(index);
+            }
+        }
         this.backendExecutor.execute(frame, uniforms, textureView, present, {
             videoOverlayCanvas,
             gdiOverlayCanvas,
