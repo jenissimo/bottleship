@@ -37,6 +37,7 @@ export interface DDrawHost {
 
 export const DDRAW_CONTEXT_FIELDS = {
     process: 'host', vtables: 'host', resourceProvider: 'host', presenter: 'host', backend: 'host', executor: 'host',
+    transferCensus: 'transient',
     display: 'save', desktopMode: 'save', cooperative: 'save', gdiSurfaceVisible: 'save', surfaces: 'save',
     ddraw7ObjectAddr: 'save', usedVidMem: 'save', textureHandles: 'transient', nextTextureHandle: 'save', defaults: 'host',
     deferredUploadManager: 'host', suppressPresent: 'save', gammaRamp: 'save', deferredSurfacePtrFrees: 'save',
@@ -110,6 +111,7 @@ export function captureDDrawState(host: DDrawHost): DDrawState {
 export function restoreDDrawState(host: DDrawHost, s: DDrawState): void {
     const c = host.context();
     if (c.textureHandles.size > 0 || c.surfaces.primary !== 0) throw new Error('ddraw: a savestate loads only into a fresh worker, before DirectDraw is used');
+    delete c.transferCensus;
     c.display = { ...s.display };
     c.desktopMode = { ...s.desktopMode };
     c.cooperative = { ...s.cooperative };

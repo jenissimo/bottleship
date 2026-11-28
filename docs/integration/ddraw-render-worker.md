@@ -44,6 +44,12 @@ round trips. Coverage starts with the first DirectDraw ledger decision. Use
 full local editions or a route into gameplay to get past an installer or
 intro screen.
 
+Set `DDRAW_CENSUS_FRAMES` and pass a 3D title to the census runner for a
+fixed-present geometry sample. It reports the declared vertex span, the
+contiguous vertex span referenced by WORD indices, and index bytes. This
+compares two packet sizes before resource reuse, state records or textures
+are included.
+
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a
 software-composited primary, a flip chain with aliases, a GPU-to-CPU blit,

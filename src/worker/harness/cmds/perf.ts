@@ -18,6 +18,8 @@ import type { HarnessService } from "../service";
 import { frameProfiler, type BadFrameCapture, type FrameSample } from "../../core/frame-profiler";
 import { profiler } from "../../core/profiler";
 import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
+import type { DDrawContext } from "../../modules/ddraw/context";
+import { startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
@@ -1108,6 +1110,20 @@ export function registerPerfCommands(svc: HarnessService): void {
         ...legacyReadbackCounters,
         guestPresentSerial: sys().services.render.getGuestPresentSerial(),
     }));
+
+    /** Measure DDraw's contiguous geometry spans over a guest-present window. */
+    svc.register("ddrawTransferCensus", (args) => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
+        const present = sys().services.render.getGuestPresentSerial();
+        const action = args[0];
+        if (action === "arm") context.transferCensus = startDDrawTransferCensus(present);
+        const sample = context.transferCensus;
+        if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
+        if (action === "stop") delete context.transferCensus;
+        const { startPresent, ...geometry } = sample;
+        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent };
+    });
 
     /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made
      *  it (memo hit / GPU holds the newest pixels / guest memory is current), and how many of
