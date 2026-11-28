@@ -65,6 +65,7 @@ setChildBootContext(() => ({
   config: EmulatorConfig.getInstance().snapshotForChild(),
   registry: System.getInstance().registry.serialize(),
   namedObjects: namedObjects.snapshot(),
+  debugFlags: appliedWorkerFlags(),
 }));
 setChildRegistrySink((mutation, childId) => System.getInstance().registry.applyMutation(mutation, { from: 'child', id: childId }));
 (globalThis as Record<string, unknown>).__childProcesses = childProcessHistory;
@@ -239,7 +240,7 @@ import { debugSession } from "./core/debug/debug-session";
 import { harnessService } from "./harness/service";
 import { HARNESS_RPC, HARNESS_CANCEL } from "./harness/rpc";
 import "./harness/commands"; // side-effect: register all harness commands
-import { noteAppliedWorkerFlag } from "./harness/cmds/dbg";
+import { appliedWorkerFlags, noteAppliedWorkerFlag } from "./harness/cmds/dbg";
 // onmessage handler families (static imports — worker bundled with inlineDynamicImports).
 import { handleAudioBridgeMessage } from "./worker-handlers/audio-bridge";
 import { handleLoggingMessage } from "./worker-handlers/logging";
@@ -3702,6 +3703,10 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (childBoot || System.getInstance().process) return;
     childBoot = event.data as ChildBoot;
     const boot = childBoot;
+    for (const [key, value] of Object.entries(boot.debugFlags ?? {})) {
+      (globalThis as Record<string, unknown>)[key] = value;
+      noteAppliedWorkerFlag(key);
+    }
     childStartupGate = new ChildStartupGate<ChildProcessPreparation>(
       () => postToParent({ type: 'child_ready', bootId: boot.bootId, processId: boot.processIdentity?.pid ?? boot.processId }),
       error => postToParent({

@@ -40,6 +40,19 @@ export function noteAppliedWorkerFlag(name: string): void {
     ((g[APPLIED_WORKER_FLAGS] ??= new Set<string>()) as Set<string>).add(name);
 }
 
+/** The flags applied through either door, with their values: what a child process boots
+ *  with (child-process.ts ChildBoot.debugFlags). Values a postMessage cannot carry are left out. */
+export function appliedWorkerFlags(): Record<string, unknown> {
+    const g = globalThis as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const name of (g[APPLIED_WORKER_FLAGS] as Set<string> | undefined) ?? []) {
+        const v = g[name];
+        if (typeof v === "function" || typeof v === "symbol") continue;
+        out[name] = v;
+    }
+    return out;
+}
+
 /** Decode a generated thunk stub (`B8 <id32> BA 77 B0 00 00 EF C2 <cleanup16>`). */
 function decodeStub(mem: Uint8Array, addr: number, names: Record<number, string> | undefined) {
     if (addr < 0 || addr + 12 > mem.length) return { valid: false as const, reason: "out of range" };

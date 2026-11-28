@@ -226,9 +226,10 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
 };
 
 /** Split a device the modules just created: an in-process twin, or (remote) the render worker's. */
+/** False: the stream replays in this worker and `twin` was null; attach again with one. */
 export function attachD3D9Split(front: D3D9Device, twin: D3D9Device | null, dispatcher: SplitDispatcher,
-    remote: SplitRemote | null): void {
-    attachSplit(d3d9SplitProfile, front, twin, dispatcher, remote);
+    remote: SplitRemote | null): boolean {
+    return attachSplit(d3d9SplitProfile, front, twin, dispatcher, remote);
 }
 
 /** The COM pointer the modules registered the device under: ring entries name it by pointer. */

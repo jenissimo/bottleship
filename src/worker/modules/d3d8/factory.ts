@@ -296,9 +296,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
                 device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
                 const remote = d3d8SplitWorkerWanted()
                     ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;
-                if (remote) {
-                    attachD3D8Split(device, null, dispatcher, remote);
-                } else {
+                if (!remote || !attachD3D8Split(device, null, dispatcher, remote)) {
                     const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
                     twin.useTwinArena(new D3D8TwinArena());
                     attachD3D8Split(device, twin, dispatcher);

@@ -599,7 +599,11 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
                 const remote = d3d9SplitWorkerWanted() ? await acquireD3D9RenderClient(dispatcher) : null;
                 if (remote) {
                     d3d9WasmArena.suspend();
-                    attachD3D9Split(device, null, dispatcher, remote);
+                    if (!attachD3D9Split(device, null, dispatcher, remote)) {
+                        const twin = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
+                        twin.isExtended = isExtended;
+                        attachD3D9Split(device, twin, dispatcher, null);
+                    }
                 } else if (!d3d9SplitWorkerWanted()) {
                     d3d9WasmArena.suspend();
                     const twin = new D3D9Device(backend, getD3D9MsaaCapabilityContract());

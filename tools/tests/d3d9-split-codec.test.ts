@@ -21,6 +21,12 @@ function roundTrip(values: unknown[], refs: SplitRefTable = noRefs): unknown[] {
 }
 
 describe('split codec', () => {
+    it('decodes repeated, non-ASCII and long strings exactly, record after record', () => {
+        const long = 'x'.repeat(200);
+        const values = ['vb', 'vb', 'ib', 'caf\u00e9', 'caf\u00e9', '\u{1F600}', long, { diffuse: 1 }, { diffuse: 2 }];
+        for (let round = 0; round < 3; round++) expect(roundTrip(values)).toEqual(values);
+    });
+
     it('names the nested position of a value that cannot cross, and only then', () => {
         const enc = new SplitEncoder(noRefs);
         expect(() => enc.value({ light: { colors: [1, { r: () => 0 }] } }, 'setLight(arg 1)'))
