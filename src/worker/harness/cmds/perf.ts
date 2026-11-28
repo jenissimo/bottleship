@@ -1117,7 +1117,7 @@ export function registerPerfCommands(svc: HarnessService): void {
         if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
         const present = sys().services.render.getGuestPresentSerial();
         const action = args[0];
-        if (action === "arm") ddrawTransferSamples.set(context, startDDrawTransferCensus(present));
+        if (action === "arm") ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true));
         const sample = ddrawTransferSamples.get(context);
         if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
         if (action === "stop") ddrawTransferSamples.delete(context);

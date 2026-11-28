@@ -50,6 +50,14 @@ contiguous vertex span referenced by WORD indices, and index bytes. This
 compares two packet sizes before resource reuse, state records or textures
 are included.
 
+Set `DDRAW_CENSUS_COPY_GEOMETRY=1` to exercise the same executor with
+owned vertex bytes and rebased indices. The runner checks that each draw
+in the window took the packet path. For a deterministic scene, run
+`tools/harness/diagnostics/ddraw-geometry-replay.harness.ts` with `WGB`
+set to the local bundle. It compares fingerprints at matching presents
+across two ordinary boots and one copy-geometry boot. This step checks
+geometry replay while surface state and the GPU executor stay local.
+
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a
 software-composited primary, a flip chain with aliases, a GPU-to-CPU blit,

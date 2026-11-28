@@ -42,6 +42,7 @@ import {
     logSurfaceState,
 } from "../../../modules/ddraw/surface-sync";
 import { guestMemoryBytes, type GuestBytes } from "../../../core/memory/guest-bytes";
+import type { DDrawGeometryPacket } from "../../../modules/ddraw/d3d/transfer-census";
 import { pumpReadbackPrefetch, prefetchAfterFlip } from "../../../modules/ddraw/surface-readback-prefetch";
 import type { LockRect } from "../../../modules/ddraw/lock-flags";
 // Side-effect import: registers the surface-side device-loss observer. Loaded here because
@@ -405,8 +406,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
     /** A vertex/index range a draw reads is there: the guest region map when the bytes are guest
      *  memory (unchanged for DirectDraw), the view's bounds over an arena that has none. */
-    private rangeReadable(memory: Uint8Array, address: number, size: number): boolean {
-        if (this.bytes.isGuestMemory) return isValidAddress(memory, address, size);
+    private rangeReadable(memory: Uint8Array, address: number, size: number, owned = false): boolean {
+        if (this.bytes.isGuestMemory && !owned) return isValidAddress(memory, address, size);
         return address >= 0 && size >= 0 && address + size <= memory.length;
     }
 
@@ -2493,7 +2494,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         vertexType: number,
         verticesAddr: number,
         count: number,
-        memory: Uint8Array,
+        source: Uint8Array | DDrawGeometryPacket,
         viewport: Viewport,
         texture: DirectDrawSurfaceState | null = null,
         renderStates: Int32Array,
@@ -2515,6 +2516,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     ): void {
         this.lastDrawDiagnostics.valid = false;
         if (this.DEBUG_SKIP_RENDERING) return;
+        const owned = !(source instanceof Uint8Array);
+        const memory = owned ? source.bytes : source;
         if (this.drawObserver && this.drawObserver({
             indexed: false, primitiveType, vertexType, vertexCount: count, verticesAddr,
             target, texture, stageTextures: stageTextures ?? null, renderStates, textureStates, memory,
@@ -2531,7 +2534,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.drawPointSprites(
                 target, vertexType, verticesAddr, count, memory, viewport, texture,
                 renderStates, textureStates, stageTextures ?? null, texMatrices ?? null,
-                lighting, sourceStride, mvpMatrix, worldViewMatrix ?? null
+                lighting, sourceStride, mvpMatrix, worldViewMatrix ?? null, owned
             );
             return;
         }
@@ -2629,7 +2632,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
 
         const vertexRange = count * stride;
-        if (!this.rangeReadable(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -2976,7 +2979,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         vCount: number,
         indicesAddr: number,
         iCount: number,
-        memory: Uint8Array,
+        source: Uint8Array | DDrawGeometryPacket,
         viewport: Viewport,
         texture: DirectDrawSurfaceState | null = null,
         renderStates: Int32Array,
@@ -3000,6 +3003,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     ): void {
         this.lastDrawDiagnostics.valid = false;
         if (this.DEBUG_SKIP_RENDERING) return;
+        const owned = !(source instanceof Uint8Array);
+        const memory = owned ? source.bytes : source;
         if (this.drawObserver && this.drawObserver({
             indexed: true, primitiveType, vertexType, vertexCount: vCount, verticesAddr,
             target, texture, stageTextures: stageTextures ?? null, renderStates, textureStates, memory,
@@ -3052,10 +3057,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // in-bounds, so the size heuristic below can't detect it on its own.
         let isUint32Indices = indexIsUint32;
         let indexDataSize = iCount * (isUint32Indices ? 4 : 2);
-        if (!this.rangeReadable(memory, indicesAddr, indexDataSize)) {
+        if (!this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
             // Only probe the wider width when the caller didn't pin the format.
             const fallbackIndexSize = iCount * 4;
-            if (!indexIsUint32 && this.rangeReadable(memory, indicesAddr, fallbackIndexSize)) {
+            if (!indexIsUint32 && this.rangeReadable(memory, indicesAddr, fallbackIndexSize, owned)) {
                 isUint32Indices = true;
                 indexDataSize = fallbackIndexSize;
                 Logger.warn(
@@ -3080,7 +3085,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const indexedBounds = retainedIndexKey === undefined ? undefined : this.retainedIndexRanges.findBounds(retainedIndexKey);
         let minRawIdx = indexedBounds?.min ?? Number.MAX_SAFE_INTEGER;
         let maxRawIdx = indexedBounds?.max ?? 0;
-        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize)) {
+        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
             // memory is a Uint8Array view into WASM linear memory with
             // byteOffset ~9.5MB. Must add memory.byteOffset when constructing
             // TypedArray views from memory.buffer.
@@ -3195,7 +3200,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
 
         const vertexRange = effectiveVCount * stride;
-        if (!directStreams && !this.rangeReadable(memory, sourceVerticesAddr, vertexRange)) {
+        if (!directStreams && !this.rangeReadable(memory, sourceVerticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -4468,7 +4473,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         lighting: FFPLightingState | undefined,
         sourceStride: number | undefined,
         mvpMatrix: Float32Array | undefined,
-        worldViewMatrix: Float32Array | null
+        worldViewMatrix: Float32Array | null,
+        owned: boolean,
     ): void {
         if (this.DEBUG_SKIP_RENDERING) return;
         if (count <= 0) return;
@@ -4476,7 +4482,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const packedStride = computeFvfStride(vertexType);
         const stride = sourceStride && sourceStride > 0 ? Math.max(sourceStride, packedStride) : packedStride;
         const vertexRange = count * stride;
-        if (!this.rangeReadable(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             return;
         }

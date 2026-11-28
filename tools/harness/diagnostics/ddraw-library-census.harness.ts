@@ -3,6 +3,7 @@
  * containing the demo bundles. Pass bundle filenames to run a subset or a full
  * local edition. DDRAW_CENSUS_MS sets the observation window per bundle.
  * Set DDRAW_CENSUS_FRAMES to record geometry after 180 warm-up presents.
+ * Set DDRAW_CENSUS_COPY_GEOMETRY=1 to render those draws from owned packets.
  */
 import { closeHarnessConnection, harness } from "../../harness";
 
@@ -16,6 +17,8 @@ const library = [
 const root = process.env.WGB_ROOT;
 const duration = Number(process.env.DDRAW_CENSUS_MS ?? "15000");
 const geometryFrames = Number(process.env.DDRAW_CENSUS_FRAMES ?? "0");
+const copyGeometry = process.env.DDRAW_CENSUS_COPY_GEOMETRY === "1";
+if (copyGeometry && !geometryFrames) throw new Error("Set DDRAW_CENSUS_FRAMES to replay owned geometry");
 if (!Number.isSafeInteger(geometryFrames) || geometryFrames < 0 || geometryFrames > 10000) {
     throw new Error("DDRAW_CENSUS_FRAMES must be between 0 and 10000");
 }
@@ -43,7 +46,7 @@ try {
             .openWgb(`${root.replace(/[\\/]$/, "")}/${bundle}`, { reload: false });
         if (geometryFrames) {
             scenario.tickFrames(180, { park: true })
-                .call("ddrawTransferCensus", "arm")
+                .call("ddrawTransferCensus", "arm", copyGeometry)
                 .tickFrames(geometryFrames, { park: true })
                 .call("ddrawTransferCensus", "stop");
         } else {
@@ -54,10 +57,11 @@ try {
         const ledger = result.named.ddrawLedgerCensus as Ledger | undefined;
         const count = ledger ? ledger.memoHit.decisions + ledger.gpuLatest.decisions + ledger.cpuLatest.decisions : 0;
         const geometry = result.named.ddrawTransferCensus as {
-            draws: number; presents: number; invalidRanges: number;
+            draws: number; presents: number; invalidRanges: number; packetDraws: number;
         } | undefined;
         if (!result.ok || count === 0 || (geometryFrames &&
-            (!geometry?.draws || geometry.presents !== geometryFrames || geometry.invalidRanges !== 0))) {
+            (!geometry?.draws || geometry.presents !== geometryFrames || geometry.invalidRanges !== 0 ||
+                (copyGeometry && geometry.packetDraws !== geometry.draws)))) {
             noCoverage.push(bundle);
         }
         decisions += count;
