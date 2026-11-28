@@ -2832,7 +2832,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const effectiveStride = !this.isDeclOnly() ? stride
             : programmableLink ? (stride > 0 ? stride : (this.declStreamStrides[0] ?? 0))
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
-        if (activeFvf === 0) {
+        // A vertex shader's stream-0 layout is its declaration, not an FVF (SetVertexShader with a
+        // handle leaves none): only the fixed-function path needs one.
+        if (activeFvf === 0 && !programmableLink) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawPrimitiveUP: no valid FVF for active vertex shader token=0x${this.getActiveVertexToken().toString(16)}`);
             return D3DERR_INVALIDCALL;
         }
@@ -3205,7 +3207,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const effectiveStride = !this.isDeclOnly() ? stride
             : programmableLink ? (stride > 0 ? stride : (this.declStreamStrides[0] ?? 0))
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
-        if (activeFvf === 0 || effectiveStride <= 0) {
+        if ((activeFvf === 0 && !programmableLink) || effectiveStride <= 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitiveUP: no valid FVF/stride for token=0x${this.getActiveVertexToken().toString(16)}`);
             return D3DERR_INVALIDCALL;
         }

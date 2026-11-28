@@ -252,6 +252,26 @@ describe("D3D8 draw answers come from CPU validation", () => {
     });
 });
 
+describe("UP draws through a vertex shader take stream 0's layout from its declaration", () => {
+    test("DrawPrimitiveUP and DrawIndexedPrimitiveUP with a shader handle bound draw", () => {
+        const a = programmableTwoStream(adapter());
+        a.setStreamSource(1, vb(a, 0x110, 4 * 8), 4);
+        expect(a.getActiveVertexToken() & 1).toBe(1);
+        expect(a.drawPrimitiveUP(TRILIST, 1, 0x8000, 12)).toBe(D3D_OK);
+        expect(a.drawIndexedPrimitiveUP(TRILIST, 0, 3, 1, 0x9000, false, 0x8000, 12)).toBe(D3D_OK);
+        expect(progDraws).toBe(2);
+        expect(ffpDraws).toBe(0);
+    });
+
+    test("without the programmable link a shader handle still has no fixed-function layout", () => {
+        const a = adapter();
+        const { handle } = a.createVertexShader(TWO_STREAM_DECL, VS11);
+        expect(a.setVertexShaderHandle(handle)).toBe(D3D_OK);
+        expect(a.drawPrimitiveUP(TRILIST, 1, 0x8000, 12) >>> 0).toBe(INVALIDCALL);
+        expect(a.drawIndexedPrimitiveUP(TRILIST, 0, 3, 1, 0x9000, false, 0x8000, 12) >>> 0).toBe(INVALIDCALL);
+    });
+});
+
 describe("a GPU-side failure after validation answers D3D_OK and draws nothing", () => {
     test("no GPU device for the programmable upload", () => {
         const a = programmableTwoStream(adapter());
@@ -274,6 +294,7 @@ describe("a GPU-side failure after validation answers D3D_OK and draws nothing",
         pipelineId = -1;
         expect(a.drawPrimitive(TRILIST, 0, 1)).toBe(D3D_OK);
         expect(a.drawIndexedPrimitive(TRIFAN, 0, 4, 0, 2)).toBe(D3D_OK);
+        expect(a.drawPrimitiveUP(TRILIST, 1, 0x8000, 12)).toBe(D3D_OK);
         expect(progDraws).toBe(0);
     });
 });
