@@ -15,6 +15,7 @@ import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
 import { colorSeedPixels, readbackSourceRect, resolveReadback } from "./opengl-readback";
+import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import { scissorRect, viewportRect } from "./opengl-render-space";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
 import {
@@ -637,6 +638,7 @@ export class OpenGLBackendExecutor {
     }
 
     destroy(): void {
+        releaseReadbackStaging(this);
         for (const tex of this.textureCache.values()) {
             tex.texture.destroy();
         }
@@ -774,10 +776,9 @@ export class OpenGLBackendExecutor {
      */
     async readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
         const device = this.backend.getDevice();
-        const queue = this.backend.getQueue();
         const texture = this.offscreenTexture;
         const size = this.offscreenSize;
-        if (!device || !queue || !texture || !size || !this.offscreenInitialized) return null;
+        if (!device || !texture || !size || !this.offscreenInitialized) return null;
         if (width <= 0 || height <= 0) return null;
         const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
         const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
@@ -785,30 +786,15 @@ export class OpenGLBackendExecutor {
 
         const scale = this.renderScale;
         const rect = readbackSourceRect(x, y, width, height, guestH, scale, size.width, size.height);
-        const bytesPerRow = (rect.width * 4 + 255) & ~255;
-        const staging = device.createBuffer({
-            size: bytesPerRow * rect.height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        let pixels: Uint8Array | null = null;
+        await readTextureRegion(device, {
+            owner: this, texture, region: rect,
+            stillCurrent: () => texture === this.offscreenTexture,
+        }, (rows, stride, _rowBytes, _height, format) => {
+            pixels = resolveReadback(rows, stride, rect, x, y, width, height, guestH, scale, format.startsWith("bgra"));
+            return true;
         });
-        try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                { texture, origin: { x: rect.x, y: rect.y, z: 0 } },
-                { buffer: staging, bytesPerRow, rowsPerImage: rect.height },
-                { width: rect.width, height: rect.height, depthOrArrayLayers: 1 },
-            );
-            queue.submit([encoder.finish()]);
-            await staging.mapAsync(GPUMapMode.READ);
-            const mapped = new Uint8Array(staging.getMappedRange());
-            const out = resolveReadback(
-                mapped, bytesPerRow, rect, x, y, width, height, guestH, scale,
-                this.targetFormat === "bgra8unorm",
-            );
-            staging.unmap();
-            return out;
-        } finally {
-            staging.destroy();
-        }
+        return pixels;
     }
 
     seedColor(rgba: Uint8Array, width: number, height: number): void {

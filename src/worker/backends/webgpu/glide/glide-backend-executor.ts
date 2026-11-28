@@ -17,6 +17,7 @@ import { statsOverlay } from "../../../core/stats-overlay";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
+import { readGpuTextureRgba, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 
 function unpackColorU32(color: number): { r: number; g: number; b: number; a: number } {
     const c = color >>> 0;
@@ -131,8 +132,6 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
     // 2's underwater pass) renders a black screen. Armed lazily on the first read lock
     // so titles that never read the frame buffer pay nothing.
     private mirrorEnabled = false;
-    private mirrorBuffer: GPUBuffer | null = null;
-    private mirrorBufferBytes = 0;
     private mirrorRgba: Uint8Array | null = null;
     private mirrorSize: { width: number; height: number } | null = null;
     private mirrorInFlight = false;
@@ -582,7 +581,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         }
 
         queue.submit([encoder.finish()]);
-        this.captureFramebufferMirror(device, queue);
+        this.captureFramebufferMirror(device);
 
         this.metrics.frames++;
         this.hasRenderedFrame = true;
@@ -753,52 +752,29 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.blitLfbScaled(encoder, scale, targetW, targetH);
     }
 
-    private captureFramebufferMirror(device: GPUDevice, queue: GPUQueue): void {
-        if (!this.mirrorEnabled || this.mirrorInFlight) return;
-        if (!this.offscreenTexture || !this.offscreenSize) return;
+    private captureFramebufferMirror(device: GPUDevice): void {
+        const texture = this.offscreenTexture;
+        const size = this.offscreenSize;
+        if (!this.mirrorEnabled || this.mirrorInFlight || !texture || !size) return;
 
-        const { width, height } = this.offscreenSize;
-        const paddedRow = Math.ceil(width * 4 / 256) * 256;
-        const bytes = paddedRow * height;
-        if (!this.mirrorBuffer || this.mirrorBufferBytes < bytes) {
-            this.mirrorBuffer?.destroy();
-            this.mirrorBuffer = device.createBuffer({
-                size: bytes,
-                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-            });
-            this.mirrorBufferBytes = bytes;
-        }
-        const buffer = this.mirrorBuffer;
-
-        const encoder = device.createCommandEncoder();
-        encoder.copyTextureToBuffer(
-            { texture: this.offscreenTexture },
-            { buffer, bytesPerRow: paddedRow },
-            { width, height, depthOrArrayLayers: 1 },
-        );
-        queue.submit([encoder.finish()]);
-
+        const { width, height } = size;
+        const generation = this.disposeGeneration;
         this.mirrorInFlight = true;
-        const bgra = (this.backend.getFormat() ?? "bgra8unorm").startsWith("bgra");
-        const gen = this.disposeGeneration;
-        void buffer.mapAsync(GPUMapMode.READ).then(() => {
-            if (gen !== this.disposeGeneration) {
-                // Disposed while this was in flight: dispose() deliberately left the
-                // buffer alone because it was mapped, so destroying it is ours to do.
-                buffer.unmap();
-                buffer.destroy();
-                return;
-            }
-            const mapped = new Uint8Array(buffer.getMappedRange());
+        void readTextureRegion(device, {
+            owner: this, texture,
+            region: { x: 0, y: 0, width, height },
+            stillCurrent: () => generation === this.disposeGeneration && texture === this.offscreenTexture,
+        }, (mapped, stride, rowBytes, _height, format) => {
             if (!this.mirrorRgba || this.mirrorRgba.length !== width * height * 4) {
                 this.mirrorRgba = new Uint8Array(width * height * 4);
             }
             const out = this.mirrorRgba;
+            const bgra = format.startsWith("bgra");
             for (let y = 0; y < height; y++) {
-                const src = y * paddedRow;
-                const dst = y * width * 4;
+                const src = y * stride;
+                const dst = y * rowBytes;
                 if (!bgra) {
-                    out.set(mapped.subarray(src, src + width * 4), dst);
+                    out.set(mapped.subarray(src, src + rowBytes), dst);
                     continue;
                 }
                 for (let x = 0; x < width; x++) {
@@ -811,14 +787,9 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
                 }
             }
             this.mirrorSize = { width, height };
-            buffer.unmap();
-        }).catch(() => {
-            // A lost device or a destroyed buffer: the mirror simply stays at its
-            // last good frame rather than taking the frame loop down with it.
+            return true;
         }).finally(() => {
-            // Only the generation that started this readback owns the flag; a later
-            // executor must not have its in-flight state cleared by an old callback.
-            if (gen === this.disposeGeneration) this.mirrorInFlight = false;
+            if (generation === this.disposeGeneration) this.mirrorInFlight = false;
         });
     }
 
@@ -831,51 +802,10 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
 
         const width = this.offscreenSize.width;
         const height = this.offscreenSize.height;
-        const bytesPerPixel = 4;
-        const rowBytes = width * bytesPerPixel;
-        const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
-        const readbackSize = paddedRowBytes * height;
-
-        const readback = device.createBuffer({
-            size: readbackSize,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-
-        const encoder = device.createCommandEncoder();
-        encoder.copyTextureToBuffer(
-            { texture: this.offscreenTexture },
-            { buffer: readback, bytesPerRow: paddedRowBytes },
-            { width, height, depthOrArrayLayers: 1 },
-        );
-
-        queue.submit([encoder.finish()]);
-        await queue.onSubmittedWorkDone();
-
-        await readback.mapAsync(GPUMapMode.READ);
-        const mapped = new Uint8Array(readback.getMappedRange());
-        const pixels = new Uint8ClampedArray(width * height * bytesPerPixel);
-        // The offscreen carries the canvas's preferred format (bgra8unorm on most desktops)
-        // while ImageData is always RGBA — copying rows straight through hands back a
-        // red/blue-swapped frame that still looks plausible. Same swizzle the screen route
-        // (WebGPUBackend.captureScreen) applies; the two must not disagree about colour.
-        // Alpha forced opaque, as on the screen route (WebGPUBackend.captureMirroredFrame):
-        // this offscreen is the swap-chain image and the canvas is alphaMode:"opaque", so its
-        // alpha is not coverage. Carried into ImageData it premultiplies the picture away and
-        // the capture returns a transparent PNG that reads as a plausible black frame.
-        const swapRB = (this.backend.getFormat() ?? "bgra8unorm") === "bgra8unorm";
-        for (let y = 0; y < height; y++) {
-            const src = y * paddedRowBytes;
-            const dst = y * rowBytes;
-            for (let x = 0, s = src, d = dst; x < width; x++, s += 4, d += 4) {
-                pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
-                pixels[d + 1] = mapped[s + 1]!;
-                pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
-                pixels[d + 3] = 255;
-            }
-        }
-        readback.unmap();
-        readback.destroy();
-
+        const rgba = await readGpuTextureRgba(device, queue, this.offscreenTexture, width, height);
+        // The swap chain composites as opaque, regardless of the stored alpha.
+        for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+        const pixels = new Uint8ClampedArray(rgba);
         const canvas = new OffscreenCanvas(width, height);
         const ctx = canvas.getContext("2d");
         if (!ctx) {
@@ -926,18 +856,12 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
 
         this.samplers.clear();
 
-        // An in-flight readback still holds the buffer mapped; its callback sees the
-        // bumped generation and destroys it there.
         this.disposeGeneration++;
-        if (this.mirrorBuffer && !this.mirrorInFlight) {
-            this.mirrorBuffer.destroy();
-        }
+        releaseReadbackStaging(this);
         this.mirrorInFlight = false;
         this.lfbStagingBuffer?.destroy();
         this.lfbStagingBuffer = null;
         this.lfbStagingBytes = 0;
-        this.mirrorBuffer = null;
-        this.mirrorBufferBytes = 0;
         this.mirrorRgba = null;
         this.mirrorSize = null;
 
