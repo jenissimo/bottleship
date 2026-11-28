@@ -2187,6 +2187,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
+    system.process?.applyOsEnvironment();
     // The AOT cache key includes manifest-controlled CPU flags such as relaxed FPU,
     // so prepare only after the current bundle config has been applied.
     //
