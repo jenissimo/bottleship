@@ -6,7 +6,6 @@ import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { DDrawWebGPUExecutor } from "../../backends/webgpu/ddraw/ddraw-backend-executor";
 import { DirectDrawSurfaceState } from "./com-objects";
 import { DeferredUploadManager } from "./deferred-upload-manager";
-import type { DDrawTransferCensus } from "./d3d/transfer-census";
 
 /**
  * Texture handle entry - stores GPU texture independently of COM object lifetime.
@@ -46,7 +45,6 @@ export type DDrawContext = {
     presenter: DDrawPresenter;
     backend?: WebGPUBackend;
     executor?: DDrawWebGPUExecutor;
-    transferCensus?: DDrawTransferCensus;
     display: {
         width: number;
         height: number;

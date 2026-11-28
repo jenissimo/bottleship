@@ -19,7 +19,7 @@ import { frameProfiler, type BadFrameCapture, type FrameSample } from "../../cor
 import { profiler } from "../../core/profiler";
 import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
 import type { DDrawContext } from "../../modules/ddraw/context";
-import { startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
+import { ddrawTransferSamples, startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
@@ -1117,10 +1117,10 @@ export function registerPerfCommands(svc: HarnessService): void {
         if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
         const present = sys().services.render.getGuestPresentSerial();
         const action = args[0];
-        if (action === "arm") context.transferCensus = startDDrawTransferCensus(present);
-        const sample = context.transferCensus;
+        if (action === "arm") ddrawTransferSamples.set(context, startDDrawTransferCensus(present));
+        const sample = ddrawTransferSamples.get(context);
         if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
-        if (action === "stop") delete context.transferCensus;
+        if (action === "stop") ddrawTransferSamples.delete(context);
         const { startPresent, ...geometry } = sample;
         return { ...geometry, startPresent, endPresent: present, presents: present - startPresent };
     });

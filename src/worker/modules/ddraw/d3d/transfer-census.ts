@@ -1,4 +1,8 @@
 import { isValidAddress } from "../../../core/memory/address-guard";
+import type { DDrawContext } from "../context";
+
+/** @transient(harness-only samples keyed by the session's context) */
+export const ddrawTransferSamples = new WeakMap<DDrawContext, DDrawTransferCensus>();
 
 export interface DDrawTransferCensus {
     startPresent: number;

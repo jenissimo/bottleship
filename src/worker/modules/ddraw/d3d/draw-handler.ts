@@ -38,7 +38,7 @@ import {
 import { computeFvfStride } from "../../../backends/webgpu/ddraw/compute/vertex-converter";
 import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-profiler";
 import * as frameCapture from "../frame-capture";
-import { countDDrawGeometry } from "./transfer-census";
+import { countDDrawGeometry, ddrawTransferSamples } from "./transfer-census";
 import { MAX_FFP_SAMPLED_STAGES } from "../../../backends/webgpu/ddraw/ffp-stages";
 
 // Reusable per-draw stage-texture array (index = stage; stage 0 rides its own param).
@@ -594,8 +594,9 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         }
         drawCostProfiler.add(DC.resolve, _tResolve);
 
-        if (context.transferCensus) {
-            countDDrawGeometry(context.transferCensus, mem, lpVertices >>> 0, count,
+        const transferSample = ddrawTransferSamples.get(context);
+        if (transferSample) {
+            countDDrawGeometry(transferSample, mem, lpVertices >>> 0, count,
                 computeFvfStride(vtype), isIndexed ? lpIndices >>> 0 : 0, iCount);
         }
         if (isIndexed) {
