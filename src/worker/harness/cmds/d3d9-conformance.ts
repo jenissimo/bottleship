@@ -355,6 +355,21 @@ async function assertCleanReadback(s: Scene, device: number, rt: number, out: Co
     }
 }
 
+async function assertLiveBackbuffer(s: Scene, device: number, sys: number, out: ConformanceCheck[]): Promise<void> {
+    const name = "rtdata.liveBackbuffer";
+    try {
+        const ptr = s.alloc(4);
+        await s.must("IDirect3DDevice9_GetBackBuffer", [device, 0, 0, 0, ptr]);
+        const backbuffer = s.u32(ptr);
+        await s.clearTo(device, backbuffer, GREEN);
+        await s.must("IDirect3DDevice9_Present", [device, 0, 0, 0, 0]);
+        await s.clearTo(device, backbuffer, BLUE);
+        out.push(colourRow(name, GRTD, BLUE, await s.readBackPixel(device, backbuffer, sys, 0, 0)));
+    } catch (e) {
+        out.push(setupFailure(name, GRTD, e));
+    }
+}
+
 /**
  * A 1x1 lock at (x,y) must address THAT pixel. The surface is painted with a per-pixel
  * gradient first: over one flat colour this assertion cannot fail however wrong pBits is,
@@ -489,7 +504,10 @@ export async function runD3D9Conformance(opts: {
         await assertRenderTargetLock(s, device, rt, checks);
         await assertSubRectLock(s, sys, checks);
         await assertLockFlags(s, device, rt, sys, checks);
-        if (opts.cleanLockReadback) await assertCleanReadback(s, device, rt, checks);
+        if (opts.cleanLockReadback) {
+            await assertCleanReadback(s, device, rt, checks);
+            await assertLiveBackbuffer(s, device, sys, checks);
+        }
 
         const failed = checks.filter((c) => !c.pass).length;
         return {

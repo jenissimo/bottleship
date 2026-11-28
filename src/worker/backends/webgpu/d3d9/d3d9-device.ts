@@ -5212,11 +5212,15 @@ export class D3D9Device {
      * and shipped before the twin is asked.
      */
     private async adoptTwinReadback(texPtr: number, method: string): Promise<unknown> {
+        const index = this.textures.getIndex(texPtr);
+        if (index === null) return undefined;
+        const data = this.textures.getData(index);
+        const serial = this.textures.getDataSerial(index);
         await null;
         const fetched = await this.splitFetchTexture?.(texPtr, method);
-        const index = this.textures.getIndex(texPtr);
-        const data = index === null ? null : this.textures.getData(index);
-        if (!fetched?.data || index === null || !data) return undefined;
+        if (!fetched || (fetched.answer !== true && fetched.answer !== 0)) return fetched?.answer;
+        if (!fetched.data || !data || this.textures.getData(index) !== data ||
+            this.textures.getDataSerial(index) !== serial) return undefined;
         data.set(fetched.data.subarray(0, data.length));
         this.textures.noteDataWritten(index);
         if (!this.publishBorrowedTexturePixels(texPtr, data)) return undefined;
@@ -5269,6 +5273,9 @@ export class D3D9Device {
         }
 
         this.submitFrame(false);
+        const dstData = this.textures.getData(dstIdx);
+        if (!dstData) return D3DERR_INVALIDCALL;
+        const dstSerial = this.textures.getDataSerial(dstIdx);
         let shot: { rgba: Uint8Array; width: number; height: number };
         try {
             shot = await this.backendExecutor.readPresentedRgba({ live: true });
@@ -5279,8 +5286,8 @@ export class D3D9Device {
             return D3DERR_INVALIDCALL;
         }
 
-        const dstData = this.textures.getData(dstIdx);
-        if (!dstData) return D3DERR_INVALIDCALL;
+        if (this.textures.getData(dstIdx) !== dstData ||
+            this.textures.getDataSerial(dstIdx) !== dstSerial) return D3DERR_INVALIDCALL;
         const dstPitch = this.textures.getPitch(dstIdx);
         const width = Math.min(shot.width, this.textures.getWidth(dstIdx));
         const height = Math.min(shot.height, this.textures.getHeight(dstIdx));

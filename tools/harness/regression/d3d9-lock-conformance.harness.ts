@@ -18,7 +18,7 @@
  */
 
 import { mutationVerdict } from "../../../src/worker/harness/cmds/d3d9-conformance-eval";
-import { harness } from "../../harness";
+import { closeHarnessConnection, harness } from "../../harness";
 
 interface Check { name: string; source: string; expected: string; observed: string; pass: boolean; note?: string }
 interface Result {
@@ -73,6 +73,8 @@ if (!process.env.SKIP_MUTATIONS) {
         if (missed.length) blind.push(`${m.name} (groups still green: ${missed.join(", ")})`);
     }
 }
+
+closeHarnessConnection();
 
 if (clean.failed) {
     console.log(`\nFAIL: ${clean.failed} conformance row(s) — a D3D9 lock is not serving rendered pixels`);
