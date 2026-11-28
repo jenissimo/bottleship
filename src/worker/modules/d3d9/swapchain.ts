@@ -385,12 +385,14 @@ function swapChainPresent(_ctx: unknown, memory: Uint8Array, args: number[]): nu
     // DEVICELOST result from leaving phantom presentation history behind.
     const hr = record.presentation.validatePresent(record.index, request);
     if (hr !== D3D_OK) return hr;
-    return record.device.present().then((result) => {
+    const afterPresent = (result: number): number => {
         if (result !== D3D_OK) return result;
         const recorded = record.presentation.present(record.index, request);
         if (recorded === D3D_OK) notifyDeviceSubmission(record.devicePtr);
         return recorded;
-    });
+    };
+    const presented = record.device.present();
+    return typeof presented === "number" ? afterPresent(presented) : presented.then(afterPresent);
 }
 
 /** Record the device-level Present/PresentEx request against the implicit chain.

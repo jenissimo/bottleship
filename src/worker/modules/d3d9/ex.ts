@@ -496,7 +496,7 @@ export function createExExports(base: Record<string, ThunkImplementation> = {}):
             flags,
         );
         if (validated !== D3D_OK) return validated;
-        return device.presentEx(flags).then((hr) => {
+        const afterPresent = (hr: number): number => {
             if (hr !== D3D_OK) return hr;
             const recorded = recordDevicePresent(
                 args[0] >>> 0,
@@ -512,7 +512,9 @@ export function createExExports(base: Record<string, ThunkImplementation> = {}):
             // through the presenter; DONOTWAIT/WASSTILLDRAWING must not advance queries.
             notifyDeviceSubmission(args[0] >>> 0);
             return hr;
-        });
+        };
+        const presented = device.presentEx(flags);
+        return typeof presented === "number" ? afterPresent(presented) : presented.then(afterPresent);
     };
     exports['IDirect3DDevice9Ex_Reset'] = (ctx, mem, args) => {
         const devicePtr = args[0] >>> 0;

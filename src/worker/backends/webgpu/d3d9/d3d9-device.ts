@@ -690,6 +690,10 @@ export class D3D9Device {
     /** On a front whose twin is in another worker: resolves when the twin is close enough
      *  behind that another frame may be recorded (back-pressure; see split.ts). */
     splitPresentGate: (() => Promise<void>) | null = null;
+    splitPresentReady: (() => boolean) | null = null;
+    /** Guest-side Presents that completed synchronously / that parked the guest thread. */
+    presentsReleased = 0;
+    presentParks = 0;
     /** A split front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote = false;
     /** On a split front: the twin's level-0 shadow of a texture after its GPU readbacks settled,
@@ -9221,24 +9225,41 @@ export class D3D9Device {
         this.swapEffect = rawSwapEffect >>> 0;
     }
 
-    async present(): Promise<number> {
+    /**
+     * IDirect3DDevice9::Present. Completes synchronously when neither the frame pacer nor the
+     * render worker's backlog has anything to hold it for, so the guest thread parks only for
+     * a wait that exists.
+     */
+    present(): number | Promise<number> {
         d3d9PerfInc("present");
         // Nothing to present onto. Returning D3D_OK is the faithful answer for a Present on a
         // lost device: real D3D9 answers D3DERR_DEVICELOST there, and TestCooperativeLevel
         // (which the app polls for exactly this) already says so — see the loss contract.
         if (this.gpuGone) return 0x88760868;
         const presentStart = frameProfiler.startTimer();
-        const guestSide = this.role !== "render";
-
+        if (this.role === "render") return this.presentReleased(presentStart, false);
         // Frame Pacer: hold for the swap interval the device was created with. An rAF permit,
         // not a GPU fence — counted apart from the readback fences for exactly that reason.
-        if (guestSide) {
-            if (this.splitPresentGate) await this.splitPresentGate();
+        if ((!this.splitPresentGate || this.splitPresentReady?.() === true) &&
+            framePacer.tryReleasePresent(this.presentInterval)) {
             d3d9NoteFence("presentPermit");
-            await framePacer.waitForPresentInterval(this.presentInterval);
             framePacer.reserveFrameSlot();
+            this.presentsReleased++;
+            return this.presentReleased(presentStart, true);
         }
+        this.presentParks++;
+        return this.parkPresent(presentStart);
+    }
 
+    private async parkPresent(presentStart: number): Promise<number> {
+        if (this.splitPresentGate) await this.splitPresentGate();
+        d3d9NoteFence("presentPermit");
+        await framePacer.waitForPresentInterval(this.presentInterval);
+        framePacer.reserveFrameSlot();
+        return this.presentReleased(presentStart, true);
+    }
+
+    private presentReleased(presentStart: number, guestSide: boolean): number {
         this.lastActualPresent = performance.now();
         if (this.role !== "front") this.fetchAuditOnPresent();
         // Defensive: if the guest left an RT bound at Present, flush its work to that RT, then
@@ -9322,7 +9343,7 @@ export class D3D9Device {
      * command batch still has work, return WASSTILLDRAWING instead of silently entering the
      * ordinary throttled Present path.  The remaining documented flags only describe the
      * content/monitor policy and are harmless for this single-output presenter. */
-    async presentEx(flags: number): Promise<number> {
+    presentEx(flags: number): number | Promise<number> {
         const known = 0x1f; // D3DPRESENT_DONOTWAIT plus the Ex content/monitor flags
         if ((flags >>> 0) & ~known) return 0x8876086c; // D3DERR_INVALIDCALL
         if ((flags & 0x1) !== 0 && this.hasPendingWork()) return 0x8876021c;
