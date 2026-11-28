@@ -2,6 +2,8 @@ import {test,expect,afterEach} from "bun:test";
 import {io,type Socket} from "socket.io-client";
 import {createPublicLanServer as createLanServer,type LanServer,type LanServerOptions} from "./public-server";
 import {encodeDatagram,PROTO_TCP} from "../src/protocol";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 const servers:LanServer[]=[],clients:Socket[]=[],raw:WebSocket[]=[];
 afterEach(async()=>{for(const c of clients.splice(0))c.disconnect();for(const c of raw.splice(0))c.close();for(const s of servers.splice(0))await s.close();});
 function finite<T>(p:Promise<T>,label:string):Promise<T>{
@@ -11,7 +13,7 @@ function event(c:Socket,name:string){return finite(new Promise<any[]>(r=>c.once(
 async function start(options:LanServerOptions={}){const server=createLanServer({port:0,...options});servers.push(server);return {server,port:await server.listen()};}
 const auth=(id:number)=>({version:1,room:"room",clientId:"synthetic-client-"+id.toString().padStart(8,"0"),node:[2,0,0,0,0,id]});
 async function client(port:number,id:number,transport:"polling"|"websocket"="websocket"){
- const c=io("http://127.0.0.1:"+port,{autoConnect:false,transports:[transport],reconnection:false,auth:auth(id)});
+ const c=io("http://127.0.0.1:"+port,{agent:relayAgent as never,autoConnect:false,transports:[transport],reconnection:false,auth:auth(id)});
  clients.push(c);const ready=event(c,"ready");c.connect();await ready;return c;
 }
 for(const transport of ["websocket","polling"] as const)for(const name of ["unknown","resolve","cancelResolve","badDns"]){

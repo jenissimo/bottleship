@@ -6,13 +6,13 @@ import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import type {TcpHostLeaseRpc} from "../../src/worker/net/tcp-host-lease-rpc";
 import {relayClientAgent} from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,label:string) {
-    const deadline=Date.now()+5000;
-    while (!check()) {if(Date.now()>=deadline)throw Error("Deadline: "+label);await pause(2);}
-}
+const until = waitOn(lanTraffic);
 const reply=(leaseId:number)=>({leaseId,address:{node:[2,1,127,0,0,1],port:47624},allowedNodes:[[2,1,127,0,0,1]]});
+// The polling drain is ~500 sequential HTTP round trips; its waits are progress-bounded, so
+// the test budget must not be the thing that fails a saturated host.
 for (const transport of ["websocket","polling"] as const) test("dormant TCP Host shares bounded reliable queue and owns late ACK, "+transport,async()=>{
     // Replace only the TCP control handlers on this owned real server so that
     // the request remains pending until the test deliberately supplies READY.
@@ -71,4 +71,4 @@ for (const transport of ["websocket","polling"] as const) test("dormant TCP Host
         net.reset();net.attach(null);link.close();
         agent.destroy();await server.close();
     }
-},15000);
+},60_000);

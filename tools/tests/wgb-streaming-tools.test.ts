@@ -7,6 +7,8 @@ import { diskWgbEtag, wgbEtag } from "../../deploy/wgb-etag";
 import { WgbCache } from "../../src/worker/runtime/filesystem/wgb-cache";
 import { FakeDirHandle } from "./fixtures/fake-opfs";
 import { ZipStoreWriter } from "../internal/zip-store-writer";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 function fixture(): string {
     const logs = resolve("logs"); mkdirSync(logs, { recursive: true });

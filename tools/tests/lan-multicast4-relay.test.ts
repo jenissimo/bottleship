@@ -3,12 +3,16 @@ import {RootNetworkNamespace} from "../../src/worker/core/network-namespace";
 import {LanNetwork,type LanDatagram} from "../../src/worker/net/lan-network";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {PROTO_UDP} from "../../src/worker/net/netplay-wire";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 class ControlWorker extends EventTarget{
  private ports:MessagePort[]=[];
  postMessage(m:any){const p=m.control;this.ports.push(p,m.network.port);p.onmessage=e=>{const v=e.data;if(["barrier","finish","shutdown"].includes(v.type))p.postMessage({type:v.type==="shutdown"?"shutdownDone":v.type==="finish"?"finished":"barrierDone",id:v.id});};p.start();}
  unref(){}terminate(){this.ports.forEach(p=>p.close());this.dispatchEvent(new Event("close"));}
 }
-function root(id:number){const network=new LanNetwork(Uint8Array.of(2,0,0,29,1,id)),saved=globalThis.Worker;let host:RootNetworkNamespace;try{globalThis.Worker=ControlWorker as unknown as typeof Worker;host=new RootNetworkNamespace(network,8);}finally{globalThis.Worker=saved;}return {network,host:host!};}
+function root(id:number){const network=new LanNetwork(Uint8Array.of(2,0,0,29,1,id)),saved=globalThis.Worker;let host:RootNetworkNamespace;try{globalThis.Worker=ControlWorker as unknown as typeof Worker;host=new RootNetworkNamespace(network,8,undefined,relayAgent);}finally{globalThis.Worker=saved;}return {network,host:host!};}
 function child(host:RootNetworkNamespace,config:any){
  const lease=host.createChild(),worker=new Worker(new URL("./fixtures/multicast4-namespace-worker.ts",import.meta.url).href,{type:"module"});
  let serial=0;const pending=new Map<number,{ok:(v:any)=>void;fail:(e:Error)=>void;timer:ReturnType<typeof setTimeout>}>();
@@ -17,7 +21,7 @@ function child(host:RootNetworkNamespace,config:any){
  const ready=call({boot:lease.boot,config},[lease.boot.port]);
  return {ready,call,async close(){const stopped=new Promise<void>(ok=>worker.addEventListener("close",()=>ok(),{once:true}));worker.terminate();lease.close();for(const p of pending.values()){clearTimeout(p.timer);p.fail(Error("closed"));}pending.clear();await stopped;}};
 }
-async function until(check:()=>boolean|Promise<boolean>){const end=Date.now()+5000;while(!await check()){if(Date.now()>end)throw Error("multicast delivery timeout");await new Promise(ok=>setTimeout(ok,5));}}
+const until = waitOn(lanTraffic);
 const G=[239,255,42,17],H=[239,255,42,18],port=6293;
 for(const transport of ["websocket","polling"] as const)test(transport+" preserves multicast across actual child Worker, broker and room",async()=>{
  const server=createLanServer({port:0,transports:[transport]}),url="http://127.0.0.1:"+await server.listen(),config={serverUrl:url,room:"multicast-worker-"+transport};

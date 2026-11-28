@@ -6,6 +6,8 @@ import {
     buildFlipSeries, computeFlipLedger, extractPresentLedger, extractThreadNames,
     reportFlipLedger, reportRenderFrames,
 } from "../analyze-trace";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const FIXTURES = {
     twoThread: "tools/tests/fixtures/analyze-trace-two-thread-flip.json",
