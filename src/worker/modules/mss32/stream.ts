@@ -151,10 +151,10 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
             // not a stream. The sniff is one resident header read; when it adopts, the
             // stream is already playable before this call returns.
             const sniff = sniffVfsStream(ctx, stream, filenameStr);
-            if (sniff === "not-audio") {
+            if (sniff === "not-audio" || sniff === "not-found") {
                 Logger.warn(LogCategory.SYSTEM,
                     `MSS32: _AIL_open_stream@12: "${filenameStr}" is not a stream Miles can play — returning 0`);
-                discardStream(ctx, stream, "not a playable stream format");
+                discardStream(ctx, stream, sniff === "not-found" ? "no such file" : "not a playable stream format");
                 return 0;
             }
             if (sniff !== "incremental") {
