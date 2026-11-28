@@ -79,7 +79,7 @@ import {
     D3DVector,
 } from "./types";
 import { setDeviceRenderTarget } from "./texture-manager";
-import { surfaceSyncManager, syncActiveGdiContextBeforeD3D } from "../surface-sync";
+import { setAuthorityCpu, surfaceSyncManager, syncActiveGdiContextBeforeD3D } from "../surface-sync";
 import { createDeviceStubsExports } from "./device-impl-stubs";
 import { createStridedDrawHandlers } from "./strided-draw";
 import { frustumPlanesFromCombined, sphereVisibilityBits, clipBitsToD3dVis } from "./sphere-visibility";
@@ -1366,10 +1366,10 @@ export const createDeviceExports = (
 
         // Mark destination dirty for GPU sync
         if (isRenderSurface(dstState)) {
-            dstState.gpuDirty = true;
             dstState.rgbaScratch = undefined;
             dstState.rgbaScratchVersion = undefined;
-            dstState.version = (dstState.version || 0) + 1;
+            // The CPU copy is now authoritative; the ledger must hear it with the version.
+            setAuthorityCpu(dstState);
         } else if (isBitmapTexture(dstState)) {
             dstState.gpuNeedsUpload = true;
         }
