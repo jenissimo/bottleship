@@ -231,6 +231,7 @@ describe('WBUF pair-run fusion — the ledger is identical however the run is co
         expect(declinedArm.tail).toBe(off.tail);
     });
 
+    // 2400 logged drains: about 1 s alone and several times that on a shared machine.
     it('600 random producer sequences agree across all three arms', () => {
         let sawFusion = 0, sawDecline = 0;
         for (let seed = 1; seed <= 600; seed++) {
@@ -256,7 +257,7 @@ describe('WBUF pair-run fusion — the ledger is identical however the run is co
         // measured nothing.
         expect(sawFusion).toBeGreaterThan(50);
         expect(sawDecline).toBeGreaterThan(50);
-    });
+    }, 30_000);
 
     it('a consumer that THROWS is a decline, not a hole in the ledger', () => {
         // The drain applies the prefix constant and setters before calling the consumer, so

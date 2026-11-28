@@ -4,6 +4,8 @@ import { gatherVertices, sequentialIndices, cvaLock, createCvaState, VertexSpace
 import { VERT_FLOATS, VERT_FOG_DIST, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const GL_FOG = 0x0B60;
 const GL_FLOAT = 0x1406;
