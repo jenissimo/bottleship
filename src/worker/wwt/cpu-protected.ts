@@ -17,6 +17,8 @@ interface ProtectedCpu {
     idtr_size: Int32Array;
     in_hlt: Uint8Array;
     invalidatePaging?(): void;
+    translate_address_system_read?(address: number): number;
+    translate_address_system_write?(address: number): number;
 }
 
 interface Descriptor {
@@ -146,6 +148,136 @@ export function emulateProtectedInstruction(cpu: ProtectedCpu, view: DataView, e
     return true;
 }
 
+interface ModrmOperand {
+    reg: number;
+    /** The register of a register operand, or -1 for memory. */
+    rm: number;
+    address: number;
+    next: number;
+}
+
+/** A 32-bit ModRM operand at `at`; `base` is the segment override's base. */
+function decodeModrm(cpu: ProtectedCpu, mem: Uint8Array, view: DataView, at: number, base: number): ModrmOperand | null {
+    if (at + 6 > mem.length) return null;
+    const modrm = mem[at++];
+    const mode = modrm >>> 6, reg = (modrm >>> 3) & 7;
+    let rm = modrm & 7;
+    if (mode === 3) return { reg, rm, address: 0, next: at };
+    let address = 0;
+    if (rm === 4) {
+        const sib = mem[at++];
+        const index = (sib >>> 3) & 7;
+        rm = sib & 7;
+        if (index !== 4) address = cpu.reg32[index] << (sib >>> 6);
+        if (rm === 5 && mode === 0) {
+            address += view.getInt32(at, true);
+            at += 4;
+        } else address += cpu.reg32[rm];
+    } else if (rm === 5 && mode === 0) {
+        address = view.getInt32(at, true);
+        at += 4;
+    } else address = cpu.reg32[rm];
+    if (mode === 1) address += view.getInt8(at++);
+    if (mode === 2) {
+        address += view.getInt32(at, true);
+        at += 4;
+    }
+    return { reg, rm: -1, address: (address + base) >>> 0, next: at };
+}
+
+function physical(cpu: ProtectedCpu, mem: Uint8Array, address: number, size: number, write: boolean): number | undefined {
+    const translate = write ? cpu.translate_address_system_write : cpu.translate_address_system_read;
+    try {
+        const first = translate ? translate.call(cpu, address) : address;
+        const last = translate ? translate.call(cpu, (address + size - 1) >>> 0) : address + size - 1;
+        return last - first === size - 1 && last < mem.length ? first : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The descriptor-table reads user code can execute: SGDT, SIDT, SLDT, STR, LAR, LSL, VERR and
+ * VERW, answered from the boot GDT and IDT with their architectural access checks. The boot
+ * image loads no LDT and no task register, so SLDT and STR read the null selector.
+ */
+export function emulateDescriptorInstruction(cpu: ProtectedCpu, view: DataView, eip: number): boolean {
+    const mem = cpu.mem8;
+    let at = eip;
+    let operand16 = false;
+    let base = 0;
+    for (; at - eip < 12; at++) {
+        const prefix = mem[at];
+        if (prefix === 0x66) operand16 = true;
+        else if (prefix === 0x64) base = cpu.segment_offsets[4];
+        else if (prefix === 0x65) base = cpu.segment_offsets[5];
+        else if (prefix !== 0x26 && prefix !== 0x2e && prefix !== 0x36 && prefix !== 0x3e) break;
+    }
+    if (mem[at] !== 0x0f) return false;
+    const op = mem[at + 1];
+    const operand = decodeModrm(cpu, mem, view, at + 2, base);
+    if (!operand || operand.next - eip > 15) return false;
+    const { reg, rm, address } = operand;
+    const readWord = (): number | undefined => {
+        if (rm >= 0) return cpu.reg32[rm] & 0xffff;
+        const at = physical(cpu, mem, address, 2, false);
+        return at === undefined ? undefined : view.getUint16(at, true);
+    };
+    const writeResult = (target: number, value: number, wide: boolean): boolean => {
+        if (target >= 0) {
+            cpu.reg32[target] = wide ? value : (cpu.reg32[target] & ~0xffff) | (value & 0xffff);
+            return true;
+        }
+        const at = physical(cpu, mem, address, 2, true);
+        if (at === undefined) return false;
+        view.setUint16(at, value, true);
+        return true;
+    };
+    const setZero = (zero: boolean) => { cpu.flags[0] = (cpu.flags[0] & ~0x40) | (zero ? 0x40 : 0); };
+
+    if (op === 0x01 && (reg === 0 || reg === 1) && rm < 0) {
+        const at = physical(cpu, mem, address, 6, true);
+        if (at === undefined) return false;
+        const limit = reg === 0 ? cpu.gdtr_size[0] : cpu.idtr_size[0];
+        const tableBase = (reg === 0 ? cpu.gdtr_offset[0] : cpu.idtr_offset[0]) >>> 0;
+        view.setUint16(at, limit, true);
+        view.setUint32(at + 2, operand16 ? tableBase & 0xffffff : tableBase, true);
+    } else if (op === 0x00 && (reg === 0 || reg === 1)) {
+        if (!writeResult(rm, 0, !operand16)) return false;
+    } else if ((op === 0x00 && (reg === 4 || reg === 5)) || op === 0x02 || op === 0x03) {
+        const selector = readWord();
+        if (selector === undefined) return false;
+        const offset = selector & ~7;
+        const at = (cpu.gdtr_offset[0] >>> 0) + offset;
+        let ok = (selector & ~3) !== 0 && !(selector & 4) && offset + 7 <= cpu.gdtr_size[0] && at + 8 <= mem.length;
+        const low = ok ? view.getUint32(at, true) : 0;
+        const high = ok ? view.getUint32(at + 4, true) : 0;
+        const access = (high >>> 8) & 0xff;
+        const type = access & 0xf;
+        const code = (access & 0x18) === 0x18;
+        const conforming = code && (type & 4) !== 0;
+        const dpl = (access >>> 5) & 3;
+        const visible = conforming || (dpl >= cpu.cpl[0] && dpl >= (selector & 3));
+        if (op === 0x00) {
+            // VERR: readable code or any data segment; VERW: writable data.
+            ok &&= (access & 0x10) !== 0 && visible && (reg === 4 ? !code || (type & 2) !== 0 : !code && (type & 2) !== 0);
+        } else {
+            const system = op === 0x02 ? [1, 2, 3, 4, 5, 9, 0xb, 0xc] : [1, 2, 3, 9, 0xb];
+            ok &&= ((access & 0x10) !== 0 || system.includes(type)) && visible;
+            if (ok) {
+                const limit = (low & 0xffff) | (high & 0xf0000);
+                const value = op === 0x02
+                    ? high & (operand16 ? 0xff00 : 0x00f0ff00)
+                    : (high & 0x800000) ? ((limit << 12) | 0xfff) >>> 0 : limit;
+                writeResult(reg, value, !operand16);
+            }
+        }
+        setZero(ok);
+    } else return false;
+    cpu.instruction_pointer[0] = operand.next;
+    return true;
+}
+
 interface Interrupt {
     vector: number;
     resume: number;
@@ -158,6 +290,9 @@ function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, e
         case faults.SINGLE_STEP: return { vector: 1, resume: eip };
         case faults.BREAKPOINT: return { vector: 3, resume: eip + (cpu.mem8[eip] === 0xcd ? 2 : 1) };
         case faults.INTEGER_OVERFLOW: return { vector: 4, resume: eip + 1 };
+        case faults.ARRAY_BOUNDS_EXCEEDED: return { vector: 5, resume: eip };
+        // An instruction the compiler cannot translate is one this CPU does not implement.
+        case faults.UNSUPPORTED:
         case faults.ILLEGAL_INSTRUCTION: return { vector: 6, resume: eip };
         case faults.GENERAL_PROTECTION:
         case faults.PRIVILEGED_INSTRUCTION:

@@ -1,7 +1,7 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
-import { deliverProtectedFault, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
+import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe } from "./pe-aot";
 import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
@@ -159,6 +159,8 @@ export class WwtCpu {
     private managedPageDirectory = 0;
     private profileRecorder?: PeProfileRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
+    private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
+    private readonly untranslatable = new Set<number>();
     private readonly pageLimit: number;
     private cpu: number;
     private sliceDeadline = 0;
@@ -347,6 +349,8 @@ export class WwtCpu {
         this.fpu_stack_empty[0] = 0xff;
         this.cycleBudget[0] = DEFAULT_SLICE_BUDGET;
         this.moduleRanges.length = 0;
+        this.peImages.length = 0;
+        this.untranslatable.clear();
         this.codeWriteOverrides.clear();
         this.timerSliceMs = 0;
         this.machine.wallClock?.reset();
@@ -464,7 +468,8 @@ export class WwtCpu {
 
     getTranslationStats() {
         return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
-            yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() } };
+            yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
+            untranslatable: [...this.untranslatable] };
     }
 
     requestYield(): void {
@@ -528,6 +533,7 @@ export class WwtCpu {
     do_many_cycles(): void { this.main_loop(); }
 
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
+        this.peImages.push({ name, base, end: base + size });
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -828,9 +834,12 @@ export class WwtCpu {
             this.recentPorts[index + 4] = this.instruction_pointer[0];
             this.recentPorts[index + 5] = this.reg32[4];
         }
-        const privileged = (code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
-            && emulateProtectedInstruction(this, this.data, eip);
+        const privileged = ((code === F.GENERAL_PROTECTION || code === F.PRIVILEGED_INSTRUCTION)
+            && emulateProtectedInstruction(this, this.data, eip))
+            || ((code === F.GENERAL_PROTECTION || code === F.UNSUPPORTED)
+                && emulateDescriptorInstruction(this, this.data, eip));
         if (!portIo && !privileged) {
+            if (code === F.UNSUPPORTED) this.logUntranslatable(eip);
             if (this.faultCount++ < 8) this.logGuestFault(code, eip, info);
             const present = (this.cr[0] & 0x80000000) !== 0 && this.translateAddress(info, false, true) !== undefined;
             if (!deliverProtectedFault(this, this.data, F, code, eip, info, present)) return undefined;
@@ -862,6 +871,16 @@ export class WwtCpu {
             return this.machine.yieldAddress;
         }
         return this.instruction_pointer[0] >>> 0;
+    }
+
+    /** Once per address: the instruction the compiler could not translate, raised as #UD. */
+    private logUntranslatable(eip: number): void {
+        if (this.untranslatable.has(eip)) return;
+        this.untranslatable.add(eip);
+        const image = this.peImages.find(range => range.base <= eip && eip < range.end);
+        const at = image ? `${image.name}+0x${(eip - image.base).toString(16)}` : `0x${eip.toString(16)}`;
+        const bytes = Array.from(this.mem8.subarray(eip, eip + 15), value => value.toString(16).padStart(2, "0")).join(" ");
+        console.warn(`[WWT] untranslatable instruction at ${at} bytes=[${bytes}]: raising #UD (STATUS_ILLEGAL_INSTRUCTION)`);
     }
 
     private logGuestFault(code: number, eip: number, info: number): void {

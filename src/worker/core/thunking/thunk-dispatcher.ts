@@ -336,12 +336,13 @@ const SPIN_LOOP_ADDR_DEFAULT = 0x01F80000;
 const EXCEPTION_CODE_FOR_VECTOR: Record<number, number> = {
     0x03: 0x80000003,   // #BP  → EXCEPTION_BREAKPOINT
     0x04: 0xC0000095,   // #OF  → EXCEPTION_INT_OVERFLOW
+    0x05: 0xC000008C,   // #BR  → EXCEPTION_ARRAY_BOUNDS_EXCEEDED
     0x06: 0xC000001D,   // #UD  → EXCEPTION_ILLEGAL_INSTRUCTION
     0x0D: 0xC0000005,   // #GP  → EXCEPTION_ACCESS_VIOLATION (user-mode #GP)
 };
-const VECTOR_NAME: Record<number, string> = { 0x03: '#BP', 0x04: '#OF', 0x06: '#UD', 0x0D: '#GP' };
+const VECTOR_NAME: Record<number, string> = { 0x03: '#BP', 0x04: '#OF', 0x05: '#BR', 0x06: '#UD', 0x0D: '#GP' };
 const VECTOR_DESCRIPTION: Record<number, string> = {
-    0x03: 'breakpoint', 0x04: 'integer overflow',
+    0x03: 'breakpoint', 0x04: 'integer overflow', 0x05: 'bound range exceeded',
     0x06: 'illegal instruction', 0x0D: 'general protection',
 };
 
@@ -7033,8 +7034,8 @@ export class ThunkDispatcher {
     }
 
     /**
-     * Handle a recoverable CPU exception from guest code: #BP (3), #OF (4), #UD (6),
-     * #GP (13). All four arrive through the same frame shape.
+     * Handle a recoverable CPU exception from guest code: #BP (3), #OF (4), #BR (5),
+     * #UD (6), #GP (13). All five arrive through the same frame shape.
      *
      * Frame during the OUT (only #GP pushes a real error code; the others push a
      * dummy one so every vector shares the #PF frame shape):
