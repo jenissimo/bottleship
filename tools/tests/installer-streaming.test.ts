@@ -11,6 +11,8 @@ import { CompressionMethod } from "@bottleship/formats/inno/header";
 import { decompressChunkStream } from "@bottleship/formats/inno/chunk-reader";
 import { ExtractionArena, orderInstallerParts } from "../../src/worker/runtime/filesystem/installer-opfs";
 import { writeBytesToFileHandle } from "../../src/save-as";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 let decoder: UnpackDecoder;
 beforeAll(async () => {

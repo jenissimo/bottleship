@@ -229,6 +229,9 @@ export function serializeThreads(): unknown {
                 tebAddress: u32(t.tebAddress),
                 suspendCount: t.suspendCount ?? 0,
                 priority: t.priority ?? 0,
+                // Remaining anti-starvation boost (retired insns); virtual ms it last became READY.
+                starvationBoostInsns: t.starvationBoostInsns ?? 0,
+                readySinceMs: t.readySinceMs ?? null,
                 running: isRunning,
                 startAddress: u32(t.startAddress),
                 retiredInsns: retired[t.id] ?? 0,
@@ -242,6 +245,7 @@ export function serializeThreads(): unknown {
     return {
         currentThreadId, runQueue, count: threads.length, threads,
         suspendWait: sched.suspendWaitStats ? { ...sched.suspendWaitStats } : null,
+        starvation: sched.starvationStats ? { ...sched.starvationStats } : null,
         // Stack footprint + release ledger: a thread-churn leak is invisible in a point
         // sample of the thread list, and `stats.held*` names whatever is refusing release.
         stacks: sched.getStackFootprint?.() ?? null,

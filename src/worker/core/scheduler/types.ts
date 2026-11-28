@@ -242,6 +242,11 @@ export interface Thread {
     // TEB guest memory address
     tebAddress: number;
 
+    // Virtual ms at which the thread last became READY; absent while it is not READY.
+    readySinceMs?: number;
+    // Retired-instruction budget left on an anti-starvation boost; absent = not boosted.
+    starvationBoostInsns?: number;
+
     // HLE kernel pin — prevents preemptive switch when > 0
     kernelPinCount: number;
 

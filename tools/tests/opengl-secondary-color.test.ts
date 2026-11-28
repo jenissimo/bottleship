@@ -4,6 +4,8 @@ import { VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR } from "../../src/work
 import { GL_CCW, GL_FILL, GL_LINE, GL_LINES, GL_TRIANGLES } from "../../src/worker/modules/opengl32/constants";
 import type { OpenGLPipelineConfig } from "../../src/worker/backends/webgpu/opengl/opengl-pipeline-factory";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 interface Packed { data: Float32Array; byteLength: number; vertexCount: number; topology: string; }
 interface ExecutorProbe {

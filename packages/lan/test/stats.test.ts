@@ -5,6 +5,8 @@ import { io, type Socket } from "socket.io-client";
 import { createPublicLanServer as createLanServer } from "./public-server";
 import { LanStats, StatsToken, LAN_SERVER_VERSION } from "../src/stats";
 import { encodeDatagram, PROTOCOL_VERSION, PROTO_UDP, type ClientEvents, type ServerEvents } from "../src/protocol";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 
 type Client = Socket<ServerEvents, ClientEvents>;
 const TOKEN = "stats-test-token-0123456789";
@@ -81,7 +83,7 @@ describe("stats counters", () => {
 });
 
 function client(url: string, host: number, room: string, clientId: string): Client {
-    return io(url, { autoConnect: false, forceNew: true, reconnection: false, timeout: 2000, transports: ["websocket"],
+    return io(url, { agent: relayAgent as never, autoConnect: false, forceNew: true, reconnection: false, timeout: 2000, transports: ["websocket"],
         auth: { version: PROTOCOL_VERSION, room, node: Array.from(node(host)), clientId } });
 }
 function ready(socket: Client): Promise<void> {

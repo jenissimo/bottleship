@@ -8,6 +8,8 @@ import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
+import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
+import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import {
     consoleScreenBuffers,
     readCoordFromMem,
@@ -159,6 +161,13 @@ export class ConsoleDeviceHandle {
 export function isConsoleDeviceHandle(handle: any): handle is ConsoleDeviceHandle {
     return handle && (handle instanceof ConsoleDeviceHandle || handle[CONSOLE_DEVICE_MARKER] === true);
 }
+
+// A console input handle is signalled while its input buffer holds unread records; no host
+// keyboard feeds CONIN (ReadConsoleInput reports none), so it never is.
+registerExternalWaitable('console-input', (handle) => {
+    const fh = SystemResourceProvider.getInstance().getFileHandle(handle);
+    return fh && isConsoleDeviceHandle(fh) && fh.deviceType === 'CONIN' ? false : null;
+});
 
 // @participant(kernel32)
 const consoleModeByHandle = new Map<number, number>();

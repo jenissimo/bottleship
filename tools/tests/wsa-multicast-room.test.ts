@@ -5,12 +5,15 @@ import { LanNetwork } from "../../src/worker/net/lan-network";
 import { createWsaActorTable } from "../../src/worker/modules/wsa-actor-table";
 import { ipv4Address } from "../../src/worker/modules/wsa-network";
 import { PROTO_UDP, ipv4ToNode } from "../../src/worker/net/netplay-wire";
-const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean): Promise<void> { const end = Date.now() + 5000; while (!check()) { if (Date.now() > end) throw Error("Multicast room delivery timeout"); await wait(2); } }
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
+const until = waitOn(lanTraffic);
 const group = Uint8Array.of(239, 255, 43, 39), otherGroup = Uint8Array.of(239, 255, 43, 40), port = 48439;
 function participant(id: number) {
     const network = new LanNetwork(Uint8Array.of(2, 0, 0, 29, 39, id));
-    const host = new RootNetworkNamespace(network, 8, 29390 + id);
+    const host = new RootNetworkNamespace(network, 8, 29390 + id, relayAgent);
     return { network, host, table: createWsaActorTable(network, () => host.socketActorClient()) };
 }
 for (const transport of ["websocket", "polling"] as const) test("Winsock multicast membership and physical LOOP compose through actual room relay over " + transport, async () => {

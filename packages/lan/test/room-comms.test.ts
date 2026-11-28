@@ -6,6 +6,8 @@ import type { ClientEvents, LanReady, ServerEvents } from "../src/protocol";
 import { RoomAccess } from "../src/access";
 import { RoomTurnConfig } from "../src/room-comms-server";
 import { readRoomCommsEvent, type RoomCommsEvent, type RoomIceCredentials } from "../src/room-comms";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 
 type Client = Socket<ServerEvents, ClientEvents>;
 type Relay = { url: string; close(): Promise<void> };
@@ -69,7 +71,7 @@ async function startRust(binary: string, mode: TurnMode = "off"): Promise<Relay>
 }
 
 function open(url: string, room: string, index: number, polling: boolean, comms = true, invite?: string) {
-    const socket: Client = io(url, {
+    const socket: Client = io(url, { agent: relayAgent as never,
         autoConnect: false, forceNew: true, reconnection: false,
         transports: polling ? ["polling"] : ["websocket"],
         auth: { version: 1, room, clientId: crypto.randomUUID(), node: [2, 0, 0, 1, 0, index], roomCommsV1: comms, invite },

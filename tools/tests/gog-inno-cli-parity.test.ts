@@ -8,6 +8,8 @@ import { MultiSliceReader, parseSliceSource, type InnoParseResult } from '@bottl
 import { CompressionMethod } from '@bottleship/formats/inno/header';
 import { installerToWgb } from '@bottleship/repack/installer-to-wgb';
 import { crc32 } from '../../packages/formats/src/installer/binary';
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const bytes = (s: string) => Buffer.from(s);
 function file(destination: string, location: number, check = '') {

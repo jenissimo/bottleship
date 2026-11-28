@@ -8,13 +8,15 @@ import {DN,decodeNativeProtocolFrame} from "../../src/worker/modules/dpnet/nativ
 import {decodeNativeCoreConnectInfo,encodeNativePlayerConnect} from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import {decodeNativeCoreOperation,encodeNativePlayerAdded,nativeCoreWords} from "../../src/worker/modules/dpnet/native-wire/core-operations";
 import {DPN} from "../../src/worker/modules/dpnet/constants";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const cleanup:(()=>void)[]=[];
 afterEach(()=>{for(const close of cleanup.splice(0))close();});
 const bytes=(hex:string)=>Uint8Array.from(Buffer.from(hex,"hex"));
 const reference=decodeNativeCoreConnectInfo(bytes(fixture.messages.find(m=>m.core===0xc2&&m.target===2)!.payload))!;
 const command=(data:Uint8Array)=>new DataView(data.buffer,data.byteOffset,data.byteLength).getUint32(0,true);
 async function turns(){for(let n=0;n<12;n++)await Promise.resolve();}
-async function until(check:()=>boolean){const end=Date.now()+400;while(!check()){if(Date.now()>end)throw Error("Host membership progress deadline");await Bun.sleep(1);}}
+const until = waitOn(lanTraffic);
 function scene(options:{maxPlayers?:number;autoC3?:boolean;decision?:(role:number)=>NativeHostDecision|Promise<NativeHostDecision>;returned?:(role:number)=>void|Promise<void>;onCreate?:(id:number)=>void;onWire?:(source:number,target:number,data:Uint8Array)=>void}={}){
  const nets=[0,1,2,3].map(i=>new LanNetwork(Uint8Array.of(2,0,0,0,0,10+i)));
  const messages:Uint8Array[][]=[[],[],[],[]],links:NativeReliableLink[]=[],events:string[]=[];

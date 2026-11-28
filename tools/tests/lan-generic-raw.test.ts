@@ -7,12 +7,13 @@ import {internetChecksum as checksum,setIcmpv6Checksum} from "../../packages/lan
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import {WsaSocketTable,WsaFailure,WSA,ipv4Address,ipv6Address} from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 // Compiling the native helper can exceed the default 5 s hook budget under full-gate load.
 beforeAll(buildNativeForTests, 120_000);
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,reason:string):Promise<void>{
-    const deadline=Date.now()+8000;while(!check()){if(Date.now()>deadline)throw new Error("Timeout: "+reason);await pause(5);}
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(fn:()=>unknown):number{try{fn();return 0;}catch(error){if(error instanceof WsaFailure)return error.code;throw error;}}
 async function send(fn:()=>number):Promise<void>{await until(()=>{const result=code(fn);if(result===WSA.EWOULDBLOCK)return false;if(result)throw new Error("send failed "+result);return true;},"socket writable");}
 for(const family of [4,6] as const)for(const transport of ["websocket","polling"] as const)test("generic native RAW"+family+" uses exclusive canonical target leases and releases them over "+transport,async()=>{
@@ -26,8 +27,8 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
         {host,address:"203.0.113.101",protocols:["udp"],ports:[nativePort]},
     ]}});
     const port=await server.listen(),a=new LanNetwork(),b=new LanNetwork();
-    const linkA=new RelayLink("http://127.0.0.1:"+port,"raw-owner",a,{transports:[transport]});
-    const linkB=new RelayLink("http://127.0.0.1:"+port,"foreign",b,{transports:[transport]});
+    const linkA=new RelayLink("http://127.0.0.1:"+port,"raw-owner",a,{transports:[transport],agent:relayAgent});
+    const linkB=new RelayLink("http://127.0.0.1:"+port,"foreign",b,{transports:[transport],agent:relayAgent});
     a.attach(linkA);b.attach(linkB);const first=new WsaSocketTable(a),second=new WsaSocketTable(b);
     const rawIp=family===4?Uint8Array.of(203,0,113,100):parseIpv6("2001:db8::100")!;
     const rawAddress=family===4?ipv4Address(rawIp,0):ipv6Address(rawIp,0),udpIp=Uint8Array.of(203,0,113,101);
@@ -51,7 +52,11 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
             if(first.get(raw).error)return true;
             while(first.bytesAvailable(raw)){
                 const item=first.receive(raw,65535),offset=family===4?(item.data[0]&15)*4:0;
-                if(item.data[offset]===(family===4?0:129)){received=item;return true;}
+                if(item.data[offset]===(family===4?0:129)){
+                    // A raw socket sees every echo reply on the host; another process's are not ours.
+                    if(item.data[offset+4]!==0x77||item.data[offset+5]!==0x88)continue;
+                    received=item;return true;
+                }
                 expect(item.data[offset]).toBe(family===4?8:128); // Native loopback may also capture the request.
             }
             return false;
@@ -81,7 +86,7 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
         // Last-handle close releases native leases while both participants stay.
         await b.resolve("203.0.113.101",4);
         expect(linkB.connected).toBe(true);
-        const c=new LanNetwork(),linkC=new RelayLink("http://127.0.0.1:"+port,"arbitrary",c,{transports:[transport]});
+        const c=new LanNetwork(),linkC=new RelayLink("http://127.0.0.1:"+port,"arbitrary",c,{transports:[transport],agent:relayAgent});
         c.attach(linkC);const arbitrary=new WsaSocketTable(c);
         try{
             await linkC.ready;

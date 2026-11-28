@@ -2,6 +2,8 @@ import {test,expect,afterEach} from "bun:test";
 import {io,type Socket} from "socket.io-client";
 import {createPublicLanServer as createLanServer,type LanServer,type LanServerOptions} from "./public-server";
 import {encodeDatagram} from "../src/protocol";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 /** A live generation-tracked UDP binding on `port` (relayed to node 1). */
 const live=(c:Socket,port:number,generation=1)=>c.emit("frame",encodeDatagram(1,Uint8Array.of(2,0,0,0,0,1),9,port,Uint8Array.of(1)),generation);
 const servers:LanServer[]=[],clients:Socket[]=[];
@@ -11,7 +13,7 @@ function event(c:Socket,name:string):Promise<any[]>{
 }
 async function start(options:LanServerOptions={}) {const server=createLanServer({port:0,...options});servers.push(server);return {server,port:await server.listen()};}
 async function client(port:number,id:number,room="room",transport:"polling"|"websocket"="websocket"){
-    const c=io("http://127.0.0.1:"+port,{autoConnect:false,transports:[transport],reconnection:false,
+    const c=io("http://127.0.0.1:"+port,{agent:relayAgent as never,autoConnect:false,transports:[transport],reconnection:false,
         auth:{version:1,room,clientId:"participant-"+String(id).padStart(8,"0"),node:[2,0,0,0,0,id]}});
     clients.push(c);const ready=event(c,"ready");c.connect();await ready;return c;
 }

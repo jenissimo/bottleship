@@ -15,6 +15,8 @@ import { uploadToGPUTexture, uploadRGB565ToGPU } from "../../src/worker/modules/
 import { setAuthorityGpu } from "../../src/worker/modules/ddraw/surface-sync";
 import type { RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const ops: string[] = [];
 const names = new Map<GPUTexture, string>();

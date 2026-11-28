@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { resolve } from "node:path";
+import { PROCESS_TEST_TIMEOUT_MS } from "./helpers/process-test-timeout";
 
 type Mode = "concurrent" | "pending" | "overlap" | "retry" | "reopen";
 type Connection = ServerWebSocket<{ lookup: number }>;
@@ -88,7 +89,7 @@ async function exercise(mode: Mode) {
     let natural = false;
     let beforeCleanup: { lists: number; opens: number; closes: number; live: number };
     try {
-        const deadline = Date.now() + 3500;
+        const deadline = Date.now() + PROCESS_TEST_TIMEOUT_MS / 2;
         while (!ended && Date.now() < deadline) await Bun.sleep(5);
         natural = ended;
         // Record the leak BEFORE owned forced cleanup closes any remaining socket.
@@ -119,7 +120,7 @@ describe("harness CDP connection ownership", () => {
         expect(result.beforeCleanup).toEqual({ lists: 1, opens: 1, closes: 1, live: 0 });
         expect(result.natural).toBe(true);
         expect(result.code).toBe(0);
-    }, 6000);
+    }, PROCESS_TEST_TIMEOUT_MS);
 
     test("close revokes a pending acquisition and closes its late connection", async () => {
         const result = await exercise("pending");
@@ -127,7 +128,7 @@ describe("harness CDP connection ownership", () => {
         expect(result.beforeCleanup).toEqual({ lists: 1, opens: 1, closes: 1, live: 0 });
         expect(result.natural).toBe(true);
         expect(result.code).toBe(0);
-    }, 6000);
+    }, PROCESS_TEST_TIMEOUT_MS);
 
     test("an old late finish cannot retire or replace a newer pending connection", async () => {
         const result = await exercise("overlap");
@@ -137,7 +138,7 @@ describe("harness CDP connection ownership", () => {
         expect(result.beforeCleanup).toEqual({ lists: 2, opens: 2, closes: 2, live: 0 });
         expect(result.natural).toBe(true);
         expect(result.code).toBe(0);
-    }, 6000);
+    }, PROCESS_TEST_TIMEOUT_MS);
 
     test("a failed target lookup permits the next acquisition", async () => {
         const result = await exercise("retry");
@@ -146,7 +147,7 @@ describe("harness CDP connection ownership", () => {
         expect(result.beforeCleanup).toEqual({ lists: 2, opens: 1, closes: 1, live: 0 });
         expect(result.natural).toBe(true);
         expect(result.code).toBe(0);
-    }, 6000);
+    }, PROCESS_TEST_TIMEOUT_MS);
 
     test("close then reopen owns and releases the next connection", async () => {
         const result = await exercise("reopen");
@@ -155,5 +156,5 @@ describe("harness CDP connection ownership", () => {
         expect(result.beforeCleanup).toEqual({ lists: 2, opens: 2, closes: 2, live: 0 });
         expect(result.natural).toBe(true);
         expect(result.code).toBe(0);
-    }, 6000);
+    }, PROCESS_TEST_TIMEOUT_MS);
 });

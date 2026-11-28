@@ -35,6 +35,8 @@ import { D3D8FfpVertexPlanner } from "../../src/worker/backends/webgpu/d3d8/d3d8
 import { GpuWriteLedger } from "../../src/worker/core/gpu/gpu-write-ledger";
 import { D3D8ProgrammableRenderer } from "../../src/worker/backends/webgpu/d3d8/d3d8-programmable-draw";
 import { D3D8ShaderRegistry } from "../../src/worker/backends/webgpu/d3d8/d3d8-shader-registry";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 type Vec4 = [number, number, number, number];
 

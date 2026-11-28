@@ -7,6 +7,8 @@ import type { SmInstruction, SmProgram, SmSource } from "../../src/worker/backen
 
 import { compilePixelShader, compileVertexShader, linkProgram } from "../../src/worker/backends/webgpu/d3d9/shader";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const IDENTITY = 0xe4;
 

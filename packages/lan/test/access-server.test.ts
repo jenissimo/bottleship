@@ -5,6 +5,8 @@ import {createLanServer,type LanServer} from "../src/server";
 import {RoomAccess} from "../src/access";
 import {encodeDatagram} from "../src/protocol";
 import vector from "./invite-vector.json";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 const key=Buffer.from(vector.keyBase64,"base64");
 const envName="BOTTLESHIP_LAN_ACCESS_REGRESSION_TEST_KEY";
 const servers:LanServer[]=[],clients:Socket[]=[];
@@ -18,7 +20,7 @@ async function start(gateway?:NonNullable<Parameters<typeof createLanServer>[0]>
     servers.push(server);return await server.listen();
 }
 function client(port:number,room:string,transport:"polling"|"websocket",invite?:string,node=1) {
-    const c=io("http://127.0.0.1:"+port,{autoConnect:false,transports:[transport],reconnection:false,auth:{version:1,room,clientId:"participant-0000000"+node,node:[2,0,0,0,0,node],...(invite?{invite}:{})}});
+    const c=io("http://127.0.0.1:"+port,{agent:relayAgent as never,autoConnect:false,transports:[transport],reconnection:false,auth:{version:1,room,clientId:"participant-0000000"+node,node:[2,0,0,0,0,node],...(invite?{invite}:{})}});
     clients.push(c);return c;
 }
 for(const transport of ["websocket","polling"] as const) {

@@ -100,6 +100,20 @@ const SOLE_RUNNABLE_SLEEP_CREDIT_MAX_MS = 50;
 // exists to express inverted while the number stayed put.
 const WINMM_TIMER_QUANTUM_MS = Math.max(4, DEFAULT_SCHEDULER_CONFIG.minQuantumMs);
 
+// NT balance-set manager anti-starvation boost (Windows Internals, "Priority Boosts for CPU
+// Starvation"). Relative priorities in a NORMAL class put 15 at THREAD_PRIORITY_TIME_CRITICAL.
+/** The balance-set manager runs once per second. */
+export const STARVATION_SCAN_PERIOD_MS = 1000;
+/** A thread READY for ~4 s without running is starved. */
+export const STARVATION_READY_MS = 4000;
+/** Starved threads are raised to 15, the top of the dynamic range. */
+export const STARVATION_BOOST_PRIORITY = 15;
+/** ...for twice the normal quantum (Windows 2000/XP), then decay to their base priority. */
+export const STARVATION_BOOST_QUANTA = 2;
+/** One pass examines at most 16 ready threads and boosts at most 10. */
+export const STARVATION_SCAN_COUNT = 16;
+export const STARVATION_BOOST_COUNT = 10;
+
 interface TimerNoFpuProfile {
     clean: number;
     dirty: number;
@@ -142,6 +156,7 @@ export const THREAD_FIELDS = {
     startAddress: 'save', parameter: 'save', waitInfo: 'save', exitCode: 'save', tlsValues: 'save',
     lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
+    readySinceMs: 'transient', starvationBoostInsns: 'transient',
     apcQueue: 'save', quitPosted: 'save', quitExitCode: 'save', asyncParkGeneration: 'save',
     dllNotify: 'save',
 } as const satisfies Record<keyof Thread, 'save' | 'derive' | 'host' | 'transient'>;
@@ -513,6 +528,9 @@ export class Scheduler {
     private pinDeferSinceMs = 0;
     private pinDeferCount = 0;
     public pinStarvationForced = 0;
+    /** Virtual ms of the last balance-set pass (see balanceSetScan). */
+    private lastBalanceScanMs = 0;
+    public readonly starvationStats = { scans: 0, boosts: 0, expired: 0 };
     /** Why the last tick boundary did NOT switch. Numeric so the hot path stays a store.
      *  1=asyncRestore 2=timerThread 3=yieldPending 4=allBlockedOrSpin 5=switched
      *  6=pinDefer 7=quantumNotExpired 8=nonPreemptible 9=criticalDefer 10=noRunQueue */
@@ -952,6 +970,7 @@ export class Scheduler {
         this.nextTlsIndex = 0;
         hypercallDataManager.clearTlsSlotsAllocated();
         this.switchRequested = false;
+        this.lastBalanceScanMs = 0;
         this.bootstrapUntilFirstWait.clear();
         this.idleAnchorWallMs = 0;
         this.criticalSectionOwners.clear();
@@ -1047,7 +1066,60 @@ export class Scheduler {
         const quantumInsns = (this.config.minQuantumMs * TARGET_INSN_PER_MS) >>> 0;
         if (quantumInsns === 0) return true; // degenerate config → always eligible (matches old <=0 ms)
         const delta = this.insnsSinceSwitch(thread, cpu);
-        return delta >= quantumInsns;
+        return delta >= (thread.starvationBoostInsns || quantumInsns);
+    }
+
+    /** Dispatch priority: the base priority, or the anti-starvation boost while it lasts. */
+    private effectivePriority(t: Thread): number {
+        return t.starvationBoostInsns ? Math.max(t.priority, STARVATION_BOOST_PRIORITY) : t.priority;
+    }
+
+    /**
+     * The balance-set manager's anti-starvation pass. Dispatch is by priority, so a thread
+     * that never blocks starves every lower-priority READY thread — on NT as well; what
+     * bounds the starvation there is this boost, not the quantum. Clocked by virtual time
+     * because NT runs it off the clock tick; the boosted quantum, like every quantum, is
+     * retired guest instructions.
+     */
+    private balanceSetScan(): void {
+        const now = this.timeService.nowMs();
+        if (now - this.lastBalanceScanMs < STARVATION_SCAN_PERIOD_MS) return;
+        this.lastBalanceScanMs = now;
+        this.starvationStats.scans++;
+        const current = this.getCurrentThread();
+        const boostInsns = (STARVATION_BOOST_QUANTA * this.config.minQuantumMs * TARGET_INSN_PER_MS) >>> 0;
+        let scanned = 0, boosted = 0;
+        for (let i = 0; i < this.runQueue.length && scanned < STARVATION_SCAN_COUNT && boosted < STARVATION_BOOST_COUNT; i++) {
+            const t = this.threads.get(this.runQueue[i]);
+            if (!this.isRunnable(t)) continue;
+            scanned++;
+            // A thread restored READY from a savestate carries no stamp: its wait starts now.
+            if (t.readySinceMs === undefined) { t.readySinceMs = now; continue; }
+            if (t.starvationBoostInsns || now - t.readySinceMs < STARVATION_READY_MS) continue;
+            if (t.priority >= STARVATION_BOOST_PRIORITY) continue;
+            t.starvationBoostInsns = boostInsns;
+            boosted++;
+            this.starvationStats.boosts++;
+            Logger.log(LogCategory.THREAD,
+                `STARVATION_BOOST: T${t.id} READY ${Math.round(now - t.readySinceMs)}ms at priority ${t.priority} -> ${STARVATION_BOOST_PRIORITY}`);
+            if (current && current.state === ThreadState.RUNNING &&
+                this.effectivePriority(current) < STARVATION_BOOST_PRIORITY) {
+                this.switchRequested = true;
+            }
+        }
+    }
+
+    /** Charge a boosted thread for the slice it just ran; the boost ends when its quantum does. */
+    private chargeStarvationBoost(thread: Thread, cpu: V86Cpu): void {
+        const left = thread.starvationBoostInsns;
+        if (!left) return;
+        const used = this.insnsSinceSwitch(thread, cpu);
+        if (used >= left) {
+            thread.starvationBoostInsns = undefined;
+            this.starvationStats.expired++;
+        } else {
+            thread.starvationBoostInsns = left - used;
+        }
     }
 
     /** Retired guest instructions since `thread`'s last switch, as an unsigned sub-quantum
@@ -1112,6 +1184,7 @@ export class Scheduler {
         // 2. Poll timers
         const now = this.timeService.nowMs();
         this.timerWheel.poll(now);
+        this.balanceSetScan();
 
         // 2b. Reap terminated threads (throttled)
         if (now - this.lastReapCheckMs >= Scheduler.REAP_THROTTLE_MS) {
@@ -1234,6 +1307,7 @@ export class Scheduler {
         // 2. Poll timers
         const now = this.timeService.nowMs();
         this.timerWheel.poll(now);
+        this.balanceSetScan();
 
         // 3a. Dispatch timer thread callback if we ARE the timer thread
         if (this.tryDispatchTimerThreadCallbacks(cpu)) return;
@@ -1868,6 +1942,7 @@ export class Scheduler {
 
         // Save current thread context if RUNNING
         if (current && current.state === ThreadState.RUNNING) {
+            this.chargeStarvationBoost(current, cpu);
             const context = this.saveContext(cpu, kind, cleanup);
             if (!context) {
                 const canContinue = this.handleUnsaveableCurrentThread(current, cpu, kind, cleanup, "performSwitch");
@@ -2767,6 +2842,8 @@ export class Scheduler {
 
         const resolved = this.resolveHandles(handles, thread);
         if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
+        // NtWaitForMultipleObjects(WaitAll) refuses one object twice: STATUS_INVALID_PARAMETER_MIX.
+        if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
 
         const decision = this.syncObjects.checkWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
@@ -2853,6 +2930,7 @@ export class Scheduler {
         if (handles.length > 0) {
             resolved = this.resolveHandles(handles, thread);
             if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
+            if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
             const decision = this.syncObjects.checkWait(
                 resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
             if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
@@ -5518,6 +5596,13 @@ export class Scheduler {
             Logger.error(LogCategory.THREAD,
                 `Illegal state write: T${thread.id} ${THREAD_STATE_NAMES[thread.state]} -> ${THREAD_STATE_NAMES[newState]}`);
         }
+        if (newState === ThreadState.READY) {
+            if (thread.state !== ThreadState.READY) thread.readySinceMs = this.timeService.nowMs();
+        } else {
+            thread.readySinceMs = undefined;
+            // A boost lasts one quantum of running; a thread that blocks gives the rest up.
+            if (newState !== ThreadState.RUNNING) thread.starvationBoostInsns = undefined;
+        }
         thread.state = newState;
     }
 
@@ -5551,7 +5636,7 @@ export class Scheduler {
                 const t = this.threads.get(id);
                 if (!this.isRunnable(t)) continue;
                 if (!byPriority) return t;
-                if (!best || t.priority > best.priority) best = t;
+                if (!best || this.effectivePriority(t) > this.effectivePriority(best)) best = t;
             }
         }
         if (best) return best;
