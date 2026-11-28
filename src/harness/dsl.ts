@@ -582,6 +582,10 @@ export class HarnessChain {
     record(): this { return this.push("record", []); }
     recordStop(): this { return this.push("recordStop", []); }
     replay(recording: unknown): this { return this.pushTimed("replay", [recording], 0); }
+    /** Capture exact presented frames at relative offsets and optionally compare their pixels. */
+    replayFrames(recording: unknown, offsets: number[], expected?: unknown, opts?: { startSerial?: number }): this {
+        return this.push("replayFrames", [recording, offsets, expected, opts]);
+    }
 
     // ── host record / replay (captures MANUAL play: the human's SAB publications) ──
     hostRecord(): this { return this.push("hostRecord", []); }
