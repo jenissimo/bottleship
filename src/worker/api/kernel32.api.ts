@@ -700,6 +700,7 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("FindCloseChangeNotification", 1),
         makeFunc("FindFirstChangeNotificationA", 3, { onUnimplemented: "invalidHandle" }),
         makeFunc("FindFirstChangeNotificationW", 3, { onUnimplemented: "invalidHandle" }),
+    makeFunc("ReadDirectoryChangesW", 8),
         makeFunc("FindFirstFileExA", 6, { onUnimplemented: "invalidHandle" }),
         makeFunc("FindFirstFreeAce", 2),
         makeFunc("FindFirstStreamW", 4, { onUnimplemented: "invalidHandle" }),

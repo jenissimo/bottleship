@@ -32,7 +32,7 @@ import { postFileIoCompletion, abandonIoCompletionWaiters, dissociateIoCompletio
 import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
-import { registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { cancelDirectoryChanges, closeDirectoryHandle, openDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
 import { publishFsChange, FILE_NOTIFY_CHANGE_ATTRIBUTES } from '../../runtime/filesystem/fs-change';
 import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
@@ -235,8 +235,9 @@ class FileHandleWrapper {
 
 // A wait on a file handle waits on FILE_OBJECT.Event (the File type's DefaultObject).
 registerExternalWaitable('file', (handle) => {
-    const fh = SystemResourceProvider.getInstance().getFileHandle(handle);
-    return fh instanceof FileHandleWrapper ? fh.ioSignaled : null;
+    const resources = SystemResourceProvider.getInstance();
+    const fh = resources.getFileHandle(handle);
+    return fh instanceof FileHandleWrapper ? fh.ioSignaled : resources.getDirectoryHandle(handle)?.ioSignaled ?? null;
 });
 
 const GENERIC_READ = 0x80000000;
@@ -413,7 +414,12 @@ const fileIoModule = (() => {
             return 1; // TRUE
         }
 
-        const fileHandle = System.getInstance().resourceProvider.getFileHandle(hFile);
+        const directory = system.resourceProvider.getDirectoryHandle(hFile);
+        if (directory) {
+            cancelDirectoryChanges(directory, 0, system.scheduler.getCurrentThreadId());
+            return 1;
+        }
+        const fileHandle = system.resourceProvider.getFileHandle(hFile);
         if (!fileHandle) {
             Logger.warn(LogCategory.KERNEL32, `CancelIo(0x${hFile.toString(16)}) -> ERROR_INVALID_HANDLE`);
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
@@ -437,8 +443,14 @@ const fileIoModule = (() => {
             if (!cancelled) sched.setLastError(ERROR_NOT_FOUND);
             return { value: cancelled ? 1 : 0, stackCleanup: 8 };
         }
+        const directory = system.resourceProvider.getDirectoryHandle(hFile);
+        if (directory) {
+            const directoryCancelled = cancelDirectoryChanges(directory, args[1] >>> 0);
+            if (!directoryCancelled) sched.setLastError(ERROR_NOT_FOUND);
+            return { value: directoryCancelled ? 1 : 0, stackCleanup: 8 };
+        }
         const isStd = hFile === 0 || hFile === 1 || hFile === 2;
-        if (!isStd && !System.getInstance().resourceProvider.getFileHandle(hFile)) {
+        if (!isStd && !system.resourceProvider.getFileHandle(hFile)) {
             sched.setLastError(ERROR_INVALID_HANDLE);
             return { value: 0, stackCleanup: 8 };
         }
@@ -465,7 +477,7 @@ const fileIoModule = (() => {
             return 0x02; // FILE_TYPE_CHAR
         }
 
-        if (fileHandle) return 0x01; // FILE_TYPE_DISK
+        if (fileHandle || resourceProvider.getDirectoryHandle(hFile)) return 0x01; // FILE_TYPE_DISK
         System.getInstance().scheduler.setLastError(6); // ERROR_INVALID_HANDLE
         return 0; // FILE_TYPE_UNKNOWN
     };
@@ -572,6 +584,11 @@ const fileIoModule = (() => {
             return handleId;
         }
 
+        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
+        if (directory !== null) {
+            System.getInstance().scheduler.setLastError(0);
+            return directory;
+        }
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: try synchronous open first (avoids Promise overhead)
@@ -752,6 +769,11 @@ const fileIoModule = (() => {
             return handleId;
         }
 
+        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
+        if (directory !== null) {
+            System.getInstance().scheduler.setLastError(0);
+            return directory;
+        }
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: resolve synchronously (matches CreateFileA and the synchronous
@@ -2142,6 +2164,12 @@ const fileIoModule = (() => {
                     const process = System.getInstance().process;
                     if (process) cancelFileReadEx(process, hObject);
                     const fileHandle = resource.resource;
+                    const directory = resourceProvider.getDirectoryHandle(hObject);
+                    if (directory) {
+                        closeDirectoryHandle(directory);
+                        resourceProvider.unregisterFileHandle(hObject);
+                        break;
+                    }
 
                     // Check if this is a console device handle
                     if (isConsoleDeviceHandle(fileHandle)) {
@@ -2402,13 +2430,14 @@ const fileIoModule = (() => {
 
         const resourceProvider = System.getInstance().resourceProvider;
         const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
+        const directory = resourceProvider.getDirectoryHandle(hFile);
+        if (!fileHandle && !directory) {
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
             return 0; // FALSE
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = fileHandle.size;
+        const fileSize = fileHandle?.size ?? 0;
 
         // BY_HANDLE_FILE_INFORMATION layout:
         // +0:  dwFileAttributes (DWORD)
@@ -2421,7 +2450,7 @@ const fileIoModule = (() => {
         // +40: nNumberOfLinks (DWORD)
         // +44: nFileIndexHigh (DWORD)
         // +48: nFileIndexLow (DWORD)
-        view.setUint32(lpFileInformation + 0, 0x80, true);   // FILE_ATTRIBUTE_NORMAL
+        view.setUint32(lpFileInformation + 0, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
         const fakeTime = handleFileTime(fileHandle);
         view.setBigUint64(lpFileInformation + 4, fakeTime, true);
         view.setBigUint64(lpFileInformation + 12, fakeTime, true);
@@ -2476,13 +2505,14 @@ const fileIoModule = (() => {
 
         const resourceProvider = System.getInstance().resourceProvider;
         const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
+        const directory = resourceProvider.getDirectoryHandle(hFile);
+        if (!fileHandle && !directory) {
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
             return 0;
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = fileHandle.size >>> 0;
+        const fileSize = (fileHandle?.size ?? 0) >>> 0;
         const fakeTime = handleFileTime(fileHandle);
 
         // FileBasicInfo = 0 (40 bytes)
@@ -2497,7 +2527,7 @@ const fileIoModule = (() => {
             view.setBigUint64(lpBuffer + 8, fakeTime, true);
             view.setBigUint64(lpBuffer + 16, fakeTime, true);
             view.setBigUint64(lpBuffer + 24, fakeTime, true); // ChangeTime
-            view.setUint32(lpBuffer + 32, 0x80, true);        // FileAttributes = FILE_ATTRIBUTE_NORMAL
+            view.setUint32(lpBuffer + 32, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
             view.setUint32(lpBuffer + 36, 0, true);           // pad
             return 1;
         }
@@ -2512,7 +2542,7 @@ const fileIoModule = (() => {
             view.setBigUint64(lpBuffer + 8, BigInt(fileSize), true);
             view.setUint32(lpBuffer + 16, 1, true);
             view.setUint8(lpBuffer + 20, 0);
-            view.setUint8(lpBuffer + 21, 0);
+            view.setUint8(lpBuffer + 21, directory ? 1 : 0);
             return 1;
         }
 

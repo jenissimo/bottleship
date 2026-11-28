@@ -16,7 +16,11 @@ export const FILE_NOTIFY_CHANGE_SECURITY = 0x100;
 export const FILE_NOTIFY_CHANGE_VALID_MASK = 0x17F;
 
 /** `path` is the changed entry itself (not its directory), as the VFS names it. */
-export type FsChangeListener = (path: string, change: number) => void;
+export const FILE_ACTION_ADDED = 1;
+export const FILE_ACTION_REMOVED = 2;
+export const FILE_ACTION_MODIFIED = 3;
+
+export type FsChangeListener = (path: string, change: number, action: number) => void;
 
 // @transient(the subscriber is the live change-notification table, which registers itself)
 let listener: FsChangeListener | null = null;
@@ -30,6 +34,6 @@ export function fsChangeWatched(): boolean {
     return listener !== null;
 }
 
-export function publishFsChange(path: string, change: number): void {
-    if (listener !== null && change !== 0) listener(path, change);
+export function publishFsChange(path: string, change: number, action = FILE_ACTION_MODIFIED): void {
+    if (listener !== null && change !== 0) listener(path, change, action);
 }

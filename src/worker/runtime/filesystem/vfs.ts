@@ -10,7 +10,7 @@ import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
 import {
     publishFsChange, fsChangeWatched, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_ADDED, FILE_ACTION_REMOVED,
 } from "./fs-change";
 
 export type VfsEntryKind = "file" | "dir";
@@ -694,13 +694,15 @@ export class VirtualFileSystem {
     private resetOverlayFileSync(full: string, existed: boolean): void {
         this.bumpWindowEpoch(full);
         this.overlay!.prepareCreateSync(full);
-        publishFsChange(full, existed ? FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE : FILE_NOTIFY_CHANGE_FILE_NAME);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
     private async resetOverlayFile(overlay: OpfsOverlay, full: string, existed: boolean): Promise<void> {
         this.bumpWindowEpoch(full);
         await overlay.truncateFile(full);
-        publishFsChange(full, existed ? FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE : FILE_NOTIFY_CHANGE_FILE_NAME);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
     /** Parent directory must exist before CreateFile (Windows does not mkdir implicitly). */
@@ -771,7 +773,7 @@ export class VirtualFileSystem {
         void this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
-        publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME);
+        publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
 
@@ -1384,10 +1386,10 @@ export class VirtualFileSystem {
         const deletedOverlay = await this.overlay.deleteFile(full);
         if (hasRomFile) {
             this.romWhiteouts.add(rel);
-            publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME);
+            publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
             return true;
         }
-        if (deletedOverlay) publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME);
+        if (deletedOverlay) publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
         return deletedOverlay;
     }
 
@@ -1470,7 +1472,7 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 };
         }
         const deleted = await this.overlay.deleteDirectory(full);
-        if (deleted) publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME);
+        if (deleted) publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_REMOVED);
         return deleted ? { ok: true } : { ok: false, error: 5 };
     }
 

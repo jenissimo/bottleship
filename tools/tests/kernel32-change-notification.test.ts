@@ -80,10 +80,86 @@ beforeEach(async () => {
     (sched as any).threads.set(1, thread(1));
     (sched as any).currentThreadId = 1;
     system.scheduler = sched;
-    system.process = { getCurrentMemory: () => mem, memory: { alloc: () => 0 }, v86: { cpu: {} as V86Cpu } };
+    system.process = {
+        getCurrentMemory: () => mem, memory: { alloc: () => 0 }, v86: { cpu: {} as V86Cpu },
+        addressSpace: {
+            validateRange: (at: number, size: number) => at > 0 && at + size <= mem.length,
+            write: (at: number, bytes: Uint8Array) => { mem.set(bytes, at); return bytes.length; },
+        },
+        enqueueCompletion: (_writes: unknown[], complete: () => void) => complete(),
+        resetGeneration: 0,
+    };
     resetFileIoState();
     vfs.createDirectorySync("C:\\save");
     vfs.createDirectorySync("C:\\save\\slot1");
+});
+
+test("CreateFile opens a directory as a waitable disk handle with backup semantics", async () => {
+    const path = "C:\\save";
+    const OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    expect(await call(fileIo, "CreateFileA", str(path), 1, 7, 0, OPEN_EXISTING, 0, 0)).toBe(INVALID_HANDLE_VALUE);
+    expect(sched.getLastError()).toBe(5);
+    const handle = await call(fileIo, "CreateFileA", str(path), 1, 7, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    expect(handle).not.toBe(INVALID_HANDLE_VALUE);
+    expect(await poll(handle)).toBe(WAIT_OBJECT_0);
+    expect(await call(fileIo, "GetFileType", handle)).toBe(1);
+
+    const info = 0x4000;
+    const view = new DataView(mem.buffer);
+    expect(await call(fileIo, "GetFileInformationByHandle", handle, info)).toBe(1);
+    expect(view.getUint32(info, true)).toBe(0x10);
+    expect(await call(fileIo, "GetFileInformationByHandleEx", handle, 1, info, 24)).toBe(1);
+    expect(view.getUint8(info + 21)).toBe(1);
+
+    expect(await call(fileIo, "CloseHandle", handle)).toBe(1);
+    expect(await poll(handle)).toBe(WAIT_FAILED);
+});
+
+describe("ReadDirectoryChangesW", () => {
+    const BUF = 0x4000, COUNT = 0x4800, OVERLAPPED = 0x4900;
+    const open = (overlapped: boolean) => call(fileIo, "CreateFileA", str("C:\\save"), 1, 7, 0, 3,
+        overlapped ? 0x42000000 : 0x02000000, 0);
+
+    test("blocks until a matching change and returns relative names as UTF-16", async () => {
+        const handle = await open(false);
+        const read = call(fileIo, "ReadDirectoryChangesW", handle, BUF, 512, 1, FILE_NAME, COUNT, 0, 0);
+        create("C:\\unrelated");
+        expect(await poll(handle)).toBe(WAIT_TIMEOUT);
+        create("C:\\save\\slot1\\sáv");
+        expect(await read).toBe(1);
+        const view = new DataView(mem.buffer);
+        expect(view.getUint32(BUF, true)).toBe(0);
+        expect(view.getUint32(BUF + 4, true)).toBe(1);
+        expect(view.getUint32(BUF + 8, true)).toBe(18);
+        expect(new TextDecoder("utf-16le").decode(mem.subarray(BUF + 12, BUF + 30))).toBe("slot1\\sáv");
+
+        create("C:\\save\\one");
+        create("C:\\save\\two");
+        expect(await call(fileIo, "ReadDirectoryChangesW", handle, BUF, 512, 1, FILE_NAME, COUNT, 0, 0)).toBe(1);
+        const second = view.getUint32(BUF, true);
+        expect(second).toBe(20);
+        expect(view.getUint32(BUF + second, true)).toBe(0);
+        expect(view.getUint32(COUNT, true)).toBe(40);
+        expect(await call(fileIo, "CloseHandle", handle)).toBe(1);
+    });
+
+    test("publishes OVERLAPPED completion and cancels a selected request", async () => {
+        const handle = await open(true);
+        const view = new DataView(mem.buffer);
+        expect(await call(fileIo, "ReadDirectoryChangesW", handle, BUF, 512, 0, FILE_NAME, 0, OVERLAPPED, 0)).toBe(1);
+        expect(view.getUint32(OVERLAPPED, true)).toBe(0x103);
+        expect(await poll(handle)).toBe(WAIT_TIMEOUT);
+        create("C:\\save\\game.sav");
+        expect(view.getUint32(OVERLAPPED, true)).toBe(0);
+        expect(view.getUint32(OVERLAPPED + 4, true)).toBe(28);
+        expect(await poll(handle)).toBe(WAIT_OBJECT_0);
+
+        expect(await call(fileIo, "ReadDirectoryChangesW", handle, BUF, 512, 0, FILE_NAME, 0, OVERLAPPED, 0)).toBe(1);
+        expect(await call(fileIo, "CancelIoEx", handle, OVERLAPPED)).toBe(1);
+        expect(view.getUint32(OVERLAPPED, true)).toBe(0xc0000120);
+        expect(view.getUint32(OVERLAPPED + 4, true)).toBe(0);
+        expect(await call(fileIo, "CloseHandle", handle)).toBe(1);
+    });
 });
 
 describe("FindFirstChangeNotification", () => {

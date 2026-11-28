@@ -1005,7 +1005,7 @@ const syncModule = (() => {
         if (fileHandle !== 0xffffffff) {
             const process = System.getInstance().process;
             const socketTable = process && getWsaNativeSocketTable(process, fileHandle);
-            if (!resourceProvider.getFileHandle(fileHandle) && !socketTable) {
+            if (!resourceProvider.getFileHandle(fileHandle) && !resourceProvider.getDirectoryHandle(fileHandle) && !socketTable) {
                 scheduler.setLastError(6); // ERROR_INVALID_HANDLE
                 return 0;
             }
