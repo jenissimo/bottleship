@@ -75,7 +75,7 @@ test('D3D8 failure after detached draw encoder retires its clear buffers', async
     const adapter: any = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
         gpuWrites: new GpuWriteLedger(),
         drawDiagCount: 0,
-        flushProgrammablePending() {},
+        submitProgrammablePending() {},
         presentCount: 11,
         renderTarget: { gpuTextureView: {} },
         renderer: {

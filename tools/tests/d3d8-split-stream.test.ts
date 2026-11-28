@@ -155,6 +155,8 @@ test("a split frame: recorded == replayed, no divergence, audited state equal, t
     expect(stats.replayErrors).toEqual({});
     expect(stats.encodeErrors).toEqual({});
     expect(stats.replayed).toBe(stats.recorded);
+    // Only Present brought the twin current: the front's own internal calls never fence.
+    expect(stats.fences).toBe(1);
     expect(stats.replayedByMethod.drawPrimitive).toBe(2);
     expect(stats.replayedByMethod.drawPrimitiveUPBytes).toBe(1);
     expect(stats.replayedByMethod.unlockGeometryBufferBytes).toBe(1);

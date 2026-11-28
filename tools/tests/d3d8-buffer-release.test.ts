@@ -28,7 +28,7 @@ beforeEach(() => {
         vbDirty: new Map(), ibDirty: new Map(), streamSources: [{ vb: 0, stride: 16 }, { vb: 0, stride: 32 }],
         stateBlockRecorder: new KeyedStateBlockRecorder<D3D8StateBlockEntry>(d3d8EntryKey),
         stateBlocks: new Map(), nextStateBlockToken: 1,
-        indexIB: 0, baseVertexIndex: 0, flushProgrammablePending: () => events.push("submit"),
+        indexIB: 0, baseVertexIndex: 0, submitProgrammablePending: () => events.push("submit"),
     });
 });
 afterEach(() => {

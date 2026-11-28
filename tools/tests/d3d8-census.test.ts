@@ -44,7 +44,7 @@ beforeEach(() => {
         vbDirty: new Map(), ibDirty: new Map(), streamSources: [{ vb: 0, stride: 16 }],
         stateBlockRecorder: new KeyedStateBlockRecorder<D3D8StateBlockEntry>(d3d8EntryKey),
         stateBlocks: new Map(), nextStateBlockToken: 1,
-        indexIB: 0, baseVertexIndex: 0, flushProgrammablePending: () => {}, bytes: guestMemoryBytes,
+        indexIB: 0, baseVertexIndex: 0, submitProgrammablePending: () => {}, bytes: guestMemoryBytes,
     });
     devices.set(DEVICE, adapter);
     fast = new Map(); wbuf = new Map();

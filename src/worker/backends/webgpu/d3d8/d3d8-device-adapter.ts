@@ -687,7 +687,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const surface = this.renderSurfaceById(surfaceId);
         const next = surface && surface !== this.renderTarget ? surface : null;
         if (next !== this.rtOverride) {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
             this.rtOverride = next;
         }
         // Real D3D8 resets the viewport on EVERY SetRenderTarget — including
@@ -799,7 +799,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.shaders.isDeclOnly();
     }
 
+    /** The harness's entry, delegated to an in-process twin. The device's own call sites use
+     *  submitProgrammablePending, so a split front's internal calls never fence the stream. */
     flushProgrammablePending(): void {
+        this.submitProgrammablePending();
+    }
+
+    submitProgrammablePending(): void {
         if (!this.programmable || !this.programmable.hasPendingWork()) return;
         // GUEST-ORDER SUBMIT: FFP draws accumulate in the ddraw executor's currentEncoder
         // (submitted LATE at flush()/present), while the programmable batch runs through
@@ -1045,7 +1051,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Release the GPU allocation and bookkeeping of a retired vertex/index buffer. */
     releaseBuffer(kind: "vb" | "ib", ptr: number): void {
         // Submit recorded draws before destroying buffers they still reference.
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const gpuBuffers = kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers;
         gpuBuffers.get(ptr)?.destroy();
@@ -1426,7 +1432,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         d3d8Census.setPixelShader++;
         const token = handle >>> 0;
         if (token === 0) {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
             this.pixelShaderHandle = 0;
             this.shaders.activePsHandle = 0;
             return 0;
@@ -1516,7 +1522,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
         Logger.log(LogCategory.SYSTEM, `D3D8 Reset(${width}x${height}, interval=${this.presentInterval})`);
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         // Only a fullscreen Reset sets the display mode.
         this.setWindowed(params.windowed);
         const resetDeviceWindow = params.deviceWindow >>> 0;
@@ -1846,7 +1852,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private startReadback(
         surface: RenderSurface, region: TextureRegion, target: SurfaceReadbackTarget, own: boolean, speculative: boolean,
     ): Promise<boolean> {
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const texture = this.renderer.prepareSurfaceReadback(surface);
         const device = this.getGpuDevice();
         if (!texture || !device) return Promise.resolve(false);
@@ -2077,7 +2083,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     setFVF(fvf: number): void {
         d3d8Census.setVertexShader++;
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         this.fvf = fvf;
         this.activeVertexShaderHandle = 0;
         this.shaders.activeVsHandle = 0;
@@ -2086,7 +2092,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     setVertexShaderHandle(handle: number): number {
         d3d8Census.setVertexShader++;
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const h = handle >>> 0;
         if (!this.shaders.getVsObject(h)) return 0x8876086c;
         this.activeVertexShaderHandle = h;
@@ -2748,7 +2754,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const scratch = this.interleaveDeclStreams(startVertex, vertexCount, mem, 0);
         if (!scratch) return;
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const mvp = this.getMVP();
         this.renderer.drawPrimitive(
             this.activeRenderTarget,
@@ -2878,7 +2884,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const mvp = this.getMVP();
         this.renderer.drawIndexedPrimitive(
             this.activeRenderTarget,
@@ -3091,7 +3097,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const verticesAddr = vb.guestPtr + vertexByteOffset;
         const ctx = this.buildFfpDrawContext(activeFvf);
@@ -3237,7 +3243,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const ctx = this.buildFfpDrawContext(activeFvf);
 
@@ -3434,7 +3440,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const verticesAddr = vb.guestPtr + baseVertexByteOffset;
         const indicesAddr = ib.guestPtr + indexByteOffset;
@@ -3646,7 +3652,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const ctx = this.buildFfpDrawContext(activeFvf);
         this.drawDiagLog("DIPUP", dataPtr, indexCount, effectiveStride, activeFvf, indexPtr);
@@ -3686,7 +3692,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const rt = this.activeRenderTarget;
         if (flags & 1 /* D3DCLEAR_TARGET */) this.gpuWrites.noteGpuWrite(rt);
         if (this.role === "front") return;
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const vp = sanitizeViewport(this.viewport, rt.width, rt.height);
         this.renderer.clear(rt, flags, color, z, vp, rects, stencil);
     }
@@ -3800,7 +3806,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         let detachedDrawEncoder: GPUCommandEncoder | null = null;
 
         try {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
 
             const system = System.getInstance();
             const backend = system.services.render.getBackend();

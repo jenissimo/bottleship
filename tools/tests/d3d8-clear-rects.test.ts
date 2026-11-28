@@ -53,7 +53,7 @@ test("the adapter preserves the viewport and rectangle list for the shared clear
     let flushed = false;
     const adapter = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
         renderTarget: target, viewport,
-        flushProgrammablePending: () => { flushed = true; },
+        submitProgrammablePending: () => { flushed = true; },
         renderer: { clear: (...args: any[]) => { expect(flushed).toBe(true); calls.push(args); } },
     });
     adapter.clear(6, 0, 0.5, 11, rects);
