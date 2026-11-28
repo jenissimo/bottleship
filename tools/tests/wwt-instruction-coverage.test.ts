@@ -157,6 +157,43 @@ cases.push({
     expect: () => f64(0),
 });
 
+// Precision control: with PC=00 (what Direct3D sets) an add, subtract, multiply, divide or square
+// root keeps 24 significand bits and the register's exponent range; PC=10 keeps binary64.
+function round24(x: number): number {
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, x);
+    const bits = view.getBigUint64(0);
+    const sign = bits & (1n << 63n);
+    let mag = bits & ~(1n << 63n);
+    const exp = mag >> 52n;
+    if (exp === 0x7ffn || mag === 0n) return x;
+    const shift = (exp === 0n ? BigInt(mag.toString(2).length) : 53n) - 24n;
+    if (shift <= 0n) return x;
+    const unit = 1n << shift;
+    mag = (mag + (unit >> 1n) - 1n + ((mag >> shift) & 1n)) & ~(unit - 1n);
+    view.setBigUint64(0, sign | mag);
+    return view.getFloat64(0);
+}
+const f32 = (x: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, x, true); return [...b]; };
+const PRECISION: Array<[string, number[], number[], (r: (x: number) => number) => number]> = [
+    ["fdivp 1/3", [0xd9, 0xe8, 0xdd, 0x06, 0xde, 0xf9], f64(3), r => r(1 / 3)],
+    ["fsqrt 2", [0xdd, 0x06, 0xd9, 0xfa], f64(2), r => r(Math.SQRT2)],
+    ["fadd/fmul float", [0xd9, 0x06, 0xd8, 0x46, 0x04, 0xd8, 0x4e, 0x08], [...f32(0.1), ...f32(0.2), ...f32(0.5), 0, 0, 0, 0],
+        r => r(r(Math.fround(0.1) + Math.fround(0.2)) * 0.5)],
+    ["fadd 1+2^-30", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -30)], r => r(1 + 2 ** -30)],
+    ["fmul keeps the exponent", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(1e300), ...f64(3)], r => r(3e300)],
+];
+for (const [name, ops, data, expected] of PRECISION) {
+    for (const [pc, cw, round] of [["24", 0x07f, round24], ["53", 0x27f, (x: number) => x]] as const) {
+        cases.push({
+            name: `PC=${pc} ${name}`, output: 8,
+            body: [...FNINIT, 0xd9, 0x6e, 0x10, ...ops, 0xdd, 0x1f],    // fldcw [esi+16]; ...; fstp qword [edi]
+            input: [...data, ...Array(16 - data.length).fill(0), ...u16(cw)],
+            expect: () => f64(expected(round)),
+        });
+    }
+}
+
 // fbld; fbstp: an 18-digit value survives where the register is exact.
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
     cases.push({

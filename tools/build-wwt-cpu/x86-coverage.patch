@@ -219,10 +219,61 @@ index fa437e7..655a589 100644
                  (1 << 29) | (1 << 20) | (1 << 11),
              ],
 diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
-index 456b01d..f803126 100644
+index 456b01d..79f1c1d 100644
 --- a/crates/wwt/src/lift/fpu.rs
 +++ b/crates/wwt/src/lift/fpu.rs
-@@ -328,7 +328,8 @@ impl<'a> Lifter<'a> {
+@@ -205,6 +205,50 @@ impl<'a> Lifter<'a> {
+         self.select(is1, down, x)
+     }
+ 
++    /// An add, subtract, multiply, divide or square root rounded to the control word's
++    /// precision. PC=00 keeps 24 significand bits and the register's exponent range, as
++    /// BottleShip's v86 does; 53 and 64 bits are what binary64 already holds. Direct3D sets
++    /// PC=00 for the titles it serves, and they compare fresh results with values they
++    /// stored as float.
++    fn fprecision(&mut self, r: V) -> V {
++        let pc = self.bini(BinOp::I32And, FPU_CW, 0x300);
++        let single = self.is_zero(pc);
++        let bits = self.un(UnOp::I64ReinterpretF64, r);
++        let k = self.c64(0x7fff_ffff_ffff_ffff);
++        let mag = self.bin(BinOp::I64And, bits, k);
++        let k = self.c64(0x7ff0_0000_0000_0000);
++        let exp = self.bin(BinOp::I64And, bits, k);
++        let special = self.bin(BinOp::I64Eq, exp, k);
++        // Significant bits: 53 for a normal value, fewer for a subnormal one.
++        let lz = self.un(UnOp::I64Clz, mag);
++        let k = self.c64(64 - 24);
++        let sub = self.bin(BinOp::I64Sub, k, lz);
++        let k = self.c64(53 - 24);
++        let subnormal = self.un(UnOp::I64Eqz, exp);
++        let shift = self.select(subnormal, sub, k);
++        let one = self.c64(1);
++        let exact = self.bin(BinOp::I64LtS, shift, one);
++        let skip = self.bin(BinOp::I32Or, special, exact);
++        // Round half to even at bit `shift`.
++        let unit = self.bin(BinOp::I64Shl, one, shift);
++        let mask = self.bin(BinOp::I64Sub, unit, one);
++        let half = self.bin(BinOp::I64ShrU, unit, one);
++        let half = self.bin(BinOp::I64Sub, half, one);
++        let lsb = self.bin(BinOp::I64ShrU, mag, shift);
++        let lsb = self.bin(BinOp::I64And, lsb, one);
++        let t = self.bin(BinOp::I64Add, mag, half);
++        let t = self.bin(BinOp::I64Add, t, lsb);
++        let k = self.c64(u64::MAX);
++        let keep = self.bin(BinOp::I64Xor, mask, k);
++        let rounded = self.bin(BinOp::I64And, t, keep);
++        let k = self.c64(1 << 63);
++        let sign = self.bin(BinOp::I64And, bits, k);
++        let rounded = self.bin(BinOp::I64Or, sign, rounded);
++        let out = self.select(skip, bits, rounded);
++        let out = self.un(UnOp::F64ReinterpretI64, out);
++        self.select(single, out, r)
++    }
++
+     /// Stores st(0) to memory as float, double, extended or integer.
+     fn fstore_mem(&mut self, i: &Instruction, v: V) -> bool {
+         let (a, space) = self.ea(i);
+@@ -328,7 +372,8 @@ impl<'a> Lifter<'a> {
              }};
          }
          match m {
@@ -232,7 +283,7 @@ index 456b01d..f803126 100644
              M::Fninit => {
                  self.emit_to(FPU_CW, Op::Const(0x37f));
                  self.emit_to(FPU_SW, Op::Const(0));
-@@ -388,13 +389,13 @@ impl<'a> Lifter<'a> {
+@@ -388,13 +433,13 @@ impl<'a> Lifter<'a> {
                  let v = self.f64c(c);
                  self.fpush(v);
              }
@@ -248,7 +299,7 @@ index 456b01d..f803126 100644
                              // fst st(i) marks the target valid.
                              let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                              let t = self.bini(BinOp::I32Add, FPU_TOP, d);
-@@ -412,7 +413,7 @@ impl<'a> Lifter<'a> {
+@@ -412,7 +457,7 @@ impl<'a> Lifter<'a> {
                      }
                      _ => bail!(),
                  }
@@ -257,7 +308,27 @@ index 456b01d..f803126 100644
                      self.fpop();
                  }
              }
-@@ -599,7 +600,7 @@ impl<'a> Lifter<'a> {
+@@ -480,6 +525,7 @@ impl<'a> Lifter<'a> {
+                     M::Fdiv | M::Fdivp | M::Fidiv => self.fbin(BinOp::F64Div, a, b),
+                     _ => self.fbin(BinOp::F64Div, b, a),
+                 };
++                let r = self.fprecision(r);
+                 self.set_st(dst, r);
+                 if matches!(
+                     m,
+@@ -495,7 +541,10 @@ impl<'a> Lifter<'a> {
+                 let r = match m {
+                     M::Fchs => self.un(UnOp::F64Neg, v),
+                     M::Fabs => self.un(UnOp::F64Abs, v),
+-                    M::Fsqrt => self.un(UnOp::F64Sqrt, v),
++                    M::Fsqrt => {
++                        let s = self.un(UnOp::F64Sqrt, v);
++                        self.fprecision(s)
++                    }
+                     _ => self.fround(v),
+                 };
+                 self.set_st(0, r);
+@@ -599,7 +648,7 @@ impl<'a> Lifter<'a> {
                  let x = self.bin(BinOp::I32Or, x, s);
                  self.set_cc(x, C0 | C1 | C2 | C3);
              }
@@ -266,7 +337,7 @@ index 456b01d..f803126 100644
                  let j = sti(i.op0_register());
                  let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                  let t = self.bini(BinOp::I32Add, FPU_TOP, j);
-@@ -609,6 +610,9 @@ impl<'a> Lifter<'a> {
+@@ -609,6 +658,9 @@ impl<'a> Lifter<'a> {
                  let inv = self.bini(BinOp::I32Xor, bit, 0xff);
                  let n = self.bin(BinOp::I32And, tag, inv);
                  self.store_native(n, 1, cpu::FPU_TAG);
@@ -276,7 +347,7 @@ index 456b01d..f803126 100644
              }
              M::Fincstp | M::Fdecstp => {
                  let t = if m == M::Fincstp {
-@@ -745,6 +749,21 @@ impl<'a> Lifter<'a> {
+@@ -745,6 +797,21 @@ impl<'a> Lifter<'a> {
                  self.set_st(0, ef);
                  self.fpush(sig);
              }
@@ -298,7 +369,7 @@ index 456b01d..f803126 100644
              M::Fnstenv | M::Fldenv | M::Fnsave | M::Frstor => {
                  self.lift_fpu_env(i);
              }
-@@ -754,6 +773,63 @@ impl<'a> Lifter<'a> {
+@@ -754,6 +821,63 @@ impl<'a> Lifter<'a> {
          true
      }
  

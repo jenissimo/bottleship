@@ -21,7 +21,7 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `9a60fc0a519ee5eac74031dacb16651c6be45dea2f412f2f703c48e4fea15b54`.
+The shipped fast compiler SHA-256 is `487f2cda59f64c77d735d4d938ef16a8ff3c8f9032c18775d3d4b2231728a450`.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
@@ -44,4 +44,4 @@ A training session with `wwtAot=learn` records dynamically reached addresses in 
 
 Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` allows inter-function links across a PE. The protected compiler records source pages, including jump tables, so writes can evict dependent code and resume the guest. The upstream ABI 11 host watches writable pages with installed translation entries. It also drops linked PE translations when their executable sections become writable.
 
-Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select the protected compiler. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. The protected compiler defaults to paged access. The current x87 arithmetic uses binary64. In a straight-line sequence of `FILD`, `FXCH` and integer `FISTP` stores, the compiler preserves all 64 bits of the original integer until it leaves the block or encounters another instruction.
+Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select the protected compiler. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. The protected compiler defaults to paged access. The current x87 arithmetic uses binary64. Add, subtract, multiply, divide and square root follow the precision control: with 24-bit precision, which Direct3D selects, they round to 24 significand bits as the processor does. In a straight-line sequence of `FILD`, `FXCH` and integer `FISTP` stores, the compiler preserves all 64 bits of the original integer until it leaves the block or encounters another instruction.
