@@ -2171,6 +2171,23 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.clipPlanes.get(index) ?? null;
     }
 
+    // Audited getters (modules/d3d8/split.ts): a front and its twin answer them from their own
+    // state, and must agree after a flush.
+    getAllRenderStates(): Int32Array { return this.renderStates; }
+    getAllTextureStageStates(): Int32Array { return this.textureStates; }
+    getIndexBinding(): { ib: number; baseVertex: number } { return { ib: this.indexIB, baseVertex: this.baseVertexIndex }; }
+    getViewport(): Viewport { return this.viewport; }
+    getDepthStencilSurfacePtr(): number { return this.depthStencilSurfacePtr; }
+    getShaderConstants(): { vs: Float32Array; ps: Float32Array } { return { vs: this.shaders.vsConstants, ps: this.shaders.psConstants }; }
+    isRecordingStateBlock(): boolean { return this.recordingStateBlock; }
+    getStateBlockTokens(): number[] { return [...this.stateBlocks.keys()]; }
+    /** Registered resources by COM id (storage addresses differ between the roles by design). */
+    getResourceIds(): { vb: number[]; ib: number[]; textures: number[]; surfaces: number[] } {
+        const sorted = (keys: Iterable<number>) => [...keys].sort((a, b) => a - b);
+        return { vb: sorted(this.vbData.keys()), ib: sorted(this.ibData.keys()),
+            textures: sorted(this.texSurfaces.keys()), surfaces: sorted(this.surfaces.keys()) };
+    }
+
     getAllClipPlanes(): { index: number; plane: Float32Array }[] {
         const out: { index: number; plane: Float32Array }[] = [];
         for (const [index, plane] of this.clipPlanes) out.push({ index, plane });

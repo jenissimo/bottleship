@@ -28,6 +28,9 @@ import {
 import { registerLossTrackedDevice } from '../../core/gpu/gpu-device-loss-contract';
 import { D3DERR_NOTAVAILABLE } from '../../backends/webgpu/shared/dx-format-support';
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
+import { D3D8TwinArena } from '../../backends/webgpu/d3d8/d3d8-twin-arena';
+import type { SplitDispatcher } from '../../render/split/types';
+import { attachD3D8Split, d3d8SplitWanted, splitFrontExecutor } from './split';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -283,20 +286,29 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
                 system.services.render.setBackend(backend);
             }
 
-            // Get or create FFP renderer (shared with DDraw)
-            let renderer: InstanceType<typeof FFPRenderer>;
-            const ddrawModule = process.getModule?.("ddraw") as any;
-            const existingExecutor = ddrawModule?.context?.executor;
-            if (existingExecutor) {
-                renderer = existingExecutor;
-                Logger.log(LogCategory.SYSTEM, 'D3D8: sharing DDraw executor');
+            // Split D3D8: the device the guest calls never touches the GPU; a render twin with
+            // its own executor and arena replays everything it is asked, from here on.
+            const dispatcher = process.dispatcher as unknown as SplitDispatcher | undefined;
+            let device: D3D8DeviceAdapter;
+            if (d3d8SplitWanted() && dispatcher) {
+                device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
+                const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
+                twin.useTwinArena(new D3D8TwinArena());
+                attachD3D8Split(device, twin, dispatcher);
             } else {
-                renderer = new FFPRenderer(backend);
-                Logger.log(LogCategory.SYSTEM, 'D3D8: created new FFPRenderer');
+                // Get or create FFP renderer (shared with DDraw)
+                let renderer: InstanceType<typeof FFPRenderer>;
+                const ddrawModule = process.getModule?.("ddraw") as any;
+                const existingExecutor = ddrawModule?.context?.executor;
+                if (existingExecutor) {
+                    renderer = existingExecutor;
+                    Logger.log(LogCategory.SYSTEM, 'D3D8: sharing DDraw executor');
+                } else {
+                    renderer = new FFPRenderer(backend);
+                    Logger.log(LogCategory.SYSTEM, 'D3D8: created new FFPRenderer');
+                }
+                device = new D3D8DeviceAdapter(renderer, bbWidth, bbHeight, backend);
             }
-
-            // Create D3D8 device adapter
-            const device = new D3D8DeviceAdapter(renderer, bbWidth, bbHeight, backend);
 
             // Honor the requested back-buffer MSAA (D3DPRESENT_PARAMETERS.MultiSampleType @ +16):
             // fold it into the executor's effective sample count so in-engine AA works.
