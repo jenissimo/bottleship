@@ -117,6 +117,9 @@ export interface ChildBoot extends ChildProcessRequest {
     wwtMode?: import("../wwt/mode").WwtMode;
     /** Why the page chose it, so the child labels its own JIT mode the same way. */
     jitReason?: 'default' | 'query' | 'ios-webkit-27' | 'mobile';
+    /** The debug flags the parent applied, applied before the child boots: the host replays
+     *  its own copy only once the child takes the screen, after the guest has started. */
+    debugFlags?: Record<string, unknown>;
 }
 
 export interface ChildProcessRecord extends ChildProcessRequest {
@@ -192,7 +195,7 @@ let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'debugFlags'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
