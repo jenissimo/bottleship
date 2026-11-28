@@ -16,6 +16,9 @@ export function releaseBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: 
 }
 
 function retireBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: number): void {
+    // The public count is the front's: a render twin destroys a buffer when the front's
+    // destroyBuffer reaches it, never on its own reckoning.
+    if (device.role === "render") return;
     if (!device.bufferUnreferenced(kind, ptr) || getComRefCount(ptr) !== 0) return;
     d3d8Census.destroys++;
     device.destroyBuffer(kind, ptr);
