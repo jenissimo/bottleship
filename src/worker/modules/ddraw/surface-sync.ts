@@ -269,12 +269,15 @@ export const markCpuSyncedFromGpu = (
  *  incremented (flip rotation, sibling propagation across surfaces sharing one
  *  surfacePtr): such an assignment can move `version` backwards onto a value this
  *  surface already recorded, which would otherwise memoise a stale readback.
- *  `source` is the sibling whose state was propagated: both name the same pixels, so the
- *  GPU-write ledger takes its record. */
+ *  `source` is the sibling whose state was propagated: both name the same pixels, so this
+ *  surface takes its GPU-written version and its GPU-write ledger record. */
 export const invalidateCpuSyncedVersion = (state: DirectDrawSurfaceState, source?: DirectDrawSurfaceState): void => {
     if (isBitmapTexture(state)) return;
     state.cpuSyncedVersion = undefined;
-    if (source) ddrawGpuWrites.copy(source, state);
+    if (!source) return;
+    // The version alone would claim guest memory is current for pixels only the GPU holds.
+    if (isRenderSurface(state) && isRenderSurface(source)) state.gpuWrittenVersion = source.gpuWrittenVersion;
+    ddrawGpuWrites.copy(source, state);
 };
 
 /** GPU→CPU readback accounting. `roundTrips` is the honest cost metric (one

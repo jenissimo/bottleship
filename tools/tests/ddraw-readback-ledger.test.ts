@@ -191,3 +191,26 @@ describe("a CPU copy into a GPU-written surface (IDirect3DDevice7_Load)", () => 
         expect(readbackCounters.ledgerDisagreements).toBe(1);
     });
 });
+
+describe("siblings inherit the GPU-written state with the version", () => {
+    test("a sibling of a GPU-only ReleaseDC upload must read back on Lock, by both authorities", () => {
+        const source = renderSurface(0xf000), sibling = renderSurface(0xf000);
+        markCpuSyncedFromGpu(sibling);
+        setAuthorityGpu(source); // canvas -> GPU texture; guest memory never written
+        sibling.version = source.version; // the propagation sites assign the version
+        invalidateCpuSyncedVersion(sibling, source);
+        expect(ddrawGpuWrites.needsReadback(sibling)).toBe(true);
+        expect(needs(sibling)).toBe(true);
+        expect(readbackCounters.ledgerDisagreements).toBe(0);
+    });
+
+    test("a sibling of a CPU write stays served from guest memory", () => {
+        const source = renderSurface(0xf800), sibling = renderSurface(0xf800);
+        setAuthorityGpu(source);
+        setAuthorityCpu(source);
+        sibling.version = source.version;
+        invalidateCpuSyncedVersion(sibling, source);
+        expect(needs(sibling)).toBe(false);
+        expect(readbackCounters.ledgerDisagreements).toBe(0);
+    });
+});
