@@ -17,7 +17,7 @@
 import type { HarnessService } from "../service";
 import { frameProfiler, type BadFrameCapture, type FrameSample } from "../../core/frame-profiler";
 import { profiler } from "../../core/profiler";
-import { readbackCounters } from "../../modules/ddraw/surface-sync";
+import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
@@ -1100,6 +1100,24 @@ export function registerPerfCommands(svc: HarnessService): void {
             ledgerDisagreements: readbackCounters.ledgerDisagreements,
         };
         if (opts.reset) readbackCounters.reset();
+        return snapshot;
+    });
+
+    /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made
+     *  it (memo hit / GPU holds the newest pixels / guest memory is current), and how many of
+     *  each the GPU-write ledger would answer the other way. The ledger is what a render-split
+     *  front can decide from; it may replace the version authority only on a census where
+     *  every `disagree` is 0. */
+    svc.register("ddrawLedgerCensus", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const row = (decisions: number, disagree: number) => ({ decisions, disagree });
+        const snapshot = {
+            memoHit: row(ledgerCensus.memoHit, ledgerCensus.memoHitDisagree),
+            gpuLatest: row(ledgerCensus.gpuLatest, ledgerCensus.gpuLatestDisagree),
+            cpuLatest: row(ledgerCensus.cpuLatest, ledgerCensus.cpuLatestDisagree),
+            disagree: ledgerCensus.memoHitDisagree + ledgerCensus.gpuLatestDisagree + ledgerCensus.cpuLatestDisagree,
+        };
+        if (opts.reset) ledgerCensus.reset();
         return snapshot;
     });
 

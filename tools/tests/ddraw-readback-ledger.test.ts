@@ -9,7 +9,8 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { GpuWriteLedger } from "../../src/worker/core/gpu/gpu-write-ledger";
 import { ddrawGpuWrites } from "../../src/worker/modules/ddraw/ddraw-gpu-writes";
 import {
-    markCpuSyncedFromGpu, readbackCounters, setAuthorityCpu, setAuthorityGpu, setAuthorityNone, surfaceSyncManager,
+    invalidateCpuSyncedVersion, ledgerCensus, markCpuSyncedFromGpu, readbackCounters, setAuthorityCpu, setAuthorityGpu,
+    setAuthorityNone, surfaceSyncManager,
 } from "../../src/worker/modules/ddraw/surface-sync";
 import { rotateFlipChain } from "../../src/worker/modules/ddraw/flip-chain";
 import type { RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
@@ -26,7 +27,7 @@ function renderSurface(surfacePtr: number): RenderSurface {
 
 const needs = (s: RenderSurface) => surfaceSyncManager.needsCPUSync(s).needed;
 
-beforeEach(() => readbackCounters.reset());
+beforeEach(() => { readbackCounters.reset(); ledgerCensus.reset(); });
 
 describe("GpuWriteLedger.rotate", () => {
     test("each resource takes its successor's record; the first's lands on the last", () => {
@@ -122,6 +123,51 @@ describe("the ledger agrees with the version authority", () => {
         setAuthorityGpu(s);
         s.version += 1; // a writer that bypasses setAuthorityCpu
         expect(needs(s)).toBe(false);
+        expect(readbackCounters.ledgerDisagreements).toBe(1);
+    });
+});
+
+describe("sibling propagation and the per-kind census", () => {
+    test("GpuWriteLedger.copy gives the alias the source's record, and a missing record stays missing", () => {
+        const ledger = new GpuWriteLedger();
+        const [a, b, c] = [{}, {}, {}];
+        ledger.noteGpuWrite(a);
+        ledger.copy(a, b);
+        expect(ledger.needsReadback(b)).toBe(true);
+        ledger.noteCpuWrite(c);
+        ledger.copy(c, b);
+        expect(ledger.needsReadback(b)).toBe(false);
+        expect(ledger.cpuWroteSince(b, 0)).toBe(true);
+        ledger.copy({}, b);
+        expect(ledger.cpuWroteSince(b, 0)).toBe(false);
+    });
+
+    test("a sibling that took the source's state takes its ledger record too", () => {
+        const source = renderSurface(0x9000), sibling = renderSurface(0x9000);
+        setAuthorityGpu(source);
+        markCpuSyncedFromGpu(sibling);
+        expect(ddrawGpuWrites.needsReadback(sibling)).toBe(false);
+        sibling.version = source.version; // what the propagation sites assign
+        invalidateCpuSyncedVersion(sibling, source);
+        expect(ddrawGpuWrites.needsReadback(sibling)).toBe(true);
+        invalidateCpuSyncedVersion(sibling); // no source: the memo only
+        expect(ddrawGpuWrites.needsReadback(sibling)).toBe(true);
+    });
+
+    test("each decision is counted under the rule that made it, disagreements under theirs", () => {
+        const s = renderSurface(0xa800);
+        setAuthorityGpu(s);
+        needs(s);                       // gpuLatest
+        markCpuSyncedFromGpu(s);
+        needs(s);                       // memoHit
+        setAuthorityCpu(s);
+        needs(s);                       // cpuLatest
+        setAuthorityGpu(s);
+        s.version += 1;                 // a writer behind the ledger's back
+        needs(s);                       // cpuLatest, the ledger says yes
+        expect({ ...ledgerCensus }).toMatchObject({
+            gpuLatest: 1, gpuLatestDisagree: 0, memoHit: 1, memoHitDisagree: 0, cpuLatest: 2, cpuLatestDisagree: 1,
+        });
         expect(readbackCounters.ledgerDisagreements).toBe(1);
     });
 });
