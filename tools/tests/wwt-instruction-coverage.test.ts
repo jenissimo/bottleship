@@ -157,6 +157,43 @@ cases.push({
     expect: () => f64(0),
 });
 
+// Precision control: with PC=00 (what Direct3D sets) an add, subtract, multiply, divide or square
+// root keeps 24 significand bits and the register's exponent range; PC=10 keeps binary64.
+function round24(x: number): number {
+    const view = new DataView(new ArrayBuffer(8));
+    view.setFloat64(0, x);
+    const bits = view.getBigUint64(0);
+    const sign = bits & (1n << 63n);
+    let mag = bits & ~(1n << 63n);
+    const exp = mag >> 52n;
+    if (exp === 0x7ffn || mag === 0n) return x;
+    const shift = (exp === 0n ? BigInt(mag.toString(2).length) : 53n) - 24n;
+    if (shift <= 0n) return x;
+    const unit = 1n << shift;
+    mag = (mag + (unit >> 1n) - 1n + ((mag >> shift) & 1n)) & ~(unit - 1n);
+    view.setBigUint64(0, sign | mag);
+    return view.getFloat64(0);
+}
+const f32 = (x: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, x, true); return [...b]; };
+const PRECISION: Array<[string, number[], number[], (r: (x: number) => number) => number]> = [
+    ["fdivp 1/3", [0xd9, 0xe8, 0xdd, 0x06, 0xde, 0xf9], f64(3), r => r(1 / 3)],
+    ["fsqrt 2", [0xdd, 0x06, 0xd9, 0xfa], f64(2), r => r(Math.SQRT2)],
+    ["fadd/fmul float", [0xd9, 0x06, 0xd8, 0x46, 0x04, 0xd8, 0x4e, 0x08], [...f32(0.1), ...f32(0.2), ...f32(0.5), 0, 0, 0, 0],
+        r => r(r(Math.fround(0.1) + Math.fround(0.2)) * 0.5)],
+    ["fadd 1+2^-30", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -30)], r => r(1 + 2 ** -30)],
+    ["fmul keeps the exponent", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(1e300), ...f64(3)], r => r(3e300)],
+];
+for (const [name, ops, data, expected] of PRECISION) {
+    for (const [pc, cw, round] of [["24", 0x07f, round24], ["53", 0x27f, (x: number) => x]] as const) {
+        cases.push({
+            name: `PC=${pc} ${name}`, output: 8,
+            body: [...FNINIT, 0xd9, 0x6e, 0x10, ...ops, 0xdd, 0x1f],    // fldcw [esi+16]; ...; fstp qword [edi]
+            input: [...data, ...Array(16 - data.length).fill(0), ...u16(cw)],
+            expect: () => f64(expected(round)),
+        });
+    }
+}
+
 // fbld; fbstp: an 18-digit value survives where the register is exact.
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
     cases.push({
@@ -217,6 +254,34 @@ for (const [name, op] of Object.entries(ADJUST)) {
             const [ax, flags] = op.run(eax & 0xffff, f);
             return [...le32(((eax & ~0xffff) | ax) >>> 0), ...le32(0x202 | flags)];
         }),
+    });
+}
+
+// F3 0F BC/BD on a CPU that reports neither BMI1 nor LZCNT: the prefix is ignored and they run as
+// bsf/bsr, leaving the destination unchanged for a zero source. CF and ZF are compared (CF set going in).
+for (const [name, prefix, op, src] of [
+    ["rep bsf", [], 0xbc, 0x00000080], ["rep bsf", [], 0xbc, 0], ["rep bsf", [], 0xbc, 0x80000000],
+    ["rep bsr", [], 0xbd, 0x00000080], ["rep bsr", [], 0xbd, 0], ["rep bsr", [], 0xbd, 0x00000001],
+    ["rep bsr", [0x66], 0xbd, 0xffff0100], ["rep bsf", [0x66], 0xbc, 0x12340000],
+] as const) {
+    const word = prefix.length > 0;
+    const old = 0x5a5a5a5a;
+    cases.push({
+        name: `${word ? "16-bit " : ""}${name} 0x${src.toString(16)}`,
+        body: [
+            0x68, ...le32(0x203), 0x9d,                     // CF set
+            0x8b, 0x06, 0x8b, 0x4e, 0x04,                   // mov eax, [esi]; mov ecx, [esi+4]
+            ...prefix, 0xf3, 0x0f, op, 0xc1,                // rep bsf/bsr (e)ax, (e)cx
+            0x9c, 0x5a, 0x81, 0xe2, ...le32(0x41),          // pushfd; pop edx; and edx, ZF|CF
+            0x89, 0x07, 0x89, 0x57, 0x04,                   // mov [edi], eax; mov [edi+4], edx
+        ],
+        input: [...le32(old), ...le32(src)], output: 8,
+        expect: () => {
+            const s = word ? src & 0xffff : src;
+            const index = s === 0 ? undefined : op === 0xbc ? 31 - Math.clz32(s & -s) : 31 - Math.clz32(s);
+            const eax = index === undefined ? old : word ? (old & ~0xffff) | index : index;
+            return [...le32(eax >>> 0), ...le32(s === 0 ? 0x40 : 0)];
+        },
     });
 }
 

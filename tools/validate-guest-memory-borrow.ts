@@ -74,7 +74,7 @@ const LEGACY = new Map<string, number>([
 /** Fixed Uint8Array access in WWT's own lifecycle, I/O and protected-mode leaves. */
 const WWT_VIEWS = new Map([
     ["wwt/port-io.ts", 1],
-    ["wwt/cpu-protected.ts", 17],
+    ["wwt/cpu-protected.ts", 5],
     ["wwt/emulator.ts", 1],
 ]);
 
