@@ -66,6 +66,16 @@ export class GpuWriteLedger {
         return this.gpuWroteSince(resource, serial) || this.cpuWroteSince(resource, serial);
     }
 
+    /** `to` names the same storage as `from` (an alias, a surface sharing its pixels): it
+     *  takes `from`'s record. */
+    copy(from: object, to: object): void {
+        if (from === to) return;
+        this.lastGpuWritten = null;
+        moveEntry(this.gpuWrittenAt, from, to);
+        moveEntry(this.cpuCurrentAt, from, to);
+        moveEntry(this.cpuWrittenAt, from, to);
+    }
+
     /**
      * The storage behind `resources[0..count-1]` moved one position towards the front
      * (a DirectDraw Flip): each takes its successor's record and the first's lands on the

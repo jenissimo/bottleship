@@ -52,6 +52,7 @@ import { registerMemoryCommands } from "./cmds/memory";
 import { registerPerfCommands } from "./cmds/perf";
 import { registerLfbUnpackCommands } from "./cmds/lfb-unpack";
 import { registerFadeProbeCommands } from "./cmds/fadeprobe";
+import { registerReadbackDiffCommands } from "./cmds/readback-diff";
 import { registerAudioCommands } from "./cmds/audio";
 import { registerOpenAlCommands } from "./cmds/openal";
 import { registerDbgCommands } from "./cmds/dbg";
@@ -115,6 +116,7 @@ export function installHarnessCommands(): void {
     registerPerfCommands(harnessService);
     registerLfbUnpackCommands(harnessService);
     registerFadeProbeCommands(harnessService);
+    registerReadbackDiffCommands(harnessService);
     registerAudioCommands(harnessService);
     registerOpenAlCommands(harnessService);
     registerDbgCommands(harnessService);

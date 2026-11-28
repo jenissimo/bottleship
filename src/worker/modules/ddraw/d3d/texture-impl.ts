@@ -696,7 +696,7 @@ export const createTextureExports = (
                         otherState.version = versionAfter;
                         // version was ASSIGNED, not incremented — the readback memo keys on
                         // this surface's own version numbering and must be dropped.
-                        invalidateCpuSyncedVersion(otherState);
+                        invalidateCpuSyncedVersion(otherState, dstState);
                         // lastUploadVersion stays as-is until markGpuSyncedFromCpu
                     }
                 }
