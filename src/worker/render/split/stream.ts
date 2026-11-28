@@ -14,7 +14,7 @@
  */
 
 import { SplitEncoder, type SplitRefTable } from "./codec";
-import { SplitReplayer, comparableAnswer, emptyReplayStats, type SplitReplayStats } from "./replay";
+import { SplitReplayer, canonicalAnswer, comparableAnswer, emptyReplayStats, type SplitReplayStats } from "./replay";
 import { Logger } from "../../core/logger";
 import type { SplitQueryChannel } from "./remote-state";
 import type {
@@ -35,6 +35,8 @@ export interface SplitRecordStats {
     /** Queue bytes `__splitDropReplay` discarded instead of replaying. */
     droppedBytes: number;
     fences: number;
+    /** Frame fences that waited for the render worker (frameFences). */
+    frameGateParks: number;
     unsupported: Record<string, number>;
     encodeErrors: Record<string, number>;
     frontCallsDuringReplay: Record<string, number>;
@@ -54,6 +56,10 @@ class SplitStream {
     private readonly slotProfiles: SplitProfile[] = [];
     /** Every attached profile, once each: their replay brackets enclose every queue run. */
     private readonly profiles: SplitProfile[] = [];
+    /** Nested `nestedRecorded` calls waiting for their outer call: slot, name, args per entry. */
+    private readonly deferred: unknown[] = [];
+    /** Fronts whose profile adds records at the end of a ring drain. */
+    private readonly drainHooks: Array<{ front: SplitDevice; profile: SplitProfile; emit: SplitEmit }> = [];
     private nextSlot = 0;
     private readonly encoder = new SplitEncoder(noRefs);
     private depth = 0;
@@ -63,7 +69,7 @@ class SplitStream {
     /** Batches shipped to the render worker. */
     private shipSerial = 0;
     readonly stats: SplitRecordStats = {
-        recorded: 0, recordedBytes: 0, droppedBytes: 0, fences: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
+        recorded: 0, recordedBytes: 0, droppedBytes: 0, fences: 0, frameGateParks: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
     };
 
     constructor(private readonly dispatcher: SplitDispatcher, private readonly remote: SplitRemote | null) {
@@ -72,8 +78,14 @@ class SplitStream {
             // Latched: the flag chose the devices' roles at creation, and a front has no GPU to
             // fall back on, so a runtime flag change must not stop the stream.
             armed: () => true,
-            drainBegin: () => { this.suppress++; },
-            drainEnd: () => { this.suppress--; },
+            drainBegin: () => {
+                if (this.suppress++ !== 0) return;
+                for (const h of this.drainHooks) h.profile.drainBegin?.(h.front);
+            },
+            drainEnd: () => {
+                if (--this.suppress !== 0) return;
+                for (const h of this.drainHooks) h.profile.drainEnd!(h.front, h.emit);
+            },
             replayBegin: () => {
                 this.replaying++;
                 for (const p of this.profiles) p.replayBegin?.();
@@ -114,6 +126,9 @@ class SplitStream {
         const slot = this.nextSlot++;
         this.slots.set(front, slot);
         this.slotProfiles[slot] = profile;
+        if (profile.drainEnd) {
+            this.drainHooks.push({ front, profile: profile as SplitProfile, emit: (n, a, r) => this.record(slot, n, a, r) });
+        }
         if (twin) {
             twin.role = "render";
             front.renderTwin = twin;
@@ -169,13 +184,19 @@ class SplitStream {
             emit: post ? (n, a, r) => this.record(slot, n, a, r) : null,
             unsupported: profile.unsupported.has(name), fence: profile.fences.has(name),
             readbackFence: profile.readbackFences.has(name),
+            frame: profile.frameFences?.has(name) === true,
+            nested: profile.nestedRecorded?.has(name) === true,
         };
         // Fixed arity and no `arguments`: the ring handlers and state-block applies call these
         // ~20k times a frame with recording suppressed, and a function that names `arguments`
         // materializes it on every call. No recorded method takes more than ten arguments.
         return function (this: SplitDevice, a0?: unknown, a1?: unknown, a2?: unknown, a3?: unknown, a4?: unknown,
             a5?: unknown, a6?: unknown, a7?: unknown, a8?: unknown, a9?: unknown): unknown {
-            if (stream.depth !== 0 || stream.suppress !== 0) return orig.call(this, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+            if (stream.depth !== 0 || stream.suppress !== 0) {
+                const result = orig.call(this, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+                if (site.nested && stream.replaying === 0) stream.deferNested(site, [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9]);
+                return result;
+            }
             return stream.recordCall(this, site, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
         };
     }
@@ -222,8 +243,11 @@ class SplitStream {
         }
         if (site.post) site.post(device, args, result, site.emit!);
         else if (record) this.record(slot, recName, recArgs, result);
-        if (site.fence) this.flush();
-        else if (site.readbackFence && result !== null && typeof result === "object"
+        if (this.deferred.length !== 0) this.recordDeferred();
+        if (site.fence) {
+            this.flush();
+            if (site.frame && this.remote) return this.gateFrame(this.remote, this.slotProfiles[slot]!, result);
+        } else if (site.readbackFence && result !== null && typeof result === "object"
             && typeof (result as Promise<unknown>).then === "function") this.flush();
         return result;
     }
@@ -262,9 +286,38 @@ class SplitStream {
         this.stats.recordedBytes += bytes;
     }
 
+    /** A frame fence's answer, held back while the render worker is `presentDepth` frames
+     *  behind: synchronous (no park) whenever it is not. */
+    private gateFrame(remote: SplitRemote, profile: SplitProfile, result: unknown): unknown {
+        const depth = profile.presentDepth();
+        if (remote.presentBacklogWithin(depth)) return result;
+        this.stats.frameGateParks++;
+        return remote.waitForPresentBacklog(depth).then(() => result);
+    }
+
+    /** A nested call of a `nestedRecorded` method: it reaches the twin after the call it ran
+     *  in (recorded once that returns) or after the ring range it was drained from. */
+    deferNested(site: RecordSite, args: Args): void {
+        let argc = args.length;
+        while (argc > 0 && args[argc - 1] === undefined) argc--;
+        args.length = argc;
+        this.deferred.push(site.slot, site.name, args);
+    }
+
+    private recordDeferred(): void {
+        const d = this.deferred;
+        for (let i = 0; i < d.length; i += 3) this.record(d[i] as number, d[i + 1] as string, d[i + 2] as Args, undefined);
+        d.length = 0;
+    }
+
+    slotOf(front: SplitDevice): number | undefined {
+        return this.slots.get(front);
+    }
+
     /** Bring the twins current: run (or ship) everything queued. */
     flush(): void {
         if (this.replaying !== 0) return;
+        if (this.deferred.length !== 0) this.recordDeferred();
         this.stats.fences++;
         this.dispatcher.executeWbufQueue();
     }
@@ -327,6 +380,7 @@ class SplitStream {
 
 /** A recorded method's per-name constants, resolved once when the wrapper is installed. */
 interface RecordSite {
+    readonly nested: boolean;
     readonly slot: number;
     readonly name: string;
     readonly orig: Fn;
@@ -337,6 +391,7 @@ interface RecordSite {
     readonly unsupported: boolean;
     readonly fence: boolean;
     readonly readbackFence: boolean;
+    readonly frame: boolean;
 }
 
 let stream: SplitStream | null = null;
@@ -367,7 +422,7 @@ export function splitStats(reset = false, replay?: SplitReplayStats): (SplitStat
     const out = { attached: true, ...JSON.parse(JSON.stringify(stream.stats)) as SplitRecordStats, ...(replay ?? stream.replayStats(reset)) };
     if (reset) {
         const s = stream.stats;
-        s.recorded = 0; s.recordedBytes = 0; s.droppedBytes = 0; s.fences = 0;
+        s.recorded = 0; s.recordedBytes = 0; s.droppedBytes = 0; s.fences = 0; s.frameGateParks = 0;
         s.unsupported = {}; s.encodeErrors = {}; s.frontCallsDuringReplay = {};
     }
     return out;
@@ -402,6 +457,36 @@ export function splitAudit<F extends SplitDevice>(profile: SplitProfile<F>, fron
     return { devices: count, checked, differences };
 }
 
-function canonical(v: unknown): string {
-    return JSON.stringify(v, (_k, x) => ArrayBuffer.isView(x) ? Array.from(x as unknown as ArrayLike<number>) : x instanceof Map ? [...x] : x) ?? "undefined";
+/** splitAudit for fronts whose twins are in the render worker: the front's getters are read
+ *  at the flush, the twins' once the worker has replayed everything shipped up to it. */
+export async function splitAuditRemote<F extends SplitDevice>(profile: SplitProfile<F>, fronts: Iterable<F>,
+    request: (kind: string, payload: Record<string, unknown>) => Promise<unknown>,
+): Promise<{ devices: number; checked: number; differences: string[] }> {
+    if (!stream) return { devices: 0, checked: 0, differences: [] };
+    stream.flush();
+    const getters = profile.audited.map(([name, args]) => [name, [...args]]);
+    const pending: Array<[string[], Promise<unknown>]> = [];
+    for (const front of fronts) {
+        const slot = stream.slotOf(front);
+        if (front.renderTwin || slot === undefined) continue;
+        const own = profile.audited.map(([name, args]) => {
+            const f = (front as unknown as Record<string, Fn>)[name];
+            return typeof f === "function" ? canonicalAnswer(f.apply(front, args as unknown[])) : "";
+        });
+        pending.push([own, request("audit", { slot, getters })]);
+    }
+    const differences: string[] = [];
+    let checked = 0;
+    for (const [own, answer] of pending) {
+        const theirs = await answer as string[] | null;
+        if (!theirs) { differences.push("render worker: no twin answered the audit"); continue; }
+        profile.audited.forEach(([name, args], i) => {
+            if (!own[i] && !theirs[i]) return;
+            checked++;
+            if (own[i] !== theirs[i]) differences.push(`${name}(${args.join(",")}): front ${own[i]!.slice(0, 160)} | twin ${String(theirs[i]).slice(0, 160)}`);
+        });
+    }
+    return { devices: pending.length, checked, differences };
 }
+
+const canonical = canonicalAnswer;

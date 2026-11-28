@@ -273,6 +273,14 @@ async function answer(msg: RenderRequest): Promise<void> {
                     gpu: gpuSnapshot?.() ?? null,
                 };
                 break;
+            case "audit": {
+                // splitAuditRemote: the twin's side of each audited getter, in stream order.
+                const twin = replayer?.twins.get(msg.slot ?? 0) as unknown as Record<string, (...a: unknown[]) => unknown> | undefined;
+                const getters = (msg as unknown as { getters?: Array<[string, unknown[]]> }).getters ?? [];
+                const { canonicalAnswer } = await import("./replay");
+                value = twin ? getters.map(([name, args]) => typeof twin[name] === "function" ? canonicalAnswer(twin[name]!(...args)) : "") : null;
+                break;
+            }
             case "textureData": {
                 // Stream order already put every batch shipped before this request ahead of it;
                 // the readbacks those batches started finish asynchronously.

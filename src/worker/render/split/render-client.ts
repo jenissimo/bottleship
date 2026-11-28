@@ -297,12 +297,26 @@ export class SplitRenderClient implements SplitRemote {
      */
     async waitForBacklog(depth: number): Promise<void> {
         await null; // the Present's own batch ships in the same turn, after this was called
+        if (!this.presentBacklogWithin(depth)) await this.waitForPresentBacklog(depth);
+    }
+
+    presentBacklogWithin(depth: number): boolean {
         this.presents.notePresent(this.batch, this.counters.retiredBatch);
+        if (this.presents.inFlight() > depth) return false;
+        this.notePresentsInFlight();
+        return true;
+    }
+
+    async waitForPresentBacklog(depth: number): Promise<void> {
         while (this.presents.inFlight() > depth) {
             this.counters.backpressureWaits++;
             await new Promise<void>((resolve) => this.retireWaiters.push(resolve));
         }
-        // Taken as the guest is let go: above `depth` only if the gate itself failed.
+        this.notePresentsInFlight();
+    }
+
+    /** Taken as the guest is let go: above `depth` only if the gate itself failed. */
+    private notePresentsInFlight(): void {
         const frames = this.presents.inFlight();
         if (frames > this.counters.maxPresentsInFlight) this.counters.maxPresentsInFlight = frames;
     }

@@ -41,6 +41,11 @@ export function comparableAnswer(v: unknown): unknown {
     return Object.keys(out).length ? out : undefined;
 }
 
+/** A getter's answer as a comparable string: typed arrays and Maps by content. */
+export function canonicalAnswer(v: unknown): string {
+    return JSON.stringify(v, (_k, x) => ArrayBuffer.isView(x) ? Array.from(x as unknown as ArrayLike<number>) : x instanceof Map ? [...x] : x) ?? "undefined";
+}
+
 export function sameAnswer(a: unknown, b: unknown): boolean {
     if (a === undefined || b === undefined) return true;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {

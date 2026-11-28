@@ -75,8 +75,16 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     readonly fences: ReadonlySet<string>;
     /** GPU readbacks: fences only when the call started one (returned a Promise). */
     readonly readbackFences: ReadonlySet<string>;
+    /** Fences that end a frame: with a render-worker twin the call answers once no more than
+     *  presentDepth() frames are in flight — at once when the worker is not behind. A profile
+     *  whose device gates its own Present (splitPresentGate) leaves this out. */
+    readonly frameFences?: ReadonlySet<string>;
     readonly transforms: Readonly<Partial<Record<string, SplitTransform<F>>>>;
     readonly postRecords: Readonly<Partial<Record<string, SplitPostRecord<F>>>>;
+    /** Recorded calls the front also makes from inside another call or a ring drain (a resource
+     *  retired by a rebinding): recorded after that call or drained range, so the twin is told
+     *  the front's decision instead of deriving it from state only the front has. */
+    readonly nestedRecorded?: ReadonlySet<string>;
     /** Recorded calls the twin cannot perform yet: counted and named instead of desynchronizing. */
     readonly unsupported: ReadonlySet<string>;
     /** Getters both roles answer from their own state; equal after a flush. */
@@ -88,6 +96,10 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     twinOptions(front: F): Record<string, unknown>;
     /** Wiring a remote front needs beyond the engine's own. */
     attachRemote?(front: F, link: SplitRemoteLink): void;
+    /** Around the front applying a drained guest ring range, whose bytes enter the queue right
+     *  after: what drainEnd emits reaches the twin ahead of those entries. */
+    drainBegin?(front: F): void;
+    drainEnd?(front: F, emit: SplitEmit): void;
     /** Bracket queue execution on this worker (the twin's registries, muted API counters). */
     replayBegin?(): void;
     replayEnd?(): void;
@@ -129,6 +141,11 @@ export interface SplitRemote {
     ship(queue: Uint8Array, end: number, splitRecordId: number, methodNames: readonly string[]): void;
     replayStats(reset: boolean): SplitReplayStats | null;
     waitForBacklog(depth: number): Promise<void>;
+    /** The frame just shipped is in flight; true when no more than `depth` are, so the
+     *  guest goes on without waiting. Called once per frame, right after its ship. */
+    presentBacklogWithin(depth: number): boolean;
+    /** After presentBacklogWithin said no: resolves once no more than `depth` are in flight. */
+    waitForPresentBacklog(depth: number): Promise<void>;
     /** Query generations the worker resolved, answered from here by the guest's polls. */
     readonly queryResults: SplitQueryResultTable;
     /** The worker's GPUDevice: the loss source of every front it renders for. */

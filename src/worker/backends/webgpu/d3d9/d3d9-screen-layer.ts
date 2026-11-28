@@ -96,6 +96,13 @@ export function presentD3D9FrameToCanvas(
     }
 }
 
+/** An API's route from an imported frame to the canvas (presentD3D9FrameToCanvas for D3D9):
+ *  the one its in-worker present takes, so a handed-off frame composites identically. */
+export type SplitFrameComposite = (
+    backend: D3D9CanvasPresenter, sourceView: GPUTextureView, srcW: number, srcH: number,
+    encoder: GPUCommandEncoder, overlays?: D3D9ScreenOverlays, meta?: Readonly<D3D9FrameMeta> | null,
+) => void;
+
 export type D3D9ScreenBackend = D3D9CanvasPresenter & Pick<WebGPUBackend, "getDevice" | "getQueue" | "getFormat">;
 
 /** The GDI overlay plane as the composite reads it (System.gdiContext). */
@@ -154,6 +161,7 @@ export class D3D9ScreenLayer {
         private readonly backend: D3D9ScreenBackend,
         readonly owner: RenderActive,
         private readonly host: D3D9ScreenHost = systemD3D9ScreenHost,
+        private readonly composite: SplitFrameComposite = presentD3D9FrameToCanvas,
     ) {}
 
     /**
@@ -202,8 +210,8 @@ export class D3D9ScreenLayer {
                 else if (plan.mode === "none") gdiOverlayRects = [];
             }
             const encoder = device.createCommandEncoder();
-            presentD3D9FrameToCanvas(this.backend, this.importView!, width, height, encoder,
-                { videoOverlayCanvas, gdiOverlayCanvas, gdiOverlayRects });
+            this.composite(this.backend, this.importView!, width, height, encoder,
+                { videoOverlayCanvas, gdiOverlayCanvas, gdiOverlayRects }, meta);
             queue.submit([encoder.finish()]);
             if (videoOverlayCanvas) this.host.videoComposited(videoPlan);
             if (gdi?.isOverlayDirty()) gdi.clearOverlayDirty();
@@ -230,7 +238,8 @@ export class D3D9ScreenLayer {
         // A replacement device holds none of the old device's textures.
         if (!device || !queue || device !== this.importDevice || !this.importTexture || !this.backend.getContext()) return;
         const encoder = device.createCommandEncoder();
-        presentD3D9FrameToCanvas(this.backend, this.importView!, this.importTexture.width, this.importTexture.height, encoder);
+        this.composite(this.backend, this.importView!, this.importTexture.width, this.importTexture.height, encoder,
+            undefined, this.lastMeta);
         queue.submit([encoder.finish()]);
         this.stats.repaints++;
     }

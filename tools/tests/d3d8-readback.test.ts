@@ -19,6 +19,10 @@ import { createTextureSurface } from "../../src/worker/backends/webgpu/shared/su
 import { d3d8Census, resetD3D8Census } from "../../src/worker/modules/d3d8/census";
 import { framePacer } from "../../src/worker/core/frame-pacer";
 import type { BitmapTextureSurface, RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
+import { D3D8TwinArena } from "../../src/worker/backends/webgpu/d3d8/d3d8-twin-arena";
+import { attachD3D8Split, splitFrontExecutor } from "../../src/worker/modules/d3d8/split";
+import { resetSplitStreamForTests, splitStats } from "../../src/worker/render/split/stream";
+import type { WbufSplitClient } from "../../src/worker/core/thunking/thunk-dispatcher";
 
 const D3D_OK = 0;
 const D3DLOCK_READONLY = 0x10;
@@ -433,5 +437,71 @@ describe("__d3d8SourceCheck covers every stream a draw reads", () => {
         } finally {
             delete flags.__d3d8SourceCheck;
         }
+    });
+});
+
+// ── split: the front's ledger decides, the twin reads the GPU, the front lands the rows ───────
+
+/** The WBUF queue as an in-process split uses it: payload records replayed at a fence. */
+function inProcessQueue() {
+    let handler: ((m8: Uint8Array, m32: Uint32Array, ptr: number) => void) | null = null;
+    let client: WbufSplitClient | null = null;
+    const queue: Uint8Array[] = [];
+    return {
+        registerQueuePayloadHandler: (h: typeof handler) => { handler = h; return 1; },
+        setWbufSplitClient: (c: WbufSplitClient | null) => { client = c; },
+        enqueuePayloadById: (_id: number, h0: number, h1: number, h2: number, h3: number,
+            src: Uint8Array, off: number, len: number, tail: Uint8Array | null = null) => {
+            const bytes = len + (tail ? tail.length : 0);
+            const rec = new Uint8Array(20 + ((bytes + 3) & ~3));
+            const r32 = new Uint32Array(rec.buffer);
+            r32[0] = h0; r32[1] = h1; r32[2] = h2; r32[3] = h3; r32[4] = bytes;
+            rec.set(src.subarray(off, off + len), 20);
+            if (tail) rec.set(tail, 20 + len);
+            queue.push(rec);
+            return true;
+        },
+        executeWbufQueue: () => {
+            const batch = queue.splice(0);
+            client!.replayBegin();
+            try { for (const rec of batch) handler!(rec, new Uint32Array(rec.buffer), 0); } finally { client!.replayEnd(); }
+        },
+    };
+}
+
+describe("split front", () => {
+    let twin: D3D8DeviceAdapter;
+    beforeEach(() => {
+        resetSplitStreamForTests();
+        const front = new D3D8DeviceAdapter(splitFrontExecutor(), W, H, undefined, "front");
+        twin = new D3D8DeviceAdapter({ ...stubRenderer(), setBytesSource() {} } as never, W, H, undefined, "render");
+        twin.useTwinArena(new D3D8TwinArena());
+        (twin as unknown as { presentCount: number }).presentCount = 20;
+        twin.renderTarget.gpuTexture = fakeTexture(W, H) as unknown as GPUTexture;
+        twin.renderTarget.gpuTextureView = {} as GPUTextureView;
+        attachD3D8Split(front, twin, inProcessQueue() as never);
+        adapter = front;
+        devices.set(DEVICE, front);
+    });
+    afterEach(() => resetSplitStreamForTests());
+
+    test("a render-target LockRect lands the twin's GPU pixels in guest memory, once per write", async () => {
+        const bb = backBufferCom();
+        const gpuPixels = twin.renderTarget.gpuTexture as unknown as FakeTexture;
+        paint(gpuPixels, 0x10, 0x7f);
+        adapter.clear(D3DCLEAR_TARGET, 0xff000000, 1, 0);
+        const first = lockReadOnly(bb);
+        expect(first).toBeInstanceOf(Promise);
+        expect(await first).toBe(D3D_OK);
+        // The twin landed its readback in its arena, not at that offset of guest memory.
+        const at = twin.renderTarget.surfacePtr;
+        expect(mem.subarray(at, at + W * H * 4).every((b) => b === 0)).toBe(true);
+        const rt = adapter.renderTarget;
+        expect(rows(rt.surfacePtr, rt.pitch, W, H)).toEqual(texRows(gpuPixels));
+        // The front's ledger says nothing wrote since: answered here, no trip to the twin.
+        expect(lockReadOnly(bb)).toBe(D3D_OK);
+        expect(d3d8Census).toMatchObject({ readbackGpuTrips: 1, readbackCpuServed: 1 });
+        expect(textureReadbackCounters.roundTrips).toBe(1);
+        expect(splitStats()!.divergences).toEqual({});
     });
 });
