@@ -563,7 +563,7 @@ function decideLedgerOverride(state: DirectDrawSurfaceState, kind: "memoHit" | "
     else if (kind === "gpuLatest") ledgerCensus.gpuLatestDisagree++;
     else ledgerCensus.cpuLatestDisagree++;
     readbackCounters.ledgerDisagreements++;
-    if ((globalThis as { __ddrawLedgerAuthority?: boolean }).__ddrawLedgerAuthority === true) {
+    if ((globalThis as { __ddrawLedgerAuthority?: boolean }).__ddrawLedgerAuthority !== false) {
         return { needed, reason: needed ? "GPU ledger has a pending write" : "GPU ledger has no pending write" };
     }
 }

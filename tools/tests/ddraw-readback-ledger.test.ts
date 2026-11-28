@@ -87,7 +87,7 @@ describe("the DDraw ledger follows the storage across a Flip", () => {
 });
 
 describe("the ledger agrees with the version authority", () => {
-    test("opt-in authority follows the ledger when the legacy version disagrees", () => {
+    test("default authority follows the ledger and the flag can restore version checks", () => {
         const flags = globalThis as { __ddrawLedgerAuthority?: boolean };
         const previous = flags.__ddrawLedgerAuthority;
         try {
@@ -96,7 +96,7 @@ describe("the ledger agrees with the version authority", () => {
             setAuthorityGpu(state);
             state.version++;
             expect(needs(state)).toBe(false);
-            flags.__ddrawLedgerAuthority = true;
+            delete flags.__ddrawLedgerAuthority;
             expect(needs(state)).toBe(true);
         } finally {
             flags.__ddrawLedgerAuthority = previous;
@@ -138,7 +138,7 @@ describe("the ledger agrees with the version authority", () => {
         const s = renderSurface(0xf000);
         setAuthorityGpu(s);
         s.version += 1; // a writer that bypasses setAuthorityCpu
-        expect(needs(s)).toBe(false);
+        expect(needs(s)).toBe(true);
         expect(readbackCounters.ledgerDisagreements).toBe(1);
     });
 });
@@ -203,7 +203,7 @@ describe("a CPU copy into a GPU-written surface (IDirect3DDevice7_Load)", () => 
         const dst = renderSurface(0xe000);
         setAuthorityGpu(dst);
         dst.version += 1;
-        expect(needs(dst)).toBe(false);
+        expect(needs(dst)).toBe(true);
         expect(readbackCounters.ledgerDisagreements).toBe(1);
     });
 });

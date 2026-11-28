@@ -11,7 +11,7 @@ so adopting D3D8's device stream alone would leave some writes invisible.
 | Front operations | Render-worker input and ordering |
 | --- | --- |
 | Create, restore, release and alias a surface | A session-scoped backing-store ID, generation, format, extent, and attachment role. Aliases share the backing ID; a recycled COM pointer receives a new identity. |
-| Unlock, D3D7 Load, and writes through GDI | Publish the affected guest bytes and pitch with the write. The render worker cannot fetch guest memory later. The front records CPU authority only for the backing store the guest actually wrote. |
+| Unlock, D3D7 Load, and writes through GDI | Publish the affected guest bytes and pitch with the write while they are available in the emulator worker. The front records CPU authority for the backing store the guest wrote. |
 | Draw, execute buffer, clear | Record the validated command, its state, the destination backing ID and any guest vertex or index ranges before returning to the guest. Batch the encoder work until a real ordering boundary. |
 | GPU Blt, depth/color fill, and Flip | Carry source and destination backing IDs. Flip rotates attachment identities and ledger state together. A CPU/software-composited primary stays in the emulator worker. |
 | Lock, GetDC, and a CPU blit that reads GPU-authored bytes | Use the front ledger to decide whether bytes are current. A readback fence names the backing ID, generation, rectangle, format and ledger checkpoint. Land the copy before exposing guest bytes. |
@@ -33,12 +33,16 @@ generation.
 
 ## Validation before enabling the profile
 
+Surface readback decisions follow the ledger. Use
+`setWorkerFlag("__ddrawLedgerAuthority", false)` to compare with the legacy
+version-based check.
+
 Run `tools/harness/diagnostics/ddraw-library-census.harness.ts` with the local
 bundle directory as `WGB_ROOT`. The runner requires at least one real DDraw
 ledger decision per requested title and reports disagreements and readback
-round trips. A boot that remains in an installer or GDI screen does not count
-as coverage. Use full local editions or a route into gameplay where a demo
-does not reach DirectDraw on its own.
+round trips. Coverage starts with the first DirectDraw ledger decision. Use
+full local editions or a route into gameplay to get past an installer or
+intro screen.
 
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a
