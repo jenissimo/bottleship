@@ -32,7 +32,9 @@ export function isD3D8SplitReplay(): boolean { return splitReplayDepth !== 0; }
 class D3D8DeviceRegistry extends Map<number, D3D8DeviceAdapter> {
     override get(key: number): D3D8DeviceAdapter | undefined {
         const device = super.get(key);
-        return splitReplayDepth === 0 || device === undefined ? device : (device.renderTwin ?? undefined);
+        if (splitReplayDepth === 0 || device === undefined) return device;
+        // A render worker registers twins themselves (twinBindDevicePointer); here, fronts.
+        return device.role === "render" ? device : (device.renderTwin ?? undefined);
     }
 }
 

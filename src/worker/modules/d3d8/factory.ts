@@ -30,7 +30,9 @@ import { D3DERR_NOTAVAILABLE } from '../../backends/webgpu/shared/dx-format-supp
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
 import { D3D8TwinArena } from '../../backends/webgpu/d3d8/d3d8-twin-arena';
 import type { SplitDispatcher } from '../../render/split/types';
-import { attachD3D8Split, d3d8SplitWanted, splitFrontExecutor } from './split';
+import { attachD3D8Split, d3d8SplitWanted, splitBindD3D8DevicePointer, splitFrontExecutor } from './split';
+import { acquireD3D8RenderClient, d3d8SplitWorkerWanted } from '../../render/d3d8-render-client';
+import type { RenderHandlerSource } from '../../render/split/render-client';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -292,9 +294,15 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
             let device: D3D8DeviceAdapter;
             if (d3d8SplitWanted() && dispatcher) {
                 device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
-                const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
-                twin.useTwinArena(new D3D8TwinArena());
-                attachD3D8Split(device, twin, dispatcher);
+                const remote = d3d8SplitWorkerWanted()
+                    ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;
+                if (remote) {
+                    attachD3D8Split(device, null, dispatcher, remote);
+                } else {
+                    const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
+                    twin.useTwinArena(new D3D8TwinArena());
+                    attachD3D8Split(device, twin, dispatcher);
+                }
             } else {
                 // Get or create FFP renderer (shared with DDraw)
                 let renderer: InstanceType<typeof FFPRenderer>;
@@ -347,6 +355,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
             const devicePtr = createComObject(vtableAddr);
             devices.set(devicePtr, device);
+            splitBindD3D8DevicePointer(device, devicePtr);
             registerLossTrackedDevice(devicePtr);
             // The cursor kind depends on it, and a device that never Resets would otherwise
             // be read as fullscreen.

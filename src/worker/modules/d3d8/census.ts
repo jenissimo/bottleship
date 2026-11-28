@@ -50,6 +50,9 @@ function zeroedCounters() {
         presentParks: 0,
         presentPacedWaits: 0,
         presentPacedUs: 0,
+        /** Render-worker twin presents whose source could not leave as a frame (no texture,
+         *  multisampled, not a canvas format): they reached the worker's own canvas instead. */
+        frameHandoffRefused: 0,
 
         // ── Draws ────────────────────────────────────────────────────────────────
         drawPrimitive: 0,

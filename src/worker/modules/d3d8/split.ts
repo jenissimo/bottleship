@@ -13,7 +13,7 @@ import type { D3D8DeviceAdapter } from "../../backends/webgpu/d3d8/d3d8-device-a
 import type { DDrawWebGPUExecutor } from "../../backends/webgpu/ddraw/ddraw-backend-executor";
 import { LogCategory } from "../../core/logger";
 import { setGuestMemoryBorrowProbe } from "../../core/memory/guest-memory";
-import { attachSplit, splitAudit } from "../../render/split/stream";
+import { attachSplit, splitAudit, splitAuditRemote, splitRecordsFor, splitRecordTwinCall } from "../../render/split/stream";
 import type {
     SplitDispatcher, SplitEmit, SplitPostRecord, SplitProfile, SplitRemote, SplitTransform,
 } from "../../render/split/types";
@@ -143,7 +143,11 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
     drainEnd: (front, emit) => {
         if (front.drawSerial !== front.splitDrainDrawMark) emitOpenLocks(front, emit);
     },
-    twinOptions: () => ({}),
+    frameFences: FENCES,
+    twinOptions: (front) => ({ width: front.renderTarget.width, height: front.renderTarget.height }),
+    // Its frames arrive from the render worker onto this screen; a delegated getter has no
+    // synchronous twin to ask, so the front's own state answers (it is recorded state).
+    attachRemote: (front, link) => { front.splitScreen = link.screen; },
     replayBegin: () => {
         beginD3D8SplitReplay();
         muteD3D8CensusForReplay(true);
@@ -158,9 +162,20 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
 };
 
 /** Split a D3D8 device the factory just created; P2 has an in-process twin only. */
-export function attachD3D8Split(front: D3D8DeviceAdapter, twin: D3D8DeviceAdapter, dispatcher: SplitDispatcher,
+export function attachD3D8Split(front: D3D8DeviceAdapter, twin: D3D8DeviceAdapter | null, dispatcher: SplitDispatcher,
     remote: SplitRemote | null = null): void {
     attachSplit(d3d8SplitProfile, front, twin, dispatcher, remote);
+}
+
+/** d3d8SplitAudit for fronts whose twins are in the render worker. */
+export function d3d8SplitAuditRemote(fronts: Iterable<D3D8DeviceAdapter>,
+    request: (kind: string, payload: Record<string, unknown>) => Promise<unknown>) {
+    return splitAuditRemote(d3d8SplitProfile, fronts, request);
+}
+
+/** The guest's COM pointer for a split device, for the twin side's ring handlers. */
+export function splitBindD3D8DevicePointer(front: D3D8DeviceAdapter, devicePtr: number): void {
+    if (splitRecordsFor(front)) splitRecordTwinCall(front, "twinBindDevicePointer", [devicePtr >>> 0]);
 }
 
 export function d3d8SplitReplayGuestReads(reset = false): { count: number; replays: number } {

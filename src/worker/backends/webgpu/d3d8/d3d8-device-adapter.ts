@@ -44,6 +44,9 @@ import { alignUploadRange, noteBufferUpload, noteGuestBufferWrite } from '../buf
 import { EmulatorConfig } from '../../../core/emulator-config-manager';
 import { getOverlayCompositePlan } from '../../../modules/user32/dialog-overlay';
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from '../../../video/video-plane-policy';
+import { presentD3D8FrameToCanvas } from './d3d8-screen';
+import { D3D9FrameVehicle, type D3D9FrameSink } from '../d3d9/d3d9-frame-handoff';
+import type { RemoteTwinScreen } from '../../../render/split/types';
 import {
     D3DRENDERSTATE_ALPHABLENDENABLE,
     D3DRENDERSTATE_ALPHAFUNC,
@@ -318,6 +321,10 @@ export function createD3D8DefaultTextureStates(): Int32Array {
     return states;
 }
 
+/** Formats a GPUCanvasContext can be configured with: what the frame hand-off vehicle carries. */
+// @transient(constant table)
+const HANDOFF_FORMATS: ReadonlySet<GPUTextureFormat> = new Set<GPUTextureFormat>(["bgra8unorm", "rgba8unorm", "rgba16float"]);
+
 export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, SplitDevice {
     readonly suppressGdiOverlay = true;
 
@@ -331,6 +338,55 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     splitPresentGate: (() => Promise<void>) | null = null;
     /** Split front: the draw serial when the current guest-ring drain began. */
     splitDrainDrawMark = 0;
+    /** Render-worker twin: where each presented frame goes instead of a canvas. */
+    private frameSink: D3D9FrameSink | null = null;
+    private frameVehicle: D3D9FrameVehicle | null = null;
+    private frameSinkSerial = 0;
+    /** Split front with a render-worker twin: its frames' screen on this worker. */
+    splitScreen: RemoteTwinScreen | null = null;
+
+    /** Render-worker twin: present into `sink` (an ImageBitmap of the present source, before
+     *  the canvas composite) instead of the canvas. */
+    setFrameSink(sink: D3D9FrameSink | null): void {
+        this.frameSink = sink;
+    }
+
+    /** Copy the present source into the hand-off vehicle on the frame's encoder. False: the
+     *  source cannot leave that way (no texture, multisampled, not a canvas format). */
+    private encodeFrameHandoff(device: GPUDevice, encoder: GPUCommandEncoder, source: RenderSurface): boolean {
+        const texture = source.gpuTexture;
+        if (!texture || texture.sampleCount !== 1 || !HANDOFF_FORMATS.has(texture.format)) {
+            d3d8Census.frameHandoffRefused++;
+            return false;
+        }
+        this.frameVehicle ??= new D3D9FrameVehicle();
+        return this.frameVehicle.encode(device, texture.format, encoder, texture);
+    }
+
+    /** After the frame's submit: ship what encodeFrameHandoff copied. */
+    private sendFrameHandoff(source: RenderSurface): void {
+        const bitmap = this.frameVehicle?.transfer();
+        if (!bitmap || !this.frameSink) return;
+        this.frameSink(bitmap, {
+            serial: ++this.frameSinkSerial,
+            guestWidth: source.width, guestHeight: source.height,
+            physicalWidth: bitmap.width, physicalHeight: bitmap.height,
+            format: source.gpuTexture!.format,
+            drawCount: this.frameSnapshot.drawCalls,
+            sentAt: performance.timeOrigin + performance.now(),
+        });
+    }
+
+    /** Set by the render worker's D3D8 twin kind: where a twin is registered under the guest's
+     *  device pointer for the ring handlers. Unset in the emulator worker, whose registry
+     *  holds the fronts and answers with their twins during replay. */
+    // @transient(render-worker wiring: set once when the D3D8 twin kind loads)
+    static onTwinBindDevicePointer: ((devicePtr: number, twin: D3D8DeviceAdapter) => void) | null = null;
+
+    /** Twin: the guest's COM pointer for this device (recorded by the front at CreateDevice). */
+    twinBindDevicePointer(devicePtr: number): void {
+        if (this.role === "render") D3D8DeviceAdapter.onTwinBindDevicePointer?.(devicePtr >>> 0, this);
+    }
 
     /** Draws this device accepted, ever (the split front marks ring drains with it). */
     get drawSerial(): number { return this.frameSnapshot.frameId; }
@@ -3876,60 +3932,26 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
             // Reuse the draw encoder if available, otherwise create a new one
             const encoder = drawEncoder ?? device.createCommandEncoder();
-            const canvasTex = context.getCurrentTexture();
-            const targetView = canvasTex.createView();
-            const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
-            webgpu.drawTexture(
-                sourceView,
-                targetView,
-                encoder,
-                true,
-                undefined,
-                undefined,
-                clearColor,
-                true, // nearest-neighbor: pixel-perfect present (no bilinear stretch)
-                // The render target is guest-sized and the canvas is host-sized; without both
-                // the post-fx chain reads src===out and aspect/integer scaling silently vanish.
-                { srcW: presentSource.width, srcH: presentSource.height,
-                  outW: canvasTex.width, outH: canvasTex.height, toCanvas: true },
-            );
-
-            // Composite GDI overlay (cursor / text / dialogs drawn via GDI on top of D3D8)
-            // per the single shared policy (getOverlayCompositePlan): when this 3D renderer
-            // owns the screen, GDI windows behind the opaque fullscreen device window are
-            // occluded on real Windows (e.g. a UE2 loading-splash #32770), so only live modal
-            // dialog rects composite ('rects'), never the whole overlay ('none'); windowed →
-            // whole overlay ('full'). Passing `this` keys the 3D-owned check off this device.
-            const overlay = system.gdiContext.getOverlayCanvas();
-            if (overlay && system.gdiContext.hasOverlayContent()) {
-                const plan = getOverlayCompositePlan(this);
-                if (plan.mode === 'rects') {
-                    webgpu.blitRects(overlay, targetView, encoder, plan.rects);
-                } else if (plan.mode === 'full') {
-                    webgpu.blit(overlay, targetView, encoder);
+            // A render-worker twin hands the frame to the emulator's screen, which composites it
+            // through the same route (d3d8-screen.ts) this present takes to its own canvas.
+            const handOff = this.frameSink !== null && this.encodeFrameHandoff(device, encoder, presentSource);
+            if (!handOff) {
+                // GDI per the single shared policy (getOverlayCompositePlan): when this 3D renderer
+                // owns the screen only live modal dialog rects composite; windowed, the whole overlay.
+                const overlay = system.gdiContext.getOverlayCanvas();
+                const gdiShown = !!overlay && system.gdiContext.hasOverlayContent();
+                let gdiOverlayRects: Array<{ x: number; y: number; w: number; h: number }> | undefined;
+                if (gdiShown) {
+                    const plan = getOverlayCompositePlan(this);
+                    gdiOverlayRects = plan.mode === 'rects' ? plan.rects : plan.mode === 'full' ? undefined : [];
                 }
-                if (system.gdiContext.isOverlayDirty()) {
-                    system.gdiContext.clearOverlayDirty();
-                }
-            }
-
-            // Composite the video plane per its single shared policy (getVideoPlanePlan).
-            const videoPlan = getVideoPlanePlan();
-            if (videoPlan.onScreen) {
-                webgpu.blit(videoPlan.canvas!, targetView, encoder);
-                notifyVideoPlaneComposited(videoPlan);
-            }
-
-            // Composite stats overlay (worker-side FPS display)
-            if (statsOverlay.isEnabled()) {
-                const statsCanvas = statsOverlay.getCanvas();
-                if (statsCanvas) {
-                    if (statsOverlay.isDirty()) {
-                        webgpu.updateStatsTexture(statsCanvas);
-                        statsOverlay.clearDirty();
-                    }
-                    webgpu.renderStatsOverlay(targetView, encoder);
-                }
+                const videoPlan = getVideoPlanePlan();
+                presentD3D8FrameToCanvas(webgpu, sourceView, presentSource.width, presentSource.height, encoder, {
+                    gdiOverlayCanvas: gdiShown ? overlay : null, gdiOverlayRects,
+                    videoOverlayCanvas: videoPlan.onScreen ? videoPlan.canvas : null,
+                });
+                if (gdiShown && system.gdiContext.isOverlayDirty()) system.gdiContext.clearOverlayDirty();
+                if (videoPlan.onScreen) notifyVideoPlaneComposited(videoPlan);
             }
 
             this.renderer.flushVertexParams();
@@ -3940,6 +3962,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             queue.submit(finishDrawCommands(encoder));
             ffpEncoderSubmitStats.count++;
             frameProfiler.endTimer("gpu", submitStart);
+            if (handOff) this.sendFrameHandoff(presentSource);
 
             // Post-submit cleanup: rotate ring buffers, destroy pending resources
             this.renderer.sampleFrameStats(); // per-frame draw/skip/ring-HW ring (dbg.fstats)

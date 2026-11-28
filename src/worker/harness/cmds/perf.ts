@@ -1159,12 +1159,26 @@ export function registerPerfCommands(svc: HarnessService): void {
         const split = await import("../../modules/d3d8/split");
         const stream = await import("../../render/split/stream");
         const { devices } = await import("../../modules/d3d8/shared-state");
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const { emptyReplayStats } = await import("../../render/split/replay");
+        const fronts = [...devices.values()];
+        const client = fronts.some((f) => f.role === "front" && !f.renderTwin) ? getSplitRenderClient() : null;
+        // The front's side first, then the worker's answer to everything shipped up to the flush.
         stream.splitFlush();
-        const audit = opts.audit ? split.d3d8SplitAudit(devices.values()) : undefined;
+        const front = stream.splitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
+        const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
+        const audit = !opts.audit ? undefined : client
+            ? await split.d3d8SplitAuditRemote(fronts, (kind, payload) => client.request(kind, payload))
+            : split.d3d8SplitAudit(fronts);
         const dispatcher = proc()?.dispatcher as { getWbufDeferStats?: (reset?: boolean) => Record<string, unknown> } | undefined;
         return {
             wanted: split.d3d8SplitWanted(),
-            stream: stream.splitStats(!!opts.reset),
+            stream: front && report?.replay ? { ...front, ...report.replay } : front,
+            renderWorker: client ? {
+                counters: { ...client.counters }, lastError: client.lastError, orphanFrames: client.orphanFrames,
+                screens: client.screenStats(), report,
+                gpu: { status: client.gpuLifecycle.status(), generation: client.gpuLifecycle.generation() },
+            } : null,
             queue: dispatcher?.getWbufDeferStats?.(!!opts.reset) ?? null,
             audit,
             replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),

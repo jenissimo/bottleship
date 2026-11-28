@@ -75,6 +75,10 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     readonly fences: ReadonlySet<string>;
     /** GPU readbacks: fences only when the call started one (returned a Promise). */
     readonly readbackFences: ReadonlySet<string>;
+    /** Fences that end a frame: with a render-worker twin the call answers once no more than
+     *  presentDepth() frames are in flight — at once when the worker is not behind. A profile
+     *  whose device gates its own Present (splitPresentGate) leaves this out. */
+    readonly frameFences?: ReadonlySet<string>;
     readonly transforms: Readonly<Partial<Record<string, SplitTransform<F>>>>;
     readonly postRecords: Readonly<Partial<Record<string, SplitPostRecord<F>>>>;
     /** Recorded calls the front also makes from inside another call or a ring drain (a resource
@@ -137,6 +141,11 @@ export interface SplitRemote {
     ship(queue: Uint8Array, end: number, splitRecordId: number, methodNames: readonly string[]): void;
     replayStats(reset: boolean): SplitReplayStats | null;
     waitForBacklog(depth: number): Promise<void>;
+    /** The frame just shipped is in flight; true when no more than `depth` are, so the
+     *  guest goes on without waiting. Called once per frame, right after its ship. */
+    presentBacklogWithin(depth: number): boolean;
+    /** After presentBacklogWithin said no: resolves once no more than `depth` are in flight. */
+    waitForPresentBacklog(depth: number): Promise<void>;
     /** Query generations the worker resolved, answered from here by the guest's polls. */
     readonly queryResults: SplitQueryResultTable;
     /** The worker's GPUDevice: the loss source of every front it renders for. */
