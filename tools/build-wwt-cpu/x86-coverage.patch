@@ -19,20 +19,81 @@ index 27e9d4e..380f19d 100644
          ("ILLEGAL_INSTRUCTION", fault::ILLEGAL_INSTRUCTION),
          ("PRIVILEGED_INSTRUCTION", fault::PRIVILEGED_INSTRUCTION),
          ("BREAKPOINT", fault::BREAKPOINT),
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 7090cec..45fb933 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -199,6 +199,9 @@ impl<'a> ModuleGen<'a> {
+                     }
+                 }
+                 for inst in &b.insts {
++                    if matches!(inst.op, Op::RoundPc { .. }) && !helpers.contains(&Helper::RoundSignificand24) {
++                        helpers.push(Helper::RoundSignificand24);
++                    }
+                     if let Op::CallHelper(h, _) = &inst.op {
+                         if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
+                             helpers.push(Helper::Eflags64);
+@@ -3226,6 +3229,45 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.check_code_write_range(*dst, *len);
+                 }
+             }
++            // The PC test comes first, so at 53 or 64 bits the rounding is off the value's
++            // dependency chain. Rounding through binary32 is exact when that result is a
++            // normal binary32 value or a signed zero; any other result takes the helper.
++            Op::RoundPc { single, value } => {
++                self.get(*single);
++                self.emit(W::If(BlockType::Result(ValType::F64)));
++                self.get(*value);
++                self.emit(W::F32DemoteF64);
++                self.emit(W::F64PromoteF32);
++                self.emit(W::I64ReinterpretF64);
++                self.emit(W::I64Const(32));
++                self.emit(W::I64ShrU);
++                self.emit(W::I32WrapI64);
++                self.emit(W::I32Const(0x7fff_ffff));
++                self.emit(W::I32And);
++                self.emit(W::I32Const(0x3810_0000));
++                self.emit(W::I32Sub);
++                self.emit(W::I32Const(0x0fe0_0000));
++                self.emit(W::I32GeU);
++                self.get(*value);
++                self.emit(W::I64ReinterpretF64);
++                self.emit(W::I64Const(1));
++                self.emit(W::I64Shl);
++                self.emit(W::I64Const(0));
++                self.emit(W::I64Ne);
++                self.emit(W::I32And);
++                self.emit(W::If(BlockType::Result(ValType::F64)));
++                self.get(*value);
++                let fi = self.m.helper_func_index(Helper::RoundSignificand24);
++                self.emit(W::Call(fi));
++                self.emit(W::Else);
++                self.get(*value);
++                self.emit(W::F32DemoteF64);
++                self.emit(W::F64PromoteF32);
++                self.emit(W::End);
++                self.emit(W::Else);
++                self.get(*value);
++                self.emit(W::End);
++            }
+             Op::CallHelper(h, args) => {
+                 for &a in args {
+                     self.get(a);
 diff --git a/crates/wwt/src/fpu_helpers.rs b/crates/wwt/src/fpu_helpers.rs
-index 96178ba..2cd7cb0 100644
+index 96178ba..51d8ece 100644
 --- a/crates/wwt/src/fpu_helpers.rs
 +++ b/crates/wwt/src/fpu_helpers.rs
-@@ -10,6 +10,8 @@ pub fn gen(h: Helper, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+@@ -10,6 +10,9 @@ pub fn gen(h: Helper, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
      match h {
          Helper::F64ToF80Lo | Helper::F64ToF80Hi => f64_to_f80(h == Helper::F64ToF80Lo, out, locals),
          Helper::F80ToF64 => f80_to_f64(out, locals),
 +        Helper::BcdToBin => bcd_to_bin(out, locals),
 +        Helper::BinToBcd => bin_to_bcd(out, locals),
++        Helper::RoundSignificand24 => round_significand24(out, locals),
          _ => unreachable!("not an FPU helper"),
      }
  }
-@@ -198,3 +200,62 @@ fn f80_to_f64(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
+@@ -198,3 +201,135 @@ fn f80_to_f64(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
          W::Select,
      ]);
  }
@@ -95,11 +156,84 @@ index 96178ba..2cd7cb0 100644
 +        W::LocalGet(1),
 +    ]);
 +}
++
++/// param 0: the value. Locals: 1 bits, 2 magnitude, 3 shift, 4 unit (all i64).
++/// BottleShip's v86 fpu_round_significand(bits, 24): zero, infinities and NaN pass
++/// through; a subnormal counts only its significant bits.
++fn round_significand24(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
++    locals.extend([ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
++    out.extend([
++        W::LocalGet(0),
++        W::I64ReinterpretF64,
++        W::LocalTee(1),
++        W::I64Const(0x7fff_ffff_ffff_ffff),
++        W::I64And,
++        W::LocalTee(2),
++        W::I64Eqz,
++        W::LocalGet(2),
++        W::I64Const(52),
++        W::I64ShrU,
++        W::I64Const(0x7ff),
++        W::I64Eq,
++        W::I32Or,
++        W::If(BlockType::Empty),
++        W::LocalGet(0),
++        W::Return,
++        W::End,
++        // shift = significant bits - 24 (53 for a normal value)
++        W::I64Const(53 - 24),
++        W::I64Const(64 - 24),
++        W::LocalGet(2),
++        W::I64Clz,
++        W::I64Sub,
++        W::LocalGet(2),
++        W::I64Const(52),
++        W::I64ShrU,
++        W::I32WrapI64,
++        W::Select,
++        W::LocalTee(3),
++        W::I64Const(1),
++        W::I64LtS,
++        W::If(BlockType::Empty),
++        W::LocalGet(0),
++        W::Return,
++        W::End,
++        W::I64Const(1),
++        W::LocalGet(3),
++        W::I64Shl,
++        W::LocalSet(4),
++        // (mag + unit/2 - 1 + ((mag >> shift) & 1)) & !(unit - 1), with the sign back on
++        W::LocalGet(2),
++        W::LocalGet(4),
++        W::I64Const(1),
++        W::I64ShrU,
++        W::I64Add,
++        W::I64Const(1),
++        W::I64Sub,
++        W::LocalGet(2),
++        W::LocalGet(3),
++        W::I64ShrU,
++        W::I64Const(1),
++        W::I64And,
++        W::I64Add,
++        W::LocalGet(4),
++        W::I64Const(1),
++        W::I64Sub,
++        W::I64Const(-1),
++        W::I64Xor,
++        W::I64And,
++        W::LocalGet(1),
++        W::I64Const(i64::MIN),
++        W::I64And,
++        W::I64Or,
++        W::F64ReinterpretI64,
++    ]);
++}
 diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
-index 3d07741..da194d0 100644
+index 3d07741..9abfddd 100644
 --- a/crates/wwt/src/ir.rs
 +++ b/crates/wwt/src/ir.rs
-@@ -513,6 +513,11 @@ pub enum Helper {
+@@ -513,6 +513,14 @@ pub enum Helper {
      /// (previous) -> the time stamp counter: the host's millisecond tick at
      /// a nominal 3 GHz, and always past the previous value.
      Tsc,
@@ -108,17 +242,60 @@ index 3d07741..da194d0 100644
 +    BcdToBin,
 +    /// (value) -> its 16 low decimal digits, packed BCD.
 +    BinToBcd,
++    /// (value) -> the value with its significand rounded to 24 bits, half to
++    /// even, keeping the exponent (x87 precision control PC=00).
++    RoundSignificand24,
  }
  
  impl Helper {
-@@ -529,6 +534,7 @@ impl Helper {
+@@ -529,6 +537,8 @@ impl Helper {
              EvalCond64 => (&[I32, I32, I64, I64, I64, I64], I32),
              DivU128 => (&[I64, I64, I64], I64),
              Tsc => (&[I64], I64),
 +            BcdToBin | BinToBcd => (&[I64], I64),
++            RoundSignificand24 => (&[F64], F64),
          }
      }
  }
+@@ -758,6 +768,12 @@ pub enum Op {
+     /// Lowered away by the flag pass.
+     Eflags,
+     CallHelper(Helper, Vec<V>),
++    /// `value` (f64) with its significand rounded to 24 bits when `single` is non-zero
++    /// (x87 precision control PC=00), else `value` unchanged.
++    RoundPc {
++        single: V,
++        value: V,
++    },
+     /// Host math function on f64 values.
+     Math {
+         op: MathOp,
+@@ -798,6 +814,7 @@ impl Op {
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+             Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
+             Op::CallHelper(_, args) => args.clone(),
++            Op::RoundPc { single, value } => vec![*single, *value],
+             Op::Math { a, b, .. } => vec![*a, *b],
+             Op::Vec(_, args) => args.clone(),
+             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
+@@ -822,6 +839,7 @@ impl Op {
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+             Op::MemFill { dst, val, len } => vec![dst, val, len],
+             Op::CallHelper(_, args) => args.iter_mut().collect(),
++            Op::RoundPc { single, value } => vec![single, value],
+             Op::Math { a, b, .. } => vec![a, b],
+             Op::Vec(_, args) => args.iter_mut().collect(),
+             Op::FaultIf { cond, info, .. } => vec![cond, info],
+@@ -1325,6 +1343,9 @@ impl fmt::Display for Op {
+             ),
+             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
+             Op::Eflags => write!(f, "eflags"),
++            Op::RoundPc { single, value } => {
++                write!(f, "round_pc {}, {}", VName(*single), VName(*value))
++            }
+             Op::CallHelper(h, args) => {
+                 write!(f, "helper.{h:?}(")?;
+                 for (i, a) in args.iter().enumerate() {
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
 index fa437e7..655a589 100644
 --- a/crates/wwt/src/lift.rs
@@ -219,61 +396,29 @@ index fa437e7..655a589 100644
                  (1 << 29) | (1 << 20) | (1 << 11),
              ],
 diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
-index 456b01d..79f1c1d 100644
+index 456b01d..b2053bf 100644
 --- a/crates/wwt/src/lift/fpu.rs
 +++ b/crates/wwt/src/lift/fpu.rs
-@@ -205,6 +205,50 @@ impl<'a> Lifter<'a> {
+@@ -205,6 +205,18 @@ impl<'a> Lifter<'a> {
          self.select(is1, down, x)
      }
  
-+    /// An add, subtract, multiply, divide or square root rounded to the control word's
-+    /// precision. PC=00 keeps 24 significand bits and the register's exponent range, as
-+    /// BottleShip's v86 does; 53 and 64 bits are what binary64 already holds. Direct3D sets
-+    /// PC=00 for the titles it serves, and they compare fresh results with values they
-+    /// stored as float.
-+    fn fprecision(&mut self, r: V) -> V {
++    /// Stores an add, subtract, multiply, divide or square root result in st(i), rounded to
++    /// the control word's precision as BottleShip's v86 JIT does. PC=00 keeps 24 significand
++    /// bits and the register's exponent range; 53 and 64 bits are what binary64 holds.
++    /// Direct3D sets PC=00 for the titles it serves, and they compare fresh results with
++    /// values they stored as float.
++    fn set_st_rounded(&mut self, i: u32, r: V) {
 +        let pc = self.bini(BinOp::I32And, FPU_CW, 0x300);
 +        let single = self.is_zero(pc);
-+        let bits = self.un(UnOp::I64ReinterpretF64, r);
-+        let k = self.c64(0x7fff_ffff_ffff_ffff);
-+        let mag = self.bin(BinOp::I64And, bits, k);
-+        let k = self.c64(0x7ff0_0000_0000_0000);
-+        let exp = self.bin(BinOp::I64And, bits, k);
-+        let special = self.bin(BinOp::I64Eq, exp, k);
-+        // Significant bits: 53 for a normal value, fewer for a subnormal one.
-+        let lz = self.un(UnOp::I64Clz, mag);
-+        let k = self.c64(64 - 24);
-+        let sub = self.bin(BinOp::I64Sub, k, lz);
-+        let k = self.c64(53 - 24);
-+        let subnormal = self.un(UnOp::I64Eqz, exp);
-+        let shift = self.select(subnormal, sub, k);
-+        let one = self.c64(1);
-+        let exact = self.bin(BinOp::I64LtS, shift, one);
-+        let skip = self.bin(BinOp::I32Or, special, exact);
-+        // Round half to even at bit `shift`.
-+        let unit = self.bin(BinOp::I64Shl, one, shift);
-+        let mask = self.bin(BinOp::I64Sub, unit, one);
-+        let half = self.bin(BinOp::I64ShrU, unit, one);
-+        let half = self.bin(BinOp::I64Sub, half, one);
-+        let lsb = self.bin(BinOp::I64ShrU, mag, shift);
-+        let lsb = self.bin(BinOp::I64And, lsb, one);
-+        let t = self.bin(BinOp::I64Add, mag, half);
-+        let t = self.bin(BinOp::I64Add, t, lsb);
-+        let k = self.c64(u64::MAX);
-+        let keep = self.bin(BinOp::I64Xor, mask, k);
-+        let rounded = self.bin(BinOp::I64And, t, keep);
-+        let k = self.c64(1 << 63);
-+        let sign = self.bin(BinOp::I64And, bits, k);
-+        let rounded = self.bin(BinOp::I64Or, sign, rounded);
-+        let out = self.select(skip, bits, rounded);
-+        let out = self.un(UnOp::F64ReinterpretI64, out);
-+        self.select(single, out, r)
++        let out = self.emit(Ty::F64, Op::RoundPc { single, value: r });
++        self.set_st(i, out);
 +    }
 +
      /// Stores st(0) to memory as float, double, extended or integer.
      fn fstore_mem(&mut self, i: &Instruction, v: V) -> bool {
          let (a, space) = self.ea(i);
-@@ -328,7 +372,8 @@ impl<'a> Lifter<'a> {
+@@ -328,7 +340,8 @@ impl<'a> Lifter<'a> {
              }};
          }
          match m {
@@ -283,7 +428,7 @@ index 456b01d..79f1c1d 100644
              M::Fninit => {
                  self.emit_to(FPU_CW, Op::Const(0x37f));
                  self.emit_to(FPU_SW, Op::Const(0));
-@@ -388,13 +433,13 @@ impl<'a> Lifter<'a> {
+@@ -388,13 +401,13 @@ impl<'a> Lifter<'a> {
                  let v = self.f64c(c);
                  self.fpush(v);
              }
@@ -299,7 +444,7 @@ index 456b01d..79f1c1d 100644
                              // fst st(i) marks the target valid.
                              let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                              let t = self.bini(BinOp::I32Add, FPU_TOP, d);
-@@ -412,7 +457,7 @@ impl<'a> Lifter<'a> {
+@@ -412,7 +425,7 @@ impl<'a> Lifter<'a> {
                      }
                      _ => bail!(),
                  }
@@ -308,27 +453,29 @@ index 456b01d..79f1c1d 100644
                      self.fpop();
                  }
              }
-@@ -480,6 +525,7 @@ impl<'a> Lifter<'a> {
+@@ -480,7 +493,7 @@ impl<'a> Lifter<'a> {
                      M::Fdiv | M::Fdivp | M::Fidiv => self.fbin(BinOp::F64Div, a, b),
                      _ => self.fbin(BinOp::F64Div, b, a),
                  };
-+                let r = self.fprecision(r);
-                 self.set_st(dst, r);
+-                self.set_st(dst, r);
++                self.set_st_rounded(dst, r);
                  if matches!(
                      m,
-@@ -495,7 +541,10 @@ impl<'a> Lifter<'a> {
-                 let r = match m {
-                     M::Fchs => self.un(UnOp::F64Neg, v),
-                     M::Fabs => self.un(UnOp::F64Abs, v),
--                    M::Fsqrt => self.un(UnOp::F64Sqrt, v),
-+                    M::Fsqrt => {
-+                        let s = self.un(UnOp::F64Sqrt, v);
-+                        self.fprecision(s)
-+                    }
+                     M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
+@@ -498,7 +511,11 @@ impl<'a> Lifter<'a> {
+                     M::Fsqrt => self.un(UnOp::F64Sqrt, v),
                      _ => self.fround(v),
                  };
-                 self.set_st(0, r);
-@@ -599,7 +648,7 @@ impl<'a> Lifter<'a> {
+-                self.set_st(0, r);
++                if m == M::Fsqrt {
++                    self.set_st_rounded(0, r);
++                } else {
++                    self.set_st(0, r);
++                }
+                 let z = self.c32(0);
+                 self.set_cc(z, C1);
+             }
+@@ -599,7 +616,7 @@ impl<'a> Lifter<'a> {
                  let x = self.bin(BinOp::I32Or, x, s);
                  self.set_cc(x, C0 | C1 | C2 | C3);
              }
@@ -337,7 +484,7 @@ index 456b01d..79f1c1d 100644
                  let j = sti(i.op0_register());
                  let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                  let t = self.bini(BinOp::I32Add, FPU_TOP, j);
-@@ -609,6 +658,9 @@ impl<'a> Lifter<'a> {
+@@ -609,6 +626,9 @@ impl<'a> Lifter<'a> {
                  let inv = self.bini(BinOp::I32Xor, bit, 0xff);
                  let n = self.bin(BinOp::I32And, tag, inv);
                  self.store_native(n, 1, cpu::FPU_TAG);
@@ -347,7 +494,7 @@ index 456b01d..79f1c1d 100644
              }
              M::Fincstp | M::Fdecstp => {
                  let t = if m == M::Fincstp {
-@@ -745,6 +797,21 @@ impl<'a> Lifter<'a> {
+@@ -745,6 +765,21 @@ impl<'a> Lifter<'a> {
                  self.set_st(0, ef);
                  self.fpush(sig);
              }
@@ -369,7 +516,7 @@ index 456b01d..79f1c1d 100644
              M::Fnstenv | M::Fldenv | M::Fnsave | M::Frstor => {
                  self.lift_fpu_env(i);
              }
-@@ -754,6 +821,63 @@ impl<'a> Lifter<'a> {
+@@ -754,6 +789,63 @@ impl<'a> Lifter<'a> {
          true
      }
  

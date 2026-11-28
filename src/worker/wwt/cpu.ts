@@ -180,6 +180,8 @@ export class WwtCpu {
     private readonly missedOnce = new Set<number>();
     private resumedSlice = false;
     private readonly yieldCauses = { slices: 0, timerCappedSlices: 0, requested: 0 };
+    /** Guest exits by the x87 precision-control field in force (PC=00, 01, 10, 11). */
+    private readonly precisionControlExits = [0, 0, 0, 0];
     timerFiredByKind?: () => readonly number[];
     /** Serves due timers without ending the slice. Returns the next timer's budget in ms, 0 for
      *  none, or -1 when they left work that only a slice boundary can do (a thread to run). */
@@ -469,7 +471,7 @@ export class WwtCpu {
     getTranslationStats() {
         return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
-            untranslatable: [...this.untranslatable] };
+            untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
 
     requestYield(): void {
@@ -672,6 +674,7 @@ export class WwtCpu {
         for (let segment = 0; segment < 6; segment++) this.sreg[segment] = this.data.getUint16(cpu + A.SEG_SEL + 2 * segment, true);
         this.fpu_stack_ptr[0] = this.cpuWord(cpu, A.FPU_TOP) & 7;
         this.fpu_control_word[0] = this.data.getUint16(cpu + A.FPU_CW, true);
+        this.precisionControlExits[(this.fpu_control_word[0] >> 8) & 3]++;
         this.fpu_status_word[0] = this.data.getUint16(cpu + A.FPU_SW, true);
         this.fpu_stack_empty[0] = ~this.bytes[cpu + A.FPU_TAG];
         for (let i = 0; i < 8; i++) {

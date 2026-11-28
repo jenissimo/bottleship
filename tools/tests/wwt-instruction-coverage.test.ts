@@ -182,7 +182,38 @@ const PRECISION: Array<[string, number[], number[], (r: (x: number) => number) =
         r => r(r(Math.fround(0.1) + Math.fround(0.2)) * 0.5)],
     ["fadd 1+2^-30", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -30)], r => r(1 + 2 ** -30)],
     ["fmul keeps the exponent", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(1e300), ...f64(3)], r => r(3e300)],
+    // Results that are not normal binary32 values take the exact rounding; the rest round through binary32.
+    ["fdiv binary64 subnormal", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(2 ** -1030), ...f64(3)], r => r(2 ** -1030 / 3)],
+    ["fdiv binary32 subnormal range", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(2 ** -130), ...f64(3)], r => r(2 ** -130 / 3)],
+    ["fmul above binary32 max", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(3.4028234663852886e38), ...f64(1 + 2 ** -20)],
+        r => r(3.4028234663852886e38 * (1 + 2 ** -20))],
+    ["fmul binary64 max carries to infinity", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(Number.MAX_VALUE), ...f64(1)],
+        r => r(Number.MAX_VALUE)],
+    ["fmul infinity", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(-Infinity), ...f64(3)], () => -Infinity],
+    ["fadd NaN", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(NaN), ...f64(1)], () => NaN],
+    ["fmul negative zero", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(-0), ...f64(5)], () => -0],
+    ["fsub to zero", [0xdd, 0x06, 0xdc, 0x66, 0x08], [...f64(1.5), ...f64(1.5)], () => 0],
+    ["fdiv negative", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(-1), ...f64(3)], r => r(-1 / 3)],
+    ["fadd tie rounds to even", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -24)], r => r(1 + 2 ** -24)],
+    ["fadd tie rounds up to even", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1 + 2 ** -23), ...f64(2 ** -24)],
+        r => r(1 + 2 ** -23 + 2 ** -24)],
 ];
+// Seeded operands whose products and quotients span the binary64 range, subnormals and overflow included.
+{
+    let seed = 0x2545f491;
+    const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0);
+    const operand = () => {
+        const view = new DataView(new ArrayBuffer(8));
+        view.setUint32(0, (next() & 0x800fffff) | (next() % 0x7ff) << 20);
+        view.setUint32(4, next());
+        return view.getFloat64(0);
+    };
+    for (let i = 0; i < 48; i++) {
+        const a = operand(), b = operand();
+        const [ops, value] = i & 1 ? [[0xdd, 0x06, 0xdc, 0x76, 0x08], a / b] : [[0xdd, 0x06, 0xdc, 0x4e, 0x08], a * b];
+        PRECISION.push([`${i & 1 ? "fdiv" : "fmul"} ${a} ${b}`, ops, [...f64(a), ...f64(b)], r => r(value)]);
+    }
+}
 for (const [name, ops, data, expected] of PRECISION) {
     for (const [pc, cw, round] of [["24", 0x07f, round24], ["53", 0x27f, (x: number) => x]] as const) {
         cases.push({
@@ -193,6 +224,15 @@ for (const [name, ops, data, expected] of PRECISION) {
         });
     }
 }
+
+// fldcw [esi+16] (PC=24); fld1; fdiv qword [esi]; fldcw [esi+18] (PC=53); fdiv qword [esi]; fstp qword [edi]:
+// each operation rounds by the control word in force when it runs, within one block.
+cases.push({
+    name: "precision control changes between operations", output: 8,
+    body: [...FNINIT, 0xd9, 0x6e, 0x10, 0xd9, 0xe8, 0xdc, 0x36, 0xd9, 0x6e, 0x12, 0xdc, 0x36, 0xdd, 0x1f],
+    input: [...f64(3), ...Array(8).fill(0), ...u16(0x07f), ...u16(0x27f)],
+    expect: () => f64(round24(1 / 3) / 3),
+});
 
 // fbld; fbstp: an 18-digit value survives where the register is exact.
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
