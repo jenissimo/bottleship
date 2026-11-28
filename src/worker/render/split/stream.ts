@@ -54,6 +54,8 @@ class SplitStream {
     private readonly slotProfiles: SplitProfile[] = [];
     /** Every attached profile, once each: their replay brackets enclose every queue run. */
     private readonly profiles: SplitProfile[] = [];
+    /** Fronts whose profile adds records at the end of a ring drain. */
+    private readonly drainHooks: Array<{ front: SplitDevice; profile: SplitProfile; emit: SplitEmit }> = [];
     private nextSlot = 0;
     private readonly encoder = new SplitEncoder(noRefs);
     private depth = 0;
@@ -72,8 +74,14 @@ class SplitStream {
             // Latched: the flag chose the devices' roles at creation, and a front has no GPU to
             // fall back on, so a runtime flag change must not stop the stream.
             armed: () => true,
-            drainBegin: () => { this.suppress++; },
-            drainEnd: () => { this.suppress--; },
+            drainBegin: () => {
+                if (this.suppress++ !== 0) return;
+                for (const h of this.drainHooks) h.profile.drainBegin?.(h.front);
+            },
+            drainEnd: () => {
+                if (--this.suppress !== 0) return;
+                for (const h of this.drainHooks) h.profile.drainEnd!(h.front, h.emit);
+            },
             replayBegin: () => {
                 this.replaying++;
                 for (const p of this.profiles) p.replayBegin?.();
@@ -114,6 +122,9 @@ class SplitStream {
         const slot = this.nextSlot++;
         this.slots.set(front, slot);
         this.slotProfiles[slot] = profile;
+        if (profile.drainEnd) {
+            this.drainHooks.push({ front, profile: profile as SplitProfile, emit: (n, a, r) => this.record(slot, n, a, r) });
+        }
         if (twin) {
             twin.role = "render";
             front.renderTwin = twin;

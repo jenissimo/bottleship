@@ -136,6 +136,12 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
     unsupported: new Set<string>(),
     audited: AUDITED,
     presentDepth: () => 2,
+    // A draw the ring carried reads what the guest wrote under an open Lock (undefined in D3D8,
+    // done by real games); the drain is the last point those bytes can still be captured.
+    drainBegin: (front) => { front.splitDrainDrawMark = front.drawSerial; },
+    drainEnd: (front, emit) => {
+        if (front.drawSerial !== front.splitDrainDrawMark) emitOpenLocks(front, emit);
+    },
     twinOptions: () => ({}),
     replayBegin: () => {
         beginD3D8SplitReplay();

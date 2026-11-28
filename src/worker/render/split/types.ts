@@ -88,6 +88,10 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     twinOptions(front: F): Record<string, unknown>;
     /** Wiring a remote front needs beyond the engine's own. */
     attachRemote?(front: F, link: SplitRemoteLink): void;
+    /** Around the front applying a drained guest ring range, whose bytes enter the queue right
+     *  after: what drainEnd emits reaches the twin ahead of those entries. */
+    drainBegin?(front: F): void;
+    drainEnd?(front: F, emit: SplitEmit): void;
     /** Bracket queue execution on this worker (the twin's registries, muted API counters). */
     replayBegin?(): void;
     replayEnd?(): void;

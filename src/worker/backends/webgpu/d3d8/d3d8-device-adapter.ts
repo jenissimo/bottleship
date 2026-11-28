@@ -329,6 +329,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     splitFrontResult: unknown = undefined;
     splitFramesRemote = false;
     splitPresentGate: (() => Promise<void>) | null = null;
+    /** Split front: the draw serial when the current guest-ring drain began. */
+    splitDrainDrawMark = 0;
+
+    /** Draws this device accepted, ever (the split front marks ring drains with it). */
+    get drawSerial(): number { return this.frameSnapshot.frameId; }
     splitFetchTexture: SplitTextureFetch | null = null;
     /** On a remote front: the render worker's GPUDevice, whose loss is this device's loss. */
     private splitLossSource: RemoteGpuLifecycle | null = null;

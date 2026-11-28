@@ -30,6 +30,7 @@ function dispatcher() {
     let client: WbufSplitClient | null = null;
     const queue: Uint8Array[] = [];
     return {
+        client: () => client!,
         registerQueuePayloadHandler: (h: typeof handler) => { handler = h; return 1; },
         setWbufSplitClient: (c: WbufSplitClient | null) => { client = c; },
         enqueuePayloadById: (_id: number, h0: number, h1: number, h2: number, h3: number,
@@ -225,4 +226,31 @@ test("__splitDropReplay: the front records and answers as before, nothing replay
     } finally {
         delete flags.__splitDropReplay;
     }
+});
+
+test("a draw the guest ring carried under an open write Lock reaches the twin with the locked bytes", () => {
+    const queue = dispatcher();
+    const front = new D3D8DeviceAdapter(splitFrontExecutor(), 32, 32, undefined, "front");
+    const twin = new D3D8DeviceAdapter(twinExecutor() as never, 32, 32, undefined, "render");
+    const arena = new D3D8TwinArena();
+    twin.useTwinArena(arena);
+    twin.renderTarget.gpuTextureView = {} as GPUTextureView;
+    attachD3D8Split(front, twin, queue as never);
+    const storage = front.allocateResourceStorage(48);
+    front.registerVertexBuffer(0x900, storage, 48, FVF_XYZ_DIFFUSE, 8, 0);
+    front.setFVF(FVF_XYZ_DIFFUSE);
+    front.setStreamSource(0, 0x900, 16);
+    front.markBufferDirty("vb", 0x900, 0, 0, 48);            // Lock for write, never unlocked
+    for (let i = 0; i < 48; i++) mem[storage + i] = 0x40 + i;
+    queue.client().drainBegin();                              // the ring handler's draw
+    expect(front.drawPrimitive(4, 0, 1)).toBe(0);
+    queue.client().drainEnd();
+    queue.client().drainBegin();                              // a drain without a draw adds nothing
+    queue.client().drainEnd();
+    front.present();
+    const stats = splitStats()!;
+    expect(stats.replayedByMethod.syncGeometryBufferBytes).toBe(1);
+    expect(stats.divergences).toEqual({});
+    const at = twin.vbData.get(0x900)!.guestPtr;
+    expect(Array.from(arena.view().subarray(at, at + 48))).toEqual(Array.from(mem.subarray(storage, storage + 48)));
 });
