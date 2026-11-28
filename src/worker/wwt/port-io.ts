@@ -16,9 +16,18 @@ interface PortCpu {
     wwtHypercall?: { dispatch(functionId: number): boolean };
 }
 
+const readOpenBus = () => -1;
+const ignoreOpenBusWrite = () => {};
+const openBus: PortDevice = {
+    read8: readOpenBus, read16: readOpenBus, read32: readOpenBus,
+    write8: ignoreOpenBusWrite, write16: ignoreOpenBusWrite, write32: ignoreOpenBusWrite,
+};
+
 /** Complete a scalar i386 IN/OUT intercepted by WWT's privileged-instruction fault.
  * HLE may redirect the guest, so publish the resume address before invoking the device. */
-export function emulateWwtPortIo(cpu: PortCpu, eip: number, beforeIo?: () => void, allowPortable = true): boolean {
+export function emulateWwtPortIo(
+    cpu: PortCpu, eip: number, beforeIo?: () => void, allowPortable = true, allowOpenBus?: () => boolean,
+): boolean {
     const mem = cpu.mem8;
     let cursor = eip >>> 0;
     let operand16 = false;
@@ -33,7 +42,9 @@ export function emulateWwtPortIo(cpu: PortCpu, eip: number, beforeIo?: () => voi
     const immediate = opcode < 0xec;
     const port = immediate ? mem[cursor++] : cpu.reg32[2] & 0xffff;
     if (cursor > mem.length || cursor - eip > 15) return false;
-    const device = cpu.io.ports[port];
+    // v86 leaves an open bus at every unclaimed port. Win9x programs may probe
+    // those virtual ports. Keep the HLE port reserved for its registered device.
+    const device = cpu.io.ports[port] ?? (port !== 0xb077 && allowOpenBus?.() ? openBus : undefined);
     if (!device) return false;
     const width = (opcode & 1) === 0 ? 8 : operand16 ? 16 : 32;
     const mask = width === 32 ? -1 : (1 << width) - 1;

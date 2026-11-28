@@ -1,5 +1,6 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
+import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
@@ -172,6 +173,8 @@ export class WwtCpu {
     private readonly recentMisses = new Uint32Array(12);
     private missCursor = 0;
     private readonly retirePortIo = () => this.retireEmulatedInstruction(this.cpu);
+    private readonly allowOpenBus = () =>
+        EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
     // Executing the stub's RET in the host hands the translated caller its own return
     // address, so it continues inline instead of unwinding every frame to the dispatcher.
     private inlineReturn = true;
@@ -827,7 +830,7 @@ export class WwtCpu {
         const esp = this.reg32[4] >>> 0;
         const returnAddress = esp + 4 <= this.mem8.length ? this.data.getUint32(esp, true) : 0;
         const portIo = (code === F.PRIVILEGED_INSTRUCTION || code === F.ILLEGAL_INSTRUCTION)
-            && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false);
+            && emulateWwtPortIo(this, eip, this.retirePortIo, portable !== false, this.allowOpenBus);
         if (portIo) {
             const index = (this.portCursor++ % (this.recentPorts.length / 6)) * 6;
             this.recentPorts[index] = id;
