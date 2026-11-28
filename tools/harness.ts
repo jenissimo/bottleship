@@ -240,6 +240,7 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         const sub = await runPageSteps(session, steps.slice(start, i));
         result.steps.push(...(sub.steps ?? []));
         Object.assign(result.named, sub.named ?? {});
+        if (sub.guestExited && !result.guestExited) result.guestExited = sub.guestExited;
         if (!sub.ok) {
             result.ok = false;
             // The page numbers steps within its batch; re-base onto the whole chain.
@@ -255,7 +256,8 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         // replaced the first's evidence.
         const file = artifact(`logs/harness/run-${process.pid}-${++_journalSeq}.harness.ts`);
         await Bun.write(file, runResultToJournal(steps, result));
-        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep})`);
+        const exit = result.guestExited ? `, guest exited code=${result.guestExited.exitCode}` : "";
+        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep}${exit})`);
     } catch { /* logs/ may not exist; non-fatal */ }
     return result;
 }

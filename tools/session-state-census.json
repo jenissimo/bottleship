@@ -313,6 +313,9 @@
     "VERIFIED_PARAMETERLESS",
     "apiCensus"
   ],
+  "src/worker/core/diagnostics/debug-output-ring.ts": [
+    "debugOutputRing"
+  ],
   "src/worker/core/diagnostics/get-proc-address-registry.ts": [
     "getProcAddressRegistry"
   ],
@@ -750,6 +753,7 @@
   ],
   "src/worker/harness/service.ts": [
     "NEEDS_LIVE_GUEST",
+    "WAIT_VERBS",
     "harnessService"
   ],
   "src/worker/harness/symbol-map.ts": [
