@@ -56,6 +56,7 @@ import { registerAudioCommands } from "./cmds/audio";
 import { registerOpenAlCommands } from "./cmds/openal";
 import { registerDbgCommands } from "./cmds/dbg";
 import { registerFpuCommands } from "./cmds/fpu";
+import { registerApiTranscriptCommands } from "./cmds/api-transcript";
 import { registerCodegenCommands } from "./cmds/codegen";
 import { registerResourceCommands } from "./cmds/resources";
 import { registerHeapCommands } from "./cmds/heap";
@@ -119,6 +120,7 @@ export function installHarnessCommands(): void {
     registerOpenAlCommands(harnessService);
     registerDbgCommands(harnessService);
     registerFpuCommands(harnessService);
+    registerApiTranscriptCommands(harnessService);
     registerCodegenCommands(harnessService);
     registerResourceCommands(harnessService);
     registerHeapCommands(harnessService);
