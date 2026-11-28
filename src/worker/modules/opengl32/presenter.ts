@@ -17,6 +17,24 @@ export class OpenGLPresenter implements RenderActive {
         this.ctx = ctx;
     }
 
+    /** Submit earlier GL commands before a synchronous guest read, without a swap. */
+    flushForReadback(): void {
+        const ctx = this.ctx;
+        const executor = ctx.executor;
+        if (!executor || ctx.commands.count === 0) return;
+        const size = guestDrawableSize(ctx.drawableDC);
+        executor.setDrawableSize(size.width, size.height);
+        const submitted = executor.executeFrame({
+            commands: ctx.commands,
+            vertArena: ctx.vertArena.data,
+            textures: ctx.textures,
+        }, undefined, false);
+        if (submitted) {
+            ctx.commands.reset();
+            ctx.vertArena.reset();
+        }
+    }
+
     present(): void {
         const ctx = this.ctx;
         ctx.frameSnapshot.presents++;
@@ -38,7 +56,7 @@ export class OpenGLPresenter implements RenderActive {
                 `OpenGL present: cmds=${ctx.commands.count} texs=${ctx.textures.size} frame=${ctx.frameId}`);
         }
 
-        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0)) {
+        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0 || ctx.executor.hasPendingPresentation())) {
             // The module owns the DC→window mapping, so the drawable is resolved here and
             // handed to the executor; the executor may not read user32, and must not fall
             // back to the canvas (a different space) once a context is current.

@@ -1046,6 +1046,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 return 0;
             };
             if (!executor) { stubWarn("glReadPixels with no GL executor"); return zeroFill(); }
+            ctx.presenter?.flushForReadback();
 
             return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
                 if (!rgba) { stubWarn("glReadPixels: nothing rendered yet"); return zeroFill(); }

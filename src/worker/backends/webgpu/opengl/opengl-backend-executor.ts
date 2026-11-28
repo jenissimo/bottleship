@@ -142,6 +142,7 @@ export class OpenGLBackendExecutor {
     private depthView: GPUTextureView | null = null;
     private offscreenSize: { width: number; height: number } | null = null;
     private offscreenInitialized = false;
+    private offscreenBatchPending = false;
     /** Depth/stencil survives SwapBuffers exactly as GL's is: only glClear resets it.
      *  Quake-lineage engines run gl_ztrick — alternate frames swap the depth range and
      *  the compare function INSTEAD of clearing, so a per-frame clear drops every
@@ -281,14 +282,18 @@ export class OpenGLBackendExecutor {
         return Math.max(1, Math.min(scale, maxDim / guestW, maxDim / guestH));
     }
 
-    executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit): void {
+    hasPendingPresentation(): boolean {
+        return this.offscreenBatchPending;
+    }
+
+    executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, presentToCanvas = true): boolean {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
         if (!device || !queue || !context) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — device=${!!device} queue=${!!queue} context=${!!context}`);
-            return;
+            return false;
         }
 
         const canvas = context.canvas as OffscreenCanvas | undefined;
@@ -297,7 +302,7 @@ export class OpenGLBackendExecutor {
         if (screenW <= 0 || screenH <= 0) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — canvas ${screenW}x${screenH}`);
-            return;
+            return false;
         }
 
         const format = this.backend.getFormat() ?? "bgra8unorm";
@@ -309,7 +314,7 @@ export class OpenGLBackendExecutor {
         const [guestW, guestH] = this.getDrawableSize();
         if (guestW <= 0 || guestH <= 0) {
             Logger.warn(LogCategory.SYSTEM, `OpenGL executeFrame: early exit — drawable ${guestW}x${guestH}`);
-            return;
+            return false;
         }
         // The guest's drawable times ONE internal-scale scalar. Everything below that crosses
         // into the render target — viewport, scissor, the readback rect — multiplies by the
@@ -333,7 +338,7 @@ export class OpenGLBackendExecutor {
         if (!this.offscreenView || !this.depthView || !this.uniformBuffer || !this.vertexBuffer) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — offscreen=${!!this.offscreenView} depth=${!!this.depthView} uniform=${!!this.uniformBuffer} vertex=${!!this.vertexBuffer}`);
-            return;
+            return false;
         }
 
         this.uniformCursor = 0;
@@ -510,7 +515,7 @@ export class OpenGLBackendExecutor {
         // some legacy GL apps update textures every frame but geometry command stream
         // may be missing due partial list/FFP emulation gaps. If no draws were issued,
         // present the most relevant GL texture directly to avoid a hard black screen.
-        if (drawsIssued === 0) {
+        if (presentToCanvas && drawsIssued === 0 && !this.offscreenBatchPending) {
             const fallbackTex = this.resolveFallbackPresentTexture(device, queue, input.textures);
             if (fallbackTex) {
                 const targetView = context.getCurrentTexture().createView();
@@ -534,7 +539,7 @@ export class OpenGLBackendExecutor {
                     `OpenGL fallback present: tex=${fallbackTex.id} ${fallbackTex.width}x${fallbackTex.height} draws=0 ` +
                     `cmds=${stream.count} [${this.summarizeCommands(stream)}]`,
                 );
-                return;
+                return true;
             }
         }
 
@@ -558,10 +563,13 @@ export class OpenGLBackendExecutor {
         this.offscreenInitialized = colorHasContent;
         this.depthStencilInitialized = depthStencilHasContent;
 
-        const targetView = context.getCurrentTexture().createView();
-        this.blitOffscreenToCanvas(targetView, encoder, screenW, screenH);
-        this.compositeStatsOverlay(targetView, encoder);
+        if (presentToCanvas) {
+            const targetView = context.getCurrentTexture().createView();
+            this.blitOffscreenToCanvas(targetView, encoder, screenW, screenH);
+            this.compositeStatsOverlay(targetView, encoder);
+        }
         queue.submit([encoder.finish()]);
+        this.offscreenBatchPending = !presentToCanvas;
         if (audit) audit.submissions++;
 
         Logger.verbose(
@@ -569,6 +577,7 @@ export class OpenGLBackendExecutor {
             `OpenGL frame: cmds=${stream.count} draws=${drawCount} drawable=${guestW}x${guestH} `
             + `render=${renderW}x${renderH} scale=${scale.toFixed(3)}`,
         );
+        return true;
     }
 
     /**
@@ -577,7 +586,7 @@ export class OpenGLBackendExecutor {
      * between browser composites (single blit, no geometry re-draw).
      */
     repaintLastFrame(): void {
-        if (!this.offscreenView || !this.offscreenInitialized) return;
+        if (!this.offscreenView || !this.offscreenInitialized || this.offscreenBatchPending) return;
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
@@ -678,6 +687,7 @@ export class OpenGLBackendExecutor {
         }
         this.offscreenSize = null;
         this.offscreenInitialized = false;
+        this.offscreenBatchPending = false;
         this.targetFormat = null;
 
         this.shaderModule = null;
@@ -766,10 +776,8 @@ export class OpenGLBackendExecutor {
      * `x/y/width/height` are GUEST drawable pixels and so is the image returned: the
      * internal render scale is ours, and opengl-readback.ts is what keeps it invisible here.
      *
-     * The source is the offscreen colour target, which holds the most recently EXECUTED
-     * frame: commands accumulate until present, so a read issued before SwapBuffers sees
-     * the previous frame. That is a one-frame lag, not undefined data — and the caller
-     * gets a real image either way.
+     * The source is the offscreen colour target. A guest read first submits any
+     * queued draws without swapping the canvas, so it sees the commands before it.
      *
      * Returns null when there is nothing rendered yet or the rect falls outside it; the
      * caller must then say so rather than leave the guest buffer untouched.
