@@ -280,6 +280,7 @@ export function emulateDescriptorInstruction(cpu: ProtectedCpu, view: DataView, 
 }
 
 interface Interrupt {
+    /** -1: no interrupt, continue at `resume`. */
     vector: number;
     resume: number;
     error?: number;
@@ -291,7 +292,8 @@ function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, e
         case faults.INTEGER_DIVIDE_BY_ZERO: return { vector: 0, resume: eip };
         case faults.SINGLE_STEP: return { vector: 1, resume: eip };
         case faults.BREAKPOINT: return { vector: 3, resume: eip + (mem[eip] === 0xcd ? 2 : 1) };
-        case faults.INTEGER_OVERFLOW: return { vector: 4, resume: eip + 1 };
+        // A quotient that does not fit is a divide error like a zero divisor.
+        case faults.INTEGER_OVERFLOW: return { vector: 0, resume: eip };
         case faults.ARRAY_BOUNDS_EXCEEDED: return { vector: 5, resume: eip };
         // An instruction the compiler cannot translate is one this CPU does not implement.
         case faults.UNSUPPORTED:
@@ -300,6 +302,8 @@ function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, e
         case faults.PRIVILEGED_INSTRUCTION:
             return { vector: 13, resume: eip, error: info & 0xffff };
         case faults.SOFTWARE_INTERRUPT:
+            // The compiler leaves INTO's overflow test to its delivery.
+            if (mem[eip] === 0xce) return { vector: cpu.flags[0] & 0x800 ? 4 : -1, resume: eip + 1 };
             if (mem[eip] !== 0xcd || eip + 2 > mem.length) return undefined;
             return { vector: mem[eip + 1], resume: eip + 2 };
         case faults.ACCESS_VIOLATION:
@@ -319,6 +323,10 @@ export function deliverProtectedFault(cpu: ProtectedCpu, view: DataView, faults:
     const mem = cpu.mem8;
     const interrupt = decodeFault(cpu, faults, code, eip, info, present);
     if (!interrupt) return false;
+    if (interrupt.vector < 0) {
+        cpu.instruction_pointer[0] = interrupt.resume;
+        return true;
+    }
     const offset = interrupt.vector * 8;
     const gate = (cpu.idtr_offset[0] >>> 0) + offset;
     if (!cpu.idtr_offset[0] || offset + 7 > cpu.idtr_size[0] || gate + 8 > mem.length) return false;

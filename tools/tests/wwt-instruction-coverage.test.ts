@@ -581,7 +581,7 @@ describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", ki
         const gdt = 0x8000, idt = 0x9000, handlers = 0xa000, entry = 0x30000, stack = 0x58000;
         view.setUint32(gdt + 8, 0x0000ffff, true); view.setUint32(gdt + 12, 0x00cf9a00, true);
         for (const sel of [0x10, 0x18]) { view.setUint32(gdt + sel, 0x0000ffff, true); view.setUint32(gdt + sel + 4, 0x00cf9200, true); }
-        for (const vector of [5, 6]) {
+        for (const vector of [0, 4, 5, 6]) {
             const handler = handlers + vector * 16;
             core.mem8.set([0xb8, vector, 0, 0, 0, 0xef, 0xeb, 0xfe], handler); // mov eax, vector; out dx, eax; jmp $
             view.setUint32(idt + vector * 8, (handler & 0xffff) | 0x80000, true);
@@ -653,6 +653,23 @@ describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", ki
         expect([view.getUint32(24, true), zf(28), view.getUint32(32, true)]).toEqual([0x00c09a00, true, 0xffffffff]);
         expect([zf(36), zf(40), zf(44)]).toEqual([true, false, true]);
         expect([view.getUint32(48, true), zf(52)]).toEqual([0x55555555, false]);
+    });
+
+    // EDX is the probe port (0x1234), so div ecx with ECX=1 has a quotient that does not fit.
+    test("a zero divisor and a quotient that does not fit are both delivered to the #DE gate at the instruction", async () => {
+        for (const ecx of [0, 1]) {
+            const { received, frame } = await deliver([0xf7, 0xf1], { 1: ecx });
+            expect(received).toEqual([0]);
+            expect(frame).toEqual([0x30000, 0x08]);
+        }
+    });
+
+    test("into traps to the #OF gate after itself only when OF is set", async () => {
+        const clear = await deliver([0x31, 0xc0, 0xce, 0xb8, ...le32(0x77), 0xef]);   // xor eax, eax; into; out 0x1234, 0x77
+        expect(clear.received).toEqual([0x77]);
+        const set = await deliver([0xb0, 0x7f, 0x04, 0x01, 0xce]);                  // mov al, 0x7f; add al, 1; into
+        expect(set.received).toEqual([4]);
+        expect(set.frame).toEqual([0x30005, 0x08]);
     });
 
     test("bound outside the bounds is delivered to the #BR gate", async () => {
