@@ -53,8 +53,11 @@ try {
             .state(["screen"]).pause().run();
         const ledger = result.named.ddrawLedgerCensus as Ledger | undefined;
         const count = ledger ? ledger.memoHit.decisions + ledger.gpuLatest.decisions + ledger.cpuLatest.decisions : 0;
-        const geometry = result.named.ddrawTransferCensus as { draws: number; presents: number } | undefined;
-        if (!result.ok || count === 0 || (geometryFrames && (!geometry?.draws || !geometry.presents))) {
+        const geometry = result.named.ddrawTransferCensus as {
+            draws: number; presents: number; invalidRanges: number;
+        } | undefined;
+        if (!result.ok || count === 0 || (geometryFrames &&
+            (!geometry?.draws || geometry.presents !== geometryFrames || geometry.invalidRanges !== 0))) {
             noCoverage.push(bundle);
         }
         decisions += count;
