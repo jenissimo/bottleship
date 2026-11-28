@@ -14,7 +14,8 @@
  */
 
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
 import {
@@ -1791,6 +1792,30 @@ describe("scheduler/preemption quantum is instruction-based (deterministic)", ()
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM - 1 }))).toBe(false);
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 5 }))).toBe(true);
+    });
+
+    test("XP foreground policy extends a normal process quantum and preserves the idle quantum", () => {
+        const flags = globalThis as { __ntForegroundQuantum?: boolean };
+        const oldFlag = flags.__ntForegroundQuantum;
+        const foreground = spyOn(System.getInstance().windowManager, "getForegroundHwnd").mockReturnValue(1);
+        try {
+            flags.__ntForegroundQuantum = true;
+            const s = new Scheduler();
+            const t = mkThread(2, ThreadState.RUNNING);
+            t.lastSwitchInsn = 1000;
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 - 1 }))).toBe(false);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 }))).toBe(true);
+
+            foreground.mockReturnValue(0);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+
+            foreground.mockReturnValue(1);
+            s.setProcessPriorityClass(0x40);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+        } finally {
+            foreground.mockRestore();
+            flags.__ntForegroundQuantum = oldFlag;
+        }
     });
 
     test("decision is a pure function of instruction state (no wall-clock dependence)", () => {

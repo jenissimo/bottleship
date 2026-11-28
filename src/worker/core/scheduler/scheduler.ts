@@ -45,7 +45,7 @@ import { SyncObjectManager, recordSyncEvent } from './sync-objects';
 import { WaitEngine } from './wait-engine';
 import { CallbackCoordinator } from './callback-coord';
 import { postHostTask } from '../host-task';
-import { basePriority, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
+import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
 import { setFsBase } from './fs-base';
 import { framePacer } from '../frame-pacer';
@@ -1103,12 +1103,22 @@ export class Scheduler {
         return readRetiredInsns(cpu);
     }
 
+    /** XP client short-variable quanta use {6, 12, 18}; the foreground separation
+     * selects the third entry for every thread in the foreground process, except
+     * for the Idle priority class. The background quantum is the configured base. */
+    private quantumScale(): number {
+        if ((globalThis as { __ntForegroundQuantum?: boolean }).__ntForegroundQuantum !== true ||
+            this.processPriorityClass === IDLE_PRIORITY_CLASS || this.legacyDispatch()) return 1;
+        return System.getInstance().windowManager.getForegroundHwnd() ? 1 + FOREGROUND_PRIORITY_SEPARATION : 1;
+    }
+
     /** True once `thread` has retired a full quantum's worth of guest instructions since its last
      *  switch. Deterministic — independent of wall-clock and platform speed. */
     private quantumExpired(thread: Thread, cpu: V86Cpu): boolean {
         const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number }).wallClockQuantumMs;
-        if (wallQuantum !== undefined) return performance.now() - thread.lastSwitchTime >= wallQuantum;
-        const quantumInsns = (this.config.minQuantumMs * TARGET_INSN_PER_MS) >>> 0;
+        const scale = this.quantumScale();
+        if (wallQuantum !== undefined) return performance.now() - thread.lastSwitchTime >= wallQuantum * scale;
+        const quantumInsns = (this.config.minQuantumMs * scale * TARGET_INSN_PER_MS) >>> 0;
         if (quantumInsns === 0) return true; // degenerate config → always eligible (matches old <=0 ms)
         const delta = this.insnsSinceSwitch(thread, cpu);
         return delta >= (thread.starvationBoostInsns || quantumInsns);
@@ -1324,7 +1334,7 @@ export class Scheduler {
     insnQuantumFraction(thread: Thread, fraction: number): boolean {
         const cpu = this.getCpu();
         if (!cpu) return false;
-        const budget = ((this.config.minQuantumMs * fraction) * TARGET_INSN_PER_MS) >>> 0;
+        const budget = (this.config.minQuantumMs * this.quantumScale() * fraction * TARGET_INSN_PER_MS) >>> 0;
         if (budget === 0) return true;
         return this.insnsSinceSwitch(thread, cpu) >= budget;
     }
