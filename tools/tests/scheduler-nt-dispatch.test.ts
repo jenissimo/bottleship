@@ -8,8 +8,9 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
-    Scheduler, SYNC_OBJECT_INCREMENT, GUI_WAKE_INCREMENT, FOREGROUND_PRIORITY_SEPARATION,
+    Scheduler, SYNC_OBJECT_INCREMENT, GUI_WAKE_INCREMENT, FOREGROUND_PRIORITY_SEPARATION, SYSCALL_QUANTUM_CHARGE_INSNS,
 } from "../../src/worker/core/scheduler/scheduler";
+import { ThunkBoundaryKind } from "../../src/worker/core/scheduler/types";
 import {
     ThreadState, WaitReason, DEFAULT_SCHEDULER_CONFIG, WAIT_TIMEOUT, type CpuContext, type Thread, type V86Cpu,
 } from "../../src/worker/core/scheduler/types";
@@ -87,6 +88,16 @@ describe("scheduler/NT dispatch — quantum end", () => {
         expect(a.state).toBe(ThreadState.READY);
     });
 
+    test("a thread running alone still sheds its wait boost at quantum end", () => {
+        const sc = scene();
+        const t = sc.run(mkThread(1, ThreadState.RUNNING, 0));
+        t.dynPriority = NORMAL + 2;
+        sc.cpu.instruction_counter[0] = (t.lastSwitchInsn + QUANTUM) | 0;
+        sc.s.onThunkBoundary(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0);
+        expect(sc.cur(t)).toBe(NORMAL + 1);
+        expect(t.state).toBe(ThreadState.RUNNING);
+    });
+
     test("a wait boost decays by one per quantum end, down to base", () => {
         const sc = scene();
         const t = sc.run(mkThread(1, ThreadState.RUNNING, 0));
@@ -100,6 +111,45 @@ describe("scheduler/NT dispatch — quantum end", () => {
         sc.endQuantum(t);
         expect(sc.cur(t)).toBe(NORMAL);
         expect(t.dynPriority).toBeUndefined();
+    });
+});
+
+describe("scheduler/NT dispatch — system calls use up the quantum", () => {
+    test("a boosted thread polling Sleep(0) sheds its boost and lets an equal-priority thread in", () => {
+        const sc = scene();
+        const poller = sc.run(mkThread(1, ThreadState.RUNNING, 0));
+        poller.dynPriority = NORMAL + 3;
+        const peer = sc.ready(mkThread(2, ThreadState.READY, 1));      // ABOVE_NORMAL: 9
+        // Every call is a thunk that retires no guest instruction and asks for a yield.
+        const calls = Math.ceil(QUANTUM / SYSCALL_QUANTUM_CHARGE_INSNS) * 4;
+        for (let i = 0; i < calls && poller.state === ThreadState.RUNNING; i++) {
+            sc.s.requestSwitch();
+            sc.s.onThunkBoundary(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0);
+        }
+        expect(peer.state).toBe(ThreadState.RUNNING);
+        expect(sc.cur(poller)).toBeLessThanOrEqual(9);
+    });
+});
+
+describe("scheduler/NT dispatch — preemption keeps the quantum", () => {
+    test("a thread preempted half-way resumes with only the rest of its quantum, at the head of its queue", () => {
+        const sc = scene();
+        const worker = sc.run(mkThread(1, ThreadState.RUNNING, 0));
+        const peer = sc.ready(mkThread(2, ThreadState.READY, 0));
+        sc.cpu.instruction_counter[0] = (T0 + QUANTUM / 2) | 0;
+        const h = sc.s.createEvent(false, false);
+        const urgent = sc.waiting(mkThread(3, ThreadState.READY, 2), [h]);
+        sc.s.setEvent(h);
+        sc.tick();
+        expect(urgent.state).toBe(ThreadState.RUNNING);
+        expect(sc.any.runQueue[0]).toBe(worker.id);            // ahead of the equal-priority peer
+        sc.any.blockThread(urgent, WaitReason.SINGLE_OBJECT, [h], false, null, false, 0, sc.any.saveCurrentThreadContext(sc.cpu));
+        sc.any.performSwitch(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0);
+        expect(worker.state).toBe(ThreadState.RUNNING);
+        // Half a quantum later its quantum ends — not a whole quantum after the resume.
+        sc.cpu.instruction_counter[0] = (sc.cpu.instruction_counter[0] + QUANTUM / 2) | 0;
+        sc.tick();
+        expect(peer.state).toBe(ThreadState.RUNNING);
     });
 });
 

@@ -357,7 +357,7 @@ describe("schema pin and mutation", () => {
             "thunk-generator": { version: 1, schemaHash: "2673e673145253a5" },
             "resources": { version: 1, schemaHash: "de537d8b445269ef" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 6, schemaHash: "9add5a4bdf08336b" },
+            "scheduler": { version: 6, schemaHash: "b9dd925ec6c3f638" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
             "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
