@@ -368,12 +368,14 @@ export function destroyLfbSurfaces(context: GlideContext): void {
     context.activeLfbLock = null;
 }
 
+/** @transient(scratch buffer fully overwritten by each scaled resolve) */
 let logicalMirror: Uint8Array | null = null;
 
 /**
  * Box-resolve an RGBA frame rendered at `srcW x srcH` to the guest's `dstW x dstH`: each
  * logical pixel averages the render samples its footprint covers, so a read lock at any
  * internal scale sees the whole frame at logical size. Same size returns the input.
+ * Consume a scaled result before the next call reuses the scratch buffer.
  */
 export function resolveMirrorToLogical(
     rgba: Uint8Array, srcW: number, srcH: number, dstW: number, dstH: number,
