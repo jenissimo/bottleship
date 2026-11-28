@@ -229,8 +229,9 @@ export function registerCoreParticipants(): void {
     });
     // scheduler v4: native inline/expansion TLS and a distinct implicit vector,
     // including allocator-owned expansion/FLS blocks. Older guest layouts are incompatible.
+    // v5: transient anti-starvation fields on Thread; the saved record is unchanged.
     savestateParticipants.add({
-        id: 'scheduler', version: 4, order: 20, schema: schema(SCHEMAS.scheduler),
+        id: 'scheduler', version: 5, order: 20, schema: schema(SCHEMAS.scheduler),
         capture: (ctx) => {
             const state = refusing('scheduler', () => System.getInstance().scheduler.captureState((o, w) => ctx.ref(o, w)));
             refusing('scheduler', () => rewindRestartableParks(state, ctx));
