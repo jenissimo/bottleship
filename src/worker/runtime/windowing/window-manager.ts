@@ -1006,6 +1006,11 @@ export class WindowManager {
         return this.messageQueue.hasWaiters();
     }
 
+    /** Threads blocking in GetMessage (waitForMessage) right now. */
+    messageWaiterThreadIds(): number[] {
+        return this.messageQueue.waiterThreadIds();
+    }
+
     // Legacy compatibility
     /** See MessageQueue.takeNewMouseMove. */
     takeNewMouseMove(callerThreadId: number): boolean {

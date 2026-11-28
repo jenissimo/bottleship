@@ -659,6 +659,9 @@
   "src/worker/harness/audio-sleep-probe.ts": [
     "audioSleepProbe"
   ],
+  "src/worker/harness/awaiting-input.ts": [
+    "CLICKABLE_CLASSES"
+  ],
   "src/worker/harness/break-events.ts": [
     "breakEvents"
   ],
@@ -729,9 +732,6 @@
   ],
   "src/worker/harness/commands.ts": [
     "installed"
-  ],
-  "src/worker/harness/dlg.ts": [
-    "CLICKABLE_CLASSES"
   ],
   "src/worker/harness/eip-breaks.ts": [
     "eipBreaks"
