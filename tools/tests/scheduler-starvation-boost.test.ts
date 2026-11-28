@@ -112,7 +112,7 @@ describe("scheduler/anti-starvation boost", () => {
         sc.at(STARVATION_READY_MS + STARVATION_SCAN_PERIOD_MS);
         sc.tick();
         sc.cpu.instruction_counter[0] = (sc.main.lastSwitchInsn + QUANTUM / 2) | 0;
-        sc.s.requestSwitch();                 // a peer's wake preempts it half-way
+        sc.s.requestSwitchAny();              // it yields half-way (SwitchToThread)
         sc.any.preemptAtTickBoundary(sc.cpu);
         expect(sc.main.state).toBe(ThreadState.READY);
         expect(sc.main.starvationBoostInsns).toBe(STARVATION_BOOST_QUANTA * QUANTUM - QUANTUM / 2);

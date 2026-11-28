@@ -246,6 +246,11 @@ export interface Thread {
     readySinceMs?: number;
     // Retired-instruction budget left on an anti-starvation boost; absent = not boosted.
     starvationBoostInsns?: number;
+    // Current priority while a wait boost lifts it above base; absent = at base.
+    dynPriority?: number;
+    // Quantum already used when it was preempted, restored on resume (NT keeps the remainder).
+    quantumUsedInsns?: number;
+    quantumUsedMs?: number;
 
     // HLE kernel pin — prevents preemptive switch when > 0
     kernelPinCount: number;
