@@ -34,6 +34,9 @@ type TypedCtor = (typeof TYPED_CTORS)[number];
  *  copied into the encode buffer first. */
 const SPLIT_TAIL_MIN_BYTES = 256;
 
+const STRING_CACHE_MAX_LENGTH = 64;
+const STRING_CACHE_MAX_ENTRIES = 1024;
+
 function typedKind(obj: object): number {
     switch (obj.constructor) {
         case Uint8Array: return 0;
@@ -60,6 +63,11 @@ export class SplitEncoder {
     private readonly text = new TextEncoder();
     private pendingTail: Uint8Array | null = null;
     private pendingTailLength = 0;
+    private readonly strings = new Map<string, Uint8Array>();
+    /** Where `put` is, below `root`: an index or a property name per nesting level. */
+    private readonly keys: (string | number)[] = [];
+    private depth = 0;
+    private root = "arg";
 
     constructor(private readonly refs: SplitRefTable) {}
 
@@ -86,7 +94,39 @@ export class SplitEncoder {
     private tag(t: number): void { this.reserve(1); this.u8[this.pos++] = t; }
     private u32(v: number): void { this.reserve(4); this.dv.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
 
+    /** Encode one value. `path` names it in an error; nested positions are kept on a stack and
+     *  spelled out only when something throws, so the hot path builds no strings. */
     value(v: unknown, path = "arg", tail = false): void {
+        this.root = path;
+        this.depth = 0;
+        this.put(v, tail);
+    }
+
+    private where(): string {
+        let s = this.root;
+        for (let i = 0; i < this.depth; i++) {
+            const k = this.keys[i]!;
+            s += typeof k === "number" ? `[${k}]` : `.${k}`;
+        }
+        return s;
+    }
+
+    /** Property names and the few string arguments repeat on every call: TextEncoder.encode
+     *  allocates per call, so short strings are encoded once. */
+    private putString(s: string): void {
+        let bytes = this.strings.get(s);
+        if (bytes === undefined) {
+            bytes = this.text.encode(s);
+            if (s.length <= STRING_CACHE_MAX_LENGTH && this.strings.size < STRING_CACHE_MAX_ENTRIES) this.strings.set(s, bytes);
+        }
+        this.tag(T_STRING);
+        this.u32(bytes.length);
+        this.reserve(bytes.length);
+        this.u8.set(bytes, this.pos);
+        this.pos += bytes.length;
+    }
+
+    private put(v: unknown, tail: boolean): void {
         if (v === undefined) { this.tag(T_UNDEFINED); return; }
         if (v === null) { this.tag(T_NULL); return; }
         switch (typeof v) {
@@ -105,25 +145,17 @@ export class SplitEncoder {
                     this.pos += 8;
                 }
                 return;
-            case "string": {
-                const bytes = this.text.encode(v);
-                this.tag(T_STRING);
-                this.u32(bytes.length);
-                this.reserve(bytes.length);
-                this.u8.set(bytes, this.pos);
-                this.pos += bytes.length;
-                return;
-            }
+            case "string": this.putString(v); return;
             case "object": break;
-            default: throw new Error(`split codec: ${path} is a ${typeof v}, which cannot cross the call stream`);
+            default: throw new Error(`split codec: ${this.where()} is a ${typeof v}, which cannot cross the call stream`);
         }
         const obj = v as object;
         if (ArrayBuffer.isView(obj) && !(obj instanceof DataView)) {
             const kind = typedKind(obj);
-            if (kind < 0) throw new Error(`split codec: ${path} is an unsupported typed array`);
+            if (kind < 0) throw new Error(`split codec: ${this.where()} is an unsupported typed array`);
             const view = obj as unknown as { byteLength: number; byteOffset: number; buffer: ArrayBufferLike };
             if (view.byteLength > SPLIT_MAX_TYPED_BYTES) {
-                throw new Error(`split codec: ${path} is a ${view.byteLength}-byte view (guest memory?) — capture the range instead`);
+                throw new Error(`split codec: ${this.where()} is a ${view.byteLength}-byte view (guest memory?) — capture the range instead`);
             }
             this.tag(T_TYPED);
             this.reserve(1);
@@ -144,20 +176,34 @@ export class SplitEncoder {
         if (Array.isArray(obj)) {
             this.tag(T_ARRAY);
             this.u32(obj.length);
-            for (let i = 0; i < obj.length; i++) this.value(obj[i], `${path}[${i}]`);
+            const at = this.depth++;
+            for (let i = 0; i < obj.length; i++) {
+                this.keys[at] = i;
+                this.put(obj[i], false);
+            }
+            this.depth = at;
             return;
         }
         const proto = Object.getPrototypeOf(obj);
         if (proto !== Object.prototype && proto !== null) {
-            throw new Error(`split codec: ${path} is a ${proto?.constructor?.name ?? "class"} instance that no recorded call created`);
+            throw new Error(`split codec: ${this.where()} is a ${proto?.constructor?.name ?? "class"} instance that no recorded call created`);
         }
-        const keys = Object.keys(obj);
+        // for-in over a plain object (no enumerable inherited keys) is Object.keys order
+        // without allocating the key array; the count is patched in after the walk.
         this.tag(T_OBJECT);
-        this.u32(keys.length);
-        for (const k of keys) {
-            this.value(k, `${path}.<key>`);
-            this.value((obj as Record<string, unknown>)[k], `${path}.${k}`);
+        this.reserve(4);
+        const countAt = this.pos;
+        this.pos += 4;
+        let count = 0;
+        const at = this.depth++;
+        for (const k in obj) {
+            this.putString(k);
+            this.keys[at] = k;
+            this.put((obj as Record<string, unknown>)[k], false);
+            count++;
         }
+        this.depth = at;
+        this.dv.setUint32(countAt, count, true);
     }
 }
 
