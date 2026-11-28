@@ -45,8 +45,23 @@ export type D3D9FrameSink = (bitmap: ImageBitmap, meta: D3D9FrameMeta) => void;
  * premultiplied vehicle lets the backbuffer's alpha — which D3D9 titles routinely leave at 0 —
  * alter RGB on import (measured in canvas-ownership.md §3).
  */
+/** A source the canvas cannot take by copy, drawn texel for texel into it, opaque. */
+const CONVERT_WGSL = /* wgsl */ `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(src, vec2<i32>(pos.xy), 0).rgb, 1.0);
+}`;
+
 export class D3D9FrameVehicle {
     private canvas: OffscreenCanvas | null = null;
+    private resolveTexture: GPUTexture | null = null;
+    private resolveDevice: GPUDevice | null = null;
+    private convertDevice: GPUDevice | null = null;
+    private readonly convertPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
     private context: GPUCanvasContext | null = null;
     private device: GPUDevice | null = null;
     private format: GPUTextureFormat | null = null;
@@ -57,7 +72,9 @@ export class D3D9FrameVehicle {
             = (width, height) => new OffscreenCanvas(width, height),
     ) {}
 
-    /** Encode a copy of `source` into the vehicle. False when the vehicle has no context. */
+    /** Encode a copy of `source` into the vehicle, in `format` (a canvas format). A multisampled
+     *  source is resolved first; one in another format is converted by a draw. False when the
+     *  vehicle has no context. */
     encode(device: GPUDevice, format: GPUTextureFormat, encoder: GPUCommandEncoder, source: GPUTexture): boolean {
         const width = source.width, height = source.height;
         this.canvas ??= this.createCanvas(width, height);
@@ -92,13 +109,65 @@ export class D3D9FrameVehicle {
             configure();
             target = context.getCurrentTexture();
         }
-        encoder.copyTextureToTexture(
-            { texture: source },
-            { texture: target },
-            { width, height, depthOrArrayLayers: 1 },
-        );
+        const single = (source.sampleCount ?? 1) > 1 ? this.resolve(device, encoder, source) : source;
+        if (single.format === undefined || single.format === format) {
+            encoder.copyTextureToTexture(
+                { texture: single },
+                { texture: target },
+                { width, height, depthOrArrayLayers: 1 },
+            );
+        } else {
+            this.convert(device, encoder, single, target, format);
+        }
         this.encoded = true;
         return true;
+    }
+
+    private resolve(device: GPUDevice, encoder: GPUCommandEncoder, source: GPUTexture): GPUTexture {
+        let t = this.resolveTexture;
+        if (!t || this.resolveDevice !== device || t.width !== source.width || t.height !== source.height || t.format !== source.format) {
+            if (t && this.resolveDevice === device) t.destroy();
+            t = device.createTexture({
+                size: { width: source.width, height: source.height, depthOrArrayLayers: 1 },
+                format: source.format,
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING,
+            });
+            this.resolveTexture = t;
+            this.resolveDevice = device;
+        }
+        encoder.beginRenderPass({
+            colorAttachments: [{ view: source.createView(), resolveTarget: t.createView(), loadOp: "load", storeOp: "store" }],
+        }).end();
+        return t;
+    }
+
+    private convert(device: GPUDevice, encoder: GPUCommandEncoder, source: GPUTexture, target: GPUTexture, format: GPUTextureFormat): void {
+        if (this.convertDevice !== device) {
+            this.convertPipelines.clear();
+            this.convertDevice = device;
+        }
+        let pipeline = this.convertPipelines.get(format);
+        if (!pipeline) {
+            const module = device.createShaderModule({ code: CONVERT_WGSL });
+            pipeline = device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module, entryPoint: "vs" },
+                fragment: { module, entryPoint: "fs", targets: [{ format }] },
+                primitive: { topology: "triangle-list" },
+            });
+            this.convertPipelines.set(format, pipeline);
+        }
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: source.createView() }],
+        });
+        const pass = encoder.beginRenderPass({
+            colorAttachments: [{ view: target.createView(), loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.draw(3);
+        pass.end();
     }
 
     /** The frame encode() copied, once the encoder carrying that copy has been submitted. */
