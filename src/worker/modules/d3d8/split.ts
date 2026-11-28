@@ -115,6 +115,12 @@ const AUDITED: Array<[string, unknown[]]> = [
     ...Array.from({ length: 8 }, (_, i) => ["getTextureComPtr", [i]] as [string, unknown[]]),
 ];
 
+/** Frames the guest may run ahead of the render worker (`__d3d8SplitDepth`, default 2). */
+export function d3d8SplitPresentDepth(): number {
+    const v = (globalThis as { __d3d8SplitDepth?: number }).__d3d8SplitDepth;
+    return typeof v === "number" && v >= 1 ? Math.floor(v) : 2;
+}
+
 /** A split front's executor: it has none, and a path that reaches for one fails loudly. */
 export function splitFrontExecutor(): DDrawWebGPUExecutor {
     return new Proxy({}, {
@@ -139,7 +145,7 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
     unsupported: new Set<string>(),
     nestedRecorded: new Set<string>(["destroyBuffer"]),
     audited: AUDITED,
-    presentDepth: () => 2,
+    presentDepth: () => d3d8SplitPresentDepth(),
     // A draw the ring carried reads what the guest wrote under an open Lock (undefined in D3D8,
     // done by real games); the drain is the last point those bytes can still be captured.
     drainBegin: (front) => { front.splitDrainDrawMark = front.drawSerial; },
