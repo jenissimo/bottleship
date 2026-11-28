@@ -171,3 +171,23 @@ describe("sibling propagation and the per-kind census", () => {
         expect(readbackCounters.ledgerDisagreements).toBe(1);
     });
 });
+
+describe("a CPU copy into a GPU-written surface (IDirect3DDevice7_Load)", () => {
+    test("the version authority and the ledger both serve guest memory afterwards", () => {
+        const dst = renderSurface(0xd000);
+        setAuthorityGpu(dst);
+        expect(needs(dst)).toBe(true);
+        setAuthorityCpu(dst);
+        expect(ddrawGpuWrites.needsReadback(dst)).toBe(false);
+        expect(needs(dst)).toBe(false);
+        expect(readbackCounters.ledgerDisagreements).toBe(0);
+    });
+
+    test("a bare version bump (the old Load) leaves the ledger asking for a readback", () => {
+        const dst = renderSurface(0xe000);
+        setAuthorityGpu(dst);
+        dst.version += 1;
+        expect(needs(dst)).toBe(false);
+        expect(readbackCounters.ledgerDisagreements).toBe(1);
+    });
+});
