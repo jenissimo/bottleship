@@ -414,7 +414,7 @@ export function attachSplit<F extends SplitDevice>(profile: SplitProfile<F>, fro
     const shipsTo = stream.shipsTo();
     if (shipsTo && remote !== shipsTo) {
         Logger.warn(profile.logCategory, `[split] the stream ships to the render worker: this ${profile.kind} device's twin is that worker's too`);
-    } else if (!shipsTo && !twin) {
+    } else if (!shipsTo && remote && !twin) {
         Logger.warn(profile.logCategory, `[split] the stream replays in this worker: this ${profile.kind} device gets an in-process twin`);
         return false;
     }
