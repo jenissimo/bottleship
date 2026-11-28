@@ -3,7 +3,7 @@
  * makes under the watched directory, filtered by FILE_NOTIFY_CHANGE_* class and the
  * subtree flag. A handle stays signalled until FindNextChangeNotification re-arms it, and
  * a change in between is buffered, so the re-arm completes at once. Disk file handles are
- * waitable too: with no I/O pending a file object is signalled.
+ * waitable too, on the file object's event, which follows the I/O issued on it.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ZipArchive } from "@bottleship/formats/zip";
@@ -198,6 +198,57 @@ describe("file handles are waitable", () => {
     test("a disk file handle with no I/O pending is signalled", async () => {
         const h = await call(fileIo, "CreateFileA", str("C:\\save\\f.dat"), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0x80, 0);
         expect(h).not.toBe(INVALID_HANDLE_VALUE);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
+    });
+
+    // FILE_OBJECT.Event: cleared by an IRP, set by its successful completion — or, for an
+    // overlapped request carrying its own hEvent, that event is set instead.
+    const BUF = 0x4000, OVL = 0x5000, OUT = 0x5100;
+    const GENERIC_READ = 0x80000000, OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000;
+    const overlapped = (hEvent: number) => {
+        mem.fill(0, OVL, OVL + 20);
+        new DataView(mem.buffer).setUint32(OVL + 16, hEvent, true);
+        return OVL;
+    };
+    beforeEach(() => {
+        system.process = Object.assign(system.process ?? {}, { addressSpace: { validateRange: () => true } });
+    });
+
+    test("an overlapped write with its own event signals that event, not the file", async () => {
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\o.dat"), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, 0);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);                 // signalled once the create completes
+        const ev = await call(sync, "CreateEventA", 0, 1, 0, 0);
+        expect(await call(fileIo, "WriteFile", h, BUF, 16, OUT, overlapped(ev))).toBe(1);
+        expect(await poll(ev)).toBe(WAIT_OBJECT_0);
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+        expect(await call(fileIo, "WriteFile", h, BUF, 16, OUT, overlapped(0))).toBe(1);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);                 // no hEvent: the file object is signalled
+    });
+
+    test("a read that hits end of file through an IRP leaves the file object clear", async () => {
+        create("C:\\save\\empty.dat");
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\empty.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, 0x80, 0);
+        expect(await call(fileIo, "ReadFile", h, BUF, 16, OUT, 0)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+    });
+
+    test("an overlapped read at end of file fails with ERROR_HANDLE_EOF and leaves Internal pending", async () => {
+        create("C:\\save\\eof.dat");
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\eof.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
+        const dv = new DataView(mem.buffer);
+        dv.setUint32(OUT, 0xDEAD, true);
+        expect(await call(fileIo, "ReadFile", h, BUF, 16, OUT, overlapped(0))).toBe(0);
+        expect(sched.getLastError()).toBe(38);
+        expect(dv.getUint32(OUT, true)).toBe(0);
+        expect(dv.getUint32(OVL, true)).toBe(0x103);                  // STATUS_PENDING: the IOSB is not written
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+    });
+
+    test("fast I/O on a cached synchronous file object leaves the event as it was", async () => {
+        create("C:\\save\\data.dat", 8);
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\data.dat"), GENERIC_READ, 0, 0, OPEN_EXISTING, 0x80, 0);
+        expect(await call(fileIo, "ReadFile", h, BUF, 8, OUT, 0)).toBe(1);   // first IRP maps the cache
+        expect(await call(fileIo, "ReadFile", h, BUF, 8, OUT, 0)).toBe(1);   // EOF through fast I/O
         expect(await poll(h)).toBe(WAIT_OBJECT_0);
     });
 });
