@@ -1,0 +1,47 @@
+# DirectDraw and D3D7 render-worker profile
+
+The emulator worker owns COM identity, the guest memory behind surfaces, and the
+readback decisions. The shared render worker owns GPU textures, attachments and
+the DDraw WebGPU executor. D3D8 already uses that executor through its own
+split adapter. The DDraw module has separate surface and flip-chain ownership,
+so adopting D3D8's device stream alone would leave some writes invisible.
+
+## Stream boundaries
+
+| Front operations | Render-worker input and ordering |
+| --- | --- |
+| Create, restore, release and alias a surface | A session-scoped backing-store ID, generation, format, extent, and attachment role. Aliases share the backing ID; a recycled COM pointer receives a new identity. |
+| Unlock, D3D7 Load, and writes through GDI | Publish the affected guest bytes and pitch with the write. The render worker cannot fetch guest memory later. The front records CPU authority only for the backing store the guest actually wrote. |
+| Draw, execute buffer, clear | Record the validated command, its state, the destination backing ID and any guest vertex or index ranges before returning to the guest. Batch the encoder work until a real ordering boundary. |
+| GPU Blt, depth/color fill, and Flip | Carry source and destination backing IDs. Flip rotates attachment identities and ledger state together. A CPU/software-composited primary stays in the emulator worker. |
+| Lock, GetDC, and a CPU blit that reads GPU-authored bytes | Use the front ledger to decide whether bytes are current. A readback fence names the backing ID, generation, rectangle, format and ledger checkpoint. Land the copy before exposing guest bytes. |
+| Present | Use the shared render-worker frame sink and keep the emulator-side compositor responsible for the video plane and GDI overlays. |
+
+The producer boundaries are the D3D draw handlers and
+`surface-blt-flip.ts`. Use `surface-sync.ts` for publication and readback.
+`flip-chain.ts` already rotates the ledger with the backing store. Preserve
+that rule when the backing image is a worker-owned texture. The current
+`DDrawWebGPUExecutor.flush` also drains deferred clears, retained geometry and
+upload buffers. Those operations must stay ordered with any other work that
+targets the same attachment.
+
+Keep a given backing store in one execution domain until its outstanding work
+has completed and any GPU-authored pixels have been transferred. Select the
+software-composited path before allocation or perform that synchronization
+before changing domains. Release and device loss invalidate stale messages by
+generation.
+
+## Validation before enabling the profile
+
+Run `tools/harness/diagnostics/ddraw-library-census.harness.ts` with the local
+bundle directory as `WGB_ROOT`. The runner requires at least one real DDraw
+ledger decision per requested title and reports disagreements and readback
+round trips. A boot that remains in an installer or GDI screen does not count
+as coverage. Use full local editions or a route into gameplay where a demo
+does not reach DirectDraw on its own.
+
+Compare in-process and render-worker runs at the same present boundaries.
+Match pixels and draw work for Porsche and a D3D7 title, and exercise a
+software-composited primary, a flip chain with aliases, a GPU-to-CPU blit,
+a partial lock, surface restore and device loss. Measure round trips and
+guest-worker cycles on the same scene after the rendering checks pass.
