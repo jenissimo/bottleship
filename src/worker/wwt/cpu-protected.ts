@@ -57,18 +57,18 @@ export function updateSegment(cpu: ProtectedCpu, view: DataView, index: number, 
     return true;
 }
 
-function emulatePagingControl(cpu: ProtectedCpu, eip: number): boolean {
+function emulatePagingControl(cpu: ProtectedCpu, mem: Uint8Array, eip: number): boolean {
     if (cpu.cpl[0] !== 0) return false;
     let at = eip;
     let address16 = false;
     for (; at - eip < 12; at++) {
-        const prefix = cpu.mem8[at];
+        const prefix = mem[at];
         if (prefix === 0x67) address16 = true;
         else if (prefix !== 0x26 && prefix !== 0x2e && prefix !== 0x36 && prefix !== 0x3e && prefix !== 0x64 && prefix !== 0x65) break;
     }
-    if (cpu.mem8[at] !== 0x0f || at + 3 > cpu.mem8.length) return false;
-    const op = cpu.mem8[at + 1];
-    const modrm = cpu.mem8[at + 2];
+    if (mem[at] !== 0x0f || at + 3 > mem.length) return false;
+    const op = mem[at + 1];
+    const modrm = mem[at + 2];
     const mode = modrm >>> 6;
     const reg = (modrm >>> 3) & 7;
     const rm = modrm & 7;
@@ -87,11 +87,11 @@ function emulatePagingControl(cpu: ProtectedCpu, eip: number): boolean {
         // A full flush is valid for INVLPG. Decode the address operand's
         // length so execution can continue at the next instruction.
         let base = rm;
-        if (!address16 && rm === 4) base = cpu.mem8[next++] & 7;
+        if (!address16 && rm === 4) base = mem[next++] & 7;
         if (mode === 0 && base === (address16 ? 6 : 5)) next += address16 ? 2 : 4;
         if (mode === 1) next += 1;
         if (mode === 2) next += address16 ? 2 : 4;
-        if (next > cpu.mem8.length || next - eip > 15) return false;
+        if (next > mem.length || next - eip > 15) return false;
         cpu.invalidatePaging?.();
     } else return false;
 
@@ -101,11 +101,12 @@ function emulatePagingControl(cpu: ProtectedCpu, eip: number): boolean {
 
 /** The shared BottleShip boot image uses 32-bit ring-0 interrupt gates and flat segments. */
 export function emulateProtectedInstruction(cpu: ProtectedCpu, view: DataView, eip: number): boolean {
-    const opcode = cpu.mem8[eip];
-    if (emulatePagingControl(cpu, eip)) return true;
+    const mem = cpu.mem8;
+    const opcode = mem[eip];
+    if (emulatePagingControl(cpu, mem, eip)) return true;
     const esp = cpu.reg32[4] >>> 0;
     if (opcode === 0xcf) {
-        if (esp + 12 > cpu.mem8.length || esp < 0x1000) return false;
+        if (esp + 12 > mem.length || esp < 0x1000) return false;
         const next = view.getUint32(esp, true);
         const selector = view.getUint16(esp + 4, true);
         const descriptor = readDescriptor(cpu, view, selector);
@@ -133,7 +134,7 @@ export function emulateProtectedInstruction(cpu: ProtectedCpu, view: DataView, e
         case 0x17: segment = 2; break; // pop ss
         case 0x1f: segment = 3; break; // pop ds
         case 0x0f: {
-            const second = cpu.mem8[eip + 1];
+            const second = mem[eip + 1];
             if (second !== 0xa1 && second !== 0xa9) return false;
             segment = second === 0xa1 ? 4 : 5;
             length = 2;
@@ -141,7 +142,7 @@ export function emulateProtectedInstruction(cpu: ProtectedCpu, view: DataView, e
         }
         default: return false;
     }
-    if (esp + 4 > cpu.mem8.length || esp < 0x1000) return false;
+    if (esp + 4 > mem.length || esp < 0x1000) return false;
     if (!updateSegment(cpu, view, segment, view.getUint16(esp, true))) return false;
     cpu.reg32[4] = esp + 4;
     cpu.instruction_pointer[0] = eip + length;
@@ -285,10 +286,11 @@ interface Interrupt {
 }
 
 function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, eip: number, info: number, present: boolean): Interrupt | undefined {
+    const mem = cpu.mem8;
     switch (code) {
         case faults.INTEGER_DIVIDE_BY_ZERO: return { vector: 0, resume: eip };
         case faults.SINGLE_STEP: return { vector: 1, resume: eip };
-        case faults.BREAKPOINT: return { vector: 3, resume: eip + (cpu.mem8[eip] === 0xcd ? 2 : 1) };
+        case faults.BREAKPOINT: return { vector: 3, resume: eip + (mem[eip] === 0xcd ? 2 : 1) };
         case faults.INTEGER_OVERFLOW: return { vector: 4, resume: eip + 1 };
         case faults.ARRAY_BOUNDS_EXCEEDED: return { vector: 5, resume: eip };
         // An instruction the compiler cannot translate is one this CPU does not implement.
@@ -298,8 +300,8 @@ function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, e
         case faults.PRIVILEGED_INSTRUCTION:
             return { vector: 13, resume: eip, error: info & 0xffff };
         case faults.SOFTWARE_INTERRUPT:
-            if (cpu.mem8[eip] !== 0xcd || eip + 2 > cpu.mem8.length) return undefined;
-            return { vector: cpu.mem8[eip + 1], resume: eip + 2 };
+            if (mem[eip] !== 0xcd || eip + 2 > mem.length) return undefined;
+            return { vector: mem[eip + 1], resume: eip + 2 };
         case faults.ACCESS_VIOLATION:
         case faults.ACCESS_VIOLATION_WRITE:
         case faults.ACCESS_VIOLATION_EXECUTE:
@@ -314,11 +316,12 @@ function decodeFault(cpu: ProtectedCpu, faults: WwtAbi["fault"], code: number, e
 }
 
 export function deliverProtectedFault(cpu: ProtectedCpu, view: DataView, faults: WwtAbi["fault"], code: number, eip: number, info: number, present: boolean): boolean {
+    const mem = cpu.mem8;
     const interrupt = decodeFault(cpu, faults, code, eip, info, present);
     if (!interrupt) return false;
     const offset = interrupt.vector * 8;
     const gate = (cpu.idtr_offset[0] >>> 0) + offset;
-    if (!cpu.idtr_offset[0] || offset + 7 > cpu.idtr_size[0] || gate + 8 > cpu.mem8.length) return false;
+    if (!cpu.idtr_offset[0] || offset + 7 > cpu.idtr_size[0] || gate + 8 > mem.length) return false;
     const access = view.getUint8(gate + 5);
     if ((access & 0x8f) !== 0x8e && (access & 0x8f) !== 0x8f) return false;
     const selector = view.getUint16(gate + 2, true);
@@ -326,7 +329,7 @@ export function deliverProtectedFault(cpu: ProtectedCpu, view: DataView, faults:
     const target = (view.getUint16(gate, true) | (view.getUint16(gate + 6, true) << 16)) >>> 0;
     const stack = cpu.reg32[4] >>> 0;
     const nextStack = stack - (interrupt.error === undefined ? 12 : 16);
-    if (target === 0 || target >= cpu.mem8.length || nextStack < 0x1000 || stack > cpu.mem8.length) return false;
+    if (target === 0 || target >= mem.length || nextStack < 0x1000 || stack > mem.length) return false;
     const oldSelector = cpu.sreg[1];
     if (!updateSegment(cpu, view, 1, selector)) return false;
     view.setUint32(stack - 4, cpu.flags[0], true);
