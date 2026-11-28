@@ -207,10 +207,17 @@ export class SplitEncoder {
     }
 }
 
+// @transient(stateless decoder shared by every record)
+const textDecoder = new TextDecoder();
+/** Short ASCII strings by an FNV-1a hash of their bytes: property names and the few string
+ *  arguments repeat on every record, and TextDecoder allocates per call. A hit is checked
+ *  byte for byte, so a hash collision only costs a decode.
+ *  @transient(decode cache: content-addressed, any worker may fill it) */
+const decodedStrings = new Map<number, string>();
+
 export class SplitDecoder {
     private dv: DataView;
     private pos: number;
-    private readonly text = new TextDecoder();
 
     constructor(private readonly u8: Uint8Array, start: number, private readonly end: number,
         private readonly refs: SplitRefTable) {
@@ -237,7 +244,8 @@ export class SplitDecoder {
             case T_FLOAT: { const v = this.dv.getFloat64(this.pos, true); this.pos += 8; return v; }
             case T_STRING: {
                 const n = this.u32();
-                const s = this.text.decode(this.u8.subarray(this.pos, this.pos + n));
+                const s = n <= STRING_CACHE_MAX_LENGTH ? this.shortString(this.pos, n)
+                    : textDecoder.decode(this.u8.subarray(this.pos, this.pos + n));
                 this.pos += n;
                 return s;
             }
@@ -271,5 +279,21 @@ export class SplitDecoder {
             }
             default: throw new Error(`split codec: bad tag ${t} at ${this.pos - 1}`);
         }
+    }
+
+    private shortString(at: number, n: number): string {
+        const u8 = this.u8;
+        let h = 0x811c9dc5 ^ n;
+        for (let i = 0; i < n; i++) h = Math.imul(h ^ u8[at + i]!, 16777619);
+        const hit = decodedStrings.get(h);
+        if (hit !== undefined && hit.length === n) {
+            let same = true;
+            for (let i = 0; i < n; i++) if (hit.charCodeAt(i) !== u8[at + i]) { same = false; break; }
+            if (same) return hit;
+        }
+        const s = textDecoder.decode(u8.subarray(at, at + n));
+        // ASCII only: its UTF-16 code units are its bytes, which the hit check relies on.
+        if (s.length === n && decodedStrings.size < STRING_CACHE_MAX_ENTRIES) decodedStrings.set(h, s);
+        return s;
     }
 }
