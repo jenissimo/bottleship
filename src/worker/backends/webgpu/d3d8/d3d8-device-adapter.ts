@@ -1975,13 +1975,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** The CPU copy is current: serve `into` from it without touching the GPU. */
     private landFromGuestCopy(surface: RenderSurface, region: TextureRegion, into: SurfaceReadbackTarget): boolean {
-        const process = System.getInstance().process;
-        if (!process) return false;
         const bpp = Math.max(1, surface.format.bpp >> 3);
         const pitch = Math.max(surface.pitch, surface.width * bpp);
         const pixels = region.width * region.height;
         if (this.readbackRgba.length < pixels * 4) this.readbackRgba = new Uint8Array(pixels * 4);
-        const rgba = convertSurfaceToRGBA(process.getCurrentMemory(), surface.surfacePtr + region.y * pitch + region.x * bpp,
+        const rgba = convertSurfaceToRGBA(this.getMemoryView(), surface.surfacePtr + region.y * pitch + region.x * bpp,
             region.width, region.height, pitch, surface.format, this.readbackRgba);
         if (rgba !== this.readbackRgba) this.readbackRgba.set(rgba.subarray(0, pixels * 4));
         if (into.opaque) for (let i = 3; i < pixels * 4; i += 4) this.readbackRgba[i] = 0xff;
@@ -1991,10 +1989,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private landRgba(
         width: number, height: number, target: SurfaceReadbackTarget, staleOf: RenderSurface | null, staleToken: number,
     ): boolean {
-        const process = System.getInstance().process;
-        if (!process) return false;
         // Derived here: this runs after the readback's await, where WASM growth detaches a view.
-        const mem = process.getCurrentMemory();
+        // This device's bytes: guest memory, or a render twin's arena.
+        const mem = this.getMemoryView();
         const bpp = Math.max(1, target.format.bpp >> 3);
         const rowBytes = width * bpp;
         const span = (height - 1) * target.pitch + rowBytes;
