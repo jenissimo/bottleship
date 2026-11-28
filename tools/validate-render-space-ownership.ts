@@ -91,6 +91,8 @@ const ALLOWED = new Set<string>([
     // DDraw: the no-WebGPU present. That 2D drawImage IS the present pass, and it owes the
     // same host-sized stretch the GPU one does — the scratch it copies from is guest-sized.
     "src/worker/modules/ddraw/presenter.ts#drawFrame",
+    // Glide: internal scale for an offscreen submission without a swap-chain image.
+    "src/worker/backends/webgpu/glide/glide-backend-executor.ts#resolveOffscreenScale",
     // OpenGL: drawable sizing + the two present routes.
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#getDrawableSize",
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#executeFrame",

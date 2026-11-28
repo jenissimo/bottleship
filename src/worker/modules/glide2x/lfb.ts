@@ -2,7 +2,7 @@ import { leaseRegistry } from "../../core/memory/lease-registry";
 import { isSafeSurfaceAddress, isValidAddress, overlapsThunkCode } from "../../core/memory/address-guard";
 import { MemoryAccessType, reportMemoryFault } from "../../core/memory/memory-fault";
 import { Mem } from "../../core/memory/mem-accessor";
-import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { ThunkImplementation, ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import {
     bytesPerPixelForLfbWriteMode,
@@ -39,6 +39,30 @@ import { GlideContext, GlideLfbSurfaceState } from "./context";
 import { GrLfbInfoView } from "./structs";
 
 const lfbInfoView = new GrLfbInfoView();
+
+function exactBackBufferRead(surface: GlideLfbSurfaceState): boolean {
+    return surface.buffer === GR_BUFFER_BACKBUFFER &&
+        (globalThis as { __glideBackBufferReadback?: boolean }).__glideBackBufferReadback === true;
+}
+
+async function readBackBufferForGuest(
+    context: GlideContext,
+    surface: GlideLfbSurfaceState,
+    complete: () => number,
+): Promise<ThunkResult> {
+    const frame = context.frameSnapshot.frameId;
+    const pixels = await context.presenter?.readBackBuffer().catch(() => null);
+    if (!pixels) return { value: FXFALSE };
+    return {
+        value: FXFALSE,
+        resumeOnOwner: () => {
+            if (!context.winOpen || frame !== context.frameSnapshot.frameId ||
+                context.lfbSurfaces.get(surface.buffer) !== surface || context.activeLfbLock) return FXFALSE;
+            syncSurfaceFromRenderedFrame(context, surface, true, pixels);
+            return complete();
+        },
+    };
+}
 
 function shouldLogEntry(context: GlideContext): boolean {
     const fid = context.frameSnapshot.frameId;
@@ -425,12 +449,13 @@ export function syncSurfaceFromRenderedFrame(
     // Only a GUEST read may set lfbReadThisFrame: it feeds the composite-order
     // decision, so a debug dump that set it would change the frame it is inspecting.
     fromGuestRead = true,
+    backBuffer?: { rgba: Uint8Array; width: number; height: number },
 ): void {
     const executor = context.executor;
     if (!executor) return;
     if (fromGuestRead) context.lfbReadThisFrame = true;
     // Once per frame: a second sync would overwrite what the guest wrote after the first.
-    if (context.lfbSyncedFrame === context.frameSnapshot.frameId) return;
+    if (!backBuffer && context.lfbSyncedFrame === context.frameSnapshot.frameId) return;
     context.lfbSyncedFrame = context.frameSnapshot.frameId;
     // We are about to rewrite the surface behind the presenter's back; its cached
     // RGBA conversion is keyed on "the guest did not write since the last present"
@@ -438,7 +463,7 @@ export function syncSurfaceFromRenderedFrame(
     context.lfbRgbaSource = 0;
     context.lfbContentVersion++;
     executor.enableFramebufferMirror();
-    const rendered = executor.getFramebufferMirror();
+    const rendered = backBuffer ?? executor.getFramebufferMirror();
     if (!rendered) return;
     // The mirror is at the internal render scale; the guest reads its own logical pixels.
     const mirror = resolveMirrorToLogical(rendered.rgba, rendered.width, rendered.height,
@@ -525,55 +550,63 @@ export function createLfbExports(context: GlideContext): Record<string, ThunkImp
             const surface = ensureSurfaceForBuffer(context, targetBuffer, writeMode);
             if (!surface) return FXFALSE;
 
-            const owner = `glide2x_lfb_${targetBuffer}`;
-            const leaseId = leaseRegistry.createLease(
-                surface.dataPtr,
-                surface.byteSize,
-                owner,
-                writeAccess ? "rw" : "r",
-                {
+            const completeLock = () => {
+                if (context.activeLfbLock) return FXFALSE;
+                const owner = `glide2x_lfb_${targetBuffer}`;
+                const leaseId = leaseRegistry.createLease(
+                    surface.dataPtr,
+                    surface.byteSize,
+                    owner,
+                    writeAccess ? "rw" : "r",
+                    {
+                        pitch: surface.pitch,
+                        tag: `grLfbLock(${targetBuffer})`,
+                    },
+                );
+                if (!leaseId) {
+                    setLfbError(context, 0x4011, "grLfbLock failed: lease conflict");
+                    return FXFALSE;
+                }
+
+                // A read lock obviously needs the frame. A WRITE lock does too once the
+                // guest has read the frame this frame: it is writing back a post-process,
+                // and the pixels it does not touch must still be the frame, not the
+                // backdrop the guest last wrote.
+                if (!useExactBackBuffer && (!writeAccess || context.lfbReadThisFrame)) {
+                    syncSurfaceFromRenderedFrame(context, surface);
+                }
+
+                surface.activeLeaseId = leaseId;
+                context.activeLfbLock = {
+                    type: lockType,
+                    buffer: targetBuffer,
+                    leaseId,
+                    infoPtr,
+                    writeMode,
+                    origin,
+                    dataPtr: surface.dataPtr,
+                    byteSize: surface.byteSize,
                     pitch: surface.pitch,
-                    tag: `grLfbLock(${targetBuffer})`,
-                },
-            );
-            if (!leaseId) {
-                setLfbError(context, 0x4011, "grLfbLock failed: lease conflict");
-                return FXFALSE;
-            }
+                    writeAccess,
+                };
+                lfbInfoView.setPtr(infoPtr).write(
+                    GR_LFBINFO_SIZE,
+                    surface.dataPtr,
+                    surface.pitch,
+                    surface.writeMode,
+                    origin,
+                );
 
-            // A read lock obviously needs the frame. A WRITE lock does too once the
-            // guest has read the frame this frame: it is writing back a post-process,
-            // and the pixels it does not touch must still be the frame, not the
-            // backdrop the guest last wrote.
-            if (!writeAccess || context.lfbReadThisFrame) {
-                syncSurfaceFromRenderedFrame(context, surface);
-            }
-
-            surface.activeLeaseId = leaseId;
-            context.activeLfbLock = {
-                type: lockType,
-                buffer: targetBuffer,
-                leaseId,
-                infoPtr,
-                writeMode,
-                origin,
-                dataPtr: surface.dataPtr,
-                byteSize: surface.byteSize,
-                pitch: surface.pitch,
-                writeAccess,
+                context.frameSnapshot.lfbLocks++;
+                if (!writeAccess) context.frameSnapshot.lfbReadLocks++;
+                context.diagnostics.push("lfb_lock", `buf=${targetBuffer} lease=${leaseId} mode=${writeMode}`);
+                return FXTRUE;
             };
-            lfbInfoView.setPtr(infoPtr).write(
-                GR_LFBINFO_SIZE,
-                surface.dataPtr,
-                surface.pitch,
-                surface.writeMode,
-                origin,
-            );
-
-            context.frameSnapshot.lfbLocks++;
-            if (!writeAccess) context.frameSnapshot.lfbReadLocks++;
-            context.diagnostics.push("lfb_lock", `buf=${targetBuffer} lease=${leaseId} mode=${writeMode}`);
-            return FXTRUE;
+            const useExactBackBuffer = !writeAccess && exactBackBufferRead(surface);
+            if (useExactBackBuffer) {
+                return readBackBufferForGuest(context, surface, completeLock);
+            }
+            return completeLock();
         },
 
         // LFB write configuration. grLfbWriteRegion carries its source format explicitly;
@@ -656,37 +689,40 @@ export function createLfbExports(context: GlideContext): Record<string, ThunkImp
             if (!dstPtr || width <= 0 || height <= 0) return FXFALSE;
             const surface = context.lfbSurfaces.get(buffer) ?? context.lfbSurfaces.get(context.renderBuffer);
             if (!surface) return FXFALSE;
-            // Same contract as a read lock: this reads the frame buffer, not our copy of
-            // what the guest last wrote into it.
+            const completeRead = () => {
+                const rowBytes = width * surface.bytesPerPixel;
+                const effectiveDstStride = dstStride > 0 ? dstStride : rowBytes;
+                // Destination span: (height-1) full strides + one row of pixels.
+                const total = effectiveDstStride * Math.max(0, height - 1) + rowBytes;
+                if (!isValidAddress(dstPtr, total, "rw")) {
+                    setLfbError(context, 0x4013, "grLfbReadRegion invalid destination pointer");
+                    return FXFALSE;
+                }
+                if (overlapsThunkCode(dstPtr, total)) {
+                    raiseFault(
+                        context,
+                        dstPtr,
+                        total,
+                        "rw",
+                        "write",
+                        "glide2x.grLfbReadRegion",
+                        "Destination overlaps THUNK_CODE",
+                    );
+                    return FXFALSE;
+                }
+
+                const ok = copyRegionToGuest(surface, srcX, srcY, width, height, dstPtr, effectiveDstStride);
+                if (ok) {
+                    context.frameSnapshot.lfbReads++;
+                    context.diagnostics.push("lfb_read", `buf=${buffer} ${width}x${height}`);
+                }
+                return ok ? FXTRUE : FXFALSE;
+            };
+            if (exactBackBufferRead(surface)) {
+                return readBackBufferForGuest(context, surface, completeRead);
+            }
             syncSurfaceFromRenderedFrame(context, surface);
-
-            const rowBytes = width * surface.bytesPerPixel;
-            const effectiveDstStride = dstStride > 0 ? dstStride : rowBytes;
-            // Destination span: (height-1) full strides + one row of pixels.
-            const total = effectiveDstStride * Math.max(0, height - 1) + rowBytes;
-            if (!isValidAddress(dstPtr, total, "rw")) {
-                setLfbError(context, 0x4013, "grLfbReadRegion invalid destination pointer");
-                return FXFALSE;
-            }
-            if (overlapsThunkCode(dstPtr, total)) {
-                raiseFault(
-                    context,
-                    dstPtr,
-                    total,
-                    "rw",
-                    "write",
-                    "glide2x.grLfbReadRegion",
-                    "Destination overlaps THUNK_CODE",
-                );
-                return FXFALSE;
-            }
-
-            const ok = copyRegionToGuest(surface, srcX, srcY, width, height, dstPtr, effectiveDstStride);
-            if (ok) {
-                context.frameSnapshot.lfbReads++;
-                context.diagnostics.push("lfb_read", `buf=${buffer} ${width}x${height}`);
-            }
-            return ok ? FXTRUE : FXFALSE;
+            return completeRead();
         },
 
         "_grLfbWriteRegion@32": (_ctx, _mem, args) => {

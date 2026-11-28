@@ -95,6 +95,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
     private depthTexture: GPUTexture | null = null;
     private depthView: GPUTextureView | null = null;
     private offscreenSize: { width: number; height: number } | null = null;
+    private pendingPresentation = false;
     /**
      * Internal render scale — what nGlide's "screen resolution" setting is. A Glide
      * title always asks grSstWinOpen for its own mode (Carmageddon 2: 640x480) and
@@ -312,24 +313,31 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.bindGroupCache.clear();
     }
 
-    executeFrame(input: GlideFrameInput): void {
+    hasPendingPresentation(): boolean {
+        return this.pendingPresentation;
+    }
+
+    private resolveOffscreenScale(input: GlideFrameInput, presentTexture: GPUTexture | null): number {
+        const presentExtent = presentTexture ?? this.backend.getCanvasSize();
+        return resolveInternalScaleFactor(
+            EmulatorConfig.getInstance().quality.internalScale,
+            input.width, input.height, presentExtent.width, presentExtent.height,
+        );
+    }
+
+    executeFrame(input: GlideFrameInput, present = true): boolean {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
 
-        if (!device || !queue || !context) return;
-        if (input.width <= 0 || input.height <= 0) return;
+        if (!device || !queue || !context) return false;
+        if (input.width <= 0 || input.height <= 0) return false;
 
-        // Fetched once and reused for both sizing (below) and the present blit (end of this
-        // method) — getCurrentTexture() is meant to be called at most once per frame.
-        const currentTexture = context.getCurrentTexture();
-        const canvasW = currentTexture.width;
-        const canvasH = currentTexture.height;
-
-        this.renderScale = resolveInternalScaleFactor(
-            EmulatorConfig.getInstance().quality.internalScale,
-            input.width, input.height, canvasW, canvasH,
-        );
+        // An LFB read must render to the offscreen buffer without acquiring a swap image.
+        const currentTexture = present ? context.getCurrentTexture() : null;
+        if (!this.pendingPresentation) {
+            this.renderScale = this.resolveOffscreenScale(input, currentTexture);
+        }
         const scale = this.renderScale;
         // Rounded to integers: WebGPU texture/scissor extents are integer coordinates, and
         // "auto" (see resolveInternalScaleFactor) is a continuous best-fit, not a power of 2.
@@ -339,7 +347,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.ensureGlobals(device);
 
         if (!this.offscreenTexture || !this.offscreenView || !this.depthView || !this.uniformBuffer) {
-            return;
+            return false;
         }
 
         const encoder = device.createCommandEncoder();
@@ -349,7 +357,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         let clearColor = unpackColorU32(input.clearColor);
         let clearDepth = normalizeDepth(input.clearDepth);
         let shouldClearColor = !this.hasRenderedFrame && !hasLfbPixels;
-        let shouldClearDepth = true;
+        let shouldClearDepth = !this.pendingPresentation;
 
         const lfbOverFrame = !!input.lfbPixels && !!input.lfbAfterDraws;
 
@@ -531,60 +539,77 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
             this.copyLfbOverFrame(device, queue, encoder, input.lfbPixels, input.width, input.height, scale, targetW, targetH);
         }
 
-        // currentTexture was fetched once at the top of this method (see there for why).
-        const targetView = currentTexture.createView();
-        // No explicit viewport: leaving it undefined makes WebGPU use the render target's
-        // own full extent (the canvas), matching the canonical present call every other
-        // backend uses (ddraw/presenter.ts) instead of clipping to the GUEST's logical size.
-        // `present:{srcW,srcH,outW,outH}` is what lets PostFxChain's aspectMode/integerScale
-        // (and FXAA texel sizing) do real work here — offscreen (targetW x targetH, which
-        // may now be supersampled) fit into the canvas (canvasW x canvasH), rather than
-        // src===out always making that scaling math a no-op.
-        this.backend.drawTexture(
-            this.offscreenView,
-            targetView,
-            encoder,
-            true,
-            undefined,
-            undefined,
-            { r: 0, g: 0, b: 0, a: 1 },
-            undefined,
-            { srcW: targetW, srcH: targetH, outW: canvasW, outH: canvasH, toCanvas: true },
-        );
+        if (currentTexture) {
+            const canvasW = currentTexture.width;
+            const canvasH = currentTexture.height;
+            // currentTexture was fetched once at the top of this method (see there for why).
+            const targetView = currentTexture.createView();
+            // No explicit viewport: leaving it undefined makes WebGPU use the render target's
+            // own full extent (the canvas), matching the canonical present call every other
+            // backend uses (ddraw/presenter.ts) instead of clipping to the GUEST's logical size.
+            // `present:{srcW,srcH,outW,outH}` is what lets PostFxChain's aspectMode/integerScale
+            // (and FXAA texel sizing) do real work here — offscreen (targetW x targetH, which
+            // may now be supersampled) fit into the canvas (canvasW x canvasH), rather than
+            // src===out always making that scaling math a no-op.
+            this.backend.drawTexture(
+                this.offscreenView,
+                targetView,
+                encoder,
+                true,
+                undefined,
+                undefined,
+                { r: 0, g: 0, b: 0, a: 1 },
+                undefined,
+                { srcW: targetW, srcH: targetH, outW: canvasW, outH: canvasH, toCanvas: true },
+            );
 
-        if (input.videoOverlayCanvas) {
-            this.backend.blit(input.videoOverlayCanvas, targetView, encoder);
-        }
-
-        // GDI overlay per the shared plan (input.gdiOverlayRects): undefined = whole overlay
-        // (windowed); [] = nothing (game owns screen, no live dialog); [rects] = only live
-        // modal dialog rects composited over the Glide frame.
-        if (input.gdiOverlayCanvas) {
-            const rects = input.gdiOverlayRects;
-            if (rects === undefined) {
-                this.backend.blit(input.gdiOverlayCanvas, targetView, encoder);
-            } else if (rects.length) {
-                this.backend.blitRects(input.gdiOverlayCanvas, targetView, encoder, rects);
+            if (input.videoOverlayCanvas) {
+                this.backend.blit(input.videoOverlayCanvas, targetView, encoder);
             }
-        }
 
-        // Stats overlay
-        if (statsOverlay.isEnabled()) {
-            const statsCanvas = statsOverlay.getCanvas();
-            if (statsCanvas) {
-                if (statsOverlay.isDirty()) {
-                    this.backend.updateStatsTexture(statsCanvas);
-                    statsOverlay.clearDirty();
+            // GDI overlay per the shared plan (input.gdiOverlayRects): undefined = whole overlay
+            // (windowed); [] = nothing (game owns screen, no live dialog); [rects] = only live
+            // modal dialog rects composited over the Glide frame.
+            if (input.gdiOverlayCanvas) {
+                const rects = input.gdiOverlayRects;
+                if (rects === undefined) {
+                    this.backend.blit(input.gdiOverlayCanvas, targetView, encoder);
+                } else if (rects.length) {
+                    this.backend.blitRects(input.gdiOverlayCanvas, targetView, encoder, rects);
                 }
-                this.backend.renderStatsOverlay(targetView, encoder);
             }
+
+            // Stats overlay
+            if (statsOverlay.isEnabled()) {
+                const statsCanvas = statsOverlay.getCanvas();
+                if (statsCanvas) {
+                    if (statsOverlay.isDirty()) {
+                        this.backend.updateStatsTexture(statsCanvas);
+                        statsOverlay.clearDirty();
+                    }
+                    this.backend.renderStatsOverlay(targetView, encoder);
+                }
+            }
+
         }
-
         queue.submit([encoder.finish()]);
-        this.captureFramebufferMirror(device);
-
-        this.metrics.frames++;
+        this.pendingPresentation = !present;
+        if (present) {
+            this.captureFramebufferMirror(device);
+            this.metrics.frames++;
+        }
         this.hasRenderedFrame = true;
+        return true;
+    }
+
+    async readBackFramebuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        const device = this.backend.getDevice(), queue = this.backend.getQueue();
+        const texture = this.offscreenTexture;
+        const size = this.offscreenSize;
+        if (!device || !queue || !texture || !size || !this.hasRenderedFrame) return null;
+        const { width, height } = size;
+        const rgba = await readGpuTextureRgba(device, queue, texture, width, height);
+        return texture === this.offscreenTexture ? { rgba, width, height } : null;
     }
 
     /**
@@ -872,6 +897,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.uniformStride = 0;
 
         this.offscreenSize = null;
+        this.pendingPresentation = false;
         this.pipelineFactory?.clear();
         this.pipelineFactory = null;
         this.bindGroupCache.clear();
@@ -901,6 +927,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         this.depthView = this.depthTexture.createView();
 
         this.offscreenSize = { width, height };
+        this.pendingPresentation = false;
         // The new offscreen holds none of the staged LFB image.
         this.lfbUploadedVersion = -1;
     }
