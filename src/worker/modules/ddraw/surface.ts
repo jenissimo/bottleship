@@ -2406,7 +2406,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                         otherState.rgbaScratchVersion = undefined;
                                         // version was ASSIGNED from a sibling, so it can land on a
                                         // number this surface already read back — drop the memo.
-                                        invalidateCpuSyncedVersion(otherState);
+                                        invalidateCpuSyncedVersion(otherState, state);
                                     }
                                     if (gpuTex && otherState.gpuTexture !== gpuTex) {
                                         otherState.gpuTexture = gpuTex;
@@ -2477,7 +2477,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                             otherState.gpuDirty = true; // CPU writes, mark GPU as stale
                                             otherState.version = state.version;
                                             otherState.surfaceEverWritten = true;
-                                            invalidateCpuSyncedVersion(otherState);
+                                            invalidateCpuSyncedVersion(otherState, state);
                                         }
                                         // BitmapTextureSurface doesn't need authority updates (immutable)
                                     }

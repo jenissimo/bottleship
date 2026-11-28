@@ -268,10 +268,13 @@ export const markCpuSyncedFromGpu = (
 /** Drop the readback memo. Required wherever `version` is assigned rather than
  *  incremented (flip rotation, sibling propagation across surfaces sharing one
  *  surfacePtr): such an assignment can move `version` backwards onto a value this
- *  surface already recorded, which would otherwise memoise a stale readback. */
-export const invalidateCpuSyncedVersion = (state: DirectDrawSurfaceState): void => {
+ *  surface already recorded, which would otherwise memoise a stale readback.
+ *  `source` is the sibling whose state was propagated: both name the same pixels, so the
+ *  GPU-write ledger takes its record. */
+export const invalidateCpuSyncedVersion = (state: DirectDrawSurfaceState, source?: DirectDrawSurfaceState): void => {
     if (isBitmapTexture(state)) return;
     state.cpuSyncedVersion = undefined;
+    if (source) ddrawGpuWrites.copy(source, state);
 };
 
 /** GPU→CPU readback accounting. `roundTrips` is the honest cost metric (one
@@ -327,6 +330,26 @@ export const readbackCounters = {
 };
 
 registerSurfaceTeardownHook(releaseReadbackStaging);
+
+/** needsCPUSync decisions by the rule that made them, and how many of each the
+ *  ddrawGpuWrites ledger would answer the other way: the data that lets the ledger replace
+ *  the version authority, once every `*Disagree` stays 0 over a wide census. */
+export const ledgerCensus = {
+    /** cpuSyncedVersion === version: already read back, no. */
+    memoHit: 0,
+    memoHitDisagree: 0,
+    /** gpuWrittenVersion === version: the GPU holds the newest pixels, yes. */
+    gpuLatest: 0,
+    gpuLatestDisagree: 0,
+    /** Otherwise: guest memory is current, no. */
+    cpuLatest: 0,
+    cpuLatestDisagree: 0,
+    reset(): void {
+        this.memoHit = this.memoHitDisagree = 0;
+        this.gpuLatest = this.gpuLatestDisagree = 0;
+        this.cpuLatest = this.cpuLatestDisagree = 0;
+    },
+};
 
 /** Last version each surface was actually read back at, for the redundancy assertion.
  *  Separate from `cpuSyncedVersion` on purpose: this one is never cleared by the
@@ -529,8 +552,13 @@ export interface SyncToGPUOptions {
     encoder?: GPUCommandEncoder;
 }
 
-function checkLedger(state: DirectDrawSurfaceState, needed: boolean): void {
-    if (ddrawGpuWrites.needsReadback(state) !== needed) readbackCounters.ledgerDisagreements++;
+function checkLedger(state: DirectDrawSurfaceState, kind: "memoHit" | "gpuLatest" | "cpuLatest"): void {
+    ledgerCensus[kind]++;
+    if (ddrawGpuWrites.needsReadback(state) === (kind === "gpuLatest")) return;
+    if (kind === "memoHit") ledgerCensus.memoHitDisagree++;
+    else if (kind === "gpuLatest") ledgerCensus.gpuLatestDisagree++;
+    else ledgerCensus.cpuLatestDisagree++;
+    readbackCounters.ledgerDisagreements++;
 }
 
 /** No lease was taken: the bytes are not guest memory, so the guest cannot hold one. */
@@ -630,16 +658,16 @@ export class SurfaceSyncManager {
             const noMemo = !!(globalThis as { __noReadbackMemo?: boolean }).__noReadbackMemo;
             if (state.cpuSyncedVersion === state.version && !noMemo) {
                 readbackCounters.memoHits++;
-                checkLedger(state, false);
+                checkLedger(state, "memoHit");
                 return { needed: false, reason: `already synced at version ${state.version}` };
             }
-            if (!noMemo) checkLedger(state, true);
+            if (!noMemo) checkLedger(state, "gpuLatest");
             const modeInfo = isRenderSurface(state) ? state.mode : "bitmap";
             return { needed: true, reason: `GPU has latest data (mode=${modeInfo}, gpuWrittenVersion=version)` };
         }
 
         // CPU has latest data - no readback needed
-        checkLedger(state, false);
+        checkLedger(state, "cpuLatest");
         return { needed: false, reason: "CPU has latest data" };
     }
 
