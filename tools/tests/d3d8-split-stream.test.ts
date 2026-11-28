@@ -45,6 +45,8 @@ function dispatcher() {
         },
         executeWbufQueue: () => {
             const batch = queue.splice(0);
+            const bytes = batch.reduce((n, rec) => n + rec.length, 0);
+            if (client!.ship?.(new Uint8Array(bytes), bytes)) return;
             client!.replayBegin();
             try {
                 for (const rec of batch) handler!(rec, new Uint32Array(rec.buffer), 0);
@@ -198,5 +200,27 @@ test("a buffer the front retires inside another call is retired on the twin too"
     } finally {
         resourceToDevice.delete(vb);
         forgetComObject(vb);
+    }
+});
+test("__splitDropReplay: the front records and answers as before, nothing replays", () => {
+    const flags = globalThis as { __splitDropReplay?: boolean };
+    flags.__splitDropReplay = true;
+    try {
+        const front = new D3D8DeviceAdapter(splitFrontExecutor(), 32, 32, undefined, "front");
+        const twin = new D3D8DeviceAdapter(twinExecutor() as never, 32, 32, undefined, "render");
+        twin.useTwinArena(new D3D8TwinArena());
+        attachD3D8Split(front, twin, dispatcher() as never);
+        front.setRenderState(27, 1);
+        front.setFVF(FVF_XYZ_DIFFUSE);
+        expect(front.drawPrimitive(4, 0, 1) >>> 0).toBe(0x8876086c);
+        expect(front.present()).toBe(0);
+        const stats = splitStats()!;
+        expect(stats.recorded).toBeGreaterThan(0);
+        expect(stats.replayed).toBe(0);
+        expect(stats.droppedBytes).toBeGreaterThan(0);
+        expect(front.getRenderState(27)).toBe(1);
+        expect(twin.getRenderState(27)).toBe(0);
+    } finally {
+        delete flags.__splitDropReplay;
     }
 });

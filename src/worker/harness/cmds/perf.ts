@@ -1161,9 +1161,11 @@ export function registerPerfCommands(svc: HarnessService): void {
         const { devices } = await import("../../modules/d3d8/shared-state");
         stream.splitFlush();
         const audit = opts.audit ? split.d3d8SplitAudit(devices.values()) : undefined;
+        const dispatcher = proc()?.dispatcher as { getWbufDeferStats?: (reset?: boolean) => Record<string, unknown> } | undefined;
         return {
             wanted: split.d3d8SplitWanted(),
             stream: stream.splitStats(!!opts.reset),
+            queue: dispatcher?.getWbufDeferStats?.(!!opts.reset) ?? null,
             audit,
             replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),
             devices: [...devices.values()].map((front) => ({

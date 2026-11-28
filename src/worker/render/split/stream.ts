@@ -32,6 +32,8 @@ function lastViewBytes(args: Args): number {
 export interface SplitRecordStats {
     recorded: number;
     recordedBytes: number;
+    /** Queue bytes `__splitDropReplay` discarded instead of replaying. */
+    droppedBytes: number;
     fences: number;
     unsupported: Record<string, number>;
     encodeErrors: Record<string, number>;
@@ -61,7 +63,7 @@ class SplitStream {
     /** Batches shipped to the render worker. */
     private shipSerial = 0;
     readonly stats: SplitRecordStats = {
-        recorded: 0, recordedBytes: 0, fences: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
+        recorded: 0, recordedBytes: 0, droppedBytes: 0, fences: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
     };
 
     constructor(private readonly dispatcher: SplitDispatcher, private readonly remote: SplitRemote | null) {
@@ -80,13 +82,18 @@ class SplitStream {
                 for (let i = this.profiles.length - 1; i >= 0; i--) this.profiles[i]!.replayEnd?.();
                 this.replaying--;
             },
-            ship: remote
-                ? (queue: Uint8Array, end: number) => {
+            ship: (queue: Uint8Array, end: number) => {
+                if (remote) {
                     remote.ship(queue, end, this.queueId, this.methodNames);
                     this.shipSerial++;
                     return true;
                 }
-                : undefined,
+                // `__splitDropReplay` (debug): the emulator thread's cost of a split whose twin
+                // is elsewhere — record, encode, queue — with nothing replayed here.
+                if ((globalThis as { __splitDropReplay?: boolean }).__splitDropReplay !== true) return false;
+                this.stats.droppedBytes += end;
+                return true;
+            },
         });
     }
 
@@ -360,7 +367,7 @@ export function splitStats(reset = false, replay?: SplitReplayStats): (SplitStat
     const out = { attached: true, ...JSON.parse(JSON.stringify(stream.stats)) as SplitRecordStats, ...(replay ?? stream.replayStats(reset)) };
     if (reset) {
         const s = stream.stats;
-        s.recorded = 0; s.recordedBytes = 0; s.fences = 0;
+        s.recorded = 0; s.recordedBytes = 0; s.droppedBytes = 0; s.fences = 0;
         s.unsupported = {}; s.encodeErrors = {}; s.frontCallsDuringReplay = {};
     }
     return out;
