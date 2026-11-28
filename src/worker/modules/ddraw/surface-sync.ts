@@ -555,13 +555,17 @@ export interface SyncToGPUOptions {
     encoder?: GPUCommandEncoder;
 }
 
-function checkLedger(state: DirectDrawSurfaceState, kind: "memoHit" | "gpuLatest" | "cpuLatest"): void {
+function decideLedgerOverride(state: DirectDrawSurfaceState, kind: "memoHit" | "gpuLatest" | "cpuLatest"): SyncDecision | undefined {
     ledgerCensus[kind]++;
-    if (ddrawGpuWrites.needsReadback(state) === (kind === "gpuLatest")) return;
+    const needed = ddrawGpuWrites.needsReadback(state);
+    if (needed === (kind === "gpuLatest")) return;
     if (kind === "memoHit") ledgerCensus.memoHitDisagree++;
     else if (kind === "gpuLatest") ledgerCensus.gpuLatestDisagree++;
     else ledgerCensus.cpuLatestDisagree++;
     readbackCounters.ledgerDisagreements++;
+    if ((globalThis as { __ddrawLedgerAuthority?: boolean }).__ddrawLedgerAuthority === true) {
+        return { needed, reason: needed ? "GPU ledger has a pending write" : "GPU ledger has no pending write" };
+    }
 }
 
 /** No lease was taken: the bytes are not guest memory, so the guest cannot hold one. */
@@ -660,18 +664,21 @@ export class SurfaceSyncManager {
             // one-round-trip-per-Lock behaviour so the saving can be measured, not assumed.
             const noMemo = !!(globalThis as { __noReadbackMemo?: boolean }).__noReadbackMemo;
             if (state.cpuSyncedVersion === state.version && !noMemo) {
+                const override = decideLedgerOverride(state, "memoHit");
+                if (override) return override;
                 readbackCounters.memoHits++;
-                checkLedger(state, "memoHit");
                 return { needed: false, reason: `already synced at version ${state.version}` };
             }
-            if (!noMemo) checkLedger(state, "gpuLatest");
+            if (!noMemo) {
+                const override = decideLedgerOverride(state, "gpuLatest");
+                if (override) return override;
+            }
             const modeInfo = isRenderSurface(state) ? state.mode : "bitmap";
             return { needed: true, reason: `GPU has latest data (mode=${modeInfo}, gpuWrittenVersion=version)` };
         }
 
         // CPU has latest data - no readback needed
-        checkLedger(state, "cpuLatest");
-        return { needed: false, reason: "CPU has latest data" };
+        return decideLedgerOverride(state, "cpuLatest") ?? { needed: false, reason: "CPU has latest data" };
     }
 
     /**

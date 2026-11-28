@@ -87,6 +87,22 @@ describe("the DDraw ledger follows the storage across a Flip", () => {
 });
 
 describe("the ledger agrees with the version authority", () => {
+    test("opt-in authority follows the ledger when the legacy version disagrees", () => {
+        const flags = globalThis as { __ddrawLedgerAuthority?: boolean };
+        const previous = flags.__ddrawLedgerAuthority;
+        try {
+            flags.__ddrawLedgerAuthority = false;
+            const state = renderSurface(0x5000);
+            setAuthorityGpu(state);
+            state.version++;
+            expect(needs(state)).toBe(false);
+            flags.__ddrawLedgerAuthority = true;
+            expect(needs(state)).toBe(true);
+        } finally {
+            flags.__ddrawLedgerAuthority = previous;
+        }
+    });
+
     test("GPU write, read Locks, readback, CPU write, reset", () => {
         const s = renderSurface(0xd000);
         setAuthorityGpu(s);
