@@ -21,7 +21,7 @@ import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
-import { textureReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
+import { legacyReadbackCounters, textureReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import { d3d9LockCounters, d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import { prefetchCounters } from "../../modules/ddraw/surface-readback-prefetch";
 import { drawCostProfiler } from "../../backends/webgpu/ddraw/draw-cost-profiler";
@@ -1102,6 +1102,12 @@ export function registerPerfCommands(svc: HarnessService): void {
         if (opts.reset) readbackCounters.reset();
         return snapshot;
     });
+
+    /** Cumulative readback requests in this worker. The Glide mirror never parks the guest. */
+    svc.register("legacyReadbackCensus", () => ({
+        ...legacyReadbackCounters,
+        guestPresentSerial: sys().services.render.getGuestPresentSerial(),
+    }));
 
     /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made
      *  it (memo hit / GPU holds the newest pixels / guest memory is current), and how many of

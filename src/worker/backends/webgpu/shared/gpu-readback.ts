@@ -288,6 +288,13 @@ export interface ReadbackConversion {
     release(output: ReadbackConversionOutput): void;
 }
 
+/** Legacy guest waits counted at the API boundary, separate from the background Glide mirror. */
+export const legacyReadbackCounters = {
+    openglReadPixels: 0,
+    glideLfbReadback: 0,
+    glideMirrorPump: 0,
+};
+
 export const textureReadbackCounters = {
     /** copyTextureToBuffer + mapAsync round trips submitted. */
     roundTrips: 0,

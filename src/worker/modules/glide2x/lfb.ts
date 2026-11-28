@@ -4,6 +4,7 @@ import { MemoryAccessType, reportMemoryFault } from "../../core/memory/memory-fa
 import { Mem } from "../../core/memory/mem-accessor";
 import { ThunkImplementation, ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
+import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
     bytesPerPixelForLfbWriteMode,
     FXFALSE,
@@ -51,7 +52,9 @@ async function readBackBufferForGuest(
     complete: () => number,
 ): Promise<ThunkResult> {
     const frame = context.frameSnapshot.frameId;
-    const pixels = await context.presenter?.readBackBuffer().catch(() => null);
+    if (!context.presenter) return { value: FXFALSE };
+    legacyReadbackCounters.glideLfbReadback++;
+    const pixels = await context.presenter.readBackBuffer().catch(() => null);
     if (!pixels) return { value: FXFALSE };
     return {
         value: FXFALSE,

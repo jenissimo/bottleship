@@ -17,7 +17,7 @@ import { statsOverlay } from "../../../core/stats-overlay";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
-import { readGpuTextureRgba, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
+import { legacyReadbackCounters, readGpuTextureRgba, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 
 function unpackColorU32(color: number): { r: number; g: number; b: number; a: number } {
     const c = color >>> 0;
@@ -785,6 +785,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
         const { width, height } = size;
         const generation = this.disposeGeneration;
         this.mirrorInFlight = true;
+        legacyReadbackCounters.glideMirrorPump++;
         void readTextureRegion(device, {
             owner: this, texture,
             region: { x: 0, y: 0, width, height },

@@ -4,6 +4,7 @@
  */
 
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
     OpenGLContext, GLDrawCommandType, GLTexGenState, mat4Multiply, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
@@ -1047,6 +1048,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             };
             if (!executor) { stubWarn("glReadPixels with no GL executor"); return zeroFill(); }
             ctx.presenter?.flushForReadback();
+            legacyReadbackCounters.openglReadPixels++;
 
             return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
                 if (!rgba) { stubWarn("glReadPixels: nothing rendered yet"); return zeroFill(); }
