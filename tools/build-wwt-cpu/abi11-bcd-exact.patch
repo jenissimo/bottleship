@@ -1,8 +1,8 @@
 diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
-index f220b3e..aeaec75 100644
+index febdad0..7871a27 100644
 --- a/crates/wwt/src/lift.rs
 +++ b/crates/wwt/src/lift.rs
-@@ -1129,7 +1129,7 @@ impl<'a> Lifter<'a> {
+@@ -1150,7 +1150,7 @@ impl<'a> Lifter<'a> {
          for i in &insts {
              self.eip = i.ip();
              self.next = i.next_ip();

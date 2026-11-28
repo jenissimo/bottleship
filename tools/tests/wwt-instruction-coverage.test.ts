@@ -220,6 +220,34 @@ for (const [name, op] of Object.entries(ADJUST)) {
     });
 }
 
+// F3 0F BC/BD on a CPU that reports neither BMI1 nor LZCNT: the prefix is ignored and they run as
+// bsf/bsr, leaving the destination unchanged for a zero source. CF and ZF are compared (CF set going in).
+for (const [name, prefix, op, src] of [
+    ["rep bsf", [], 0xbc, 0x00000080], ["rep bsf", [], 0xbc, 0], ["rep bsf", [], 0xbc, 0x80000000],
+    ["rep bsr", [], 0xbd, 0x00000080], ["rep bsr", [], 0xbd, 0], ["rep bsr", [], 0xbd, 0x00000001],
+    ["rep bsr", [0x66], 0xbd, 0xffff0100], ["rep bsf", [0x66], 0xbc, 0x12340000],
+] as const) {
+    const word = prefix.length > 0;
+    const old = 0x5a5a5a5a;
+    cases.push({
+        name: `${word ? "16-bit " : ""}${name} 0x${src.toString(16)}`,
+        body: [
+            0x68, ...le32(0x203), 0x9d,                     // CF set
+            0x8b, 0x06, 0x8b, 0x4e, 0x04,                   // mov eax, [esi]; mov ecx, [esi+4]
+            ...prefix, 0xf3, 0x0f, op, 0xc1,                // rep bsf/bsr (e)ax, (e)cx
+            0x9c, 0x5a, 0x81, 0xe2, ...le32(0x41),          // pushfd; pop edx; and edx, ZF|CF
+            0x89, 0x07, 0x89, 0x57, 0x04,                   // mov [edi], eax; mov [edi+4], edx
+        ],
+        input: [...le32(old), ...le32(src)], output: 8,
+        expect: () => {
+            const s = word ? src & 0xffff : src;
+            const index = s === 0 ? undefined : op === 0xbc ? 31 - Math.clz32(s & -s) : 31 - Math.clz32(s);
+            const eax = index === undefined ? old : word ? (old & ~0xffff) | index : index;
+            return [...le32(eax >>> 0), ...le32(s === 0 ? 0x40 : 0)];
+        },
+    });
+}
+
 // enter with a nesting level: frame pointers copied from the enclosing frames, then the new one.
 // v86's enter32 copies them before reserving the slot for EBP, so its first copy is overwritten
 // by the saved EBP; it is held to the SDM layout here only through the WWT engines.
