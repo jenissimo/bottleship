@@ -12,7 +12,9 @@
  * reports it — the dev sidecar prints `Server started on host:port`); create temp
  * directories with mkdtemp, or name them with the pid. Virtual LanNetwork/Winsock ports
  * are not OS resources and are not matched: the rules look only at OS-facing call shapes
- * (Bun.serve, listen, a host-qualified bind, a spawned process's *_PORT variable, tmpdir).
+ * (Bun.serve, listen, a host-qualified bind, a spawned process's *_PORT variable, tmpdir), plus
+ * two host-global ones: a port number one socket got, reused for another, and the host's network
+ * interfaces, which VPN and tunnel adapters change while a suite runs.
  *
  * Every remaining site is PINNED per file, exactly: the class can shrink, never grow.
  * `--print-pins` emits the map for the tree as it stands.
@@ -24,6 +26,15 @@ import { join } from "node:path";
 const ROOT = join(import.meta.dir, "..");
 
 const PINNED = new Map<string, number>([
+    // Release probes: each rebinds the exact port the code under test just released.
+    ["tools/tests/directplay8-native-host-mesh-udp.test.ts", 1],
+    ["tools/tests/lan-binding-lifetime.test.ts", 1],
+    ["tools/tests/lan-bound-udp-leases.test.ts", 1],
+    ["tools/tests/lan-bound-udp-shutdown.test.ts", 1],
+    ["tools/tests/lan-host-listener-namespace.test.ts", 1],
+    ["tools/tests/lan-udp-host-control-reserve.test.ts", 1],
+    ["tools/tests/lan-udp-release-reserve.test.ts", 1],
+    ["tools/tests/lan-wire-host.test.ts", 1],
 ]);
 
 /** Comments blanked, strings kept: several rules are about string literals. */
@@ -63,6 +74,13 @@ const RULES: { name: string; pattern: RegExp; violates?: (code: string, match: R
     { name: "fixed Bun.serve port", pattern: /\bserve\s*\(/g, violates: (code, m) => /\bport\s*:\s*[1-9]\d*/.test(balanced(code, m.index! + m[0].length - 1)) },
     { name: "fixed listen port", pattern: /\.listen\s*\(\s*(?:[1-9]\d*\b|\{[^}]*\bport\s*:\s*[1-9])/g },
     { name: "fixed host-qualified bind port", pattern: /\.bind\s*\(\s*[1-9]\d*\s*,\s*["'`]/g },
+    // A port the OS chose for one socket is free in that family only; another process may hold it
+    // in the other. helpers/host-interfaces.ts bindSameUdpPort retries instead of assuming.
+    { name: "port reused across sockets", pattern: /\.bind\s*\(\s*(?!0\b)[A-Za-z_$][\w$.]*(?:\(\))?(?:\.port)?\s*,\s*["'`]/g },
+    { name: "port reused across sockets", pattern: /\.bind\s*\(\s*\{[^}]*\bport\s*:\s*(?!0\b)[A-Za-z_$]/g },
+    // The host's interfaces change under a suite (VPN and tunnel adapters come and go, and some never
+    // loop link-local traffic back): helpers/host-interfaces.ts probes before it picks one.
+    { name: "unprobed host interface", pattern: /\bnetworkInterfaces\s*\(/g },
     { name: "fixed temp path", pattern: /\b(?:path\.)?(?:join|resolve)\s*\(\s*(?:os\.)?tmpdir\s*\(\s*\)\s*,/g,
       violates: (code, m) => {
           const before = code.slice(Math.max(0, m.index! - 24), m.index!);
@@ -78,7 +96,7 @@ const files = Bun.spawnSync(["git", "-C", ROOT, "ls-files", "--cached", "--other
 
 const sites = new Map<string, string[]>();
 for (const rel of files) {
-    if (rel === "tools/validate-test-isolation.ts") continue;
+    if (rel === "tools/validate-test-isolation.ts" || rel === "tools/tests/helpers/host-interfaces.ts") continue;
     const code = stripComments(readFileSync(join(ROOT, rel), "utf8"));
     for (const rule of RULES) {
         for (const match of code.matchAll(rule.pattern)) {
@@ -110,7 +128,8 @@ if (problems.length) {
     console.error(
         "Test isolation census CHANGED.\n\n" +
         "A test must not share an OS port or temp path with a concurrent copy of itself: listen on port 0\n" +
-        "and read the bound port back; create temp directories with mkdtemp (or name them with the pid).\n" +
+        "and read the bound port back; create temp directories with mkdtemp (or name them with the pid);\n" +
+        "pick host interfaces and dual-family ports through tools/tests/helpers/host-interfaces.ts.\n" +
         "Converted some? Lower that file's pin. Added one? Don't.\n",
     );
     for (const problem of problems) console.error(problem);
