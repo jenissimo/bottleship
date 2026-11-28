@@ -338,6 +338,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     splitPresentGate: (() => Promise<void>) | null = null;
     /** Split front: the draw serial when the current guest-ring drain began. */
     splitDrainDrawMark = 0;
+    /** What getDrawScrub answers on a front, which has no executor to ask. */
+    private drawScrubMaxShadow = -1;
+    private lastFrameDrawCount = 0;
     /** Render-worker twin: where each presented frame goes instead of a canvas. */
     private frameSink: D3D9FrameSink | null = null;
     private frameVehicle: D3D9FrameVehicle | null = null;
@@ -2187,10 +2190,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if ((min | 0) !== 0 && (max | 0) >= 0) {
             throw new Error("D3D8 draw scrub currently supports min=0 only");
         }
+        this.drawScrubMaxShadow = (max | 0) >= 0 ? max | 0 : -1;
         if (this.role !== "front") this.renderer.setDebugToggle("drawScrubMax", (max | 0) >= 0, max | 0);
     }
 
     getDrawScrub(): { min: number; max: number; lastFrameDraws: number } {
+        // A front's shadow: the scrub it was told (recorded) and the draws it accepted.
+        if (this.role === "front") return { min: 0, max: this.drawScrubMaxShadow, lastFrameDraws: this.lastFrameDrawCount };
         const flags = this.renderer.getDebugFlags();
         return {
             min: 0,
@@ -3935,7 +3941,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             const encoder = drawEncoder ?? device.createCommandEncoder();
             // A render-worker twin hands the frame to the emulator's screen, which composites it
             // through the same route (d3d8-screen.ts) this present takes to its own canvas.
-            const handOff = this.frameSink !== null && this.encodeFrameHandoff(device, encoder, presentSource, webgpu.getFormat() ?? "bgra8unorm");
+            const handOff = !!this.frameSink && this.encodeFrameHandoff(device, encoder, presentSource, webgpu.getFormat() ?? "bgra8unorm");
             if (!handOff) {
                 // GDI per the single shared policy (getOverlayCompositePlan): when this 3D renderer
                 // owns the screen only live modal dialog rects composite; windowed, the whole overlay.
@@ -4018,6 +4024,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             format: `${this.renderTarget.format?.bpp ?? 32}bpp`,
             timestamp: Date.now(),
         };
+        this.lastFrameDrawCount = this.frameSnapshot.drawCalls;
         this.frameSnapshot.drawCalls = 0;
         const render = system.services.render;
         if (this.role === "render") {
@@ -4057,15 +4064,17 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** Debug GPU panel — same shape as the D3D9 device's getDebugResourcesInfo. */
     getDebugResourcesInfo(_scope: "summary" | "full" = "summary", onlyActive = false): {
-        textures: Array<{ handle: number; width: number; height: number; levels: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuTexture: boolean }>;
-        vertexBuffers: Array<{ handle: number; size: number; fvf: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean }>;
-        indexBuffers: Array<{ handle: number; size: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean }>;
-        pipelineCacheSize: number;
+        textures: Array<{ handle: number; width: number; height: number; levels: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuTexture: boolean | null }>;
+        vertexBuffers: Array<{ handle: number; size: number; fvf: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean | null }>;
+        indexBuffers: Array<{ handle: number; size: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean | null }>;
+        /** Null on a split front: GPU residency is its twin's. */
+        pipelineCacheSize: number | null;
     } {
+        const gpu = this.role !== "front";
         const boundTextures = new Set(this.textureHandles.filter(h => h !== 0));
         const boundVbs = new Set(this.streamSources.map(s => s.vb).filter(vb => vb !== 0));
 
-        const textures: Array<{ handle: number; width: number; height: number; levels: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuTexture: boolean }> = [];
+        const textures: Array<{ handle: number; width: number; height: number; levels: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuTexture: boolean | null }> = [];
         for (const [handle, surf] of this.texSurfaces) {
             const isDirty = surf.surfaceType === "bitmap_texture" ? surf.gpuNeedsUpload : false;
             if (onlyActive && !boundTextures.has(handle) && !isDirty) continue;
@@ -4077,11 +4086,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 format: (surf.surfaceType === "bitmap_texture" ? surf.d3dFormat : undefined) ?? 0,
                 isDirty,
                 isLocked: surf.activeLeaseId !== undefined,
-                hasGpuTexture: !!surf.gpuTexture,
+                hasGpuTexture: gpu ? !!surf.gpuTexture : null,
             });
         }
 
-        const vertexBuffers: Array<{ handle: number; size: number; fvf: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean }> = [];
+        const vertexBuffers: Array<{ handle: number; size: number; fvf: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean | null }> = [];
         for (const [handle, vb] of this.vbData) {
             if (onlyActive && !boundVbs.has(handle)) continue;
             vertexBuffers.push({
@@ -4090,11 +4099,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 fvf: vb.fvf,
                 isDirty: false,
                 isLocked: false,
-                hasGpuBuffer: this.vbGpuBuffers.has(handle),
+                hasGpuBuffer: gpu ? this.vbGpuBuffers.has(handle) : null,
             });
         }
 
-        const indexBuffers: Array<{ handle: number; size: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean }> = [];
+        const indexBuffers: Array<{ handle: number; size: number; format: number; isDirty: boolean; isLocked: boolean; hasGpuBuffer: boolean | null }> = [];
         for (const [handle, ib] of this.ibData) {
             if (onlyActive && handle !== this.indexIB) continue;
             indexBuffers.push({
@@ -4103,7 +4112,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 format: ib.format,
                 isDirty: false,
                 isLocked: false,
-                hasGpuBuffer: this.ibGpuBuffers.has(handle),
+                hasGpuBuffer: gpu ? this.ibGpuBuffers.has(handle) : null,
             });
         }
 
@@ -4111,7 +4120,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             textures,
             vertexBuffers,
             indexBuffers,
-            pipelineCacheSize: this.renderer.getPipelineCacheSize(),
+            pipelineCacheSize: gpu ? this.renderer.getPipelineCacheSize() : null,
         };
     }
 

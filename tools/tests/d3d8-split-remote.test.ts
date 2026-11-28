@@ -135,3 +135,17 @@ test("a stream that ships to the render worker takes every later device's twin t
     expect(later.renderTwin).toBeNull();
     expect(later.splitFramesRemote).toBe(true);
 });
+
+test("a render-worker front answers its delegated getters from its own shadow", () => {
+    const front = newFront();
+    attachD3D8Split(front, null, dispatcher() as never, remote() as never);
+    front.setDrawScrub(0, 5);
+    expect(front.present()).toBe(0);
+    expect(front.getDrawScrub()).toEqual({ min: 0, max: 5, lastFrameDraws: 0 });
+    const info = front.getDebugResourcesInfo();
+    expect(info.pipelineCacheSize).toBeNull();
+    // A command, not a query: it reaches the twin as a record.
+    const before = splitStats()!.recorded;
+    front.enableDrawDiag(3);
+    expect(splitStats()!.recorded).toBe(before + 1);
+});

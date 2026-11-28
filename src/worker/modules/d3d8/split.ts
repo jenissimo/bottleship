@@ -26,7 +26,7 @@ export function d3d8SplitWanted(): boolean {
 
 /** API calls that change device state: recorded, then replayed on the twin. */
 const RECORDED = [
-    "setWindowed", "setPresentWindow", "beginScene", "endScene", "setViewportValues",
+    "setWindowed", "setPresentWindow", "enableDrawDiag", "beginScene", "endScene", "setViewportValues",
     "setRenderState", "setTextureStageState", "setTransform", "multiplyTransform", "setTextureByPtr",
     "invalidateTextureComPtr", "clearTextureBindings", "setStreamSource", "setIndices", "setFVF",
     "setVertexShaderHandle", "setPixelShader", "setMaterial", "setLight", "lightEnable", "setClipPlane",
@@ -44,8 +44,11 @@ const RECORDED = [
     "clear", "present", "readbackSurface", "getFrontBuffer", "setDebugToggle", "setDrawScrub",
 ] as const;
 
-/** Queries whose answer lives on the GPU side: brought current, then asked of the twin. */
-const DELEGATED = ["getDebugResourcesInfo", "getDrawScrub", "enableDrawDiag", "flushProgrammablePending"] as const;
+/** Queries an in-process twin answers once brought current. A render-worker front answers
+ *  from its own shadow instead (no synchronous remote call): getDrawScrub from the recorded
+ *  setDrawScrub and the draws it accepted, getDebugResourcesInfo from its resource registry,
+ *  with the GPU residency fields null; flushProgrammablePending has nothing to submit there (the twin submits at its own fences). */
+const DELEGATED = ["getDebugResourcesInfo", "getDrawScrub", "flushProgrammablePending"] as const;
 
 // @transient(constant table)
 const FENCES = new Set<string>(["present"]);
