@@ -32,6 +32,10 @@ import { postFileIoCompletion, abandonIoCompletionWaiters, dissociateIoCompletio
 import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
+import { registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { publishFsChange, FILE_NOTIFY_CHANGE_ATTRIBUTES } from '../../runtime/filesystem/fs-change';
+import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
+import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 
 // @transient(diagnostics)
 const readFileFirstLogged = new Set<number>();
@@ -189,6 +193,11 @@ class FileHandleWrapper {
         });
     }
 }
+
+// A file object is a dispatcher object, signalled when no I/O is pending on it. Every VFS
+// read and write completes before its thunk returns, so a disk file handle is signalled.
+registerExternalWaitable('file', (handle) =>
+    (SystemResourceProvider.getInstance().getFileHandle(handle) instanceof FileHandleWrapper ? true : null));
 
 const GENERIC_READ = 0x80000000;
 const GENERIC_WRITE = 0x40000000;
@@ -428,6 +437,7 @@ const fileIoModule = (() => {
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
     registerFileIoAttributeExports(exports);
+    registerFileIoChangeExports(exports);
 
     exports['CreateDirectoryA'] = (ctx, mem, args) => {
         const lpPathName = args[0];
@@ -2009,6 +2019,7 @@ const fileIoModule = (() => {
 
         if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
             // File exists - pretend we set attributes successfully
+            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
             return 1; // TRUE
         }
 
@@ -2028,6 +2039,7 @@ const fileIoModule = (() => {
         const resolved = vfs.resolvePath(filename);
 
         if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
+            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
             return 1; // TRUE
         }
 
@@ -2471,6 +2483,7 @@ export const exports: Record<string, ThunkImplementation> = fileIoModule.exports
 export function resetFileIoState(): void {
     fileIoModule.reset();
     setFileApisAnsi(true);
+    resetChangeNotifications();
 }
 
 /**

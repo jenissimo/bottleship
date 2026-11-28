@@ -1,0 +1,203 @@
+/**
+ * FindFirstChangeNotification handles are waitable objects signalled by changes the VFS
+ * makes under the watched directory, filtered by FILE_NOTIFY_CHANGE_* class and the
+ * subtree flag. A handle stays signalled until FindNextChangeNotification re-arms it, and
+ * a change in between is buffered, so the re-arm completes at once. Disk file handles are
+ * waitable too: with no I/O pending a file object is signalled.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { ZipArchive } from "@bottleship/formats/zip";
+import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
+import { ThreadState, type Thread, type V86Cpu } from "../../src/worker/core/scheduler/types";
+import { System } from "../../src/worker/core/system";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
+import { exports as fileIo, resetFileIoState } from "../../src/worker/modules/kernel32/file-io";
+import { exports as sync } from "../../src/worker/modules/kernel32/sync";
+import { installFakeOpfs } from "./fixtures/fake-opfs";
+
+const ESP = 0x1000, STR = 0x3000;
+const WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 0x102, WAIT_FAILED = 0xFFFFFFFF, INVALID_HANDLE_VALUE = 0xFFFFFFFF;
+const FILE_NAME = 0x1, DIR_NAME = 0x2, ATTRIBUTES = 0x4, SIZE = 0x8, LAST_WRITE = 0x10;
+const GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2;
+
+let mem: Uint8Array;
+let sched: Scheduler;
+let vfs: VirtualFileSystem;
+const system = System.getInstance() as any;
+let saved: { scheduler: unknown; process: unknown; fileSystem: unknown; navigator: unknown };
+
+function thread(id: number): Thread {
+    return {
+        id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }),
+        state: ThreadState.RUNNING, context: null, stackBase: 0x00200000, stackSize: 0x00100000, stackTop: 0x00300000,
+        startAddress: 0x00401000, parameter: 0, waitInfo: null, exitCode: null, tlsValues: new Map(), lastError: 0,
+        suspendCount: 0, priority: 0, lastSwitchTime: 0, lastSwitchInsn: 0, tebAddress: 0, kernelPinCount: 0,
+        apcQueue: [], quitPosted: false, quitExitCode: 0, asyncParkGeneration: 0,
+    };
+}
+
+const ctx = () => ({ eax: 0, ecx: 0, edx: 0, ebx: 0, esp: ESP, ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 });
+async function call(table: Record<string, any>, name: string, ...args: number[]): Promise<number> {
+    const r = await table[name](ctx(), mem, args);
+    return typeof r === "number" ? r >>> 0 : (r.value >>> 0);
+}
+function str(s: string): number {
+    for (let i = 0; i < s.length; i++) mem[STR + i] = s.charCodeAt(i);
+    mem[STR + s.length] = 0;
+    return STR;
+}
+const watch = (dir: string, subtree: boolean, filter: number) => call(fileIo, "FindFirstChangeNotificationA", str(dir), subtree ? 1 : 0, filter);
+const poll = (h: number) => call(sync, "WaitForSingleObject", h, 0);
+const next = (h: number) => call(fileIo, "FindNextChangeNotification", h);
+function create(path: string, bytes = 0): void {
+    const h = vfs.openSync(path, GENERIC_WRITE, CREATE_ALWAYS)!;
+    if (bytes) vfs.writeSync(h, new Uint8Array(bytes));
+}
+
+beforeAll(() => {
+    saved = { scheduler: system.scheduler, process: system.process, fileSystem: system.fileSystem, navigator: globalThis.navigator };
+});
+afterAll(() => {
+    system.scheduler = saved.scheduler;
+    system.process = saved.process;
+    system.fileSystem = saved.fileSystem;
+    (globalThis as any).navigator = saved.navigator;
+    resetFileIoState();
+});
+
+beforeEach(async () => {
+    installFakeOpfs();
+    vfs = new VirtualFileSystem();
+    vfs.mountRom(null as unknown as ZipArchive, "rom", new Map());
+    await vfs.initOverlay("test:change-notify");
+    system.fileSystem = vfs;
+    mem = new Uint8Array(0x10000);
+    new DataView(mem.buffer).setUint32(ESP, 0x00401000, true);
+    Mem.bind(() => mem);
+    sched = new Scheduler();
+    (sched as any).threads.set(1, thread(1));
+    (sched as any).currentThreadId = 1;
+    system.scheduler = sched;
+    system.process = { getCurrentMemory: () => mem, memory: { alloc: () => 0 }, v86: { cpu: {} as V86Cpu } };
+    resetFileIoState();
+    vfs.createDirectorySync("C:\\save");
+    vfs.createDirectorySync("C:\\save\\slot1");
+});
+
+describe("FindFirstChangeNotification", () => {
+    test("a file created in the watched directory signals a FILE_NAME watch", async () => {
+        const h = await watch("C:\\save", false, FILE_NAME);
+        expect(h).not.toBe(INVALID_HANDLE_VALUE);
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+        create("C:\\save\\game.sav");
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);          // stays signalled until re-armed
+        expect(await next(h)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+    });
+
+    test("the filter decides: a write is LAST_WRITE/SIZE, not FILE_NAME", async () => {
+        create("C:\\save\\game.sav");
+        const names = await watch("C:\\save", false, FILE_NAME);
+        const writes = await watch("C:\\save", false, LAST_WRITE);
+        const sizes = await watch("C:\\save", false, SIZE);
+        const handle = vfs.openSync("C:\\save\\game.sav", GENERIC_WRITE, 4)!;
+        vfs.writeSync(handle, new Uint8Array(16));
+        expect(await poll(names)).toBe(WAIT_TIMEOUT);
+        expect(await poll(writes)).toBe(WAIT_OBJECT_0);
+        expect(await poll(sizes)).toBe(WAIT_OBJECT_0);
+        // Rewriting bytes inside the file changes the write time but not the size.
+        await next(writes); await next(sizes);
+        vfs.setPosition(handle, 0, 0);
+        vfs.writeSync(handle, new Uint8Array(4));
+        expect(await poll(writes)).toBe(WAIT_OBJECT_0);
+        expect(await poll(sizes)).toBe(WAIT_TIMEOUT);
+    });
+
+    test("subtree watches see nested changes; flat watches do not", async () => {
+        const flat = await watch("C:\\save", false, FILE_NAME);
+        const deep = await watch("C:\\save", true, FILE_NAME);
+        create("C:\\save\\slot1\\a.sav");
+        expect(await poll(flat)).toBe(WAIT_TIMEOUT);
+        expect(await poll(deep)).toBe(WAIT_OBJECT_0);
+    });
+
+    test("directory creation and removal are DIR_NAME; deletion is FILE_NAME", async () => {
+        const dirs = await watch("C:\\save", false, DIR_NAME);
+        vfs.createDirectorySync("C:\\save\\slot2");
+        expect(await poll(dirs)).toBe(WAIT_OBJECT_0);
+        await next(dirs);
+        await vfs.removeDirectory("C:\\save\\slot2");
+        expect(await poll(dirs)).toBe(WAIT_OBJECT_0);
+
+        create("C:\\save\\gone.sav");
+        const names = await watch("C:\\save", false, FILE_NAME);
+        expect(await vfs.deleteFile("C:\\save\\gone.sav")).toBe(true);
+        expect(await poll(names)).toBe(WAIT_OBJECT_0);
+    });
+
+    test("SetFileAttributes is an ATTRIBUTES change", async () => {
+        create("C:\\save\\game.sav");
+        const h = await watch("C:\\save", false, ATTRIBUTES);
+        expect(await call(fileIo, "SetFileAttributesA", str("C:\\save\\game.sav"), 0x20)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
+    });
+
+    test("a change while signalled is buffered: the re-arm completes at once", async () => {
+        const h = await watch("C:\\save", false, FILE_NAME);
+        create("C:\\save\\one.sav");
+        create("C:\\save\\two.sav");
+        expect(await next(h)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
+        expect(await next(h)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_TIMEOUT);
+    });
+
+    test("a blocked waiter is woken by the change", async () => {
+        const h = await watch("C:\\save", false, FILE_NAME);
+        (sched as any).threads.set(2, thread(2));
+        (sched as any).runQueue.push(2);
+        const r = await sync["WaitForSingleObject"](ctx(), mem, [h, 0xFFFFFFFF]);
+        expect((r as any).blockedNoSwitch).toBe(true);
+        const t1 = (sched as any).threads.get(1);
+        expect(t1.state).toBe(ThreadState.WAITING);
+        create("C:\\save\\wake.sav");
+        expect(t1.state).toBe(ThreadState.READY);
+        expect(t1.context.eax >>> 0).toBe(WAIT_OBJECT_0);
+    });
+
+    test("bad arguments fail with Win32 error codes", async () => {
+        expect(await watch("C:\\save", false, 0)).toBe(INVALID_HANDLE_VALUE);
+        expect(sched.getLastError()).toBe(87);                  // ERROR_INVALID_PARAMETER
+        expect(await watch("C:\\save", false, 0x200)).toBe(INVALID_HANDLE_VALUE);
+        expect(sched.getLastError()).toBe(87);
+        expect(await watch("C:\\nowhere", false, FILE_NAME)).toBe(INVALID_HANDLE_VALUE);
+        expect(sched.getLastError()).toBe(2);                   // ERROR_FILE_NOT_FOUND
+        expect(await watch("C:\\nowhere\\deeper", false, FILE_NAME)).toBe(INVALID_HANDLE_VALUE);
+        expect(sched.getLastError()).toBe(3);                   // ERROR_PATH_NOT_FOUND
+        create("C:\\save\\file.sav");
+        expect(await watch("C:\\save\\file.sav", false, FILE_NAME)).toBe(INVALID_HANDLE_VALUE);
+        expect(sched.getLastError()).toBe(267);                 // ERROR_DIRECTORY
+        expect(await next(0xdead0)).toBe(0);
+        expect(sched.getLastError()).toBe(6);
+    });
+
+    test("FindCloseChangeNotification closes the handle and stops notification", async () => {
+        const h = await watch("C:\\save", false, FILE_NAME);
+        expect(await call(fileIo, "FindCloseChangeNotification", h)).toBe(1);
+        expect(await poll(h)).toBe(WAIT_FAILED);
+        expect(sched.getLastError()).toBe(6);
+        expect(await call(fileIo, "FindCloseChangeNotification", h)).toBe(0);
+        create("C:\\save\\after.sav");                          // no watcher left to notify
+    });
+});
+
+describe("file handles are waitable", () => {
+    test("a disk file handle with no I/O pending is signalled", async () => {
+        const h = await call(fileIo, "CreateFileA", str("C:\\save\\f.dat"), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0x80, 0);
+        expect(h).not.toBe(INVALID_HANDLE_VALUE);
+        expect(await poll(h)).toBe(WAIT_OBJECT_0);
+    });
+});

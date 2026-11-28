@@ -19,6 +19,7 @@ import { captureActCtxState, restoreActCtxState, type ActCtxState } from './proc
 import { captureVistaRuntimeState, restoreVistaRuntimeState } from './vista-runtime';
 import { ioCompletionInUse } from './sync';
 import { pendingReadExCount } from './file-io-ex';
+import { changeNotificationCount } from './file-io-change';
 import { pendingSocketFileIoCount } from './socket-file-io';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { captureAddressWaits, restoreAddressWaits } from '../kernelbase';
@@ -51,6 +52,7 @@ export function captureKernel32State(): Kernel32State {
         throw new Error('kernel32: an overlapped or socket read is pending');
     }
     if (getVirtualProcessManager().recordCount() > 0) throw new Error('kernel32: child process handles are not part of a v1 savestate');
+    if (changeNotificationCount() > 0) throw new Error('kernel32: open directory change notifications are not part of a v1 savestate');
     return {
         atoms: captureAtoms(),
         fls: captureFls(),

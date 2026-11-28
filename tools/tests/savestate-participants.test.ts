@@ -332,7 +332,7 @@ describe("participant schemas", () => {
     test("each participant reports its version and a hash of its field policy", () => {
         registerCoreParticipants();
         const schemas = savestateParticipants.schemas();
-        expect(schemas.scheduler!.version).toBe(5);
+        expect(schemas.scheduler!.version).toBe(6);
         expect(schemas.scheduler!.schemaHash).toMatch(/^[0-9a-f]{16}$/);
         expect(schemas.scheduler!.schemaHash).not.toBe(schemas.cpu!.schemaHash);
         expect(schemaHash({ a: "save", b: "host" })).toBe(schemaHash({ b: "host", a: "save" }));
@@ -356,7 +356,7 @@ describe("schema pin and mutation", () => {
             "thunk-generator": { version: 1, schemaHash: "2673e673145253a5" },
             "resources": { version: 1, schemaHash: "de537d8b445269ef" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 5, schemaHash: "6e63a2c8bf374ef0" },
+            "scheduler": { version: 6, schemaHash: "9add5a4bdf08336b" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
             "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },

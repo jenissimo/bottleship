@@ -631,12 +631,25 @@ function blockOn(s: Scheduler, t: Thread, handles: number[], timeoutMs: number |
     return t;
 }
 
-// Resuming a thread readies it, and the resumer is normally waiting on what it released —
-// the same reason wakeThread asks for a switch. Only the SUSPENDED->READY transition asks:
+// Resuming a thread readies it, and like any readied thread it takes the CPU at once only
+// from a lower-priority resumer (KeResumeThread releases the suspend semaphore with
+// RESUME_INCREMENT 0, so it carries no boost). Only the SUSPENDED->READY transition asks:
 // an engine that calls ResumeThread once per main-loop iteration (Discworld Noir, ~11k per
 // frame) would otherwise force a context switch on every one.
 describe("scheduler/resumeThread — switch policy", () => {
-    test("the transition out of SUSPENDED requests a switch", () => {
+    test("the transition out of SUSPENDED preempts a lower-priority resumer", () => {
+        const s = new Scheduler();
+        inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        const t = inject(s, mkThread(2, ThreadState.RUNNING));
+        t.priority = 1;
+        s.suspendThread(t.handle);
+        (s as any).switchRequested = false;
+        s.resumeThread(t.handle);
+        expect(t.state).toBe(ThreadState.READY);
+        expect((s as any).switchRequested).toBe(true);
+    });
+
+    test("an equal-priority resumed thread waits for the resumer to give the CPU up", () => {
         const s = new Scheduler();
         inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
         const t = inject(s, mkThread(2, ThreadState.RUNNING));
@@ -644,7 +657,7 @@ describe("scheduler/resumeThread — switch policy", () => {
         (s as any).switchRequested = false;
         s.resumeThread(t.handle);
         expect(t.state).toBe(ThreadState.READY);
-        expect((s as any).switchRequested).toBe(true);
+        expect((s as any).switchRequested).toBe(false);
     });
 
     test("a resume of an already-runnable thread does not", () => {

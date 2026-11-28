@@ -246,6 +246,7 @@ export function serializeThreads(): unknown {
         currentThreadId, runQueue, count: threads.length, threads,
         suspendWait: sched.suspendWaitStats ? { ...sched.suspendWaitStats } : null,
         starvation: sched.starvationStats ? { ...sched.starvationStats } : null,
+        dispatch: sched.dispatchStats ? { ...sched.dispatchStats } : null,
         // Stack footprint + release ledger: a thread-churn leak is invisible in a point
         // sample of the thread list, and `stats.held*` names whatever is refusing release.
         stacks: sched.getStackFootprint?.() ?? null,
