@@ -40,6 +40,7 @@ import {
 export { WBUF_ARG_PAYLOAD, WBUF_ARG_SHADER_CONSTANT, WBUF_ARG_UP_DRAW };
 import { cpuViews, cpuViewsForBuffer, readEip, readRetiredInsns, PROXY_BASELINE } from '../cpu/cpu-views';
 import { PF_HALT_TARGET, TRAP_MARKER_VECTOR } from '../bootloader';
+import { apiTranscript, type ApiTranscriptEntry } from './api-transcript';
 import { faultRecorder, cr2RegisterCandidates, isFaultEipConsistent, analyzeIndirectCallFault, classifyWildTransfer } from '../memory/fault-recorder';
 import { stubRegistry } from '../diagnostics/stub-registry';
 import { apiCensus, isHresultThunk } from '../diagnostics/api-census';
@@ -719,6 +720,7 @@ export class ThunkDispatcher {
 
     constructor(v86: any, thunkGenerator: ThunkGenerator) {
         this.v86 = v86;
+        apiTranscript.armFromFlag();
         this.thunkGenerator = thunkGenerator;
         // Arrays already initialized above
 
@@ -1119,7 +1121,7 @@ export class ThunkDispatcher {
         this.lastExpectedEspAfterReturn = esp + 4 + cleanup;
         this.lastThunkIdAfterReturn = id;
         this.lastThunkNameAfterReturn = name;
-        this.winApiRing.recordReturnValue(this.regsRaw[0] >>> 0);
+        this.recordReturnValue(this.regsRaw[0] >>> 0);
         this.recordShadowStackAtEntry(id, esp);
         this.setBoundaryAndNotify(cpu, ThunkBoundaryKind.THUNK_STUB, cleanup);
     }
@@ -3387,7 +3389,7 @@ export class ThunkDispatcher {
         // Optimized check for simple number return
         if (typeof result === 'number') {
             reg32[0] = result >>> 0;
-            this.winApiRing.recordReturnValue(result >>> 0); // crash-diagnosis ring
+            this.recordReturnValue(result >>> 0); // crash-diagnosis ring
             const allowStub = this.wndProcThunkFlags[id] !== 0 || this.isDefaultWndProcId(id, name)
                 || this.isDirectCallEntry(id, espAtEntry);
             if (!this.validateReturnAddrFast(espAtEntry, allowStub)) {
@@ -3438,7 +3440,7 @@ export class ThunkDispatcher {
 
         const thunkRes = result as ThunkResult;
         reg32[0] = thunkRes.value >>> 0;
-        this.winApiRing.recordReturnValue(thunkRes.value >>> 0); // crash-diagnosis ring
+        this.recordReturnValue(thunkRes.value >>> 0); // crash-diagnosis ring
 
         const mem8 = this.cachedMem8;
         const allowStubSync = this.wndProcThunkFlags[id] !== 0 || this.isDefaultWndProcId(id, name)
@@ -6295,6 +6297,17 @@ export class ThunkDispatcher {
             retAddrBefore = this.cachedDataView.getUint32(esp, true) >>> 0;
         }
         this.winApiRing.record(id, esp, arg0, retAddrBefore, this.currentThreadId);
+        if (apiTranscript.armed) {
+            const view = this.isDataViewValid() ? this.cachedDataView : null;
+            apiTranscript.record(id, this.currentThreadId, retAddrBefore, view, esp, this.memLength);
+        }
+    }
+
+    private recordReturnValue(value: number): void {
+        this.winApiRing.recordReturnValue(value);
+        if (apiTranscript.armed) {
+            apiTranscript.recordReturn(value, this.isDataViewValid() ? this.cachedDataView : null, this.memLength);
+        }
     }
 
     /**
@@ -6440,6 +6453,10 @@ export class ThunkDispatcher {
 
     getLastWinApiTrace(count: number = 16): string[] {
         return this.winApiRing.getTrace(count);
+    }
+
+    getApiTranscript(from: number, count: number): ApiTranscriptEntry[] {
+        return apiTranscript.entries(this.namesTable, this.argCountsTable, from, count);
     }
 
     /**

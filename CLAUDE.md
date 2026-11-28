@@ -446,15 +446,18 @@ Quality Gate (`bun run gate`, mandatory order)
      with a `Date.now()` deadline, which measures host speed and fails on a loaded machine; use
      tools/tests/helpers/progress-wait.ts. LAN test relay clients pool connections with
      packages/lan/test/relay-client-agent.ts. Pinned census, shrink-only)
- 28. bun run gate:d3d9-capture                   (differential native-D3D9 capture. `report:d3d9-capture`
+ 28. bun tools/validate-test-isolation.ts         (a test owns its OS resources, so suites from several worktrees
+     can run at once: no fixed listen/serve/bind port or spawned *_PORT, no fixed tmpdir path —
+     listen on port 0 and read the bound port back, mkdtemp. Pinned census, shrink-only)
+ 29. bun run gate:d3d9-capture                   (differential native-D3D9 capture. `report:d3d9-capture`
      is reporting-only and exits 0 for everything; this wrapper fails on an unreadable/invalid
      capture and on any divergence NOT recorded in tools/d3d9-capture-expected.json — the
      intentional ones of plan/dx9c-review-findings-2026-08-26.md §B2. Record a new intentional
      one with `--update-baseline`)
- 29. bun run report:d3d9-wgsl-validator          (with BS_REQUIRE_WGSL_VALIDATOR=1, so a missing
+ 30. bun run report:d3d9-wgsl-validator          (with BS_REQUIRE_WGSL_VALIDATOR=1, so a missing
      naga is an error instead of a silent skip)
- 30. bun run typecheck
- 31. bun run test                                (also with BS_REQUIRE_WGSL_VALIDATOR=1 — otherwise
+ 31. bun run typecheck
+ 32. bun run test                                (also with BS_REQUIRE_WGSL_VALIDATOR=1 — otherwise
      every describe.skipIf in wgsl-smoke.test.ts vanishes and the suite is green without it)
 
 The default CI job runs `bun run gate` on a checkout without the v86 submodule. It verifies the

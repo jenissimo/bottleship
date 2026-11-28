@@ -265,6 +265,7 @@ function registerAllParticipants(): void {
 }
 
 describe("participant ids", () => {
+    // Reads every source file under src/worker: well under a second alone, I/O-bound under load.
     test("every listed id is registered somewhere, and everything registered is listed", () => {
         registerAllParticipants();
         const listed = new Set<string>(PARTICIPANT_IDS);
@@ -282,7 +283,7 @@ describe("participant ids", () => {
             for (const m of src.matchAll(/savestateParticipants\.add\(\{\s*id: '([^']+)'/g)) registered.add(m[1]!);
         }
         expect([...registered].sort()).toEqual([...listed].sort());
-    });
+    }, 30_000);
 });
 
 describe("kernel32 refusals", () => {
