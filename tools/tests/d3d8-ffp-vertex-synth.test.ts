@@ -425,6 +425,7 @@ function terrainAdapter(lighting: number) {
         programmableLinkAvailable: true,
         ffpVertexPlanner: new D3D8FfpVertexPlanner(),
         drawPlan: new D3D8DrawPlan(),
+        drawOutcomes: { refused: 0, rendered: 0 },
         renderStates,
         textureStates,
         streamSources: [{ vb: 1, stride: 24 }, { vb: 2, stride: 4 }, { vb: 3, stride: 8 }],

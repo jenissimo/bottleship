@@ -2955,8 +2955,18 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Per-draw validation result the GPU tail reads; reused, so a draw allocates nothing. */
     private readonly drawPlan = new D3D8DrawPlan();
 
+    /** Draws refused by validation and draws whose GPU tail ran, on this side. */
+    readonly drawOutcomes = { refused: 0, rendered: 0 };
+
+    /** The executor's draw/skip counters; a front has no executor. */
+    getExecutorStats(): Record<string, number> | null {
+        return this.role === "front" ? null : { ...this.renderer.getRenderStats() };
+    }
+
     drawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {
         const hr = this.validateDrawPrimitive(primitiveType, startVertex, primitiveCount);
+        if (hr !== D3D_OK) this.drawOutcomes.refused++;
+        else if (this.role !== "front") this.drawOutcomes.rendered++;
         if (hr === D3D_OK && this.role !== "front") this.renderDrawPrimitive(primitiveType, startVertex, primitiveCount);
         return hr;
     }
@@ -3258,6 +3268,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): number {
         const hr = this.validateDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
+        if (hr !== D3D_OK) this.drawOutcomes.refused++;
+        else if (this.role !== "front") this.drawOutcomes.rendered++;
         if (hr === D3D_OK && this.role !== "front") this.renderDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
         return hr;
     }

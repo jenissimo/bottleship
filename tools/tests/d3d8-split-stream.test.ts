@@ -13,6 +13,8 @@ import { D3D8TwinArena } from "../../src/worker/backends/webgpu/d3d8/d3d8-twin-a
 import { attachD3D8Split, d3d8SplitAudit, splitFrontExecutor } from "../../src/worker/modules/d3d8/split";
 import { resetSplitStreamForTests, splitStats } from "../../src/worker/render/split/stream";
 import type { WbufSplitClient } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { createComObject, forgetComObject, resourceToDevice } from "../../src/worker/modules/d3d8/shared-state";
+import { releaseBufferReference } from "../../src/worker/modules/d3d8/buffer-lifetime";
 
 const FVF_XYZ_DIFFUSE = 0x042;
 const g = globalThis as Record<string, unknown>;
@@ -70,7 +72,8 @@ beforeEach(() => {
         spyOn(System, "getInstance").mockReturnValue({
             process: {
                 getCurrentMemory: () => { guestReads++; return mem; },
-                memory: { alloc: (n: number) => { const p = next; next += (n + 15) & ~15; return p; }, free() {} },
+                memory: { alloc: (n: number) => { const p = next; next += (n + 15) & ~15; return p; }, free() {},
+                    allocSystemBlock: (n: number) => { const p = next; next += (n + 15) & ~15; return p; }, freeSystemBlock() {} },
             },
             services: { render: { getBackend: () => backend, getActive: () => null, setActive() {}, notifyGuestPresent() {}, notifyCanvasPresent() {}, notifyPresent() {} } },
             gdiContext: { getOverlayCanvas: () => null },
@@ -172,4 +175,28 @@ test("the audit sees a twin that missed a call", () => {
 
 test("a split front that reaches for its executor fails loudly", () => {
     expect(() => (splitFrontExecutor() as unknown as { flush(): void }).flush()).toThrow(/split front reached its executor/);
+});
+
+test("a buffer the front retires inside another call is retired on the twin too", () => {
+    const front = new D3D8DeviceAdapter(splitFrontExecutor(), 32, 32, undefined, "front");
+    const twin = new D3D8DeviceAdapter(twinExecutor() as never, 32, 32, undefined, "render");
+    twin.useTwinArena(new D3D8TwinArena());
+    twin.renderTarget.gpuTextureView = {} as GPUTextureView;
+    attachD3D8Split(front, twin, dispatcher() as never);
+    const vb = createComObject(0x10000);
+    resourceToDevice.set(vb, front);
+    try {
+        front.registerVertexBuffer(vb, front.allocateResourceStorage(64), 64, FVF_XYZ_DIFFUSE, 0, 0);
+        front.setStreamSource(0, vb, 16);
+        expect(releaseBufferReference(vb, "vb")).toBe(0);   // public count 0; the binding keeps it
+        expect(front.vbData.has(vb)).toBe(true);
+        front.setStreamSource(0, 0, 0);                      // the last reference goes inside this call
+        expect(front.vbData.has(vb)).toBe(false);
+        front.present();
+        expect(twin.vbData.has(vb)).toBe(false);
+        expect(d3d8SplitAudit([front]).differences).toEqual([]);
+    } finally {
+        resourceToDevice.delete(vb);
+        forgetComObject(vb);
+    }
 });

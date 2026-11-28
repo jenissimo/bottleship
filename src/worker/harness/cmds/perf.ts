@@ -1166,6 +1166,13 @@ export function registerPerfCommands(svc: HarnessService): void {
             stream: stream.splitStats(!!opts.reset),
             audit,
             replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),
+            devices: [...devices.values()].map((front) => ({
+                front: { ...front.getFrameSnapshot(), draws: { ...front.drawOutcomes } },
+                twin: front.renderTwin ? {
+                    ...front.renderTwin.getFrameSnapshot(), draws: { ...front.renderTwin.drawOutcomes },
+                    executor: front.renderTwin.getExecutorStats(),
+                } : null,
+            })),
         };
     });
 
