@@ -134,6 +134,7 @@ export const d3d8SplitProfile: SplitProfile<D3D8DeviceAdapter> = {
     transforms: TRANSFORMS,
     postRecords: POST_RECORDS,
     unsupported: new Set<string>(),
+    nestedRecorded: new Set<string>(["destroyBuffer"]),
     audited: AUDITED,
     presentDepth: () => 2,
     // A draw the ring carried reads what the guest wrote under an open Lock (undefined in D3D8,

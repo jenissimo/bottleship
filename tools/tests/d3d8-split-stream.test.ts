@@ -198,6 +198,8 @@ test("a buffer the front retires inside another call is retired on the twin too"
         front.setStreamSource(0, 0, 0);                      // the last reference goes inside this call
         expect(front.vbData.has(vb)).toBe(false);
         front.present();
+        // Told, not derived: the twin has no COM counts of its own.
+        expect(splitStats()!.replayedByMethod.destroyBuffer).toBe(1);
         expect(twin.vbData.has(vb)).toBe(false);
         expect(d3d8SplitAudit([front]).differences).toEqual([]);
     } finally {

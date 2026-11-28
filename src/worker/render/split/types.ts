@@ -77,6 +77,10 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
     readonly readbackFences: ReadonlySet<string>;
     readonly transforms: Readonly<Partial<Record<string, SplitTransform<F>>>>;
     readonly postRecords: Readonly<Partial<Record<string, SplitPostRecord<F>>>>;
+    /** Recorded calls the front also makes from inside another call or a ring drain (a resource
+     *  retired by a rebinding): recorded after that call or drained range, so the twin is told
+     *  the front's decision instead of deriving it from state only the front has. */
+    readonly nestedRecorded?: ReadonlySet<string>;
     /** Recorded calls the twin cannot perform yet: counted and named instead of desynchronizing. */
     readonly unsupported: ReadonlySet<string>;
     /** Getters both roles answer from their own state; equal after a flush. */

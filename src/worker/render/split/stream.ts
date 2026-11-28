@@ -54,6 +54,8 @@ class SplitStream {
     private readonly slotProfiles: SplitProfile[] = [];
     /** Every attached profile, once each: their replay brackets enclose every queue run. */
     private readonly profiles: SplitProfile[] = [];
+    /** Nested `nestedRecorded` calls waiting for their outer call: slot, name, args per entry. */
+    private readonly deferred: unknown[] = [];
     /** Fronts whose profile adds records at the end of a ring drain. */
     private readonly drainHooks: Array<{ front: SplitDevice; profile: SplitProfile; emit: SplitEmit }> = [];
     private nextSlot = 0;
@@ -180,13 +182,18 @@ class SplitStream {
             emit: post ? (n, a, r) => this.record(slot, n, a, r) : null,
             unsupported: profile.unsupported.has(name), fence: profile.fences.has(name),
             readbackFence: profile.readbackFences.has(name),
+            nested: profile.nestedRecorded?.has(name) === true,
         };
         // Fixed arity and no `arguments`: the ring handlers and state-block applies call these
         // ~20k times a frame with recording suppressed, and a function that names `arguments`
         // materializes it on every call. No recorded method takes more than ten arguments.
         return function (this: SplitDevice, a0?: unknown, a1?: unknown, a2?: unknown, a3?: unknown, a4?: unknown,
             a5?: unknown, a6?: unknown, a7?: unknown, a8?: unknown, a9?: unknown): unknown {
-            if (stream.depth !== 0 || stream.suppress !== 0) return orig.call(this, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+            if (stream.depth !== 0 || stream.suppress !== 0) {
+                const result = orig.call(this, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+                if (site.nested && stream.replaying === 0) stream.deferNested(site, [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9]);
+                return result;
+            }
             return stream.recordCall(this, site, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
         };
     }
@@ -233,6 +240,7 @@ class SplitStream {
         }
         if (site.post) site.post(device, args, result, site.emit!);
         else if (record) this.record(slot, recName, recArgs, result);
+        if (this.deferred.length !== 0) this.recordDeferred();
         if (site.fence) this.flush();
         else if (site.readbackFence && result !== null && typeof result === "object"
             && typeof (result as Promise<unknown>).then === "function") this.flush();
@@ -273,9 +281,25 @@ class SplitStream {
         this.stats.recordedBytes += bytes;
     }
 
+    /** A nested call of a `nestedRecorded` method: it reaches the twin after the call it ran
+     *  in (recorded once that returns) or after the ring range it was drained from. */
+    deferNested(site: RecordSite, args: Args): void {
+        let argc = args.length;
+        while (argc > 0 && args[argc - 1] === undefined) argc--;
+        args.length = argc;
+        this.deferred.push(site.slot, site.name, args);
+    }
+
+    private recordDeferred(): void {
+        const d = this.deferred;
+        for (let i = 0; i < d.length; i += 3) this.record(d[i] as number, d[i + 1] as string, d[i + 2] as Args, undefined);
+        d.length = 0;
+    }
+
     /** Bring the twins current: run (or ship) everything queued. */
     flush(): void {
         if (this.replaying !== 0) return;
+        if (this.deferred.length !== 0) this.recordDeferred();
         this.stats.fences++;
         this.dispatcher.executeWbufQueue();
     }
@@ -338,6 +362,7 @@ class SplitStream {
 
 /** A recorded method's per-name constants, resolved once when the wrapper is installed. */
 interface RecordSite {
+    readonly nested: boolean;
     readonly slot: number;
     readonly name: string;
     readonly orig: Fn;
