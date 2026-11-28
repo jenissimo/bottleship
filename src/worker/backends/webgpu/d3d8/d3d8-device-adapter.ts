@@ -3990,8 +3990,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
         if (render.getActive() !== this) render.setActive(this);
-        // A split front's twin brings the canvas edge with its own present.
-        if (this.role === "front") render.notifyGuestPresent();
+        // A split front's twin brings the canvas edge with its own present; under the debug
+        // `__splitDropReplay` no twin presents, so the front stands in for that edge.
+        if (this.role === "front" && (globalThis as { __splitDropReplay?: boolean }).__splitDropReplay !== true) render.notifyGuestPresent();
         else render.notifyPresent("d3d8");
         frameCapture.onFrameEnd("d3d8"); // harness CaptureBus frame boundary (D3D8)
         const now = performance.now();
