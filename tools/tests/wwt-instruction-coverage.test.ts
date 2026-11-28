@@ -182,7 +182,38 @@ const PRECISION: Array<[string, number[], number[], (r: (x: number) => number) =
         r => r(r(Math.fround(0.1) + Math.fround(0.2)) * 0.5)],
     ["fadd 1+2^-30", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -30)], r => r(1 + 2 ** -30)],
     ["fmul keeps the exponent", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(1e300), ...f64(3)], r => r(3e300)],
+    // Results that are not normal binary32 values take the exact rounding; the rest round through binary32.
+    ["fdiv binary64 subnormal", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(2 ** -1030), ...f64(3)], r => r(2 ** -1030 / 3)],
+    ["fdiv binary32 subnormal range", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(2 ** -130), ...f64(3)], r => r(2 ** -130 / 3)],
+    ["fmul above binary32 max", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(3.4028234663852886e38), ...f64(1 + 2 ** -20)],
+        r => r(3.4028234663852886e38 * (1 + 2 ** -20))],
+    ["fmul binary64 max carries to infinity", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(Number.MAX_VALUE), ...f64(1)],
+        r => r(Number.MAX_VALUE)],
+    ["fmul infinity", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(-Infinity), ...f64(3)], () => -Infinity],
+    ["fadd NaN", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(NaN), ...f64(1)], () => NaN],
+    ["fmul negative zero", [0xdd, 0x06, 0xdc, 0x4e, 0x08], [...f64(-0), ...f64(5)], () => -0],
+    ["fsub to zero", [0xdd, 0x06, 0xdc, 0x66, 0x08], [...f64(1.5), ...f64(1.5)], () => 0],
+    ["fdiv negative", [0xdd, 0x06, 0xdc, 0x76, 0x08], [...f64(-1), ...f64(3)], r => r(-1 / 3)],
+    ["fadd tie rounds to even", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1), ...f64(2 ** -24)], r => r(1 + 2 ** -24)],
+    ["fadd tie rounds up to even", [0xdd, 0x06, 0xdc, 0x46, 0x08], [...f64(1 + 2 ** -23), ...f64(2 ** -24)],
+        r => r(1 + 2 ** -23 + 2 ** -24)],
 ];
+// Seeded operands whose products and quotients span the binary64 range, subnormals and overflow included.
+{
+    let seed = 0x2545f491;
+    const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0);
+    const operand = () => {
+        const view = new DataView(new ArrayBuffer(8));
+        view.setUint32(0, (next() & 0x800fffff) | (next() % 0x7ff) << 20);
+        view.setUint32(4, next());
+        return view.getFloat64(0);
+    };
+    for (let i = 0; i < 48; i++) {
+        const a = operand(), b = operand();
+        const [ops, value] = i & 1 ? [[0xdd, 0x06, 0xdc, 0x76, 0x08], a / b] : [[0xdd, 0x06, 0xdc, 0x4e, 0x08], a * b];
+        PRECISION.push([`${i & 1 ? "fdiv" : "fmul"} ${a} ${b}`, ops, [...f64(a), ...f64(b)], r => r(value)]);
+    }
+}
 for (const [name, ops, data, expected] of PRECISION) {
     for (const [pc, cw, round] of [["24", 0x07f, round24], ["53", 0x27f, (x: number) => x]] as const) {
         cases.push({
@@ -193,6 +224,15 @@ for (const [name, ops, data, expected] of PRECISION) {
         });
     }
 }
+
+// fldcw [esi+16] (PC=24); fld1; fdiv qword [esi]; fldcw [esi+18] (PC=53); fdiv qword [esi]; fstp qword [edi]:
+// each operation rounds by the control word in force when it runs, within one block.
+cases.push({
+    name: "precision control changes between operations", output: 8,
+    body: [...FNINIT, 0xd9, 0x6e, 0x10, 0xd9, 0xe8, 0xdc, 0x36, 0xd9, 0x6e, 0x12, 0xdc, 0x36, 0xdd, 0x1f],
+    input: [...f64(3), ...Array(8).fill(0), ...u16(0x07f), ...u16(0x27f)],
+    expect: () => f64(round24(1 / 3) / 3),
+});
 
 // fbld; fbstp: an 18-digit value survives where the register is exact.
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
@@ -541,7 +581,7 @@ describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", ki
         const gdt = 0x8000, idt = 0x9000, handlers = 0xa000, entry = 0x30000, stack = 0x58000;
         view.setUint32(gdt + 8, 0x0000ffff, true); view.setUint32(gdt + 12, 0x00cf9a00, true);
         for (const sel of [0x10, 0x18]) { view.setUint32(gdt + sel, 0x0000ffff, true); view.setUint32(gdt + sel + 4, 0x00cf9200, true); }
-        for (const vector of [5, 6]) {
+        for (const vector of [0, 4, 5, 6]) {
             const handler = handlers + vector * 16;
             core.mem8.set([0xb8, vector, 0, 0, 0, 0xef, 0xeb, 0xfe], handler); // mov eax, vector; out dx, eax; jmp $
             view.setUint32(idt + vector * 8, (handler & 0xffff) | 0x80000, true);
@@ -613,6 +653,23 @@ describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", ki
         expect([view.getUint32(24, true), zf(28), view.getUint32(32, true)]).toEqual([0x00c09a00, true, 0xffffffff]);
         expect([zf(36), zf(40), zf(44)]).toEqual([true, false, true]);
         expect([view.getUint32(48, true), zf(52)]).toEqual([0x55555555, false]);
+    });
+
+    // EDX is the probe port (0x1234), so div ecx with ECX=1 has a quotient that does not fit.
+    test("a zero divisor and a quotient that does not fit are both delivered to the #DE gate at the instruction", async () => {
+        for (const ecx of [0, 1]) {
+            const { received, frame } = await deliver([0xf7, 0xf1], { 1: ecx });
+            expect(received).toEqual([0]);
+            expect(frame).toEqual([0x30000, 0x08]);
+        }
+    });
+
+    test("into traps to the #OF gate after itself only when OF is set", async () => {
+        const clear = await deliver([0x31, 0xc0, 0xce, 0xb8, ...le32(0x77), 0xef]);   // xor eax, eax; into; out 0x1234, 0x77
+        expect(clear.received).toEqual([0x77]);
+        const set = await deliver([0xb0, 0x7f, 0x04, 0x01, 0xce]);                  // mov al, 0x7f; add al, 1; into
+        expect(set.received).toEqual([4]);
+        expect(set.frame).toEqual([0x30005, 0x08]);
     });
 
     test("bound outside the bounds is delivered to the #BR gate", async () => {

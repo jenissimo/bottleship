@@ -76,6 +76,16 @@ describe("bootloader DllMain table", () => {
         expect(table.getBigUint64(list.length * 8, true)).toBe(0n);
     });
 
+    // #DE reaches the dispatcher with the #UD frame (dummy error code, saved EAX and EDX), so it
+    // is delivered through the guest's SEH like the other recoverable vectors.
+    test("the #DE gate saves EAX and EDX over a dummy error code before signalling", () => {
+        const { code, idtAddress } = createBootloader(0x401000, 0x4108cc8, []);
+        const view = new DataView(code.buffer);
+        const gate = idtAddress - LOAD;
+        const handler = (view.getUint16(gate, true) | view.getUint16(gate + 6, true) << 16) - LOAD;
+        expect([...code.subarray(handler, handler + 9)]).toEqual([0x6a, 0x00, 0x50, 0x52, 0xb8, 0x00, 0x00, 0xad, 0xde]);
+    });
+
     test("more DLLs than the image can list is an error, not a corrupt boot", () => {
         expect(() => createBootloader(0x401000, 0x4108cc8, dlls(200))).toThrow();
     });

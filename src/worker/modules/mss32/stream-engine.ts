@@ -530,6 +530,8 @@ export type StreamSniff =
     | "other-audio"
     /** Not audio at all — AIL_open_stream must FAIL, exactly as real Miles does. */
     | "not-audio"
+    /** No such file, or a directory: Miles cannot open it, so AIL_open_stream fails too. */
+    | "not-found"
     /** Could not be read without blocking; the caller falls back to the async open. */
     | "unknown";
 
@@ -551,7 +553,8 @@ export function sniffVfsStream(ctx: MSSContext, stream: MSSStream, path: string)
     } catch {
         return "unknown";
     }
-    if (!handle) return "unknown";
+    // A folder scan hands over "." and "..": a directory is never a stream.
+    if (!handle) return fs.fileExists(path) ? "unknown" : "not-found";
 
     const fileSize = fs.getFileSize(handle.path);
     if (fileSize <= 0) return "not-audio";

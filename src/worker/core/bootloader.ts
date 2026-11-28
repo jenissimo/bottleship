@@ -215,7 +215,7 @@ export function createBootloader(
     const hPfOff = hGpOff + handlerSize;
     const hInt2eOff = hPfOff + handlerSize;
     const hInt80Off = hInt2eOff + handlerSize;
-    const hDeOff = hInt80Off + handlerSize; // #DE (Division Error) - recoverable
+    const hDeOff = hInt80Off + handlerSize; // #DE (divide error) - recoverable
     // Trap vectors a guest raises DELIBERATELY: INT 3 is how anti-debug code probes for a
     // debugger, INTO how compiled overflow checks report. Both must reach the guest's SEH
     // as EXCEPTION_BREAKPOINT / EXCEPTION_INT_OVERFLOW; the generic halt handler would
@@ -274,11 +274,8 @@ export function createBootloader(
         createHaltHandlerBytes(0xdead0080, false),
         hInt80Off
     );
-    finalBuffer.set(
-        createRecoverableHandlerBytes(0xdead0000),
-        hDeOff
-    ); // #DE - recoverable via IRET
     // None of these pushes an error code, so they share the #UD frame shape (dummy pushed).
+    finalBuffer.set(createRecoverableFaultHandler(0xdead0000, true), hDeOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.bp, true), hBpOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.of, true), hOfOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.br, true), hBrOff);
@@ -350,26 +347,6 @@ function createHaltHandlerBytes(
     // CLI; HLT; JMP $-1
     bytes.push(0xfa, 0xf4, 0xeb, 0xfe);
     return new Uint8Array(bytes);
-}
-
-/**
- * Creates a recoverable exception handler that uses IRET instead of HLT.
- * The thunk dispatcher can modify the interrupt frame on the stack to skip
- * the faulting instruction before IRET resumes execution.
- *
- * Handler: MOV EAX, thunkId; MOV EDX, 0xB077; OUT DX, EAX; IRET (12 bytes)
- */
-function createRecoverableHandlerBytes(thunkId: number): Uint8Array {
-    return new Uint8Array([
-        0xb8,                           // MOV EAX, imm32
-        thunkId & 0xff,
-        (thunkId >> 8) & 0xff,
-        (thunkId >> 16) & 0xff,
-        (thunkId >> 24) & 0xff,
-        0xba, 0x77, 0xb0, 0x00, 0x00,  // MOV EDX, 0xB077
-        0xef,                           // OUT DX, EAX
-        0xcf,                           // IRET
-    ]);
 }
 
 /**

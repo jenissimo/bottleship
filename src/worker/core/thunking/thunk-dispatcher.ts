@@ -40,6 +40,7 @@ import {
 export { WBUF_ARG_PAYLOAD, WBUF_ARG_SHADER_CONSTANT, WBUF_ARG_UP_DRAW };
 import { cpuViews, cpuViewsForBuffer, readEip, readRetiredInsns, PROXY_BASELINE } from '../cpu/cpu-views';
 import { PF_HALT_TARGET, TRAP_MARKER_VECTOR } from '../bootloader';
+import { divideErrorStatus } from '../cpu/divide-error';
 import { apiTranscript, type ApiTranscriptEntry } from './api-transcript';
 import { faultRecorder, cr2RegisterCandidates, isFaultEipConsistent, analyzeIndirectCallFault, classifyWildTransfer } from '../memory/fault-recorder';
 import { stubRegistry } from '../diagnostics/stub-registry';
@@ -342,9 +343,9 @@ const EXCEPTION_CODE_FOR_VECTOR: Record<number, number> = {
     0x06: 0xC000001D,   // #UD  → EXCEPTION_ILLEGAL_INSTRUCTION
     0x0D: 0xC0000005,   // #GP  → EXCEPTION_ACCESS_VIOLATION (user-mode #GP)
 };
-const VECTOR_NAME: Record<number, string> = { 0x03: '#BP', 0x04: '#OF', 0x05: '#BR', 0x06: '#UD', 0x0D: '#GP' };
+const VECTOR_NAME: Record<number, string> = { 0x00: '#DE', 0x03: '#BP', 0x04: '#OF', 0x05: '#BR', 0x06: '#UD', 0x0D: '#GP' };
 const VECTOR_DESCRIPTION: Record<number, string> = {
-    0x03: 'breakpoint', 0x04: 'integer overflow', 0x05: 'bound range exceeded',
+    0x00: 'divide error', 0x03: 'breakpoint', 0x04: 'integer overflow', 0x05: 'bound range exceeded',
     0x06: 'illegal instruction', 0x0D: 'general protection',
 };
 
@@ -6620,23 +6621,16 @@ export class ThunkDispatcher {
 
         const marker = functionId & 0xFFFF;
 
-        // Recoverable #DE (Division Error, vector 0) � skip the faulting DIV/IDIV
-        // Handler uses IRET so we must fix up the interrupt frame before returning
-        if (marker === 0x0000) {
-            this._handleRecoverableDivisionError(cpu);
-            return;
-        }
-
         // Recoverable #PF (Page Fault, vector 14) � handler uses IRET to retry
         if (marker === 0x000E) {
             this._handleRecoverablePageFault(cpu);
             return;
         }
 
-        // Recoverable #UD (vector 6) / #GP (vector 13) — handler uses IRET; the JS
+        // Recoverable #DE (vector 0) / #UD (vector 6) / #GP (vector 13) — handler uses IRET; the JS
         // side picks the outcome (SEH dispatch / thread termination / halt) by
         // rewriting the frame's return EIP.
-        if (marker === 0x0006 || marker === 0x000D) {
+        if (marker === 0x0000 || marker === 0x0006 || marker === 0x000D) {
             this._handleRecoverableCpuException(marker, cpu);
             return;
         }
@@ -7130,7 +7124,9 @@ export class ThunkDispatcher {
         // the faulting EIP. A trap pushes the address of the NEXT instruction, and KiTrap03
         // backs that up by the one INT 3 byte so the record names the trap itself.
         const isGp = vector === 0x0d;
-        const exceptionCode = EXCEPTION_CODE_FOR_VECTOR[vector] ?? 0xC0000005;
+        const exceptionCode = vector === 0x00
+            ? this._divideErrorStatus(cpu, view, faultingEip, savedEax, savedEdx, esp + 24)
+            : EXCEPTION_CODE_FOR_VECTOR[vector] ?? 0xC0000005;
         const faultAddr = isGp ? 0xFFFFFFFF : (vector === 0x03 ? (faultingEip - 1) >>> 0 : faultingEip);
 
         // Live EAX/EDX hold the OUT scratch; the handler tail POPs the real values
@@ -8160,261 +8156,17 @@ export class ThunkDispatcher {
         return null; // Too complex — trampoline will handle it
     }
 
-    private _handleRecoverableDivisionError(cpu: any): void {
-        const mem = this.cachedMem8;
-        if (!mem || !this.isDataViewValid()) {
-            Logger.error(LogCategory.SYSTEM, `#DE: Cannot recover - memory not available`);
-            return;
-        }
-
-        const esp = cpu.reg32[4] >>> 0;
-        const view = this.cachedDataView!;
-
-        if (esp + 12 > this.memLength) {
-            Logger.error(LogCategory.SYSTEM, `#DE: Cannot recover - ESP=0x${esp.toString(16)} out of range`);
-            return;
-        }
-
-        const faultingEip = view.getUint32(esp, true) >>> 0;
-
-        // Parse the faulting DIV/IDIV instruction to determine its length
-        const instrLen = this._getDivInstructionLength(mem, faultingEip);
-        if (instrLen < 0) {
-            Logger.error(LogCategory.SYSTEM,
-                `#DE: Cannot parse instruction at 0x${faultingEip.toString(16)}, falling back to fatal`);
-            this._dumpExceptionContext(0x0000, cpu);
-            return;
-        }
-
-        const newEip = (faultingEip + instrLen) >>> 0;
-
-        // Advance EIP on the interrupt frame so IRET resumes past the faulting instruction
-        view.setUint32(esp, newEip, true);
-
-        // Set EAX=0 (quotient), EDX=0 (remainder) � safe "result" for division by zero
-        cpu.reg32[0] = 0;
-        cpu.reg32[2] = 0;
-
-        // Log with module info
-        const moduleRegistry = System.getInstance().process?.moduleRegistry;
-        let modInfo = '';
-        if (moduleRegistry) {
-            const mod = moduleRegistry.getModuleContainingAddress(faultingEip);
-            if (mod) {
-                modInfo = ` (${mod.name}+0x${(faultingEip - mod.baseAddress).toString(16)})`;
-            }
-        }
-
-        // Dump 16 bytes of instruction context around the faulting address
-        let instrContext = '';
-        const contextStart = Math.max(0, faultingEip - 4);
-        const contextEnd = Math.min(this.memLength, faultingEip + 12);
-        if (contextEnd > contextStart) {
-            const ctxBytes: string[] = [];
-            for (let i = contextStart; i < contextEnd; i++) {
-                // Mark the faulting instruction start with brackets
-                if (i === faultingEip) ctxBytes.push('[');
-                ctxBytes.push(mem[i].toString(16).padStart(2, '0'));
-                if (i === faultingEip + instrLen - 1) ctxBytes.push(']');
-            }
-            instrContext = ` ctx@0x${contextStart.toString(16)}: ${ctxBytes.join(' ')}`;
-        }
-
-        // Full register dump
-        const regDump =
-            `EAX=0x${(cpu.reg32[0] >>> 0).toString(16).padStart(8, '0')} ` +
-            `ECX=0x${(cpu.reg32[1] >>> 0).toString(16).padStart(8, '0')} ` +
-            `EDX=0x${(cpu.reg32[2] >>> 0).toString(16).padStart(8, '0')} ` +
-            `EBX=0x${(cpu.reg32[3] >>> 0).toString(16).padStart(8, '0')}\n` +
-            `  ESP=0x${(cpu.reg32[4] >>> 0).toString(16).padStart(8, '0')} ` +
-            `EBP=0x${(cpu.reg32[5] >>> 0).toString(16).padStart(8, '0')} ` +
-            `ESI=0x${(cpu.reg32[6] >>> 0).toString(16).padStart(8, '0')} ` +
-            `EDI=0x${(cpu.reg32[7] >>> 0).toString(16).padStart(8, '0')}`;
-
-        // Diagnostic: when the divisor is a memory operand [base+disp], dump the
-        // containing struct + a guest backtrace. Distinguishes "descriptor page
-        // zeroed / never initialised" (all-zero) from "one bad field". Reusable.
-        let divDiag = '';
-        const opnd = this._decodeDivMemOperand(mem, faultingEip);
-        if (opnd && cpu.reg32) {
-            const base = cpu.reg32[opnd.regIdx] >>> 0;
-            const structAddr = (base + opnd.disp) >>> 0; // start of the divisor's struct (disp folds the field off)
-            const dumpFrom = base >>> 0;
-            if (dumpFrom + 0x40 <= this.memLength) {
-                const words: string[] = [];
-                for (let i = 0; i < 0x40; i += 4) {
-                    words.push(`+${i.toString(16).padStart(2, '0')}=0x${(view.getUint32(dumpFrom + i, true) >>> 0).toString(16).padStart(8, '0')}`);
-                }
-                divDiag = `\n  divisor base=${opnd.name}=0x${base.toString(16)} disp=0x${opnd.disp.toString(16)} (operand@0x${structAddr.toString(16)})\n` +
-                    `  struct[${opnd.name}]: ${words.join(' ')}`;
-            }
-        }
-        // Classify the divisor base address: which AddressSpace region/kind/owner owns
-        // it (HEAP vs MODULES vs a VirtualAlloc/mmap region), to tell "heap block" from
-        // "VirtualAlloc/mmap overlap". Also classify the struct's +0 'next' pointer.
-        let regDiag = '';
-        try {
-            const proc: any = System.getInstance().process;
-            const as: any = proc?.addressSpace ?? proc?.memory?.addressSpace;
-            const describe = (a: number): string => {
-                const r = as?.getRegion?.(a >>> 0);
-                if (!r) return `0x${(a >>> 0).toString(16)}:<no-region>`;
-                return `0x${(a >>> 0).toString(16)}:${r.kind}${r.owner ? '/' + r.owner : ''}${r.tag ? '(' + r.tag + ')' : ''}@0x${r.base.toString(16)}+0x${r.size.toString(16)}`;
-            };
-            if (opnd && cpu.reg32) {
-                const base = cpu.reg32[opnd.regIdx] >>> 0;
-                const nextPtr = (this.cachedDataView && base + 4 <= this.memLength) ? (view.getUint32(base, true) >>> 0) : 0;
-                regDiag = `\n  region[base]=${describe(base)}\n  region[+0 next=0x${nextPtr.toString(16)}]=${describe(nextPtr)}`;
-            }
-        } catch { /* best-effort */ }
-        // Slab free-list health at fault time. A cycle / self-pointer / bad-header /
-        // out-of-bounds entry is the signature of a double-free or a cross-thread
-        // free-list race (same block handed out twice → MPQ handle aliases the Fog
-        // descriptor). ok=true means the slab list is clean → corruption is elsewhere.
-        let slabDiag = '';
-        try {
-            const audit = (globalThis as any).slabFreelistAudit?.();
-            if (audit) slabDiag = `\n  slabFreelist: ok=${audit.ok} corruptBins=[${(audit.corruptBins || []).join(',')}]`;
-            const classify = (globalThis as any).classifyHeapPtr;
-            if (classify && opnd && cpu.reg32) {
-                const base = cpu.reg32[opnd.regIdx] >>> 0;
-                // EDI/ECX are the usual param_2 / region-base regs at these two sites.
-                const edi = cpu.reg32[7] >>> 0, ecx = cpu.reg32[1] >>> 0;
-                slabDiag += `\n  classify[descriptor ${opnd.name}]=${JSON.stringify(classify(base))}` +
-                    `\n  classify[EDI=0x${edi.toString(16)}]=${JSON.stringify(classify(edi))}` +
-                    `\n  classify[ECX=0x${ecx.toString(16)}]=${JSON.stringify(classify(ecx))}`;
-            }
-        } catch { /* best-effort */ }
-        // Large-alloc lifecycle history of the divisor's base address (the Fog
-        // descriptor pointer). The alloc/free SEQUENCE + per-event caller module is
-        // decisive: alloc→free→alloc(by a different module) = UAF-reuse; alloc→alloc
-        // with no intervening free = double-hand-out; a single allocator only = the
-        // Fog table field was stomped (corruption). Pulls from the long ≥64KB ring
-        // that survives the whole session (process.ts), unlike the generic event ring.
-        let histDiag = '';
-        try {
-            const hist = (globalThis as any).largeAllocHistory;
-            if (hist && opnd && cpu.reg32) {
-                const base = cpu.reg32[opnd.regIdx] >>> 0;
-                const h = hist(base, 0x20000);
-                if (h && h.length) {
-                    histDiag = `\n  largeAllocHistory[0x${base.toString(16)} ±0x20000] (${h.length} events, last 14):` +
-                        h.slice(-14).map((e: any) =>
-                            `\n    ${e.t} ${e.op.padEnd(5)} ${e.addr} sz=${e.size}${e.overlaps ? ' *' : ''}  ${e.bt}`).join('');
-                } else {
-                    histDiag = `\n  largeAllocHistory[0x${base.toString(16)}]: (no ≥64KB events in range)`;
-                }
-            }
-        } catch { /* best-effort */ }
-
-        let btDiag = '';
-        try {
-            const bt = this.getGuestCallStack(undefined, 0x400, 8);
-            btDiag = `\n  bt: ${bt.frames.slice(0, 8).map(f => f.moduleName ? `${f.moduleName}+0x${f.moduleOffset.toString(16)}` : `0x${f.retAddr.toString(16)}`).join(' <- ')}`;
-        } catch { /* best-effort */ }
-
-        Logger.warn(LogCategory.SYSTEM,
-            `#DE (Division Error) at 0x${faultingEip.toString(16)}${modInfo}${instrContext}\n` +
-            `  ${regDump}\n` +
-            `  Skipping ${instrLen}-byte instruction, EAX=EDX=0, resuming at 0x${newEip.toString(16)}` +
-            divDiag + regDiag + slabDiag + histDiag + btDiag);
-    }
-
-    /**
-     * Decode the memory operand of a DIV/IDIV (F6/F7 /6|/7) into its base GP
-     * register index + displacement, for diagnostic struct dumps. Returns null
-     * for register operands (mod=3), SIB-indexed, or unparseable forms — the
-     * common game cases ([reg+disp8]/[reg+disp32]) are what we care about.
-     */
-    private _decodeDivMemOperand(mem: Uint8Array, eip: number): { regIdx: number; name: string; disp: number } | null {
-        if (eip + 16 > this.memLength) return null;
-        let offset = 0;
-        while (offset < 8) {
-            const b = mem[eip + offset];
-            if (b === 0x66 || b === 0x67 || b === 0xF0 || b === 0xF2 || b === 0xF3 ||
-                b === 0x26 || b === 0x2E || b === 0x36 || b === 0x3E || b === 0x64 || b === 0x65) { offset++; } else { break; }
-        }
-        const opcode = mem[eip + offset]; offset++;
-        if (opcode !== 0xF6 && opcode !== 0xF7) return null;
-        const modrm = mem[eip + offset]; offset++;
-        const mod = (modrm >> 6) & 3;
-        const rm = modrm & 7;
-        if (mod === 3 || rm === 4) return null; // register operand or SIB — skip
-        if (mod === 0 && rm === 5) return null; // [disp32], no base reg
-        let disp = 0;
-        if (mod === 1) { disp = (mem[eip + offset] << 24) >> 24; } // sign-extend disp8
-        else if (mod === 2) { disp = (mem[eip + offset] | mem[eip + offset + 1] << 8 | mem[eip + offset + 2] << 16 | mem[eip + offset + 3] << 24); }
-        const names = ['EAX', 'ECX', 'EDX', 'EBX', 'ESP', 'EBP', 'ESI', 'EDI'];
-        return { regIdx: rm, name: names[rm], disp };
-    }
-
-    /**
-     * Parse the length of a DIV/IDIV instruction at the given address.
-     * Handles: F6 /6 (DIV r/m8), F6 /7 (IDIV r/m8),
-     *          F7 /6 (DIV r/m32), F7 /7 (IDIV r/m32), D4 ib (AAM).
-     * Returns -1 if the instruction cannot be parsed.
-     */
-    private _getDivInstructionLength(mem: Uint8Array, eip: number): number {
-        if (eip + 16 > this.memLength) return -1;
-
-        let offset = 0;
-
-        // Skip instruction prefixes
-        while (offset < 8) {
-            const b = mem[eip + offset];
-            if (b === 0x66 || b === 0x67 || b === 0xF0 || b === 0xF2 || b === 0xF3 ||
-                b === 0x26 || b === 0x2E || b === 0x36 || b === 0x3E || b === 0x64 || b === 0x65) {
-                offset++;
-            } else {
-                break;
-            }
-        }
-
-        const opcode = mem[eip + offset];
-        offset++; // past opcode
-
-        // AAM imm8 (D4 ib) � can cause #DE if imm8 = 0
-        if (opcode === 0xD4) {
-            return offset + 1;
-        }
-
-        // DIV/IDIV: F6 (byte) or F7 (dword)
-        if (opcode !== 0xF6 && opcode !== 0xF7) {
-            return -1;
-        }
-
-        // Parse ModR/M byte
-        const modrm = mem[eip + offset];
-        offset++; // past ModR/M
-
-        const mod = (modrm >> 6) & 3;
-        const rm = modrm & 7;
-
-        // mod=11: register operand, no displacement
-        if (mod === 3) {
-            return offset;
-        }
-
-        // SIB byte if rm=4
-        let sibBase = 0;
-        if (rm === 4) {
-            sibBase = mem[eip + offset] & 7;
-            offset++; // past SIB
-        }
-
-        // Displacement
-        if (mod === 0) {
-            // Special cases: rm=5 > disp32, SIB with base=5 > disp32
-            if (rm === 5 || (rm === 4 && sibBase === 5)) {
-                offset += 4;
-            }
-        } else if (mod === 1) {
-            offset += 1; // disp8
-        } else {
-            offset += 4; // disp32
-        }
-
-        return offset;
+    /** The status a #DE is raised as, from the divisor the faulting instruction names. */
+    private _divideErrorStatus(cpu: any, view: DataView, eip: number, eax: number, edx: number, esp: number): number {
+        const live = cpuViews(cpu);
+        const regs = [eax, live.reg32[1]!, edx, live.reg32[3]!, esp, live.reg32[5]!, live.reg32[6]!, live.reg32[7]!];
+        const limit = this.memLength;
+        return divideErrorStatus({
+            regs,
+            segmentBases: live.segmentOffsets,
+            read: (address, size) => address + size > limit ? null
+                : size === 1 ? view.getUint8(address) : size === 2 ? view.getUint16(address, true) : view.getUint32(address, true),
+        }, eip);
     }
 
     private _slowPathHandleInvalidId(functionId: number, cpu: any): void {
