@@ -15,7 +15,28 @@ import { registerDDrawSurfaceSource } from '../../modules/ddraw/surface-device-l
 
 let vtables: Record<string, VTableInfo> | null = null;
 
-export const devices: Map<number, D3D8DeviceAdapter> = new Map();
+/**
+ * Split D3D8 (modules/d3d8/split.ts): while the call stream replays, the device registry the
+ * ring handlers read answers with each device's render twin, so the same handler code drives
+ * the twin. A device without a twin answers nothing then: the front applied its ring entries
+ * when it drained them, and a queued copy (queued because some other split device armed the
+ * stream) must not apply twice.
+ * @transient(balanced within one replay)
+ */
+// @transient(balanced within one replay)
+let splitReplayDepth = 0;
+export function beginD3D8SplitReplay(): void { splitReplayDepth++; }
+export function endD3D8SplitReplay(): void { splitReplayDepth--; }
+export function isD3D8SplitReplay(): boolean { return splitReplayDepth !== 0; }
+
+class D3D8DeviceRegistry extends Map<number, D3D8DeviceAdapter> {
+    override get(key: number): D3D8DeviceAdapter | undefined {
+        const device = super.get(key);
+        return splitReplayDepth === 0 || device === undefined ? device : (device.renderTwin ?? undefined);
+    }
+}
+
+export const devices: Map<number, D3D8DeviceAdapter> = new D3D8DeviceRegistry();
 export const resourceToDevice: Map<number, D3D8DeviceAdapter> = new Map();
 const comRefCounts: Map<number, number> = new Map();
 

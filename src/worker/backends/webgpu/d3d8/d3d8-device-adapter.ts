@@ -168,6 +168,8 @@ import {
 import { D3D8FfpVertexPlanner, type FfpVertexPlan } from './d3d8-draw-planner';
 import type { SplitDevice, SplitRole, SplitTextureFetch } from '../../../render/split/types';
 import type { RemoteGpuLifecycle } from '../../../render/split/remote-state';
+import { guestMemoryBytes, type GuestBytes } from '../../../core/memory/guest-bytes';
+import { D3D8TwinArena } from './d3d8-twin-arena';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -442,7 +444,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** EndScene: the frame's pixels are final here, and a title that read-Locks the finished
      *  frame does so between this call and Present, the only kick early enough. */
     endScene(): void {
-        this.pumpLockReadbackPrefetch("endScene");
+        if (this.role !== "front") this.pumpLockReadbackPrefetch("endScene");
     }
 
     /** SetViewport, already fit-checked against the active render target by the caller. */
@@ -452,7 +454,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** Harness/debug toggles of the executor this device draws through. */
     setDebugToggle(toggle: string, enabled: boolean, value?: number | string): void {
-        this.renderer.setDebugToggle(toggle, enabled, value);
+        if (this.role !== "front") this.renderer.setDebugToggle(toggle, enabled, value);
     }
 
     // Swap-chain back buffer — Present always composites THIS surface.
@@ -484,20 +486,26 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private lights = new Map<number, D3DLight7Data>();
     private lightsEnabled = new Set<number>();
 
+    /** `role` "front" builds a device that never touches the GPU: no executor setup, no
+     *  programmable renderer, no device-loss registrations (its twin owns all of those). */
     constructor(
         readonly renderer: DDrawWebGPUExecutor,
         width: number,
         height: number,
         backend?: WebGPUBackend,
+        role: SplitRole = "both",
     ) {
+        this.role = role;
         this.renderTarget = createRenderTarget(width, height);
         this.viewport = { x: 0, y: 0, width, height };
         this.initDefaultStates();
+        // The path choice depends on the link existing, so a front knows it from the backend.
+        this.programmableLinkAvailable = backend !== undefined;
+        if (role === "front") return;
         // D3D8 writes D3D9's D3DTEXF_* numbering into TSS; the shared executor defaults to
         // D3D7's, where MIPFILTER's values differ. Declaring it here is what makes a D3D8
         // title's MIPFILTER request survive the shared path.
         this.renderer.setFfpFilterVocabulary("d3d9");
-        this.programmableLinkAvailable = backend !== undefined;
         if (backend) {
             this.programmable = new D3D8ProgrammableRenderer(backend);
         }
@@ -507,6 +515,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         // A D3D8 texture's surface state is NOT a ddraw COM object, so the COM walk never sees
         // it — this device's own texture map and its render target are the only route to them.
         registerDDrawSurfaceSource(`d3d8-device-${D3D8DeviceAdapter.nextSourceId++}`, () => this.ownedSurfaces());
+    }
+
+    /** Diagnostics that read guest memory run where the guest's bytes are. */
+    private sourceCheck(): boolean {
+        return this.role !== "render" && sourceCheckEnabled();
     }
 
     private static nextSourceId = 0;
@@ -531,27 +544,72 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.splitLossSource;
     }
 
-    /** Guest heap belongs to the front: the render twin takes the address the front's call
-     *  returned (a bare pointer, or the `ptr` of a result object) and allocates nothing. */
+    /** Where this side's resource bytes live: guest memory, or a render twin's arena. */
+    private bytes: GuestBytes = guestMemoryBytes;
+    private arena: D3D8TwinArena | null = null;
+    /** Render twin with an arena: the front's guest address of each storage block -> the
+     *  arena offset holding the twin's copy. Calls name storage by the front's address. */
+    private readonly twinAddresses = new Map<number, number>();
+
+    /** A render twin's storage, reads and executor surface uploads come from `arena`. */
+    useTwinArena(arena: D3D8TwinArena): void {
+        this.arena = arena;
+        this.bytes = arena;
+        this.renderer.setBytesSource(arena);
+    }
+
+    /** The address the front's call answered with (a bare pointer, or a result's `ptr`). */
+    private adoptedFrontPointer(): number {
+        const r = this.splitFrontResult;
+        const ptr = typeof r === "number" ? r : (r as { ptr?: unknown } | null | undefined)?.ptr;
+        if (typeof ptr !== "number" || ptr <= 0) throw new Error("d3d8 split twin: no front allocation to adopt");
+        return ptr;
+    }
+
+    /** Guest heap belongs to the front. A render twin over the same memory takes the address
+     *  the front's call returned; one with an arena keeps its copy there instead. */
     private guestAlloc(bytes: number): number {
         if (this.role === "render") {
-            const r = this.splitFrontResult;
-            const ptr = typeof r === "number" ? r : (r as { ptr?: unknown } | null | undefined)?.ptr;
-            if (typeof ptr !== "number" || ptr <= 0) throw new Error("d3d8 split twin: no front allocation to adopt");
-            return ptr;
+            const front = this.adoptedFrontPointer();
+            if (!this.arena) return front;
+            const off = this.arena.alloc(bytes);
+            this.twinAddresses.set(front, off);
+            return off;
         }
         return System.getInstance().process!.memory.alloc(bytes);
     }
 
     private guestFree(ptr: number): void {
-        if (this.role === "render") return;
+        if (this.role === "render") {
+            this.arena?.release(ptr);
+            return;
+        }
         System.getInstance().process?.memory.free(ptr);
     }
 
-    /** The level-0 bytes of a texture in its guest layout, copied (what a split front adopts
-     *  after a twin-side readback). */
+    /** Where this side keeps the storage a call names by the front's guest address. */
+    private storageAddress(guestPtr: number): number {
+        if (!guestPtr || this.role !== "render" || !this.arena) return guestPtr;
+        return this.twinAddresses.get(guestPtr) ?? 0;
+    }
+
+    /** What a storage-returning call answers: on an arena twin the front's address it adopted. */
+    private answerAddress(ptr: number): number {
+        return ptr && this.role === "render" && this.arena ? this.adoptedFrontPointer() : ptr;
+    }
+
+    /** Copy `src` into this side's storage at `addr`, clipped to `limit` bytes. */
+    private writeStorage(addr: number, src: Uint8Array, limit: number): void {
+        const mem = this.getMemoryView();
+        const n = Math.min(src.length, limit, mem.length - addr);
+        if (addr <= 0 || n <= 0) return;
+        mem.set(n === src.length ? src : src.subarray(0, n), addr);
+    }
+
+    /** The bytes of a surface (or a texture's level 0) in its guest layout, copied (what a
+     *  split front adopts after a twin-side readback). */
     copyTextureShadow(texPtr: number): Uint8Array | null {
-        const surface = this.texSurfaces.get(texPtr >>> 0);
+        const surface = this.surfaceById(texPtr >>> 0);
         if (!surface?.surfacePtr) return null;
         const bytes = surfaceStorageBytes(surface);
         const mem = this.getMemoryView();
@@ -586,7 +644,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const surface = desc.renderTarget
             ? createRenderTarget(desc.width, desc.height, desc.format)
             : createTextureSurface(desc.width, desc.height, desc.format);
-        if (guestPtr) surface.surfacePtr = guestPtr;
+        const storage = this.storageAddress(guestPtr);
+        if (storage) surface.surfacePtr = storage;
         this.surfaces.set(surfaceId >>> 0, surface);
         return surface;
     }
@@ -628,7 +687,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const surface = this.renderSurfaceById(surfaceId);
         const next = surface && surface !== this.renderTarget ? surface : null;
         if (next !== this.rtOverride) {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
             this.rtOverride = next;
         }
         // Real D3D8 resets the viewport on EVERY SetRenderTarget — including
@@ -662,7 +721,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Guest RAM, re-derived per use — a stored view detaches on WASM growth and the
      *  adapter outlives any number of growths. */
     private getMemoryView(): Uint8Array {
-        return System.getInstance().process!.getCurrentMemory();
+        return this.bytes.view()!;
     }
 
     setStreamSource(streamNumber: number, vbPtr: number, stride: number): void {
@@ -740,7 +799,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return this.shaders.isDeclOnly();
     }
 
+    /** The harness's entry, delegated to an in-process twin. The device's own call sites use
+     *  submitProgrammablePending, so a split front's internal calls never fence the stream. */
     flushProgrammablePending(): void {
+        this.submitProgrammablePending();
+    }
+
+    submitProgrammablePending(): void {
         if (!this.programmable || !this.programmable.hasPendingWork()) return;
         // GUEST-ORDER SUBMIT: FFP draws accumulate in the ddraw executor's currentEncoder
         // (submitted LATE at flush()/present), while the programmable batch runs through
@@ -775,12 +840,21 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (end <= offset) return;
         if (kind === "vb") d3d8Census.vbLockWriteBytes += end - offset;
         else d3d8Census.ibLockWriteBytes += end - offset;
-        noteGuestBufferWrite("d3d8", end - offset);
+        if (this.role !== "render") noteGuestBufferWrite("d3d8", end - offset);
         const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
         if (resource) {
             const locks = D3D8DeviceAdapter.geometryWriteLocks;
             locks.set(resource, (locks.get(resource) ?? 0) + 1);
-            if (sourceCheckEnabled()) noteSourceLock(resource, offset, end, this.getMemoryView());
+            if (this.sourceCheck()) noteSourceLock(resource, offset, end, this.getMemoryView());
+            if (this.role === "front") {
+                const range = this.lockRanges.get(resource);
+                if (range) {
+                    range.start = Math.min(range.start, offset);
+                    range.end = Math.max(range.end, end);
+                } else {
+                    this.lockRanges.set(resource, { kind, ptr, start: offset, end });
+                }
+            }
         }
         this.invalidateGeometryVersion(kind, ptr);
         const map = kind === "vb" ? this.vbDirty : this.ibDirty;
@@ -802,7 +876,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Guest storage of a new resource, allocated before its COM object exists. 0 = out of memory. */
     allocateResourceStorage(bytes: number): number {
         try {
-            return this.guestAlloc(bytes) || 0;
+            return this.answerAddress(this.guestAlloc(bytes) || 0);
         } catch {
             return 0;
         }
@@ -810,14 +884,14 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** CreateVertexBuffer: `guestPtr` from allocateResourceStorage. */
     registerVertexBuffer(vbPtr: number, guestPtr: number, size: number, fvf: number, usage: number, pool: number): void {
-        this.vbData.set(vbPtr, { guestPtr, size, fvf: fvf >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        this.vbData.set(vbPtr, { guestPtr: this.storageAddress(guestPtr), size, fvf: fvf >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
         // A recycled COM pointer can land on a GPU buffer big enough to be reused, whose bytes
         // belong to the dead resource: the new buffer's first upload must be whole.
         this.markBufferAllDirty("vb", vbPtr, size);
     }
 
     registerIndexBuffer(ibPtr: number, guestPtr: number, size: number, format: number, usage: number, pool: number): void {
-        this.ibData.set(ibPtr, { guestPtr, size, format: format >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        this.ibData.set(ibPtr, { guestPtr: this.storageAddress(guestPtr), size, format: format >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
         this.markBufferAllDirty("ib", ibPtr, size);
     }
 
@@ -880,8 +954,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             locks.set(resource, depth - 1);
         } else {
             locks.delete(resource);
+            if (this.role === "front") this.lockRanges.delete(resource);
             this.invalidateGeometryVersion(kind, ptr);
-            if (sourceCheckEnabled()) noteSourceUnlock(resource, this.getMemoryView());
+            if (this.sourceCheck()) noteSourceUnlock(resource, this.getMemoryView());
         }
     }
 
@@ -976,14 +1051,17 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Release the GPU allocation and bookkeeping of a retired vertex/index buffer. */
     releaseBuffer(kind: "vb" | "ib", ptr: number): void {
         // Submit recorded draws before destroying buffers they still reference.
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const gpuBuffers = kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers;
         gpuBuffers.get(ptr)?.destroy();
         gpuBuffers.delete(ptr);
         this.invalidateGeometryVersion(kind, ptr);
         const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
-        if (resource) D3D8DeviceAdapter.geometryWriteLocks.delete(resource);
+        if (resource) {
+            D3D8DeviceAdapter.geometryWriteLocks.delete(resource);
+            if (this.role === "front") this.lockRanges.delete(resource);
+        }
         (kind === "vb" ? this.vbDirty : this.ibDirty).delete(ptr);
 
         // Final release invalidates bindings to the retired object.
@@ -1246,7 +1324,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const surface = desc.renderTarget
             ? createRenderTarget(desc.width, desc.height, desc.format)
             : createTextureSurface(desc.width, desc.height, desc.format);
-        if (guestPtr) surface.surfacePtr = guestPtr;
+        const storage = this.storageAddress(guestPtr);
+        if (storage) surface.surfacePtr = storage;
         this.texSurfaces.set(texPtr >>> 0, surface);
         return surface;
     }
@@ -1353,7 +1432,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         d3d8Census.setPixelShader++;
         const token = handle >>> 0;
         if (token === 0) {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
             this.pixelShaderHandle = 0;
             this.shaders.activePsHandle = 0;
             return 0;
@@ -1414,12 +1493,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     applyPresentMultiSampleType(multiSampleType: number): boolean {
         const t = multiSampleType >>> 0;
         const policy = resolveDxMsaaPolicy(8, t);
-        if (!policy.supported) {
-            this.renderer.setGuestRequestedMsaa(1);
-            return false;
-        }
-        this.renderer.setGuestRequestedMsaa(policy.sampleCount);
-        return true;
+        if (this.role !== "front") this.renderer.setGuestRequestedMsaa(policy.supported ? policy.sampleCount : 1);
+        return policy.supported;
     }
 
     /**
@@ -1447,14 +1522,16 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
         Logger.log(LogCategory.SYSTEM, `D3D8 Reset(${width}x${height}, interval=${this.presentInterval})`);
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         // Only a fullscreen Reset sets the display mode.
         this.setWindowed(params.windowed);
         const resetDeviceWindow = params.deviceWindow >>> 0;
         if (resetDeviceWindow) this.presentWindow = resetDeviceWindow;
-        System.getInstance().requestHostResize(width, height, {
-            modeSet: this.presentsExclusiveFullscreen,
-        });
+        if (this.role !== "render") {
+            System.getInstance().requestHostResize(width, height, {
+                modeSet: this.presentsExclusiveFullscreen,
+            });
+        }
         this.renderTarget = createRenderTarget(width, height);
         this.dropPresentComposite();
         this.dropFrontBufferCopy();
@@ -1501,7 +1578,60 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      */
     readbackSurface(surfaceId: number, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
         const surface = this.renderSurfaceById(surfaceId);
-        return surface ? this.readbackRenderSurface(surface, rect, into) : false;
+        if (!surface) return false;
+        if (this.role === "front") return this.readbackFromTwin(surfaceId, surface, rect);
+        const result = this.readbackRenderSurface(surface, rect, into);
+        // A twin always settles through a promise: that is where its front reads the answer.
+        return this.role === "render" && typeof result === "boolean" ? Promise.resolve(result) : result;
+    }
+
+    /** Front: the ledger decides; GPU-authored pixels are the twin's to read back into its
+     *  copy of the surface, which this then lands in guest memory. */
+    private readbackFromTwin(surfaceId: number, surface: RenderSurface, rect: LockRect | null): boolean | Promise<boolean> {
+        if (!this.gpuWrites.needsReadback(surface)) {
+            d3d8Census.readbackCpuServed++;
+            return true;
+        }
+        if (!surface.surfacePtr) return false;
+        d3d8Census.readbackGpuTrips++;
+        const token = this.gpuWrites.checkpoint();
+        const region = regionOfBox(clipLockRect(rect, surface.width, surface.height), surface.width, surface.height);
+        const whole = region.x === 0 && region.y === 0 && region.width === surface.width && region.height === surface.height;
+        return this.adoptTwinSurface(surfaceId, "readbackSurface", (shadow, answer) => {
+            if (answer !== true) return false;
+            const bpp = Math.max(1, surface.format.bpp >> 3);
+            const pitch = Math.max(surface.pitch, surface.width * bpp);
+            if (!this.landShadowRows(shadow, surface.surfacePtr, pitch, region.x * bpp, region.y, region.width * bpp, region.height)) return false;
+            d3d8Census.readbackBytes += region.width * region.height * bpp;
+            if (whole) this.gpuWrites.completeReadback(surface, token);
+            return true;
+        });
+    }
+
+    /** Front: after the call that got here was recorded and its fence ran, take the twin's
+     *  copy of `surfaceId` and the twin's answer to `method`. */
+    private async adoptTwinSurface(
+        surfaceId: number, method: string, land: (shadow: Uint8Array, answer: unknown) => boolean,
+    ): Promise<boolean> {
+        await null;
+        const fetched = await this.splitFetchTexture?.(surfaceId, method);
+        if (!fetched?.data) return false;
+        return land(fetched.data, fetched.answer);
+    }
+
+    /** Copy `rows` rows of `rowBytes` at (xBytes, y) of a surface layout from `shadow` into
+     *  guest storage at `base`. Derives the view here: this runs after awaits. */
+    private landShadowRows(shadow: Uint8Array, base: number, pitch: number, xBytes: number, y: number, rowBytes: number, rows: number): boolean {
+        const mem = this.getMemoryView();
+        const last = (y + rows - 1) * pitch + xBytes + rowBytes;
+        if (rows <= 0) return true;
+        if (base <= 0 || last > shadow.length || base + last > mem.length ||
+            (this.bytes.isGuestMemory && !isValidAddress(mem, base + y * pitch + xBytes, last - y * pitch - xBytes, "rw"))) return false;
+        for (let r = 0; r < rows; r++) {
+            const off = (y + r) * pitch + xBytes;
+            mem.set(shadow.subarray(off, off + rowBytes), base + off);
+        }
+        return true;
     }
 
     private readbackRenderSurface(surface: RenderSurface, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
@@ -1533,14 +1663,157 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     ensureSurfaceGuestStorage(surfaceId: number): number {
         const surface = this.renderSurfaceById(surfaceId);
         if (!surface) return 0;
-        if (surface.surfacePtr > 0) return surface.surfacePtr;
+        if (surface.surfacePtr > 0) return this.answerAddress(surface.surfacePtr);
         const bpp = Math.max(1, Math.floor(surface.format.bpp / 8));
         const pitch = Math.max(surface.pitch, surface.width * bpp);
-        const ptr = this.allocateResourceStorage(pitch * surface.height);
+        let ptr: number;
+        try {
+            ptr = this.guestAlloc(pitch * surface.height) || 0;
+        } catch {
+            return 0;
+        }
         if (!ptr) return 0;
         surface.surfacePtr = ptr;
         surface.pitch = pitch;
-        return ptr;
+        return this.answerAddress(ptr);
+    }
+
+    // ── Front capture / twin apply ─────────────────────────────────────────────────────
+    // What a call changed in guest memory, captured by the front at the call and written by
+    // the twin into its own storage before it runs the same call (D3D8-PROFILE-DRAFT 3.4).
+
+    /** Front: open write range of each buffer under a writable Lock (role "front" only). */
+    private readonly lockRanges = new Map<object, { kind: "vb" | "ib"; ptr: number; start: number; end: number }>();
+
+    /** Front: the bytes a buffer's open write range covers, as the Unlock about to run will
+     *  publish them; null when no writable Lock is open. A view of guest memory. */
+    captureLockedGeometry(kind: "vb" | "ib", ptr: number): { start: number; bytes: Uint8Array } | null {
+        const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        const range = resource && this.lockRanges.get(resource);
+        if (!resource || !range) return null;
+        const mem = this.getMemoryView();
+        const from = resource.guestPtr + range.start;
+        const to = Math.min(resource.guestPtr + range.end, mem.length);
+        return { start: range.start, bytes: mem.subarray(from, Math.max(from, to)) };
+    }
+
+    /** Front: buffers with a writable Lock open (a draw may read bytes still being written). */
+    get openGeometryWriteLocks(): number {
+        return this.lockRanges.size;
+    }
+
+    /** Front: each open write range, for the bytes a draw made under the Lock reads. */
+    forEachOpenGeometryLock(visit: (kind: "vb" | "ib", ptr: number, start: number, bytes: Uint8Array) => void): void {
+        for (const range of this.lockRanges.values()) {
+            const captured = this.captureLockedGeometry(range.kind, range.ptr);
+            if (captured) visit(range.kind, range.ptr, captured.start, captured.bytes);
+        }
+    }
+
+    /** Twin: a buffer's bytes as the front's Unlock published them, then that Unlock. */
+    unlockGeometryBufferBytes(kind: "vb" | "ib", ptr: number, start: number, bytes: Uint8Array): void {
+        this.syncGeometryBufferBytes(kind, ptr, start, bytes);
+        this.unlockGeometryBuffer(kind, ptr);
+    }
+
+    /** Twin: bytes of a buffer still under a Lock, ahead of a draw that reads them. */
+    syncGeometryBufferBytes(kind: "vb" | "ib", ptr: number, start: number, bytes: Uint8Array): void {
+        const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        if (resource && start >= 0) this.writeStorage(resource.guestPtr + start, bytes, resource.size - start);
+    }
+
+    /** Front: a surface's storage bytes (a texture level, a render surface) in its guest
+     *  layout; a view of guest memory. */
+    captureSurfaceBytes(surfaceId: number): Uint8Array | null {
+        const surface = this.surfaceById(surfaceId);
+        if (!surface?.surfacePtr) return null;
+        const mem = this.getMemoryView();
+        const end = Math.min(surface.surfacePtr + surfaceStorageBytes(surface), mem.length);
+        return end > surface.surfacePtr ? mem.subarray(surface.surfacePtr, end) : null;
+    }
+
+    private writeSurfaceBytes(surfaceId: number, bytes: Uint8Array | null): void {
+        const surface = this.surfaceById(surfaceId);
+        if (surface?.surfacePtr && bytes) this.writeStorage(surface.surfacePtr, bytes, surfaceStorageBytes(surface));
+    }
+
+    /** Twin of noteTextureCpuWrite, with the level's bytes. */
+    unlockTextureBytes(surfaceId: number, bytes: Uint8Array | null): void {
+        this.writeSurfaceBytes(surfaceId, bytes);
+        this.noteTextureCpuWrite(surfaceId);
+    }
+
+    /** Twin of noteRenderSurfaceCpuWrite, with the surface's bytes. */
+    renderSurfaceWriteBytes(surfaceId: number, bytes: Uint8Array | null): void {
+        this.writeSurfaceBytes(surfaceId, bytes);
+        this.noteRenderSurfaceCpuWrite(surfaceId);
+    }
+
+    /** Twin of markSurfaceWritten, with the surface's bytes. */
+    surfaceWrittenBytes(surfaceId: number, bytes: Uint8Array | null): void {
+        this.writeSurfaceBytes(surfaceId, bytes);
+        this.markSurfaceWritten(surfaceId);
+    }
+
+    /** Front: the vertex bytes a DrawPrimitiveUP reads at `dataPtr` (at every stride the draw
+     *  could step by, so the capture never comes up short); a view of guest memory. */
+    captureUpVertexBytes(primitiveType: number, primitiveCount: number, dataPtr: number, stride: number): Uint8Array {
+        return this.guestSpan(dataPtr, primCountToVertexCount(primitiveType, primitiveCount) * this.upStrideBound(stride));
+    }
+
+    /** Front: DrawIndexedPrimitiveUP's vertex range [0, minIndex + numVertices) and indices. */
+    captureIndexedUpBytes(
+        primitiveType: number, minVertexIndex: number, numVertices: number, primitiveCount: number,
+        indexPtr: number, indexIsUint32: boolean, dataPtr: number, stride: number,
+    ): { vertices: Uint8Array; indices: Uint8Array } {
+        const vertexCount = (minVertexIndex >>> 0) + (numVertices >>> 0);
+        const indexBytes = primCountToVertexCount(primitiveType, primitiveCount) * (indexIsUint32 ? 4 : 2);
+        return {
+            vertices: this.guestSpan(dataPtr, vertexCount * this.upStrideBound(stride)),
+            indices: this.guestSpan(indexPtr, indexBytes),
+        };
+    }
+
+    private upStrideBound(stride: number): number {
+        return Math.max(stride >>> 0, this.declStreamStrides[0] ?? 0, this.syntheticDeclStride);
+    }
+
+    private guestSpan(ptr: number, bytes: number): Uint8Array {
+        const mem = this.getMemoryView();
+        const from = Math.max(0, Math.min(ptr, mem.length));
+        return mem.subarray(from, Math.min(mem.length, from + Math.max(0, bytes)));
+    }
+
+    /** Twin: UP vertex (and index) bytes land in one scratch block of the arena. */
+    private upScratchOff = 0;
+    private upScratchSize = 0;
+    private upScratch(bytes: number): number {
+        if (bytes > this.upScratchSize || this.upScratchOff === 0) {
+            if (this.upScratchOff) this.arena?.release(this.upScratchOff);
+            this.upScratchSize = Math.max(bytes, 64 * 1024, this.upScratchSize * 2);
+            this.upScratchOff = this.arena ? this.arena.alloc(this.upScratchSize) : 0;
+        }
+        return this.upScratchOff;
+    }
+
+    /** Twin of drawPrimitiveUP, with the vertices the front's call read. */
+    drawPrimitiveUPBytes(primitiveType: number, primitiveCount: number, stride: number, vertices: Uint8Array): number {
+        const off = this.upScratch(vertices.length);
+        this.writeStorage(off, vertices, this.upScratchSize);
+        return this.drawPrimitiveUP(primitiveType, primitiveCount, off, stride);
+    }
+
+    /** Twin of drawIndexedPrimitiveUP, with the vertices and indices the front's call read. */
+    drawIndexedPrimitiveUPBytes(
+        primitiveType: number, minVertexIndex: number, numVertices: number, primitiveCount: number,
+        indexIsUint32: boolean, stride: number, vertices: Uint8Array, indices: Uint8Array,
+    ): number {
+        const indexOffset = (vertices.length + 15) & ~15;
+        const off = this.upScratch(indexOffset + indices.length);
+        this.writeStorage(off, vertices, this.upScratchSize);
+        this.writeStorage(off + indexOffset, indices, this.upScratchSize - indexOffset);
+        return this.drawIndexedPrimitiveUP(primitiveType, minVertexIndex, numVertices, primitiveCount,
+            off + indexOffset, indexIsUint32, off, stride);
     }
 
     /** The guest wrote a render surface's CPU copy (a writable Unlock, a CopyRects into it):
@@ -1559,7 +1832,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      *  UpdateTexture): decode it for the next upload. */
     noteTextureCpuWrite(surfaceId: number): void {
         const surface = this.surfaceById(surfaceId);
-        if (surface?.surfaceType === 'bitmap_texture') syncBitmapSurfaceFromGuest(surface, this.getMemoryView());
+        // The decode feeds the GPU upload, so a front only counts it.
+        if (surface?.surfaceType === 'bitmap_texture') syncBitmapSurfaceFromGuest(surface, this.getMemoryView(), this.role !== "front");
     }
 
     /** Bytes another subsystem (a video decoder) wrote straight into a texture's storage,
@@ -1578,7 +1852,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private startReadback(
         surface: RenderSurface, region: TextureRegion, target: SurfaceReadbackTarget, own: boolean, speculative: boolean,
     ): Promise<boolean> {
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const texture = this.renderer.prepareSurfaceReadback(surface);
         const device = this.getGpuDevice();
         if (!texture || !device) return Promise.resolve(false);
@@ -1663,7 +1937,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const bpp = Math.max(1, target.format.bpp >> 3);
         const rowBytes = width * bpp;
         const span = (height - 1) * target.pitch + rowBytes;
-        if (target.ptr <= 0 || target.ptr + span > mem.length || !isValidAddress(mem, target.ptr, span, "rw")) return false;
+        if (target.ptr <= 0 || target.ptr + span > mem.length ||
+            (this.bytes.isGuestMemory && !isValidAddress(mem, target.ptr, span, "rw"))) return false;
         if (staleOf) {
             if (this.staleServeBytes.length < rowBytes * height) this.staleServeBytes = new Uint8Array(rowBytes * height);
             for (let y = 0; y < height; y++) {
@@ -1731,12 +2006,37 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const dest = this.surfaceById(destSurfaceId);
         if (dest?.surfaceType !== 'bitmap_texture') return false;
         if (!dest.surfacePtr || !FRONT_BUFFER_DEST_FORMATS.has(detectPixelFormat(dest.format))) return false;
+        if (this.role === "front") {
+            // What was presented, and where, is the twin's: it lands the rectangle in its copy
+            // of the destination and answers with it.
+            d3d8Census.frontBufferGpuWaits++;
+            const destBpp = Math.max(1, dest.format.bpp >> 3);
+            const destPitch = dest.pitch || dest.width * destBpp;
+            return this.adoptTwinSurface(destSurfaceId, "getFrontBuffer", (shadow, answer) => {
+                if (answer === true) return true;
+                const r = answer as FrontBufferLanding | false | undefined;
+                if (!r) return false;
+                return this.landShadowRows(shadow, dest.surfacePtr, destPitch, r.x * destBpp, r.y, r.width * destBpp, r.height);
+            });
+        }
+        const landing = this.landFrontBuffer(dest, originX, originY);
+        if (this.role !== "render") return landing;
+        const rect = this.frontBufferLanding;
+        return Promise.resolve(landing).then((ok) => (ok && rect ? { ...rect } : ok) as unknown as boolean);
+    }
+
+    /** Twin: the rectangle its last getFrontBuffer wrote (null: nothing to write). */
+    private frontBufferLanding: FrontBufferLanding | null = null;
+
+    private landFrontBuffer(dest: BitmapTextureSurface, originX: number, originY: number): boolean | Promise<boolean> {
+        this.frontBufferLanding = null;
         const source = this.frontBufferSource();
         const x0 = Math.max(0, originX), y0 = Math.max(0, originY);
         const sx = x0 - originX, sy = y0 - originY;
         const width = Math.min(source.width - sx, dest.width - x0);
         const height = Math.min(source.height - sy, dest.height - y0);
         if (width <= 0 || height <= 0) return true;
+        this.frontBufferLanding = { x: x0, y: y0, width, height };
         const bpp = Math.max(1, dest.format.bpp >> 3);
         const pitch = dest.pitch || dest.width * bpp;
         const result = this.readbackRenderSurface(source, { left: sx, top: sy, right: sx + width, bottom: sy + height },
@@ -1783,7 +2083,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     setFVF(fvf: number): void {
         d3d8Census.setVertexShader++;
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         this.fvf = fvf;
         this.activeVertexShaderHandle = 0;
         this.shaders.activeVsHandle = 0;
@@ -1792,7 +2092,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     setVertexShaderHandle(handle: number): number {
         d3d8Census.setVertexShader++;
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const h = handle >>> 0;
         if (!this.shaders.getVsObject(h)) return 0x8876086c;
         this.activeVertexShaderHandle = h;
@@ -1825,7 +2125,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if ((min | 0) !== 0 && (max | 0) >= 0) {
             throw new Error("D3D8 draw scrub currently supports min=0 only");
         }
-        this.renderer.setDebugToggle("drawScrubMax", (max | 0) >= 0, max | 0);
+        if (this.role !== "front") this.renderer.setDebugToggle("drawScrubMax", (max | 0) >= 0, max | 0);
     }
 
     getDrawScrub(): { min: number; max: number; lastFrameDraws: number } {
@@ -1870,11 +2170,28 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     setClipPlane(index: number, plane: Float32Array): void {
         this.clipPlanes.set(index, new Float32Array(plane));
-        this.renderer.updateClipPlanes(this.getAllClipPlanes());
+        if (this.role !== "front") this.renderer.updateClipPlanes(this.getAllClipPlanes());
     }
 
     getClipPlane(index: number): Float32Array | null {
         return this.clipPlanes.get(index) ?? null;
+    }
+
+    // Audited getters (modules/d3d8/split.ts): a front and its twin answer them from their own
+    // state, and must agree after a flush.
+    getAllRenderStates(): Int32Array { return this.renderStates; }
+    getAllTextureStageStates(): Int32Array { return this.textureStates; }
+    getIndexBinding(): { ib: number; baseVertex: number } { return { ib: this.indexIB, baseVertex: this.baseVertexIndex }; }
+    getViewport(): Viewport { return this.viewport; }
+    getDepthStencilSurfacePtr(): number { return this.depthStencilSurfacePtr; }
+    getShaderConstants(): { vs: Float32Array; ps: Float32Array } { return { vs: this.shaders.vsConstants, ps: this.shaders.psConstants }; }
+    isRecordingStateBlock(): boolean { return this.recordingStateBlock; }
+    getStateBlockTokens(): number[] { return [...this.stateBlocks.keys()]; }
+    /** Registered resources by COM id (storage addresses differ between the roles by design). */
+    getResourceIds(): { vb: number[]; ib: number[]; textures: number[]; surfaces: number[] } {
+        const sorted = (keys: Iterable<number>) => [...keys].sort((a, b) => a - b);
+        return { vb: sorted(this.vbData.keys()), ib: sorted(this.ibData.keys()),
+            textures: sorted(this.texSurfaces.keys()), surfaces: sorted(this.surfaces.keys()) };
     }
 
     getAllClipPlanes(): { index: number; plane: Float32Array }[] {
@@ -2437,7 +2754,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const scratch = this.interleaveDeclStreams(startVertex, vertexCount, mem, 0);
         if (!scratch) return;
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const mvp = this.getMVP();
         this.renderer.drawPrimitive(
             this.activeRenderTarget,
@@ -2504,14 +2821,14 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
             ibGuestPtr = ib.guestPtr;
             plan.ib = ib;
-            if (sourceCheckEnabled()) {
+            if (this.sourceCheck()) {
                 checkDrawSource(ib, indexByteOffset, indexBytes, true,
                     D3D8DeviceAdapter.geometryWriteLocks.has(ib), this.getMemoryView());
             }
         }
         const indexBytes = indexCount * (indexIsUint32 ? 4 : 2);
         if (!up) d3d8Census.ibDrawIndexBytes += indexBytes;
-        if (sourceCheckEnabled()) {
+        if (this.sourceCheck()) {
             this.checkStreamSources(this.declPlanStreamMask(up),
                 (up ? 0 : this.baseVertexIndex) + (minIndex >>> 0), numVertices, this.declStreamStrides);
         }
@@ -2567,7 +2884,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
         const mvp = this.getMVP();
         this.renderer.drawIndexedPrimitive(
             this.activeRenderTarget,
@@ -2644,9 +2961,19 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** Per-draw validation result the GPU tail reads; reused, so a draw allocates nothing. */
     private readonly drawPlan = new D3D8DrawPlan();
 
+    /** Draws refused by validation and draws whose GPU tail ran, on this side. */
+    readonly drawOutcomes = { refused: 0, rendered: 0 };
+
+    /** The executor's draw/skip counters; a front has no executor. */
+    getExecutorStats(): Record<string, number> | null {
+        return this.role === "front" ? null : { ...this.renderer.getRenderStats() };
+    }
+
     drawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {
         const hr = this.validateDrawPrimitive(primitiveType, startVertex, primitiveCount);
-        if (hr === D3D_OK) this.renderDrawPrimitive(primitiveType, startVertex, primitiveCount);
+        if (hr !== D3D_OK) this.drawOutcomes.refused++;
+        else if (this.role !== "front") this.drawOutcomes.rendered++;
+        if (hr === D3D_OK && this.role !== "front") this.renderDrawPrimitive(primitiveType, startVertex, primitiveCount);
         return hr;
     }
 
@@ -2663,7 +2990,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         plan.declInterleaved = !programmableLink && this.isDeclOnly() && this.declInterleave !== null;
         if (plan.declInterleaved) {
             d3d8Census.declInterleaveDraws++;
-            if (sourceCheckEnabled()) this.checkStreamSources(this.declPlanStreamMask(false), startVertex, vertexCount, this.declStreamStrides);
+            if (this.sourceCheck()) this.checkStreamSources(this.declPlanStreamMask(false), startVertex, vertexCount, this.declStreamStrides);
             return this.validateDeclInterleave(startVertex, vertexCount, 0, 0) ? D3D_OK : D3DERR_INVALIDCALL;
         }
         const vb = this.vbData.get(this.streamSources[0].vb);
@@ -2690,7 +3017,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return D3DERR_INVALIDCALL;
         }
         d3d8Census.vbDrawVertexBytes += vertexBytes;
-        if (sourceCheckEnabled()) {
+        if (this.sourceCheck()) {
             checkDrawSource(vb, vertexByteOffset, vertexBytes, false,
                 D3D8DeviceAdapter.geometryWriteLocks.has(vb), this.getMemoryView());
             if (programmableLink) this.checkProgrammableExtraStreams(startVertex, vertexCount);
@@ -2770,7 +3097,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const verticesAddr = vb.guestPtr + vertexByteOffset;
         const ctx = this.buildFfpDrawContext(activeFvf);
@@ -2802,7 +3129,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawPrimitiveUP(primitiveType: number, primitiveCount: number, dataPtr: number, stride: number): number {
         const hr = this.validateDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr, stride);
-        if (hr === D3D_OK) this.renderDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr);
+        if (hr === D3D_OK && this.role !== "front") this.renderDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr);
         return hr;
     }
 
@@ -2823,7 +3150,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             if (s0 <= 0) return D3DERR_INVALIDCALL;
             d3d8Census.upVertexBytes += vertexCount * s0;
             d3d8Census.declInterleaveDraws++;
-            if (sourceCheckEnabled()) this.checkStreamSources(this.declPlanStreamMask(true), 0, vertexCount, this.declStreamStrides);
+            if (this.sourceCheck()) this.checkStreamSources(this.declPlanStreamMask(true), 0, vertexCount, this.declStreamStrides);
             return this.validateDeclInterleave(0, vertexCount, dataPtr, s0) ? D3D_OK : D3DERR_INVALIDCALL;
         }
         const activeFvf = this.isDeclOnly()
@@ -2832,7 +3159,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const effectiveStride = !this.isDeclOnly() ? stride
             : programmableLink ? (stride > 0 ? stride : (this.declStreamStrides[0] ?? 0))
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
-        if (activeFvf === 0) {
+        // A vertex shader's stream-0 layout is its declaration, not an FVF (SetVertexShader with a
+        // handle leaves none): only the fixed-function path needs one.
+        if (activeFvf === 0 && !programmableLink) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawPrimitiveUP: no valid FVF for active vertex shader token=0x${this.getActiveVertexToken().toString(16)}`);
             return D3DERR_INVALIDCALL;
         }
@@ -2914,7 +3243,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const ctx = this.buildFfpDrawContext(activeFvf);
 
@@ -2945,7 +3274,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): number {
         const hr = this.validateDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
-        if (hr === D3D_OK) this.renderDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
+        if (hr !== D3D_OK) this.drawOutcomes.refused++;
+        else if (this.role !== "front") this.drawOutcomes.rendered++;
+        if (hr === D3D_OK && this.role !== "front") this.renderDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
         return hr;
     }
 
@@ -3003,7 +3334,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         }
         d3d8Census.vbDrawVertexBytes += numVertices * sourceStride;
         d3d8Census.ibDrawIndexBytes += indexBytes;
-        if (sourceCheckEnabled()) {
+        if (this.sourceCheck()) {
             const locks = D3D8DeviceAdapter.geometryWriteLocks, m = this.getMemoryView();
             checkDrawSource(vb, baseVertexByteOffset + minVertexIndex * sourceStride, numVertices * sourceStride,
                 false, locks.has(vb), m);
@@ -3014,7 +3345,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             if (!this.validateExtraStreams(this.shaders.getActiveVs()!, this.baseVertexIndex)) return D3DERR_INVALIDCALL;
             // A fan over an index buffer is expanded from the real index values on the CPU.
             if (primitiveType === D3DPT_TRIANGLEFAN &&
-                !guestIndexRangeReadable(this.getMemoryView(), ib.guestPtr + indexByteOffset, indexCount, indexIsUint32)) {
+                !guestIndexRangeReadable(this.getMemoryView(), ib.guestPtr + indexByteOffset, indexCount, indexIsUint32,
+                    this.bytes.isGuestMemory)) {
                 return D3DERR_INVALIDCALL;
             }
         }
@@ -3067,7 +3399,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 // triangle-list index array — the original index values still address the VB.
                 const originalIndices = readGuestIndices(
                     mem, ib.guestPtr + indexByteOffset, indexCount, indexIsUint32,
-                    this.fanGatherScratch(indexCount));
+                    this.fanGatherScratch(indexCount), this.bytes.isGuestMemory);
                 if (!originalIndices) return;
                 const fanIndices = buildFanIndices(
                     primitiveCount, originalIndices,
@@ -3108,7 +3440,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const verticesAddr = vb.guestPtr + baseVertexByteOffset;
         const indicesAddr = ib.guestPtr + indexByteOffset;
@@ -3162,7 +3494,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     ): number {
         const hr = this.validateDrawIndexedPrimitiveUP(
             primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr, stride);
-        if (hr === D3D_OK) {
+        if (hr === D3D_OK && this.role !== "front") {
             this.renderDrawIndexedPrimitiveUP(primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr);
         }
         return hr;
@@ -3205,7 +3537,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const effectiveStride = !this.isDeclOnly() ? stride
             : programmableLink ? (stride > 0 ? stride : (this.declStreamStrides[0] ?? 0))
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
-        if (activeFvf === 0 || effectiveStride <= 0) {
+        if ((activeFvf === 0 && !programmableLink) || effectiveStride <= 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitiveUP: no valid FVF/stride for token=0x${this.getActiveVertexToken().toString(16)}`);
             return D3DERR_INVALIDCALL;
         }
@@ -3213,7 +3545,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (programmableLink) {
             if (!this.validateExtraStreams(this.shaders.getActiveVs()!, 0)) return D3DERR_INVALIDCALL;
             if (primitiveType === D3DPT_TRIANGLEFAN &&
-                !guestIndexRangeReadable(this.getMemoryView(), indexPtr, indexCount, indexIsUint32)) {
+                !guestIndexRangeReadable(this.getMemoryView(), indexPtr, indexCount, indexIsUint32, this.bytes.isGuestMemory)) {
                 return D3DERR_INVALIDCALL;
             }
         }
@@ -3279,7 +3611,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 // Same real-index gather as drawIndexedPrimitive: the UP index data already
                 // addresses the UP vertex data directly (no BaseVertexIndex for this entry point).
                 const originalIndices = readGuestIndices(
-                    mem, indexPtr, indexCount, indexIsUint32, this.fanGatherScratch(indexCount));
+                    mem, indexPtr, indexCount, indexIsUint32, this.fanGatherScratch(indexCount), this.bytes.isGuestMemory);
                 if (!originalIndices) return;
                 const fanIndices = buildFanIndices(
                     primitiveCount, originalIndices,
@@ -3320,7 +3652,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             return;
         }
 
-        this.flushProgrammablePending();
+        this.submitProgrammablePending();
 
         const ctx = this.buildFfpDrawContext(activeFvf);
         this.drawDiagLog("DIPUP", dataPtr, indexCount, effectiveStride, activeFvf, indexPtr);
@@ -3357,9 +3689,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     clear(flags: number, color: number, z: number, stencil: number,
         rects?: Array<{ x1: number; y1: number; x2: number; y2: number }>): void {
         d3d8Census.clears++;
-        this.flushProgrammablePending();
         const rt = this.activeRenderTarget;
         if (flags & 1 /* D3DCLEAR_TARGET */) this.gpuWrites.noteGpuWrite(rt);
+        if (this.role === "front") return;
+        this.submitProgrammablePending();
         const vp = sanitizeViewport(this.viewport, rt.width, rt.height);
         this.renderer.clear(rt, flags, color, z, vp, rects, stencil);
     }
@@ -3437,6 +3770,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             this.drawDiagMaxPerFrame = 0;
         }
 
+        // A render twin presents when the front's Present reaches it; pacing is guest time.
+        if (this.role === "render") return this.presentPaced(region, 0, 0);
         profiler.start("present");
         const presentStart = frameProfiler.startTimer();
         // Present is an unambiguous frame boundary (unlike DDraw's many-Blts-per-frame
@@ -3451,15 +3786,27 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     }
 
     private presentPaced(region: PresentRegion | undefined, presentStart: number, paceStart: number): number {
-        const pacedMs = performance.now() - paceStart;
-        d3d8Census.presents++;
-        d3d8Census.presentPacedUs += Math.round(pacedMs * 1000);
-        if (pacedMs >= 0.5) d3d8Census.presentPacedWaits++;
-        framePacer.reserveFrameSlot();
+        const guestSide = this.role !== "render";
+        if (guestSide) {
+            const pacedMs = performance.now() - paceStart;
+            d3d8Census.presents++;
+            d3d8Census.presentPacedUs += Math.round(pacedMs * 1000);
+            if (pacedMs >= 0.5) d3d8Census.presentPacedWaits++;
+            framePacer.reserveFrameSlot();
+        }
+        if (this.role === "front") {
+            try {
+                this.presentSerial = this.gpuWrites.checkpoint();
+                this.notePresented(System.getInstance());
+                return 0;
+            } finally {
+                this.endPresentFrame(presentStart);
+            }
+        }
         let detachedDrawEncoder: GPUCommandEncoder | null = null;
 
         try {
-            this.flushProgrammablePending();
+            this.submitProgrammablePending();
 
             const system = System.getInstance();
             const backend = system.services.render.getBackend();
@@ -3614,32 +3961,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 system.gpuResourceManager.flushPendingDestruction();
             }
 
-            if (system.services.render.getActive() !== this) {
-                system.services.render.setActive(this);
-            }
-
-            this.presentCount++;
-            this.frameSnapshot.presents = this.presentCount;
-            this.frameSnapshot.lastPresent = {
-                surfaceAddr: this.renderTarget.surfacePtr ?? 0,
-                width: this.renderTarget.width,
-                height: this.renderTarget.height,
-                format: `${this.renderTarget.format?.bpp ?? 32}bpp`,
-                timestamp: Date.now(),
-            };
-            this.frameSnapshot.drawCalls = 0;
-            system.services.render.notifyPresent("d3d8");
-            frameCapture.onFrameEnd("d3d8"); // harness CaptureBus frame boundary (D3D8)
+            this.notePresented(system);
             // Complementary to the EndScene kick: covers a title that read-Locks the
             // frame it has just presented rather than the one it is about to.
             this.pumpLockReadbackPrefetch("present");
-
-            const now = performance.now();
-            if (this.prevPresentTime > 0) {
-                statsOverlay.updateMetrics(now - this.prevPresentTime);
-            }
-            this.prevPresentTime = now;
-
             return 0;
         } finally {
             // finalizePendingDraws transfers ownership out of the renderer. Any
@@ -3647,11 +3972,47 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             // encoder; retire its clear uniforms even before post-submit cleanup.
             // Normal submission already retired them, so this is idempotent.
             if (detachedDrawEncoder) this.renderer.discardPendingDraws(detachedDrawEncoder);
-            profiler.end("present");
-            frameProfiler.endTimer("present", presentStart);
-            frameProfiler.markFrame("d3d8");
-            framePacer.releaseFrameSlot();
+            if (guestSide) this.endPresentFrame(presentStart);
         }
+    }
+
+    /** The presented frame's bookkeeping. The guest-visible half (the active presenter, the
+     *  present serial, the capture bus, the stats overlay) is the front's; a twin that drew
+     *  the canvas only says so. */
+    private notePresented(system: System): void {
+        this.presentCount++;
+        this.frameSnapshot.presents = this.presentCount;
+        this.frameSnapshot.lastPresent = {
+            surfaceAddr: this.renderTarget.surfacePtr ?? 0,
+            width: this.renderTarget.width,
+            height: this.renderTarget.height,
+            format: `${this.renderTarget.format?.bpp ?? 32}bpp`,
+            timestamp: Date.now(),
+        };
+        this.frameSnapshot.drawCalls = 0;
+        const render = system.services.render;
+        if (this.role === "render") {
+            render.notifyCanvasPresent("d3d8");
+            return;
+        }
+        if (render.getActive() !== this) render.setActive(this);
+        // A split front's twin brings the canvas edge with its own present; under the debug
+        // `__splitDropReplay` no twin presents, so the front stands in for that edge.
+        if (this.role === "front" && (globalThis as { __splitDropReplay?: boolean }).__splitDropReplay !== true) render.notifyGuestPresent();
+        else render.notifyPresent("d3d8");
+        frameCapture.onFrameEnd("d3d8"); // harness CaptureBus frame boundary (D3D8)
+        const now = performance.now();
+        if (this.prevPresentTime > 0) {
+            statsOverlay.updateMetrics(now - this.prevPresentTime);
+        }
+        this.prevPresentTime = now;
+    }
+
+    private endPresentFrame(presentStart: number): void {
+        profiler.end("present");
+        frameProfiler.endTimer("present", presentStart);
+        frameProfiler.markFrame("d3d8");
+        framePacer.releaseFrameSlot();
     }
 
     /** PNG of the screen — the canvas, i.e. the final composite (RT + GDI/video/stats
@@ -3830,8 +4191,9 @@ export function readGuestIndices(
     count: number,
     is32: boolean,
     scratch?: Uint32Array,
+    guest = true,
 ): Uint32Array | null {
-    if (!guestIndexRangeReadable(mem, ptr, count, is32)) return null;
+    if (!guestIndexRangeReadable(mem, ptr, count, is32, guest)) return null;
     const bytes = count * (is32 ? 4 : 2);
     d3d8Census.fanGatherBytes += bytes;
     const out = scratch && scratch.length >= count ? scratch.subarray(0, count) : new Uint32Array(count);
@@ -3845,10 +4207,12 @@ export function readGuestIndices(
 }
 
 /** `count` 16/32-bit indices at `ptr` are inside guest memory and readable. */
-function guestIndexRangeReadable(mem: Uint8Array, ptr: number, count: number, is32: boolean): boolean {
+/** `count` 16/32-bit indices at `ptr` are inside `mem` and, when it is guest memory, readable
+ *  there (a twin's arena has no region map; its owner validated what it holds). */
+function guestIndexRangeReadable(mem: Uint8Array, ptr: number, count: number, is32: boolean, guest = true): boolean {
     if (count < 0) return false;
     const bytes = count * (is32 ? 4 : 2);
-    return ptr >= 0 && ptr + bytes <= mem.length && isValidAddress(mem, ptr, bytes, "r");
+    return ptr >= 0 && ptr + bytes <= mem.length && (!guest || isValidAddress(mem, ptr, bytes, "r"));
 }
 
 /** Build a triangle-list index array for a fan of `primCount` triangles: (v0, v[i+1], v[i+2]).
@@ -3905,6 +4269,9 @@ export class D3D8DrawPlan {
     readonly extraVb: (D3D8VertexBufferRecord | null)[] = new Array<D3D8VertexBufferRecord | null>(MAX_VERTEX_STREAMS).fill(null);
 }
 
+/** Where a twin's GetFrontBuffer wrote in the destination. */
+interface FrontBufferLanding { x: number; y: number; width: number; height: number }
+
 /** What a surface is made of: extent, D3DFORMAT, and whether it is a GPU render target. */
 export interface D3D8SurfaceDesc {
     width: number;
@@ -3933,7 +4300,7 @@ export interface SurfaceReadbackTarget {
 }
 
 /** Decode a texture level's guest bytes into its RGBA upload copy. */
-function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array): void {
+function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array, decode = true): void {
     surface.gpuNeedsUpload = true;
     // The pixels changed (BitmapTextureSurface.contentVersion). Bumped before any early
     // return: a caller that skips the decode still rewrote guest memory.
@@ -3951,6 +4318,7 @@ function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uin
     if (start + srcBytes > guestMem.length) return;
     d3d8Census.texUploads++;
     d3d8Census.texUploadBytes += srcBytes;
+    if (!decode) return;
 
     const pixelSize = surface.width * surface.height * 4;
     if (surface.rgbaScratch.length !== pixelSize) surface.rgbaScratch = new Uint8Array(pixelSize);

@@ -21,6 +21,27 @@ function roundTrip(values: unknown[], refs: SplitRefTable = noRefs): unknown[] {
 }
 
 describe('split codec', () => {
+    it('names the nested position of a value that cannot cross, and only then', () => {
+        const enc = new SplitEncoder(noRefs);
+        expect(() => enc.value({ light: { colors: [1, { r: () => 0 }] } }, 'setLight(arg 1)'))
+            .toThrow(/setLight\(arg 1\)\.light\.colors\[1\]\.r is a function/);
+        enc.reset();
+        expect(() => enc.value([0, 1, () => 0], 'arr')).toThrow(/arr\[2\] is a function/);
+    });
+
+    it('encodes a repeated object to the same bytes, keys in insertion order', () => {
+        const light = { type: 1, diffuse: { r: 1, g: 0.5, b: 0, a: 1 }, range: 100.25, name: 'k' };
+        const enc = new SplitEncoder(noRefs);
+        enc.value(light);
+        const first = enc.bytes.slice(0, enc.length);
+        enc.reset();
+        enc.value({ ...light });
+        expect(enc.bytes.slice(0, enc.length)).toEqual(first);
+        const out = new SplitDecoder(first, 0, first.length, noRefs).value() as Record<string, unknown>;
+        expect(Object.keys(out)).toEqual(['type', 'diffuse', 'range', 'name']);
+        expect(out).toEqual(light);
+    });
+
     it('round-trips scalars, strings and nested plain data', () => {
         const values = [undefined, null, true, false, 0, -1, 0xffffffff, 0x80000000, -0x80000000, 1.5, NaN,
             -0, 2 ** 40, '', 'SetRenderState', [1, [2, 'x']], { a: 1, b: { c: [true, null] } }];

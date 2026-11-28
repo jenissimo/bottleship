@@ -16,6 +16,15 @@ export function releaseBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: 
 }
 
 function retireBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: number): void {
+    // The public count is the front's. A retirement the front decided at the API boundary
+    // reaches an in-process twin as its destroyBuffer; one decided inside another call (a
+    // binding replaced, a device's references cleared) is not recorded, so the twin reads the
+    // same count the front did — gone (undefined) once the front freed the object.
+    if (device.role === "render") {
+        const refs = getComRefCount(ptr);
+        if (device.bufferUnreferenced(kind, ptr) && (refs === undefined || refs === 0)) device.destroyBuffer(kind, ptr);
+        return;
+    }
     if (!device.bufferUnreferenced(kind, ptr) || getComRefCount(ptr) !== 0) return;
     d3d8Census.destroys++;
     device.destroyBuffer(kind, ptr);

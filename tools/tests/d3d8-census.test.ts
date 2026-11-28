@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { guestMemoryBytes } from "../../src/worker/core/memory/guest-bytes";
 import { createResourcesExports } from "../../src/worker/modules/d3d8/resources";
 import { registerFastPathD3D8Functions } from "../../src/worker/modules/d3d8/fast-path";
 import { createStateExports } from "../../src/worker/modules/d3d8/state";
@@ -43,7 +44,7 @@ beforeEach(() => {
         vbDirty: new Map(), ibDirty: new Map(), streamSources: [{ vb: 0, stride: 16 }],
         stateBlockRecorder: new KeyedStateBlockRecorder<D3D8StateBlockEntry>(d3d8EntryKey),
         stateBlocks: new Map(), nextStateBlockToken: 1,
-        indexIB: 0, baseVertexIndex: 0, flushProgrammablePending: () => {},
+        indexIB: 0, baseVertexIndex: 0, submitProgrammablePending: () => {}, bytes: guestMemoryBytes,
     });
     devices.set(DEVICE, adapter);
     fast = new Map(); wbuf = new Map();

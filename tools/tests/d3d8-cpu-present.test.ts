@@ -36,7 +36,7 @@ async function presentCpuFrame(dirty: boolean, hasView = true, presents = 1) {
         gpuWrites: new GpuWriteLedger(),
         drawDiagCount: 0, presentInterval: 0, presentCount: 20,
         renderTarget: surface, frameSnapshot: {}, prevPresentTime: 0,
-        flushProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
+        submitProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
         renderer: {
             syncSurfaceFromMemory: (target: RenderSurface) => {
                 events.push('sync');

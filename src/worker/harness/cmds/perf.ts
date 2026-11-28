@@ -1149,6 +1149,35 @@ export function registerPerfCommands(svc: HarnessService): void {
         return snapshot;
     });
 
+    /** d3d8Split({reset?, audit?}) — the split D3D8 call stream (`__d3d8Split`, boot-time):
+     *  the shared stream's record/replay ledger (recorded, replayed by method, divergences,
+     *  replay errors), the audited getters compared front vs twin after a flush, and the
+     *  guest-memory reads made while a twin replayed (`replayGuestReads`, 0 when the twin
+     *  draws from its arena alone). */
+    svc.register("d3d8Split", async (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean; audit?: boolean };
+        const split = await import("../../modules/d3d8/split");
+        const stream = await import("../../render/split/stream");
+        const { devices } = await import("../../modules/d3d8/shared-state");
+        stream.splitFlush();
+        const audit = opts.audit ? split.d3d8SplitAudit(devices.values()) : undefined;
+        const dispatcher = proc()?.dispatcher as { getWbufDeferStats?: (reset?: boolean) => Record<string, unknown> } | undefined;
+        return {
+            wanted: split.d3d8SplitWanted(),
+            stream: stream.splitStats(!!opts.reset),
+            queue: dispatcher?.getWbufDeferStats?.(!!opts.reset) ?? null,
+            audit,
+            replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),
+            devices: [...devices.values()].map((front) => ({
+                front: { ...front.getFrameSnapshot(), draws: { ...front.drawOutcomes } },
+                twin: front.renderTwin ? {
+                    ...front.renderTwin.getFrameSnapshot(), draws: { ...front.renderTwin.drawOutcomes },
+                    executor: front.renderTwin.getExecutorStats(),
+                } : null,
+            })),
+        };
+    });
+
     /** d3d8Census({reset?}) — the D3D8 boundary census (modules/d3d8/census.ts): fences by
      *  kind with how many were served from the GPU, draws and the guest bytes they consume,
      *  buffer/texture Lock traffic, setter and lifetime calls. Counters are cumulative; read

@@ -110,7 +110,7 @@ async function presentWith(regions: Array<PresentRegion | undefined>) {
         renderTarget: back, frameSnapshot: {}, prevPresentTime: 0,
         presentComposite: null, presentPlan: createPresentPlan(),
         presentCompositeDst: { left: 0, top: 0, right: 0, bottom: 0 },
-        flushProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
+        submitProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
         renderer: {
             syncSurfaceFromMemory: () => {},
             flush: () => events.push('flush'),

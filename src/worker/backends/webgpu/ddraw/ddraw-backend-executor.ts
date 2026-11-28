@@ -403,6 +403,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         return this.bytes;
     }
 
+    /** A vertex/index range a draw reads is there: the guest region map when the bytes are guest
+     *  memory (unchanged for DirectDraw), the view's bounds over an arena that has none. */
+    private rangeReadable(memory: Uint8Array, address: number, size: number): boolean {
+        if (this.bytes.isGuestMemory) return isValidAddress(memory, address, size);
+        return address >= 0 && size >= 0 && address + size <= memory.length;
+    }
+
     setGuestRequestedMsaa(count: number): void {
         this.guestRequestedMsaa = normalizePortableWebGpuSampleCount(count);
     }
@@ -2622,7 +2629,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
 
         const vertexRange = count * stride;
-        if (!isValidAddress(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -3045,10 +3052,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // in-bounds, so the size heuristic below can't detect it on its own.
         let isUint32Indices = indexIsUint32;
         let indexDataSize = iCount * (isUint32Indices ? 4 : 2);
-        if (!isValidAddress(memory, indicesAddr, indexDataSize)) {
+        if (!this.rangeReadable(memory, indicesAddr, indexDataSize)) {
             // Only probe the wider width when the caller didn't pin the format.
             const fallbackIndexSize = iCount * 4;
-            if (!indexIsUint32 && isValidAddress(memory, indicesAddr, fallbackIndexSize)) {
+            if (!indexIsUint32 && this.rangeReadable(memory, indicesAddr, fallbackIndexSize)) {
                 isUint32Indices = true;
                 indexDataSize = fallbackIndexSize;
                 Logger.warn(
@@ -3073,7 +3080,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const indexedBounds = retainedIndexKey === undefined ? undefined : this.retainedIndexRanges.findBounds(retainedIndexKey);
         let minRawIdx = indexedBounds?.min ?? Number.MAX_SAFE_INTEGER;
         let maxRawIdx = indexedBounds?.max ?? 0;
-        if (!indexedBounds && iCount > 0 && isValidAddress(memory, indicesAddr, indexDataSize)) {
+        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize)) {
             // memory is a Uint8Array view into WASM linear memory with
             // byteOffset ~9.5MB. Must add memory.byteOffset when constructing
             // TypedArray views from memory.buffer.
@@ -3188,7 +3195,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         }
 
         const vertexRange = effectiveVCount * stride;
-        if (!directStreams && !isValidAddress(memory, sourceVerticesAddr, vertexRange)) {
+        if (!directStreams && !this.rangeReadable(memory, sourceVerticesAddr, vertexRange)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -4469,7 +4476,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const packedStride = computeFvfStride(vertexType);
         const stride = sourceStride && sourceStride > 0 ? Math.max(sourceStride, packedStride) : packedStride;
         const vertexRange = count * stride;
-        if (!isValidAddress(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange)) {
             this.renderStats.skipBadRange++;
             return;
         }

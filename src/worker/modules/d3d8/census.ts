@@ -148,6 +148,20 @@ export function snapshotD3D8Census(): D3D8Census {
     return { ...d3d8Census };
 }
 
+/** While a split render twin replays the front's calls, the counters it bumps on the way
+ *  are the front's own calls a second time: they are put back when the replay ends.
+ *  @transient(saved and restored within one replay) */
+const replaySaved: D3D8Census = zeroedCounters();
+/** @transient(balanced within one replay) */
+let replayDepth = 0;
+export function muteD3D8CensusForReplay(on: boolean): void {
+    if (on) {
+        if (replayDepth++ === 0) Object.assign(replaySaved, d3d8Census);
+    } else if (--replayDepth === 0) {
+        Object.assign(d3d8Census, replaySaved);
+    }
+}
+
 /** One VB/IB Lock; the written range is counted where the dirty range is recorded. */
 export function noteD3D8BufferLock(isIndex: boolean, flags: number): void {
     if (isIndex) d3d8Census.ibLocks++; else d3d8Census.vbLocks++;
