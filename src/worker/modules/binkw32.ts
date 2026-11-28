@@ -26,7 +26,7 @@ import { CTRL_PLAY_CURSOR, CTRL_BUFFER_BYTES, CTRL_BLOCK_ALIGN, CTRL_SAMPLE_RATE
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, isRenderSurface, type BitmapTextureSurface } from "./ddraw/com-objects";
 import { setAuthorityCpu, surfaceHasActiveWriteLease, unionSurfaceDirtyRegion } from "./ddraw/surface-sync";
 import { BB, BINKBUFFER_ALLOC_BYTES, binkSurfaceForPixelFormat, blitBinkRects, type BinkRect } from "./bink-buffer";
-import { resolveD3D8TextureSurface } from "./d3d8/shared-state";
+import { markD3D8SurfaceWritten, resolveD3D8TextureSurface } from "./d3d8/shared-state";
 import { resolveD3D9LockedTextureTarget, d3d9TextureUploadSeq } from "./d3d9/shared-state";
 import { readAnsiFromGuest } from "./codepage-utils";
 import { Mem } from "../core/memory/mem-accessor";
@@ -587,6 +587,11 @@ export class BinkW32 implements IModule {
             return ddraw;
         }
         return resolveD3D8TextureSurface(addr);
+    }
+
+    /** A D3D8 texture uploads through its device; a DDraw surface is flagged directly. */
+    private markCopyTargetWritten(dest: BitmapTextureSurface | null): void {
+        if (dest && !markD3D8SurfaceWritten(dest)) dest.gpuNeedsUpload = true;
     }
 
     private resolveGlideLfbPointer(surfacePtr: number): number {
@@ -1761,7 +1766,7 @@ export class BinkW32 implements IModule {
                             return 0;
                         }
                     }
-                    if (destSurface) destSurface.gpuNeedsUpload = true;
+                    this.markCopyTargetWritten(destSurface);
                     return 0;
                 }
                 // Fallback: BGRA → luminance
@@ -1779,7 +1784,7 @@ export class BinkW32 implements IModule {
                         return 0;
                     }
                 }
-                if (destSurface) destSurface.gpuNeedsUpload = true;
+                this.markCopyTargetWritten(destSurface);
                 return 0;
             }
 
@@ -1798,7 +1803,7 @@ export class BinkW32 implements IModule {
                             return 0;
                         }
                     }
-                    if (destSurface) destSurface.gpuNeedsUpload = true;
+                    this.markCopyTargetWritten(destSurface);
                     return 0;
                 }
                 // Fallthrough: use JS-side typed array conversion (Tier 1)
@@ -1819,7 +1824,7 @@ export class BinkW32 implements IModule {
                     return 0;
                 }
             }
-            if (destSurface) destSurface.gpuNeedsUpload = true;
+            this.markCopyTargetWritten(destSurface);
             return 0;
         };
 

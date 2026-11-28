@@ -27,7 +27,7 @@ import { recordGpuError } from '../../../core/gpu-error-log';
 import { registerGpuDeviceObserver } from '../../../core/gpu/gpu-device-lifecycle';
 import { registerDDrawSurfaceSource } from '../../../modules/ddraw/surface-device-loss';
 import type { RenderActive } from '../../../runtime/runtime-services';
-import { createRenderTarget } from '../shared/surface-factory';
+import { createRenderTarget, createTextureSurface } from '../shared/surface-factory';
 import { createPresentPlan, resolvePresentPlan, type PresentRegion } from '../shared/present-region';
 import { decodeD3DTextureToRgba8, getD3DTextureLayout, D3DFMT_P8, D3DFMT_A8P8 } from '../shared/texture-formats';
 import { TexturePaletteStore } from '../shared/texture-palette-store';
@@ -162,7 +162,16 @@ import {
 } from './d3d8-state-block';
 import { declToSyntheticFvf, DeclStreamCopy } from './decl-to-ffp';
 import { isValidAddress } from '../../../core/memory/address-guard';
-import { collectExtraStreamBindings, declStreamMask, type StreamVertexBinding } from '../shared/vertex-streams';
+import {
+    collectExtraStreamBindings, declStreamMask, MAX_VERTEX_STREAMS, slotsInMask, type StreamVertexBinding,
+} from '../shared/vertex-streams';
+import { D3D8FfpVertexPlanner, type FfpVertexPlan } from './d3d8-draw-planner';
+import type { SplitDevice, SplitRole, SplitTextureFetch } from '../../../render/split/types';
+import type { RemoteGpuLifecycle } from '../../../render/split/remote-state';
+
+const D3D_OK = 0;
+const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DPT_TRIANGLEFAN = 6;
 
 // D3D transform types
 const D3DTS_VIEW       = 2;
@@ -307,8 +316,21 @@ export function createD3D8DefaultTextureStates(): Int32Array {
     return states;
 }
 
-export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
+export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, SplitDevice {
     readonly suppressGdiOverlay = true;
+
+    /** Split rendering (render/split/types.ts). 'both' is the single device; 'front' answers
+     *  the guest without GPU work; 'render' is its twin, replaying the front's calls. */
+    role: SplitRole = "both";
+    renderTwin: D3D8DeviceAdapter | null = null;
+    /** On a twin replaying a call: the front's answer, adopted where it is guest-owned. */
+    splitFrontResult: unknown = undefined;
+    splitFramesRemote = false;
+    splitPresentGate: (() => Promise<void>) | null = null;
+    splitFetchTexture: SplitTextureFetch | null = null;
+    /** On a remote front: the render worker's GPUDevice, whose loss is this device's loss. */
+    private splitLossSource: RemoteGpuLifecycle | null = null;
+    private unregisterGpuObserver: (() => void) | null = null;
 
     /** D3DPRESENT_PARAMETERS.Windowed, from CreateDevice and every Reset. */
     private deviceIsWindowed = true;
@@ -316,6 +338,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     /** D3DPRESENT_PARAMETERS.hDeviceWindow (or the focus window): where a Present without
      *  hDestWindowOverride goes. */
     presentWindow = 0;
+    setPresentWindow(hwnd: number): void { this.presentWindow = hwnd >>> 0; }
     /** RenderActive: a fullscreen device owns the display like a DDraw flip chain. */
     get presentsExclusiveFullscreen(): boolean { return !this.deviceIsWindowed; }
 
@@ -358,7 +381,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
 
     // Shader registry + programmable renderer
     readonly shaders = new D3D8ShaderRegistry();
+    readonly ffpVertexPlanner = new D3D8FfpVertexPlanner();
     private programmable: D3D8ProgrammableRenderer | null = null;
+    /** The device has the programmable link (a WebGPU backend to run it on). */
+    readonly programmableLinkAvailable: boolean;
     private vbGpuBuffers = new Map<number, GPUBuffer>();
     private ibGpuBuffers = new Map<number, GPUBuffer>();
     /**
@@ -405,6 +431,29 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
 
     // Bound depth-stencil surface COM ptr (0 = none)
     depthStencilSurfacePtr = 0;
+    setDepthStencilSurfacePtr(ptr: number): void { this.depthStencilSurfacePtr = ptr >>> 0; }
+
+    /** BeginScene: the viewport is forced valid for the back buffer. */
+    beginScene(): void {
+        const rt = this.renderTarget;
+        this.viewport = sanitizeViewport(this.viewport, rt.width, rt.height);
+    }
+
+    /** EndScene: the frame's pixels are final here, and a title that read-Locks the finished
+     *  frame does so between this call and Present, the only kick early enough. */
+    endScene(): void {
+        this.pumpLockReadbackPrefetch("endScene");
+    }
+
+    /** SetViewport, already fit-checked against the active render target by the caller. */
+    setViewportValues(vp: Viewport): void {
+        this.viewport = vp;
+    }
+
+    /** Harness/debug toggles of the executor this device draws through. */
+    setDebugToggle(toggle: string, enabled: boolean, value?: number | string): void {
+        this.renderer.setDebugToggle(toggle, enabled, value);
+    }
 
     // Swap-chain back buffer — Present always composites THIS surface.
     renderTarget: RenderSurface;
@@ -426,8 +475,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     } = { frameId: 0, drawCalls: 0, presents: 0 };
 
     // Resource stores (COM ptr → data)
-    readonly vbData = new Map<number, { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }>();
-    readonly ibData = new Map<number, { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }>();
+    readonly vbData = new Map<number, D3D8VertexBufferRecord>();
+    readonly ibData = new Map<number, D3D8IndexBufferRecord>();
     readonly texSurfaces = new Map<number, DirectDrawSurfaceState>();
     
     // Lighting state
@@ -448,17 +497,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         // D3D7's, where MIPFILTER's values differ. Declaring it here is what makes a D3D8
         // title's MIPFILTER request survive the shared path.
         this.renderer.setFfpFilterVocabulary("d3d9");
+        this.programmableLinkAvailable = backend !== undefined;
         if (backend) {
             this.programmable = new D3D8ProgrammableRenderer(backend);
         }
-        // The two buffer maps are the only device-derived state this adapter owns directly;
-        // both are refilled from guest memory by uploadVb/uploadIb on the next draw.
-        registerGpuDeviceObserver("d3d8-adapter", {
-            onDeviceLost: () => {
-                this.vbGpuBuffers.clear();
-                this.ibGpuBuffers.clear();
-                this.programmable?.onDeviceLost();
-            },
+        this.unregisterGpuObserver = registerGpuDeviceObserver("d3d8-adapter", {
+            onDeviceLost: () => this.dropDeviceDerivedState(),
         });
         // A D3D8 texture's surface state is NOT a ddraw COM object, so the COM walk never sees
         // it — this device's own texture map and its render target are the only route to them.
@@ -466,6 +510,54 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     }
 
     private static nextSourceId = 0;
+
+    /** The two buffer maps are the only device-derived state this adapter owns directly;
+     *  both are refilled from guest memory by uploadVb/uploadIb on the next draw. */
+    private dropDeviceDerivedState(): void {
+        this.vbGpuBuffers.clear();
+        this.ibGpuBuffers.clear();
+        this.programmable?.onDeviceLost();
+    }
+
+    /** A split front whose twin renders on the render worker's GPUDevice: that device's loss
+     *  is this device's loss. */
+    adoptSplitLossSource(source: RemoteGpuLifecycle): void {
+        this.unregisterGpuObserver?.();
+        this.splitLossSource = source;
+        this.unregisterGpuObserver = source.subscribe({ onDeviceLost: () => this.dropDeviceDerivedState() });
+    }
+
+    getSplitLossSource(): RemoteGpuLifecycle | null {
+        return this.splitLossSource;
+    }
+
+    /** Guest heap belongs to the front: the render twin takes the address the front's call
+     *  returned (a bare pointer, or the `ptr` of a result object) and allocates nothing. */
+    private guestAlloc(bytes: number): number {
+        if (this.role === "render") {
+            const r = this.splitFrontResult;
+            const ptr = typeof r === "number" ? r : (r as { ptr?: unknown } | null | undefined)?.ptr;
+            if (typeof ptr !== "number" || ptr <= 0) throw new Error("d3d8 split twin: no front allocation to adopt");
+            return ptr;
+        }
+        return System.getInstance().process!.memory.alloc(bytes);
+    }
+
+    private guestFree(ptr: number): void {
+        if (this.role === "render") return;
+        System.getInstance().process?.memory.free(ptr);
+    }
+
+    /** The level-0 bytes of a texture in its guest layout, copied (what a split front adopts
+     *  after a twin-side readback). */
+    copyTextureShadow(texPtr: number): Uint8Array | null {
+        const surface = this.texSurfaces.get(texPtr >>> 0);
+        if (!surface?.surfacePtr) return null;
+        const bytes = surfaceStorageBytes(surface);
+        const mem = this.getMemoryView();
+        if (bytes <= 0 || surface.surfacePtr + bytes > mem.length) return null;
+        return mem.slice(surface.surfacePtr, surface.surfacePtr + bytes);
+    }
 
     private *ownedSurfaces(): Iterable<{ state: DirectDrawSurfaceState }> {
         yield { state: this.renderTarget };
@@ -480,13 +572,61 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         return this.rtOverride ?? this.renderTarget;
     }
 
+    // ── Surface identity ────────────────────────────────────────────────────────────
+    // Calls name a surface by its COM pointer, which is the same on the front and on a
+    // render twin; the objects behind it are each side's own. A number entry aliases
+    // another id: a texture's level-0 wrapper names the texture, the back-buffer wrapper
+    // names BACK_BUFFER_ID, which always resolves to the live back buffer.
+    static readonly BACK_BUFFER_ID = 0;
+    private readonly surfaces = new Map<number, DirectDrawSurfaceState | number>();
+
+    /** CreateRenderTarget / CreateDepthStencilSurface / CreateImageSurface / a texture mip
+     *  level: `guestPtr` from allocateResourceStorage, 0 for a GPU-only render target. */
+    registerSurface(surfaceId: number, desc: D3D8SurfaceDesc, guestPtr: number): DirectDrawSurfaceState {
+        const surface = desc.renderTarget
+            ? createRenderTarget(desc.width, desc.height, desc.format)
+            : createTextureSurface(desc.width, desc.height, desc.format);
+        if (guestPtr) surface.surfacePtr = guestPtr;
+        this.surfaces.set(surfaceId >>> 0, surface);
+        return surface;
+    }
+
+    /** A surface wrapper over storage another id names (a texture, BACK_BUFFER_ID). */
+    registerSurfaceAlias(surfaceId: number, targetId: number): void {
+        this.surfaces.set(surfaceId >>> 0, targetId >>> 0);
+    }
+
+    releaseSurface(surfaceId: number): void {
+        this.surfaces.delete(surfaceId >>> 0);
+    }
+
+    /** The surface an id names on this side: a registered surface, a texture's level 0, or
+     *  the live back buffer. */
+    surfaceById(surfaceId: number): DirectDrawSurfaceState | null {
+        let id = surfaceId >>> 0;
+        for (let hop = 0; hop < 2; hop++) {
+            if (id === D3D8DeviceAdapter.BACK_BUFFER_ID) return this.renderTarget;
+            const entry = this.surfaces.get(id);
+            if (entry === undefined) return this.texSurfaces.get(id) ?? null;
+            if (typeof entry !== "number") return entry;
+            id = entry;
+        }
+        return null;
+    }
+
+    private renderSurfaceById(surfaceId: number): RenderSurface | null {
+        const surface = this.surfaceById(surfaceId);
+        return surface?.surfaceType === 'render_surface' ? surface : null;
+    }
+
     /**
-     * Retarget rendering (IDirect3DDevice8::SetRenderTarget). null restores the back
-     * buffer. Pending programmable draws are flushed first so they land in the OLD
-     * target. Real D3D8 resets the viewport to cover the whole new target.
+     * Retarget rendering (IDirect3DDevice8::SetRenderTarget). BACK_BUFFER_ID (or any id
+     * naming the back buffer) restores it. Pending programmable draws are flushed first so
+     * they land in the OLD target. Real D3D8 resets the viewport to cover the whole new target.
      */
-    setRenderTargetOverride(surface: RenderSurface | null): void {
-        const next = surface ?? null;
+    setRenderTargetOverride(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        const next = surface && surface !== this.renderTarget ? surface : null;
         if (next !== this.rtOverride) {
             this.flushProgrammablePending();
             this.rtOverride = next;
@@ -583,12 +723,17 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     }
 
     /** Whether a draw runs through the programmable link: a compiled vertex shader, or a
-     *  declaration-only one paired with a pixel shader, whose fixed-function vertex stage
-     *  the link receives synthesized (D3D8ProgrammableRenderer.resolveFfpVertexStage). */
+     *  declaration-only one paired with a pixel shader whose fixed-function vertex stage can
+     *  be synthesized. Decided from device state alone: it changes the draw's stride rule
+     *  and so its answer. */
     private usesProgrammableLink(): boolean {
-        if (!this.programmable) return false;
-        return this.shaders.isProgrammable()
-            || this.programmable.resolveFfpVertexStage(this, this.shaders) !== null;
+        if (!this.programmableLinkAvailable) return false;
+        return this.shaders.isProgrammable() || this.ffpVertexPlan() !== null;
+    }
+
+    /** The fixed-function vertex stage a decl-only shader + pixel shader pairing gets, if any. */
+    ffpVertexPlan(): FfpVertexPlan | null {
+        return this.ffpVertexPlanner.resolve(this.renderStates, this.textureStates, this.shaders);
     }
 
     isDeclOnly(): boolean {
@@ -652,6 +797,58 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
     markBufferAllDirty(kind: "vb" | "ib", ptr: number, totalSize: number): void {
         this.invalidateGeometryVersion(kind, ptr);
         (kind === "vb" ? this.vbDirty : this.ibDirty).set(ptr, { start: 0, end: totalSize });
+    }
+
+    /** Guest storage of a new resource, allocated before its COM object exists. 0 = out of memory. */
+    allocateResourceStorage(bytes: number): number {
+        try {
+            return this.guestAlloc(bytes) || 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /** CreateVertexBuffer: `guestPtr` from allocateResourceStorage. */
+    registerVertexBuffer(vbPtr: number, guestPtr: number, size: number, fvf: number, usage: number, pool: number): void {
+        this.vbData.set(vbPtr, { guestPtr, size, fvf: fvf >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        // A recycled COM pointer can land on a GPU buffer big enough to be reused, whose bytes
+        // belong to the dead resource: the new buffer's first upload must be whole.
+        this.markBufferAllDirty("vb", vbPtr, size);
+    }
+
+    registerIndexBuffer(ibPtr: number, guestPtr: number, size: number, format: number, usage: number, pool: number): void {
+        this.ibData.set(ibPtr, { guestPtr, size, format: format >>> 0, usage: usage >>> 0, pool: pool >>> 0 });
+        this.markBufferAllDirty("ib", ibPtr, size);
+    }
+
+    /** A binding or state-block reference that keeps a buffer alive past its public count. */
+    addBufferInternalRef(kind: "vb" | "ib", ptr: number): void {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        if (data) data.internalRefs = (data.internalRefs ?? 0) + 1;
+    }
+
+    /** False when the buffer is unknown. */
+    dropBufferInternalRef(kind: "vb" | "ib", ptr: number): boolean {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        if (!data) return false;
+        data.internalRefs = Math.max(0, (data.internalRefs ?? 0) - 1);
+        return true;
+    }
+
+    /** Known and held by no binding or state block (the public count is the module's). */
+    bufferUnreferenced(kind: "vb" | "ib", ptr: number): boolean {
+        const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
+        return data !== undefined && !data.internalRefs;
+    }
+
+    /** Final release: GPU allocation, bindings, guest storage, the record. */
+    destroyBuffer(kind: "vb" | "ib", ptr: number): void {
+        const store = kind === "vb" ? this.vbData : this.ibData;
+        const data = store.get(ptr);
+        if (!data) return;
+        this.releaseBuffer(kind, ptr);
+        this.guestFree(data.guestPtr);
+        store.delete(ptr);
     }
 
     /** @transient(unique renderer cache tokens can keep increasing across guest sessions) */
@@ -732,9 +929,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         for (const copy of this.declInterleave) {
             const stream = copy.stream;
             if (bases[stream] !== undefined) continue;
-            const source = this.streamSources[stream];
-            const buffer = this.vbData.get(source.vb);
-            const stride = source.stride > 0 ? source.stride : (this.declStreamStrides[stream] ?? 0);
+            // Resolved by validateDeclInterleave for this draw.
+            const buffer = this.drawPlan.streamVb[stream];
+            const stride = this.drawPlan.streamStride[stream]!;
             if (!buffer || stride <= 0 || (baseVertex + vertexCount) * stride > buffer.size) return undefined;
             const address = buffer.guestPtr + baseVertex * stride;
             if (address < 0 || address + vertexCount * stride > mem.length) return undefined;
@@ -767,13 +964,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             const bit = 1 << copy.stream;
             if (seenStreams & bit) continue;
             seenStreams |= bit;
-            const source = this.streamSources[copy.stream];
-            const buffer = this.vbData.get(source.vb);
+            const buffer = this.drawPlan.streamVb[copy.stream];
             if (!buffer) return undefined;
             const version = this.geometryBufferVersion(buffer);
             if (version === undefined) return undefined;
-            const stride = source.stride || this.declStreamStrides[copy.stream];
-            key += `:${version}:${buffer.guestPtr}:${stride}`;
+            key += `:${version}:${buffer.guestPtr}:${this.drawPlan.streamStride[copy.stream]}`;
         }
         return key;
     }
@@ -1028,18 +1223,45 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         return any ? this.texMatricesScratch : null;
     }
 
-    setTexture(stage: number, surface: DirectDrawSurfaceState | null, texComPtr = 0): void {
+    /** SetTexture by COM pointer (0 unbinds). An unknown pointer binds no surface but keeps
+     *  the handle GetTexture answers with. */
+    setTextureByPtr(stage: number, texComPtr: number): void {
         d3d8Census.setTexture++;
-        if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: texComPtr >>> 0 }); return; }
+        const ptr = texComPtr >>> 0;
+        if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: ptr }); return; }
         if (stage >= 0 && stage < 8) {
-            this.textures[stage] = surface;
-            this.textureHandles[stage] = texComPtr >>> 0;
+            this.textures[stage] = ptr === 0 ? null : (this.texSurfaces.get(ptr) ?? null);
+            this.textureHandles[stage] = ptr;
         }
     }
 
     getTextureComPtr(stage: number): number {
         if (stage < 0 || stage >= 8) return 0;
         return this.textureHandles[stage] >>> 0;
+    }
+
+    /** CreateTexture: builds the level-0 surface (a render target for D3DUSAGE_RENDERTARGET),
+     *  over `guestPtr` from allocateResourceStorage (0 for a render target). */
+    registerTexture(texPtr: number, desc: D3D8SurfaceDesc, guestPtr: number): DirectDrawSurfaceState {
+        const surface = desc.renderTarget
+            ? createRenderTarget(desc.width, desc.height, desc.format)
+            : createTextureSurface(desc.width, desc.height, desc.format);
+        if (guestPtr) surface.surfacePtr = guestPtr;
+        this.texSurfaces.set(texPtr >>> 0, surface);
+        return surface;
+    }
+
+    /** Final texture release: unbound from every stage, forgotten. */
+    releaseTexture(texPtr: number): void {
+        const ptr = texPtr >>> 0;
+        const surface = this.texSurfaces.get(ptr);
+        if (surface) {
+            for (let i = 0; i < this.textures.length; i++) {
+                if (this.textures[i] === surface) this.textures[i] = null;
+            }
+        }
+        this.texSurfaces.delete(ptr);
+        this.invalidateTextureComPtr(ptr);
     }
 
     /** Drop a released texture from every stage that still references it. */
@@ -1065,8 +1287,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
      *  ({peRed,peGreen,peBlue,peFlags}) verbatim — that byte order already matches the
      *  RGBA the shared decoder expects (peFlags = alpha for P8). A fresh array per call
      *  makes the draw-time identity check re-decode textures bound to a swapped palette. */
-    setPaletteEntries(paletteNumber: number, pEntries: number, mem: Uint8Array): void {
-        this.texturePalettes.setPaletteEntries(paletteNumber, pEntries, mem);
+    setPaletteEntries(paletteNumber: number, entries: Uint32Array): void {
+        this.texturePalettes.setPalette(paletteNumber, entries);
     }
 
     getPaletteEntries(paletteNumber: number, pEntries: number, mem: Uint8Array): boolean {
@@ -1146,6 +1368,26 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         return this.pixelShaderHandle >>> 0;
     }
 
+    /** CreateVertexShader from its captured declaration tokens (through D3DVSD_END) and
+     *  function tokens (null: declaration-only). */
+    createVertexShader(declTokens: Uint32Array, fnTokens: Uint32Array | null): { hr: number; handle: number } {
+        return this.shaders.createVertexShaderFromTokens(declTokens, fnTokens);
+    }
+
+    createPixelShader(fnTokens: Uint32Array): { hr: number; handle: number } {
+        return this.shaders.createPixelShaderFromTokens(fnTokens);
+    }
+
+    /** Set{Vertex,Pixel}ShaderConstant: `count` vec4 registers from `bits` (the guest's raw
+     *  dwords, so NaN payloads survive), `bits` holding at least count × 4 entries. */
+    setVertexShaderConstant(start: number, count: number, bits: Uint32Array): number {
+        return this.shaders.setVertexShaderConstantBits(start, count, bits);
+    }
+
+    setPixelShaderConstant(start: number, count: number, bits: Uint32Array): number {
+        return this.shaders.setPixelShaderConstantBits(start, count, bits);
+    }
+
     /** DeleteVertexShader: registry delete + retire its cached pipelines (hygiene). */
     deleteVertexShader(handle: number): number {
         const hr = this.shaders.deleteVertexShader(handle);
@@ -1191,25 +1433,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.presentInterval = decodeD3DPresentInterval(rawInterval);
     }
 
-    reset(pPresentationParameters: number, mem: Uint8Array): number {
-        if (!pPresentationParameters) return 0x8876086c;
+    /** Reset with the D3DPRESENT_PARAMETERS fields it reads (null: no parameters). */
+    reset(params: D3D8ResetParams | null): number {
+        if (!params) return 0x8876086c;
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const width = Math.max(1, view.getUint32(pPresentationParameters + 0, true) || 800);
-        const height = Math.max(1, view.getUint32(pPresentationParameters + 4, true) || 600);
-        // D3DPRESENT_PARAMETERS.MultiSampleType is at offset +16 (D3D8 has no MultiSampleQuality).
-        if (!this.applyPresentMultiSampleType(view.getUint32(pPresentationParameters + 16, true))) {
+        const width = Math.max(1, params.width || 800);
+        const height = Math.max(1, params.height || 600);
+        if (!this.applyPresentMultiSampleType(params.multiSampleType)) {
             return D3DERR_NOTAVAILABLE;
         }
-        // FullScreen_PresentationInterval @ +48 — re-declared by every Reset.
-        this.setPresentationInterval(view.getUint32(pPresentationParameters + 48, true));
+        // FullScreen_PresentationInterval is re-declared by every Reset.
+        this.setPresentationInterval(params.presentationInterval);
 
         Logger.log(LogCategory.SYSTEM, `D3D8 Reset(${width}x${height}, interval=${this.presentInterval})`);
 
         this.flushProgrammablePending();
-        // Windowed @ +28 (d3d8): only a fullscreen Reset sets the display mode.
-        this.setWindowed(view.getUint32(pPresentationParameters + 28, true) !== 0);
-        const resetDeviceWindow = view.getUint32(pPresentationParameters + 24, true) >>> 0;
+        // Only a fullscreen Reset sets the display mode.
+        this.setWindowed(params.windowed);
+        const resetDeviceWindow = params.deviceWindow >>> 0;
         if (resetDeviceWindow) this.presentWindow = resetDeviceWindow;
         System.getInstance().requestHostResize(width, height, {
             modeSet: this.presentsExclusiveFullscreen,
@@ -1258,7 +1499,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
      * Answers synchronously when guest memory already holds the pixels (the GPU has not
      * written since the CPU copy was current), otherwise with a promise of the landing.
      */
-    readbackSurface(surface: RenderSurface, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
+    readbackSurface(surfaceId: number, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
+        const surface = this.renderSurfaceById(surfaceId);
+        return surface ? this.readbackRenderSurface(surface, rect, into) : false;
+    }
+
+    private readbackRenderSurface(surface: RenderSurface, rect: LockRect | null, into?: SurfaceReadbackTarget): boolean | Promise<boolean> {
         const region = regionOfBox(clipLockRect(rect, surface.width, surface.height), surface.width, surface.height);
         const dirty = this.gpuWrites.needsReadback(surface);
         if (into) {
@@ -1282,9 +1528,51 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         return this.startReadback(surface, region, ownReadbackTarget(surface, region), true, false);
     }
 
+    /** A render surface's guest storage, allocated on first need (a Lock or CopyRects of a
+     *  GPU-only target). */
+    ensureSurfaceGuestStorage(surfaceId: number): number {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (!surface) return 0;
+        if (surface.surfacePtr > 0) return surface.surfacePtr;
+        const bpp = Math.max(1, Math.floor(surface.format.bpp / 8));
+        const pitch = Math.max(surface.pitch, surface.width * bpp);
+        const ptr = this.allocateResourceStorage(pitch * surface.height);
+        if (!ptr) return 0;
+        surface.surfacePtr = ptr;
+        surface.pitch = pitch;
+        return ptr;
+    }
+
+    /** The guest wrote a render surface's CPU copy (a writable Unlock, a CopyRects into it):
+     *  that copy is now the authority the next draw or Present uploads. */
+    noteRenderSurfaceCpuWrite(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (!surface) return;
+        surface.version++;
+        surface.gpuDirty = true;
+        surface.mode = 'CPU';
+        surface.everLocked = true;
+        this.gpuWrites.noteCpuWrite(surface);
+    }
+
+    /** The guest rewrote a texture level's storage (a writable Unlock, CopyRects,
+     *  UpdateTexture): decode it for the next upload. */
+    noteTextureCpuWrite(surfaceId: number): void {
+        const surface = this.surfaceById(surfaceId);
+        if (surface?.surfaceType === 'bitmap_texture') syncBitmapSurfaceFromGuest(surface, this.getMemoryView());
+    }
+
+    /** Bytes another subsystem (a video decoder) wrote straight into a texture's storage,
+     *  in its own format: uploaded as they are, no decode. */
+    markSurfaceWritten(surfaceId: number): void {
+        const surface = this.surfaceById(surfaceId);
+        if (surface?.surfaceType === 'bitmap_texture') surface.gpuNeedsUpload = true;
+    }
+
     /** The guest read-Locked this surface: keep it on the prefetch list. */
-    noteReadLockCandidate(surface: RenderSurface): void {
-        this.readLockCandidates.set(surface, this.prefetchEpoch);
+    noteReadLockCandidate(surfaceId: number): void {
+        const surface = this.renderSurfaceById(surfaceId);
+        if (surface) this.readLockCandidates.set(surface, this.prefetchEpoch);
     }
 
     private startReadback(
@@ -1438,8 +1726,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
      * at (originX, originY) — the device window's client origin on the desktop when
      * windowed, (0,0) fullscreen — and clipped to `dest`. False = INVALIDCALL.
      */
-    getFrontBuffer(dest: BitmapTextureSurface, originX: number, originY: number): boolean | Promise<boolean> {
+    getFrontBuffer(destSurfaceId: number, originX: number, originY: number): boolean | Promise<boolean> {
         d3d8Census.frontBufferReads++;
+        const dest = this.surfaceById(destSurfaceId);
+        if (dest?.surfaceType !== 'bitmap_texture') return false;
         if (!dest.surfacePtr || !FRONT_BUFFER_DEST_FORMATS.has(detectPixelFormat(dest.format))) return false;
         const source = this.frontBufferSource();
         const x0 = Math.max(0, originX), y0 = Math.max(0, originY);
@@ -1449,7 +1739,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         if (width <= 0 || height <= 0) return true;
         const bpp = Math.max(1, dest.format.bpp >> 3);
         const pitch = dest.pitch || dest.width * bpp;
-        const result = this.readbackSurface(source, { left: sx, top: sy, right: sx + width, bottom: sy + height },
+        const result = this.readbackRenderSurface(source, { left: sx, top: sy, right: sx + width, bottom: sy + height },
             { ptr: dest.surfacePtr + y0 * pitch + x0 * bpp, pitch, format: dest.format, opaque: true });
         if (typeof result !== "boolean") d3d8Census.frontBufferGpuWaits++;
         return result;
@@ -2004,49 +2294,110 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         });
     }
 
-    /** Gather + upload the GPU bindings for streams ≥ 1 referenced by the active decl.
-     *  Offsets follow stream 0's convention: firstVertex × per-stream stride, and the size
-     *  runs from that offset — the same origin the executor's vertex-range guard compares
-     *  against, which is why a stream too SHORT for the draw is not rejected here: the guard
-     *  owns that rule for every backend and substitutes zeros the way hardware does. Returns
-     *  [] for single-stream decls, null when a referenced stream is unbound/unsized. */
+    /** Streams ≥ 1 the active declaration reads that no binding could serve: unbound, no
+     *  stride, or starting past the buffer's end (collectExtraStreamBindings' rules). D3D8's
+     *  programmable path indexes streams through a shader-declared register map, so such a
+     *  stream leaves a register with no source: the draw is refused rather than fed something
+     *  arbitrary (D3D9 binds an empty buffer instead). Resolves each stream's buffer into the
+     *  draw plan. */
+    private validateExtraStreams(vsObj: D3D8VsObject, firstVertex: number): boolean {
+        const mask = declStreamMask(vsObj.decl);
+        const extraVb = this.drawPlan.extraVb;
+        let missing = 0;
+        for (let s = 1; s < MAX_VERTEX_STREAMS; s++) {
+            if (((mask >>> s) & 1) === 0) continue;
+            const src = this.streamSources[s];
+            const vb = this.vbData.get(src.vb) ?? null;
+            extraVb[s] = vb;
+            const stride = src.stride > 0 ? src.stride : (vsObj.streamStrides[s] ?? 0);
+            if (!vb || stride <= 0 || firstVertex * stride >= vb.size) missing |= 1 << s;
+        }
+        if (missing === 0) return true;
+        Logger.warn(LogCategory.SYSTEM, `D3D8 draw: decl references unbound/unsized stream(s) ${slotsInMask(missing).join(",")}`);
+        return false;
+    }
+
+    /** GPU bindings for the streams ≥ 1 validateExtraStreams resolved. Offsets follow stream
+     *  0's convention: firstVertex × per-stream stride, and the size runs from that offset — the
+     *  origin the executor's vertex-range guard compares against, which owns the rule for a
+     *  stream too SHORT for the draw. Null when an upload found no GPU device. */
     private collectExtraStreamBindings(
         vsObj: D3D8VsObject,
         firstVertex: number,
         mem: Uint8Array,
     ): StreamVertexBinding[] | null {
+        const extraVb = this.drawPlan.extraVb;
         const { bindings, missing } = collectExtraStreamBindings(vsObj.decl, (s) => {
-            const src = this.streamSources[s];
-            const vb = this.vbData.get(src.vb);
+            const vb = extraVb[s];
             if (!vb) return null;
+            const src = this.streamSources[s];
             const stride = src.stride > 0 ? src.stride : (vsObj.streamStrides[s] ?? 0);
             if (stride <= 0) return null;
             const gpu = this.uploadVb(src.vb, vb.guestPtr, vb.size, mem);
             if (!gpu) return null;
             return { buffer: gpu, offset: 0, size: vb.size, stride };
         }, firstVertex);
+        return missing.length > 0 ? null : bindings;
+    }
 
-        // D3D8's programmable path indexes streams through a shader-declared register map, so
-        // an unresolvable stream leaves a register with no source at all: abort rather than
-        // feed the shader something arbitrary. (D3D9 substitutes an empty binding instead —
-        // see D3D9Device.resolveDrawStreams.)
-        if (missing.length > 0) {
-            Logger.warn(LogCategory.SYSTEM, `D3D8 draw: decl references unbound/unsized stream(s) ${missing.join(",")}`);
-            return null;
+    /** The CPU checks of a decl-only interleave: every stream the plan reads is bound, has a
+     *  stride, holds vertices [firstVertex, +vertexCount) and lies in guest memory. Fills the
+     *  draw plan's per-stream base and stride. `upStride` > 0 feeds stream 0 from UP data. */
+    private validateDeclInterleave(firstVertex: number, vertexCount: number, upPtr: number, upStride: number): boolean {
+        const plan = this.declInterleave!;
+        const bases = this.drawPlan.streamBase, strides = this.drawPlan.streamStride;
+        let resolved = 0;
+        for (const c of plan) {
+            const bit = 1 << c.stream;
+            if (resolved & bit) continue;
+            resolved |= bit;
+            if (c.stream === 0 && upStride > 0) {
+                bases[0] = upPtr;
+                strides[0] = upStride;
+                this.drawPlan.streamVb[0] = null;
+                continue;
+            }
+            const src = this.streamSources[c.stream];
+            const vb = this.vbData.get(src.vb);
+            if (!vb) {
+                Logger.warn(LogCategory.SYSTEM, `D3D8 decl-only draw: stream ${c.stream} has no VB bound`);
+                return false;
+            }
+            const stride = src.stride > 0 ? src.stride : (this.declStreamStrides[c.stream] ?? 0);
+            if (stride <= 0) {
+                Logger.warn(LogCategory.SYSTEM, `D3D8 decl-only draw: stream ${c.stream} has no resolvable stride`);
+                return false;
+            }
+            const end = (firstVertex + vertexCount) * stride;
+            if (end > vb.size) {
+                Logger.warn(
+                    LogCategory.SYSTEM,
+                    `D3D8 decl-only draw: stream ${c.stream} range out of bounds first=${firstVertex} count=${vertexCount} stride=${stride} size=${vb.size}`
+                );
+                return false;
+            }
+            bases[c.stream] = vb.guestPtr;
+            strides[c.stream] = stride;
+            this.drawPlan.streamVb[c.stream] = vb;
         }
-        return bindings;
+        const memLength = this.getMemoryView().length;
+        for (const c of plan) {
+            const srcStride = strides[c.stream]!;
+            const src = bases[c.stream]! + firstVertex * srcStride + c.srcOffset;
+            if (src < 0 || src + (vertexCount - 1) * srcStride + c.size > memLength) return false;
+        }
+        return true;
     }
 
     /** Interleave vertices [firstVertex, firstVertex+vertexCount) of every stream the
-     *  decl-only plan references into the canonical FVF layout at scratch[0..). Extra
-     *  bytes (copied index range) are reserved after the vertex block. Null on failure.
-     *  upStream0 substitutes stream 0's source for DrawPrimitiveUP. */
+     *  decl-only plan references (resolved by validateDeclInterleave) into the canonical FVF
+     *  layout at scratch[0..). Extra bytes (copied index range) are reserved after the vertex
+     *  block. */
     private interleaveDeclStreams(
         firstVertex: number,
         vertexCount: number,
         mem: Uint8Array,
         extraBytes: number,
-        upStream0: { guestPtr: number; stride: number } | null = null,
         retainedKey?: string,
     ): Uint8Array | null {
         const plan = this.declInterleave!;
@@ -2070,41 +2421,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.declScratchVertexKey = undefined;
         this.declScratchIndexKey = undefined;
         d3d8Census.declInterleaveBytes += vertexBytes;
-
-        // Resolve per-stream sources once.
-        const bases: number[] = [];
-        const strides: number[] = [];
-        for (const c of plan) {
-            if (bases[c.stream] !== undefined) continue;
-            if (c.stream === 0 && upStream0) {
-                bases[0] = upStream0.guestPtr;
-                strides[0] = upStream0.stride;
-                continue;
-            }
-            const src = this.streamSources[c.stream];
-            const vb = this.vbData.get(src.vb);
-            if (!vb) {
-                Logger.warn(LogCategory.SYSTEM, `D3D8 decl-only draw: stream ${c.stream} has no VB bound`);
-                return null;
-            }
-            const stride = src.stride > 0 ? src.stride : (this.declStreamStrides[c.stream] ?? 0);
-            if (stride <= 0) {
-                Logger.warn(LogCategory.SYSTEM, `D3D8 decl-only draw: stream ${c.stream} has no resolvable stride`);
-                return null;
-            }
-            const end = (firstVertex + vertexCount) * stride;
-            if (end > vb.size) {
-                Logger.warn(
-                    LogCategory.SYSTEM,
-                    `D3D8 decl-only draw: stream ${c.stream} range out of bounds first=${firstVertex} count=${vertexCount} stride=${stride} size=${vb.size}`
-                );
-                return null;
-            }
-            bases[c.stream] = vb.guestPtr;
-            strides[c.stream] = stride;
-        }
-
-        if (!interleaveDeclVertices(plan, scratch, dstStride, firstVertex, vertexCount, mem, bases, strides)) {
+        if (!interleaveDeclVertices(plan, scratch, dstStride, firstVertex, vertexCount, mem,
+            this.drawPlan.streamBase, this.drawPlan.streamStride)) {
             return null;
         }
         this.declScratchVertexKey = retainedKey;
@@ -2114,17 +2432,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
 
     /** FFP draw for a multi-stream decl-only shader: streams are interleaved into the
      *  canonical FVF layout, then rendered as a single-stream draw from scratch memory. */
-    private drawDeclInterleavedFFP(
-        primitiveType: number,
-        startVertex: number,
-        vertexCount: number,
-        upStream0: { guestPtr: number; stride: number } | null = null,
-    ): number {
-        d3d8Census.declInterleaveDraws++;
-        if (sourceCheckEnabled()) this.checkStreamSources(this.declPlanStreamMask(upStream0 !== null), startVertex, vertexCount, this.declStreamStrides);
+    private drawDeclInterleavedFFP(primitiveType: number, startVertex: number, vertexCount: number): void {
         const mem = this.getMemoryView();
-        const scratch = this.interleaveDeclStreams(startVertex, vertexCount, mem, 0, upStream0);
-        if (!scratch) return 0x8876086c;
+        const scratch = this.interleaveDeclStreams(startVertex, vertexCount, mem, 0);
+        if (!scratch) return;
 
         this.flushProgrammablePending();
         const mvp = this.getMVP();
@@ -2149,35 +2460,36 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         this.captureDrawIfArmed(primitiveType, this.syntheticDeclFvf, 0, vertexCount, false, 0, 0, scratch, this.syntheticDeclStride, true);
-        return 0;
     }
 
-    /** Indexed variant of drawDeclInterleavedFFP — the used index range is copied into
-     *  the scratch after the vertex block so both resolve within one memory view.
-     *  upStream0/upIndices substitute UP data for DrawIndexedPrimitiveUP. */
-    private drawIndexedDeclInterleavedFFP(
-        primitiveType: number,
+    /** The CPU half of an indexed decl-only draw: the index range (an IB's, or UP indices at
+     *  `upIndexPtr` when `upStride` > 0 feeds stream 0) and the interleave's streams. */
+    private validateIndexedDeclDraw(
         minIndex: number,
         numVertices: number,
         startIndex: number,
         indexCount: number,
-        upStream0: { guestPtr: number; stride: number } | null = null,
-        upIndices: { guestPtr: number; is32: boolean } | null = null,
+        upPtr: number,
+        upStride: number,
+        upIndexPtr: number,
+        upIndex32: boolean,
     ): number {
         d3d8Census.declInterleaveDraws++;
+        const up = upStride > 0;
+        const plan = this.drawPlan;
         let indexIsUint32: boolean;
         let ibGuestPtr: number;
         let indexByteOffset: number;
-        let retainedIndexKey: RetainedGeometryKey | undefined;
-        if (upIndices) {
-            indexIsUint32 = upIndices.is32;
-            ibGuestPtr = upIndices.guestPtr;
+        if (up) {
+            indexIsUint32 = upIndex32;
+            ibGuestPtr = upIndexPtr;
             indexByteOffset = startIndex * (indexIsUint32 ? 4 : 2);
+            plan.ib = null;
         } else {
             const ib = this.ibData.get(this.indexIB);
             if (!ib) {
                 Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitive: no IB bound`);
-                return 0x8876086c;
+                return D3DERR_INVALIDCALL;
             }
             indexIsUint32 = ib.format === 102;
             const indexStride = indexIsUint32 ? 4 : 2;
@@ -2188,35 +2500,62 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     LogCategory.SYSTEM,
                     `D3D8 DrawIndexedPrimitive: IB range out of bounds start=${startIndex} count=${indexCount} size=${ib.size}`
                 );
-                return 0x8876086c;
+                return D3DERR_INVALIDCALL;
             }
             ibGuestPtr = ib.guestPtr;
-            retainedIndexKey = this.retainedIndexKey(ib, indexByteOffset, indexCount, indexIsUint32);
+            plan.ib = ib;
             if (sourceCheckEnabled()) {
                 checkDrawSource(ib, indexByteOffset, indexBytes, true,
                     D3D8DeviceAdapter.geometryWriteLocks.has(ib), this.getMemoryView());
             }
         }
         const indexBytes = indexCount * (indexIsUint32 ? 4 : 2);
-        if (!upIndices) d3d8Census.ibDrawIndexBytes += indexBytes;
+        if (!up) d3d8Census.ibDrawIndexBytes += indexBytes;
         if (sourceCheckEnabled()) {
-            this.checkStreamSources(this.declPlanStreamMask(upStream0 !== null),
-                (upStream0 ? 0 : this.baseVertexIndex) + (minIndex >>> 0), numVertices, this.declStreamStrides);
+            this.checkStreamSources(this.declPlanStreamMask(up),
+                (up ? 0 : this.baseVertexIndex) + (minIndex >>> 0), numVertices, this.declStreamStrides);
         }
+        const ibStart = ibGuestPtr + indexByteOffset;
+        if (ibStart < 0 || ibStart + indexBytes > this.getMemoryView().length) return D3DERR_INVALIDCALL;
+        const vertexRangeCount = (minIndex >>> 0) + numVertices;
+        if (!this.validateDeclInterleave(up ? 0 : this.baseVertexIndex, vertexRangeCount, upPtr, upStride)) {
+            return D3DERR_INVALIDCALL;
+        }
+        plan.indexIsUint32 = indexIsUint32;
+        plan.indexByteOffset = indexByteOffset;
+        plan.indexStart = ibStart;
+        plan.indexBytes = indexBytes;
+        return D3D_OK;
+    }
+
+    /** Indexed variant of drawDeclInterleavedFFP — the used index range is copied into the
+     *  scratch after the vertex block so both resolve within one memory view. `up`: UP data
+     *  feeds stream 0 and the indices (DrawIndexedPrimitiveUP). */
+    private drawIndexedDeclInterleavedFFP(
+        primitiveType: number,
+        minIndex: number,
+        numVertices: number,
+        indexCount: number,
+        up: boolean,
+    ): void {
+        const plan = this.drawPlan;
+        const indexIsUint32 = plan.indexIsUint32;
+        const indexBytes = plan.indexBytes;
+        const ibStart = plan.indexStart;
+        const retainedIndexKey = plan.ib
+            ? this.retainedIndexKey(plan.ib, plan.indexByteOffset, indexCount, indexIsUint32) : undefined;
 
         const mem = this.getMemoryView();
         const vertexRangeCount = (minIndex >>> 0) + numVertices;
-        const baseVertex = upStream0 ? 0 : this.baseVertexIndex;
-        const ibStart = ibGuestPtr + indexByteOffset;
-        if (ibStart < 0 || ibStart + indexBytes > mem.length) return 0x8876086c;
-        const direct = !upStream0 && this.canUseDirectFfp(primitiveType, indexIsUint32)
+        const baseVertex = up ? 0 : this.baseVertexIndex;
+        const direct = !up && this.canUseDirectFfp(primitiveType, indexIsUint32)
             ? this.directDeclInput(baseVertex, vertexRangeCount, mem) : undefined;
-        const retainedVertexKey = upStream0 || direct ? undefined : this.retainedDeclVertexKey(baseVertex);
+        const retainedVertexKey = up || direct ? undefined : this.retainedDeclVertexKey(baseVertex);
         let drawMem = mem;
         let indicesOffset = ibStart;
         if (!direct) {
-            const scratch = this.interleaveDeclStreams(baseVertex, vertexRangeCount, mem, indexBytes, upStream0, retainedVertexKey);
-            if (!scratch) return 0x8876086c;
+            const scratch = this.interleaveDeclStreams(baseVertex, vertexRangeCount, mem, indexBytes, retainedVertexKey);
+            if (!scratch) return;
             drawMem = scratch;
             indicesOffset = vertexRangeCount * this.syntheticDeclStride;
             if (retainedIndexKey !== undefined && retainedIndexKey === this.declScratchIndexKey && reuseRetainedGeometry()) {
@@ -2257,7 +2596,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         if (!direct) this.captureDrawIfArmed(primitiveType, this.syntheticDeclFvf, 0, vertexRangeCount, true, indicesOffset, indexCount, drawMem, this.syntheticDeclStride, true);
-        return 0;
     }
 
     /** The VB streams a decl-only draw's interleave plan reads; stream 0 is left out when it
@@ -2297,8 +2635,22 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.frameSnapshot.lastDraw = { api: "d3d8", primitiveType, numVerts, numIndices, timestamp: Date.now() };
     }
 
+    // ── Draws ────────────────────────────────────────────────────────────────────────
+    // Each draw is a validate step and a GPU tail. Validation decides the HRESULT from device
+    // state alone — counters, the FFP-vs-programmable choice, every binding/range check — and
+    // fills drawPlan; the tail does the GPU work and answers nothing: a failure there (no GPU
+    // device, no pipeline) drops the draw. A split front runs the first half only.
+
+    /** Per-draw validation result the GPU tail reads; reused, so a draw allocates nothing. */
+    private readonly drawPlan = new D3D8DrawPlan();
+
     drawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {
-        this.bakeTexturePalettes();
+        const hr = this.validateDrawPrimitive(primitiveType, startVertex, primitiveCount);
+        if (hr === D3D_OK) this.renderDrawPrimitive(primitiveType, startVertex, primitiveCount);
+        return hr;
+    }
+
+    private validateDrawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {
         const vertexCount = primCountToVertexCount(primitiveType, primitiveCount);
         this.noteDrawForDebug(primitiveType, vertexCount);
         const programmableLink = this.usesProgrammableLink();
@@ -2306,13 +2658,18 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
-        if (!programmableLink && this.isDeclOnly() && this.declInterleave) {
-            return this.drawDeclInterleavedFFP(primitiveType, startVertex, vertexCount);
+        const plan = this.drawPlan;
+        plan.programmable = programmableLink;
+        plan.declInterleaved = !programmableLink && this.isDeclOnly() && this.declInterleave !== null;
+        if (plan.declInterleaved) {
+            d3d8Census.declInterleaveDraws++;
+            if (sourceCheckEnabled()) this.checkStreamSources(this.declPlanStreamMask(false), startVertex, vertexCount, this.declStreamStrides);
+            return this.validateDeclInterleave(startVertex, vertexCount, 0, 0) ? D3D_OK : D3DERR_INVALIDCALL;
         }
         const vb = this.vbData.get(this.streamSources[0].vb);
         if (!vb) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawPrimitive: no VB bound`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
 
         const activeFvf = this.resolveDrawFVF(vb.fvf);
@@ -2321,7 +2678,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             : this.resolveDrawStride(activeFvf);
         if (sourceStride <= 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawPrimitive: invalid source stride=${sourceStride} fvf=0x${activeFvf.toString(16)}`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         const vertexByteOffset = startVertex * sourceStride;
         const vertexBytes = vertexCount * sourceStride;
@@ -2330,7 +2687,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                 LogCategory.SYSTEM,
                 `D3D8 DrawPrimitive: VB range out of bounds start=${startVertex} count=${vertexCount} stride=${sourceStride} size=${vb.size}`
             );
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         d3d8Census.vbDrawVertexBytes += vertexBytes;
         if (sourceCheckEnabled()) {
@@ -2338,29 +2695,50 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                 D3D8DeviceAdapter.geometryWriteLocks.has(vb), this.getMemoryView());
             if (programmableLink) this.checkProgrammableExtraStreams(startVertex, vertexCount);
         }
+        if (programmableLink && !this.validateExtraStreams(this.shaders.getActiveVs()!, startVertex)) {
+            return D3DERR_INVALIDCALL;
+        }
+        plan.vb = vb;
+        plan.activeFvf = activeFvf;
+        plan.sourceStride = sourceStride;
+        return D3D_OK;
+    }
 
+    private renderDrawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): void {
+        this.bakeTexturePalettes();
+        const plan = this.drawPlan;
+        const vertexCount = primCountToVertexCount(primitiveType, primitiveCount);
+        if (plan.declInterleaved) {
+            this.drawDeclInterleavedFFP(primitiveType, startVertex, vertexCount);
+            return;
+        }
+        const vb = plan.vb!;
+        const activeFvf = plan.activeFvf;
+        const sourceStride = plan.sourceStride;
+        const vertexByteOffset = startVertex * sourceStride;
         const mem = this.getMemoryView();
 
-        if (this.programmable && programmableLink) {
-            if (this.renderer.scrubDraw()) return 0;
+        if (plan.programmable) {
+            const programmable = this.programmable;
+            if (!programmable || this.renderer.scrubDraw()) return;
             const gpuBuffer = this.uploadVb(this.streamSources[0].vb, vb.guestPtr, vb.size, mem);
-            if (!gpuBuffer) return 0x8876086c;
+            if (!gpuBuffer) return;
             const extraStreams = this.collectExtraStreamBindings(
                 this.shaders.getActiveVs()!, startVertex, mem,
             );
-            if (extraStreams === null) return 0x8876086c;
+            if (extraStreams === null) return;
             const { topology, needsFanExpansion, isLineOrPoint } = resolveD3D8Topology(primitiveType);
-            const pipelineId = this.programmable.resolveProgrammablePipeline(
+            const pipelineId = programmable.resolveProgrammablePipeline(
                 this, this.shaders, topology, isLineOrPoint, sourceStride,
             );
-            if (pipelineId < 0) return 0x8876086c;
-            const bindStateIndex = this.programmable.captureDrawState(this, this.shaders, this.renderer);
+            if (pipelineId < 0) return;
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
             if (needsFanExpansion) {
                 const fanIndices = buildFanIndices(
                     primitiveCount, undefined, this.fanIndexScratch16(primitiveCount * 3), undefined);
                 const ibGpu = this.createTransientIndexBuffer(fanIndices);
-                if (!ibGpu) return 0x8876086c;
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                if (!ibGpu) return;
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: gpuBuffer,
                     vbOffset: vertexByteOffset,
@@ -2372,11 +2750,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
-                this.programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
+                programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
             } else {
-                this.programmable.getCommandRecorder().recordDraw({
+                programmable.getCommandRecorder().recordDraw({
                     pipelineId,
                     gpuBuffer,
                     bufferOffset: vertexByteOffset,
@@ -2385,11 +2763,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     startVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
             }
             this.drawDiagLog("DP-prog", vb.guestPtr + vertexByteOffset, vertexCount, sourceStride, activeFvf);
-            return 0;
+            return;
         }
 
         this.flushProgrammablePending();
@@ -2420,11 +2798,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         this.captureDrawIfArmed(primitiveType, activeFvf, verticesAddr, vertexCount, false, 0, 0, mem, sourceStride);
-        return 0;
     }
 
     drawPrimitiveUP(primitiveType: number, primitiveCount: number, dataPtr: number, stride: number): number {
-        this.bakeTexturePalettes();
+        const hr = this.validateDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr, stride);
+        if (hr === D3D_OK) this.renderDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr);
+        return hr;
+    }
+
+    private validateDrawPrimitiveUP(primitiveType: number, primitiveCount: number, dataPtr: number, stride: number): number {
         const vertexCount = primCountToVertexCount(primitiveType, primitiveCount);
         this.noteDrawForDebug(primitiveType, vertexCount);
         const programmableLink = this.usesProgrammableLink();
@@ -2432,14 +2814,18 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
-        if (!programmableLink && this.isDeclOnly() && this.declInterleave) {
+        const plan = this.drawPlan;
+        plan.programmable = programmableLink;
+        plan.declInterleaved = !programmableLink && this.isDeclOnly() && this.declInterleave !== null;
+        if (plan.declInterleaved) {
             // UP data feeds stream 0; streams ≥ 1 keep their SetStreamSource bindings.
             const s0 = stride > 0 ? stride : (this.declStreamStrides[0] ?? 0);
-            if (s0 <= 0) return 0x8876086c;
+            if (s0 <= 0) return D3DERR_INVALIDCALL;
             d3d8Census.upVertexBytes += vertexCount * s0;
-            return this.drawDeclInterleavedFFP(primitiveType, 0, vertexCount, { guestPtr: dataPtr, stride: s0 });
+            d3d8Census.declInterleaveDraws++;
+            if (sourceCheckEnabled()) this.checkStreamSources(this.declPlanStreamMask(true), 0, vertexCount, this.declStreamStrides);
+            return this.validateDeclInterleave(0, vertexCount, dataPtr, s0) ? D3D_OK : D3DERR_INVALIDCALL;
         }
-        const mem = this.getMemoryView();
         const activeFvf = this.isDeclOnly()
             ? this.syntheticDeclFvf
             : (this.shaders.activeVsHandle !== 0 ? this.fvf : this.getActiveVertexToken());
@@ -2448,14 +2834,32 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
         if (activeFvf === 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawPrimitiveUP: no valid FVF for active vertex shader token=0x${this.getActiveVertexToken().toString(16)}`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         d3d8Census.upVertexBytes += vertexCount * effectiveStride;
+        if (programmableLink && !this.validateExtraStreams(this.shaders.getActiveVs()!, 0)) return D3DERR_INVALIDCALL;
+        plan.activeFvf = activeFvf;
+        plan.sourceStride = effectiveStride;
+        return D3D_OK;
+    }
 
-        if (this.programmable && programmableLink) {
-            if (this.renderer.scrubDraw()) return 0;
+    private renderDrawPrimitiveUP(primitiveType: number, primitiveCount: number, dataPtr: number): void {
+        this.bakeTexturePalettes();
+        const plan = this.drawPlan;
+        const vertexCount = primCountToVertexCount(primitiveType, primitiveCount);
+        if (plan.declInterleaved) {
+            this.drawDeclInterleavedFFP(primitiveType, 0, vertexCount);
+            return;
+        }
+        const mem = this.getMemoryView();
+        const activeFvf = plan.activeFvf;
+        const effectiveStride = plan.sourceStride;
+
+        if (plan.programmable) {
+            const programmable = this.programmable;
+            if (!programmable || this.renderer.scrubDraw()) return;
             const device = this.getGpuDevice();
-            if (!device) return 0x8876086c;
+            if (!device) return;
             const byteSize = vertexCount * effectiveStride;
             const gpuBuffer = device.createBuffer({
                 size: Math.max(16, byteSize),
@@ -2465,21 +2869,21 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             const extraStreams = this.collectExtraStreamBindings(
                 this.shaders.getActiveVs()!, 0, mem,
             );
-            if (extraStreams === null) { gpuBuffer.destroy(); return 0x8876086c; }
+            if (extraStreams === null) { gpuBuffer.destroy(); return; }
             const { topology, needsFanExpansion } = resolveD3D8Topology(primitiveType);
             // UP draws force cull-none regardless of topology (pre-existing behavior).
-            const pipelineId = this.programmable.resolveProgrammablePipeline(
+            const pipelineId = programmable.resolveProgrammablePipeline(
                 this, this.shaders, topology, true, effectiveStride,
             );
-            if (pipelineId < 0) { gpuBuffer.destroy(); return 0x8876086c; }
-            const bindStateIndex = this.programmable.captureDrawState(this, this.shaders, this.renderer);
-            this.programmable.getCommandRecorder().registerPooledBuffer(gpuBuffer);
+            if (pipelineId < 0) { gpuBuffer.destroy(); return; }
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            programmable.getCommandRecorder().registerPooledBuffer(gpuBuffer);
             if (needsFanExpansion) {
                 const fanIndices = buildFanIndices(
                     primitiveCount, undefined, this.fanIndexScratch16(primitiveCount * 3), undefined);
                 const ibGpu = this.createTransientIndexBuffer(fanIndices);
-                if (!ibGpu) return 0x8876086c;
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                if (!ibGpu) return;
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: gpuBuffer,
                     vbOffset: 0,
@@ -2491,11 +2895,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
-                this.programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
+                programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
             } else {
-                this.programmable.getCommandRecorder().recordDraw({
+                programmable.getCommandRecorder().recordDraw({
                     pipelineId,
                     gpuBuffer,
                     bufferOffset: 0,
@@ -2504,10 +2908,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     startVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
             }
-            return 0;
+            return;
         }
 
         this.flushProgrammablePending();
@@ -2537,11 +2941,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         this.captureDrawIfArmed(primitiveType, activeFvf, dataPtr, vertexCount, false, 0, 0, mem, effectiveStride);
-        return 0;
     }
 
     drawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): number {
-        this.bakeTexturePalettes();
+        const hr = this.validateDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
+        if (hr === D3D_OK) this.renderDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
+        return hr;
+    }
+
+    private validateDrawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): number {
         const indexCount = primCountToVertexCount(primitiveType, primitiveCount);
         this.noteDrawForDebug(primitiveType, numVertices, indexCount);
         const programmableLink = this.usesProgrammableLink();
@@ -2549,14 +2957,17 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
-        if (!programmableLink && this.isDeclOnly() && this.declInterleave) {
-            return this.drawIndexedDeclInterleavedFFP(primitiveType, minIndex, numVertices, startIndex, indexCount);
+        const plan = this.drawPlan;
+        plan.programmable = programmableLink;
+        plan.declInterleaved = !programmableLink && this.isDeclOnly() && this.declInterleave !== null;
+        if (plan.declInterleaved) {
+            return this.validateIndexedDeclDraw(minIndex, numVertices, startIndex, indexCount, 0, 0, 0, false);
         }
         const vb = this.vbData.get(this.streamSources[0].vb);
         const ib = this.ibData.get(this.indexIB);
         if (!vb || !ib) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitive: no VB/IB bound`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
 
         const activeFvf = this.resolveDrawFVF(vb.fvf);
@@ -2565,7 +2976,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             : this.resolveDrawStride(activeFvf);
         if (sourceStride <= 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitive: invalid source stride=${sourceStride} fvf=0x${activeFvf.toString(16)}`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         const minVertexIndex = minIndex >>> 0;
         const baseVertexByteOffset = this.baseVertexIndex * sourceStride;
@@ -2576,7 +2987,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                 LogCategory.SYSTEM,
                 `D3D8 DrawIndexedPrimitive: VB range out of bounds base=${this.baseVertexIndex} min=${minVertexIndex} count=${numVertices} stride=${sourceStride} size=${vb.size}`
             );
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
 
         const indexIsUint32 = ib.format === 102;
@@ -2588,7 +2999,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                 LogCategory.SYSTEM,
                 `D3D8 DrawIndexedPrimitive: IB range out of bounds start=${startIndex} count=${indexCount} size=${ib.size}`
             );
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         d3d8Census.vbDrawVertexBytes += numVertices * sourceStride;
         d3d8Census.ibDrawIndexBytes += indexBytes;
@@ -2599,25 +3010,57 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             checkDrawSource(ib, indexByteOffset, indexBytes, true, locks.has(ib), m);
             if (programmableLink) this.checkProgrammableExtraStreams(this.baseVertexIndex + minVertexIndex, numVertices);
         }
+        if (programmableLink) {
+            if (!this.validateExtraStreams(this.shaders.getActiveVs()!, this.baseVertexIndex)) return D3DERR_INVALIDCALL;
+            // A fan over an index buffer is expanded from the real index values on the CPU.
+            if (primitiveType === D3DPT_TRIANGLEFAN &&
+                !guestIndexRangeReadable(this.getMemoryView(), ib.guestPtr + indexByteOffset, indexCount, indexIsUint32)) {
+                return D3DERR_INVALIDCALL;
+            }
+        }
+        plan.vb = vb;
+        plan.ib = ib;
+        plan.activeFvf = activeFvf;
+        plan.sourceStride = sourceStride;
+        plan.indexIsUint32 = indexIsUint32;
+        plan.indexByteOffset = indexByteOffset;
+        return D3D_OK;
+    }
 
+    private renderDrawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): void {
+        this.bakeTexturePalettes();
+        const plan = this.drawPlan;
+        const indexCount = primCountToVertexCount(primitiveType, primitiveCount);
+        if (plan.declInterleaved) {
+            this.drawIndexedDeclInterleavedFFP(primitiveType, minIndex, numVertices, indexCount, false);
+            return;
+        }
+        const vb = plan.vb!, ib = plan.ib!;
+        const activeFvf = plan.activeFvf;
+        const sourceStride = plan.sourceStride;
+        const indexIsUint32 = plan.indexIsUint32;
+        const indexByteOffset = plan.indexByteOffset;
+        const baseVertexByteOffset = this.baseVertexIndex * sourceStride;
+        const vertexRangeCount = ((minIndex >>> 0) + numVertices) >>> 0;
         const mem = this.getMemoryView();
 
-        if (this.programmable && programmableLink) {
-            if (this.renderer.scrubDraw()) return 0;
+        if (plan.programmable) {
+            const programmable = this.programmable;
+            if (!programmable || this.renderer.scrubDraw()) return;
             const vbGpu = this.uploadVb(this.streamSources[0].vb, vb.guestPtr, vb.size, mem);
             const ibGpu = this.uploadIb(this.indexIB, ib.guestPtr, ib.size, mem);
-            if (!vbGpu || !ibGpu) return 0x8876086c;
+            if (!vbGpu || !ibGpu) return;
             const extraStreams = this.collectExtraStreamBindings(
                 this.shaders.getActiveVs()!, this.baseVertexIndex, mem,
             );
-            if (extraStreams === null) return 0x8876086c;
+            if (extraStreams === null) return;
             const { topology, needsFanExpansion, isLineOrPoint } = resolveD3D8Topology(primitiveType);
-            const pipelineId = this.programmable.resolveProgrammablePipeline(
+            const pipelineId = programmable.resolveProgrammablePipeline(
                 this, this.shaders, topology, isLineOrPoint, sourceStride,
                 indexIsUint32 ? "uint32" : "uint16",
             );
-            if (pipelineId < 0) return 0x8876086c;
-            const bindStateIndex = this.programmable.captureDrawState(this, this.shaders, this.renderer);
+            if (pipelineId < 0) return;
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
             if (needsFanExpansion) {
                 // TRIANGLEFAN over an existing index buffer: gather the real (already-indexed)
                 // vertex indices, not synthetic 0-based ones, then expand those into a
@@ -2625,13 +3068,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                 const originalIndices = readGuestIndices(
                     mem, ib.guestPtr + indexByteOffset, indexCount, indexIsUint32,
                     this.fanGatherScratch(indexCount));
-                if (!originalIndices) return 0x8876086c;
+                if (!originalIndices) return;
                 const fanIndices = buildFanIndices(
                     primitiveCount, originalIndices,
                     this.fanIndexScratch16(primitiveCount * 3), this.fanIndexScratch32(primitiveCount * 3));
                 const fanIbGpu = this.createTransientIndexBuffer(fanIndices);
-                if (!fanIbGpu) return 0x8876086c;
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                if (!fanIbGpu) return;
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: vbGpu,
                     vbOffset: baseVertexByteOffset,
@@ -2643,11 +3086,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
-                this.programmable.getCommandRecorder().registerPooledBuffer(fanIbGpu);
+                programmable.getCommandRecorder().registerPooledBuffer(fanIbGpu);
             } else {
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: vbGpu,
                     vbOffset: baseVertexByteOffset,
@@ -2659,10 +3102,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
             }
-            return 0;
+            return;
         }
 
         this.flushProgrammablePending();
@@ -2703,7 +3146,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         this.captureDrawIfArmed(primitiveType, activeFvf, verticesAddr, vertexRangeCount, true, indicesAddr, indexCount, mem, sourceStride);
-        return 0;
     }
 
     /** DrawIndexedPrimitiveUP: vertices AND indices come from app memory (no VB/IB).
@@ -2718,7 +3160,24 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         dataPtr: number,
         stride: number,
     ): number {
-        this.bakeTexturePalettes();
+        const hr = this.validateDrawIndexedPrimitiveUP(
+            primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr, stride);
+        if (hr === D3D_OK) {
+            this.renderDrawIndexedPrimitiveUP(primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr);
+        }
+        return hr;
+    }
+
+    private validateDrawIndexedPrimitiveUP(
+        primitiveType: number,
+        minVertexIndex: number,
+        numVertices: number,
+        primitiveCount: number,
+        indexPtr: number,
+        indexIsUint32: boolean,
+        dataPtr: number,
+        stride: number,
+    ): number {
         const indexCount = primCountToVertexCount(primitiveType, primitiveCount);
         this.noteDrawForDebug(primitiveType, numVertices >>> 0, indexCount);
         const minIndex = minVertexIndex >>> 0;
@@ -2730,18 +3189,16 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
         d3d8Census.upIndexBytes += indexCount * (indexIsUint32 ? 4 : 2);
-        if (!programmableLink && this.isDeclOnly() && this.declInterleave) {
+        const plan = this.drawPlan;
+        plan.programmable = programmableLink;
+        plan.declInterleaved = !programmableLink && this.isDeclOnly() && this.declInterleave !== null;
+        if (plan.declInterleaved) {
             const s0 = stride > 0 ? stride : (this.declStreamStrides[0] ?? 0);
-            if (s0 <= 0) return 0x8876086c;
+            if (s0 <= 0) return D3DERR_INVALIDCALL;
             d3d8Census.upVertexBytes += vertexRangeCount * s0;
-            return this.drawIndexedDeclInterleavedFFP(
-                primitiveType, minIndex, numVertices >>> 0, 0, indexCount,
-                { guestPtr: dataPtr, stride: s0 },
-                { guestPtr: indexPtr, is32: indexIsUint32 },
-            );
+            return this.validateIndexedDeclDraw(minIndex, numVertices >>> 0, 0, indexCount, dataPtr, s0, indexPtr, indexIsUint32);
         }
 
-        const mem = this.getMemoryView();
         const activeFvf = this.isDeclOnly()
             ? this.syntheticDeclFvf
             : (this.shaders.activeVsHandle !== 0 ? this.fvf : this.getActiveVertexToken());
@@ -2750,14 +3207,48 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             : this.syntheticDeclStride > 0 ? this.syntheticDeclStride : stride;
         if (activeFvf === 0 || effectiveStride <= 0) {
             Logger.warn(LogCategory.SYSTEM, `D3D8 DrawIndexedPrimitiveUP: no valid FVF/stride for token=0x${this.getActiveVertexToken().toString(16)}`);
-            return 0x8876086c;
+            return D3DERR_INVALIDCALL;
         }
         d3d8Census.upVertexBytes += vertexRangeCount * effectiveStride;
+        if (programmableLink) {
+            if (!this.validateExtraStreams(this.shaders.getActiveVs()!, 0)) return D3DERR_INVALIDCALL;
+            if (primitiveType === D3DPT_TRIANGLEFAN &&
+                !guestIndexRangeReadable(this.getMemoryView(), indexPtr, indexCount, indexIsUint32)) {
+                return D3DERR_INVALIDCALL;
+            }
+        }
+        plan.activeFvf = activeFvf;
+        plan.sourceStride = effectiveStride;
+        return D3D_OK;
+    }
 
-        if (this.programmable && programmableLink) {
-            if (this.renderer.scrubDraw()) return 0;
+    private renderDrawIndexedPrimitiveUP(
+        primitiveType: number,
+        minVertexIndex: number,
+        numVertices: number,
+        primitiveCount: number,
+        indexPtr: number,
+        indexIsUint32: boolean,
+        dataPtr: number,
+    ): void {
+        this.bakeTexturePalettes();
+        const plan = this.drawPlan;
+        const indexCount = primCountToVertexCount(primitiveType, primitiveCount);
+        const minIndex = minVertexIndex >>> 0;
+        const vertexRangeCount = minIndex + (numVertices >>> 0);
+        if (plan.declInterleaved) {
+            this.drawIndexedDeclInterleavedFFP(primitiveType, minIndex, numVertices >>> 0, indexCount, true);
+            return;
+        }
+        const mem = this.getMemoryView();
+        const activeFvf = plan.activeFvf;
+        const effectiveStride = plan.sourceStride;
+
+        if (plan.programmable) {
+            const programmable = this.programmable;
+            if (!programmable || this.renderer.scrubDraw()) return;
             const device = this.getGpuDevice();
-            if (!device) return 0x8876086c;
+            if (!device) return;
             const vertexBytes = vertexRangeCount * effectiveStride;
             const indexBytes = indexCount * (indexIsUint32 ? 4 : 2);
             const vbGpu = device.createBuffer({
@@ -2773,29 +3264,29 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             const extraStreams = this.collectExtraStreamBindings(
                 this.shaders.getActiveVs()!, 0, mem,
             );
-            if (extraStreams === null) { vbGpu.destroy(); ibGpu.destroy(); return 0x8876086c; }
+            if (extraStreams === null) { vbGpu.destroy(); ibGpu.destroy(); return; }
             const { topology, needsFanExpansion } = resolveD3D8Topology(primitiveType);
             // UP draws force cull-none regardless of topology (pre-existing behavior).
-            const pipelineId = this.programmable.resolveProgrammablePipeline(
+            const pipelineId = programmable.resolveProgrammablePipeline(
                 this, this.shaders, topology, true, effectiveStride,
                 indexIsUint32 ? "uint32" : "uint16",
             );
-            if (pipelineId < 0) { vbGpu.destroy(); ibGpu.destroy(); return 0x8876086c; }
-            const bindStateIndex = this.programmable.captureDrawState(this, this.shaders, this.renderer);
-            this.programmable.getCommandRecorder().registerPooledBuffer(vbGpu);
-            this.programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
+            if (pipelineId < 0) { vbGpu.destroy(); ibGpu.destroy(); return; }
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            programmable.getCommandRecorder().registerPooledBuffer(vbGpu);
+            programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
             if (needsFanExpansion) {
                 // Same real-index gather as drawIndexedPrimitive: the UP index data already
                 // addresses the UP vertex data directly (no BaseVertexIndex for this entry point).
                 const originalIndices = readGuestIndices(
                     mem, indexPtr, indexCount, indexIsUint32, this.fanGatherScratch(indexCount));
-                if (!originalIndices) return 0x8876086c;
+                if (!originalIndices) return;
                 const fanIndices = buildFanIndices(
                     primitiveCount, originalIndices,
                     this.fanIndexScratch16(primitiveCount * 3), this.fanIndexScratch32(primitiveCount * 3));
                 const fanIbGpu = this.createTransientIndexBuffer(fanIndices);
-                if (!fanIbGpu) return 0x8876086c;
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                if (!fanIbGpu) return;
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: vbGpu,
                     vbOffset: 0,
@@ -2807,11 +3298,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
-                this.programmable.getCommandRecorder().registerPooledBuffer(fanIbGpu);
+                programmable.getCommandRecorder().registerPooledBuffer(fanIbGpu);
             } else {
-                this.programmable.getCommandRecorder().recordDrawIndexed({
+                programmable.getCommandRecorder().recordDrawIndexed({
                     pipelineId,
                     vbGpuBuffer: vbGpu,
                     vbOffset: 0,
@@ -2823,10 +3314,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
                     baseVertex: 0,
                     bindStateIndex,
                     extraStreams: extraStreams.length > 0 ? extraStreams : undefined,
-                    viewport: this.programmable.drawViewport(this),
+                    viewport: programmable.drawViewport(this),
                 });
             }
-            return 0;
+            return;
         }
 
         this.flushProgrammablePending();
@@ -2861,7 +3352,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource {
             true
         );
         this.captureDrawIfArmed(primitiveType, activeFvf, dataPtr, vertexRangeCount, true, indexPtr, indexCount, mem, effectiveStride);
-        return 0;
     }
 
     clear(flags: number, color: number, z: number, stencil: number,
@@ -3341,10 +3831,8 @@ export function readGuestIndices(
     is32: boolean,
     scratch?: Uint32Array,
 ): Uint32Array | null {
-    if (count < 0) return null;
+    if (!guestIndexRangeReadable(mem, ptr, count, is32)) return null;
     const bytes = count * (is32 ? 4 : 2);
-    if (ptr < 0 || ptr + bytes > mem.length) return null;
-    if (!isValidAddress(mem, ptr, bytes, "r")) return null;
     d3d8Census.fanGatherBytes += bytes;
     const out = scratch && scratch.length >= count ? scratch.subarray(0, count) : new Uint32Array(count);
     const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -3354,6 +3842,13 @@ export function readGuestIndices(
         for (let i = 0; i < count; i++) out[i] = dv.getUint16(ptr + i * 2, true);
     }
     return out;
+}
+
+/** `count` 16/32-bit indices at `ptr` are inside guest memory and readable. */
+function guestIndexRangeReadable(mem: Uint8Array, ptr: number, count: number, is32: boolean): boolean {
+    if (count < 0) return false;
+    const bytes = count * (is32 ? 4 : 2);
+    return ptr >= 0 && ptr + bytes <= mem.length && isValidAddress(mem, ptr, bytes, "r");
 }
 
 /** Build a triangle-list index array for a fan of `primCount` triangles: (v0, v[i+1], v[i+2]).
@@ -3385,6 +3880,49 @@ export function buildFanIndices(
     return out;
 }
 
+export interface D3D8VertexBufferRecord { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }
+export interface D3D8IndexBufferRecord { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }
+
+/** What validation resolved for the draw in flight; the GPU tail draws from it. */
+export class D3D8DrawPlan {
+    programmable = false;
+    /** Fixed-function draw of a multi-stream declaration-only shader (CPU interleave). */
+    declInterleaved = false;
+    activeFvf = 0;
+    sourceStride = 0;
+    vb: D3D8VertexBufferRecord | null = null;
+    ib: D3D8IndexBufferRecord | null = null;
+    indexIsUint32 = false;
+    indexByteOffset = 0;
+    /** Decl-only indexed draws: guest address and byte length of the index range. */
+    indexStart = 0;
+    indexBytes = 0;
+    /** Decl-only draws: buffer, guest base and stride of each declaration stream. */
+    readonly streamVb: (D3D8VertexBufferRecord | null)[] = new Array<D3D8VertexBufferRecord | null>(MAX_VERTEX_STREAMS).fill(null);
+    readonly streamBase: number[] = new Array<number>(MAX_VERTEX_STREAMS).fill(0);
+    readonly streamStride: number[] = new Array<number>(MAX_VERTEX_STREAMS).fill(0);
+    /** Programmable draws: the buffer bound to each stream ≥ 1 the declaration reads. */
+    readonly extraVb: (D3D8VertexBufferRecord | null)[] = new Array<D3D8VertexBufferRecord | null>(MAX_VERTEX_STREAMS).fill(null);
+}
+
+/** What a surface is made of: extent, D3DFORMAT, and whether it is a GPU render target. */
+export interface D3D8SurfaceDesc {
+    width: number;
+    height: number;
+    format: number;
+    renderTarget: boolean;
+}
+
+/** The D3DPRESENT_PARAMETERS fields Reset reads. */
+export interface D3D8ResetParams {
+    width: number;
+    height: number;
+    multiSampleType: number;
+    deviceWindow: number;
+    windowed: boolean;
+    presentationInterval: number;
+}
+
 /** Where a readback lands: guest address of the region's first texel, the row pitch there,
  *  and the format it is stored in. `opaque` forces alpha to one (a front buffer has none). */
 export interface SurfaceReadbackTarget {
@@ -3392,6 +3930,51 @@ export interface SurfaceReadbackTarget {
     pitch: number;
     format: FormatInfo;
     opaque: boolean;
+}
+
+/** Decode a texture level's guest bytes into its RGBA upload copy. */
+function syncBitmapSurfaceFromGuest(surface: BitmapTextureSurface, guestMem: Uint8Array): void {
+    surface.gpuNeedsUpload = true;
+    // The pixels changed (BitmapTextureSurface.contentVersion). Bumped before any early
+    // return: a caller that skips the decode still rewrote guest memory.
+    surface.contentVersion = (surface.contentVersion ?? 0) + 1;
+    if (!surface.surfacePtr) return;
+
+    // DXT/BC textures hold compressed 4×4 blocks (declared 32bpp by the surface-format
+    // fallback); the shared decoder expands them.
+    const d3dFormat = surface.d3dFormat ?? surface.dxtFormat ?? 22 /* D3DFMT_X8R8G8B8 */;
+    const layout = getD3DTextureLayout(d3dFormat, surface.width, surface.height);
+    const pitch = surface.pitch || layout.pitch;
+    const rows = layout.compressed ? layout.rows : surface.height;
+    const srcBytes = pitch * rows;
+    const start = surface.surfacePtr;
+    if (start + srcBytes > guestMem.length) return;
+    d3d8Census.texUploads++;
+    d3d8Census.texUploadBytes += srcBytes;
+
+    const pixelSize = surface.width * surface.height * 4;
+    if (surface.rgbaScratch.length !== pixelSize) surface.rgbaScratch = new Uint8Array(pixelSize);
+
+    decodeD3DTextureToRgba8(guestMem, start, surface.width, surface.height, d3dFormat, {
+        pitch,
+        out: surface.rgbaScratch,
+        surfaceFormat: surface.format,
+        // P8/A8P8 decode against the palette the draw-time bake stamped on the surface;
+        // undefined before any SetCurrentTexturePalette, re-decoded at draw time.
+        palette: surface.palette,
+    });
+}
+
+/** Bytes of a surface's guest storage: the D3D layout of a texture level (whole blocks for
+ *  a compressed one), pitch × height for a render surface. */
+function surfaceStorageBytes(surface: DirectDrawSurfaceState): number {
+    if (surface.surfaceType === "bitmap_texture") {
+        const bmp = surface as BitmapTextureSurface;
+        const layout = getD3DTextureLayout(bmp.d3dFormat ?? bmp.dxtFormat ?? 22, bmp.width, bmp.height);
+        return (bmp.pitch || layout.pitch) * (layout.compressed ? layout.rows : bmp.height);
+    }
+    const bpp = Math.max(1, surface.format.bpp >> 3);
+    return Math.max(surface.pitch, surface.width * bpp) * surface.height;
 }
 
 function ownReadbackTarget(surface: RenderSurface, region: TextureRegion): SurfaceReadbackTarget {

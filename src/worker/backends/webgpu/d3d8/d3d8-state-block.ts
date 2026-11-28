@@ -98,8 +98,7 @@ export function applyD3D8StateBlockEntries(device: D3D8DeviceAdapter, entries: D
                 break;
             case "texture": {
                 // Resolve by COM handle; a texture released since recording drops to NULL.
-                const surface = entry.texPtr !== 0 ? (device.texSurfaces.get(entry.texPtr) ?? null) : null;
-                device.setTexture(entry.stage, surface, surface ? entry.texPtr : 0);
+                device.setTextureByPtr(entry.stage, device.texSurfaces.has(entry.texPtr) ? entry.texPtr : 0);
                 break;
             }
             case "transform":

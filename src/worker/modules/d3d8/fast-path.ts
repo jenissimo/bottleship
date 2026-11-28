@@ -118,8 +118,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (!device) return D3DERR_INVALIDCALL;
             const stage = view.getUint32(esp + 8, true), texPtr = view.getUint32(esp + 12, true);
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'texture', stage, texPtr: texPtr >>> 0 }); return D3D_OK; }
-            if (texPtr === 0) { device.setTexture(stage, null, 0); return D3D_OK; }
-            device.setTexture(stage, device.texSurfaces.get(texPtr) ?? null, texPtr);
+            device.setTextureByPtr(stage, texPtr);
             return D3D_OK;
         }, { trivial: true });
 
@@ -217,7 +216,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             }, rt.width, rt.height);
             d3d8Census.setViewport++;
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'viewport', vp }); return D3D_OK; }
-            device.viewport = vp;
+            device.setViewportValues(vp);
             return D3D_OK;
         }, { trivial: true });
 
@@ -373,9 +372,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
         (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
             const d = devices.get(m32[ptr >> 2]);
             if (!d) return;
-            const stage = m32[(ptr + 4) >> 2], texPtr = m32[(ptr + 8) >> 2] >>> 0;
-            if (texPtr === 0) { d.setTexture(stage, null, 0); return; }
-            d.setTexture(stage, d.texSurfaces.get(texPtr) ?? null, texPtr);
+            d.setTextureByPtr(m32[(ptr + 4) >> 2], m32[(ptr + 8) >> 2] >>> 0);
         }, true, 0x3);
 
     // LightEnable (3 args) — coalesce slot = (this, Index).

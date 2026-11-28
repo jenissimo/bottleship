@@ -108,7 +108,7 @@ export function clearRenderTargetOverrideForSurface(surfPtr: number): void {
     for (const [devPtr, boundSurf] of deviceRenderTargetOverride) {
         if (boundSurf === ptr) {
             deviceRenderTargetOverride.delete(devPtr);
-            devices.get(devPtr)?.setRenderTargetOverride(null);
+            devices.get(devPtr)?.setRenderTargetOverride(D3D8DeviceAdapter.BACK_BUFFER_ID);
         }
     }
 }
@@ -119,6 +119,7 @@ export function clearTextureLevelSurfaces(pTex: number): void {
     if (!levels) return;
     for (const surfPtr of levels.values()) {
         clearRenderTargetOverrideForSurface(surfPtr);
+        resourceToDevice.get(surfPtr)?.releaseSurface(surfPtr);
         surfaceInfo.delete(surfPtr);
         resourceToDevice.delete(surfPtr);
         forgetComObject(surfPtr);
@@ -229,6 +230,19 @@ export function resolveD3D8TextureSurface(addr: number): BitmapTextureSurface | 
     }
 
     return null;
+}
+
+/** A D3D8 texture level another subsystem wrote straight into: its device uploads the new
+ *  bytes. False when no D3D8 device owns the surface. */
+export function markD3D8SurfaceWritten(surface: DirectDrawSurfaceState): boolean {
+    for (const [ptr, info] of surfaceInfo) {
+        if (info.surface !== surface) continue;
+        const device = resourceToDevice.get(ptr);
+        if (!device) continue;
+        device.markSurfaceWritten(ptr);
+        return true;
+    }
+    return false;
 }
 
 export function resetD3D8SharedState(): void {
