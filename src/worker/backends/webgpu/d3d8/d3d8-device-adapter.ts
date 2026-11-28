@@ -3039,6 +3039,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {
         const hr = this.validateDrawPrimitive(primitiveType, startVertex, primitiveCount);
+        // After validation: a refused draw wrote nothing and must not cost a readback.
+        if (hr === D3D_OK) this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         if (hr !== D3D_OK) this.drawOutcomes.refused++;
         else if (this.role !== "front") this.drawOutcomes.rendered++;
         if (hr === D3D_OK && this.role !== "front") this.renderDrawPrimitive(primitiveType, startVertex, primitiveCount);
@@ -3050,7 +3052,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.noteDrawForDebug(primitiveType, vertexCount);
         const programmableLink = this.usesProgrammableLink();
         d3d8Census.drawPrimitive++;
-        this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
         const plan = this.drawPlan;
@@ -3197,6 +3198,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawPrimitiveUP(primitiveType: number, primitiveCount: number, dataPtr: number, stride: number): number {
         const hr = this.validateDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr, stride);
+        // After validation: a refused draw wrote nothing and must not cost a readback.
+        if (hr === D3D_OK) this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         if (hr === D3D_OK && this.role !== "front") this.renderDrawPrimitiveUP(primitiveType, primitiveCount, dataPtr);
         return hr;
     }
@@ -3206,7 +3209,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.noteDrawForDebug(primitiveType, vertexCount);
         const programmableLink = this.usesProgrammableLink();
         d3d8Census.drawPrimitiveUP++;
-        this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
         const plan = this.drawPlan;
@@ -3342,6 +3344,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     drawIndexedPrimitive(primitiveType: number, minIndex: number, numVertices: number, startIndex: number, primitiveCount: number): number {
         const hr = this.validateDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
+        // After validation: a refused draw wrote nothing and must not cost a readback.
+        if (hr === D3D_OK) this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         if (hr !== D3D_OK) this.drawOutcomes.refused++;
         else if (this.role !== "front") this.drawOutcomes.rendered++;
         if (hr === D3D_OK && this.role !== "front") this.renderDrawIndexedPrimitive(primitiveType, minIndex, numVertices, startIndex, primitiveCount);
@@ -3353,7 +3357,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.noteDrawForDebug(primitiveType, numVertices, indexCount);
         const programmableLink = this.usesProgrammableLink();
         d3d8Census.drawIndexedPrimitive++;
-        this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
         const plan = this.drawPlan;
@@ -3562,6 +3565,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     ): number {
         const hr = this.validateDrawIndexedPrimitiveUP(
             primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr, stride);
+        // After validation: a refused draw wrote nothing and must not cost a readback.
+        if (hr === D3D_OK) this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         if (hr === D3D_OK && this.role !== "front") {
             this.renderDrawIndexedPrimitiveUP(primitiveType, minVertexIndex, numVertices, primitiveCount, indexPtr, indexIsUint32, dataPtr);
         }
@@ -3585,7 +3590,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
         const programmableLink = this.usesProgrammableLink();
         d3d8Census.drawIndexedPrimitiveUP++;
-        this.gpuWrites.noteGpuWrite(this.activeRenderTarget);
         d3d8Census.primitives += primitiveCount;
         if (programmableLink) d3d8Census.programmableDraws++;
         d3d8Census.upIndexBytes += indexCount * (indexIsUint32 ? 4 : 2);

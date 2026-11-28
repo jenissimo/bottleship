@@ -198,6 +198,14 @@ function lockReadOnly(pSurf: number): number | Promise<number> {
 // ── LockRect ──────────────────────────────────────────────────────────────────────────
 
 describe("render-target LockRect", () => {
+    test("a refused draw leaves the render target's guest copy current", () => {
+        const bb = backBufferCom();
+        expect(adapter.drawPrimitive(4, 0, 1) >>> 0).toBe(0x8876086c);   // no vertex buffer bound
+        expect(lockReadOnly(bb)).toBe(D3D_OK);
+        expect(textureReadbackCounters.roundTrips).toBe(0);
+        expect(d3d8Census.rtLockCpuCurrent).toBe(1);
+    });
+
     test("is answered from guest memory while the GPU has not written the surface", () => {
         const bb = backBufferCom();
         expect(lockReadOnly(bb)).toBe(D3D_OK);

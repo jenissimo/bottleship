@@ -296,6 +296,11 @@ async function answer(msg: RenderRequest): Promise<void> {
                 value = census.gpuResourceCensus();
                 break;
             }
+            case "markThread":
+                // harness threadMarks: names this thread in a trace (analyze-trace --thread split-render).
+                performance.mark("bottleship.thread", { detail: "split-render" });
+                value = true;
+                break;
             case "loseDevice":
                 // Harness: the real loss path of this worker's device (WebGPUBackend.forceDeviceLoss).
                 value = renderBackend ? await renderBackend.forceDeviceLoss() : null;

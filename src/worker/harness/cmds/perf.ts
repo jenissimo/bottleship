@@ -1746,6 +1746,20 @@ export function registerPerfCommands(svc: HarnessService): void {
     });
 
     /**
+     * threadMarks() — emit a `bottleship.thread` UserTiming mark on this worker ("emulator") and
+     * on the split render worker ("split-render"), INSIDE an active trace: every worker is a
+     * "DedicatedWorker thread" in a trace, and the mark is what lets `analyze-trace.ts --thread
+     * split-render` pick one. `bun tools/harness.ts trace` calls this itself.
+     */
+    svc.register("threadMarks", async () => {
+        performance.mark("bottleship.thread", { detail: "emulator" });
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const client = getSplitRenderClient();
+        const render = client ? await client.request("markThread") === true : false;
+        return { emulator: true, splitRender: render };
+    });
+
+    /**
      * hotBlocksMark({ms?=3000, intervalMs?=5}) — emit the `bottleship.hotblocks` UserTiming
      * mark INSIDE an active trace recording, which is what lets `analyze-trace.ts` resolve
      * `wasm-function[N]` frames to `module:rva` with no --map and no sidecar. `bun

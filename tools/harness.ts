@@ -765,7 +765,11 @@ async function cmdTrace(secondsArg?: string, out?: string, ...rest: string[]): P
                 );
             }
             : undefined,
-        during: noMark ? undefined : async () => {
+        during: async () => {
+            // Names the emulator and split-render workers in the trace (analyze-trace --thread split-render).
+            await execViaCdp([{ cmd: "threadMarks", args: [], opts: { timeoutMs: 10_000 } } as unknown as HarnessStep])
+                .catch((e) => console.warn(`  threadMarks failed (workers stay unnamed in the trace): ${e}`));
+            if (noMark) return;
             try {
                 // Raced, because the page-batch budget has a 300 s floor: when the worker is
                 // dead this hook otherwise blocks for five minutes INSIDE the recording
