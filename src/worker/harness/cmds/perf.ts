@@ -1121,8 +1121,10 @@ export function registerPerfCommands(svc: HarnessService): void {
     svc.register("ddrawRenderPacketProbe", async () => {
         const process = proc();
         if (!process) throw new HarnessError("Load a guest before the DirectDraw packet probe", HarnessErrorCode.NO_PROCESS);
+        const context = (process.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context) throw new HarnessError("Guest has no DirectDraw context", HarnessErrorCode.BAD_ARGS);
         const { probeDDrawRenderPacket } = await import("../../modules/ddraw/render-packet-probe");
-        return probeDDrawRenderPacket(process);
+        return probeDDrawRenderPacket(context);
     });
 
     /** Measure DDraw's contiguous geometry spans over a guest-present window. */

@@ -1,4 +1,7 @@
-import type { Process } from "../../core/process";
+import type { DDrawContext } from "./context";
+import type { RenderSurface } from "./com-objects";
+import { DDrawWorkerCapture, ddrawWorkerCaptures } from "./worker-capture";
+import { readGpuTextureRgba } from "../../backends/webgpu/shared/gpu-readback";
 import { LogCategory } from "../../core/logger";
 import { acquireSplitRenderClient } from "../../render/split/render-client";
 import { D3DCLEAR_TARGET, D3DFVF_DIFFUSE, D3DFVF_XYZRHW, D3DPT_TRIANGLELIST,
@@ -10,8 +13,8 @@ import { EMPTY_RENDER_STATES, EMPTY_TEX_STATES } from "./d3d/types";
 /** @transient(each simultaneous probe owns a separate negative slot) */
 let nextProbeSlot = -1;
 
-export async function probeDDrawRenderPacket(process: Process) {
-    const client = await acquireSplitRenderClient(process.dispatcher,
+export async function probeDDrawRenderPacket(context: DDrawContext) {
+    const client = await acquireSplitRenderClient(context.process.dispatcher,
         { kind: "ddraw", label: "DirectDraw", logCategory: LogCategory.DDRAW, packetOnly: true });
     if (!client) throw new Error("DirectDraw render worker unavailable");
 
@@ -48,6 +51,7 @@ export async function probeDDrawRenderPacket(process: Process) {
             stages: [], renderStates, textureStates },
         { type: "copy", from: target, to: copy },
     ], finish: { type: "read", surface: copy } };
+    const frontGeometry = { ...geometry, bytes: bytes.slice() };
     try {
         const reply = await client.packet("ddraw", slot, packet, [bytes.buffer]) as {
             error?: string; rgba?: Uint8Array;
@@ -83,7 +87,55 @@ export async function probeDDrawRenderPacket(process: Process) {
         if (mip.rgba?.length !== 16) throw new Error(mip.error ?? "Missing 2x2 DirectDraw mip");
         const released = await client.packet("ddraw", slot, { type: "batch",
             commands: [{ type: "release", surface: copy }], finish: { type: "read", surface: copy } } satisfies DDrawPacket) as { error?: string };
-        return { inside: sample(reply.rgba, 1, 1), outside: sample(reply.rgba, 7, 7), metrics: reply.metrics,
+        const executor = context.executor;
+        const device = context.backend?.getDevice(), queue = context.backend?.getQueue();
+        if (!executor || !device || !queue || ddrawWorkerCaptures.has(context)) {
+            throw new Error("DirectDraw front probe needs an idle local executor");
+        }
+        const backing = (): RenderSurface => ({
+            ...description, surfaceType: "render_surface", surfacePtr: 0, attachedSurfaceAddr: 0,
+            writeGeneration: 0, mode: "GPU_ONLY", version: 0, gpuDirty: false, everLocked: false, lastUploadVersion: -1,
+        });
+        const front = await DDrawWorkerCapture.start(context, true);
+        const source = backing(), dest = backing();
+        let frontProbe;
+        try {
+            const srcTexture = executor.prepareSurfaceReadback(source);
+            const dstTexture = executor.prepareSurfaceReadback(dest);
+            if (!srcTexture || !dstTexture ||
+                !await front.fillOnWorker(source, full, 0xff0000ff) ||
+                !await front.fillOnWorker(dest, full, 0xff00ff00) ||
+                !await front.fillOnWorker(source, { left: 0, top: 0, right: 2, bottom: 2 }, 0xffff0000) ||
+                !await front.blitOnWorker(source, dest, full, full, { low: 0xff, high: 0xff })) {
+                throw new Error("DirectDraw front fill or blit did not run on the worker");
+            }
+            const workerBlt = await readGpuTextureRgba(device, queue, dstTexture, width, height);
+            if (!await front.copyOnWorker(source, dest)) throw new Error("DirectDraw front copy was not delegated");
+            const copied = await readGpuTextureRgba(device, queue, dstTexture, width, height);
+            if (!front.draw(dest, [], context.process.getCurrentMemory(), {
+                primitive: D3DPT_TRIANGLELIST, fvf: D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+                indexCount: 3, geometry: frontGeometry, viewport: { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 },
+                renderStates, textureStates,
+            })) throw new Error("Could not test an in-scene DirectDraw fence");
+            const fence = front.flushForInterop(dest);
+            if (!fence) throw new Error("Missing DirectDraw interop fence");
+            await fence;
+            const scratch = dest.rgbaScratch;
+            if (!scratch || dest.rgbaScratchVersion !== dest.version || front.flushForInterop(dest)) {
+                throw new Error("DirectDraw interop fence did not leave current scratch pixels");
+            }
+            await front.endScene();
+            frontProbe = { inside: sample(workerBlt, 1, 1), outside: sample(workerBlt, 7, 7),
+                copiedOutside: sample(copied, 7, 7), fencedPixel: sample(scratch, 2, 2), stats: front.stats() };
+        } finally {
+            try { await front.dispose(); }
+            finally {
+                source.gpuTexture?.destroy();
+                dest.gpuTexture?.destroy();
+            }
+        }
+
+        return { inside: sample(reply.rgba, 1, 1), outside: sample(reply.rgba, 7, 7), metrics: reply.metrics, frontProbe,
             keyedInside: sample(blitted.rgba, 1, 1), keyedOutside: sample(blitted.rgba, 7, 7),
             mipPixel: Array.from(mip.rgba.subarray(0, 4)),
             rejectedReleasedBacking: released.error?.includes("invalid DirectDraw backing") === true };

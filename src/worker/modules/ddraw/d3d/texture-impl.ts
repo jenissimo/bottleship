@@ -26,6 +26,7 @@ import {
     isBlockCompressedFormat,
 } from "../../../backends/webgpu/shared/texture-formats";
 import { recordSurfaceOp, surfaceOpsArmed } from "../surface-op-log";
+import { ddrawWorkerCaptures } from "../worker-capture";
 
 export const createTextureExports = (
     context: DDrawContext,
@@ -45,6 +46,9 @@ export const createTextureExports = (
     ): void | Promise<void> => {
         const srcState = srcSurf.getState();
         const dstState = dstSurf.getState();
+        const fence = ddrawWorkerCaptures.get(context)?.flushForInterop(srcState, dstState);
+        if (fence) return fence.then(() =>
+            copyTexture2Data(srcSurf, dstSurf, context.process.getCurrentMemory(), _threadId, tag));
         const system = System.getInstance();
         const gdiContext = system.gdiContext;
 
@@ -657,8 +661,6 @@ export const createTextureExports = (
         } else if (isRenderSurface(srcState) && srcState.mode === "GPU_ONLY" && !srcState.gpuDirty && srcState.gpuTexture && dstState.gpuTexture && context.executor) {
             // GPU fast path: both surfaces GPU_ONLY, source GPU has current data
             loadBranch = "gpu";
-            context.executor.copySurfaceGpuToGpu(srcState, dstState);
-            setAuthorityGpu(dstState, true);
         } else {
             loadBranch = "cpu";
         }
@@ -704,8 +706,20 @@ export const createTextureExports = (
             return D3D_OK;
         };
 
-        if (loadBranch !== "cpu") {
-            return runLoadTail();
+        if (loadBranch === "sameSurface") return runLoadTail();
+        if (loadBranch === "gpu") {
+            const finishGpuLoad = (delegated: boolean) => {
+                if (!delegated && context.executor) {
+                    context.executor.copySurfaceGpuToGpu(srcState, dstState);
+                    setAuthorityGpu(dstState, true);
+                }
+                return runLoadTail();
+            };
+            const worker = ddrawWorkerCaptures.get(context);
+            const remote = worker?.copyOnWorker(srcState, dstState);
+            if (remote) return remote.then(finishGpuLoad);
+            const fence = worker?.flushForInterop(srcState, dstState);
+            return fence ? fence.then(() => finishGpuLoad(false), () => D3DERR_INVALIDCALL) : finishGpuLoad(false);
         }
 
         const markDirtyAndTail = (): number => {

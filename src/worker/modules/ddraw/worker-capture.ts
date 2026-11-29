@@ -10,7 +10,9 @@ import { gpuHoldsLatest, isBitmapTexture, isRenderSurface, type DirectDrawSurfac
 import { resolvePalette } from "./gpu-texture-utils";
 import type { DDrawContext } from "./context";
 import type { Rect } from "./helpers";
-import { D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRENDERSTATE_ZENABLE, DDSCAPS_TEXTURE } from "./constants";
+import { surfaceSyncManager } from "./surface-sync";
+import { D3DCLEAR_STENCIL, D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRENDERSTATE_STENCILENABLE,
+    D3DRENDERSTATE_ZENABLE, DDSCAPS_TEXTURE } from "./constants";
 import type { DDrawBackingRef, DDrawPacket } from "./render-packets";
 import { ddrawPacketObservers, observeDDrawBacking, type DDrawPacketObserver } from "./packet-observer";
 import { ddrawTransferSamples, startDDrawTransferCensus } from "./d3d/transfer-census";
@@ -20,6 +22,9 @@ type Draw = Extract<Command, { type: "draw" }>;
 type PendingCommand = Command | Promise<Extract<Command, { type: "upload" }> | null>;
 type Source = { ref: DDrawBackingRef; version: number; keyLow?: number; keyHigh?: number;
     paletteVersion?: number; cpuHash?: number };
+type SceneTarget = { state: DirectDrawSurfaceState; texture: GPUTexture;
+    importedVersion?: number; importing?: Promise<void> };
+type BlitColorKey = { low: number; high: number };
 /** @transient(worker sessions, dropped with their DirectDraw context) */
 export const ddrawWorkerCaptures = new WeakMap<DDrawContext, DDrawWorkerCapture>();
 /** @transient(address of a live harness capture in the render worker) */
@@ -84,11 +89,22 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     private unavailableCopies = 0;
     private gpuSnapshots = 0;
     private latestTarget: { ref: DDrawBackingRef; texture: GPUTexture } | null = null;
-    private readonly depthClears = new Map<number, Array<{ left: number; top: number; right: number; bottom: number }>>();
+    private readonly depthClears = new Map<number, Rect[]>();
+    private readonly stencilClears = new Map<number, Rect[]>();
+    private readonly checkedAttachments = new Set<number>();
+    private sampleCount = EmulatorConfig.getInstance().quality.msaa;
+    private readonly fallbackReasons = { localScene: 0, target: 0, depth: 0, stencil: 0, texture: 0 };
+    private readonly firstDepthFallbacks: {
+        backing: number; ptr: number; width: number; height: number;
+        viewport: Draw["viewport"]; regions: Rect[]; localDepth: boolean;
+    }[] = [];
     private readonly seededTargets = new Set<number>();
     private readonly localTargets = new Set<number>();
-    private readonly sceneTargets = new Map<DDrawBackingRef, { state: DirectDrawSurfaceState; texture: GPUTexture }>();
+    private readonly sceneTargets = new Map<DDrawBackingRef, SceneTarget>();
     private liveDraws = 0;
+    private liveFills = 0;
+    private liveBlits = 0;
+    private liveCopies = 0;
     private importedScenes = 0;
     private presentedFrames = 0;
     private screen: PacketScreen | null = null;
@@ -120,6 +136,8 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         const { ref } = source;
         this.resources.delete(storage);
         this.depthClears.delete(ref.id);
+        this.stencilClears.delete(ref.id);
+        this.checkedAttachments.delete(ref.id);
         this.seededTargets.delete(ref.id);
         this.localTargets.delete(ref.id);
         this.sceneTargets.delete(ref);
@@ -132,7 +150,8 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
 
     private texture(state: DirectDrawSurfaceState, mem: Uint8Array): DDrawBackingRef | undefined {
         const resident = this.resources.get(state.gpuTexture ?? state);
-        if (resident && (this.sceneTargets.has(resident.ref) || this.hasSceneImage(state))) return resident.ref;
+        const scene = resident && this.sceneTargets.get(resident.ref);
+        if (resident && (this.hasSceneImage(state) || (scene && scene.importedVersion === undefined))) return resident.ref;
         const sampleFromGpu = (state.caps & DDSCAPS_TEXTURE) !== 0 &&
             (state.mipSublevels?.length || (state.gpuTexture?.mipLevelCount ?? 1) > 1 ||
                 (isRenderSurface(state) && state.everLocked) || EmulatorConfig.getInstance().quality.autoMipmap);
@@ -145,7 +164,7 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
             source.keyLow === key?.low && source.keyHigh === key?.high &&
             source.paletteVersion === state.lastPaletteVersion && source.cpuHash === prepared?.cpuHash) return source.ref;
         const { width, height, format, surfacePtr } = state;
-        if (prepared || gpuHoldsLatest(state)) {
+        if ((state.gpuTexture?.mipLevelCount ?? 1) > 1 || gpuHoldsLatest(state)) {
             const device = this.ctx.backend?.getDevice(), queue = this.ctx.backend?.getQueue();
             const texture = this.ctx.executor?.prepareSurfaceReadback(state);
             if (!device || !queue || !texture) return;
@@ -192,16 +211,15 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
             const bounds = rects?.length ? rects.map(rect => ({ left: Math.max(area.left, rect.x1),
                 top: Math.max(area.top, rect.y1), right: Math.min(area.right, rect.x2),
                 bottom: Math.min(area.bottom, rect.y2) })) : [area];
-            if (flags & D3DCLEAR_ZBUFFER) {
-                const clear = this.depthClears.get(surface.id) ?? [];
-                clear.push(...bounds);
-                this.depthClears.set(surface.id, clear);
-            }
+            this.checkInitialAttachments(target, surface);
+            if (flags & D3DCLEAR_ZBUFFER) this.addAttachmentCoverage(this.depthClears, surface.id, bounds);
+            if (flags & D3DCLEAR_STENCIL) this.addAttachmentCoverage(this.stencilClears, surface.id, bounds);
             const fullColor = (flags & D3DCLEAR_TARGET) !== 0 && bounds.some(rect =>
                 rect.left <= 0 && rect.top <= 0 && rect.right >= target.width && rect.bottom >= target.height);
             if (fullColor) this.seededTargets.add(surface.id);
             else this.seedTarget(target, surface);
         }
+        if (flags & D3DCLEAR_TARGET) this.markSceneWrite(surface);
         this.commands.push({ type: "clear", surface, flags, color, depth,
             viewport: viewport ? { ...viewport } : undefined, rects: rects?.map(rect => ({ ...rect })), stencil });
         if (this.commands.length >= 256) this.flush();
@@ -221,24 +239,129 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         return true;
     }
 
-    copy(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): void {
-        if (this.error) return;
-        const source = this.surface(src).ref;
-        const from = this.sceneTargets.has(source) ? source : this.texture(src, this.ctx.process.getCurrentMemory());
-        if (!from) { this.unavailableCopies++; return; }
-        this.commands.push({ type: "copy", from, to: this.surface(dst).ref });
+    copy(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): boolean {
+        if (this.error) return false;
+        const to = this.surface(dst).ref;
+        const from = this.texture(src, this.ctx.process.getCurrentMemory());
+        const coversDestination = src.width >= dst.width && src.height >= dst.height;
+        if (!from || (!coversDestination && !this.seedTarget(dst, to))) {
+            this.unavailableCopies++;
+            return false;
+        }
+        this.markSceneWrite(to);
+        this.commands.push({ type: "copy", from, to });
         if (this.commands.length >= 256) this.flush();
+        return true;
     }
 
     blit(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState, srcRect: Rect, dstRect: Rect,
-        colorKey?: { low: number; high: number }): void {
-        if (this.error) return;
-        const source = this.surface(src).ref, to = this.surface(dst).ref;
-        const from = this.sceneTargets.has(source) ? source : this.texture(src, this.ctx.process.getCurrentMemory());
-        if (!from || !this.seedTarget(dst, to)) { this.unavailableCopies++; return; }
+        colorKey?: BlitColorKey): boolean {
+        if (this.error) return false;
+        const to = this.surface(dst).ref;
+        const from = this.texture(src, this.ctx.process.getCurrentMemory());
+        if (!from || !this.seedTarget(dst, to)) { this.unavailableCopies++; return false; }
+        this.markSceneWrite(to);
         this.commands.push({ type: "blit", from, to, src: { ...srcRect }, dst: { ...dstRect },
             colorKey: colorKey ? { ...colorKey } : undefined });
         if (this.commands.length >= 256) this.flush();
+        return true;
+    }
+
+    private markSceneWrite(ref: DDrawBackingRef): void {
+        const target = this.sceneTargets.get(ref);
+        if (target?.importedVersion !== undefined || target?.importing) {
+            this.sceneTargets.set(ref, { state: target.state, texture: target.texture });
+        }
+    }
+
+    private canRunStandalone(state: DirectDrawSurfaceState): state is DirectDrawSurfaceState & { gpuTexture: GPUTexture } {
+        return this.live && !this.closed && !this.error && !this.sceneTargets.size &&
+            isRenderSurface(state) && state.mode === "GPU_ONLY" && !!state.gpuTexture &&
+            state.activeLeaseId === undefined;
+    }
+
+    fillOnWorker(state: DirectDrawSurfaceState, rect: Rect, color: number): Promise<boolean> | undefined {
+        if (!this.canRunStandalone(state) || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        this.clear(state, D3DCLEAR_TARGET, color, 1, {
+            x: rect.left, y: rect.top, width: rect.right - rect.left, height: rect.bottom - rect.top,
+        });
+        return this.finishStandalone(state, "fill");
+    }
+
+    blitOnWorker(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState, srcRect: Rect, dstRect: Rect,
+        colorKey?: BlitColorKey): Promise<boolean> | undefined {
+        if (!this.canRunStandalone(dst) || !src.gpuTexture || src.gpuTexture === dst.gpuTexture) return;
+        const executor = this.ctx.executor;
+        if (!executor) return;
+        if (surfaceSyncManager.needsGPUSync(src).needed) executor.syncSurfaceFromMemory(src);
+        if (surfaceSyncManager.needsGPUSync(dst).needed) executor.syncSurfaceFromMemory(dst);
+        if (!this.blit(src, dst, srcRect, dstRect, colorKey)) return;
+        return this.finishStandalone(dst, "blit");
+    }
+
+    copyOnWorker(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): Promise<boolean> | undefined {
+        if (!this.live || this.closed || this.error || !isRenderSurface(dst) || !dst.gpuTexture ||
+            dst.activeLeaseId !== undefined || !src.gpuTexture || src.gpuTexture === dst.gpuTexture) return;
+        const backing = this.resources.get(dst.gpuTexture);
+        if (backing && this.sceneTargets.has(backing.ref)) return;
+        if (!this.copy(src, dst)) return;
+        return this.finishStandalone(dst as DirectDrawSurfaceState & { gpuTexture: GPUTexture }, "copy");
+    }
+
+    private async finishStandalone(state: DirectDrawSurfaceState & { gpuTexture: GPUTexture },
+        operation: "fill" | "blit" | "copy"): Promise<boolean> {
+        const { ref } = this.surface(state);
+        this.seededTargets.delete(ref.id);
+        try {
+            if (!await this.readTargets([[ref, { state, texture: state.gpuTexture }]], false)) return false;
+            this.latestTarget = { ref, texture: state.gpuTexture };
+            if (operation === "fill") this.liveFills++;
+            else if (operation === "blit") this.liveBlits++;
+            else this.liveCopies++;
+            return true;
+        } catch (error) {
+            Logger.warn(LogCategory.DDRAW, `DirectDraw worker ${operation}: ${String(error)}`);
+            return false;
+        }
+    }
+
+    private checkInitialAttachments(target: DirectDrawSurfaceState, surface: DDrawBackingRef): void {
+        const count = EmulatorConfig.getInstance().quality.msaa;
+        if (count !== this.sampleCount) {
+            this.sampleCount = count;
+            this.depthClears.clear();
+            this.stencilClears.clear();
+            this.checkedAttachments.clear();
+        }
+        if (this.checkedAttachments.has(surface.id)) return;
+        this.checkedAttachments.add(surface.id);
+        if (this.ctx.executor?.hasDepthAttachment(target) !== false) return;
+        // Both executors will allocate this backing on first use. Regions outside an
+        // explicit clear start from the same fresh attachment on both devices.
+        const full = [{ left: 0, top: 0, right: target.width, bottom: target.height }];
+        this.depthClears.set(surface.id, full);
+        this.stencilClears.set(surface.id, full);
+    }
+
+    private addAttachmentCoverage(coverage: Map<number, Rect[]>, id: number, bounds: Rect[]): void {
+        const previous = coverage.get(id) ?? [];
+        const newlyCovered = bounds.filter(rect => !previous.some(known =>
+            known.left <= rect.left && known.top <= rect.top && known.right >= rect.right && known.bottom >= rect.bottom));
+        if (newlyCovered.length) coverage.set(id, [...previous, ...newlyCovered].slice(-16));
+    }
+
+    private fallback(surface: DDrawBackingRef, reason: keyof DDrawWorkerCapture["fallbackReasons"]): false {
+        this.unavailableInputs++;
+        this.fallbackReasons[reason]++;
+        if (!this.live) return false;
+        this.depthClears.delete(surface.id);
+        this.stencilClears.delete(surface.id);
+        if (this.sceneTargets.has(surface) || (reason === "texture" && this.sceneTargets.size)) {
+            this.error = `DirectDraw ${reason} became unavailable after scene delegation`;
+        } else {
+            this.localTargets.add(surface.id);
+        }
+        return false;
     }
 
     draw(target: DirectDrawSurfaceState, textures: readonly (DirectDrawSurfaceState | null)[],
@@ -246,32 +369,37 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         if (this.error) return false;
         const surface = this.surface(target).ref;
         if (this.live) {
-            if (this.localTargets.has(surface.id)) {
-                this.unavailableInputs++;
-                return false;
-            }
+            if (this.localTargets.has(surface.id)) return this.fallback(surface, "localScene");
+            this.checkInitialAttachments(target, surface);
             const { x, y, width, height } = draw.viewport;
-            const hasDepth = !draw.renderStates[D3DRENDERSTATE_ZENABLE] ||
-                this.depthClears.get(surface.id)?.some(rect =>
-                    rect.left <= x && rect.top <= y && rect.right >= x + width && rect.bottom >= y + height);
-            if (!target.gpuTexture || target.activeLeaseId !== undefined || !hasDepth || !this.seedTarget(target, surface)) {
-                this.unavailableInputs++;
-                if (this.sceneTargets.has(surface)) this.error = "DirectDraw target changed after a scene was delegated";
-                else this.localTargets.add(surface.id);
-                return false;
+            const coversViewport = (rect: Rect) =>
+                rect.left <= x && rect.top <= y && rect.right >= x + width && rect.bottom >= y + height;
+            const depthRegions = this.depthClears.get(surface.id) ?? [];
+            if (draw.renderStates[D3DRENDERSTATE_ZENABLE] && !depthRegions.some(coversViewport)) {
+                if (this.firstDepthFallbacks.length < 4 && !this.firstDepthFallbacks.some(row => row.backing === surface.id)) {
+                    this.firstDepthFallbacks.push({ backing: surface.id, ptr: target.surfacePtr,
+                        width: target.width, height: target.height, viewport: { ...draw.viewport }, regions: depthRegions.slice(),
+                        localDepth: this.ctx.executor?.hasDepthAttachment(target) ?? false });
+                }
+                return this.fallback(surface, "depth");
+            }
+            if (draw.renderStates[D3DRENDERSTATE_STENCILENABLE] &&
+                !this.stencilClears.get(surface.id)?.some(coversViewport)) return this.fallback(surface, "stencil");
+            const prior = this.sceneTargets.get(surface);
+            if (prior?.importedVersion !== undefined && isRenderSurface(target) && target.version !== prior.importedVersion) {
+                this.seededTargets.delete(surface.id);
+                if (surfaceSyncManager.needsGPUSync(target).needed) this.ctx.executor?.syncSurfaceFromMemory(target);
+            }
+            if (!target.gpuTexture || target.activeLeaseId !== undefined || !this.seedTarget(target, surface)) {
+                return this.fallback(surface, "target");
             }
         }
         const stages: Draw["stages"] = [];
         for (const texture of textures) {
             const ref = texture ? this.texture(texture, mem) : null;
             if (ref === undefined) {
-                this.unavailableInputs++;
-                if (this.live) {
-                    if (this.sceneTargets.size) this.error = "Unsupported texture after a DirectDraw scene was delegated";
-                    else this.localTargets.add(surface.id);
-                }
                 if (this.commands.length >= 256) this.flush();
-                return false;
+                return this.fallback(surface, "texture");
             }
             stages.push(ref);
         }
@@ -289,15 +417,35 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         return this.live;
     }
 
+    flushForInterop(...states: (DirectDrawSurfaceState | undefined)[]): Promise<void> | undefined {
+        if (!this.sceneTargets.size) return;
+        const fences = new Set<Promise<void>>();
+        for (const state of states) {
+            const backing = state?.gpuTexture && this.resources.get(state.gpuTexture);
+            if (!backing) continue;
+            const target = this.sceneTargets.get(backing.ref);
+            if (!target || target.importedVersion !== undefined) continue;
+            target.importing ??= this.readTargets([[backing.ref, target]], false).then(imported => {
+                if (!imported) throw new Error("DirectDraw interop surface was closed before its pixels were available");
+            }).finally(() => { target.importing = undefined; });
+            fences.add(target.importing);
+        }
+        if (fences.size) return Promise.all(fences).then(() => {});
+    }
+
     async endScene(): Promise<void> {
         if (!this.live) return;
-        const targets = [...this.sceneTargets];
+        await Promise.all([...this.sceneTargets.values()].map(target => target.importing));
+        const targets = [...this.sceneTargets].filter(([, target]) => target.importedVersion === undefined);
         this.sceneTargets.clear();
-        this.depthClears.clear();
         this.seededTargets.clear();
         this.localTargets.clear();
-        if (!targets.length) return;
-        this.flush(true);
+        if (targets.length && await this.readTargets(targets, true)) this.importedScenes++;
+    }
+
+    private async readTargets(targets: Array<[DDrawBackingRef, SceneTarget]>, endFrame: boolean): Promise<boolean> {
+        const versions = targets.map(([, { state }]) => isRenderSurface(state) ? state.version : undefined);
+        this.flush(endFrame);
         type Reply = { rgba?: Uint8Array; error?: string };
         const pending = this.tail.then(async () => {
             if (this.error) throw new Error(this.error);
@@ -306,29 +454,38 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         });
         this.tail = pending.then(() => {}, error => { this.error = String(error); });
         const replies = await pending;
-        if (this.closed) return;
+        if (this.closed) return false;
         const executor = this.ctx.executor;
-        if (!executor) throw new Error("DirectDraw scene lost its front executor");
-        for (const [index, [ref, { state, texture }]] of targets.entries()) {
+        if (!executor) throw new Error("DirectDraw lost its front executor");
+        executor.flush();
+        for (const [index, [, { state, texture }]] of targets.entries()) {
             const reply = replies[index]!;
             if (!reply.rgba || reply.rgba.length !== state.width * state.height * 4 ||
-                state.gpuTexture !== texture || state.activeLeaseId !== undefined) {
-                throw new Error(reply.error ?? "DirectDraw scene target changed while its worker was rendering");
+                state.gpuTexture !== texture || state.activeLeaseId !== undefined ||
+                (isRenderSurface(state) && state.version !== versions[index])) {
+                this.error = reply.error ?? "DirectDraw target changed while its worker was rendering";
+                throw new Error(this.error);
             }
-            executor.uploadImageData(state, new ImageData(new Uint8ClampedArray(reply.rgba), state.width, state.height));
+        }
+        for (const [index, [ref, target]] of targets.entries()) {
+            const { state, texture } = target;
+            const reply = replies[index]! as { rgba: Uint8Array };
+            const rgba = new Uint8ClampedArray(reply.rgba.buffer as ArrayBuffer, reply.rgba.byteOffset, reply.rgba.byteLength);
+            executor.uploadImageData(state, new ImageData(rgba, state.width, state.height));
             if (isRenderSurface(state)) {
                 // The completed image already crossed the worker boundary. A Lock at this
                 // content version can use the existing owned RGBA scratch without a second GPU read.
                 state.rgbaScratch = reply.rgba;
                 state.rgbaScratchVersion = state.version;
+                target.importedVersion = state.version;
                 this.sceneImages.set(texture, { ref, version: state.version });
             }
         }
-        this.importedScenes++;
+        return true;
     }
 
     hasSceneImage(state: DirectDrawSurfaceState): boolean {
-        if (this.closed || !this.live || !isRenderSurface(state) || state.gpuDirty || !state.gpuTexture) return false;
+        if (this.closed || !this.live || this.error || !isRenderSurface(state) || state.gpuDirty || !state.gpuTexture) return false;
         return this.sceneImages.get(state.gpuTexture)?.version === state.version;
     }
 
@@ -424,7 +581,9 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     stats() {
         return { sent: this.sent, releasedBackings: this.releasedBackings,
             unavailableInputs: this.unavailableInputs, unavailableCopies: this.unavailableCopies,
+            fallbackReasons: { ...this.fallbackReasons }, firstDepthFallbacks: this.firstDepthFallbacks.slice(),
             gpuSnapshots: this.gpuSnapshots, liveDraws: this.liveDraws, importedScenes: this.importedScenes,
+            liveFills: this.liveFills, liveBlits: this.liveBlits, liveCopies: this.liveCopies,
             presentedFrames: this.presentedFrames, metrics: this.latestMetrics, error: this.error };
     }
 

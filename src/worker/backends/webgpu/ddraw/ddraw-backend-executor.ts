@@ -761,6 +761,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.msaaColorManager.removeForSurface(surfacePtr);
     }
 
+    hasDepthAttachment(target: DirectDrawSurfaceState): boolean {
+        return this.depthManager.hasDepthForTarget(target);
+    }
+
     /** Depth format shared by FFP and programmable D3D8 draws (depth24plus-stencil8). */
     getDepthFormat(): GPUTextureFormat {
         return this.depthManager.getDepthFormat();

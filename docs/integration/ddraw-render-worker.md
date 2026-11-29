@@ -65,7 +65,9 @@ ordinary executor. The report includes consumed draw requests, unsupported
 inputs and local GPU snapshots. Run
 `tools/harness/diagnostics/ddraw-render-worker-probe.harness.ts` to check
 allocation, indexed drawing, copying, color-key blits, selected-mip readback
-and release on that worker.
+and release on that worker. The front-end part of the probe also exercises
+three fills, a keyed blit, a copy and a read during an open scene. It checks
+the exact pixels in the returned scratch buffer.
 
 `DDRAW_CENSUS_LIVE=1` delegates scene draws during the diagnostic window.
 The delegate seeds retained colour before partial clears and tracks depth
@@ -81,6 +83,10 @@ the worker. The emulator worker still composites the video plane and GDI.
 To exercise normal startup outside a diagnostic window, set the worker flag
 `__ddrawRenderWorker` before boot. `ddrawRenderWorkerStats` reports delegated
 draws, imported scenes, direct presents, backing retirements and errors.
+The same session takes eligible GPU fills, blits and texture copies from the
+ordinary DirectDraw handlers. A mid-scene Lock, GetDC, Blt or Flip waits for
+outstanding writes to the surface it accesses. A nonblocking Lock preserves
+the DDERR_WASSTILLDRAWING result while those pixels are pending.
 
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a

@@ -29,6 +29,8 @@ export interface DDrawState {
     bitmapSurfaces: Array<[number, number]>;
 }
 
+import { ddrawWorkerCaptures } from "./worker-capture";
+
 export interface DDrawHost {
     context(): DDrawContext;
     bitmapSurfaces(): Map<number, number>;
@@ -54,9 +56,13 @@ export function liveSurfaceStates(objects: Iterable<unknown>): DirectDrawSurface
 }
 
 export async function readBackGpuLatest(host: DDrawHost): Promise<number> {
-    const executor = host.context().executor;
+    const context = host.context();
+    const executor = context.executor;
+    const worker = ddrawWorkerCaptures.get(context);
     let read = 0;
     for (const st of host.surfaceStates()) {
+        const pending = worker?.flushForInterop(st);
+        if (pending) await pending;
         if (!gpuHoldsLatest(st) || !executor) continue;
         await executor.syncSurfaceToMemory(st);
         read++;

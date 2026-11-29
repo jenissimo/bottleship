@@ -3,7 +3,7 @@
  * Pass the local Morrowind bundle through WGB. The repeated split arm detects
  * input or scene drift independently of the split-versus-ordinary comparison.
  */
-import { harness } from "../../harness";
+import { closeHarnessConnection, harness } from "../../harness";
 
 const bundle = process.env.WGB;
 if (!bundle) throw new Error("Set WGB to the local Morrowind bundle");
@@ -19,11 +19,12 @@ const recording = {
     events: [{ atFrame: 2, cmd: "move", args: [120, 120] }],
 };
 
-const initial = await harness().call("d3d8Split").run();
-if (!initial.ok) throw new Error(JSON.stringify(initial.error));
-const initialMode = initial.named.d3d8Split as { wanted: boolean };
+let initialMode: boolean | undefined;
 let reference: Replay["frames"] | undefined;
 try {
+    const initial = await harness().call("d3d8Split").run();
+    if (!initial.ok) throw new Error(JSON.stringify(initial.error));
+    initialMode = (initial.named.d3d8Split as { wanted: boolean }).wanted;
     for (const [label, split] of [["split", true], ["split repeat", true], ["ordinary", false]] as const) {
         const result = await harness().call("setWorkerFlag", "__d3d8Split", split)
             .openWgb(bundle)
@@ -61,5 +62,11 @@ try {
         console.log(`${label}: ${replay.frames.length} frames, ${mode.audit?.checked ?? 0} twin states checked`);
     }
 } finally {
-    await harness().call("setWorkerFlag", "__d3d8Split", initialMode.wanted).run();
+    try {
+        if (initialMode !== undefined) {
+            await harness().call("setWorkerFlag", "__d3d8Split", initialMode).run();
+        }
+    } finally {
+        closeHarnessConnection();
+    }
 }
