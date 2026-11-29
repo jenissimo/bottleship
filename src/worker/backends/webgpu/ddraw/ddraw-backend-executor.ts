@@ -3357,7 +3357,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 safeViewport.width,
                 safeViewport.height,
                 stride,
-                null,
+                vertexBlend ?? null,
                 safeViewport.x,
                 safeViewport.y
             );
