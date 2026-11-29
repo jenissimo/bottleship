@@ -84,8 +84,9 @@ before a later allocation can reuse the local handle.
 
 Set `DDRAW_CENSUS_WORKER_PRESENT=1` to require direct fullscreen scanout from
 the worker. The emulator worker still composites the video plane and GDI.
-To exercise normal startup outside a diagnostic window, set the worker flag
-`__ddrawRenderWorker` before boot. `ddrawRenderWorkerStats` reports delegated
+Normal startup selects the shared render worker when it has a usable GPU.
+Set the worker flag `__ddrawRenderWorker` to `false` before boot for the local
+control. `ddrawRenderWorkerStats` reports delegated
 draws, imported scenes, direct presents, backing retirements and errors.
 The same session takes eligible GPU fills, blits and texture copies from the
 ordinary DirectDraw handlers. A mid-scene Lock, GetDC, Blt or Flip waits for

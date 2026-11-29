@@ -5,6 +5,7 @@ if (!bundle) throw new Error("Set WGB to a DirectDraw bundle that presents 180 f
 
 try {
     const result = await harness().reload()
+        .call("setWorkerFlag", "__ddrawRenderWorker", false)
         .openWgb(bundle, { reload: false })
         .tickFrames(180, { park: true }).call("ddrawRenderPacketProbe").logs(35).pause().run();
     const sample = result.named.ddrawRenderPacketProbe as { inside: number[]; outside: number[];

@@ -50,6 +50,7 @@ const bundles = process.argv.length > 2 ? process.argv.slice(2) : library;
 try {
     for (const bundle of bundles) {
         const scenario = harness().reload()
+            .call("setWorkerFlag", "__ddrawRenderWorker", false)
             .call("setWorkerFlag", "__ddrawLedgerAuthority", true)
             .openWgb(`${root.replace(/[\\/]$/, "")}/${bundle}`, { reload: false });
         if (geometryFrames) {

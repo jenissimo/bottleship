@@ -1,7 +1,7 @@
 import { isValidAddress } from "../../core/memory/address-guard";
 import { Logger, LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
-import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
+import { acquireSplitRenderClient, getSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
 import { PacketScreen } from "../../render/split/packet-screen";
 import type { PublishedPresentRect } from "../../backends/webgpu/shared/present-geometry";
 import { decodeSurfaceFormatToRgba8, getSurfaceFormatLayout } from "../../backends/webgpu/shared/texture-formats";
@@ -34,8 +34,10 @@ let nextSlot = 1;
 const runtimeWorkers = new WeakMap<DDrawContext, Promise<void> | null>();
 
 export function startRuntimeDDrawWorker(ctx: DDrawContext): Promise<void> | undefined {
-    if ((globalThis as { __ddrawRenderWorker?: boolean }).__ddrawRenderWorker !== true ||
-        ddrawWorkerCaptures.has(ctx) || !ctx.executor) return undefined;
+    if ((globalThis as { __ddrawRenderWorker?: boolean }).__ddrawRenderWorker === false ||
+        typeof Worker !== "function" || typeof OffscreenCanvas !== "function" ||
+        ddrawWorkerCaptures.has(ctx) || !ctx.executor || !ctx.backend?.getDevice() ||
+        getSplitRenderClient()?.gpuLifecycle.isUsable() === false) return undefined;
     const existing = runtimeWorkers.get(ctx);
     if (existing !== undefined) return existing ?? undefined;
     const ready = DDrawWorkerCapture.start(ctx, true).then(async capture => {
@@ -114,8 +116,17 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     private screen: PacketScreen | null = null;
     private readonly sceneImages = new WeakMap<object, { ref: DDrawBackingRef; version: number }>();
 
+    private readonly unsubscribeGpu: () => void;
+
     private constructor(private readonly ctx: DDrawContext, private readonly client: SplitRenderClient,
-        readonly live: boolean) {}
+        readonly live: boolean) {
+        this.unsubscribeGpu = client.gpuLifecycle.subscribe({
+            onDeviceLost: () => {
+                if (ddrawWorkerCaptures.get(ctx) === this) resetDDrawWorkerCapture(ctx);
+                else this.error = "DirectDraw render worker lost its GPU device";
+            },
+        });
+    }
 
     private surface(state: DirectDrawSurfaceState): Source {
         // Aliased COM wrappers and Flip-chain slots can name the same GPU storage.
@@ -401,14 +412,15 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
             if (this.localTargets.has(surface.id)) return this.fallback(surface, "localScene");
             if (!target.gpuTexture || target.activeLeaseId !== undefined) return this.fallback(surface, "target");
             this.checkInitialAttachments(target, surface);
-            const { x, y, width, height } = draw.viewport;
-            const coversViewport = (rect: Rect) =>
-                rect.left <= x && rect.top <= y && rect.right >= x + width && rect.bottom >= y + height;
+            // Establish ownership for the whole attachment before the first dependent draw.
+            // Later viewports can expand without re-uploading stale local depth over worker writes.
+            const coversTarget = (rect: Rect) =>
+                rect.left <= 0 && rect.top <= 0 && rect.right >= target.width && rect.bottom >= target.height;
             if (draw.renderStates[D3DRENDERSTATE_STENCILENABLE] &&
-                !this.stencilClears.get(surface.id)?.some(coversViewport) &&
+                !this.stencilClears.get(surface.id)?.some(coversTarget) &&
                 !this.seedAttachment(target, surface, "stencil")) return this.fallback(surface, "stencil");
             const depthRegions = this.depthClears.get(surface.id) ?? [];
-            if (draw.renderStates[D3DRENDERSTATE_ZENABLE] && !depthRegions.some(coversViewport) &&
+            if (draw.renderStates[D3DRENDERSTATE_ZENABLE] && !depthRegions.some(coversTarget) &&
                 !this.seedAttachment(target, surface, "depth")) {
                 if (this.firstDepthFallbacks.length < 4 && !this.firstDepthFallbacks.some(row => row.backing === surface.id)) {
                     this.firstDepthFallbacks.push({ backing: surface.id, ptr: target.surfacePtr,
@@ -601,6 +613,7 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     async dispose(): Promise<void> {
         if (this.closed) return;
         this.closed = true;
+        this.unsubscribeGpu();
         this.detachObserver();
         this.screen?.destroy();
         this.commands = [];

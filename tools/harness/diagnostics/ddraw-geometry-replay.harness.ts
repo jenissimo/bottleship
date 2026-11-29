@@ -20,7 +20,8 @@ const offsets = [1, 4, 10];
 try {
     let reference: Replay | undefined;
     for (const copy of [false, false, true]) {
-        const result = await harness().reload().openWgb(bundle, { reload: false })
+        const result = await harness().reload().call("setWorkerFlag", "__ddrawRenderWorker", false)
+            .openWgb(bundle, { reload: false })
             .tickFrames(180, { park: true }).call("ddrawTransferCensus", "arm", copy)
             .replayFrames(recording, offsets, reference?.frames)
             .call("ddrawTransferCensus", "stop").pause().run();
