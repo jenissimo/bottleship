@@ -1,0 +1,509 @@
+diff --git a/crates/wwt/src/abi.rs b/crates/wwt/src/abi.rs
+index 4330918..f1207f7 100644
+--- a/crates/wwt/src/abi.rs
++++ b/crates/wwt/src/abi.rs
+@@ -64,7 +64,9 @@ pub mod cpu {
+     pub const CALL_DEPTH: u32 = 376;
+     /// Scratch space for the host and kernel.
+     pub const SCRATCH: u32 = 384;
+-    pub const SIZE: u32 = 512;
++    pub const FPU_I64: u32 = 512;
++    pub const FPU_I64_VALID: u32 = 576;
++    pub const SIZE: u32 = 640;
+ 
+     pub const fn gpr(i: u32) -> u32 {
+         GPR + i * 4
+@@ -354,6 +356,8 @@ pub fn abi_json() -> String {
+         ("CODE_WRITABLE", CODE_WRITABLE),
+         ("CALL_DEPTH", CALL_DEPTH),
+         ("SCRATCH", SCRATCH),
++        ("FPU_I64", FPU_I64),
++        ("FPU_I64_VALID", FPU_I64_VALID),
+         ("SIZE", SIZE),
+     ]
+     .into_iter()
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index f52cee7..dba319d 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2644,6 +2644,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.emit(vec_instr(op));
+                 }
+             }
++            Op::StoreIf { cond, addr, val, mem } => {
++                let local_facts = self.facts_local.len();
++                let tree_facts = self.facts_tree.len();
++                self.get(*cond);
++                self.emit(W::If(BlockType::Empty));
++                self.inst_value(&Inst {
++                    dst: None,
++                    op: Op::Store { addr: *addr, val: *val, mem: *mem },
++                    eip: inst.eip,
++                }, dirty, false);
++                self.emit(W::End);
++                self.facts_local.truncate(local_facts);
++                self.facts_tree.truncate(tree_facts);
++            }
+             Op::FaultIf { cond, code, info } => {
+                 self.get(*cond);
+                 self.emit(W::If(BlockType::Empty));
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index cb839a0..26f0f05 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -730,6 +730,12 @@ pub enum Op {
+         val: V,
+         mem: Mem,
+     },
++    StoreIf {
++        cond: V,
++        addr: V,
++        val: V,
++        mem: Mem,
++    },
+     /// Atomic read-modify-write; produces the old value.
+     AtomicRmw {
+         op: RmwOp,
+@@ -795,6 +801,7 @@ impl Op {
+             Op::Select { cond, t, f } => vec![*cond, *t, *f],
+             Op::Load { addr, .. } => vec![*addr],
+             Op::Store { addr, val, .. } => vec![*addr, *val],
++            Op::StoreIf { cond, addr, val, .. } => vec![*cond, *addr, *val],
+             Op::AtomicRmw { addr, val, .. } => vec![*addr, *val],
+             Op::AtomicCmpxchg {
+                 addr,
+@@ -820,6 +827,7 @@ impl Op {
+             Op::Select { cond, t, f } => vec![cond, t, f],
+             Op::Load { addr, .. } => vec![addr],
+             Op::Store { addr, val, .. } => vec![addr, val],
++            Op::StoreIf { cond, addr, val, .. } => vec![cond, addr, val],
+             Op::AtomicRmw { addr, val, .. } => vec![addr, val],
+             Op::AtomicCmpxchg {
+                 addr,
+@@ -841,6 +849,7 @@ impl Op {
+     pub fn has_side_effects(&self) -> bool {
+         match self {
+             Op::Store { .. }
++            | Op::StoreIf { .. }
+             | Op::AtomicRmw { .. }
+             | Op::AtomicCmpxchg { .. }
+             | Op::MemCopy { .. }
+@@ -859,6 +868,7 @@ impl Op {
+             Op::FaultIf { .. } => true,
+             Op::Load { mem, .. }
+             | Op::Store { mem, .. }
++            | Op::StoreIf { mem, .. }
+             | Op::AtomicRmw { mem, .. }
+             | Op::AtomicCmpxchg { mem, .. } => mem.space == Space::Guest,
+             Op::MemCopy { .. } | Op::MemFill { .. } => true,
+@@ -1355,6 +1365,9 @@ impl fmt::Display for Op {
+                 }
+                 write!(f, ")")
+             }
++            Op::StoreIf { cond, addr, val, mem } => write!(
++                f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
++            ),
+             Op::FaultIf { cond, code, info } => {
+                 write!(
+                     f,
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 7871a27..bd84d79 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -149,8 +149,6 @@ struct Lifter<'a> {
+     /// For each GPR, the address vreg it was last loaded from in the current
+     /// x86 block (used to lower jump tables reached through a register).
+     loaded_from: [Option<V>; 16],
+-    /// Integer values carried through a straight-line x87 copy in this block.
+-    fpu_int64: [Option<V>; 8],
+     unsupported: Vec<(u64, String)>,
+     extra_entries: Vec<u64>,
+ }
+@@ -273,7 +271,6 @@ pub fn lift_function(
+         eip: entry,
+         next: entry,
+         loaded_from: [None; 16],
+-        fpu_int64: [None; 8],
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
+@@ -1137,7 +1134,6 @@ impl<'a> Lifter<'a> {
+     fn lift_block(&mut self, start: u64) {
+         self.cur = self.blocks[&start];
+         self.loaded_from = [None; 16];
+-        self.fpu_int64 = [None; 8];
+         let (insts, fall) = self.disc.block(start);
+         if insts.is_empty() {
+             self.eip = start;
+@@ -1150,9 +1146,6 @@ impl<'a> Lifter<'a> {
+         for i in &insts {
+             self.eip = i.ip();
+             self.next = i.next_ip();
+-            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fbld | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp | Mnemonic::Fbstp) {
+-                self.fpu_int64 = [None; 8];
+-            }
+             if !self.lift_inst(i) {
+                 // The instruction ended the block (control flow or fault).
+                 return;
+@@ -3406,6 +3399,18 @@ impl<'a> Lifter<'a> {
+         true
+     }
+ 
++    fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
++        let mut addr = self.read_reg(reg);
++        if self.x64() {
++            addr = self.zext64(addr);
++        }
++        match segment {
++            Register::FS => self.aop(BinOp::I32Add, addr, FS_BASE),
++            Register::GS => self.aop(BinOp::I32Add, addr, GS_BASE),
++            _ => addr,
++        }
++    }
++
+     /// One iteration of a string instruction, updating esi/edi by ±size.
+     /// `a32`: 32-bit addressing in 64-bit code (esi/edi, zero-extended).
+     fn string_iter(&mut self, m: Mnemonic, size: u32, src_seg: Register, a32: bool) {
+@@ -3427,19 +3432,8 @@ impl<'a> Lifter<'a> {
+             }
+         };
+         let src_addr = |l: &mut Self| -> V {
+-            match src_seg {
+-                Register::FS if a32 => {
+-                    let s = ptr(l, ESI);
+-                    l.aop(BinOp::I32Add, s, FS_BASE)
+-                }
+-                Register::GS if a32 => {
+-                    let s = ptr(l, ESI);
+-                    l.aop(BinOp::I32Add, s, GS_BASE)
+-                }
+-                Register::FS => l.aop(BinOp::I32Add, ESI, FS_BASE),
+-                Register::GS => l.aop(BinOp::I32Add, ESI, GS_BASE),
+-                _ => ptr(l, ESI),
+-            }
++            let reg = if l.x64() && !a32 { Register::RSI } else { Register::ESI };
++            l.implicit_addr(reg, src_seg)
+         };
+         // esi/edi += step (a 32-bit register write with 0x67).
+         let advance = |l: &mut Self, r: V| {
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index 1eb3437..77b7e84 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -74,6 +74,7 @@ impl<'a> Lifter<'a> {
+             val: v,
+             mem: Mem::native(8, cpu::FPU_ST),
+         });
++        self.set_i64_valid(i, false);
+     }
+ 
+     fn tag_update(&mut self, set: bool) {
+@@ -89,20 +90,70 @@ impl<'a> Lifter<'a> {
+         self.store_native(n, 1, cpu::FPU_TAG);
+     }
+ 
++    fn phys_bit(&mut self, i: u32) -> V {
++        let t = if i == 0 {
++            self.copy(FPU_TOP)
++        } else {
++            let a = self.bini(BinOp::I32Add, FPU_TOP, i);
++            self.bini(BinOp::I32And, a, 7)
++        };
++        let one = self.c32(1);
++        self.bin(BinOp::I32Shl, one, t)
++    }
++
++    fn i64_shadow(&mut self, i: u32) -> V {
++        let a = self.st_addr(i);
++        self.emit(Ty::I64, Op::Load { addr: a, mem: Mem::native(8, cpu::FPU_I64) })
++    }
++
++    fn set_i64_shadow(&mut self, i: u32, v: V) {
++        let a = self.st_addr(i);
++        self.effect(Op::Store { addr: a, val: v, mem: Mem::native(8, cpu::FPU_I64) });
++    }
++
++    fn i64_valid_mask(&mut self) -> V {
++        self.load_native(Ty::I32, 1, cpu::FPU_I64_VALID)
++    }
++
++    fn set_i64_valid(&mut self, i: u32, set: bool) {
++        let valid = self.c32(u32::from(set));
++        self.update_i64_valid(i, valid);
++    }
++
++    fn update_i64_valid(&mut self, i: u32, valid: V) {
++        let bit = self.phys_bit(i);
++        let mask = self.i64_valid_mask();
++        let inv = self.bini(BinOp::I32Xor, bit, 0xff);
++        let cleared = self.bin(BinOp::I32And, mask, inv);
++        let set = self.bin(BinOp::I32Or, mask, bit);
++        let next = self.select(valid, set, cleared);
++        self.store_native(next, 1, cpu::FPU_I64_VALID);
++    }
++
++    fn read_i64_slot(&mut self, i: u32) -> (V, V) {
++        let exact = self.i64_shadow(i);
++        let mask = self.i64_valid_mask();
++        let bit = self.phys_bit(i);
++        let valid = self.bin(BinOp::I32And, mask, bit);
++        (exact, valid)
++    }
++
++    fn write_i64_slot(&mut self, i: u32, exact: V, valid: V) {
++        self.set_i64_shadow(i, exact);
++        self.update_i64_valid(i, valid);
++    }
++
+     fn fpush(&mut self, v: V) {
+         let t = self.bini(BinOp::I32Sub, FPU_TOP, 1);
+         let t = self.bini(BinOp::I32And, t, 7);
+         self.emit_to(FPU_TOP, Op::Copy(t));
+         self.set_st(0, v);
+         self.tag_update(true);
+-        self.fpu_int64.rotate_right(1);
+-        self.fpu_int64[0] = None;
+     }
+ 
+     fn fpop(&mut self) {
+         self.tag_update(false);
+-        self.fpu_int64.rotate_left(1);
+-        self.fpu_int64[7] = None;
++        self.set_i64_valid(0, false);
+         let t = self.bini(BinOp::I32Add, FPU_TOP, 1);
+         let t = self.bini(BinOp::I32And, t, 7);
+         self.emit_to(FPU_TOP, Op::Copy(t));
+@@ -253,10 +304,6 @@ impl<'a> Lifter<'a> {
+             MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
+                 let size = i.memory_size().size() as u32;
+                 if size == 8 {
+-                    if let Some(exact) = self.fpu_int64[0] {
+-                        self.effect(Op::Store { addr: a, val: exact, mem: mem(self, 8) });
+-                        return true;
+-                    }
+                 }
+                 let r = if i.mnemonic() == Mnemonic::Fisttp {
+                     self.un(UnOp::F64Trunc, v)
+@@ -284,6 +331,15 @@ impl<'a> Lifter<'a> {
+                     let x = self.un(UnOp::I64TruncSatF64S, r);
+                     let ind = self.c64(1u64 << 63);
+                     let x = self.select(ok, x, ind);
++                    let shadow = self.i64_shadow(0);
++                    let mask = self.i64_valid_mask();
++                    let bit = self.phys_bit(0);
++                    let valid = self.bin(BinOp::I32And, mask, bit);
++                    let valid = self.bini(BinOp::I32Ne, valid, 0);
++                    let back = self.un(UnOp::F64ConvertI64S, shadow);
++                    let same = self.fbin(BinOp::F64Eq, back, v);
++                    let use_shadow = self.bin(BinOp::I32And, valid, same);
++                    let x = self.select(use_shadow, shadow, x);
+                     let mm = mem(self, 8);
+                     self.effect(Op::Store {
+                         addr: a,
+@@ -348,6 +404,7 @@ impl<'a> Lifter<'a> {
+                 self.emit_to(FPU_TOP, Op::Const(0));
+                 let z = self.c32(0);
+                 self.store_native(z, 1, cpu::FPU_TAG);
++                self.store_native(z, 1, cpu::FPU_I64_VALID);
+             }
+             M::Fnclex => {
+                 let k = self.bini(BinOp::I32And, FPU_SW, 0x7f00);
+@@ -379,7 +436,13 @@ impl<'a> Lifter<'a> {
+                     Some(v) => v,
+                     None => bail!(),
+                 };
+-                self.fpush(v);
++                if i.op_kind(i.op_count() - 1) == OpKind::Register {
++                    let (exact, valid) = self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
++                    self.fpush(v);
++                    self.write_i64_slot(0, exact, valid);
++                } else {
++                    self.fpush(v);
++                }
+             }
+             M::Fild => {
+                 if i.memory_size() == MemorySize::Int64 {
+@@ -387,9 +450,8 @@ impl<'a> Lifter<'a> {
+                     let exact = self.emit(Ty::I64, Op::Load { addr, mem: self.mem(8, space) });
+                     let v = self.un(UnOp::F64ConvertI64S, exact);
+                     self.fpush(v);
+-                    // x87 loads a signed qword exactly. Retain its bits for an
+-                    // integer store reached before any intervening computation.
+-                    self.fpu_int64[0] = Some(exact);
++                    self.set_i64_shadow(0, exact);
++                    self.set_i64_valid(0, true);
+                 } else {
+                     let v = match self.fload_mem(i) {
+                         Some(v) => v,
+@@ -447,9 +509,28 @@ impl<'a> Lifter<'a> {
+                 };
+                 let a = self.st(0);
+                 let b = self.st(j);
++                let xa = self.i64_shadow(0);
++                let xb = self.i64_shadow(j);
++                let mask = self.i64_valid_mask();
++                let ba = self.phys_bit(0);
++                let bb = self.phys_bit(j);
++                let both = self.bin(BinOp::I32Or, ba, bb);
++                let va = self.bin(BinOp::I32And, mask, ba);
++                let va = self.bini(BinOp::I32Ne, va, 0);
++                let vb = self.bin(BinOp::I32And, mask, bb);
++                let vb = self.bini(BinOp::I32Ne, vb, 0);
++                let zero = self.c32(0);
++                let na = self.select(vb, ba, zero);
++                let nb = self.select(va, bb, zero);
++                let keep = self.bini(BinOp::I32Xor, both, 0xff);
++                let rest = self.bin(BinOp::I32And, mask, keep);
++                let rest = self.bin(BinOp::I32Or, rest, na);
++                let rest = self.bin(BinOp::I32Or, rest, nb);
+                 self.set_st(0, b);
+                 self.set_st(j, a);
+-                self.fpu_int64.swap(0, j as usize);
++                self.set_i64_shadow(0, xb);
++                self.set_i64_shadow(j, xa);
++                self.store_native(rest, 1, cpu::FPU_I64_VALID);
+                 // Both registers become valid (exchanging with an empty
+                 // register would raise a stack fault).
+                 let z = self.c32(0);
+@@ -594,7 +675,12 @@ impl<'a> Lifter<'a> {
+                 let a = self.st(0);
+                 let b = self.st(sti(i.op1_register()));
+                 let v = self.select(c, b, a);
++                let (dst_exact, dst_valid) = self.read_i64_slot(0);
++                let (src_exact, src_valid) = self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
++                let exact = self.select(c, src_exact, dst_exact);
++                let valid = self.select(c, src_valid, dst_valid);
+                 self.set_st(0, v);
++                self.write_i64_slot(0, exact, valid);
+             }
+             M::Fxam => {
+                 let v = self.st(0);
+@@ -629,6 +715,7 @@ impl<'a> Lifter<'a> {
+             }
+             M::Ffree | M::Ffreep => {
+                 let j = sti(i.op0_register());
++                self.set_i64_valid(j, false);
+                 let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
+                 let t = self.bini(BinOp::I32Add, FPU_TOP, j);
+                 let t = self.bini(BinOp::I32And, t, 7);
+@@ -784,15 +871,19 @@ impl<'a> Lifter<'a> {
+                 let v = self.bcd_value(lo, hi);
+                 let f = self.un(UnOp::F64ConvertI64S, v);
+                 self.fpush(f);
+-                // Every 18-digit value is exact in 80 bits.
+-                self.fpu_int64[0] = Some(v);
++                self.set_i64_shadow(0, v);
++                self.set_i64_valid(0, true);
+             }
+             M::Fbstp => {
+                 let v = self.st(0);
+-                let parts = match self.fpu_int64[0] {
+-                    Some(x) => self.bcd_parts_exact(x),
+-                    None => self.bcd_parts(v),
+-                };
++                let (exact, valid) = self.read_i64_slot(0);
++                let (float_ok, float_neg, float_mag) = self.bcd_parts(v);
++                let (exact_ok, exact_neg, exact_mag) = self.bcd_parts_exact(exact);
++                let parts = (
++                    self.select(valid, exact_ok, float_ok),
++                    self.select(valid, exact_neg, float_neg),
++                    self.select(valid, exact_mag, float_mag),
++                );
+                 self.store_bcd(i, parts);
+                 self.fpop();
+             }
+@@ -929,6 +1020,7 @@ impl<'a> Lifter<'a> {
+                 self.emit_to(FPU_TOP, Op::Const(0));
+                 let z = self.c32(0);
+                 self.store_native(z, 1, cpu::FPU_TAG);
++                self.store_native(z, 1, cpu::FPU_I64_VALID);
+             }
+         } else {
+             let cw = self.load(a, 2, sp);
+@@ -951,6 +1043,9 @@ impl<'a> Lifter<'a> {
+                 tag = self.bin(BinOp::I32Or, tag, s);
+             }
+             self.store_native(tag, 1, cpu::FPU_TAG);
++            let valid = self.i64_valid_mask();
++            let valid = self.bin(BinOp::I32And, valid, tag);
++            self.store_native(valid, 1, cpu::FPU_I64_VALID);
+             if i.mnemonic() == M::Frstor {
+                 for r in 0..8u32 {
+                     let p = at(self, 28 + r * 10);
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index eb67d86..1e932be 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -110,6 +110,8 @@ impl<'a> Lifter<'a> {
+         self.emit_to(FPU_TOP, Op::Const(0));
+         let t = self.c32(0xff);
+         self.store_native(t, 1, cpu::FPU_TAG);
++        let empty = self.c32(0);
++        self.store_native(empty, 1, cpu::FPU_I64_VALID);
+     }
+ 
+     /// Operand `n` as a vector (MMX values in lane 0). Memory operands are
+@@ -1040,6 +1042,7 @@ impl<'a> Lifter<'a> {
+             M::Emms => {
+                 let z = self.c32(0);
+                 self.store_native(z, 1, cpu::FPU_TAG);
++                self.store_native(z, 1, cpu::FPU_I64_VALID);
+             }
+             M::Ldmxcsr => {
+                 let (a, sp) = self.ea(i);
+@@ -1053,32 +1056,36 @@ impl<'a> Lifter<'a> {
+             }
+             M::Fxsave | M::Fxsave64 => self.lift_fxsave(i, true),
+             M::Fxrstor | M::Fxrstor64 => self.lift_fxsave(i, false),
+-            M::Maskmovq | M::Maskmovdqu if !self.x64() => {
+-                // Stores the bytes of the first register whose mask byte (in
+-                // the second) has its top bit set, at ds:[edi].
+-                let regs: Vec<u32> =
+-                    (0..i.op_count()).filter(|&n| i.op_kind(n) == OpKind::Register).collect();
++            M::Maskmovq | M::Maskmovdqu => {
++                let size = if m == M::Maskmovdqu { 16 } else { 8 };
++                let regs: Vec<u32> = (0..i.op_count())
++                    .filter(|&n| i.op_kind(n) == OpKind::Register)
++                    .collect();
++                if regs.len() != 2 {
++                    bail!("masked store form");
++                }
+                 let data = src!(regs[0]);
+                 let mask = src!(regs[1]);
+-                let n = if m == M::Maskmovq { 8 } else { 16 };
+-                let mut a = self.copy(EDI);
+-                let seg = i.memory_segment();
+-                if seg == Register::FS || seg == Register::GS {
+-                    let base = if seg == Register::FS { FS_BASE } else { GS_BASE };
+-                    a = self.bin(BinOp::I32Add, a, base);
++                let sign_bit = self.c32(0x80);
++                let index = match i.op_kind(0) {
++                    OpKind::MemorySegDI => Register::DI,
++                    OpKind::MemorySegEDI => Register::EDI,
++                    OpKind::MemorySegRDI => Register::RDI,
++                    _ => bail!("masked store address"),
++                };
++                let base = self.implicit_addr(index, i.memory_segment());
++                for lane in 0..size {
++                    let selector = self.vop(VecOp::Extract(Lane::I8, lane), &[mask]);
++                    let cond = self.emit(Ty::I32, Op::Bin(BinOp::I32And, selector, sign_bit));
++                    let val = self.vop(VecOp::Extract(Lane::I8, lane), &[data]);
++                    let addr = self.addr_add(base, lane as u32);
++                    let mem = self.mem(1, Space::Guest);
++                    self.effect(Op::StoreIf { cond, addr, val, mem });
+                 }
+-                let mem = self.mem(n, Space::Guest);
+-                let old = self.emit(Ty::V128, Op::Load { addr: a, mem });
+-                let z = self.vzero();
+-                let sel = self.vbin(VBin::I8x16GtS, z, mask);
+-                let v = self.vblend(sel, data, old);
+-                let val = if n == 8 { self.vop(VecOp::Extract(Lane::I64, 0), &[v]) } else { v };
+-                self.effect(Op::Store { addr: a, val, mem });
+                 if Self::uses_mmx(i) {
+                     self.mmx_touch();
+                 }
+             }
+-            M::Maskmovq | M::Maskmovdqu => bail!("masked stores"),
+             _ => bail!("SIMD instruction not supported"),
+         }
+         let _ = (fault::UNSUPPORTED, MemorySize::Unknown);

@@ -238,7 +238,7 @@ cases.push({
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
     cases.push({
         name: `fbld/fbstp ${v}`, body: [...FNINIT, 0xdf, 0x26, 0xdf, 0x37], input: bcd(v), output: 10,
-        expect: e => e === "protected" ? storeDouble(Number(v)) : storeExact(v),
+        expect: () => storeExact(v),
     });
 }
 cases.push({
@@ -250,7 +250,7 @@ cases.push({
 for (const v of [123456789012345678n, -1n, 0n, TEN18, -(TEN18 - 1n), -(2n ** 63n)]) {
     cases.push({
         name: `fild/fbstp ${v}`, body: [...FNINIT, 0xdf, 0x2e, 0xdf, 0x37], input: i64(v), output: 10,
-        expect: e => e === "protected" ? storeDouble(Number(v)) : storeExact(v),
+        expect: () => storeExact(v),
     });
 }
 

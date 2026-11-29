@@ -12,7 +12,7 @@ REVISION = "5c845c1b45659cfb5ed00a0da5d3870025c022f3"
 SHA256 = "80f1cf88b45436c0fa3765f1d2955f6faf000f971bf833c350273bd5b16b9408"
 ROOT = Path(__file__).resolve().parent
 # Applied in order to the extracted crates.
-PATCHES = ["bottleship.patch", "x86-coverage.patch"]
+PATCHES = ["bottleship.patch", "x86-coverage.patch", "protected-exact-copies-masked-stores.patch"]
 
 
 def main():
