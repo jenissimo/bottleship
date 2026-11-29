@@ -83,13 +83,19 @@ version. When a texture returns to the pool, the worker retires its backing
 before a later allocation can reuse the local handle.
 
 Set `DDRAW_CENSUS_WORKER_PRESENT=1` to require direct fullscreen scanout from
-the worker. The emulator worker still composites the video plane and GDI.
-Normal startup selects the shared render worker when it has a usable GPU.
-Set the worker flag `__ddrawRenderWorker` to `false` before boot for the local
-control. `ddrawRenderWorkerStats` reports delegated
+the worker (the `__ddrawWorkerScanout` flag; by default the front presents the
+imported image itself). The emulator worker still composites the video plane and GDI.
+Set the worker flag `__ddrawRenderWorker` to `true` before boot to use the shared
+render worker; normal startup renders locally. EndScene still imports every
+delegated target into the front before the guest continues, which costs more than
+local rendering until that import is deferred to the accesses that need the
+pixels. `ddrawRenderWorkerStats` reports delegated
 draws, imported scenes, direct presents, backing retirements and errors.
-The same session takes eligible GPU fills, blits and texture copies from the
-ordinary DirectDraw handlers. A mid-scene Lock, GetDC, Blt or Flip waits for
+GPU fills, blits and texture copies stay on the front; the session marks its
+copy of the destination stale and reseeds it when a delegated draw next needs
+it. A target the worker took for a scene stays there until EndScene; depth and
+stencil must be able to follow before the first delegated draw commits it.
+A mid-scene Lock, GetDC, Blt or Flip waits for
 outstanding writes to the surface it accesses. A nonblocking Lock preserves
 the DDERR_WASSTILLDRAWING result while those pixels are pending.
 

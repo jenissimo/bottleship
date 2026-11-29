@@ -34,7 +34,9 @@ let nextSlot = 1;
 const runtimeWorkers = new WeakMap<DDrawContext, Promise<void> | null>();
 
 export function startRuntimeDDrawWorker(ctx: DDrawContext): Promise<void> | undefined {
-    if ((globalThis as { __ddrawRenderWorker?: boolean }).__ddrawRenderWorker === false ||
+    // Opt-in: every EndScene still imports the worker's targets before the guest continues, which
+    // costs more than local rendering until the front can defer that import.
+    if ((globalThis as { __ddrawRenderWorker?: boolean }).__ddrawRenderWorker !== true ||
         typeof Worker !== "function" || typeof OffscreenCanvas !== "function" ||
         ddrawWorkerCaptures.has(ctx) || !ctx.executor || !ctx.backend?.getDevice() ||
         getSplitRenderClient()?.gpuLifecycle.isUsable() === false) return undefined;
