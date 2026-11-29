@@ -269,3 +269,38 @@ test("original D3D9 arena copies WWT guest vertices into a programmable draw", (
     expect(d3d9WasmArena.getCommandTypes()[commandCount - 1]).toBe(7);
     expect(record(0, 3, guestSize - 32, 16, 48, 0)).toBe(-1n);
 });
+
+test("clock reads republish the guest clock as real time passes, not on the ticker cell", async () => {
+    let refreshes = 0;
+    let next = 0x50000;
+    const machine = {
+        memory, guestLimit: guestSize, storeMap,
+        abi: { cpu: { GPR: 32, RETIRED_INSNS: 128, SIZE: 512 } },
+        // A browser worker steps this cell every 3-5 ms; a polling guest must not wait on it.
+        wallClock: { now: () => 7 },
+        refreshWallTimers: () => { refreshes++; },
+        nativeAlloc(size: number, align: number) {
+            const address = Math.ceil(next / align) * align;
+            next = address + size;
+            return address;
+        },
+    } as unknown as WwtMachine;
+    const timed = await installWwtHypercall(machine, guestSize, cpuStateBase, {
+        hypercall: await hypercall.arrayBuffer(), d3d9Arena: await d3d9Arena.arrayBuffer(),
+    });
+    const offset = 0x100 + 11;
+    bytes[timed.pageAddress + offset] = 3;
+    set32(timed.pageAddress + 8, 1);
+    cpu.reg32[4] = stack;
+    // A polling guest costs at most one publish per republish interval, not one per read.
+    const begin = performance.now();
+    for (let i = 0; i < 1000; i++) timed.dispatch(11);
+    const elapsed = performance.now() - begin;
+    expect(refreshes).toBeGreaterThanOrEqual(1);
+    expect(refreshes).toBeLessThanOrEqual(Math.ceil(elapsed / 0.05) + 1);
+    const before = refreshes;
+    const until = performance.now() + 0.2;
+    while (performance.now() < until) { /* real time passes, the ticker cell does not */ }
+    timed.dispatch(11);
+    expect(refreshes).toBe(before + 1);
+});
