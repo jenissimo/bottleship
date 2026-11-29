@@ -39,6 +39,7 @@ import { computeFvfStride } from "../../../backends/webgpu/ddraw/compute/vertex-
 import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-profiler";
 import * as frameCapture from "../frame-capture";
 import { ddrawTransferSamples, sampleDDrawGeometry } from "./transfer-census";
+import { ddrawWorkerCaptures } from "../worker-capture";
 import { MAX_FFP_SAMPLED_STAGES } from "../../../backends/webgpu/ddraw/ffp-stages";
 
 // Reusable per-draw stage-texture array (index = stage; stage 0 rides its own param).
@@ -637,6 +638,17 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 texMatrices,
                 devObj?.getFFPLightingState() ?? undefined
             );
+        }
+
+        const workerCapture = geometry && ddrawWorkerCaptures.get(context);
+        if (geometry && workerCapture) {
+            const lighting = devObj?.getFFPLightingState();
+            workerCapture.draw(rtState, [texStateObj, ...stageTexturesScratch.slice(1)], mem, {
+                primitive: type, fvf: vtype, indexCount: isIndexed ? iCount : 0, geometry,
+                viewport: { ...viewportScratch }, renderStates: renderStates.slice(), textureStates: texStates.slice(),
+                mvp: mvpMatrix?.slice(), texMatrices: texMatrices?.map(matrix => matrix?.slice() ?? null),
+                lighting: lighting ? structuredClone(lighting) : undefined,
+            });
         }
 
         // 'tail' = post-draw bookkeeping in this handler (VTX-DIAG ran in 'resolve'; this

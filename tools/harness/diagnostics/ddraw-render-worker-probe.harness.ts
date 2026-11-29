@@ -1,0 +1,23 @@
+import { closeHarnessConnection, harness } from "../../harness";
+
+const bundle = process.env.WGB;
+if (!bundle) throw new Error("Set WGB to a DirectDraw bundle that presents 180 frames");
+
+try {
+    const result = await harness().reload()
+        .openWgb(bundle, { reload: false })
+        .tickFrames(180, { park: true }).call("ddrawRenderPacketProbe").logs(35).pause().run();
+    const sample = result.named.ddrawRenderPacketProbe as { inside: number[]; outside: number[];
+        metrics: { drawReq: number; drawIndexedReq: number; skipBadRange: number; skipNoRT: number };
+        rejectedReleasedBacking: boolean } | undefined;
+    console.log(JSON.stringify({ sample, error: result.error }));
+    if (!result.ok || !sample || sample.inside.join() !== "255,0,0,255" ||
+        sample.outside.join() !== "0,0,255,255" || !sample.rejectedReleasedBacking ||
+        sample.metrics.drawReq !== 1 || sample.metrics.drawIndexedReq !== 1 ||
+        sample.metrics.skipBadRange || sample.metrics.skipNoRT) {
+        console.log(JSON.stringify(result.named.logs));
+        throw new Error("DirectDraw packet probe failed");
+    }
+} finally {
+    closeHarnessConnection();
+}

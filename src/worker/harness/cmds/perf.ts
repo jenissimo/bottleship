@@ -20,6 +20,7 @@ import { profiler } from "../../core/profiler";
 import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
 import type { DDrawContext } from "../../modules/ddraw/context";
 import { ddrawTransferSamples, startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
+import { DDrawWorkerCapture, ddrawWorkerCaptures } from "../../modules/ddraw/worker-capture";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
 import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
@@ -1111,18 +1112,40 @@ export function registerPerfCommands(svc: HarnessService): void {
         guestPresentSerial: sys().services.render.getGuestPresentSerial(),
     }));
 
+    /** Exercise worker-owned DirectDraw storage without changing the guest device. */
+    svc.register("ddrawRenderPacketProbe", async () => {
+        const process = proc();
+        if (!process) throw new HarnessError("Load a guest before the DirectDraw packet probe", HarnessErrorCode.NO_PROCESS);
+        const { probeDDrawRenderPacket } = await import("../../modules/ddraw/render-packet-probe");
+        return probeDDrawRenderPacket(process);
+    });
+
     /** Measure DDraw's contiguous geometry spans over a guest-present window. */
-    svc.register("ddrawTransferCensus", (args) => {
+    svc.register("ddrawTransferCensus", async (args) => {
         const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
         if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
-        const present = sys().services.render.getGuestPresentSerial();
+        let present = sys().services.render.getGuestPresentSerial();
         const action = args[0];
-        if (action === "arm") ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true));
+        let worker: Awaited<ReturnType<DDrawWorkerCapture["finish"]>> | undefined;
+        if (action === "arm") {
+            if (ddrawWorkerCaptures.has(context)) throw new HarnessError("Stop the active worker capture first", HarnessErrorCode.BAD_ARGS);
+            const capture = args[2] === true ? await DDrawWorkerCapture.start(context) : undefined;
+            if (capture) {
+                ddrawWorkerCaptures.set(context, capture);
+                present = sys().services.render.getGuestPresentSerial();
+            }
+            ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true || !!capture));
+        }
         const sample = ddrawTransferSamples.get(context);
         if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
-        if (action === "stop") ddrawTransferSamples.delete(context);
+        if (action === "stop") {
+            ddrawTransferSamples.delete(context);
+            const capture = ddrawWorkerCaptures.get(context);
+            ddrawWorkerCaptures.delete(context);
+            if (capture) worker = await capture.finish(args[1] === true);
+        }
         const { startPresent, ...geometry } = sample;
-        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent };
+        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent, worker };
     });
 
     /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made

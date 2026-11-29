@@ -261,6 +261,15 @@ async function answer(msg: RenderRequest): Promise<void> {
     let value: unknown = null;
     try {
         switch (msg.kind) {
+            case "packet": {
+                if (!renderBackend || !presentCanvas) throw new Error("packet before render worker initialization");
+                const { replayRenderPacket } = await import("./render-packets");
+                const reply = await replayRenderPacket(renderBackend, presentCanvas, msg);
+                const gpuErrors = pendingGpuErrors.size ? [...pendingGpuErrors.values()] : undefined;
+                pendingGpuErrors.clear();
+                (self as unknown as Worker).postMessage({ type: "reply", id: msg.id, value: reply.value, gpuErrors }, reply.transfer);
+                return;
+            }
             case "stats":
                 value = {
                     replay: replayer?.takeStats(msg.reset === true) ?? null,
@@ -338,8 +347,9 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
             case "flags": applyFlags(msg.flags); break;
             case "target": {
                 if (!presentCanvas) throw new Error("render worker: target before init");
-                presentCanvas.width = Math.max(1, msg.width | 0);
-                presentCanvas.height = Math.max(1, msg.height | 0);
+                const width = Math.max(1, msg.width | 0), height = Math.max(1, msg.height | 0);
+                if (presentCanvas.width !== width) presentCanvas.width = width;
+                if (presentCanvas.height !== height) presentCanvas.height = height;
                 const { EmulatorConfig } = await import("../../core/emulator-config-manager");
                 EmulatorConfig.getInstance().quality = msg.quality as never;
                 break;

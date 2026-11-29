@@ -2,6 +2,7 @@
  * Exercise reads of pending GL and Glide work inside live game contexts.
  * Set OpenGL and Glide bundle paths via OPENGL_WGB and GLIDE_WGB. Run against one
  * dedicated harness tab. The selected games must reach GL and Glide by frame 180.
+ * Set LEGACY_RENDER_WORKER=1 to require frames and readbacks from the shared worker.
  */
 import { closeHarnessConnection, harness } from "../../harness";
 
@@ -18,10 +19,13 @@ const glProbe = `
     };
     try {
         const before = gl.getFrameSnapshot().presents;
+        const executor = gl.getContext().executor;
+        const transportBefore = executor.getTransportStats?.();
         invoke("glDisable", [0x0c11]);
         const first = await sample(0, 0x3f800000, 0);
         const second = await sample(0, 0, 0x3f800000);
-        return { first, second, before, after: gl.getFrameSnapshot().presents, ok: true };
+        return { first, second, before, after: gl.getFrameSnapshot().presents, ok: true,
+            transportBefore, transportAfter: executor.getTransportStats?.() };
     } finally {
         process.memory.free(ptr);
     }
@@ -36,6 +40,8 @@ const glideProbe = `
     const bytes = (addr, size) => process.getCurrentMemory().slice(addr, addr + size);
     try {
         const before = glide.getFrameSnapshot().presents;
+        const executor = glide.context.executor;
+        const transportBefore = executor.getTransportStats?.();
         invoke("_grBufferClear@12", [0xffffffff, 0xff, 0xffff]);
         // Lock the backbuffer for read in RGB565 format.
         const lock = resume(await invoke("_grLfbLock@24", [0, 1, 0, 0, 0, ptr]));
@@ -47,19 +53,23 @@ const glideProbe = `
         const region = resume(await invoke("_grLfbReadRegion@28", [1, 0, 0, 1, 1, 4, ptr + 32]));
         const second = Array.from(bytes(ptr + 32, 2));
         return { first, second, before, after: glide.getFrameSnapshot().presents,
-            ok: unlock === 1 && region === 1, unlock, region };
+            ok: unlock === 1 && region === 1, unlock, region,
+            transportBefore, transportAfter: executor.getTransportStats?.(), metrics: executor.getMetrics() };
     } finally {
         process.memory.free(ptr);
     }
 `;
 
-type Sample = { first: number[]; second: number[]; before: number; after: number; ok: boolean };
+type Transport = { frames: number; reads: number };
+type Sample = { first: number[]; second: number[]; before: number; after: number; ok: boolean;
+    transportBefore?: Transport; transportAfter?: Transport };
 type Counters = Record<string, number>;
 
+const remote = process.env.LEGACY_RENDER_WORKER === "1";
 const cases = [
-    { presenter: "opengl", path: process.env.OPENGL_WGB, counter: "openglReadPixels",
+    { presenter: "opengl", flag: "__openglRenderWorker", path: process.env.OPENGL_WGB, counter: "openglReadPixels",
         probe: glProbe, first: "0,255,0,255", second: "0,0,255,255" },
-    { presenter: "glide", path: process.env.GLIDE_WGB, counter: "glideLfbReadback",
+    { presenter: "glide", flag: "__glideRenderWorker", path: process.env.GLIDE_WGB, counter: "glideLfbReadback",
         probe: glideProbe, first: "255,255", second: "0,0" },
 ];
 if (cases.some(test => !test.path)) {
@@ -69,6 +79,7 @@ if (cases.some(test => !test.path)) {
 try {
     for (const test of cases) {
         const result = await harness().reload()
+            .call("setWorkerFlag", test.flag, remote)
             .call("setWorkerFlag", "__glideBackBufferReadback", test.presenter === "glide")
             .openWgb(test.path!, { reload: false }).tickFrames(180, { park: true })
             .state(["screen"]).call("legacyReadbackCensus")
@@ -82,11 +93,14 @@ try {
             before, after, error: result.error }));
         if (!result.ok || state?.screen?.presenter !== test.presenter || reads !== 2 ||
             !sample?.ok || sample.first.join() !== test.first || sample.second.join() !== test.second ||
-            sample.before !== sample.after) {
+            sample.before !== sample.after || (remote && (!sample.transportBefore?.frames ||
+                sample.transportAfter?.reads !== sample.transportBefore.reads + 2))) {
             throw new Error(`${test.presenter}: expected two exact readbacks without presenting`);
         }
     }
 } finally {
-    await harness().call("setWorkerFlag", "__glideBackBufferReadback", undefined).run();
+    await harness().call("setWorkerFlag", "__glideBackBufferReadback", null)
+        .call("setWorkerFlag", "__glideRenderWorker", null)
+        .call("setWorkerFlag", "__openglRenderWorker", null).run();
     closeHarnessConnection();
 }

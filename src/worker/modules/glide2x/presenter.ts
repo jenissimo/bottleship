@@ -320,15 +320,20 @@ export class GlidePresenter implements RenderActive {
         const lfb = surfaceToRgba(ctx);
         const pixels = lfb?.surface.dirty ? lfb.pixels : undefined;
         if (ctx.stream.commandCount || pixels) {
-            if (!executor.executeFrame(this.frameInput(pixels), false)) return null;
+            const submitted = executor.executeFrame(this.frameInput(pixels), false);
+            if (submitted === false) return null;
             ctx.stream.reset();
             ctx.lfbWriteMark = -1;
             if (pixels && lfb) lfb.surface.dirty = false;
+            const read = executor.readBackFramebuffer();
+            if (!(submitted instanceof Promise)) return read;
+            const [ok, resultPixels] = await Promise.all([submitted, read]);
+            return ok ? resultPixels : null;
         }
         return executor.readBackFramebuffer();
     }
 
-    presentFrame(swapInterval: number): boolean {
+    presentFrame(swapInterval: number): boolean | Promise<boolean> {
         if (!this.context.winOpen || !this.context.executor) {
             return false;
         }
@@ -405,19 +410,20 @@ export class GlidePresenter implements RenderActive {
             gdiOverlayRects,
         };
         captureGlideFrame(this.context.frameSnapshot.frameId, frameInput);
-        this.context.executor.executeFrame(frameInput);
-
-        if (videoOverlayCanvas) {
-            notifyVideoPlaneComposited(videoPlan);
+        const executor = this.context.executor;
+        const submitted = executor.executeFrame(frameInput);
+        const presented = () => {
+            if (videoOverlayCanvas) notifyVideoPlaneComposited(videoPlan);
+            if (system.gdiContext.isOverlayDirty()) system.gdiContext.clearOverlayDirty();
+            const pipelineStats = executor.getPipelineCacheStats();
+            this.context.frameSnapshot.frameCounters.cacheHits = pipelineStats.hits;
+            this.context.frameSnapshot.frameCounters.cacheMisses = pipelineStats.misses;
+        };
+        if (submitted instanceof Promise) system.services.render.notifyGuestPresent();
+        else {
+            presented();
+            system.services.render.notifyPresent("glide");
         }
-        if (system.gdiContext.isOverlayDirty()) {
-            system.gdiContext.clearOverlayDirty();
-        }
-        system.services.render.notifyPresent("glide");
-
-        const pipelineStats = this.context.executor.getPipelineCacheStats();
-        this.context.frameSnapshot.frameCounters.cacheHits = pipelineStats.hits;
-        this.context.frameSnapshot.frameCounters.cacheMisses = pipelineStats.misses;
 
         this.context.stream.reset();
         this.context.lfbWriteMark = -1;
@@ -438,7 +444,16 @@ export class GlidePresenter implements RenderActive {
         this.counters.draws = this.context.frameSnapshot.drawCalls;
         this.markFrameMetrics();
         this.dumpDiagnosticsIfDue();
-        return true;
+        if (!(submitted instanceof Promise)) return true;
+        return submitted.then(ok => {
+            if (!ok || this.context.executor !== executor) return false;
+            presented();
+            system.services.render.notifyCanvasPresent("glide");
+            return true;
+        }, error => {
+            Logger.error(LogCategory.SYSTEM, `Glide remote present: ${String(error)}`);
+            return false;
+        });
     }
 
     private dumpDiagnosticsIfDue(): void {

@@ -43,6 +43,7 @@ import {
 } from "../../../modules/ddraw/surface-sync";
 import { guestMemoryBytes, type GuestBytes } from "../../../core/memory/guest-bytes";
 import type { DDrawGeometryPacket } from "../../../modules/ddraw/d3d/transfer-census";
+import { ddrawPacketObservers } from "../../../modules/ddraw/packet-observer";
 import { pumpReadbackPrefetch, prefetchAfterFlip } from "../../../modules/ddraw/surface-readback-prefetch";
 import type { LockRect } from "../../../modules/ddraw/lock-flags";
 // Side-effect import: registers the surface-side device-loss observer. Loaded here because
@@ -1354,6 +1355,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             if (rects.length === 0) return;
         }
         const hasRects = rects && rects.length > 0;
+        ddrawPacketObservers.get(this)?.clear(target, flags, color, depth, viewport, rects, stencil);
         if (this.opLogArmed > 0) this.opLog(`CLEAR flags=${flags} rects=${rects?.length ?? 0} passOpen=${!!this.currentRenderPass} pendingBatch=${this.currentBatch ? (this.currentBatch.draws?.length ?? 0) : 0}`);
         // D3D semantics: Clear is constrained to the current viewport (∩ rects). A
         // partial viewport (e.g. cutscene letterbox bars cleared to black) must NOT
@@ -2148,6 +2150,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 { left: 0, top: 0, right: w, bottom: h }
             );
             this.flush();
+            ddrawPacketObservers.get(this)?.copy(src, dst);
             return;
         }
 
@@ -2163,6 +2166,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 }
             );
             this.queue.submit([encoder.finish()]);
+            ddrawPacketObservers.get(this)?.copy(src, dst);
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `copySurfaceGpuToGpu: Failed: ${e}`);
         }
