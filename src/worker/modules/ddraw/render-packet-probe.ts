@@ -4,11 +4,12 @@ import { DDrawWorkerCapture, ddrawWorkerCaptures } from "./worker-capture";
 import { readGpuTextureRgba } from "../../backends/webgpu/shared/gpu-readback";
 import { LogCategory } from "../../core/logger";
 import { acquireSplitRenderClient } from "../../render/split/render-client";
-import { D3DCLEAR_TARGET, D3DFVF_DIFFUSE, D3DFVF_XYZRHW, D3DPT_TRIANGLELIST,
+import { D3DCLEAR_TARGET, D3DFVF_DIFFUSE, D3DFVF_XYZRHW, D3DFVF_TEX1, D3DPT_TRIANGLELIST,
     D3DTOP_SELECTARG1, D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTA_DIFFUSE, D3DCULL_NONE, D3DRENDERSTATE_CULLMODE,
     D3DRENDERSTATE_ZENABLE, D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_EQUAL,
     D3DRENDERSTATE_STENCILENABLE, D3DRENDERSTATE_STENCILFUNC, D3DRENDERSTATE_STENCILREF, D3DRENDERSTATE_STENCILMASK,
-    DDSCAPS_3DDEVICE, DDSCAPS_TEXTURE, DDPF_RGB, DDPF_ALPHAPIXELS } from "./constants";
+    D3DTSS_MINFILTER, D3DTSS_MIPFILTER, D3DTFN_POINT, D3DTFP_POINT, D3DTA_TEXTURE,
+    DDSCAPS_3DDEVICE, DDSCAPS_TEXTURE, DDSCAPS_MIPMAP, DDPF_RGB, DDPF_ALPHAPIXELS } from "./constants";
 import type { DDrawBackingRef, DDrawPacket } from "./render-packets";
 import { EMPTY_RENDER_STATES, EMPTY_TEX_STATES } from "./d3d/types";
 
@@ -101,6 +102,7 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
         });
         const front = await DDrawWorkerCapture.start(context, true);
         const source = backing(), dest = backing(), depthTarget = backing();
+        const singleLevel: RenderSurface = { ...backing(), caps: DDSCAPS_TEXTURE | DDSCAPS_MIPMAP };
         let frontProbe;
         try {
             const srcTexture = executor.prepareSurfaceReadback(source);
@@ -151,7 +153,33 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
             await front.endScene();
             const depthPixels = depthTarget.rgbaScratch;
             if (!depthPixels) throw new Error("Depth transfer test returned no color pixels");
+            // A single-level video texture can still advertise MIPMAP in its guest caps.
+            // Minification must sample level 0 on the worker, just as on the front.
+            if (!executor.preparePacketMipChain(singleLevel, 1)) throw new Error("Could not allocate a single-level texture");
+            executor.uploadImageData(singleLevel,
+                new ImageData(new Uint8ClampedArray(solid(width, height, [0, 255, 0, 255])), width, height));
+            const texVertices = new Uint8Array(vertexOffset + 3 * 24);
+            new Float32Array(texVertices.buffer, vertexOffset).set([
+                0, 0, 0.5, 1, 0, 0,
+                width, 0, 0.5, 1, width, 0,
+                0, height, 0.5, 1, 0, height,
+            ]);
+            const mipStates = textureStates.slice();
+            mipStates[D3DTSS_COLORARG1] = D3DTA_TEXTURE;
+            mipStates[D3DTSS_MINFILTER] = D3DTFN_POINT;
+            mipStates[D3DTSS_MIPFILTER] = D3DTFP_POINT;
+            if (!front.draw(dest, [singleLevel], context.process.getCurrentMemory(), {
+                primitive: D3DPT_TRIANGLELIST, fvf: D3DFVF_XYZRHW | D3DFVF_TEX1, indexCount: 0,
+                geometry: { bytes: texVertices, vertexOffset, vertexCount: 3, indexOffset: 0 },
+                viewport: { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 },
+                renderStates, textureStates: mipStates,
+            })) throw new Error("Could not delegate single-level texture minification");
+            await front.flushForInterop(dest);
+            await front.endScene();
+            if (!dest.rgbaScratch) throw new Error("Single-level texture probe returned no pixels");
+            const singleLevelMipPixel = sample(dest.rgbaScratch, 1, 1);
             frontProbe = { inside: sample(workerBlt, 1, 1), outside: sample(workerBlt, 7, 7),
+                singleLevelMipPixel,
                 copiedOutside: sample(copied, 7, 7), fencedPixel: sample(scratch, 2, 2),
                 occluded: sample(depthPixels, 1, 1), passedDepth: sample(depthPixels, 4, 1),
                 stencilRejected: sample(depthPixels, 4, 2), stats: front.stats() };
@@ -162,6 +190,8 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
                 source.gpuTexture?.destroy();
                 dest.gpuTexture?.destroy();
                 depthTarget.gpuTexture?.destroy();
+                executor.invalidateSurfaceCache(singleLevel);
+                singleLevel.gpuTexture?.destroy();
             }
         }
 

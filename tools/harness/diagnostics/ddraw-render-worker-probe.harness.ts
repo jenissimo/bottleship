@@ -12,7 +12,7 @@ try {
         metrics: { drawReq: number; drawIndexedReq: number; skipBadRange: number; skipNoRT: number };
         rejectedReleasedBacking: boolean; keyedInside: number[]; keyedOutside: number[]; mipPixel: number[];
         frontProbe: { inside: number[]; outside: number[]; copiedOutside: number[]; fencedPixel: number[];
-            occluded: number[]; passedDepth: number[]; stencilRejected: number[];
+            occluded: number[]; passedDepth: number[]; stencilRejected: number[]; singleLevelMipPixel: number[];
             stats: { liveFills: number; liveBlits: number; liveCopies: number; importedScenes: number;
                 depthTransfers: number; stencilTransfers: number } };
     } | undefined;
@@ -21,6 +21,7 @@ try {
         sample.outside.join() !== "0,0,255,255" || !sample.rejectedReleasedBacking ||
         sample.keyedInside.join() !== "255,0,0,255" || sample.keyedOutside.join() !== "0,255,0,255" ||
         sample.mipPixel.join() !== "255,255,0,255" ||
+        sample.frontProbe.singleLevelMipPixel.join() !== "0,255,0,255" ||
         sample.frontProbe.inside.join() !== "255,0,0,255" || sample.frontProbe.outside.join() !== "0,255,0,255" ||
         sample.frontProbe.copiedOutside.join() !== "0,0,255,255" || sample.frontProbe.fencedPixel.join() !== "255,0,0,255" ||
         sample.frontProbe.stats.liveFills !== 3 || sample.frontProbe.stats.liveBlits !== 1 ||

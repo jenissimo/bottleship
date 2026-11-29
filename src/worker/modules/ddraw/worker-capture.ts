@@ -135,8 +135,9 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         if (existing) return existing;
         const ref: DDrawBackingRef = { id: this.nextBackingId++, generation: 1 };
         const { width, height, caps, pitch, format, gpuTextureFormat } = state;
-        const levelCount = state.gpuTexture?.mipLevelCount ?? 1;
-        const mipCount = levelCount > 1 ? levelCount : undefined;
+        // Match the sampled texture's actual storage. Inferring the descriptor from
+        // guest caps can allocate unpopulated lower mips when the front has only level 0.
+        const mipCount = state.gpuTexture?.mipLevelCount ?? ((caps & DDSCAPS_TEXTURE) ? 1 : undefined);
         this.commands.push({ type: "create", surface: ref, mipCount,
             description: { width, height, caps, pitch, format: { ...format }, gpuTextureFormat } });
         const source = { ref, version: -1 };
