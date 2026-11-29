@@ -66,15 +66,21 @@
 +        self.x87_stack.rotate_left(1);
          self.tag_update(false);
          self.set_i64_valid(0, false);
-@@ -390,4 +398,11 @@
+@@ -390,4 +398,9 @@
          use Mnemonic as M;
          let m = i.mnemonic();
-+        // These operations change TOP outside the push/pop helpers. State
-+        // restores may also replace all of the register values.
-+        if matches!(m, M::Fninit | M::Finit | M::Frstor | M::Fnsave | M::Fsave |
-+            M::Fldenv | M::Fincstp | M::Fdecstp)
-+        {
-+            self.x87_stack = [None; 8];
-+        }
++        // These operations change TOP outside the push/pop helpers or replace
++        // the register file (FNSAVE reads every register, then reinitializes).
++        // Forwarded values are dropped once they complete.
++        let resets_stack = matches!(m, M::Fninit | M::Finit | M::Frstor | M::Fnsave | M::Fsave |
++            M::Fldenv | M::Fincstp | M::Fdecstp);
          macro_rules! bail {
              () => {{
+@@ -893,4 +906,7 @@
+             _ => bail!(),
+         }
++        if resets_stack {
++            self.x87_stack = [None; 8];
++        }
+         let _ = fl::ARITH;
+         true

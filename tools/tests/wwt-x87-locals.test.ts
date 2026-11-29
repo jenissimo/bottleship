@@ -20,6 +20,19 @@ const cases = [
             0xd9, 0x68, 2, 0xdd, 0x06, 0xdc, 0x46, 8, 0xdd, 0x5f, 8, 0xc3],
         result: [16777216, 16777217],
     },
+    {
+        // FNSAVE reads every register, then empties the stack and sets TOP to 0.
+        // ST(1) after the next push is the untouched physical register 0.
+        name: "drops forwarded values after FNSAVE reinitializes the stack",
+        code: [0xdd, 0x06, 0xdd, 0x46, 8, 0xdd, 0x30, 0xd9, 0xe8, 0xd9, 0xc1,
+            0xdd, 0x1f, 0xdd, 0x5f, 8, 0xc3],
+        result: [0, 1],
+    },
+    {
+        name: "restores the saved stack with FRSTOR in the same basic block",
+        code: [0xdd, 0x06, 0xdd, 0x46, 8, 0xdd, 0x30, 0xdd, 0x20, 0xde, 0xe9, 0xdd, 0x1f, 0xc3],
+        result: [16777215],
+    },
 ];
 
 for (const [file, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
