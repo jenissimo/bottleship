@@ -26,6 +26,7 @@ import { getOverlayCompositePlan } from "../user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
 import { captureGlideFrame } from "./frame-capture";
 import type { GlideFrameInput } from "../../backends/webgpu/glide/glide-types";
+import { PresentPipeline } from "../../render/split/present-pipeline";
 
 /**
  * One LFB pixel as an RGBA8 little-endian word (r | g<<8 | b<<16 | a<<24) — the
@@ -264,6 +265,8 @@ export class GlidePresenter implements RenderActive {
 
     private prevPresentTime = 0;
 
+    private readonly pipeline = new PresentPipeline();
+
     constructor(private readonly context: GlideContext) {}
 
     getCounters(): Record<string, number> {
@@ -334,6 +337,16 @@ export class GlidePresenter implements RenderActive {
     }
 
     presentFrame(swapInterval: number): boolean | Promise<boolean> {
+        const previous = this.pipeline.previous();
+        return previous ? previous.then(() => this.presentFrameNow(swapInterval)) : this.presentFrameNow(swapInterval);
+    }
+
+    /** Resolves once every submitted frame reached the screen (or failed). */
+    presentsSettled(): Promise<void> {
+        return this.pipeline.previous() ?? Promise.resolve();
+    }
+
+    private presentFrameNow(swapInterval: number): boolean {
         if (!this.context.winOpen || !this.context.executor) {
             return false;
         }
@@ -444,16 +457,14 @@ export class GlidePresenter implements RenderActive {
         this.counters.draws = this.context.frameSnapshot.drawCalls;
         this.markFrameMetrics();
         this.dumpDiagnosticsIfDue();
-        if (!(submitted instanceof Promise)) return true;
-        return submitted.then(ok => {
-            if (!ok || this.context.executor !== executor) return false;
+        if (submitted instanceof Promise) this.pipeline.track(submitted.then(ok => {
+            if (!ok || this.context.executor !== executor) return;
             presented();
             system.services.render.notifyCanvasPresent("glide");
-            return true;
         }, error => {
             Logger.error(LogCategory.SYSTEM, `Glide remote present: ${String(error)}`);
-            return false;
-        });
+        }));
+        return true;
     }
 
     private dumpDiagnosticsIfDue(): void {

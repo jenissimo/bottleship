@@ -136,6 +136,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
     private mirrorRgba: Uint8Array | null = null;
     private mirrorSize: { width: number; height: number } | null = null;
     private mirrorInFlight = false;
+    private mirrorSerial = 0;
     // Bumped by dispose(); an in-flight readback compares against it so a mapAsync
     // that resolves after teardown cannot resurrect mirror state or leak its buffer.
     private disposeGeneration = 0;
@@ -195,6 +196,11 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
     getFramebufferMirror(): { rgba: Uint8Array; width: number; height: number } | null {
         if (!this.mirrorRgba || !this.mirrorSize) return null;
         return { rgba: this.mirrorRgba, width: this.mirrorSize.width, height: this.mirrorSize.height };
+    }
+
+    /** Advances each time a readback replaces the mirror's pixels. */
+    getFramebufferMirrorSerial(): number {
+        return this.mirrorSerial;
     }
 
     getMetrics(): GlideExecutorMetrics {
@@ -813,6 +819,7 @@ export class GlideBackendExecutor extends Legacy3DExecutor {
                 }
             }
             this.mirrorSize = { width, height };
+            this.mirrorSerial++;
             return true;
         }).finally(() => {
             if (generation === this.disposeGeneration) this.mirrorInFlight = false;

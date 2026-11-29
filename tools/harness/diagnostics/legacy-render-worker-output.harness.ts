@@ -21,6 +21,7 @@ const glColor = `
     const ctx = mod.getContext();
     ctx.presenter.flushForReadback();
     await ctx.presenter.present();
+    await ctx.presenter.presentsSettled();
     const executor = ctx.executor;
     ${fingerprint}
 `;
@@ -30,6 +31,7 @@ const glideColor = `
     await mod.context.presenter.readBackBuffer();
     const presented = await mod.context.presenter.presentFrame(0);
     if (!presented) throw new Error("Glide clear was not presented");
+    await mod.context.presenter.presentsSettled();
     const executor = mod.context.executor;
     ${fingerprint}
 `;

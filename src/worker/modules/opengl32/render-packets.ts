@@ -8,7 +8,7 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array;
-        changed: GLTextureObject[]; removed: number[] }
+        changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
@@ -53,6 +53,7 @@ export async function replayOpenGLPacket(
         return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
 
+    if (packet.resetTextures) textures.clear();
     for (const id of packet.removed) textures.delete(id);
     for (const tex of packet.changed) textures.set(tex.id, tex);
     commands.restore(packet.count, packet.i32, packet.f32);

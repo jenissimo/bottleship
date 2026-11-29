@@ -7,11 +7,13 @@ import { statsOverlay } from "../../core/stats-overlay";
 import { captureGLFrameIfArmed } from "./frame-capture";
 import { guestDrawableSize } from "./drawable";
 import { beginGLWorkPresent, finishGLWorkPresent, failGLWorkPresent } from "./work-digest";
+import { PresentPipeline } from "../../render/split/present-pipeline";
 
 export class OpenGLPresenter implements RenderActive {
     readonly suppressGdiOverlay = true;
     private ctx: OpenGLContext;
     private prevPresentTime = 0;
+    private readonly pipeline = new PresentPipeline();
 
     constructor(ctx: OpenGLContext) {
         this.ctx = ctx;
@@ -40,6 +42,16 @@ export class OpenGLPresenter implements RenderActive {
     }
 
     present(): void | Promise<void> {
+        const previous = this.pipeline.previous();
+        return previous ? previous.then(() => this.presentNow()) : this.presentNow();
+    }
+
+    /** Resolves once every submitted frame reached the screen (or failed). */
+    presentsSettled(): Promise<void> {
+        return this.pipeline.previous() ?? Promise.resolve();
+    }
+
+    private presentNow(): void {
         const ctx = this.ctx;
         ctx.frameSnapshot.presents++;
         ctx.frameId++;
@@ -110,14 +122,14 @@ export class OpenGLPresenter implements RenderActive {
         ctx.frameSnapshot.texUploads = 0;
         ctx.frameSnapshot.vertexCount = 0;
 
-        if (pending) return pending.then(submitted => {
+        if (pending) this.pipeline.track(pending.then(submitted => {
             if (work) work.returned = submitted;
             if (submitted && render.getActive() === this) render.notifyCanvasPresent("opengl");
             finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
         }, error => {
             failGLWorkPresent(work, error);
             Logger.error(LogCategory.SYSTEM, `OpenGL remote present: ${String(error)}`);
-        });
+        }));
     }
 
     /** Re-blit the last GL frame to the canvas (see executor.repaintLastFrame). */

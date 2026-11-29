@@ -32,6 +32,7 @@ export class OpenGLRemoteExecutor {
     private pendingPresentation = false;
     private destroyed = false;
     private local = false;
+    private resetTextures = false;
     private renderSpace: OpenGLFrameReply["space"] | null = null;
     private workerFrames = 0;
     private workerReads = 0;
@@ -101,8 +102,10 @@ export class OpenGLRemoteExecutor {
             changed.push({ ...tex, data });
         }
         this.pendingPresentation = !present;
+        const resetTextures = this.resetTextures;
+        this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, changed, removed, resetTextures }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);
@@ -110,6 +113,11 @@ export class OpenGLRemoteExecutor {
             this.workerFrames++;
             if (this.destroyed || !this.isActive()) { reply.bitmap.close(); return false; }
             return this.screen.import(reply.bitmap, reply.rect);
+        }, error => {
+            // The worker may not hold the textures this frame carried: replace its whole set.
+            this.textures.clear();
+            this.resetTextures = true;
+            throw error;
         });
     }
 

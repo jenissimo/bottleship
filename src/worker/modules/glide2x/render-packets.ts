@@ -25,7 +25,7 @@ export interface GlideFrameReply {
     cache: ReturnType<GlideBackendExecutor["getPipelineCacheStats"]>;
 }
 
-type Renderer = { executor: GlideBackendExecutor; stream: Legacy3DCommandStream };
+type Renderer = { executor: GlideBackendExecutor; stream: Legacy3DCommandStream; sentMirrorSerial: number };
 /** @transient(render-worker resources keyed by the lifetime of a front executor) */
 const renderers = new Map<number, Renderer>();
 
@@ -40,7 +40,7 @@ export async function replayGlidePacket(
         return { value: true, transfer: [] };
     }
     if (!renderer) {
-        renderer = { executor: new GlideBackendExecutor(backend), stream: new Legacy3DCommandStream() };
+        renderer = { executor: new GlideBackendExecutor(backend), stream: new Legacy3DCommandStream(), sentMirrorSerial: -1 };
         renderers.set(slot, renderer);
     }
 
@@ -63,7 +63,10 @@ export async function replayGlidePacket(
             stream.restore(packet.commands, packet.vertices);
             const submitted = executor.executeFrame({ ...packet.frame, ...overlays, stream }, packet.present);
             const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
-            const mirror = executor.getFramebufferMirror();
+            // Send the mirror only when a readback replaced it; the front keeps the last copy.
+            const serial = executor.getFramebufferMirrorSerial();
+            const mirror = serial !== renderer.sentMirrorSerial ? executor.getFramebufferMirror() : null;
+            if (mirror) renderer.sentMirrorSerial = serial;
             // Keep the mirror's backing store for later reads on this worker.
             const copy = mirror ? { ...mirror, rgba: mirror.rgba.slice() } : null;
             const value: GlideFrameReply = { submitted, bitmap, mirror: copy,
