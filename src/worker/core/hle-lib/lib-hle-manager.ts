@@ -44,6 +44,7 @@ import type { HleReportEntry, HookedFunction, LibMatch, PatchHandle, ShadowHookS
 interface ManagerInit {
     dispatcher: ThunkDispatcher;
     thunkGenerator: ThunkGenerator;
+    disabledLibId?: string;
     /** Late-bound so we can grab a fresh cpu handle at patch time. */
     getCpu: () => any;
     getMemory: () => Uint8Array | null;
@@ -179,6 +180,8 @@ class LibHleManager {
         Logger.log(LogCategory.SYSTEM, `[HLE-lib] onModuleLoaded ${module.name} base=0x${module.baseAddress.toString(16)} size=${module.size} sections=[${sectionSummary}]`);
 
         for (const desc of descriptors) {
+            if (desc.id === this.init.disabledLibId) continue;
+
             // Per-library opt-out.
             const libCfg = (cfg as any)[desc.id] as { enable?: boolean } | undefined;
             if (libCfg && libCfg.enable === false) continue;

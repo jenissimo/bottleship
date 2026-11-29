@@ -2718,6 +2718,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
 
       // Static Library HLE manager — wire before PE load so on-load hooks work.
       libHleManager.initialize({
+        // Fast WWT translates the EAGL routines in guest code and avoids their JS hook overhead.
+        disabledLibId: wwt && wwtMode === "fast" ? "eagl" : undefined,
         dispatcher: process.dispatcher,
         thunkGenerator,
         getCpu: () => v86?.cpu || v86?.v86?.cpu,
