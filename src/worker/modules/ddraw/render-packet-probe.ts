@@ -105,18 +105,18 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
         const singleLevel: RenderSurface = { ...backing(), caps: DDSCAPS_TEXTURE | DDSCAPS_MIPMAP };
         let frontProbe;
         try {
-            const srcTexture = executor.prepareSurfaceReadback(source);
-            const dstTexture = executor.prepareSurfaceReadback(dest);
-            if (!srcTexture || !dstTexture ||
-                !await front.fillOnWorker(source, full, 0xff0000ff) ||
-                !await front.fillOnWorker(dest, full, 0xff00ff00) ||
-                !await front.fillOnWorker(source, { left: 0, top: 0, right: 2, bottom: 2 }, 0xffff0000) ||
-                !await front.blitOnWorker(source, dest, full, full, { low: 0xff, high: 0xff })) {
-                throw new Error("DirectDraw front fill or blit did not run on the worker");
+            if (!executor.prepareSurfaceReadback(source) || !executor.prepareSurfaceReadback(dest)) {
+                throw new Error("Could not allocate the front probe surfaces");
             }
-            const workerBlt = await readGpuTextureRgba(device, queue, dstTexture, width, height);
-            if (!await front.copyOnWorker(source, dest)) throw new Error("DirectDraw front copy was not delegated");
-            const copied = await readGpuTextureRgba(device, queue, dstTexture, width, height);
+            // An in-scene clear reaches the worker. A later blit owned by the front leaves the
+            // worker copy stale, and the next delegated draw must start from the front's pixels.
+            front.beginScene();
+            executor.clear(dest, D3DCLEAR_TARGET, 0xff00ff00, 1);
+            await front.endScene();
+            executor.clear(source, D3DCLEAR_TARGET, 0xff0000ff, 1);
+            executor.blitWithShaderCopy(source, dest, full, full);
+            executor.flush();
+            front.beginScene();
             if (!front.draw(dest, [], context.process.getCurrentMemory(), {
                 primitive: D3DPT_TRIANGLELIST, fvf: D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
                 indexCount: 3, geometry: frontGeometry, viewport: { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 },
@@ -178,9 +178,7 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
             await front.endScene();
             if (!dest.rgbaScratch) throw new Error("Single-level texture probe returned no pixels");
             const singleLevelMipPixel = sample(dest.rgbaScratch, 1, 1);
-            frontProbe = { inside: sample(workerBlt, 1, 1), outside: sample(workerBlt, 7, 7),
-                singleLevelMipPixel,
-                copiedOutside: sample(copied, 7, 7), fencedPixel: sample(scratch, 2, 2),
+            frontProbe = { singleLevelMipPixel, reseededOutside: sample(scratch, 7, 7), fencedPixel: sample(scratch, 2, 2),
                 occluded: sample(depthPixels, 1, 1), passedDepth: sample(depthPixels, 4, 1),
                 stencilRejected: sample(depthPixels, 4, 2), stats: front.stats() };
         } finally {

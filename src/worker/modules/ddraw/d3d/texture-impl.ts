@@ -708,18 +708,15 @@ export const createTextureExports = (
 
         if (loadBranch === "sameSurface") return runLoadTail();
         if (loadBranch === "gpu") {
-            const finishGpuLoad = (delegated: boolean) => {
-                if (!delegated && context.executor) {
+            const copyOnGpu = () => {
+                if (context.executor) {
                     context.executor.copySurfaceGpuToGpu(srcState, dstState);
                     setAuthorityGpu(dstState, true);
                 }
                 return runLoadTail();
             };
-            const worker = ddrawWorkerCaptures.get(context);
-            const remote = worker?.copyOnWorker(srcState, dstState);
-            if (remote) return remote.then(finishGpuLoad);
-            const fence = worker?.flushForInterop(srcState, dstState);
-            return fence ? fence.then(() => finishGpuLoad(false), () => D3DERR_INVALIDCALL) : finishGpuLoad(false);
+            const fence = ddrawWorkerCaptures.get(context)?.flushForInterop(srcState, dstState);
+            return fence ? fence.then(copyOnGpu, () => D3DERR_INVALIDCALL) : copyOnGpu();
         }
 
         const markDirtyAndTail = (): number => {

@@ -766,11 +766,25 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         return this.depthManager.hasDepthForTarget(target);
     }
 
+    /** A uniform attachment transfers as a clear value at any sample count; contents need one sample. */
+    private packetDepthReadable(target: DirectDrawSurfaceState, source: GPUTexture | number | undefined): boolean {
+        return typeof source === "number" || (source !== undefined &&
+            target.width * target.height * 4 + 4 <= this.device.limits.maxStorageBufferBindingSize);
+    }
+
+    canCapturePacketDepth(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.packetDepthReadable(target, this.depthManager.depthForTransfer(target));
+    }
+
+    canCapturePacketStencil(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.depthManager.stencilForTransfer(target) !== undefined;
+    }
+
     capturePacketDepth(target: DirectDrawSurfaceState): number | Promise<Float32Array<ArrayBuffer>> | undefined {
-        if (this.deviceLost || this.effectiveMsaa() !== 1 ||
-            target.width * target.height * 4 + 4 > this.device.limits.maxStorageBufferBindingSize) return;
+        if (this.deviceLost) return;
         this.flush();
         const source = this.depthManager.depthForTransfer(target);
+        if (!this.packetDepthReadable(target, source)) return;
         return typeof source === "object" ? getDepthTransfer(this.device).read(source) : source;
     }
 
@@ -787,7 +801,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     }
 
     capturePacketStencil(target: DirectDrawSurfaceState): number | Promise<Uint8Array<ArrayBuffer>> | undefined {
-        if (this.deviceLost || this.effectiveMsaa() !== 1) return;
+        if (this.deviceLost) return;
         this.flush();
         const source = this.depthManager.stencilForTransfer(target);
         return typeof source === "object" ? getDepthTransfer(this.device).readStencil(source) : source;

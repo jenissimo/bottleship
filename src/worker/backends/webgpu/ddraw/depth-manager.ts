@@ -209,15 +209,17 @@ export class DepthManager {
 
     depthForTransfer(target: DirectDrawSurfaceState): GPUTexture | number | undefined {
         const entry = this.depthBySurface.get(this.depthKeyFor(target));
-        if (!entry || entry.sampleCount !== 1 || entry.width !== target.width || entry.height !== target.height) return;
-        return entry.needsClear ? entry.lastClearDepth ?? 1 : entry.tex;
+        if (!entry || entry.width !== target.width || entry.height !== target.height) return;
+        if (entry.needsClear) return entry.lastClearDepth ?? 1;
+        return entry.sampleCount === 1 ? entry.tex : undefined;
     }
 
     stencilForTransfer(target: DirectDrawSurfaceState): GPUTexture | number | undefined {
         const entry = this.depthBySurface.get(this.depthKeyFor(target));
-        if (!entry || entry.sampleCount !== 1 || !entry.format.endsWith("stencil8") ||
+        if (!entry || !entry.format.endsWith("stencil8") ||
             entry.width !== target.width || entry.height !== target.height) return;
-        return entry.needsStencilClear ? entry.lastClearStencil ?? 0 : entry.tex;
+        if (entry.needsStencilClear) return entry.lastClearStencil ?? 0;
+        return entry.sampleCount === 1 ? entry.tex : undefined;
     }
 
     acquireStencilForRestore(target: DirectDrawSurfaceState): GPUTexture | undefined {

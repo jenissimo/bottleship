@@ -51,6 +51,7 @@ try {
     for (const bundle of bundles) {
         const scenario = harness().reload()
             .call("setWorkerFlag", "__ddrawRenderWorker", false)
+            .call("setWorkerFlag", "__ddrawWorkerScanout", workerPresent)
             .call("setWorkerFlag", "__ddrawLedgerAuthority", true)
             .openWgb(`${root.replace(/[\\/]$/, "")}/${bundle}`, { reload: false });
         if (geometryFrames) {

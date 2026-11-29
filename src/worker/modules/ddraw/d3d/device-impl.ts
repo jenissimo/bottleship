@@ -6,7 +6,7 @@ import { assignStubsOnce } from "../../../core/thunking/stub-merge";
 import { ThunkImplementation } from "../../../core/thunking/thunk-dispatcher";
 import { System } from "../../../core/system";
 import { DDrawContext } from "../context";
-import { ddrawWorkerCaptures, startRuntimeDDrawWorker } from "../worker-capture";
+import { beginDDrawWorkerScene, ddrawWorkerCaptures } from "../worker-capture";
 import { resolveDDrawTearOff } from "../com-tearoff";
 import { bytesToGuid } from "../helpers";
 import { isValidAddress } from "../../../core/memory/address-guard";
@@ -1239,7 +1239,7 @@ export const createDeviceExports = (
                 }
             }
         }
-        const ready = startRuntimeDDrawWorker(context);
+        const ready = beginDDrawWorkerScene(context);
         return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 
@@ -1490,7 +1490,7 @@ export const createDeviceExports = (
                 }
             }
         }
-        const ready = startRuntimeDDrawWorker(context);
+        const ready = beginDDrawWorkerScene(context);
         return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 

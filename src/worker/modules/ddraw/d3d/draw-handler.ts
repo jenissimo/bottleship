@@ -613,7 +613,10 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
             });
         } : null;
         const delegated = workerCapture?.live === true && replayDraw?.() === true;
-        if (!delegated && isIndexed) {
+        // A declined live draw still has to respect the worker's ownership of the scene.
+        const drawLocally = delegated ? false : capture?.live !== true ||
+            capture.allowLocalDraw(rtState, [texStateObj ?? null, ...stageTexturesScratch.slice(1)], !geometry);
+        if (drawLocally && isIndexed) {
             context.executor.drawIndexedPrimitive(
                 rtState,
                 type,
@@ -633,7 +636,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 0,
                 devObj?.getFFPLightingState() ?? undefined
             );
-        } else if (!delegated) {
+        } else if (drawLocally) {
             context.executor.drawPrimitive(
                 rtState,
                 type,
@@ -675,7 +678,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 mvp: mvpMatrix ?? null,
                 viewport: viewportScratch,
                 lighting: devObj?.getFFPLightingState() ?? null,
-                executionDiagnostics: delegated ? null : context.executor.getLastDrawDiagnostics(),
+                executionDiagnostics: drawLocally ? context.executor.getLastDrawDiagnostics() : null,
             });
         }
 

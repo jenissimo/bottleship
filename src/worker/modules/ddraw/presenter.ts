@@ -613,7 +613,7 @@ export class DDrawPresenter implements RenderActive {
                     const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
                     const context = system.ddrawContext;
                     const capture = context && ddrawWorkerCaptures.get(context);
-                    const remotePresented = capture?.hasSceneImage(surface) &&
+                    const remotePresented = capture?.scansOut(surface) &&
                         presentTextureView === surface.gpuTextureView && isDDrawExclusiveFullscreen(context)
                         ? await capture.present(surface, clearColor,
                             (view, encoder) => this.compositeFrameOverlays(webgpu, view, encoder, false))
