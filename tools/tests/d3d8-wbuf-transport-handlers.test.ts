@@ -65,7 +65,8 @@ test("every d3d8 ring handler reads its own entry from the copy it is handed, an
     const rings = ringHandlers();
     expect(rings.map((r) => r.name).sort()).toEqual([
         "IDirect3DDevice8_DrawIndexedPrimitive", "IDirect3DDevice8_DrawPrimitive", "IDirect3DDevice8_LightEnable",
-        "IDirect3DDevice8_SetIndices", "IDirect3DDevice8_SetRenderState", "IDirect3DDevice8_SetStreamSource",
+        "IDirect3DDevice8_SetClipPlane", "IDirect3DDevice8_SetIndices", "IDirect3DDevice8_SetLight",
+        "IDirect3DDevice8_SetMaterial", "IDirect3DDevice8_SetRenderState", "IDirect3DDevice8_SetStreamSource",
         "IDirect3DDevice8_SetTexture", "IDirect3DDevice8_SetTextureStageState", "IDirect3DDevice8_SetTransform",
     ]);
     for (const ring of rings) {
@@ -78,9 +79,15 @@ test("every d3d8 ring handler reads its own entry from the copy it is handed, an
         });
         expect(runs[0]!.length).toBe(1);
         expect(runs[1]).toEqual(runs[0]!);
-        // The first argument a handler forwards is the entry's first word after the device.
         const first = runs[0]![0]![1];
-        expect(typeof first === "number" ? first >>> 0 : first).toBe(0x101);
+        if (ring.argc === 2 && ring.payloadWords > 0) {
+            // The struct pointer is the only argument: what crosses is the payload, never the
+            // pointer word (0x101), and the payload's first float is 0x3f800000 = 1.0.
+            expect((first as { diffuse: { r: number } }).diffuse.r).toBe(1);
+        } else {
+            // The first argument a handler forwards is the entry's first word after the device.
+            expect(typeof first === "number" ? first >>> 0 : first).toBe(0x101);
+        }
     }
 });
 

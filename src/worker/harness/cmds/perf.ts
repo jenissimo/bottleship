@@ -232,7 +232,10 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     }
     const notes: string[] = [];
     const sched = diffNumbers(base.sched, now.sched);
-    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0) {
+    const presents = now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null;
+    // A game with one runnable thread never switches; only a window that also presented
+    // nothing is frozen.
+    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0 && !presents) {
         notes.push("scheduler made 0 REAL context switches over the window while ticking — the freeze signature (a pinned callback or an empty run queue).");
     }
     // 32-bit wrapping counter: a naive subtraction reads as 0 or negative. One wrap is
@@ -241,7 +244,7 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     return {
         available: true as const,
         windowMs: now.atMs - base.atMs,
-        presents: now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null,
+        presents,
         sched,
         fastmem: {
             writesEnabled: now.fastmem?.writesEnabled ?? null,

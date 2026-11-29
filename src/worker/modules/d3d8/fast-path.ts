@@ -27,7 +27,7 @@ import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
 import { d3d8Census, noteD3D8BufferLock } from './census';
 import { D3DLOCK_READONLY } from './lock-flags';
-import { blankD3DLight, readD3DLight8 } from './state';
+import { blankD3DLight, readD3DLight8, readD3DMaterial8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
 import {
     peekDxDepthStencilMatch,
@@ -423,6 +423,42 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                 const w = (ptr + 12) >> 2;
                 for (let i = 0; i < 16; i++) drainTransformBits[i] = m32[w + i];
                 d.setTransform(m32[(ptr + 4) >> 2], drainTransform);
+            });
+
+        // The other struct setters answer D3D_OK for every non-null pointer, which is what the
+        // trampoline answers; a null pointer takes the OUT trap and gets the thunk's error.
+        // Each mirrors its thunk in state.ts, recording branch included.
+        // SetMaterial (this, pMaterial[17 floats]) — payload@+8.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetMaterial', 2, 1, 17,
+            (m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const mat = readD3DMaterial8(new DataView(m8.buffer, m8.byteOffset, m8.byteLength), ptr + 8);
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'material', mat });
+                else d.setMaterial(mat);
+            });
+
+        // SetLight (this, Index, pLight[26 dwords]) — payload@+12.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetLight', 3, 2, D3DLIGHT8_SIZE >> 2,
+            (m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const view = new DataView(m8.buffer, m8.byteOffset, m8.byteLength);
+                const index = m32[(ptr + 4) >> 2];
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, ptr + 12) });
+                else d.setLight(index, readD3DLight8(view, ptr + 12, lightScratch));
+            });
+
+        // SetClipPlane (this, Index, pPlane[4 floats]) — payload@+12.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetClipPlane', 3, 2, 4,
+            (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const plane = new Float32Array(4);
+                new Uint32Array(plane.buffer).set(m32.subarray((ptr + 12) >> 2, ((ptr + 12) >> 2) + 4));
+                const index = m32[(ptr + 4) >> 2] >>> 0;
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'clipPlane', index, plane });
+                else d.setClipPlane(index, plane);
             });
     }
 

@@ -110,6 +110,18 @@ function writeRequiredUint32(ptr: number, value: number): boolean {
     return ptr !== 0 && Mem.writeUint32(ptr, value);
 }
 
+/** Read a D3DMATERIAL8 (68 bytes), from the guest or from a write-buffer copy of it. A fresh
+ *  object each call: the device keeps the reference it is given. */
+export function readD3DMaterial8(view: DataView, pMat: number): D3DMaterial7Data {
+    const rgba = (at: number) => ({
+        r: view.getFloat32(pMat + at, true),
+        g: view.getFloat32(pMat + at + 4, true),
+        b: view.getFloat32(pMat + at + 8, true),
+        a: view.getFloat32(pMat + at + 12, true),
+    });
+    return { diffuse: rgba(0), ambient: rgba(16), specular: rgba(32), emissive: rgba(48), power: view.getFloat32(pMat + 64, true) };
+}
+
 /**
  * Read a guest D3DLIGHT8 (104 bytes). Shared with the FastPath registration so the
  * struct layout has ONE definition — a divergence here would only ever surface as a
@@ -671,34 +683,8 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const device = devices.get(args[0]);
         if (!device) return D3DERR_INVALIDCALL;
         const pMat = args[1];
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const mat: D3DMaterial7Data = {
-            diffuse: {
-                r: view.getFloat32(pMat + 0, true),
-                g: view.getFloat32(pMat + 4, true),
-                b: view.getFloat32(pMat + 8, true),
-                a: view.getFloat32(pMat + 12, true),
-            },
-            ambient: {
-                r: view.getFloat32(pMat + 16, true),
-                g: view.getFloat32(pMat + 20, true),
-                b: view.getFloat32(pMat + 24, true),
-                a: view.getFloat32(pMat + 28, true),
-            },
-            specular: {
-                r: view.getFloat32(pMat + 32, true),
-                g: view.getFloat32(pMat + 36, true),
-                b: view.getFloat32(pMat + 40, true),
-                a: view.getFloat32(pMat + 44, true),
-            },
-            emissive: {
-                r: view.getFloat32(pMat + 48, true),
-                g: view.getFloat32(pMat + 52, true),
-                b: view.getFloat32(pMat + 56, true),
-                a: view.getFloat32(pMat + 60, true),
-            },
-            power: view.getFloat32(pMat + 64, true),
-        };
+        if (!pMat) return D3DERR_INVALIDCALL;
+        const mat = readD3DMaterial8(new DataView(mem.buffer, mem.byteOffset, mem.byteLength), pMat);
         if (device.recordingStateBlock) {
             device.recordStateBlock({ op: 'material', mat });
             return D3D_OK;
