@@ -6,6 +6,7 @@ import { assignStubsOnce } from "../../../core/thunking/stub-merge";
 import { ThunkImplementation } from "../../../core/thunking/thunk-dispatcher";
 import { System } from "../../../core/system";
 import { DDrawContext } from "../context";
+import { ddrawWorkerCaptures, startRuntimeDDrawWorker } from "../worker-capture";
 import { resolveDDrawTearOff } from "../com-tearoff";
 import { bytesToGuid } from "../helpers";
 import { isValidAddress } from "../../../core/memory/address-guard";
@@ -873,10 +874,9 @@ export const createDeviceExports = (
         // GPU→CPU readback of unchanged pixels and double-bumps scenes that drew.
         // endFrame() flushes pending batches so authority is set before the guest
         // can Lock after this call returns.
-        if (context.executor) {
-            context.executor.endFrame();
-        }
-        return D3D_OK;
+        context.executor?.endFrame();
+        const capture = ddrawWorkerCaptures.get(context);
+        return capture?.live ? capture.endScene().then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice7_SetTexture"] = (ctx, mem, args) => {
@@ -1239,7 +1239,8 @@ export const createDeviceExports = (
                 }
             }
         }
-        return D3D_OK;
+        const ready = startRuntimeDDrawWorker(context);
+        return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice7_DrawPrimitive"] = (ctx, mem, args) => {
@@ -1489,17 +1490,17 @@ export const createDeviceExports = (
                 }
             }
         }
-        return D3D_OK;
+        const ready = startRuntimeDDrawWorker(context);
+        return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice3_EndScene"] = (ctx, mem, args) => {
         const thisPtr = args[0];
         Logger.log(LogCategory.SYSTEM, `IDirect3DDevice3_EndScene: this=0x${thisPtr.toString(16)} - ending frame and resetting ring buffers`);
         // Same as Device7: authority belongs to real GPU writes / flushBatch, not EndScene.
-        if (context.executor) {
-            context.executor.endFrame();
-        }
-        return D3D_OK;
+        context.executor?.endFrame();
+        const capture = ddrawWorkerCaptures.get(context);
+        return capture?.live ? capture.endScene().then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice3_SetRenderTarget"] = (ctx, mem, args) => {

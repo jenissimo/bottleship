@@ -16,6 +16,7 @@ import { System } from '../../core/system';
 import { DDrawContext } from './context';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { DDrawPresenter } from './presenter';
+import { resetDDrawWorkerCapture } from './worker-capture';
 import { framePacer } from '../../core/frame-pacer';
 import { WebGPUBackend } from '../../backends/webgpu/webgpu-backend';
 import { DDrawWebGPUExecutor } from '../../backends/webgpu/ddraw/ddraw-backend-executor';
@@ -198,6 +199,7 @@ export class DDraw implements IModule {
 
     setBackend(backend: WebGPUBackend): void {
         if (this.context) {
+            resetDDrawWorkerCapture(this.context);
             this.context.executor?.destroy();
             this.context.backend = backend;
             this.context.executor = new DDrawWebGPUExecutor(backend);
@@ -842,6 +844,7 @@ export class DDraw implements IModule {
         this.primaryScanout.reset();
 
         if (this.context) {
+            resetDDrawWorkerCapture(this.context);
             this.flushDeferredSurfacePtrFrees();
             freeExecuteBufferScratch(this.context.process.memory);
             freeStridedDrawScratch(this.context.process.memory);

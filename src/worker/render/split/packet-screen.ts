@@ -10,7 +10,7 @@ export class PacketScreen {
     private device: GPUDevice | null = null;
     private rect: PublishedPresentRect | null = null;
 
-    constructor(private readonly backend: WebGPUBackend) {}
+    constructor(private readonly backend: WebGPUBackend, private readonly ownStatsOverlay = true) {}
 
     import(bitmap: ImageBitmap, rect: PublishedPresentRect | null, overlay?: Overlay): boolean {
         try {
@@ -59,7 +59,7 @@ export class PacketScreen {
             }
         }
         if (overlay) overlay(canvas.createView(), encoder);
-        const stats = statsOverlay.isEnabled() ? statsOverlay.getCanvas() : null;
+        const stats = this.ownStatsOverlay && statsOverlay.isEnabled() ? statsOverlay.getCanvas() : null;
         if (stats) {
             if (statsOverlay.isDirty()) {
                 this.backend.updateStatsTexture(stats);

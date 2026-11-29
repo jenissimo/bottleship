@@ -18,6 +18,7 @@ export async function probeDDrawRenderPacket(process: Process) {
     const slot = nextProbeSlot--;
     const target: DDrawBackingRef = { id: 1, generation: 1 };
     const copy: DDrawBackingRef = { id: 2, generation: 1 };
+    const colorKeyTarget: DDrawBackingRef = { id: 3, generation: 1 };
     const width = 8, height = 8;
     const description = { width, height, pitch: width * 4, caps: DDSCAPS_3DDEVICE,
         format: { flags: DDPF_RGB | DDPF_ALPHAPIXELS, bpp: 32, rMask: 0x00ff0000, gMask: 0x0000ff00, bMask: 0x000000ff, aMask: 0xff000000 } };
@@ -39,6 +40,7 @@ export async function probeDDrawRenderPacket(process: Process) {
     const packet: DDrawPacket = { type: "batch", commands: [
         { type: "create", surface: target, description },
         { type: "create", surface: copy, description: { ...description, caps: DDSCAPS_TEXTURE } },
+        { type: "create", surface: colorKeyTarget, description },
         { type: "clear", surface: target, flags: D3DCLEAR_TARGET, color: 0xff0000ff, depth: 1 },
         { type: "draw", surface: target, primitive: D3DPT_TRIANGLELIST, fvf: D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
             indexCount: 3, geometry, viewport: { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 },
@@ -51,10 +53,22 @@ export async function probeDDrawRenderPacket(process: Process) {
             metrics?: { drawReq: number; drawIndexedReq: number; skipBadRange: number; skipNoRT: number };
         };
         if (!reply.rgba || !reply.metrics) throw new Error(reply.error ?? "DirectDraw render worker returned no pixels");
-        const sample = (x: number, y: number) => Array.from(reply.rgba!.subarray((y * width + x) * 4, (y * width + x) * 4 + 4));
+        const sample = (rgba: Uint8Array, x: number, y: number) => {
+            const offset = (y * width + x) * 4;
+            return Array.from(rgba.subarray(offset, offset + 4));
+        };
+        const full = { left: 0, top: 0, right: width, bottom: height };
+        const blitted = await client.packet("ddraw", slot, {
+            type: "batch", commands: [
+                { type: "clear", surface: colorKeyTarget, flags: D3DCLEAR_TARGET, color: 0xff00ff00, depth: 1 },
+                { type: "blit", from: copy, to: colorKeyTarget, src: full, dst: full, colorKey: { low: 0xff, high: 0xff } },
+            ], finish: { type: "read", surface: colorKeyTarget },
+        } satisfies DDrawPacket) as { rgba?: Uint8Array; error?: string };
+        if (!blitted.rgba) throw new Error(blitted.error ?? "DirectDraw color-key blit returned no pixels");
         const released = await client.packet("ddraw", slot, { type: "batch",
             commands: [{ type: "release", surface: copy }], finish: { type: "read", surface: copy } } satisfies DDrawPacket) as { error?: string };
-        return { inside: sample(1, 1), outside: sample(7, 7), metrics: reply.metrics,
+        return { inside: sample(reply.rgba, 1, 1), outside: sample(reply.rgba, 7, 7), metrics: reply.metrics,
+            keyedInside: sample(blitted.rgba, 1, 1), keyedOutside: sample(blitted.rgba, 7, 7),
             rejectedReleasedBacking: released.error?.includes("invalid DirectDraw backing") === true };
     } finally {
         await client.packet("ddraw", slot, { type: "drop" } satisfies DDrawPacket);

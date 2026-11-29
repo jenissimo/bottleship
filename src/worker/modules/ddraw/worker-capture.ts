@@ -1,13 +1,18 @@
 import { isValidAddress } from "../../core/memory/address-guard";
-import { LogCategory } from "../../core/logger";
+import { Logger, LogCategory } from "../../core/logger";
 import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
+import { PacketScreen } from "../../render/split/packet-screen";
+import type { PublishedPresentRect } from "../../backends/webgpu/shared/present-geometry";
 import { decodeSurfaceFormatToRgba8, getSurfaceFormatLayout } from "../../backends/webgpu/shared/texture-formats";
 import { readGpuTextureRgba } from "../../backends/webgpu/shared/gpu-readback";
 import { gpuHoldsLatest, isBitmapTexture, isRenderSurface, type DirectDrawSurfaceState } from "./com-objects";
 import { resolvePalette } from "./gpu-texture-utils";
 import type { DDrawContext } from "./context";
+import type { Rect } from "./helpers";
+import { D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRENDERSTATE_ZENABLE } from "./constants";
 import type { DDrawBackingRef, DDrawPacket } from "./render-packets";
 import { ddrawPacketObservers, type DDrawPacketObserver } from "./packet-observer";
+import { ddrawTransferSamples, startDDrawTransferCensus } from "./d3d/transfer-census";
 
 type Command = Extract<DDrawPacket, { type: "batch" }>["commands"][number];
 type Draw = Extract<Command, { type: "draw" }>;
@@ -18,17 +23,49 @@ export const ddrawWorkerCaptures = new WeakMap<DDrawContext, DDrawWorkerCapture>
 /** @transient(address of a live harness capture in the render worker) */
 let nextSlot = 1;
 
+/** @transient(one startup attempt per DirectDraw executor; reset on replacement) */
+const runtimeWorkers = new WeakMap<DDrawContext, Promise<void>>();
+
+export function startRuntimeDDrawWorker(ctx: DDrawContext): Promise<void> | undefined {
+    if ((globalThis as { __ddrawRenderWorker?: boolean }).__ddrawRenderWorker !== true ||
+        ddrawWorkerCaptures.has(ctx) || !ctx.executor) return undefined;
+    const existing = runtimeWorkers.get(ctx);
+    if (existing) return existing;
+    const ready = DDrawWorkerCapture.start(ctx, true).then(async capture => {
+        if (runtimeWorkers.get(ctx) !== ready || ddrawWorkerCaptures.has(ctx)) {
+            await capture.dispose();
+            return;
+        }
+        ddrawWorkerCaptures.set(ctx, capture);
+    }, error => Logger.warn(LogCategory.DDRAW, `DirectDraw render-worker startup: ${String(error)}`));
+    runtimeWorkers.set(ctx, ready);
+    return ready;
+}
+
+export function resetDDrawWorkerCapture(ctx: DDrawContext): void {
+    runtimeWorkers.delete(ctx);
+    const capture = ddrawWorkerCaptures.get(ctx);
+    ddrawWorkerCaptures.delete(ctx);
+    ddrawTransferSamples.delete(ctx);
+    if (capture) void capture.dispose().catch(error =>
+        Logger.warn(LogCategory.DDRAW, `Discarding DirectDraw worker resources: ${String(error)}`));
+}
+
 export class DDrawWorkerCapture implements DDrawPacketObserver {
-    static async start(ctx: DDrawContext): Promise<DDrawWorkerCapture> {
+    static async start(ctx: DDrawContext, live: boolean): Promise<DDrawWorkerCapture> {
+        const executor = ctx.executor;
         const client = await acquireSplitRenderClient(ctx.process.dispatcher,
             { kind: "ddraw", label: "DirectDraw", logCategory: LogCategory.DDRAW, packetOnly: true });
         if (!client) throw new Error("Shared DirectDraw render worker unavailable");
-        const capture = new DDrawWorkerCapture(ctx, client);
-        if (ctx.executor) ddrawPacketObservers.set(ctx.executor, capture);
+        if (!executor || ctx.executor !== executor) throw new Error("DirectDraw executor changed during worker initialization");
+        const capture = new DDrawWorkerCapture(ctx, client, live);
+        ddrawPacketObservers.set(executor, capture);
         return capture;
     }
 
+    readonly geometry = startDDrawTransferCensus(0, true);
     private readonly slot = nextSlot++;
+    private closed = false;
     private readonly resources = new WeakMap<object, Source>();
     private nextBackingId = 1;
     private commands: PendingCommand[] = [];
@@ -41,8 +78,17 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     private unavailableCopies = 0;
     private gpuSnapshots = 0;
     private latestTarget: { ref: DDrawBackingRef; texture: GPUTexture } | null = null;
+    private readonly depthClears = new Map<number, Array<{ left: number; top: number; right: number; bottom: number }>>();
+    private readonly seededTargets = new Set<number>();
+    private readonly sceneTargets = new Map<DDrawBackingRef, { state: DirectDrawSurfaceState; texture: GPUTexture }>();
+    private liveDraws = 0;
+    private importedScenes = 0;
+    private presentedFrames = 0;
+    private screen: PacketScreen | null = null;
+    private readonly sceneImages = new WeakMap<GPUTexture, { ref: DDrawBackingRef; version: number }>();
 
-    private constructor(private readonly ctx: DDrawContext, private readonly client: SplitRenderClient) {}
+    private constructor(private readonly ctx: DDrawContext, private readonly client: SplitRenderClient,
+        readonly live: boolean) {}
 
     private surface(state: DirectDrawSurfaceState): Source {
         // Aliased COM wrappers and Flip-chain slots can name the same GPU storage.
@@ -102,37 +148,166 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         viewport?: Extract<Command, { type: "clear" }>["viewport"],
         rects?: Extract<Command, { type: "clear" }>["rects"], stencil?: number): void {
         if (this.error) return;
-        this.commands.push({ type: "clear", surface: this.surface(target).ref, flags, color, depth,
+        const surface = this.surface(target).ref;
+        if (this.live) {
+            const area = viewport ? { left: viewport.x, top: viewport.y,
+                right: viewport.x + viewport.width, bottom: viewport.y + viewport.height }
+                : { left: 0, top: 0, right: target.width, bottom: target.height };
+            const bounds = rects?.length ? rects.map(rect => ({ left: Math.max(area.left, rect.x1),
+                top: Math.max(area.top, rect.y1), right: Math.min(area.right, rect.x2),
+                bottom: Math.min(area.bottom, rect.y2) })) : [area];
+            if (flags & D3DCLEAR_ZBUFFER) {
+                const clear = this.depthClears.get(surface.id) ?? [];
+                clear.push(...bounds);
+                this.depthClears.set(surface.id, clear);
+            }
+            const fullColor = (flags & D3DCLEAR_TARGET) !== 0 && bounds.some(rect =>
+                rect.left <= 0 && rect.top <= 0 && rect.right >= target.width && rect.bottom >= target.height);
+            if (fullColor) this.seededTargets.add(surface.id);
+            else this.seedTarget(target, surface);
+        }
+        this.commands.push({ type: "clear", surface, flags, color, depth,
             viewport: viewport ? { ...viewport } : undefined, rects: rects?.map(rect => ({ ...rect })), stencil });
         if (this.commands.length >= 256) this.flush();
     }
 
+    private seedTarget(state: DirectDrawSurfaceState, surface: DDrawBackingRef): boolean {
+        if (this.seededTargets.has(surface.id)) return true;
+        const device = this.ctx.backend?.getDevice(), queue = this.ctx.backend?.getQueue();
+        const texture = state.gpuTexture;
+        if (!device || !queue || !texture) return false;
+        this.ctx.executor?.flush();
+        this.gpuSnapshots++;
+        this.commands.push(readGpuTextureRgba(device, queue, texture, texture.width, texture.height)
+            .then(rgba => ({ type: "upload" as const, surface, rgba }))
+            .catch(error => { this.error = String(error); return null; }));
+        this.seededTargets.add(surface.id);
+        return true;
+    }
+
     copy(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState): void {
         if (this.error) return;
-        const from = this.texture(src, this.ctx.process.getCurrentMemory());
+        const source = this.surface(src).ref;
+        const from = this.sceneTargets.has(source) ? source : this.texture(src, this.ctx.process.getCurrentMemory());
         if (!from) { this.unavailableCopies++; return; }
         this.commands.push({ type: "copy", from, to: this.surface(dst).ref });
         if (this.commands.length >= 256) this.flush();
     }
 
-    draw(target: DirectDrawSurfaceState, textures: readonly (DirectDrawSurfaceState | null)[],
-        mem: Uint8Array, draw: Omit<Draw, "type" | "surface" | "stages">): void {
+    blit(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState, srcRect: Rect, dstRect: Rect,
+        colorKey?: { low: number; high: number }): void {
         if (this.error) return;
+        const source = this.surface(src).ref, to = this.surface(dst).ref;
+        const from = this.sceneTargets.has(source) ? source : this.texture(src, this.ctx.process.getCurrentMemory());
+        if (!from || !this.seedTarget(dst, to)) { this.unavailableCopies++; return; }
+        this.commands.push({ type: "blit", from, to, src: { ...srcRect }, dst: { ...dstRect },
+            colorKey: colorKey ? { ...colorKey } : undefined });
+        if (this.commands.length >= 256) this.flush();
+    }
+
+    draw(target: DirectDrawSurfaceState, textures: readonly (DirectDrawSurfaceState | null)[],
+        mem: Uint8Array, draw: Omit<Draw, "type" | "surface" | "stages">): boolean {
+        if (this.error) return false;
+        const surface = this.surface(target).ref;
+        if (this.live) {
+            const { x, y, width, height } = draw.viewport;
+            const hasDepth = !draw.renderStates[D3DRENDERSTATE_ZENABLE] ||
+                this.depthClears.get(surface.id)?.some(rect =>
+                    rect.left <= x && rect.top <= y && rect.right >= x + width && rect.bottom >= y + height);
+            if (!target.gpuTexture || target.activeLeaseId !== undefined || !hasDepth || !this.seedTarget(target, surface)) {
+                this.unavailableInputs++;
+                if (this.sceneTargets.has(surface)) this.error = "DirectDraw target changed after a scene was delegated";
+                return false;
+            }
+        }
         const stages: Draw["stages"] = [];
         for (const texture of textures) {
             const ref = texture ? this.texture(texture, mem) : null;
             if (ref === undefined) {
                 this.unavailableInputs++;
+                if (this.live && this.sceneTargets.size) this.error = "Unsupported texture after a DirectDraw scene was delegated";
                 if (this.commands.length >= 256) this.flush();
-                return;
+                return false;
             }
             stages.push(ref);
         }
-        const surface = this.surface(target).ref;
         this.commands.push({ ...draw, type: "draw", surface, stages });
-        if (target.gpuTexture) this.latestTarget = { ref: surface, texture: target.gpuTexture };
+        this.seededTargets.add(surface.id);
+        if (target.gpuTexture) {
+            this.latestTarget = { ref: surface, texture: target.gpuTexture };
+            if (this.live) {
+                this.sceneTargets.set(surface, { state: target, texture: target.gpuTexture });
+                this.liveDraws++;
+            }
+        }
         this.sent++;
         if (this.commands.length >= 256) this.flush();
+        return this.live;
+    }
+
+    async endScene(): Promise<void> {
+        if (!this.live) return;
+        const targets = [...this.sceneTargets];
+        this.sceneTargets.clear();
+        this.depthClears.clear();
+        this.seededTargets.clear();
+        if (!targets.length) return;
+        this.flush(true);
+        type Reply = { rgba?: Uint8Array; error?: string };
+        const pending = this.tail.then(async () => {
+            if (this.error) throw new Error(this.error);
+            return Promise.all(targets.map(([surface]) => this.client.packet("ddraw", this.slot, { type: "batch",
+                commands: [], finish: { type: "read", surface } } satisfies DDrawPacket) as Promise<Reply>));
+        });
+        this.tail = pending.then(() => {}, error => { this.error = String(error); });
+        const replies = await pending;
+        if (this.closed) return;
+        const executor = this.ctx.executor;
+        if (!executor) throw new Error("DirectDraw scene lost its front executor");
+        for (const [index, [ref, { state, texture }]] of targets.entries()) {
+            const reply = replies[index]!;
+            if (!reply.rgba || reply.rgba.length !== state.width * state.height * 4 ||
+                state.gpuTexture !== texture || state.activeLeaseId !== undefined) {
+                throw new Error(reply.error ?? "DirectDraw scene target changed while its worker was rendering");
+            }
+            executor.uploadImageData(state, new ImageData(new Uint8ClampedArray(reply.rgba), state.width, state.height));
+            if (isRenderSurface(state)) {
+                // The completed image already crossed the worker boundary. A Lock at this
+                // content version can use the existing owned RGBA scratch without a second GPU read.
+                state.rgbaScratch = reply.rgba;
+                state.rgbaScratchVersion = state.version;
+                this.sceneImages.set(texture, { ref, version: state.version });
+            }
+        }
+        this.importedScenes++;
+    }
+
+    hasSceneImage(state: DirectDrawSurfaceState): boolean {
+        if (this.closed || !this.live || !isRenderSurface(state) || state.gpuDirty || !state.gpuTexture) return false;
+        return this.sceneImages.get(state.gpuTexture)?.version === state.version;
+    }
+
+    async present(state: DirectDrawSurfaceState, background: GPUColor,
+        overlay: (view: GPUTextureView, encoder: GPUCommandEncoder) => void): Promise<boolean> {
+        const backend = this.ctx.backend, texture = state.gpuTexture;
+        if (!backend || !texture || !this.hasSceneImage(state)) return false;
+        const image = this.sceneImages.get(texture)!;
+        const result = await this.client.packet("ddraw", this.slot, { type: "batch", commands: [],
+            finish: { type: "present", surface: image.ref, background } } satisfies DDrawPacket) as {
+                bitmap?: ImageBitmap; rect?: PublishedPresentRect | null; error?: string;
+            };
+        if (!result.bitmap) {
+            if (result.error) this.error = result.error;
+            return false;
+        }
+        if (state.gpuTexture !== texture || !this.hasSceneImage(state)) {
+            result.bitmap.close();
+            return false;
+        }
+        this.screen ??= new PacketScreen(backend, false);
+        if (!this.screen.import(result.bitmap, result.rect ?? null, overlay)) return false;
+        this.presentedFrames++;
+        return true;
     }
 
     private flush(finish = false): void {
@@ -183,17 +358,36 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         return { pixels: left.length, differing };
     }
 
-    async finish(compare = false) {
+    private detachObserver(): void {
         const executor = this.ctx.executor;
         if (executor && ddrawPacketObservers.get(executor) === this) ddrawPacketObservers.delete(executor);
+    }
+
+    async dispose(): Promise<void> {
+        if (this.closed) return;
+        this.closed = true;
+        this.detachObserver();
+        this.screen?.destroy();
+        this.commands = [];
+        this.sceneTargets.clear();
+        await this.tail;
+        await this.client.packet("ddraw", this.slot, { type: "drop" } satisfies DDrawPacket);
+    }
+
+    stats() {
+        return { sent: this.sent, unavailableInputs: this.unavailableInputs, unavailableCopies: this.unavailableCopies,
+            gpuSnapshots: this.gpuSnapshots, liveDraws: this.liveDraws, importedScenes: this.importedScenes,
+            presentedFrames: this.presentedFrames, metrics: this.latestMetrics, error: this.error };
+    }
+
+    async finish(compare = false) {
+        this.detachObserver();
         this.flush(true);
         try {
             await this.tail;
-            return { sent: this.sent, unavailableInputs: this.unavailableInputs,
-                unavailableCopies: this.unavailableCopies, gpuSnapshots: this.gpuSnapshots,
-                metrics: this.latestMetrics, error: this.error, pixels: compare ? await this.comparePixels() : undefined };
+            return { ...this.stats(), pixels: compare ? await this.comparePixels() : undefined };
         } finally {
-            await this.client.packet("ddraw", this.slot, { type: "drop" } satisfies DDrawPacket);
+            await this.dispose();
         }
     }
 }

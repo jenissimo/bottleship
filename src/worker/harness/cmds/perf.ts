@@ -1112,6 +1112,11 @@ export function registerPerfCommands(svc: HarnessService): void {
         guestPresentSerial: sys().services.render.getGuestPresentSerial(),
     }));
 
+    svc.register("ddrawRenderWorkerStats", () => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        return context ? ddrawWorkerCaptures.get(context)?.stats() ?? null : null;
+    });
+
     /** Exercise worker-owned DirectDraw storage without changing the guest device. */
     svc.register("ddrawRenderPacketProbe", async () => {
         const process = proc();
@@ -1129,7 +1134,8 @@ export function registerPerfCommands(svc: HarnessService): void {
         let worker: Awaited<ReturnType<DDrawWorkerCapture["finish"]>> | undefined;
         if (action === "arm") {
             if (ddrawWorkerCaptures.has(context)) throw new HarnessError("Stop the active worker capture first", HarnessErrorCode.BAD_ARGS);
-            const capture = args[2] === true ? await DDrawWorkerCapture.start(context) : undefined;
+            const live = args[2] === "live";
+            const capture = live || args[2] === true ? await DDrawWorkerCapture.start(context, live) : undefined;
             if (capture) {
                 ddrawWorkerCaptures.set(context, capture);
                 present = sys().services.render.getGuestPresentSerial();

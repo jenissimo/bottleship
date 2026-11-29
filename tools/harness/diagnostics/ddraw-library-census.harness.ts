@@ -6,6 +6,8 @@
  * Set DDRAW_CENSUS_COPY_GEOMETRY=1 to render those draws from owned packets.
  * Set DDRAW_CENSUS_RENDER_WORKER=1 to replay those packets on the shared worker.
  * Set DDRAW_CENSUS_COMPARE_PIXELS=1 to require exact last-target pixels.
+ * Set DDRAW_CENSUS_LIVE=1 to route scenes through the shared worker.
+ * Set DDRAW_CENSUS_WORKER_PRESENT=1 to require its fullscreen scanout path.
  */
 import { closeHarnessConnection, harness } from "../../harness";
 
@@ -20,7 +22,9 @@ const root = process.env.WGB_ROOT;
 const duration = Number(process.env.DDRAW_CENSUS_MS ?? "15000");
 const geometryFrames = Number(process.env.DDRAW_CENSUS_FRAMES ?? "0");
 const comparePixels = process.env.DDRAW_CENSUS_COMPARE_PIXELS === "1";
-const worker = comparePixels || process.env.DDRAW_CENSUS_RENDER_WORKER === "1";
+const workerPresent = process.env.DDRAW_CENSUS_WORKER_PRESENT === "1";
+const live = workerPresent || process.env.DDRAW_CENSUS_LIVE === "1";
+const worker = live || comparePixels || process.env.DDRAW_CENSUS_RENDER_WORKER === "1";
 const copyGeometry = worker || process.env.DDRAW_CENSUS_COPY_GEOMETRY === "1";
 if (copyGeometry && !geometryFrames) throw new Error("Set DDRAW_CENSUS_FRAMES to replay owned geometry");
 if (!Number.isSafeInteger(geometryFrames) || geometryFrames < 0 || geometryFrames > 10000) {
@@ -50,7 +54,7 @@ try {
             .openWgb(`${root.replace(/[\\/]$/, "")}/${bundle}`, { reload: false });
         if (geometryFrames) {
             scenario.tickFrames(180, { park: true })
-                .call("ddrawTransferCensus", "arm", copyGeometry, worker)
+                .call("ddrawTransferCensus", "arm", copyGeometry, live ? "live" : worker)
                 .tickFrames(geometryFrames, { park: true })
                 .call("ddrawTransferCensus", "stop", comparePixels);
         } else {
@@ -64,6 +68,7 @@ try {
             draws: number; presents: number; invalidRanges: number; packetDraws: number;
             worker?: { sent: number; unavailableInputs: number; error: string | null;
                 pixels?: { pixels: number; differing: number } | null;
+                liveDraws?: number; importedScenes?: number; presentedFrames?: number;
                 metrics?: { drawReq: number; skipBadRange: number } };
         } | undefined;
         if (!result.ok || count === 0 || (geometryFrames &&
@@ -71,7 +76,9 @@ try {
                 (copyGeometry && geometry.packetDraws !== geometry.draws) ||
                 (worker && (!geometry.worker?.sent || geometry.worker.error ||
                     geometry.worker.metrics?.drawReq !== geometry.worker.sent || geometry.worker.metrics.skipBadRange)) ||
-                (comparePixels && (!geometry.worker?.pixels?.pixels || geometry.worker.pixels.differing !== 0))))) {
+                (comparePixels && (!geometry.worker?.pixels?.pixels || geometry.worker.pixels.differing !== 0)) ||
+                (live && (!geometry.worker?.importedScenes || geometry.worker.liveDraws !== geometry.draws)) ||
+                (workerPresent && !geometry.worker?.presentedFrames)))) {
             noCoverage.push(bundle);
         }
         decisions += count;

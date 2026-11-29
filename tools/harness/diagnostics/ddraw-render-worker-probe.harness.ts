@@ -9,10 +9,11 @@ try {
         .tickFrames(180, { park: true }).call("ddrawRenderPacketProbe").logs(35).pause().run();
     const sample = result.named.ddrawRenderPacketProbe as { inside: number[]; outside: number[];
         metrics: { drawReq: number; drawIndexedReq: number; skipBadRange: number; skipNoRT: number };
-        rejectedReleasedBacking: boolean } | undefined;
+        rejectedReleasedBacking: boolean; keyedInside: number[]; keyedOutside: number[] } | undefined;
     console.log(JSON.stringify({ sample, error: result.error }));
     if (!result.ok || !sample || sample.inside.join() !== "255,0,0,255" ||
         sample.outside.join() !== "0,0,255,255" || !sample.rejectedReleasedBacking ||
+        sample.keyedInside.join() !== "255,0,0,255" || sample.keyedOutside.join() !== "0,255,0,255" ||
         sample.metrics.drawReq !== 1 || sample.metrics.drawIndexedReq !== 1 ||
         sample.metrics.skipBadRange || sample.metrics.skipNoRT) {
         console.log(JSON.stringify(result.named.logs));

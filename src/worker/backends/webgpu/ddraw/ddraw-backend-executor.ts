@@ -2150,7 +2150,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 { left: 0, top: 0, right: w, bottom: h }
             );
             this.flush();
-            ddrawPacketObservers.get(this)?.copy(src, dst);
             return;
         }
 
@@ -2230,6 +2229,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const colorKeyLow = decodeColorKeyToRGBA(colorKey.low, srcFormat);
         const colorKeyHigh = decodeColorKeyToRGBA(colorKey.high, srcFormat);
 
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect, colorKey);
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);
@@ -2323,6 +2323,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             this.syncSurfaceFromMemory(dstState);
         }
 
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect);
         this.ensureBlitSlot();
         this.noteRecordedTexture(srcState.gpuTexture);
         this.noteRecordedTexture(dstState.gpuTexture);

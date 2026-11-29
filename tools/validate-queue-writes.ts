@@ -47,6 +47,8 @@ const PINS: Record<string, Census> = {
     "src/worker/backends/webgpu/ddraw/compute/vertex-converter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // mip levels of a texture (guarded).
     "src/worker/backends/webgpu/ddraw/mip-generator.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 1 },
+    // Render-worker canvas present. The source surface is flushed by prepareSurfaceReadback.
+    "src/worker/modules/ddraw/render-packets.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // canvas readback, canvas present, phase blend, palette convert (after flush), RGB565 convert (guarded).
     "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 5, guardedSubmit: 2 },
     // fresh-texture clear; partial, RGB565 x2 and full uploads (guarded).

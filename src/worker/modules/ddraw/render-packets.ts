@@ -5,6 +5,7 @@ import { readGpuTextureRgba } from "../../backends/webgpu/shared/gpu-readback";
 import { getPresentRect } from "../../backends/webgpu/shared/present-geometry";
 import type { RenderPacketReply } from "../../render/split/render-packets";
 import type { RenderSurface } from "./com-objects";
+import type { Rect } from "./helpers";
 import type { DDrawGeometryPacket } from "./d3d/transfer-census";
 import type { FFPLightingState } from "./d3d/ffp-lighting";
 
@@ -23,12 +24,15 @@ type DDrawCommand =
         geometry: DDrawGeometryPacket; viewport: Viewport; stages: (DDrawBackingRef | null)[];
         renderStates: Int32Array; textureStates: Int32Array; mvp?: Float32Array;
         texMatrices?: (Float32Array | null)[]; lighting?: FFPLightingState }
-    | { type: "copy"; from: DDrawBackingRef; to: DDrawBackingRef };
+    | { type: "copy"; from: DDrawBackingRef; to: DDrawBackingRef }
+    | { type: "blit"; from: DDrawBackingRef; to: DDrawBackingRef; src: Rect; dst: Rect;
+        colorKey?: { low: number; high: number } };
 
 export type DDrawPacket = { type: "drop" } | {
     type: "batch";
     commands: DDrawCommand[];
-    finish?: { type: "flush" } | { type: "read" | "present"; surface: DDrawBackingRef };
+    finish?: { type: "flush" } | { type: "read"; surface: DDrawBackingRef }
+        | { type: "present"; surface: DDrawBackingRef; background: GPUColor };
 };
 
 type Backing = { generation: number; state: RenderSurface };
@@ -115,6 +119,12 @@ function runCommand(renderer: Renderer, command: DDrawCommand): void {
         case "copy":
             executor.copySurfaceGpuToGpu(getSurface(renderer, command.from), getSurface(renderer, command.to));
             return;
+        case "blit": {
+            const from = getSurface(renderer, command.from), to = getSurface(renderer, command.to);
+            if (command.colorKey) executor.blitWithColorKey(from, to, command.src, command.dst, command.colorKey);
+            else executor.blitWithShaderCopy(from, to, command.src, command.dst);
+            return;
+        }
     }
 }
 
@@ -155,7 +165,7 @@ export async function replayDDrawPacket(
     const out = context.getCurrentTexture();
     const encoder = device.createCommandEncoder();
     backend.drawTexture(texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }), out.createView(), encoder,
-        true, undefined, undefined, { r: 0, g: 0, b: 0, a: 1 }, undefined, {
+        true, undefined, undefined, finish.background, undefined, {
             srcW: texture.width, srcH: texture.height, outW: out.width, outH: out.height, toCanvas: true,
         });
     queue.submit([encoder.finish()]);

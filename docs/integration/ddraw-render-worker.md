@@ -58,6 +58,19 @@ set to the local bundle. It compares fingerprints at matching presents
 across two ordinary boots and one copy-geometry boot. This step checks
 geometry replay while surface state and the GPU executor stay local.
 
+Set `DDRAW_CENSUS_RENDER_WORKER=1` to send the same game draws and their
+texture inputs to the shared render worker. Add
+`DDRAW_CENSUS_COMPARE_PIXELS=1` to compare the last draw target with the
+ordinary executor. The report includes consumed draw requests, unsupported
+inputs and local GPU snapshots. Run
+`tools/harness/diagnostics/ddraw-render-worker-probe.harness.ts` to check
+allocation, indexed drawing, copying, readback and release on that worker.
+
+`DDRAW_CENSUS_LIVE=1` delegates scene draws during the diagnostic window.
+The delegate seeds retained colour before partial clears and tracks depth
+clears by viewport. EndScene imports the completed colour before the guest
+uses the local surface.
+
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a
 software-composited primary, a flip chain with aliases, a GPU-to-CPU blit,
