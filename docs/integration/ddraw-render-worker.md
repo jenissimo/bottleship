@@ -64,12 +64,23 @@ texture inputs to the shared render worker. Add
 ordinary executor. The report includes consumed draw requests, unsupported
 inputs and local GPU snapshots. Run
 `tools/harness/diagnostics/ddraw-render-worker-probe.harness.ts` to check
-allocation, indexed drawing, copying, readback and release on that worker.
+allocation, indexed drawing, copying, color-key blits, selected-mip readback
+and release on that worker.
 
 `DDRAW_CENSUS_LIVE=1` delegates scene draws during the diagnostic window.
 The delegate seeds retained colour before partial clears and tracks depth
 clears by viewport. EndScene imports the completed colour before the guest
-uses the local surface.
+uses the local surface. The same RGBA buffer can satisfy a subsequent Lock
+at that content version without a second GPU download. A successive scene
+can retain the previous worker color for the same physical backing and
+version. When a texture returns to the pool, the worker retires its backing
+before a later allocation can reuse the local handle.
+
+Set `DDRAW_CENSUS_WORKER_PRESENT=1` to require direct fullscreen scanout from
+the worker. The emulator worker still composites the video plane and GDI.
+To exercise normal startup outside a diagnostic window, set the worker flag
+`__ddrawRenderWorker` before boot. `ddrawRenderWorkerStats` reports delegated
+draws, imported scenes, direct presents, backing retirements and errors.
 
 Compare in-process and render-worker runs at the same present boundaries.
 Match pixels and draw work for Porsche and a D3D7 title, and exercise a

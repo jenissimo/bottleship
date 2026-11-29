@@ -19,6 +19,7 @@ export async function probeDDrawRenderPacket(process: Process) {
     const target: DDrawBackingRef = { id: 1, generation: 1 };
     const copy: DDrawBackingRef = { id: 2, generation: 1 };
     const colorKeyTarget: DDrawBackingRef = { id: 3, generation: 1 };
+    const mipTexture: DDrawBackingRef = { id: 4, generation: 1 };
     const width = 8, height = 8;
     const description = { width, height, pitch: width * 4, caps: DDSCAPS_3DDEVICE,
         format: { flags: DDPF_RGB | DDPF_ALPHAPIXELS, bpp: 32, rMask: 0x00ff0000, gMask: 0x0000ff00, bMask: 0x000000ff, aMask: 0xff000000 } };
@@ -65,10 +66,26 @@ export async function probeDDrawRenderPacket(process: Process) {
             ], finish: { type: "read", surface: colorKeyTarget },
         } satisfies DDrawPacket) as { rgba?: Uint8Array; error?: string };
         if (!blitted.rgba) throw new Error(blitted.error ?? "DirectDraw color-key blit returned no pixels");
+        const solid = (width: number, height: number, rgba: number[]) => {
+            const pixels = new Uint8Array(width * height * 4);
+            for (let i = 0; i < pixels.length; i += 4) pixels.set(rgba, i);
+            return pixels;
+        };
+        const rgba = solid(width, height, [0, 0, 0, 255]);
+        const mips = [solid(4, 4, [0, 255, 255, 255]), solid(2, 2, [255, 255, 0, 255])];
+        const mip = await client.packet("ddraw", slot, {
+            type: "batch", commands: [
+                { type: "create", surface: mipTexture, description: { ...description, caps: DDSCAPS_TEXTURE,
+                    gpuTextureFormat: "rgba8unorm" }, mipCount: 3 },
+                { type: "upload", surface: mipTexture, rgba, mips },
+            ], finish: { type: "read", surface: mipTexture, level: 2 },
+        } satisfies DDrawPacket, [rgba.buffer, ...mips.map(level => level.buffer)]) as { rgba?: Uint8Array; error?: string };
+        if (mip.rgba?.length !== 16) throw new Error(mip.error ?? "Missing 2x2 DirectDraw mip");
         const released = await client.packet("ddraw", slot, { type: "batch",
             commands: [{ type: "release", surface: copy }], finish: { type: "read", surface: copy } } satisfies DDrawPacket) as { error?: string };
         return { inside: sample(reply.rgba, 1, 1), outside: sample(reply.rgba, 7, 7), metrics: reply.metrics,
             keyedInside: sample(blitted.rgba, 1, 1), keyedOutside: sample(blitted.rgba, 7, 7),
+            mipPixel: Array.from(mip.rgba.subarray(0, 4)),
             rejectedReleasedBacking: released.error?.includes("invalid DirectDraw backing") === true };
     } finally {
         await client.packet("ddraw", slot, { type: "drop" } satisfies DDrawPacket);

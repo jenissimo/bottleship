@@ -15,9 +15,9 @@ type SourceRect = { x: number; y: number; width: number; height: number };
 type ClearRect = { x1: number; y1: number; x2: number; y2: number };
 
 type DDrawCommand =
-    | { type: "create"; surface: DDrawBackingRef; description: SurfaceDescription }
+    | { type: "create"; surface: DDrawBackingRef; description: SurfaceDescription; mipCount?: number }
     | { type: "release"; surface: DDrawBackingRef }
-    | { type: "upload"; surface: DDrawBackingRef; rgba: Uint8Array }
+    | { type: "upload"; surface: DDrawBackingRef; rgba: Uint8Array; mips?: Uint8Array[] }
     | { type: "clear"; surface: DDrawBackingRef; flags: number; color: number; depth: number;
         viewport?: SourceRect; rects?: ClearRect[]; stencil?: number }
     | { type: "draw"; surface: DDrawBackingRef; primitive: number; fvf: number; indexCount: number;
@@ -31,7 +31,7 @@ type DDrawCommand =
 export type DDrawPacket = { type: "drop" } | {
     type: "batch";
     commands: DDrawCommand[];
-    finish?: { type: "flush" } | { type: "read"; surface: DDrawBackingRef }
+    finish?: { type: "flush" } | { type: "read"; surface: DDrawBackingRef; level?: number }
         | { type: "present"; surface: DDrawBackingRef; background: GPUColor };
 };
 
@@ -80,6 +80,14 @@ function runCommand(renderer: Renderer, command: DDrawCommand): void {
                 ...description, surfaceType: "render_surface", surfacePtr: surface.id, attachedSurfaceAddr: 0,
                 writeGeneration: 0, mode: "GPU_ONLY", version: 0, gpuDirty: false, everLocked: false, lastUploadVersion: -1,
             };
+            const { mipCount } = command;
+            if (mipCount !== undefined) {
+                const maxMipCount = Math.floor(Math.log2(Math.max(state.width, state.height))) + 1;
+                if (!Number.isInteger(mipCount) || mipCount < 1 || mipCount > maxMipCount ||
+                    !executor.preparePacketMipChain(state, mipCount)) {
+                    throw new Error("DirectDraw mip allocation does not match its backing extent");
+                }
+            }
             renderer.surfaces.set(surface.id, { generation: surface.generation, state });
             return;
         }
@@ -96,6 +104,22 @@ function runCommand(renderer: Renderer, command: DDrawCommand): void {
             const pixels = new Uint8ClampedArray(command.rgba.buffer as ArrayBuffer,
                 command.rgba.byteOffset, command.rgba.byteLength);
             executor.uploadImageData(surface, new ImageData(pixels, surface.width, surface.height));
+            if (command.mips?.length) {
+                const texture = surface.gpuTexture;
+                if (!texture || texture.format !== "rgba8unorm" || command.mips.length + 1 !== texture.mipLevelCount) {
+                    throw new Error("DirectDraw mip upload does not match its backing layout");
+                }
+                executor.flush();
+                const queue = renderer.device.queue;
+                for (const [i, mip] of command.mips.entries()) {
+                    const level = i + 1;
+                    const width = Math.max(1, surface.width >>> level);
+                    const height = Math.max(1, surface.height >>> level);
+                    if (mip.byteLength !== width * height * 4) throw new Error("Invalid DirectDraw mip extent");
+                    queue.writeTexture({ texture, mipLevel: level }, mip as Uint8Array<ArrayBuffer>,
+                        { bytesPerRow: width * 4 }, { width, height });
+                }
+            }
             return;
         }
         case "clear":
@@ -159,7 +183,12 @@ export async function replayDDrawPacket(
     if (!texture) throw new Error("DirectDraw backing has no texture");
     const metrics = { ...executor.getRenderStats() };
     if (finish.type === "read") {
-        const rgba = await readGpuTextureRgba(device, queue, texture, texture.width, texture.height);
+        const level = finish.level ?? 0;
+        if (!Number.isInteger(level) || level < 0 || level >= texture.mipLevelCount) {
+            throw new Error("Invalid DirectDraw readback mip level");
+        }
+        const rgba = await readGpuTextureRgba(device, queue, texture, Math.max(1, texture.width >>> level),
+            Math.max(1, texture.height >>> level), level);
         return { value: { rgba, metrics }, transfer: rgba.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
     const out = context.getCurrentTexture();

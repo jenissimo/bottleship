@@ -25,6 +25,7 @@ import { DDSCAPS_TEXTURE } from "./constants";
 import { ensureGpuTextureForBlt } from "./surface-blt-flip";
 import type { DDrawContext } from "./context";
 import { ddrawWorkerCaptures } from "./worker-capture";
+import { retireDDrawBacking } from "./packet-observer";
 import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
@@ -1035,6 +1036,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }
@@ -1163,6 +1165,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }

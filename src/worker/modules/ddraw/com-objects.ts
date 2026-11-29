@@ -6,6 +6,7 @@ import { System } from "../../core/system";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { leaseRegistry } from "../../core/memory/lease-registry";
 import { runSurfaceTeardownHooks } from "./surface-teardown";
+import { retireDDrawBacking } from "./packet-observer";
 import {
     IID_IDirect3D,
     IID_IDirect3D2,
@@ -797,6 +798,7 @@ export class DirectDrawSurfaceObject extends BaseComObject {
         }
 
         runSurfaceTeardownHooks(this.state);
+        retireDDrawBacking(this.state);
 
         // Deferred destruction of GPU resources
         // WebGPU commands are asynchronous - if we destroy texture immediately,
@@ -814,6 +816,7 @@ export class DirectDrawSurfaceObject extends BaseComObject {
                     );
                 } else {
                     try {
+                        retireDDrawBacking(deadGpu);
                         deadGpu.destroy();
                         Logger.log(LogCategory.COM,
                             `DirectDrawSurfaceObject: destroyed GPU texture for surface ` +

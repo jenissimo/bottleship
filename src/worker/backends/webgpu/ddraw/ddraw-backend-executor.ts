@@ -3973,7 +3973,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
     // ===== Private Helpers =====
 
-    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState): void {
+    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState, mipCount?: number): void {
         if (state.gpuTextureView) return;
 
         const device = this.backend.getDevice();
@@ -4029,6 +4029,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (mipEligible && state.mipSublevels && state.mipSublevels.length > 0) {
             mipLevels = Math.min(mipLevels, 1 + state.mipSublevels.length);
         }
+        mipLevels = mipCount ?? mipLevels;
 
         // NOTE: Texture usage includes COPY_DST for TextureConverter.convertToTexture() which uses
         // copyBufferToTexture (not storage texture binding), so STORAGE_BINDING is not needed.
@@ -4340,7 +4341,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             && tex.sampledContentVersion !== surfaceContentVersion(tex);
     }
 
-    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): void {
+    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): boolean {
         const justCreated = !tex.gpuTextureView;
         this.ensureSurfaceGPUResources(tex);
         // If GPU texture was just created, force dirty to guarantee initial upload
@@ -4414,6 +4415,19 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         tex.sampledEncoderEpoch = this.encoderEpoch;
         tex.sampledContentVersion = surfaceContentVersion(tex);
         this.noteRecordedTexture(tex.gpuTexture);
+        return syncDecision.needed;
+    }
+
+    preparePacketTexture(state: DirectDrawSurfaceState): { refreshed: boolean; cpuHash?: number } | null {
+        if (this.deviceLost) return null;
+        const refreshed = this.prepareStageTexture(0, state);
+        return state.gpuTexture ? { refreshed, cpuHash: this.cpuContentHashes.get(state.surfacePtr >>> 0) } : null;
+    }
+
+    preparePacketMipChain(state: DirectDrawSurfaceState, count: number): GPUTexture | null {
+        if (this.deviceLost) return null;
+        this.ensureSurfaceGPUResources(state, count);
+        return state.gpuTexture ?? null;
     }
 
     /** Bit-cast a DWORD render state to its float value (POINTSIZE/SCALE are stored as floats). */
