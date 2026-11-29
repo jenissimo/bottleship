@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
-import { coCreateMlang, liveMlangInstances } from '../../src/worker/modules/ole32-mlang-font-link';
+import { coCreateMlang, liveMlangInstances, captureMlang, restoreMlang } from '../../src/worker/modules/ole32-mlang-font-link';
 import { GDIContext } from '../../src/worker/modules/gdi32/context';
 import { addMemoryFontResource, removeMemoryFontResource, installedFontCoverage } from '../../src/worker/modules/gdi32/font-resource';
 import { checkComGuard, resetComMemory, snapshotComVtableOwners } from '../../src/worker/core/com/com-memory';
@@ -121,5 +121,28 @@ test('a live MLang object is counted for the savestate refusal until its last re
     expect(invoke(primary,0,[1024,2052])).toBe(0);
     expect(liveMlangInstances(process)).toBe(1);
     expect(invoke(primary,2)).toBe(1); expect(invoke(primary,2)).toBe(0);
+    expect(liveMlangInstances(process)).toBe(0);
+});
+
+test('restores both live MLang interfaces and their shared reference count', () => {
+    expect(coCreateMlang(process, CLASS, MULTI, 2048)).toBe(0);
+    const primary = view().getUint32(2048, true);
+    expect(invoke(primary, 0, [1024, 2052])).toBe(0);
+    const link = view().getUint32(2052, true);
+    const saved = captureMlang(process);
+    const stubs = new Map(Array.from(namesByStub, ([address, name]) => [name.toLowerCase(), address]));
+    process.resetGeneration++;
+    handlers.clear();
+    process.thunkGenerator.generateStubDll = (_name, methods) => ({
+        baseAddress: 0x20000, stubCode: new Uint8Array(),
+        exportTable: new Map(methods.map(method => [method.name.toLowerCase(), stubs.get(method.name.toLowerCase())!])),
+    });
+    restoreMlang(process, saved);
+    expect(liveMlangInstances(process)).toBe(1);
+    expect(invoke(link, 0, [1040, 2056])).toBe(0);
+    expect(view().getUint32(2056, true)).toBe(primary);
+    expect(invoke(primary, 2)).toBe(2);
+    expect(invoke(link, 2)).toBe(1);
+    expect(invoke(primary, 2)).toBe(0);
     expect(liveMlangInstances(process)).toBe(0);
 });

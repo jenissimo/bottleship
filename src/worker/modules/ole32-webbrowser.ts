@@ -2,7 +2,7 @@ import type { Process } from '../core/process';
 import type { ThunkImplementation, ThunkResult } from '../core/thunking/thunk-dispatcher';
 import { SystemResourceProvider } from '../core/resources/system-resource-provider';
 import { installComVtable } from '../core/com/install-com-vtable';
-import { allocateComObject, freeComObject } from '../core/com/com-memory';
+import { allocateComObject, checkComGuard, freeComObject } from '../core/com/com-memory';
 import { readGuidFromMem } from '../core/com/typelib/typelib-types';
 import { Mem } from '../core/memory/mem-accessor';
 import { Logger, LogCategory } from '../core/logger';
@@ -82,7 +82,8 @@ interface Instance {
     left: number; top: number; width: number; height: number; toolBar: number; bools: Record<BoolProp, number>;
 }
 interface Runtime { generation: number; vtables: Record<Face, number>; instances: Map<number, Instance> }
-// @transient(a capture is refused while a stand-in instance is live, see liveWebBrowserInstances; a resetGeneration change discards the tables)
+export interface WebBrowserState { vtables: Record<Face, number>; instances: Instance[] }
+// @transient(the WebBrowser state is captured by ole32 and rebound to the new Process)
 const runtimes = new WeakMap<Process, Runtime>();
 
 const FACES: Face[] = ['object', 'inplace', 'control', 'persist', 'browser'];
@@ -171,7 +172,37 @@ function zero(p: number, n: number): boolean {
     return true;
 }
 
-function runtime(process: Process): Runtime | null {
+function copyInstance(object: Instance): Instance {
+    return { ...object, faces: { ...object.faces }, bools: { ...object.bools }, unreleased: [...object.unreleased] };
+}
+
+export function captureWebBrowser(process: Process): WebBrowserState | null {
+    const r = runtimes.get(process);
+    if (!r || r.generation !== process.resetGeneration) return null;
+    return { vtables: { ...r.vtables }, instances: Array.from(new Set(r.instances.values()), copyInstance) };
+}
+
+export function restoreWebBrowser(process: Process, state: WebBrowserState | null): void {
+    runtimes.delete(process);
+    if (!state) return;
+    if (FACES.some(face => !state.vtables[face])) throw new Error("ole32: missing WebBrowser vtables");
+    const r = runtime(process, state);
+    if (!r) throw new Error("ole32: could not restore WebBrowser vtables");
+    const mem = process.getCurrentMemory();
+    for (const saved of state.instances) {
+        const object = copyInstance(saved);
+        if (object.refs <= 0) throw new Error("ole32: invalid WebBrowser reference count during restore");
+        for (const face of FACES) {
+            const address = object.faces[face];
+            if (r.instances.has(address) || !checkComGuard(mem, address) || Mem.readUint32(address) !== r.vtables[face]) {
+                throw new Error("ole32: invalid WebBrowser interface during restore");
+            }
+            r.instances.set(address, object);
+        }
+    }
+}
+
+function runtime(process: Process, saved?: WebBrowserState): Runtime | null {
     const cached = runtimes.get(process);
     if (cached?.generation === process.resetGeneration) return cached;
     runtimes.delete(process);
@@ -338,7 +369,7 @@ function runtime(process: Process): Runtime | null {
         const installed = installComVtable(process, {
             moduleName: 'webbrowser', handlers,
             methods: WEBBROWSER_LAYOUTS[face].map(([name, count]) => ({ name: `${prefix}_${name}`, argCount: count, stackCleanupBytes: count * 4 })),
-            logLabel: prefix,
+            logLabel: prefix, existingVtableAddr: saved?.vtables[face],
         });
         if (!installed) return null;
         r.vtables[face] = installed.vtableAddr;

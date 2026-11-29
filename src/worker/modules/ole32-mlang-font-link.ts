@@ -1,7 +1,7 @@
 import type { Process } from '../core/process';
 import type { ThunkImplementation } from '../core/thunking/thunk-dispatcher';
 import { installComVtable } from '../core/com/install-com-vtable';
-import { allocateComObject, freeComObject } from '../core/com/com-memory';
+import { allocateComObject, checkComGuard, freeComObject } from '../core/com/com-memory';
 import { readGuidFromMem } from '../core/com/typelib/typelib-types';
 import { Mem } from '../core/memory/mem-accessor';
 import { System } from '../core/system';
@@ -17,7 +17,12 @@ const E_POINTER = 0x80004003, E_NOINTERFACE = 0x80004002, E_FAIL = 0x80004005;
 const E_NOTIMPL = 0x80004001, E_INVALIDARG = 0x80070057;
 interface Instance { primary: number; link: number; refs: number; fonts: Set<number> }
 interface Runtime { generation: number; primaryVtable: number; linkVtable: number; instances: Map<number, Instance> }
-// @transient(a capture is refused while an MLang instance is live, see liveMlangInstances; a resetGeneration change discards the tables)
+export interface MlangState {
+    primaryVtable: number;
+    linkVtable: number;
+    instances: Array<{ primary: number; link: number; refs: number; fonts: number[] }>;
+}
+// @transient(the MLang state is captured by ole32 and rebound to the new Process)
 const runtimes = new WeakMap<Process, Runtime>();
 
 export function liveMlangInstances(process: Process): number {
@@ -27,7 +32,35 @@ export function liveMlangInstances(process: Process): number {
 }
 const supports = (iid: string) => [UNKNOWN, MULTI, LINK, PAGES].includes(iid);
 
-function runtime(process: Process): Runtime | null {
+export function captureMlang(process: Process): MlangState | null {
+    const r = runtimes.get(process);
+    if (!r || r.generation !== process.resetGeneration) return null;
+    return {
+        primaryVtable: r.primaryVtable, linkVtable: r.linkVtable,
+        instances: Array.from(new Set(r.instances.values()), object => ({ ...object, fonts: [...object.fonts] })),
+    };
+}
+
+export function restoreMlang(process: Process, state: MlangState | null): void {
+    runtimes.delete(process);
+    if (!state) return;
+    if (!state.primaryVtable || !state.linkVtable) throw new Error("ole32: missing MLang vtables");
+    const r = runtime(process, state);
+    if (!r) throw new Error("ole32: could not restore MLang vtables");
+    const mem = process.getCurrentMemory();
+    for (const object of state.instances) {
+        if (object.refs <= 0 || object.primary === object.link || r.instances.has(object.primary) || r.instances.has(object.link)
+            || !checkComGuard(mem, object.primary) || !checkComGuard(mem, object.link)
+            || Mem.readUint32(object.primary) !== r.primaryVtable || Mem.readUint32(object.link) !== r.linkVtable) {
+            throw new Error("ole32: invalid MLang object during restore");
+        }
+        const row = { ...object, fonts: new Set(object.fonts) };
+        r.instances.set(row.primary, row);
+        r.instances.set(row.link, row);
+    }
+}
+
+function runtime(process: Process, saved?: MlangState): Runtime | null {
     const cached = runtimes.get(process);
     if (cached?.generation === process.resetGeneration) return cached;
     runtimes.delete(process);
@@ -120,12 +153,13 @@ function runtime(process: Process): Runtime | null {
     const handlers: Record<string, ThunkImplementation> = {};
     for (const [prefix, layout] of [['IMultiLanguage', MULTILANGUAGE_METHODS], ['IMLangFontLink', FONTLINK_METHODS]] as const)
         for (const [name] of layout) handlers[`${prefix}_${name}`] = call(name);
-    const install = (prefix: string, layout: [string, number][]) => installComVtable(process, {
+    const install = (prefix: string, layout: [string, number][], existingVtableAddr?: number) => installComVtable(process, {
         moduleName: 'mlang', handlers,
         methods: layout.map(([name, count]) => ({ name: `${prefix}_${name}`, argCount: count, stackCleanupBytes: count * 4 })),
-        logLabel: prefix,
+        logLabel: prefix, existingVtableAddr,
     });
-    const primary = install('IMultiLanguage', MULTILANGUAGE_METHODS), link = install('IMLangFontLink', FONTLINK_METHODS);
+    const primary = install('IMultiLanguage', MULTILANGUAGE_METHODS, saved?.primaryVtable);
+    const link = install('IMLangFontLink', FONTLINK_METHODS, saved?.linkVtable);
     if (!primary || !link) return null;
     r.primaryVtable = primary.vtableAddr; r.linkVtable = link.vtableAddr;
     runtimes.set(process, r); return r;
