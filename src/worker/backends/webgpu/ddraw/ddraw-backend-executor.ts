@@ -165,6 +165,7 @@ import { RHW_PRETRANSFORMED, RHW_DEPTH_CLAMP } from "./types";
 import { RingBufferManager } from "./ring-buffer-manager";
 import { BindGroupManager, FFP_CLIP_PLANES_BYTES } from "./bind-group-manager";
 import { DepthManager } from "./depth-manager";
+import { getDepthTransfer } from "./depth-transfer";
 import { MipGenerator, mipLevelCountFor } from "./mip-generator";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { ShaderGenerator } from "./shader-generator";
@@ -763,6 +764,44 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
     hasDepthAttachment(target: DirectDrawSurfaceState): boolean {
         return this.depthManager.hasDepthForTarget(target);
+    }
+
+    capturePacketDepth(target: DirectDrawSurfaceState): number | Promise<Float32Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 ||
+            target.width * target.height * 4 + 4 > this.device.limits.maxStorageBufferBindingSize) return;
+        this.flush();
+        const source = this.depthManager.depthForTransfer(target);
+        return typeof source === "object" ? getDepthTransfer(this.device).read(source) : source;
+    }
+
+    restorePacketDepth(target: DirectDrawSurfaceState, values: Float32Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw depth transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        this.depthManager.ensureDepthForTarget(target);
+        const attachment = this.depthManager.createDepthStencilAttachmentForTarget(target, "clear");
+        if (!attachment) throw new Error("DirectDraw depth transfer has no attachment");
+        getDepthTransfer(this.device).restore(attachment, this.depthManager.getDepthFormat(), target.width, values);
+    }
+
+    capturePacketStencil(target: DirectDrawSurfaceState): number | Promise<Uint8Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost || this.effectiveMsaa() !== 1) return;
+        this.flush();
+        const source = this.depthManager.stencilForTransfer(target);
+        return typeof source === "object" ? getDepthTransfer(this.device).readStencil(source) : source;
+    }
+
+    restorePacketStencil(target: DirectDrawSurfaceState, values: Uint8Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw stencil transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        const texture = this.depthManager.acquireStencilForRestore(target);
+        if (!texture) throw new Error("DirectDraw stencil transfer has no attachment");
+        getDepthTransfer(this.device).restoreStencil(texture, values);
     }
 
     /** Depth format shared by FFP and programmable D3D8 draws (depth24plus-stencil8). */

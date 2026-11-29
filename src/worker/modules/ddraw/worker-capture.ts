@@ -19,7 +19,7 @@ import { ddrawTransferSamples, startDDrawTransferCensus } from "./d3d/transfer-c
 
 type Command = Extract<DDrawPacket, { type: "batch" }>["commands"][number];
 type Draw = Extract<Command, { type: "draw" }>;
-type PendingCommand = Command | Promise<Extract<Command, { type: "upload" }> | null>;
+type PendingCommand = Command | Promise<Extract<Command, { type: "upload" | "depth" | "stencil" }> | null>;
 type Source = { ref: DDrawBackingRef; version: number; keyLow?: number; keyHigh?: number;
     paletteVersion?: number; cpuHash?: number };
 type SceneTarget = { state: DirectDrawSurfaceState; texture: GPUTexture;
@@ -88,6 +88,10 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
     private unavailableInputs = 0;
     private unavailableCopies = 0;
     private gpuSnapshots = 0;
+    private depthTransfers = 0;
+    private uniformDepthTransfers = 0;
+    private stencilTransfers = 0;
+    private uniformStencilTransfers = 0;
     private latestTarget: { ref: DDrawBackingRef; texture: GPUTexture } | null = null;
     private readonly depthClears = new Map<number, Rect[]>();
     private readonly stencilClears = new Map<number, Rect[]>();
@@ -350,6 +354,31 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         if (newlyCovered.length) coverage.set(id, [...previous, ...newlyCovered].slice(-16));
     }
 
+    private seedAttachment(target: DirectDrawSurfaceState, surface: DDrawBackingRef,
+        kind: "depth" | "stencil"): boolean {
+        const executor = this.ctx.executor;
+        const isDepth = kind === "depth";
+        const source = isDepth ? executor?.capturePacketDepth(target) : executor?.capturePacketStencil(target);
+        if (source === undefined) return false;
+        if (typeof source === "number") {
+            const flags = isDepth ? D3DCLEAR_ZBUFFER : D3DCLEAR_STENCIL;
+            this.commands.push({ type: "clear", surface, flags, color: 0,
+                depth: isDepth ? source : 1, stencil: isDepth ? undefined : source });
+            if (isDepth) this.uniformDepthTransfers++;
+            else this.uniformStencilTransfers++;
+        } else {
+            this.commands.push(source.then(values => values instanceof Float32Array
+                ? { type: "depth" as const, surface, values }
+                : { type: "stencil" as const, surface, values })
+                .catch(error => { this.error = String(error); return null; }));
+            if (isDepth) this.depthTransfers++;
+            else this.stencilTransfers++;
+        }
+        (isDepth ? this.depthClears : this.stencilClears).set(surface.id,
+            [{ left: 0, top: 0, right: target.width, bottom: target.height }]);
+        return true;
+    }
+
     private fallback(surface: DDrawBackingRef, reason: keyof DDrawWorkerCapture["fallbackReasons"]): false {
         this.unavailableInputs++;
         this.fallbackReasons[reason]++;
@@ -370,12 +399,17 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         const surface = this.surface(target).ref;
         if (this.live) {
             if (this.localTargets.has(surface.id)) return this.fallback(surface, "localScene");
+            if (!target.gpuTexture || target.activeLeaseId !== undefined) return this.fallback(surface, "target");
             this.checkInitialAttachments(target, surface);
             const { x, y, width, height } = draw.viewport;
             const coversViewport = (rect: Rect) =>
                 rect.left <= x && rect.top <= y && rect.right >= x + width && rect.bottom >= y + height;
+            if (draw.renderStates[D3DRENDERSTATE_STENCILENABLE] &&
+                !this.stencilClears.get(surface.id)?.some(coversViewport) &&
+                !this.seedAttachment(target, surface, "stencil")) return this.fallback(surface, "stencil");
             const depthRegions = this.depthClears.get(surface.id) ?? [];
-            if (draw.renderStates[D3DRENDERSTATE_ZENABLE] && !depthRegions.some(coversViewport)) {
+            if (draw.renderStates[D3DRENDERSTATE_ZENABLE] && !depthRegions.some(coversViewport) &&
+                !this.seedAttachment(target, surface, "depth")) {
                 if (this.firstDepthFallbacks.length < 4 && !this.firstDepthFallbacks.some(row => row.backing === surface.id)) {
                     this.firstDepthFallbacks.push({ backing: surface.id, ptr: target.surfacePtr,
                         width: target.width, height: target.height, viewport: { ...draw.viewport }, regions: depthRegions.slice(),
@@ -383,16 +417,12 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
                 }
                 return this.fallback(surface, "depth");
             }
-            if (draw.renderStates[D3DRENDERSTATE_STENCILENABLE] &&
-                !this.stencilClears.get(surface.id)?.some(coversViewport)) return this.fallback(surface, "stencil");
             const prior = this.sceneTargets.get(surface);
             if (prior?.importedVersion !== undefined && isRenderSurface(target) && target.version !== prior.importedVersion) {
                 this.seededTargets.delete(surface.id);
                 if (surfaceSyncManager.needsGPUSync(target).needed) this.ctx.executor?.syncSurfaceFromMemory(target);
             }
-            if (!target.gpuTexture || target.activeLeaseId !== undefined || !this.seedTarget(target, surface)) {
-                return this.fallback(surface, "target");
-            }
+            if (!this.seedTarget(target, surface)) return this.fallback(surface, "target");
         }
         const stages: Draw["stages"] = [];
         for (const texture of textures) {
@@ -530,6 +560,7 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
                     transfer.push(command.rgba.buffer);
                     for (const mip of command.mips ?? []) transfer.push(mip.buffer);
                 } else if (command.type === "draw") transfer.push(command.geometry.bytes.buffer);
+                else if (command.type === "depth" || command.type === "stencil") transfer.push(command.values.buffer);
             }
             const packet: DDrawPacket = { type: "batch", commands, finish: finish ? { type: "flush" } : undefined };
             const value = await this.client.packet("ddraw", this.slot, packet, transfer) as {
@@ -582,7 +613,9 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         return { sent: this.sent, releasedBackings: this.releasedBackings,
             unavailableInputs: this.unavailableInputs, unavailableCopies: this.unavailableCopies,
             fallbackReasons: { ...this.fallbackReasons }, firstDepthFallbacks: this.firstDepthFallbacks.slice(),
-            gpuSnapshots: this.gpuSnapshots, liveDraws: this.liveDraws, importedScenes: this.importedScenes,
+            gpuSnapshots: this.gpuSnapshots, depthTransfers: this.depthTransfers,
+            uniformDepthTransfers: this.uniformDepthTransfers, stencilTransfers: this.stencilTransfers,
+            uniformStencilTransfers: this.uniformStencilTransfers, liveDraws: this.liveDraws, importedScenes: this.importedScenes,
             liveFills: this.liveFills, liveBlits: this.liveBlits, liveCopies: this.liveCopies,
             presentedFrames: this.presentedFrames, metrics: this.latestMetrics, error: this.error };
     }

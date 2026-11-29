@@ -6,6 +6,8 @@ import { LogCategory } from "../../core/logger";
 import { acquireSplitRenderClient } from "../../render/split/render-client";
 import { D3DCLEAR_TARGET, D3DFVF_DIFFUSE, D3DFVF_XYZRHW, D3DPT_TRIANGLELIST,
     D3DTOP_SELECTARG1, D3DTSS_COLOROP, D3DTSS_COLORARG1, D3DTA_DIFFUSE, D3DCULL_NONE, D3DRENDERSTATE_CULLMODE,
+    D3DRENDERSTATE_ZENABLE, D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_EQUAL,
+    D3DRENDERSTATE_STENCILENABLE, D3DRENDERSTATE_STENCILFUNC, D3DRENDERSTATE_STENCILREF, D3DRENDERSTATE_STENCILMASK,
     DDSCAPS_3DDEVICE, DDSCAPS_TEXTURE, DDPF_RGB, DDPF_ALPHAPIXELS } from "./constants";
 import type { DDrawBackingRef, DDrawPacket } from "./render-packets";
 import { EMPTY_RENDER_STATES, EMPTY_TEX_STATES } from "./d3d/types";
@@ -52,6 +54,7 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
         { type: "copy", from: target, to: copy },
     ], finish: { type: "read", surface: copy } };
     const frontGeometry = { ...geometry, bytes: bytes.slice() };
+    const depthGeometry = { ...geometry, bytes: bytes.slice() };
     try {
         const reply = await client.packet("ddraw", slot, packet, [bytes.buffer]) as {
             error?: string; rgba?: Uint8Array;
@@ -97,7 +100,7 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
             writeGeneration: 0, mode: "GPU_ONLY", version: 0, gpuDirty: false, everLocked: false, lastUploadVersion: -1,
         });
         const front = await DDrawWorkerCapture.start(context, true);
-        const source = backing(), dest = backing();
+        const source = backing(), dest = backing(), depthTarget = backing();
         let frontProbe;
         try {
             const srcTexture = executor.prepareSurfaceReadback(source);
@@ -125,13 +128,40 @@ export async function probeDDrawRenderPacket(context: DDrawContext) {
                 throw new Error("DirectDraw interop fence did not leave current scratch pixels");
             }
             await front.endScene();
+            if (!executor.prepareSurfaceReadback(depthTarget)) throw new Error("Could not allocate the depth test target");
+            executor.uploadImageData(depthTarget, new ImageData(new Uint8ClampedArray(solid(width, height, [0, 0, 255, 255])),
+                width, height));
+            const depths = Float32Array.from({ length: width * height }, (_, i) => i % width < 4 ? 0.25 : 0.75);
+            executor.restorePacketDepth(depthTarget, depths);
+            const stencil = Uint8Array.from({ length: width * height }, (_, i) => i < 2 * width ? 7 : 8);
+            executor.restorePacketStencil(depthTarget, stencil);
+            const withDepth = renderStates.slice();
+            withDepth[D3DRENDERSTATE_ZENABLE] = 1;
+            withDepth[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
+            withDepth[D3DRENDERSTATE_STENCILENABLE] = 1;
+            withDepth[D3DRENDERSTATE_STENCILFUNC] = D3DCMP_EQUAL;
+            withDepth[D3DRENDERSTATE_STENCILREF] = 7;
+            withDepth[D3DRENDERSTATE_STENCILMASK] = 0xff;
+            if (!front.draw(depthTarget, [], context.process.getCurrentMemory(), {
+                primitive: D3DPT_TRIANGLELIST, fvf: D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+                indexCount: 3, geometry: depthGeometry, viewport: { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 },
+                renderStates: withDepth, textureStates,
+            })) throw new Error("Could not delegate the depth transfer test");
+            await front.flushForInterop(depthTarget);
+            await front.endScene();
+            const depthPixels = depthTarget.rgbaScratch;
+            if (!depthPixels) throw new Error("Depth transfer test returned no color pixels");
             frontProbe = { inside: sample(workerBlt, 1, 1), outside: sample(workerBlt, 7, 7),
-                copiedOutside: sample(copied, 7, 7), fencedPixel: sample(scratch, 2, 2), stats: front.stats() };
+                copiedOutside: sample(copied, 7, 7), fencedPixel: sample(scratch, 2, 2),
+                occluded: sample(depthPixels, 1, 1), passedDepth: sample(depthPixels, 4, 1),
+                stencilRejected: sample(depthPixels, 4, 2), stats: front.stats() };
         } finally {
             try { await front.dispose(); }
             finally {
+                executor.invalidateSurfaceCache(depthTarget);
                 source.gpuTexture?.destroy();
                 dest.gpuTexture?.destroy();
+                depthTarget.gpuTexture?.destroy();
             }
         }
 

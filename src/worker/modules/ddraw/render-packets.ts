@@ -18,6 +18,8 @@ type DDrawCommand =
     | { type: "create"; surface: DDrawBackingRef; description: SurfaceDescription; mipCount?: number }
     | { type: "release"; surface: DDrawBackingRef }
     | { type: "upload"; surface: DDrawBackingRef; rgba: Uint8Array; mips?: Uint8Array[] }
+    | { type: "depth"; surface: DDrawBackingRef; values: Float32Array }
+    | { type: "stencil"; surface: DDrawBackingRef; values: Uint8Array }
     | { type: "clear"; surface: DDrawBackingRef; flags: number; color: number; depth: number;
         viewport?: SourceRect; rects?: ClearRect[]; stencil?: number }
     | { type: "draw"; surface: DDrawBackingRef; primitive: number; fvf: number; indexCount: number;
@@ -122,6 +124,12 @@ function runCommand(renderer: Renderer, command: DDrawCommand): void {
             }
             return;
         }
+        case "depth":
+            executor.restorePacketDepth(getSurface(renderer, command.surface), command.values);
+            return;
+        case "stencil":
+            executor.restorePacketStencil(getSurface(renderer, command.surface), command.values);
+            return;
         case "clear":
             executor.clear(getSurface(renderer, command.surface), command.flags, command.color,
                 command.depth, command.viewport, command.rects, command.stencil);

@@ -11,7 +11,9 @@ try {
         metrics: { drawReq: number; drawIndexedReq: number; skipBadRange: number; skipNoRT: number };
         rejectedReleasedBacking: boolean; keyedInside: number[]; keyedOutside: number[]; mipPixel: number[];
         frontProbe: { inside: number[]; outside: number[]; copiedOutside: number[]; fencedPixel: number[];
-            stats: { liveFills: number; liveBlits: number; liveCopies: number; importedScenes: number } };
+            occluded: number[]; passedDepth: number[]; stencilRejected: number[];
+            stats: { liveFills: number; liveBlits: number; liveCopies: number; importedScenes: number;
+                depthTransfers: number; stencilTransfers: number } };
     } | undefined;
     console.log(JSON.stringify({ sample, error: result.error }));
     if (!result.ok || !sample || sample.inside.join() !== "255,0,0,255" ||
@@ -22,6 +24,9 @@ try {
         sample.frontProbe.copiedOutside.join() !== "0,0,255,255" || sample.frontProbe.fencedPixel.join() !== "255,0,0,255" ||
         sample.frontProbe.stats.liveFills !== 3 || sample.frontProbe.stats.liveBlits !== 1 ||
         sample.frontProbe.stats.liveCopies !== 1 || sample.frontProbe.stats.importedScenes !== 0 ||
+        sample.frontProbe.occluded.join() !== "0,0,255,255" || sample.frontProbe.passedDepth.join() !== "255,0,0,255" ||
+        sample.frontProbe.stencilRejected.join() !== "0,0,255,255" ||
+        sample.frontProbe.stats.depthTransfers !== 1 || sample.frontProbe.stats.stencilTransfers !== 1 ||
         sample.metrics.drawReq !== 1 || sample.metrics.drawIndexedReq !== 1 ||
         sample.metrics.skipBadRange || sample.metrics.skipNoRT) {
         console.log(JSON.stringify(result.named.logs));

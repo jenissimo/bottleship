@@ -67,11 +67,15 @@ inputs and local GPU snapshots. Run
 allocation, indexed drawing, copying, color-key blits, selected-mip readback
 and release on that worker. The front-end part of the probe also exercises
 three fills, a keyed blit, a copy and a read during an open scene. It checks
-the exact pixels in the returned scratch buffer.
+the exact returned pixels after depth and stencil tests on a transferred
+attachment.
 
 `DDRAW_CENSUS_LIVE=1` delegates scene draws during the diagnostic window.
 The delegate seeds retained colour before partial clears and tracks depth
-clears by viewport. EndScene imports the completed colour before the guest
+and stencil coverage by viewport. When the local GPU already holds a
+single-sample attachment, the worker can receive its exact depth or stencil
+contents before the first dependent draw. EndScene imports the completed
+colour before the guest
 uses the local surface. The same RGBA buffer can satisfy a subsequent Lock
 at that content version without a second GPU download. A successive scene
 can retain the previous worker color for the same physical backing and
