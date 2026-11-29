@@ -21,7 +21,9 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `1a67938aa27992f739ca34821f65de1c267932e114a9a9a1a83529bc311afa1d`.
+The shipped fast compiler SHA-256 is `27b932cbc6326b2757f0568709e9fec08157bd10c3e2604f7fd7fc20af483e08`.
+
+Both providers apply `x87-local-state.patch` after the exact-integer stack patches. It forwards binary64 stack values within consecutive x87 instructions. Native state stores remain eager for faults and dispatcher exits.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
