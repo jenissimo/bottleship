@@ -496,12 +496,12 @@ export class WwtCpu {
         const clock = this.machine.wallClock;
         if (clock) {
             clock.setRunning(true);
-            const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, WWT_WALL_QUANTUM_MS) : WWT_WALL_QUANTUM_MS;
+            const duration = this.timerSliceMs > 0 ? Math.min(this.timerSliceMs, SLICE_MS) : SLICE_MS;
             const deadline = clock.arm(duration);
             if (deadline === undefined) return 1;
             this.wallDeadline = deadline;
             this.sliceStart = deadline - Math.ceil(duration);
-            this.sliceCapped = duration < WWT_WALL_QUANTUM_MS;
+            this.sliceCapped = duration < SLICE_MS;
             if (this.sliceCapped) this.yieldCauses.timerCappedSlices++;
             this.yieldCauses.slices++;
         } else {
@@ -717,7 +717,7 @@ export class WwtCpu {
         if (this.yieldRequested || this.cycleBudget[0] === 0 || !clock || !this.sliceCapped || !this.onTimerDeadline
             || !this.inbandTimers) return true;
         const now = clock.now();
-        const end = this.sliceStart + WWT_WALL_QUANTUM_MS;
+        const end = this.sliceStart + SLICE_MS;
         if (now >= end) return true;
         if (publish) this.publishGuestState(cpu, eip);
         const ip = this.instruction_pointer[0], sp = this.reg32[4], fs = this.segment_offsets[4];

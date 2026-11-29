@@ -454,13 +454,18 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         expect(unwound.continuation).not.toBe(0);
     });
 
-    test("a slice shortened for host timers continues in place unless a timer leaves boundary work", async () => {
+    test("in-band timer polling preserves the host slice limit and yields for boundary work", async () => {
         const extended = await runHleCalls({}, { sliceMs: 2, budget: 2 });
         expect(extended.reported).toEqual([420]);
-        expect(extended.slices).toBe(1);
-        expect(extended.polls).toBeGreaterThanOrEqual(4);
+        expect(extended.slices).toBe(3);
+        expect(extended.polls).toBe(4);
         expect(extended.core.getTranslationStats().contract)
-            .toMatchObject({ thunkYields: 1, preemptYields: 0, timerExtensions: extended.polls });
+            .toMatchObject({ thunkYields: 3, preemptYields: 0, timerExtensions: extended.polls });
+
+        const uncapped = await runHleCalls({}, { sliceMs: 5, budget: 0 });
+        expect(uncapped.reported).toEqual([420]);
+        expect(uncapped.slices).toBe(3);
+        expect(uncapped.polls).toBe(0);
 
         const unwound = await runHleCalls({ __wwtNoInbandTimers: true }, { sliceMs: 2, budget: 2 });
         expect(unwound.reported).toEqual([420]);
