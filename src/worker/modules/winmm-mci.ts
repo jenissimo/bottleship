@@ -1375,7 +1375,7 @@ export class WinmmMci {
      */
     executeString(command: string, hwndCallback: number = 0): { error: number; value: string } {
         let value = "";
-        const result = this.sendMciString(command, hwndCallback, (v) => { value = v; });
+        const result = this.sendMciString(command, hwndCallback, (v) => { value = v; }, false);
         if (typeof result === "number") return { error: result, value };
         if (result instanceof Promise) {
             result.catch((e) => Logger.error(LogCategory.SYSTEM, `MCI "${command}" failed: ${e}`));
@@ -1394,12 +1394,47 @@ export class WinmmMci {
     private isMciSequencer(device: MCIDevice): boolean {
         return this.normalizeMciText(device.deviceType) === "sequencer";
     }
+    private openSequencer(
+        device: MCIDevice, outputAddress: number, allowAsync: boolean,
+    ): number | Promise<ThunkResult> {
+        const finish = (error: number): number => {
+            if (error !== MMSYSERR_NOERROR && this.mciDevices.get(device.id) === device) {
+                this.mciDevices.delete(device.id);
+                if (this.mciAliases.get(device.alias.toLowerCase()) === device.id) {
+                    this.mciAliases.delete(device.alias.toLowerCase());
+                }
+            }
+            return error;
+        };
 
-    private openSequencer(device: MCIDevice): number {
-        if (!device.elementName) return MCIERR_UNSUPPORTED_FUNCTION;
+        if (!device.elementName) return finish(MCIERR_UNSUPPORTED_FUNCTION);
         const path = this.resolveMciVideoVfsPath(device);
-        const bytes = path ? this.readMciVideoFileSync(path) : null;
-        if (!bytes) return MCIERR_FILE_NOT_FOUND;
+        if (!path) return finish(MCIERR_FILE_NOT_FOUND);
+        const cached = this.readMciVideoFileSync(path);
+        if (cached) return finish(this.startSequencer(device, cached));
+        if (!allowAsync) return finish(MCIERR_FILE_NOT_FOUND);
+
+        // A newly written overlay file may be visible before the synchronous reader
+        // can read it. Resolve the bytes before installing the sequencer or publishing its ID.
+        return this.readMciVideoFile(path).then(bytes => ({
+            value: MCIERR_FILE_NOT_FOUND,
+            stackCleanup: 16,
+            resumeOnOwner: () => {
+                if (this.mciDevices.get(device.id) !== device) {
+                    return { value: MCIERR_INVALID_DEVICE_ID };
+                }
+                const value = finish(bytes ? this.startSequencer(device, bytes) : MCIERR_FILE_NOT_FOUND);
+                return {
+                    value,
+                    deferredWrites: outputAddress ? [{
+                        address: outputAddress, size: 4, value: value === MMSYSERR_NOERROR ? device.id : 0,
+                    }] : undefined,
+                };
+            },
+        }));
+    }
+
+    private startSequencer(device: MCIDevice, bytes: Uint8Array): number {
         const song = parseSmfSong(bytes);
         if (!song) return MCIERR_INVALID_FILE;
         const process = System.getInstance().process;
@@ -1606,6 +1641,7 @@ export class WinmmMci {
         command: string,
         hwndCallback: number,
         emit: (value: string) => void,
+        allowAsyncSequencerOpen = true,
     ): number | ThunkResult | Promise<ThunkResult> {
         const raw = (command ?? "").trim();
         if (!raw) return MCIERR_MISSING_COMMAND_STRING;
@@ -1645,12 +1681,7 @@ export class WinmmMci {
                 : this.inferMciDeviceType(name);
             Logger.log(LogCategory.SYSTEM, `mciSendString open: ${this.describeMciDevice(device)}`);
             if (this.isMciSequencer(device)) {
-                const err = this.openSequencer(device);
-                if (err !== MMSYSERR_NOERROR) {
-                    this.mciDevices.delete(device.id);
-                    this.mciAliases.delete(device.alias.toLowerCase());
-                }
-                return err;
+                return this.openSequencer(device, 0, allowAsyncSequencerOpen);
             }
             if (this.isMciCdAudioDevice(device)) {
                 this.openCdAudioDevice(device);
@@ -2071,20 +2102,16 @@ export class WinmmMci {
                     device.timeFormatId = MCI_FORMAT_FRAMES;
                     device.timeFormat = timeFormatName(MCI_FORMAT_FRAMES);
                 }
-                if (dwParam) {
-                    view.setUint32(dwParam + 4, device.id, true);
-                }
                 Logger.log(LogCategory.SYSTEM,
                     `mciSendCommandA MCI_OPEN: ${this.describeMciDevice(device)}`);
                 if (this.isMciSequencer(device)) {
-                    const err = this.openSequencer(device);
-                    if (err !== MMSYSERR_NOERROR) {
-                        this.mciDevices.delete(device.id);
-                        this.mciAliases.delete(device.alias.toLowerCase());
-                        if (dwParam) view.setUint32(dwParam + 4, 0, true);
+                    const result = this.openSequencer(device, dwParam ? dwParam + 4 : 0, true);
+                    if (dwParam && typeof result === "number") {
+                        view.setUint32(dwParam + 4, result === MMSYSERR_NOERROR ? device.id : 0, true);
                     }
-                    return err;
+                    return result;
                 }
+                if (dwParam) view.setUint32(dwParam + 4, device.id, true);
                 if (this.isMciCdAudioDevice(device)) {
                     this.openCdAudioDevice(device);
                 } else {
