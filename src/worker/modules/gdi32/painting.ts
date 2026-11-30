@@ -438,7 +438,8 @@ function dibToCanvas(
         ? readDibSectionRgbaGeneric(mem, lpBits, absWidth, drawHeight, rowStride, isTopDown, biBitCount, undefined, masks)
         : null;
     if (usesNativeMasks && !decoded) return false;
-    const rgbaData = decoded ?? new Uint8Array(absWidth * drawHeight * 4);
+    const rgbaData = new Uint8Array(absWidth * drawHeight * 4);
+    if (decoded) rgbaData.set(decoded);
 
     for (let row = 0; !decoded && row < drawHeight; row++) {
         // Map output row (top-down ImageData) to DIB scan line index.
@@ -1097,7 +1098,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['GetBitmapDimensionEx'] = (_ctx, mem, args) => {
         const [handle, out] = args;
         const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
-        if (bitmap?.type !== 'BITMAP' || !isValidAddress(mem, out, 8, 'w')) return 0;
+        if (bitmap?.type !== 'BITMAP' || !isValidAddress(mem, out, 8, 'rw')) return 0;
         Mem.writeUint32(out, bitmap.logicalWidth ?? 0);
         Mem.writeUint32(out + 4, bitmap.logicalHeight ?? 0);
         return 1;
@@ -1106,7 +1107,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     exports['SetBitmapDimensionEx'] = (_ctx, mem, args) => {
         const [handle, width, height, out] = args;
         const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
-        if (bitmap?.type !== 'BITMAP' || (out && !isValidAddress(mem, out, 8, 'w'))) return 0;
+        if (bitmap?.type !== 'BITMAP' || (out && !isValidAddress(mem, out, 8, 'rw'))) return 0;
         if (out) {
             Mem.writeUint32(out, bitmap.logicalWidth ?? 0);
             Mem.writeUint32(out + 4, bitmap.logicalHeight ?? 0);
