@@ -19,6 +19,7 @@ const GMEM_MOVEABLE = 2;
 const GMEM_ZEROINIT = 0x40;
 const MAX_HGLOBAL_SIZE = 0xffffffff;
 
+// @transient(immutable interface-ID lookup table)
 const STREAM_INTERFACES = new Set([
     '00000000-0000-0000-c000-000000000046', // IUnknown
     '0c733a30-2a1c-11ce-ade5-00aa0044773d', // ISequentialStream
