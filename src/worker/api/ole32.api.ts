@@ -23,6 +23,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoInitializeEx", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoUninitialize", 0),
         makeFunc("CoCreateInstance", 5),
+        makeFunc("CoCreateInstanceEx", 6, { onUnimplemented: "hresult" }),
         makeFunc("CoCreateGuid", 1),
         makeFunc("StringFromGUID2", 3),
         makeFunc("CLSIDFromString", 2),

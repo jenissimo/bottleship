@@ -26,6 +26,7 @@ import { coCreateMlang, liveMlangInstances } from "./ole32-mlang-font-link";
 import { StructuredStorage } from "./ole32-storage";
 import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
+import { coCreateInstanceEx } from "./ole32-create-ex";
 
 // COM error codes
 const REGDB_E_CLASSNOTREG = 0x80040154;
@@ -315,6 +316,8 @@ export class Ole32 implements IModule {
 
             return this.coCreateInstanceHle(mem, ppv, clsidStr, iidStr, clsidNormalized, iidNormalized, ctx, riid);
         }) as ThunkImplementation;
+
+        this.exports.CoCreateInstanceEx = (ctx, mem, args) => coCreateInstanceEx(this.process, ctx, mem, args);
 
         this.exports.CoGetClassObject = (ctx, mem, args) => {
             const [clsid, context, reserved, iid, out] = args.map(value => value >>> 0);
