@@ -70,6 +70,8 @@ export interface RarEntry {
     dataOffset: number;
     /** 0 = stored; 1-5 = the RAR LZSS/PPMd methods, which this reader cannot decode. */
     method: number;
+    /** The packed codec version and dictionary declaration from the file header. */
+    compressionInfo?: number;
     /** Part of a solid group — its data depends on preceding files' history. */
     solid: boolean;
     /** Continues from the previous volume / continues into the next one. */
@@ -267,6 +269,7 @@ export function parseRar(src: RandomAccessSource, startOffset = 0): RarArchive {
                 packedSize: dataSize,
                 dataOffset: headerEnd,
                 method: (compInfo >> 7) & 0x07,
+                compressionInfo: compInfo,
                 solid: ((compInfo >> 6) & 1) === 1,
                 splitBefore: (flags & HFLAG_SPLIT_BEFORE) !== 0,
                 splitAfter: (flags & HFLAG_SPLIT_AFTER) !== 0,

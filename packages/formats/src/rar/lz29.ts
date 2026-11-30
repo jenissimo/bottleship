@@ -134,7 +134,7 @@ function filterBlock(data: Uint8Array, f: Filter): Uint8Array {
 }
 
 export interface RarPpmSession {
-    decodeBlock(offset: number, output: Uint8Array, base: number): { written: number; consumed: number; ended: boolean };
+    decodeBlock(offset: number, output: Uint8Array, base: number, filter?: (position: number, flags: number, bytes: Uint8Array) => void): { written: number; consumed: number; ended: boolean };
     close(): void;
 }
 
@@ -182,7 +182,7 @@ export function decodeRar29Solid(files: Rar29File[], createPpm?: (input: Uint8Ar
             if (bits.peek(1)) {
                 if (!createPpm) throw new Error('RAR29: PPMd codec required');
                 ppm ??= createPpm(input);
-                const result = ppm.decodeBlock(bits.pos / 8, out.subarray(0, fileEnd), pos);
+                const result = ppm.decodeBlock(bits.pos / 8, out.subarray(0, fileEnd), pos, parseFilter);
                 if (result.consumed > inputEnd || result.written > fileEnd) throw new Error('RAR29: PPM block exceeds file extent');
                 pos = result.written; bits.pos = result.consumed * 8; ended = result.ended;
                 if (ended) return;
@@ -228,6 +228,9 @@ export function decodeRar29Solid(files: Rar29File[], createPpm?: (input: Uint8Ar
         else if (length === 8) length = bits.read(16);
         const bytes = new Uint8Array(length);
         for (let i = 0; i < length; i++) bytes[i] = bits.read(8);
+        parseFilter(pos, flags, bytes);
+    };
+    const parseFilter = (position: number, flags: number, bytes: Uint8Array) => {
         const v = new Bits(bytes);
         let index = lastFilter;
         if (flags & 128) {
@@ -238,7 +241,7 @@ export function decodeRar29Solid(files: Rar29File[], createPpm?: (input: Uint8Ar
         if (index > definitions.length || index > 1024) throw new Error('RAR29: invalid filter index');
         lastFilter = index;
         const fresh = index === definitions.length;
-        const start = pos + v.data() + ((flags & 64) ? 258 : 0);
+        const start = position + v.data() + ((flags & 64) ? 258 : 0);
         const blockLength = (flags & 32) ? v.data() : (definitions[index]?.length ?? 0);
         const registers = new Uint32Array(7); registers[4] = blockLength;
         if (flags & 16) {

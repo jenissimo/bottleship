@@ -186,6 +186,12 @@ BottleShip is the engine; you supply games you legally own. Three ways to get a 
 
 ## Other installer payloads
 
+`bun tools/iso-to-wgb.ts image.iso output.wgb --exe bin/game.exe` converts a disc image.
+Use `--list` to inspect the disc first. When a detected installer omits the original
+executable from its payload and the file lives separately on the disc, specify its disc
+path with `--disc-exe Protect/bin/game.exe`. The converter adds that file at the explicit
+`--exe` destination and rejects overwriting an installer file at that path.
+
 `bun tools/msi-extract.ts installer.msi output-dir [--root INSTALLDIR] [--list]`
 reads a selected installed tree from MSI File, Component and Directory tables. It
 restores long filenames and extracts embedded cabinets or cabinets beside the MSI,
@@ -215,10 +221,13 @@ The browser's installer and ZIP imports use the same readers:
 | RAR4 / RAR SFX | Stored entries and non-solid version-29 LZ/PPMd blocks, including coding-table changes; header and file CRCs. Standard E8/E8E9, RGB, audio and delta filters; arbitrary VM programs are rejected |
 
 RAR4 split volumes, solid groups, encryption, Unicode filename coding and other compression
-versions are rejected explicitly. RAR5 retains its existing stored-entry and multi-volume
-reader. `bun tools/rar-extract.ts archive.rar output-dir` also detects RAR4 SFX files.
-PPMd uses the shared Rust WASM backend; rebuild it with `bun run build:unpack-streaming`
-after changing the codec. Wise and VISE script variants and compression methods outside
+versions are rejected explicitly. `bun tools/rar-extract.ts archive.rar output-dir` also
+detects RAR4 SFX files. RAR5 stored entries and stored multi-volume sets use the same
+command. For independent compressed RAR5 entries with codec version 0, pass `--rar50`.
+That mode verifies the decompressed CRC and rejects split or solid compressed entries.
+PPMd uses the shared Rust WASM backend. The RAR4 reader handles recognized standard filters
+in LZ and PPMd blocks and rejects unsupported VM programs. Rebuild the codec with
+`bun run build:unpack-streaming` after changing it. Wise and VISE script variants and compression methods outside
 these static layouts fail explicitly.
 
 `bun tools/nsis-extract.ts installer.exe output-dir [--list]` reads static file sections
