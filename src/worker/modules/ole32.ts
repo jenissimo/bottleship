@@ -24,6 +24,7 @@ import { comApartments, ComApartments, type ApartmentRow } from "../core/com/apa
 import { coCreateWebBrowser, liveWebBrowserInstances } from "./ole32-webbrowser";
 import { coCreateMlang, liveMlangInstances } from "./ole32-mlang-font-link";
 import { StructuredStorage } from "./ole32-storage";
+import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
 
 // COM error codes
@@ -47,6 +48,7 @@ export const OLE32_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', iunknownStubs: 'derive', guidState: 'save', guidCounter: 'save',
     blowfishInstances: 'save', blowfishVtableAddr: 'save', mallocObjAddr: 'save', taskMemSizes: 'save', classRegistrations: 'save',
     nextClassRegistration: 'save', messageFilter: 'save', dragDropRegistrations: 'save', structuredStorage: 'derive',
+    hglobalStreams: 'derive',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface Ole32State {
@@ -64,7 +66,7 @@ export interface Ole32State {
     comServerLoads: string[];
 }
 
-const { structuredStorage: _derivedStorage, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
+const { structuredStorage: _derivedStorage, hglobalStreams: _derivedStreams, ...OLE32_SCHEMA_FIELDS } = OLE32_FIELDS;
 export const OLE32_SCHEMA = {
     module: OLE32_SCHEMA_FIELDS,
     classRegistrationRow: ['cookie', 'clsid', 'punk', 'flags'],
@@ -95,6 +97,7 @@ export class Ole32 implements IModule {
     private nextClassRegistration = 0x1000;
     private messageFilter = 0;
     private structuredStorage: StructuredStorage | null = null;
+    private hglobalStreams: HGlobalStreams | null = null;
     private dragDropRegistrations = new DragDropRegistry({
         isOleInitialized: () => comApartments.isOleInitialized(System.getInstance().scheduler.getCurrentThreadId()),
         isWindowValid: (hwnd) => {
@@ -111,6 +114,7 @@ export class Ole32 implements IModule {
         const mlang = liveMlangInstances(this.process);
         if (mlang) throw new CaptureRefusal(`ole32: ${mlang} live MLang object(s) cannot be saved`);
         if (this.structuredStorage?.hasOpenObjects) throw new CaptureRefusal('ole32: structured storage has open objects');
+        if (this.hglobalStreams?.hasOpenObjects) throw new CaptureRefusal('ole32: global memory has open streams');
         const sizes = new Uint32Array(this.taskMemSizes.size * 2);
         let i = 0;
         for (const [address, bytes] of this.taskMemSizes) { sizes[i++] = address; sizes[i++] = bytes; }
@@ -132,6 +136,7 @@ export class Ole32 implements IModule {
 
     restoreSavestate(s: Ole32State): void {
         this.structuredStorage = null;
+        this.hglobalStreams = null;
         this.mallocObjAddr = 0;
         if (s.mallocObjAddr) {
             const vtableAddr = Mem.readUint32(s.mallocObjAddr) ?? 0;
@@ -607,6 +612,15 @@ export class Ole32 implements IModule {
         this.exports["OleRun"] = (ctx, mem, args) => {
             Logger.verbose(LogCategory.COM, `OleRun(0x${args[0].toString(16)}) — stub`);
             return S_OK;
+        };
+
+        this.exports.CreateStreamOnHGlobal = (ctx, mem, [handle, deleteOnRelease, out]) => {
+            this.hglobalStreams ??= new HGlobalStreams(this.process);
+            return this.hglobalStreams.create(ctx, mem, handle, deleteOnRelease, out);
+        };
+        this.exports.GetHGlobalFromStream = (_ctx, mem, [stream, out]) => {
+            this.hglobalStreams ??= new HGlobalStreams(this.process);
+            return this.hglobalStreams.getHandle(mem, stream, out);
         };
 
         this.exports.StgCreateDocfile = (_ctx, mem, args) => this.storage().open(mem, args, true);
@@ -1489,6 +1503,7 @@ export class Ole32 implements IModule {
      */
     reset(): void {
         this.structuredStorage = null;
+        this.hglobalStreams = null;
         releaseHleComServerLoads(this.process, true);
         comApartments.reset();
         this.dragDropRegistrations.reset();
