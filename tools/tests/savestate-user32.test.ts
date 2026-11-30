@@ -260,6 +260,31 @@ describe("user32 export factories", () => {
         }
     });
 
+    test("registered messages preserve distinct atoms and share names with clipboard formats", () => {
+        flag.__savestates = true;
+        const before = createSystemExports();
+        const ctx = {} as never;
+        const mem = new Uint8Array(0x1000);
+        const encoder = new TextEncoder();
+        encoder.encodeInto("Allegro execute\0", mem.subarray(0x100));
+        encoder.encodeInto("Allegro focus\0", mem.subarray(0x140));
+        const upper = "ALLEGRO EXECUTE";
+        const wide = new DataView(mem.buffer);
+        for (let i = 0; i < upper.length; i++) wide.setUint16(0x200 + i * 2, upper.charCodeAt(i), true);
+
+        const execute = before.RegisterWindowMessageA!(ctx, mem, [0x100]);
+        const focus = before.RegisterWindowMessageA!(ctx, mem, [0x140]);
+        expect(execute).toBeGreaterThanOrEqual(0xc000);
+        expect(focus).not.toBe(execute);
+        expect(before.RegisterClipboardFormatW!(ctx, mem, [0x200])).toBe(execute);
+        const saved = participant("user32-system").capture(newCaptureRun());
+
+        const after = createSystemExports();
+        participant("user32-system").restore(structuredClone(saved), { object: () => null });
+        expect(after.RegisterWindowMessageW!(ctx, mem, [0x200])).toBe(execute);
+        expect(after.RegisterWindowMessageA!(ctx, mem, [0x140])).toBe(focus);
+    });
+
     test("window properties and SPI settings round-trip; a DDE instance does not refuse", () => {
         flag.__savestates = true;
         const input = createInputExports();

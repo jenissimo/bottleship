@@ -2538,10 +2538,13 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return count;
     };
 
-    const registerClipboardFormatByName = (formatName: string): number => {
-        const normalized = formatName.trim().toLowerCase();
-        if (!normalized) {
-            System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
+    // RegisterWindowMessage and RegisterClipboardFormat allocate from the same USER atom table.
+    // Keep the serialized map name for compatibility with existing savestates.
+    const registerUserAtomByName = (name: string): number => {
+        const normalized = name.toLowerCase();
+        if (!normalized) return 0;
+        if (name.length > 255) {
+            System.getInstance().scheduler.setLastError(234); // ERROR_MORE_DATA
             return 0;
         }
 
@@ -2565,7 +2568,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterClipboardFormatA'] = (ctx, mem, args) => {
         const lpszFormat = args[0] >>> 0;
         const formatName = lpszFormat ? Marshaler.readString(mem, lpszFormat) : '';
-        const id = registerClipboardFormatByName(formatName);
+        const id = registerUserAtomByName(formatName);
         Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatA("${formatName}") -> 0x${id.toString(16)}`);
         return id;
     };
@@ -2573,7 +2576,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterClipboardFormatW'] = (ctx, mem, args) => {
         const lpszFormat = args[0] >>> 0;
         const formatName = lpszFormat ? Marshaler.readWideString(mem, lpszFormat) : '';
-        const id = registerClipboardFormatByName(formatName);
+        const id = registerUserAtomByName(formatName);
         Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatW("${formatName}") -> 0x${id.toString(16)}`);
         return id;
     };
@@ -2988,18 +2991,17 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterWindowMessageA'] = (ctx, mem, args) => {
         const lpString = args[0];
         const msgName = lpString ? Marshaler.readString(mem, lpString) : '';
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageA("${msgName}")`);
-        // Return a unique message ID (0xC000-0xFFFF range for registered messages)
-        const hash = msgName.length > 0 ? (msgName.charCodeAt(0) % 0x4000) : 0;
-        return 0xC000 + hash;
+        const id = registerUserAtomByName(msgName);
+        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageA("${msgName}") -> 0x${id.toString(16)}`);
+        return id;
     };
 
     exports['RegisterWindowMessageW'] = (ctx, mem, args) => {
         const lpString = args[0];
         const msgName = lpString ? Marshaler.readWideString(mem, lpString) : '';
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageW("${msgName}")`);
-        const hash = msgName.length > 0 ? (msgName.charCodeAt(0) % 0x4000) : 0;
-        return 0xC000 + hash;
+        const id = registerUserAtomByName(msgName);
+        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageW("${msgName}") -> 0x${id.toString(16)}`);
+        return id;
     };
 
     exports['CharNextA'] = (_ctx, _mem, args) => {
