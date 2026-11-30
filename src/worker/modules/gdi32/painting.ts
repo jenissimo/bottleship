@@ -1075,7 +1075,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return newHdc;
     };
 
-    exports['GetObjectType'] = (_ctx, _mem, [handle]) => {
+    exports['GetObjectType'] = (_ctx, _mem, args) => {
+        const [handle] = args;
         const system = System.getInstance();
         const gdi = system.gdiContext;
         const dcType = gdi.getDCObjectType(handle);
@@ -1093,7 +1094,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         }
     };
 
-    exports['GetBitmapDimensionEx'] = (_ctx, mem, [handle, out]) => {
+    exports['GetBitmapDimensionEx'] = (_ctx, mem, args) => {
+        const [handle, out] = args;
         const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
         if (bitmap?.type !== 'BITMAP' || !isValidAddress(mem, out, 8, 'w')) return 0;
         Mem.writeUint32(out, bitmap.logicalWidth ?? 0);
@@ -1101,7 +1103,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['SetBitmapDimensionEx'] = (_ctx, mem, [handle, width, height, out]) => {
+    exports['SetBitmapDimensionEx'] = (_ctx, mem, args) => {
+        const [handle, width, height, out] = args;
         const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
         if (bitmap?.type !== 'BITMAP' || (out && !isValidAddress(mem, out, 8, 'w'))) return 0;
         if (out) {
@@ -2017,7 +2020,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return handle;
     };
 
-    exports['SetDIBits'] = (_ctx, mem, [hdc, bitmap, start, count, bits, bmi, colorUse]): number => {
+    exports['SetDIBits'] = (_ctx, mem, args): number => {
+        const [hdc, bitmap, start, count, bits, bmi, colorUse] = args;
         const system = System.getInstance();
         const gdi = system.gdiContext;
         const target = system.resourceProvider.getUserObject(bitmap);
