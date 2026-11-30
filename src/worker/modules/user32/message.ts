@@ -12,7 +12,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { TimeService } from '../../runtime/time';
 import { TimerKind } from '../../core/scheduler/types';
-import { setTimerHandler } from '../../core/scheduler/timer-wheel';
+import { replaceTimerHandler } from '../../core/scheduler/timer-wheel';
 import { savestateParticipants, savestatesEnabled, stateKeys, pickDefined, type FieldPolicy } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
@@ -523,7 +523,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         );
     }
 
-    setTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
+    // The timer registry belongs to these exports. Rebuilding USER32 must replace
+    // the old closure so a due timer can find the state that scheduled it.
+    replaceTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
         const system = System.getInstance();
         const state = timers.get(timerKey(hWnd, timerId));
         if (system.isExiting || !state || state.wheelTimerId !== wheelId) return;

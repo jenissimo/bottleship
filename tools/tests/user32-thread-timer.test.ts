@@ -60,6 +60,16 @@ test("SetTimer(hwnd) leaves routing to the window's owner thread", () => {
     });
 });
 
+test("a rebuilt USER32 dispatches timers from its current timer registry", () => {
+    withStubs(7, (fire, posts) => {
+        const rebuilt = createMessageExports();
+        rebuilt.SetTimer({} as never, memory, [0x10009, 3, 10, 0]);
+        fire();
+        expect(posts.map(post => post.slice(0, 4))).toEqual([[0x10009, 0x113, 3, 0]]);
+        expect(rebuilt.KillTimer({} as never, memory, [0x10009, 3])).toBe(1);
+    });
+});
+
 test("another thread cannot replace or kill a thread timer", () => {
     withStubs(7, (fire, posts, wakes, setThread) => {
         const first = exports.SetTimer({} as never, memory, [0, 0, 10, 0]) as number;
