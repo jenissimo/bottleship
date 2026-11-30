@@ -27,6 +27,7 @@ const STG_E_INVALIDHEADER = 0x800300fb;
 const STG_E_REVERTED = 0x80030102;
 
 const STGM_CREATE = 0x1000;
+const STGM_DELETEONRELEASE = 0x04000000;
 const STGM_SHARE_EXCLUSIVE = 0x10;
 const STGM_SHARE_DENY_WRITE = 0x20;
 const OPEN_EXISTING = 3;
@@ -62,6 +63,7 @@ interface DocumentData {
     revision: number;
     committed: number;
     writing: Promise<number>;
+    deleteOnRelease: boolean;
     closed: boolean;
 }
 
@@ -178,10 +180,16 @@ export class StructuredStorage {
         const mode = create ? arg1 : arg2;
         if (!valid(mem, out, 4, 'rw')) return E_POINTER;
         Mem.writeUint32(out, 0);
-        if (!pathPtr || (create ? arg2 : arg1 || arg3 || arg4)) return STG_E_INVALIDPARAMETER;
+        if (create ? arg2 : !pathPtr || arg1 || arg3 || arg4) return STG_E_INVALIDPARAMETER;
+        const deleteOnRelease = create && (mode & STGM_DELETEONRELEASE) !== 0;
         const sharedRead = !create && mode === STGM_SHARE_DENY_WRITE;
-        if (!sharedRead && !exclusiveMode(mode, create)) return STG_E_INVALIDFLAG;
-        const path = readWide(mem, pathPtr, 32768);
+        const accessMode = deleteOnRelease ? mode & ~STGM_DELETEONRELEASE : mode;
+        if (!sharedRead && !exclusiveMode(accessMode, create)) return STG_E_INVALIDFLAG;
+        const temporary = !pathPtr;
+        const tempDirectory = this.process.environment?.get('TEMP') || 'C:\\TEMP';
+        const path = temporary
+            ? `${tempDirectory.replace(/[\\/]+$/, '')}\\stg-${crypto.getRandomValues(new Uint32Array(2)).join('-')}.tmp`
+            : readWide(mem, pathPtr, 32768);
         if (!path) return STG_E_INVALIDNAME;
         if (!this.storageVtable || !this.streamVtable) return E_OUTOFMEMORY;
         const vfs = System.getInstance().fileSystem;
@@ -193,16 +201,18 @@ export class StructuredStorage {
         else this.openPaths.set(key, {sharedRead, count: 1});
         let status = STG_E_ACCESSDENIED;
         let address = 0;
+        let createdTemporary = false;
         try {
             const doc: DocumentData = {
                 path: full, key, streams: new Map(), revision: 0, committed: 0,
-                writing: Promise.resolve(S_OK), closed: false,
+                writing: Promise.resolve(S_OK), deleteOnRelease, closed: false,
             };
             if (create) {
-                const overwrite = (mode & STGM_CREATE) !== 0;
+                const overwrite = !temporary && (mode & STGM_CREATE) !== 0;
                 if (!overwrite && vfs.resolveStoredFile(full)) return STG_E_FILEALREADYEXISTS;
                 status = await this.writeDocument(doc, overwrite);
                 if (status !== S_OK) return status;
+                createdTemporary = temporary;
             } else {
                 const file = await vfs.open(full, mode & 3 ? READ_WRITE : 0x80000000, OPEN_EXISTING);
                 if (!file) return STG_E_FILENOTFOUND;
@@ -224,7 +234,13 @@ export class StructuredStorage {
         } catch {
             return status;
         } finally {
-            if (!address) this.releasePath(key);
+            if (!address) {
+                try {
+                    if (createdTemporary) await vfs.deleteFile(full);
+                } finally {
+                    this.releasePath(key);
+                }
+            }
         }
     }
 
@@ -261,7 +277,12 @@ export class StructuredStorage {
     private async releaseDocument(doc: DocumentData): Promise<number> {
         doc.closed = true;
         try {
-            await this.commitDocument(doc);
+            if (doc.deleteOnRelease) {
+                await doc.writing;
+                await System.getInstance().fileSystem.deleteFile(doc.path);
+            } else {
+                await this.commitDocument(doc);
+            }
         } finally {
             this.releasePath(doc.key);
         }

@@ -66,6 +66,25 @@ test('direct structured storage writes, commits, and reopens a Win32 compound sa
     try {
         system.fileSystem = await fromDisk();
         const storage = new StructuredStorage(process, alloc);
+        expect(await system.fileSystem.createDirectory('C:\\TEMP')).toBe(true);
+        const tempMode = 0x04001012; // STGM_DELETEONRELEASE | STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE
+        expect(await storage.open(mem, [0, tempMode, 0, 0x90200], true)).toBe(0);
+        const temporary = view.getUint32(0x90200, true);
+        expect(call('ole32-istorage', 'Stat', temporary, 0x90400, 0)).toBe(0);
+        const namePtr = view.getUint32(0x90400, true);
+        let tempPath = '';
+        for (let ptr = namePtr; view.getUint16(ptr, true); ptr += 2) tempPath += String.fromCharCode(view.getUint16(ptr, true));
+        expect(tempPath).toMatch(/stg-.*\.tmp$/i);
+        expect(system.fileSystem.fileExists(tempPath)).toBe(true);
+        expect(call('ole32-istorage', 'CreateStream', temporary, 0x90100, 0x1012, 0, 0, 0x90204)).toBe(0);
+        const tempStream = view.getUint32(0x90204, true);
+        expect(call('ole32-istream', 'Write', tempStream, 0x90300, 1, 0)).toBe(0);
+        expect(await call('ole32-istorage', 'Commit', temporary, 0)).toBe(0);
+        await call('ole32-istream', 'Release', tempStream);
+        await call('ole32-istorage', 'Release', temporary);
+        expect(system.fileSystem.fileExists(tempPath)).toBe(false);
+        expect(await storage.open(mem, [0, 0, 0x10, 0, 0, 0x90200], false)).toBe(0x80030057);
+
         expect(await storage.open(mem, [0x90000, 0x1012, 0, 0x90200], true)).toBe(0);
         const root = view.getUint32(0x90200, true);
         expect(await storage.open(mem, [0x90000, 0, 0x12, 0, 0, 0x90220], false)).toBe(0x80030020);
