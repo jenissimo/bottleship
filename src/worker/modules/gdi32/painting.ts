@@ -1,7 +1,7 @@
 import { registerGlyphOutlineExports } from './glyph-outline-api';
 
 import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
-import { isRegionHandle, registerPaintingDcStateExports } from './painting-dc-state';
+import { isRegionHandle, mapLogicalRectToDevice, registerPaintingDcStateExports } from './painting-dc-state';
 import { registerPaintingMiscExports } from './painting-misc';
 import { registerOutlineMetricsExports } from './outline-metrics';
 import { installedFontExternalLeadingEm } from './font-resource';
@@ -1211,9 +1211,10 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         
         const linkedSurface = System.getInstance().gdiContext.getLinkedSurface(hdcDest);
         const linkInfo = linkedSurface ? ` linkedSurface=0x${linkedSurface.toString(16)}` : " linkedSurface=none";
+        const dest = mapLogicalRectToDevice(hdcDest, xDest, yDest, wDest, hDest);
+        const source = mapLogicalRectToDevice(hdcSrc, xSrc, ySrc, wSrc, hSrc);
         const success = System.getInstance().gdiContext.stretchBlt(
-            hdcDest, xDest, yDest, wDest, hDest,
-            hdcSrc, xSrc, ySrc, wSrc, hSrc, rop
+            hdcDest, ...dest, hdcSrc, ...source, rop,
         );
 
         Logger.log(LogCategory.GDI32, `StretchBlt: hdcDest=0x${hdcDest.toString(16)}, hdcSrc=0x${hdcSrc.toString(16)}, src(${xSrc},${ySrc}) ${wSrc}x${hSrc} -> dest(${xDest},${yDest}) ${wDest}x${hDest}, rop=0x${rop.toString(16)}${linkInfo} -> ${success}`);
