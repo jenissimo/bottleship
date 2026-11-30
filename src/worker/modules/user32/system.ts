@@ -417,6 +417,7 @@ export interface User32SystemState {
     nextInputDesktop: number;
     openInputDesktops: number[];
     nextIconHandle: number;
+    moduleIconHandles: Array<[string, number]>;
     spiSettings: Array<[number, number]>;
     sysColors: Array<[number, number]>;
     sysColorBrushes: Array<[number, number]>;
@@ -431,10 +432,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // @participant(user32-system)
     let nextRegisteredClipboardFormat = 0xC000;
     if (savestatesEnabled()) savestateParticipants.add({
-        id: 'user32-system', version: 1, order: 43,
+        id: 'user32-system', version: 2, order: 43,
         schema: stateKeys<User32SystemState>({
             mouseButtonsSwapped: true, registeredClipboardFormats: true, nextRegisteredClipboardFormat: true,
-            nextInputDesktop: true, openInputDesktops: true, nextIconHandle: true, spiSettings: true,
+            nextInputDesktop: true, openInputDesktops: true, nextIconHandle: true, moduleIconHandles: true,
+            spiSettings: true,
             sysColors: true, sysColorBrushes: true,
         }),
         capture: () => {
@@ -445,6 +447,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 nextInputDesktop,
                 openInputDesktops: [...openInputDesktops],
                 nextIconHandle,
+                moduleIconHandles: [...moduleIconHandles],
                 spiSettings: [...spiSettings],
                 sysColors: [...sysColors],
                 sysColorBrushes: [...sysColorBrushes],
@@ -461,6 +464,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             openInputDesktops.clear();
             for (const h of s.openInputDesktops) openInputDesktops.add(h);
             nextIconHandle = s.nextIconHandle;
+            moduleIconHandles.clear();
+            for (const [key, handle] of s.moduleIconHandles ?? []) moduleIconHandles.set(key, handle);
             spiSettings.clear();
             for (const [k, v] of s.spiSettings) spiSettings.set(k, v);
             sysColors.clear();
@@ -1087,6 +1092,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     const FIRST_LOADICON_HANDLE = 0x200;
     // @participant(user32-system)
     let nextIconHandle = FIRST_LOADICON_HANDLE;
+    // @participant(user32-system)
+    const moduleIconHandles = new Map<string, number>();
 
     const loadIconCommon = (mem: Uint8Array, hInstance: number, lpIconName: number, isWide: boolean): number => {
         if (!lpIconName) {
@@ -1094,16 +1101,24 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return 0;
         }
 
-        if (lpIconName > 0 && lpIconName < 0x10000) {
-            const id = lpIconName & 0xffff;
-            Logger.verbose(LogCategory.USER32, `LoadIcon${isWide ? "W" : "A"}(0x${hInstance.toString(16)}, #${id})`);
-            return nextIconHandle++ | 0;
-        }
-
-        const name = isWide ? Marshaler.readWideString(mem, lpIconName) : Marshaler.readString(mem, lpIconName);
-        Logger.verbose(LogCategory.USER32, `LoadIcon${isWide ? "W" : "A"}(0x${hInstance.toString(16)}, "${name}")`);
+        const name = lpIconName < 0x10000
+            ? lpIconName
+            : isWide ? Marshaler.readWideString(mem, lpIconName) : readAnsiFromGuest(mem, lpIconName);
         if (!name) return 0;
-        return nextIconHandle++ | 0;
+        if (!hInstance) return nextIconHandle++ | 0;
+
+        const system = System.getInstance();
+        const base = system.process?.moduleRegistry.resolvePeModuleBase(hInstance) ?? hInstance;
+        const key = JSON.stringify([base, name]);
+        const cached = moduleIconHandles.get(key);
+        if (cached && system.resourceProvider.getUserObject(cached)) return cached;
+
+        const handle = loadIconFromPeResource(mem, base, name);
+        if (handle) {
+            system.resourceProvider.getUserObject(handle).shared = true;
+            moduleIconHandles.set(key, handle);
+        }
+        return handle;
     };
 
     exports['LoadIconA'] = (ctx, mem, args) => {
