@@ -240,6 +240,7 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         const sub = await runPageSteps(session, steps.slice(start, i));
         result.steps.push(...(sub.steps ?? []));
         Object.assign(result.named, sub.named ?? {});
+        if (sub.guestExited && !result.guestExited) result.guestExited = sub.guestExited;
         if (!sub.ok) {
             result.ok = false;
             // The page numbers steps within its batch; re-base onto the whole chain.
@@ -255,7 +256,8 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         // replaced the first's evidence.
         const file = artifact(`logs/harness/run-${process.pid}-${++_journalSeq}.harness.ts`);
         await Bun.write(file, runResultToJournal(steps, result));
-        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep})`);
+        const exit = result.guestExited ? `, guest exited code=${result.guestExited.exitCode}` : "";
+        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep}${exit})`);
     } catch { /* logs/ may not exist; non-fatal */ }
     return result;
 }
@@ -763,7 +765,11 @@ async function cmdTrace(secondsArg?: string, out?: string, ...rest: string[]): P
                 );
             }
             : undefined,
-        during: noMark ? undefined : async () => {
+        during: async () => {
+            // Names the emulator and split-render workers in the trace (analyze-trace --thread split-render).
+            await execViaCdp([{ cmd: "threadMarks", args: [], opts: { timeoutMs: 10_000 } } as unknown as HarnessStep])
+                .catch((e) => console.warn(`  threadMarks failed (workers stay unnamed in the trace): ${e}`));
+            if (noMark) return;
             try {
                 // Raced, because the page-batch budget has a 300 s floor: when the worker is
                 // dead this hook otherwise blocks for five minutes INSIDE the recording

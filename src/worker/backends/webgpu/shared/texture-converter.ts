@@ -27,6 +27,7 @@ import {
     ARGB1555_TO_RGBA,
 } from "../../../modules/ddraw/gpu-texture-utils";
 import { beforeQueueWrite } from "./queue-write-guard";
+import type { ReadbackConversion, ReadbackConversionOutput, TextureRegion } from "./gpu-readback";
 
 // Threshold for using GPU compute vs CPU fallback (in pixels)
 const GPU_PIXEL_THRESHOLD = 64 * 64; // 4096 pixels
@@ -80,11 +81,10 @@ export function applyTextureConverterDebugPaintCPU(
 const WORKGROUP_SIZE_X = 16;
 const WORKGROUP_SIZE_Y = 16;
 
-/** GPU objects a single convertFromTexture readback needs, reused across calls. */
-interface ReverseConvertResources {
-    outputBuffer: GPUBuffer;
+/** GPU objects one reverse-conversion readback needs, reused across calls. `buffer` is the
+ *  converted output the readback service copies to its staging. */
+interface ReverseConvertResources extends ReadbackConversionOutput {
     paramsBuffer: GPUBuffer;
-    stagingBuffer: GPUBuffer;
     bindGroup: GPUBindGroup;
     /** A readback currently owns this set. */
     busy: boolean;
@@ -728,9 +728,10 @@ export class TextureConverter {
     // Buffers to destroy after next queue.submit() (avoid "used in submit while destroyed")
     private pendingDestroyBuffers: GPUBuffer[] = [];
 
-    // Reusable GPU objects for convertFromTexture, per source texture and readback shape.
+    // Reusable GPU objects for reverse conversion, per source texture and readback shape.
     // Keyed by texture so a destroyed surface's set becomes unreachable with it.
     private reverseResources = new WeakMap<GPUTexture, Map<string, ReverseConvertResources>>();
+    private readonly reverseConversions = new Map<string, ReadbackConversion>();
 
     // Debug mode: 0 = normal, 1 = format, 2 = raw, 3 = UV grid
     private debugMode: number = 0;
@@ -1627,7 +1628,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         height: number,
         originX: number,
         originY: number,
-        outputBufferSize: number
+        outputBufferSize: number,
+        rowBytes: number,
     ): ReverseConvertResources {
         const key = `${textureFormat}|${targetFormat}|${width}x${height}|${outputBufferSize}`;
         let perTexture = this.reverseResources.get(texture);
@@ -1653,10 +1655,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
             usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this.queue.writeBuffer(paramsBuffer, 0, new Uint32Array([width, height, originX, originY]));
-        const stagingBuffer = this.device.createBuffer({
-            size: outputBufferSize,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
         const bindGroup = this.device.createBindGroup({
             layout: this.getReverseBindGroupLayout(),
             entries: [
@@ -1667,9 +1665,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         });
 
         const created: ReverseConvertResources = {
-            outputBuffer,
+            buffer: outputBuffer,
+            size: outputBufferSize,
+            rowBytes,
             paramsBuffer,
-            stagingBuffer,
             bindGroup,
             busy: true,
             pooled: !existing, // a busy incumbent keeps the pool slot
@@ -1678,130 +1677,65 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         return created;
     }
 
-    /** Unmap the staging buffer and either return the set to the pool or destroy it. */
+    /** Return the set to the pool, or destroy it when it was a throwaway. */
     private releaseReverseResources(res: ReverseConvertResources): void {
-        try {
-            res.stagingBuffer.unmap();
-        } catch {
-            // Never mapped (failure before mapAsync) — nothing to unmap.
-        }
         res.busy = false;
         if (!res.pooled) {
-            res.stagingBuffer.destroy();
-            res.outputBuffer.destroy();
+            res.buffer.destroy();
             res.paramsBuffer.destroy();
         }
     }
 
     /**
-     * Convert a box of a GPU texture to surface format using a compute shader, and hand
-     * the mapped result to `receive` while it is still mapped.
-     *
-     * Flow:
-     * 1. GPU compute shader reads the box, converts to target format, writes to buffer
-     * 2. Copy buffer to staging buffer (MAP_READ)
-     * 3. Map staging buffer and let the caller land it wherever it belongs
-     *
-     * The result is delivered as the TIGHTLY PACKED mapped range rather than as a
-     * pitch-strided copy: the caller's destination is guest memory, and staging it through
-     * an intermediate array is a second full-surface copy plus an allocation per readback.
-     * `receive` must not await — the mapping is unmapped as soon as it returns.
-     *
-     * @param box Region of the source texture to convert
-     * @returns whether `receive` committed the bytes
+     * The readback conversion texture -> `targetFormat` surface bytes (RGB565, RGB555,
+     * ARGB8888, XRGB8888) for readTextureRegion: a compute pass writes the region tightly
+     * packed in the surface format, so the sink lands it in guest layout with no CPU convert.
      */
-    async convertFromTexture(
+    reverseConversion(textureFormat: GPUTextureFormat, targetFormat: PixelFormat): ReadbackConversion {
+        const key = `${textureFormat}|${targetFormat}`;
+        let conversion = this.reverseConversions.get(key);
+        if (!conversion) {
+            conversion = {
+                encode: (encoder, texture, region) =>
+                    this.encodeReverseConversion(encoder, texture, textureFormat, targetFormat, region),
+                release: (output) => this.releaseReverseResources(output as ReverseConvertResources),
+            };
+            this.reverseConversions.set(key, conversion);
+        }
+        return conversion;
+    }
+
+    private encodeReverseConversion(
+        encoder: GPUCommandEncoder,
         texture: GPUTexture,
         textureFormat: GPUTextureFormat,
         targetFormat: PixelFormat,
-        box: { x: number; y: number; width: number; height: number },
-        receive: (mapped: Uint8Array, rowBytes: number, rows: number) => boolean
-    ): Promise<boolean> {
-        // Token span: this method awaits the GPU, so concurrent readbacks would
-        // corrupt each other under the Map-keyed start/end.
-        const convertToken = profiler.startToken("TextureConverter.convertFromTexture");
-        let acquired: ReverseConvertResources | null = null;
-
+        box: TextureRegion,
+    ): ReverseConvertResources | null {
+        const { width, height } = box;
+        // 16-bit targets pack two pixels per 32-bit word with atomic ORs.
+        const sixteen = targetFormat === PixelFormat.RGB565 || targetFormat === PixelFormat.RGB555;
+        const pixelCount = width * height;
+        const outputBufferSize = (sixteen ? Math.ceil(pixelCount / 2) : pixelCount) * 4;
+        const resources = this.acquireReverseResources(
+            texture, textureFormat, targetFormat, width, height, box.x, box.y, outputBufferSize,
+            width * (sixteen ? 2 : 4),
+        );
         try {
-            const { width, height } = box;
-            const bytesPerPixel = targetFormat === PixelFormat.RGB565 || targetFormat === PixelFormat.RGB555
-                ? 2
-                : 4;
-
-            // For 16-bit formats, we write 32-bit words (2 pixels per word)
-            // Buffer size needs to account for this
-            const pixelCount = width * height;
-            const wordCount = targetFormat === PixelFormat.RGB565 || targetFormat === PixelFormat.RGB555
-                ? Math.ceil(pixelCount / 2)
-                : pixelCount;
-            const outputBufferSize = wordCount * 4; // Always 32-bit words
-
-            // The reverse shader writes pixels TIGHTLY PACKED (output index = y*width + x),
-            // i.e. the output buffer has a row stride of `width * bytesPerPixel`. The
-            // destination's own pitch is the receiver's business.
-            const tightRowBytes = width * bytesPerPixel;
-
-            // Pooled per (texture, shape): the three buffers + bind group + view are
-            // identical for every readback of the same surface at the same size, so
-            // creating and destroying them per call was pure churn.
-            const resources = this.acquireReverseResources(
-                texture, textureFormat, targetFormat, width, height, box.x, box.y, outputBufferSize
-            );
-            acquired = resources;
-            const { outputBuffer, stagingBuffer, bindGroup } = resources;
             const pipeline = this.getOrCreateReversePipeline(targetFormat, textureFormat);
-
-            // Encode compute pass
-            const encoder = this.device.createCommandEncoder();
-
-            // 16-bit targets pack two pixels per word with atomic ORs, so the output must
-            // start zeroed. Clearing on the GPU avoids re-uploading a whole surface of
-            // zeros through queue.writeBuffer on every readback.
-            if (bytesPerPixel === 2) {
-                encoder.clearBuffer(outputBuffer, 0, outputBufferSize);
-            }
-
+            // The packed output must start zeroed; clearing on the GPU avoids uploading a
+            // surface of zeros per readback.
+            if (sixteen) encoder.clearBuffer(resources.buffer, 0, outputBufferSize);
             const pass = encoder.beginComputePass();
             pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bindGroup);
-
-            const workgroupsX = Math.ceil(width / WORKGROUP_SIZE_X);
-            const workgroupsY = Math.ceil(height / WORKGROUP_SIZE_Y);
-            pass.dispatchWorkgroups(workgroupsX, workgroupsY);
+            pass.setBindGroup(0, resources.bindGroup);
+            pass.dispatchWorkgroups(Math.ceil(width / WORKGROUP_SIZE_X), Math.ceil(height / WORKGROUP_SIZE_Y));
             pass.end();
-
-            // Copy output to staging
-            encoder.copyBufferToBuffer(outputBuffer, 0, stagingBuffer, 0, outputBufferSize);
-
-            // Submit
-            this.queue.submit([encoder.finish()]);
-
-            // mapAsync already resolves after the submitted work that writes this buffer;
-            // an onSubmittedWorkDone() fence in front of it waits on the same event twice.
-            const mapAsyncToken = profiler.startToken("convertFromTexture:mapAsync");
-            await stagingBuffer.mapAsync(GPUMapMode.READ);
-            profiler.endToken(mapAsyncToken);
-
-            const mapped = new Uint8Array(stagingBuffer.getMappedRange());
-            const committed = receive(mapped, tightRowBytes, height);
-
-            // Return the pooled set (unmap only — the buffers outlive the call).
-            this.releaseReverseResources(resources);
-
-            profiler.endToken(convertToken);
-
-            Logger.log(LogCategory.DDRAW,
-                `TextureConverter.convertFromTexture: ${width}x${height}@(${box.x},${box.y}) ` +
-                `${textureFormat} → format=${targetFormat} committed=${committed}`);
-
-            return committed;
+            return resources;
         } catch (e) {
-            Logger.warn(LogCategory.SYSTEM, `TextureConverter.convertFromTexture failed: ${e}`);
-            // Must free the pool slot: a set left `busy` forces every later readback of
-            // this surface onto throwaway buffers.
-            if (acquired) this.releaseReverseResources(acquired);
-            profiler.endToken(convertToken);
-            return false;
+            Logger.warn(LogCategory.SYSTEM, `TextureConverter.reverseConversion failed: ${e}`);
+            this.releaseReverseResources(resources);
+            return null;
         }
     }
 
@@ -1824,6 +1758,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
         this.pipelineCache.clear();
         this.pipelineCacheLUT.clear();
         this.reversePipelineCache.clear();
+        this.reverseConversions.clear();
         this.reverseBindGroupLayout = null;
     }
 }

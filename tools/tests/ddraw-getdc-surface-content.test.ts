@@ -4,6 +4,7 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { createSurfaceExports } from '../../src/worker/modules/ddraw/surface';
 import { convertSurfaceToRGBA } from '../../src/worker/modules/ddraw/gpu-texture-utils';
+import { markCpuSyncedFromGpu, setAuthorityGpu } from '../../src/worker/modules/ddraw/surface-sync';
 import { DD_OK, DDSCAPS_BACKBUFFER, DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE, E_FAIL, E_POINTER, DDERR_DCALREADYCREATED } from '../../src/worker/modules/ddraw/constants';
 
 const SURFACE = 0x1000, OUT = 0x2000, BITS = 0x4000, HDC = 0x99;
@@ -34,11 +35,12 @@ function harness(gpu = true) {
     const state: any = {
         surfaceType: 'render_surface', caps: DDSCAPS_BACKBUFFER, width: 2, height: 2, pitch: 8,
         surfacePtr: BITS, format: { bpp: 32, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0xff000000 },
-        mode: 'GPU_ONLY', version: 7, gpuWrittenVersion: gpu ? 7 : undefined, gpuDirty: false,
+        mode: 'GPU_ONLY', version: gpu ? 6 : 7, gpuDirty: false,
         gpuTexture: gpu ? {} : undefined, everLocked: false, lastUploadVersion: 0,
         // A stale cache must never replace the current GPU frame.
         rgbaScratch: new Uint8Array(16).fill(3), rgbaScratchVersion: 6,
     };
+    if (gpu) setAuthorityGpu(state);
     const object = { getState: () => state };
     let currentObject: any = object;
     const process = {
@@ -65,7 +67,7 @@ function harness(gpu = true) {
     };
     const landPixels = () => {
         for (let i = 0; i < 4; ++i) memory.set([rgba[i * 4 + 2]!, rgba[i * 4 + 1]!, rgba[i * 4]!, rgba[i * 4 + 3]!], BITS + i * 4);
-        state.cpuSyncedVersion = state.version;
+        markCpuSyncedFromGpu(state);
     };
     if (!gpu) landPixels();
     const context: any = {
@@ -203,7 +205,7 @@ test('current scratch synchronization avoids an unnecessary asynchronous readbac
 
 test('flush publishes queued GPU writes before GetDC chooses the authoritative pixels', async () => {
     const h = harness(false); h.state.gpuTexture = {};
-    h.context.executor.flush = () => { h.state.version++; h.state.gpuWrittenVersion = h.state.version; };
+    h.context.executor.flush = () => { setAuthorityGpu(h.state); };
     expect(await h.get()).toBe(DD_OK);
     expect(h.calls).toContain('readback');
     expect(h.pixels()).toEqual(rgba);

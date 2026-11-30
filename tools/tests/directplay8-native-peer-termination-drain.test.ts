@@ -8,14 +8,13 @@ import { DN, decodeNativeProtocolFrame } from "../../src/worker/modules/dpnet/na
 import { decodeNativeCoreConnectInfo, encodeNativePlayerConnect } from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import { decodeNativeCoreOperation, nativeCoreWords } from "../../src/worker/modules/dpnet/native-wire/core-operations";
 import { DPN } from "../../src/worker/modules/dpnet/constants";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 
 const reference = decodeNativeCoreConnectInfo(Uint8Array.from(Buffer.from(
     fixture.messages.find(message => message.core === 0xc2 && message.target === 2)!.payload, "hex")))!;
 const turns = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
-async function until(check: () => boolean, label: string) {
-    const end = performance.now() + 1500;
-    while (!check()) { if (performance.now() >= end) throw Error("Termination fixture: " + label); await Bun.sleep(1); }
-}
+const until = waitOn(lanTraffic);
 interface Peer { role: number; link: NativeReliableLink; core: Uint8Array[]; user: Uint8Array[]; }
 
 // Uses the same real binary Host/link carrier mechanics as

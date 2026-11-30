@@ -4,6 +4,8 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const source = fileURLToPath(new URL('../bench-v86/call-abi/', import.meta.url));
 const modules = Object.keys(JSON.parse(readFileSync(join(source, 'expected.json'), 'utf8')).modules);

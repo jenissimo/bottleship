@@ -33,6 +33,10 @@ import { postFileIoCompletion, abandonIoCompletionWaiters, dissociateIoCompletio
 import { cancelWsaIo, hasWsaSocket, getWsaNativeSocketTable } from '../wsa-stub-shared';
 import { trySocketFileIo, cancelSocketFileIo } from './socket-file-io';
 import { installReadFileEx, cancelFileReadEx } from './file-io-ex';
+import { cancelDirectoryChanges, closeDirectoryHandle, openDirectoryHandle, registerFileIoChangeExports, resetChangeNotifications } from './file-io-change';
+import { publishFsChange, FILE_NOTIFY_CHANGE_ATTRIBUTES } from '../../runtime/filesystem/fs-change';
+import { registerExternalWaitable } from '../../core/scheduler/sync-objects';
+import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 
 // @transient(diagnostics)
 const readFileFirstLogged = new Set<number>();
@@ -118,6 +122,13 @@ export function logGuestWriteContent(filename: string, mem: Uint8Array, lpBuffer
     } catch { /* ignore decode errors */ }
 }
 
+const FILE_FLAG_OVERLAPPED = 0x40000000;
+const STATUS_PENDING = 0x103;
+const STATUS_END_OF_FILE = 0xC0000011;
+const ERROR_HANDLE_EOF = 38;
+const FILE_FLAG_NO_BUFFERING = 0x20000000;
+const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+
 /**
  * Wrapper class for VfsFileHandle that provides methods expected by file I/O functions
  */
@@ -125,9 +136,19 @@ class FileHandleWrapper {
     private handle: VfsFileHandle;
     private vfs: VirtualFileSystem;
 
-    constructor(handle: VfsFileHandle, vfs: VirtualFileSystem) {
+    /** FILE_FLAG_OVERLAPPED: not FO_SYNCHRONOUS_IO, so every request goes to the driver as an IRP. */
+    readonly overlapped: boolean;
+    private readonly noBuffering: boolean;
+    /** The FS has initialized the cache map (PrivateCacheMap) on its first buffered IRP. */
+    private cacheMapped = false;
+    /** FILE_OBJECT.Event: IopParseDevice signals it once the create completes. */
+    ioSignaled = true;
+
+    constructor(handle: VfsFileHandle, vfs: VirtualFileSystem, dwFlagsAndAttributes = 0) {
         this.handle = handle;
         this.vfs = vfs;
+        this.overlapped = (dwFlagsAndAttributes & FILE_FLAG_OVERLAPPED) !== 0;
+        this.noBuffering = (dwFlagsAndAttributes & FILE_FLAG_NO_BUFFERING) !== 0;
         // Surface "loading <asset>" to the host overlay during the boot window
         // (no-op outside it). Single chokepoint for every guest file open.
         noteBootFileActivity(handle.path, handle.source);
@@ -183,6 +204,28 @@ class FileHandleWrapper {
         this.vfs.setPosition(this.handle, position, 0);
     }
 
+    /**
+     * A completed read/write as the I/O manager accounts it on the file object (WRK io/read.c,
+     * io/write.c, iosubs.c IopCompleteRequest). Fast I/O on a cached synchronous file object
+     * bypasses the IRP and leaves the event alone; an IRP clears it, and only a successful
+     * completion sets it again: for an overlapped handle with its own hEvent that event is set
+     * instead. An end-of-file read is an error status, so it leaves the event clear.
+     */
+    /** NtReadFile/NtWriteFile take the fast I/O path (FO_SYNCHRONOUS_IO with a PrivateCacheMap). */
+    get fastIo(): boolean {
+        return !this.overlapped && this.cacheMapped;
+    }
+
+    noteIo(hFile: number, status: 'ok' | 'eof', hasUserEvent: boolean): void {
+        if (this.fastIo) return;
+        this.ioSignaled = false;
+        if (status !== 'ok') return;
+        if (!this.noBuffering) this.cacheMapped = true;
+        if (hasUserEvent && this.overlapped) return;
+        this.ioSignaled = true;
+        System.getInstance().scheduler.signalExternalWaitable(hFile);
+    }
+
     close(): void {
         // Flush pending writes for this file, if any
         this.vfs.flushFile(this.handle.path).catch((error) => {
@@ -191,11 +234,17 @@ class FileHandleWrapper {
     }
 }
 
+// A wait on a file handle waits on FILE_OBJECT.Event (the File type's DefaultObject).
+registerExternalWaitable('file', (handle) => {
+    const resources = SystemResourceProvider.getInstance();
+    const fh = resources.getFileHandle(handle);
+    return fh instanceof FileHandleWrapper ? fh.ioSignaled : resources.getDirectoryHandle(handle)?.ioSignaled ?? null;
+});
+
 const GENERIC_READ = 0x80000000;
 const GENERIC_WRITE = 0x40000000;
 const OPEN_EXISTING = 3;
 const CREATE_ALWAYS = 2;
-const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
 
 /** The time the file behind a handle reports (see file-time.ts). */
 function handleFileTime(fileHandle: { vfsHandle?: VfsFileHandle } | null | undefined): bigint {
@@ -421,7 +470,12 @@ const fileIoModule = (() => {
             return 1; // TRUE
         }
 
-        const fileHandle = System.getInstance().resourceProvider.getFileHandle(hFile);
+        const directory = system.resourceProvider.getDirectoryHandle(hFile);
+        if (directory) {
+            cancelDirectoryChanges(directory, 0, system.scheduler.getCurrentThreadId());
+            return 1;
+        }
+        const fileHandle = system.resourceProvider.getFileHandle(hFile);
         if (!fileHandle) {
             Logger.warn(LogCategory.KERNEL32, `CancelIo(0x${hFile.toString(16)}) -> ERROR_INVALID_HANDLE`);
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
@@ -445,8 +499,14 @@ const fileIoModule = (() => {
             if (!cancelled) sched.setLastError(ERROR_NOT_FOUND);
             return { value: cancelled ? 1 : 0, stackCleanup: 8 };
         }
+        const directory = system.resourceProvider.getDirectoryHandle(hFile);
+        if (directory) {
+            const directoryCancelled = cancelDirectoryChanges(directory, args[1] >>> 0);
+            if (!directoryCancelled) sched.setLastError(ERROR_NOT_FOUND);
+            return { value: directoryCancelled ? 1 : 0, stackCleanup: 8 };
+        }
         const isStd = hFile === 0 || hFile === 1 || hFile === 2;
-        if (!isStd && !System.getInstance().resourceProvider.getFileHandle(hFile)) {
+        if (!isStd && !system.resourceProvider.getFileHandle(hFile)) {
             sched.setLastError(ERROR_INVALID_HANDLE);
             return { value: 0, stackCleanup: 8 };
         }
@@ -473,7 +533,7 @@ const fileIoModule = (() => {
             return 0x02; // FILE_TYPE_CHAR
         }
 
-        if (fileHandle) return 0x01; // FILE_TYPE_DISK
+        if (fileHandle || resourceProvider.getDirectoryHandle(hFile)) return 0x01; // FILE_TYPE_DISK
         System.getInstance().scheduler.setLastError(6); // ERROR_INVALID_HANDLE
         return 0; // FILE_TYPE_UNKNOWN
     };
@@ -484,6 +544,7 @@ const fileIoModule = (() => {
     registerFileIoVolumeExports(exports);
     registerFileIoPathExports(exports);
     registerFileIoAttributeExports(exports);
+    registerFileIoChangeExports(exports);
 
     exports['CreateDirectoryA'] = (ctx, mem, args) => {
         const lpPathName = args[0];
@@ -579,13 +640,18 @@ const fileIoModule = (() => {
             return handleId;
         }
 
+        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
+        if (directory !== null) {
+            System.getInstance().scheduler.setLastError(0);
+            return directory;
+        }
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: try synchronous open first (avoids Promise overhead)
         const syncHandle = vfs.openSync(filename, dwDesiredAccess, dwCreationDisposition);
         if (syncHandle !== null) {
             applyOpenFlags(syncHandle, dwFlagsAndAttributes);
-            const handle = new FileHandleWrapper(syncHandle, vfs);
+            const handle = new FileHandleWrapper(syncHandle, vfs, dwFlagsAndAttributes);
             const resourceProvider = System.getInstance().resourceProvider;
             const handleId = resourceProvider.registerFileHandle(handle);
             const totalTime = performance.now() - perfStart;
@@ -653,7 +719,7 @@ const fileIoModule = (() => {
                 }
 
                 applyOpenFlags(vfsHandle, dwFlagsAndAttributes);
-                const handle = new FileHandleWrapper(vfsHandle, vfs);
+                const handle = new FileHandleWrapper(vfsHandle, vfs, dwFlagsAndAttributes);
                 const resourceProvider = System.getInstance().resourceProvider;
                 const handleId = resourceProvider.registerFileHandle(handle);
                 const totalTime = performance.now() - perfStart;
@@ -759,6 +825,11 @@ const fileIoModule = (() => {
             return handleId;
         }
 
+        const directory = openDirectoryHandle(filename, dwDesiredAccess, dwCreationDisposition, dwFlagsAndAttributes);
+        if (directory !== null) {
+            System.getInstance().scheduler.setLastError(0);
+            return directory;
+        }
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: resolve synchronously (matches CreateFileA and the synchronous
@@ -769,7 +840,7 @@ const fileIoModule = (() => {
         const syncHandle = vfs.openSync(filename, dwDesiredAccess, dwCreationDisposition);
         if (syncHandle !== null) {
             applyOpenFlags(syncHandle, dwFlagsAndAttributes);
-            const handle = new FileHandleWrapper(syncHandle, vfs);
+            const handle = new FileHandleWrapper(syncHandle, vfs, dwFlagsAndAttributes);
             const handleId = System.getInstance().resourceProvider.registerFileHandle(handle);
             Logger.log(LogCategory.KERNEL32, `CreateFileW: OK "${filename}" handle=0x${handleId.toString(16)} (sync, source=${syncHandle.source})`);
             System.getInstance().scheduler.setLastError(0);
@@ -794,7 +865,7 @@ const fileIoModule = (() => {
                     return INVALID_HANDLE_VALUE;
                 }
                 applyOpenFlags(vfsHandle, dwFlagsAndAttributes);
-                const handle = new FileHandleWrapper(vfsHandle, vfs);
+                const handle = new FileHandleWrapper(vfsHandle, vfs, dwFlagsAndAttributes);
                 const handleId = System.getInstance().resourceProvider.registerFileHandle(handle);
                 Logger.verbose(LogCategory.KERNEL32, `CreateFileW: opened file handle 0x${handleId.toString(16)} source=${vfsHandle.source}`);
                 return handleId;
@@ -1270,10 +1341,25 @@ const fileIoModule = (() => {
             `ReadFile(h=0x${hFile.toString(16)}, buf=${fmtPtr(lpBuffer)}, size=${nNumberOfBytesToRead}, bytesReadPtr=${fmtPtr(lpNumberOfBytesRead)})`);
 
         /** Signal overlapped completion: write Internal/InternalHigh fields and SetEvent. */
-        const signalOverlapped = (bytesRead: number) => {
-            if (!lpOverlapped || lpOverlapped + 20 > mem.length) return;
+        /** Returns true when the read failed at end of file (overlapped form only). */
+        const signalOverlapped = (bytesRead: number): boolean => {
+            const atEof = bytesRead === 0 && nNumberOfBytesToRead > 0;
+            const fast = fileHandle instanceof FileHandleWrapper && fileHandle.fastIo;
+            if (fileHandle instanceof FileHandleWrapper) fileHandle.noteIo(hFile, atEof ? 'eof' : 'ok', overlappedHEvent !== 0);
+            if (!lpOverlapped || lpOverlapped + 20 > mem.length) return false;
             const freshMem = Mem.getView() || mem;
             const ovView = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
+            if (atEof) {
+                // kernel32 ReadFile (ReactOS kernel32/client/file/rw.c) stores STATUS_PENDING in Internal before
+                // NtReadFile and fails STATUS_END_OF_FILE with ERROR_HANDLE_EOF; only fast I/O writes the IOSB back.
+                ovView.setUint32(lpOverlapped, fast ? STATUS_END_OF_FILE : STATUS_PENDING, true);
+                if (fast) {
+                    ovView.setUint32(lpOverlapped + 4, 0, true);
+                    if (overlappedHEvent) System.getInstance().scheduler.setEvent(overlappedHEvent);
+                }
+                System.getInstance().scheduler.setLastError(ERROR_HANDLE_EOF);
+                return true;
+            }
             ovView.setUint32(lpOverlapped, 0, true);            // Internal = STATUS_SUCCESS (0)
             ovView.setUint32(lpOverlapped + 4, bytesRead, true); // InternalHigh = bytes transferred
             if (overlappedHEvent) {
@@ -1282,6 +1368,7 @@ const fileIoModule = (() => {
             // A handle bound to a completion port also gets a packet: that, not the
             // event, is what an I/O worker pool is waiting on.
             postFileIoCompletion(hFile, bytesRead, lpOverlapped);
+            return false;
         };
 
         const cleanup = () => {
@@ -1380,9 +1467,9 @@ const fileIoModule = (() => {
                     );
                 }
                 System.getInstance().scheduler.setLastError(0);
-                signalOverlapped(bytesReadSync);
+                const failedSync = signalOverlapped(bytesReadSync);
                 cleanup();
-                return 1;
+                return failedSync ? 0 : 1;
             }
         }
 
@@ -1417,9 +1504,9 @@ const fileIoModule = (() => {
             Logger.verbose(LogCategory.KERNEL32,
                 `ReadFile OK (sync): h=0x${hFile.toString(16)} read=${writeLen}/${nNumberOfBytesToRead}`);
             System.getInstance().scheduler.setLastError(0);
-            signalOverlapped(writeLen);
+            const failedSync = signalOverlapped(writeLen);
             cleanup();
-            return 1;
+            return failedSync ? 0 : 1;
         }
 
         const fh = fileHandle as FileHandleWrapper;
@@ -1449,10 +1536,11 @@ const fileIoModule = (() => {
                 );
 
                 System.getInstance().scheduler.setLastError(0);
-                signalOverlapped(bytesRead);
+                const failedAsync = signalOverlapped(bytesRead);
 
                 cleanup();
                 Mem.popWriteWatchRange(asyncWatchHandle);
+                if (failedAsync) return { value: 0, stackCleanup: 20 };
 
                 // Use deferred writes - they're applied in _restoreAsyncContext BEFORE simulating RET
                 // This ensures writes happen when ESP is still at original position
@@ -1497,6 +1585,10 @@ const fileIoModule = (() => {
          * whole thread pool parked on a packet that never comes.
          */
         const completeOverlappedWrite = (bytesWritten: number): void => {
+            if (fileHandle instanceof FileHandleWrapper) {
+                const userEvent = lpOverlapped ? (Mem.readUint32(lpOverlapped + 16) ?? 0) !== 0 : false;
+                fileHandle.noteIo(hFile, 'ok', userEvent);
+            }
             if (!lpOverlapped) return;
             const freshMem = Mem.getView();
             if (!freshMem || lpOverlapped + 20 > freshMem.length) return;
@@ -2000,6 +2092,7 @@ const fileIoModule = (() => {
 
         if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
             // File exists - pretend we set attributes successfully
+            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
             return 1; // TRUE
         }
 
@@ -2019,6 +2112,7 @@ const fileIoModule = (() => {
         const resolved = vfs.resolvePath(filename);
 
         if (vfs.directoryExists(resolved) || vfs.fileExists(resolved)) {
+            publishFsChange(resolved, FILE_NOTIFY_CHANGE_ATTRIBUTES);
             return 1; // TRUE
         }
 
@@ -2061,6 +2155,12 @@ const fileIoModule = (() => {
                     const process = System.getInstance().process;
                     if (process) cancelFileReadEx(process, hObject);
                     const fileHandle = resource.resource;
+                    const directory = resourceProvider.getDirectoryHandle(hObject);
+                    if (directory) {
+                        closeDirectoryHandle(directory);
+                        resourceProvider.unregisterFileHandle(hObject);
+                        break;
+                    }
 
                     // Check if this is a console device handle
                     if (isConsoleDeviceHandle(fileHandle)) {
@@ -2322,13 +2422,14 @@ const fileIoModule = (() => {
 
         const resourceProvider = System.getInstance().resourceProvider;
         const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
+        const directory = resourceProvider.getDirectoryHandle(hFile);
+        if (!fileHandle && !directory) {
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
             return 0; // FALSE
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = fileHandle.size;
+        const fileSize = fileHandle?.size ?? 0;
 
         // BY_HANDLE_FILE_INFORMATION layout:
         // +0:  dwFileAttributes (DWORD)
@@ -2341,7 +2442,7 @@ const fileIoModule = (() => {
         // +40: nNumberOfLinks (DWORD)
         // +44: nFileIndexHigh (DWORD)
         // +48: nFileIndexLow (DWORD)
-        view.setUint32(lpFileInformation + 0, 0x80, true);   // FILE_ATTRIBUTE_NORMAL
+        view.setUint32(lpFileInformation + 0, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
         const fakeTime = handleFileTime(fileHandle);
         view.setBigUint64(lpFileInformation + 4, fakeTime, true);
         view.setBigUint64(lpFileInformation + 12, fakeTime, true);
@@ -2396,13 +2497,14 @@ const fileIoModule = (() => {
 
         const resourceProvider = System.getInstance().resourceProvider;
         const fileHandle = resourceProvider.getFileHandle(hFile);
-        if (!fileHandle) {
+        const directory = resourceProvider.getDirectoryHandle(hFile);
+        if (!fileHandle && !directory) {
             System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
             return 0;
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const fileSize = fileHandle.size >>> 0;
+        const fileSize = (fileHandle?.size ?? 0) >>> 0;
         const fakeTime = handleFileTime(fileHandle);
 
         // FileBasicInfo = 0 (40 bytes)
@@ -2417,7 +2519,7 @@ const fileIoModule = (() => {
             view.setBigUint64(lpBuffer + 8, fakeTime, true);
             view.setBigUint64(lpBuffer + 16, fakeTime, true);
             view.setBigUint64(lpBuffer + 24, fakeTime, true); // ChangeTime
-            view.setUint32(lpBuffer + 32, 0x80, true);        // FileAttributes = FILE_ATTRIBUTE_NORMAL
+            view.setUint32(lpBuffer + 32, directory ? FILE_ATTRIBUTE_DIRECTORY : 0x80, true);
             view.setUint32(lpBuffer + 36, 0, true);           // pad
             return 1;
         }
@@ -2432,7 +2534,7 @@ const fileIoModule = (() => {
             view.setBigUint64(lpBuffer + 8, BigInt(fileSize), true);
             view.setUint32(lpBuffer + 16, 1, true);
             view.setUint8(lpBuffer + 20, 0);
-            view.setUint8(lpBuffer + 21, 0);
+            view.setUint8(lpBuffer + 21, directory ? 1 : 0);
             return 1;
         }
 
@@ -2464,6 +2566,7 @@ export const { captureFileMappings, restoreFileMappings } = fileIoModule;
 export function resetFileIoState(): void {
     fileIoModule.reset();
     setFileApisAnsi(true);
+    resetChangeNotifications();
 }
 
 /**

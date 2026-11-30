@@ -20,6 +20,9 @@ export interface RelayLinkOptions {
     origin?: string;
     /** Test hook: headers a non-browser client sends (a browser sets Origin itself). */
     extraHeaders?: Record<string, string>;
+    /** Test hook: a non-browser client's `http.Agent`. Without one, Node's polling XHR opens a
+     *  fresh TCP connection per request, where a browser reuses pooled keep-alive connections. */
+    agent?: object;
 }
 /** Shown when the relay is up but refused this page's Origin (its allowedOrigins list). */
 export function relayOriginRejectedMessage(origin: string): string {
@@ -109,6 +112,8 @@ export class RelayLink implements NetTransport {
             auth: { version: PROTOCOL_VERSION, room, clientId, node: Array.from(net.node), ...(options.invite ? {invite: options.invite} : {}),
                 ...(options.onRoomComms ? { roomCommsV1: true } : {}) },
             ...(options.extraHeaders ? { extraHeaders: options.extraHeaders } : {}),
+            // engine.io-client types `agent` as string|boolean so browser-only builds need no node:http types.
+            ...(options.agent ? { agent: options.agent as unknown as boolean } : {}),
         });
         const origin = options.origin ?? (globalThis as { location?: { origin?: string } }).location?.origin;
         this.deadline = setTimeout(() => this.failInitial(new Error("LAN server readiness timed out")), timeout);

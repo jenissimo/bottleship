@@ -126,9 +126,15 @@ export function notePresentingDeviceWindow(hwnd: number): void {
 
 export function requestWindowedDeviceHostView(hwnd: number, width: number, height: number): void {
     notePresentingDeviceWindow(hwnd);
-    const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
-    const origin = win ? getAbsoluteWindowPosition(win) : null;
+    const origin = deviceWindowClientOrigin(hwnd);
     System.getInstance().requestHostViewAt(origin?.x ?? 0, origin?.y ?? 0, width, height);
+}
+
+/** Screen position where a windowed device's picture is shown — also where it sits in
+ *  the desktop-sized image GetFrontBuffer returns. Null for a window we never tracked. */
+export function deviceWindowClientOrigin(hwnd: number): { x: number; y: number } | null {
+    const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
+    return win ? getAbsoluteWindowPosition(win) : null;
 }
 
 /**

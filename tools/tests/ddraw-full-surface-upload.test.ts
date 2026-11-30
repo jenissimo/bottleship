@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor";
 import { System } from "../../src/worker/core/system";
 import { DDSCAPS_TEXTURE } from "../../src/worker/modules/ddraw/constants";
+import { surfaceSyncManager } from "../../src/worker/modules/ddraw/surface-sync";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 describe("DirectDraw uploads to fresh GPU textures", () => {
@@ -28,6 +29,7 @@ describe("DirectDraw uploads to fresh GPU textures", () => {
                 backend: { getDevice: () => device },
                 device,
                 queue,
+                surfaceSync: surfaceSyncManager,
                 debugFlags: { textureConverterDebugMode: 0 },
                 lastStageViews: [],
                 lastStageSamplerKeys: new Int32Array(1),

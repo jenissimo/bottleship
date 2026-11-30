@@ -21,6 +21,20 @@ import {
 
 export type ThreadLookupFn = (threadId: number) => { state: ThreadState } | null;
 
+/** A waitable object outside the kernel-object table: its signal state for `handle`, or
+ *  null when the handle is not one of its objects. */
+export type ExternalWaitable = (handle: number) => boolean | null;
+
+/** NtCurrentProcess(). A process is signalled when it exits, which it cannot observe of itself. */
+const CURRENT_PROCESS_PSEUDO_HANDLE = 0xFFFFFFFF;
+// @transient(stateless owner predicates registered at module load; the state they read is the owner's)
+const externalWaitables = new Map<string, ExternalWaitable>([['process', (h) => (h === CURRENT_PROCESS_PSEUDO_HANDLE ? false : null)]]);
+
+/** Register the owner of waitable handles kept outside the kernel-object table (console input). */
+export function registerExternalWaitable(name: string, waitable: ExternalWaitable): void {
+    externalWaitables.set(name, waitable);
+}
+
 /** A thread handle is signaled once its thread exits, and stays so after the scheduler
  *  reaps the Thread record: the kernel object remembers the exit. */
 function threadExited(obj: KernelThreadObject, threadLookup: ThreadLookupFn): boolean {
@@ -102,6 +116,14 @@ export class SyncObjectManager {
     private eventAliasGroups = new WeakMap<KernelEventObject, Set<number>>();
     private semaphoreHandles = new Set<number>();
     private mutexHandles = new Set<number>();
+
+    private externalSignalState(handle: number): boolean | null {
+        for (const waitable of externalWaitables.values()) {
+            const state = waitable(handle >>> 0);
+            if (state !== null) return state;
+        }
+        return null;
+    }
 
     /**
      * Every event/semaphore/mutex with its live state — the other half of a thread dump's
@@ -354,11 +376,25 @@ export class SyncObjectManager {
         if (handles.length === 0) return false;
         for (const h of handles) {
             const obj = this.resourceProvider.getKernelObject(h) as KernelObject | null;
-            if (!obj) return false;
+            if (!obj) {
+                if (this.externalSignalState(h) !== null) continue;
+                return false;
+            }
             if (obj.kind !== 'thread' && obj.kind !== 'event' &&
                 obj.kind !== 'semaphore' && obj.kind !== 'mutex') return false;
         }
         return true;
+    }
+
+    /** True when two handles name the same object (aliases from DuplicateHandle included). */
+    hasDuplicateObjects(handles: number[]): boolean {
+        const seen = new Set<unknown>();
+        for (const h of handles) {
+            const identity = this.resourceProvider.getKernelObject(h) ?? (h >>> 0);
+            if (seen.has(identity)) return true;
+            seen.add(identity);
+        }
+        return false;
     }
 
     checkWait(handles: number[], waitAll: boolean, threadId: number, threadLookup: ThreadLookupFn): WaitDecision {
@@ -413,7 +449,7 @@ export class SyncObjectManager {
 
     isSignaled(handle: number, threadId: number, threadLookup: ThreadLookupFn): boolean {
         const obj = this.resourceProvider.getKernelObject(handle) as KernelObject | null;
-        if (!obj) return false;
+        if (!obj) return this.externalSignalState(handle) === true;
         switch (obj.kind) {
             case 'thread': return threadExited(obj as KernelThreadObject, threadLookup);
             case 'event': return this._eventReady(obj as KernelEventObject, handle);
@@ -425,7 +461,10 @@ export class SyncObjectManager {
 
     describeHandle(handle: number): string {
         const obj = this.resourceProvider.getKernelObject(handle) as KernelObject | null;
-        if (!obj) return 'INVALID';
+        if (!obj) {
+            const external = this.externalSignalState(handle);
+            return external === null ? 'INVALID' : `external(sig=${external ? 1 : 0})`;
+        }
         switch (obj.kind) {
             case 'event': { const e = obj as KernelEventObject; return `event(sig=${e.signaled ? 1 : 0},manual=${e.manualReset ? 1 : 0},wake=${e.pendingWake ? 1 : 0})`; }
             case 'semaphore': { const s = obj as KernelSemaphoreObject; return `sem(${s.count}/${s.max})`; }
@@ -532,7 +571,12 @@ export class SyncObjectManager {
         let anyAbandoned = false;
         for (const h of handles) {
             const obj = this.resourceProvider.getKernelObject(h) as KernelObject | null;
-            if (!obj) return { ready: true, result: WAIT_FAILED, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] };
+            if (!obj) {
+                const external = this.externalSignalState(h);
+                if (external === null) return { ready: true, result: WAIT_FAILED, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] };
+                if (!external) return _notReady;
+                continue;
+            }
             switch (obj.kind) {
                 case 'thread': if (!threadExited(obj as KernelThreadObject, tl)) return _notReady; break;
                 case 'event': {
@@ -561,7 +605,12 @@ export class SyncObjectManager {
         for (let i = 0; i < handles.length; i++) {
             const h = handles[i];
             const obj = this.resourceProvider.getKernelObject(h) as KernelObject | null;
-            if (!obj) return { ready: true, result: WAIT_FAILED, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] };
+            if (!obj) {
+                const external = this.externalSignalState(h);
+                if (external === null) return { ready: true, result: WAIT_FAILED, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] };
+                if (external) return { ready: true, result: WAIT_OBJECT_0 + i, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] };
+                continue;
+            }
             switch (obj.kind) {
                 case 'thread': if (threadExited(obj as KernelThreadObject, tl)) return { ready: true, result: WAIT_OBJECT_0 + i, consumeAutoReset: [], consumeSemaphores: [], consumeMutexes: [] }; break;
                 case 'event': {

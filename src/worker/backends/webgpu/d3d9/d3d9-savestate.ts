@@ -11,6 +11,7 @@ import { StreamBindingTable, MAX_VERTEX_STREAMS } from "../shared/vertex-streams
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { getD3DTextureLayout } from "../shared/texture-formats";
 import { isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { releaseReadbackStaging, takeReadbackFailure } from "../shared/gpu-readback";
 import { System } from "../../../core/system";
 
 export type D3D9FieldPolicy = FieldPolicy | "refuse";
@@ -19,6 +20,8 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
     splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
     unregisterGpuObserver: "host", splitQueryHost: "host", suppressGdiOverlay: "derive",
+    splitPresentReady: "host", skipCleanLockReadback: "host", presentParks: "transient", presentsReleased: "transient",
+    renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive",
     frameCount: "transient", lastOverlayClearFrame: "transient", prevPresentTime: "transient",
     megaBatchCensus: "transient", wbufRunAccepted: "transient", wbufRunTryMs: "transient",
     wbufRunRecordMs: "transient", compactShadowDescriptors: "transient", compactShadowParityFailures: "transient",
@@ -749,8 +752,9 @@ export async function readBackDevice(
             continue;
         }
         try {
+            takeReadbackFailure();
             const read = front ? device.textureReadbackForLock(handle, 0, false) : d.downloadGpuTextureIntoData(index, index);
-            if (!(await read)) problems.push({ what, why: "the readback did not complete" });
+            if (!(await read)) problems.push({ what, why: takeReadbackFailure() ?? "the readback did not complete" });
         } catch (e) {
             problems.push({ what, why: e instanceof Error ? e.message : String(e) });
         }
@@ -761,6 +765,9 @@ export async function readBackDevice(
     } catch (e) {
         problems.push({ what: "the back buffer", why: lost ? "the GPU device is lost" : e instanceof Error ? e.message : String(e) });
     }
+    // A capture is rare: its staging buffers are not worth keeping for the next one.
+    releaseReadbackStaging(device);
+    if (device.renderTwin) releaseReadbackStaging(device.renderTwin);
     return { problems, backbuffer };
 }
 
@@ -769,6 +776,7 @@ export function retireDevice(device: D3D9Device): void {
     const d = priv(device);
     d.unregisterGpuObserver?.();
     d.unregisterGpuObserver = null;
+    releaseReadbackStaging(device);
     for (const store of [d.vertexBuffers, d.indexBuffers] as Array<VertexBufferStore | IndexBufferStore>) {
         for (const buffer of priv(store).gpuBuffers as Array<{ destroy(): void } | null>) buffer?.destroy();
     }

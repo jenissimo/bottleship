@@ -21,7 +21,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { devices, beginD3D9SplitReplay, endD3D9SplitReplay } from '../../src/worker/modules/d3d9/shared-state';
 import { IDirect3D9, IDirect3D9Ex, IDirect3DDevice9, IDirect3DDevice9Ex } from '../../src/worker/api/d3d9.api';
-import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split-queue-walk';
+import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split/queue-walk';
 
 type AnyFn = (...args: any[]) => any;
 interface Call { method: string; name: string; args: unknown[] }
@@ -302,7 +302,7 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
         log.length = 0;
 
         // The split twin: it rebuilds its handler table by NAME from the same registration
-        // function (d3d9-render-worker captureRingHandlers), under split replay, and the front
+        // function (render/split/render-worker.ts captureRingHandlers), under split replay, and the front
         // describes its ring ids with the stub's own name.
         const handlersByName = new Map<string, QueueHandler>();
         const ringRegs = new Set(['registerWriteBufferFunction', 'registerShadowedWriteBufferFunction',

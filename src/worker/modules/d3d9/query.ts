@@ -15,9 +15,9 @@
  * GPU path records the same boundaries in the active render pass.
  *
  * EVENT completion is deterministic, but GetData still waits for the submission serial
- * carrying its END. Present is an async thunk:
- * the guest thread is parked inside D3D9Device.present(), which awaits an rAF permit
- * from the frame pacer and only then submits the frame. The guest can therefore never
+ * carrying its END. D3D9Device.present() submits the frame before it returns, after the
+ * frame pacer's permit (parking the guest thread only when that permit is not yet there).
+ * The guest can therefore never
  * be more than the still-recording frame ahead of the GPU — the flip queue an event
  * query exists to drain has depth 1 and is already drained at every point the guest
  * can ask. Wiring GetData to queue.onSubmittedWorkDone() would not measure the GPU:
@@ -50,7 +50,7 @@ import { initReturnPtr } from '../../backends/webgpu/shared/dx-com-helpers';
 import { IID_IUNKNOWN, readD3D9GuidKey } from './object-contracts';
 import type { D3D9QueryManager } from './query-manager';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
-import type { SplitQueryChannel } from '../../render/d3d9-remote-state';
+import type { SplitQueryChannel } from '../../render/split/remote-state';
 
 const D3D_OK = 0;
 const E_NOINTERFACE = 0x80004002;

@@ -1,0 +1,54 @@
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index febdad0..7871a27 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -1150,7 +1150,7 @@ impl<'a> Lifter<'a> {
+         for i in &insts {
+             self.eip = i.ip();
+             self.next = i.next_ip();
+-            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
++            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fbld | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp | Mnemonic::Fbstp) {
+                 self.fpu_int64 = [None; 8];
+             }
+             if !self.lift_inst(i) {
+diff --git a/crates/wwt/src/lift/fpu.rs b/crates/wwt/src/lift/fpu.rs
+index b8dbb3f..1eb3437 100644
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -784,10 +784,15 @@ impl<'a> Lifter<'a> {
+                 let v = self.bcd_value(lo, hi);
+                 let f = self.un(UnOp::F64ConvertI64S, v);
+                 self.fpush(f);
++                // Every 18-digit value is exact in 80 bits.
++                self.fpu_int64[0] = Some(v);
+             }
+             M::Fbstp => {
+                 let v = self.st(0);
+-                let parts = self.bcd_parts(v);
++                let parts = match self.fpu_int64[0] {
++                    Some(x) => self.bcd_parts_exact(x),
++                    None => self.bcd_parts(v),
++                };
+                 self.store_bcd(i, parts);
+                 self.fpop();
+             }
+@@ -834,6 +839,19 @@ impl<'a> Lifter<'a> {
+         (ok, neg, mag)
+     }
+ 
++    /// `bcd_parts` of an integer the stack holds exactly.
++    fn bcd_parts_exact(&mut self, x: V) -> (V, V, V) {
++        let k63 = self.c64(63);
++        let s = self.bin(BinOp::I64ShrS, x, k63);
++        let flip = self.bin(BinOp::I64Xor, x, s);
++        let mag = self.bin(BinOp::I64Sub, flip, s);
++        let lim = self.c64(1_000_000_000_000_000_000);
++        let ok = self.bin(BinOp::I64LtU, mag, lim);
++        let sign = self.bin(BinOp::I64ShrU, x, k63);
++        let neg = self.un(UnOp::I32WrapI64, sign);
++        (ok, neg, mag)
++    }
++
+     /// fbstp's store: 18 packed digits and the sign byte, or the packed-BCD
+     /// indefinite with the invalid-operation flag when out of range.
+     fn store_bcd(&mut self, i: &Instruction, (ok, neg, mag): (V, V, V)) {

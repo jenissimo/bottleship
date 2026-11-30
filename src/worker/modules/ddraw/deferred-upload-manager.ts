@@ -4,16 +4,12 @@
  * Batches texture uploads to end of frame (Present/Flip) instead of immediate upload during Blt.
  * This reduces GPU submission overhead and eliminates redundant uploads for surfaces modified multiple times per frame.
  *
- * GPU-First Mode Optimization:
- * - Surfaces in GPU_ONLY mode skip CPU→GPU sync entirely (GPU is authoritative)
- * - Read-only locks on GPU_ONLY surfaces don't demote to CPU mode
- * - Only write locks cause permanent demotion to CPU mode
- * - Eliminates expensive Convert (RGB565→RGBA) and Upload operations for pure GPU surfaces
+ * Uploads follow the newest pixel version. A GPU_ONLY render target can still
+ * acquire newer CPU pixels, for example after a GDI write.
  *
  * Performance impact:
  * - ~50% reduction in Blt:resync time (180ms savings)
  * - ~60% reduction in Upload time through partial updates (98-99% less data)
- * - GPU_ONLY surfaces: 100% reduction in Convert/Upload overhead
  */
 
 import type { DirectDrawSurfaceState } from "./com-objects";
@@ -41,25 +37,7 @@ export class DeferredUploadManager {
      * Upload will be deferred until flushAll() at Present/Flip.
      */
     markDirty(surface: DirectDrawSurfaceState, immediate = false): void {
-        // GPU-First Mode: Skip GPU_ONLY surfaces (GPU is authoritative, no CPU→GPU sync needed)
-        if (isRenderSurface(surface) && surface.mode === "GPU_ONLY") {
-            return;
-        }
-
-        // Skip if already up-to-date
-        if (isRenderSurface(surface)) {
-            // Optimization: Skip if version hasn't changed since last upload
-            if (surface.lastUploadVersion === surface.version) {
-                return; // Already uploaded this version
-            }
-            if (!surface.gpuDirty) {
-                return; // Not dirty
-            }
-        } else if (isBitmapTexture(surface)) {
-            if (!surface.gpuNeedsUpload) {
-                return; // Not dirty
-            }
-        }
+        if (!this.needsImmediateUpload(surface)) return;
 
         if (immediate) {
             // Immediate upload for edge cases (Blt chains in GPU path)
@@ -74,10 +52,6 @@ export class DeferredUploadManager {
      */
     needsImmediateUpload(surface: DirectDrawSurfaceState): boolean {
         if (isRenderSurface(surface)) {
-            // GPU-First Mode: GPU_ONLY surfaces don't need CPU→GPU upload (GPU is authoritative)
-            if (surface.mode === "GPU_ONLY") {
-                return false;
-            }
             return surface.gpuDirty && surface.lastUploadVersion !== surface.version;
         } else if (isBitmapTexture(surface)) {
             return surface.gpuNeedsUpload;

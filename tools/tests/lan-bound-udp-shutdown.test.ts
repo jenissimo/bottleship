@@ -2,8 +2,9 @@ import {expect,test} from "bun:test";
 import {spawn} from "node:child_process";
 import {createSocket} from "node:dgram";
 import {buildBoundUdpHelper} from "../lan-conformance/build-bound-udp-helper";
+import {progressCounter,waitOn} from "./helpers/progress-wait";
 import {UDP_BOUND as P,encodeUdpFrame,encodeUdpAddress,decodeUdpAddress} from "../../packages/lan/src/udp-bound-protocol";
-const until=async(check:()=>boolean|Promise<boolean>,label:string)=>{const end=Date.now()+5000;while(!await check()){if(Date.now()>end)throw Error("Timeout: "+label);await new Promise(r=>setTimeout(r,2));}};
+const helperOutput=progressCounter("UDP helper stdout bytes"),until=waitOn(helperOutput);
 async function free(port:number):Promise<boolean>{
  const s=createSocket("udp4");return new Promise(ok=>{s.once("error",()=>{s.close();ok(false);});s.bind(port,"0.0.0.0",()=>s.close(()=>ok(true)));});
 }
@@ -15,6 +16,7 @@ test.skipIf(process.platform!=="win32")("UDP helper bounds a failed reader cance
  const events=new Map<number,Buffer>(),failure:Error[]=[];
  child.stderr.on("data",b=>{stderr=(stderr+b.toString()).slice(-4096);});child.once("error",e=>failure.push(e));
  child.stdout.on("data",(bytes:Buffer)=>{
+  helperOutput.bump(bytes.length);
   input=Buffer.concat([input,bytes]);
   while(input.length>=P.header){
    const length=input.readUInt32LE();if(length<P.header||length>P.maxFrame){failure.push(Error("bad frame"));return;}

@@ -24,6 +24,7 @@ import {
     type HarnessEventMsg,
     HarnessError,
     HarnessErrorCode,
+    type GuestExitOutcome,
 } from "../worker/harness/rpc";
 import { sessionFromLocation } from "./session";
 import type { HarnessStep, HarnessRunResult, HarnessStepResult } from "./types";
@@ -136,6 +137,10 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (m.type === HARNESS_EVENT) {
             const evt = m as HarnessEventMsg;
             deliverEvent(evt.event, evt.data);
+            return;
+        }
+        if (m.type === "cpu_backend_ready" || m.type === "process_exit" || m.type === "error") {
+            deliverEvent(m.type, m);
             return;
         }
         // Legacy dbg_event (dialogShow/dlgList/dlgClick) — keep waitForEvent working.
@@ -285,6 +290,10 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
             eventWaiters[name] = [];
             for (const w of ws) w(data);
         }
+        // A clean exit ends a wait the way it ends a worker-side one: with the outcome.
+        if (name === "guestExit" && !(data as { crashed?: boolean } | null)?.crashed) {
+            void releaseWaitersOnExit(data);
+        }
         // A dead process will never deliver the event anyone is waiting for —
         // release every waiter instead of letting each sit out its timeout.
         if (name === "fault" && (data as { fatal?: boolean } | null)?.fatal) {
@@ -294,6 +303,20 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
                 eventWaiters[other] = [];
                 for (const w of waiters) w(null);
             }
+        }
+    }
+
+    async function releaseWaitersOnExit(data: unknown): Promise<void> {
+        const pendingNames = Object.keys(eventWaiters).filter((n) => n !== "guestExit" && eventWaiters[n]?.length);
+        if (!pendingNames.length) return;
+        const r = await rpc("exitOutcome", [], { timeoutMs: 10_000 }).catch(() => null) as { outcome?: GuestExitOutcome | null } | null;
+        const guestExited = r?.outcome ?? { exitCode: (data as { exitCode?: number } | null)?.exitCode ?? null,
+            presentSerial: null, lastOutput: [], lastOutputLine: null, report: null };
+        for (const name of pendingNames) {
+            const waiters = eventWaiters[name];
+            if (!waiters?.length) continue;
+            eventWaiters[name] = [];
+            for (const w of waiters) w({ guestExited });
         }
     }
 
@@ -657,8 +680,16 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
                 const sr: HarnessStepResult = { cmd: step.cmd, label: step.label, ok: true, result: r, ms: performance.now() - t0 };
                 result.steps.push(sr);
                 result.named[step.cmd] = r;
+                const exited = (r as { guestExited?: GuestExitOutcome } | null)?.guestExited;
+                if (exited && !result.guestExited) result.guestExited = exited;
             } catch (err) {
                 const e = err as Error & { code?: string };
+                // A verb that needed a live guest still fails, but the run carries HOW the
+                // guest ended, so the failure reads as "it had already exited (code N)".
+                if (e.code === HarnessErrorCode.EXITED && !result.guestExited) {
+                    const o = await rpc("exitOutcome", [], { timeoutMs: 10_000 }).catch(() => null) as { outcome?: GuestExitOutcome | null } | null;
+                    if (o?.outcome) result.guestExited = o.outcome;
+                }
                 result.steps.push({ cmd: step.cmd, label: step.label, ok: false, error: { message: e.message, code: e.code }, ms: performance.now() - t0 });
                 result.ok = false;
                 result.error = { message: e.message, code: e.code, atStep: i, cmd: step.cmd };

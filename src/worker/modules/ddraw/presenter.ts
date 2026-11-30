@@ -24,6 +24,8 @@ import {
 import { DDSCAPS_TEXTURE } from "./constants";
 import { ensureGpuTextureForBlt } from "./surface-blt-flip";
 import type { DDrawContext } from "./context";
+import { ddrawWorkerCaptures } from "./worker-capture";
+import { retireDDrawBacking } from "./packet-observer";
 import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
@@ -33,6 +35,7 @@ import { onFrameEnd as frameCaptureOnFrameEnd } from "./frame-capture";
 import { statsOverlay } from "../../core/stats-overlay";
 import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
 import { beforeQueueWrite } from "../../backends/webgpu/shared/queue-write-guard";
+import { readTextureRegion, releaseReadbackStaging } from "../../backends/webgpu/shared/gpu-readback";
 
 const LOCK_HOLD_MAX_MS = 50;
 const REFRESH_BACKSTOP_MS = 50;
@@ -230,38 +233,30 @@ export class DDrawPresenter implements RenderActive {
             format,
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
-        const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-        const readback = device.createBuffer({
-            size: bytesPerRow * height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
         try {
             const encoder = device.createCommandEncoder();
             backend!.drawTexture(src.view, target.createView(), encoder, true, undefined, undefined, undefined, undefined,
                 { srcW: width, srcH: height, outW: width, outH: height });
-            encoder.copyTextureToBuffer(
-                { texture: target },
-                { buffer: readback, bytesPerRow },
-                { width, height, depthOrArrayLayers: 1 },
-            );
             queue.submit([encoder.finish()]);
-            await queue.onSubmittedWorkDone();
-            await readback.mapAsync(GPUMapMode.READ);
 
-            const mapped = new Uint8Array(readback.getMappedRange());
             const pixels = new Uint8ClampedArray(width * height * 4);
             const swapRB = format === "bgra8unorm";
-            for (let y = 0; y < height; y++) {
-                let s = y * bytesPerRow;
-                let d = y * width * 4;
-                for (let x = 0; x < width; x++, s += 4, d += 4) {
-                    pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
-                    pixels[d + 1] = mapped[s + 1]!;
-                    pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
-                    pixels[d + 3] = 255;
+            const landed = await readTextureRegion(device, {
+                owner: target, texture: target, region: { x: 0, y: 0, width, height },
+            }, (mapped, stride) => {
+                for (let y = 0; y < height; y++) {
+                    let s = y * stride;
+                    let d = y * width * 4;
+                    for (let x = 0; x < width; x++, s += 4, d += 4) {
+                        pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
+                        pixels[d + 1] = mapped[s + 1]!;
+                        pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
+                        pixels[d + 3] = 255;
+                    }
                 }
-            }
-            readback.unmap();
+                return true;
+            });
+            if (!landed) throw new Error("readback did not land");
 
             const canvas = new OffscreenCanvas(width, height);
             const ctx = canvas.getContext("2d");
@@ -272,7 +267,7 @@ export class DDrawPresenter implements RenderActive {
             Logger.warn(LogCategory.SYSTEM, `DDrawPresenter.captureFrame: GPU readback failed — ${(err as Error).message}`);
             return null;
         } finally {
-            readback.destroy();
+            releaseReadbackStaging(target);
             target.destroy();
         }
     }
@@ -615,58 +610,67 @@ export class DDrawPresenter implements RenderActive {
                         }
                     }
 
-                    // Error scopes for first 10 frames to catch silent GPU failures
-                    const useErrorScopes = this.counters.frames < 10;
-                    if (useErrorScopes) {
-                        device.pushErrorScope("out-of-memory");
-                        device.pushErrorScope("validation");
-                    }
-
-                    const encoder = device.createCommandEncoder();
-                    const _gt = performance.now();
-                    const canvasTex = gpuContext.getCurrentTexture();
-                    _pdGetTex += performance.now() - _gt;
-                    const targetView = canvasTex.createView();
-
                     const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
-                    webgpu.drawTexture(
-                        presentTextureView,
-                        targetView,
-                        encoder,
-                        true,
-                        undefined,
-                        undefined,
-                        clearColor,
-                        undefined,
-                        // Source (guest) + output (canvas) dims → post-fx chain does
-                        // integer/aspect scaling + FXAA texel sizing.
-                        primaryPresentGeometry(surface.width, surface.height, canvasTex.width, canvasTex.height, system.ddrawContext)
-                    );
-                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
+                    const context = system.ddrawContext;
+                    const capture = context && ddrawWorkerCaptures.get(context);
+                    const remotePresented = capture?.scansOut(surface) &&
+                        presentTextureView === surface.gpuTextureView && isDDrawExclusiveFullscreen(context)
+                        ? await capture.present(surface, clearColor,
+                            (view, encoder) => this.compositeFrameOverlays(webgpu, view, encoder, false))
+                        : false;
+                    if (!remotePresented) {
+                        // Error scopes for first 10 frames to catch silent GPU failures
+                        const useErrorScopes = this.counters.frames < 10;
+                        if (useErrorScopes) {
+                            device.pushErrorScope("out-of-memory");
+                            device.pushErrorScope("validation");
+                        }
 
-                    // Composite overlays (video plane → GDI → worker FPS). Shared with presentBlend.
-                    this.compositeFrameOverlays(webgpu, targetView, encoder, false);
+                        const encoder = device.createCommandEncoder();
+                        const _gt = performance.now();
+                        const canvasTex = gpuContext.getCurrentTexture();
+                        _pdGetTex += performance.now() - _gt;
+                        const targetView = canvasTex.createView();
 
-                    const submitStart = frameProfiler.startTimer();
-                    const _ds = performance.now();
-                    queue.submit([encoder.finish()]);
-                    _pdDrawSubmit += performance.now() - _ds;
-                    frameProfiler.endTimer("gpu", submitStart);
+                        webgpu.drawTexture(
+                            presentTextureView,
+                            targetView,
+                            encoder,
+                            true,
+                            undefined,
+                            undefined,
+                            clearColor,
+                            undefined,
+                            // Source (guest) + output (canvas) dims → post-fx chain does
+                            // integer/aspect scaling + FXAA texel sizing.
+                            primaryPresentGeometry(surface.width, surface.height, canvasTex.width, canvasTex.height, system.ddrawContext)
+                        );
 
-                    // Pop error scopes and log any GPU errors
-                    if (useErrorScopes) {
-                        const frameNum = this.counters.frames;
-                        device.popErrorScope().then(err => {
-                            if (!err) return;
-                            recordGpuError("scope", "ddrawPresent.validation", err.message);
-                            Logger.error(LogCategory.DDRAW, `[PRESENT] Validation error frame=${frameNum}: ${err.message}`);
-                        });
-                        device.popErrorScope().then(err => {
-                            if (!err) return;
-                            recordGpuError("scope", "ddrawPresent.oom", err.message);
-                            Logger.error(LogCategory.DDRAW, `[PRESENT] OOM error frame=${frameNum}: ${err.message}`);
-                        });
+                        // Composite overlays (video plane → GDI → worker FPS). Shared with presentBlend.
+                        this.compositeFrameOverlays(webgpu, targetView, encoder, false);
+
+                        const submitStart = frameProfiler.startTimer();
+                        const _ds = performance.now();
+                        queue.submit([encoder.finish()]);
+                        _pdDrawSubmit += performance.now() - _ds;
+                        frameProfiler.endTimer("gpu", submitStart);
+
+                        // Pop error scopes and log any GPU errors
+                        if (useErrorScopes) {
+                            const frameNum = this.counters.frames;
+                            device.popErrorScope().then(err => {
+                                if (!err) return;
+                                recordGpuError("scope", "ddrawPresent.validation", err.message);
+                                Logger.error(LogCategory.DDRAW, `[PRESENT] Validation error frame=${frameNum}: ${err.message}`);
+                            });
+                            device.popErrorScope().then(err => {
+                                if (!err) return;
+                                recordGpuError("scope", "ddrawPresent.oom", err.message);
+                                Logger.error(LogCategory.DDRAW, `[PRESENT] OOM error frame=${frameNum}: ${err.message}`);
+                            });
+                        }
                     }
+                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
 
                     // Flush pending GPU resource destruction at end of frame
                     // WebGPU queue.submit() only sends commands but doesn't guarantee completion.
@@ -1032,6 +1036,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }
@@ -1160,6 +1165,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }

@@ -269,6 +269,7 @@ function registerAllParticipants(): void {
 }
 
 describe("participant ids", () => {
+    // Reads every source file under src/worker: well under a second alone, I/O-bound under load.
     test("every listed id is registered somewhere, and everything registered is listed", () => {
         registerAllParticipants();
         const listed = new Set<string>(PARTICIPANT_IDS);
@@ -286,7 +287,7 @@ describe("participant ids", () => {
             for (const m of src.matchAll(/savestateParticipants\.add\(\{\s*id: '([^']+)'/g)) registered.add(m[1]!);
         }
         expect([...registered].sort()).toEqual([...listed].sort());
-    });
+    }, 30_000);
 });
 
 describe("kernel32 refusals", () => {
@@ -336,7 +337,7 @@ describe("participant schemas", () => {
     test("each participant reports its version and a hash of its field policy", () => {
         registerCoreParticipants();
         const schemas = savestateParticipants.schemas();
-        expect(schemas.scheduler!.version).toBe(4);
+        expect(schemas.scheduler!.version).toBe(6);
         expect(schemas.scheduler!.schemaHash).toMatch(/^[0-9a-f]{16}$/);
         expect(schemas.scheduler!.schemaHash).not.toBe(schemas.cpu!.schemaHash);
         expect(schemaHash({ a: "save", b: "host" })).toBe(schemaHash({ b: "host", a: "save" }));
@@ -388,7 +389,7 @@ describe("schema pin and mutation", () => {
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 4, schemaHash: "fdd4fb1af912be88" },
+            "scheduler": { version: 6, schemaHash: "b9dd925ec6c3f638" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
             "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
@@ -404,7 +405,7 @@ describe("schema pin and mutation", () => {
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 1, schemaHash: "844462508bc4ae1e" },
             "opengl32": { version: 4, schemaHash: "d6f14fb250731270" },
-            "d3d9": { version: 1, schemaHash: "94431a8e8fb7ec7a" },
+            "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
             "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },

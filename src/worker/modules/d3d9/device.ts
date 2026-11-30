@@ -397,7 +397,12 @@ export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean,
         const remote = d3d9SplitWorkerWanted() ? await acquireD3D9RenderClient(source) : null;
         if (remote) {
             d3d9WasmArena.suspend();
-            attachD3D9Split(device, null, source, remote);
+            // False: the stream already replays in this worker (another API attached first).
+            if (!attachD3D9Split(device, null, source, remote)) {
+                const twin = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
+                twin.isExtended = isExtended;
+                attachD3D9Split(device, twin, source, null);
+            }
         } else if (!d3d9SplitWorkerWanted()) {
             d3d9WasmArena.suspend();
             const twin = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
@@ -1281,7 +1286,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
         Logger.verbose(LogCategory.D3D9, 'Present');
         // Return Promise so dispatcher awaits → guest blocks during throttle wait (no "infinite FPS" spin).
-        return device.present().then((hr) => {
+        const afterPresent = (hr: number): number => {
             if (hr !== D3D_OK) return hr;
             const recorded = recordDevicePresent(
                 pDevice >>> 0,
@@ -1295,7 +1300,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (recorded !== D3D_OK) return recorded;
             notifyDeviceSubmission(pDevice >>> 0);
             return hr;
-        }) as any;
+        };
+        const presented = device.present();
+        return typeof presented === "number" ? afterPresent(presented) : presented.then(afterPresent) as any;
     };
 
     exports['IDirect3DDevice9_DrawPrimitive'] = (ctx, mem, args) => {

@@ -2,6 +2,8 @@ import {expect,test} from "bun:test";
 import {createSocket,type Socket} from "node:dgram";
 import {io,type Socket as ClientSocket} from "socket.io-client";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 import {asBytes,decodeDatagram,encodeDatagram,ipv4ToNode,PROTO_UDP,PROTOCOL_VERSION,type ClientEvents,type ServerEvents,type UdpPeerLeaseReply} from "../../packages/lan/src/protocol";
 import {buildBoundUdpHelper} from "../lan-conformance/build-bound-udp-helper";
 const wait=async(check:()=>boolean|Promise<boolean>,label:string)=>{const end=Date.now()+5000;while(!await check()){if(Date.now()>end)throw Error("Timeout: "+label);await new Promise(r=>setTimeout(r,2));}};
@@ -18,7 +20,7 @@ for(const helper of [false,true])for(const transport of ["websocket","polling"] 
  const port=await server.listen(),clients:ClientSocket<ServerEvents,ClientEvents>[]=[],frames:Array<Array<{data:number[];node:number[]}>>=[[],[]],replies:Map<number,UdpPeerLeaseReply>[]=[new Map(),new Map()],localPort=48211;
  try{
   for(let index=0;index<2;index++){
-   const c=io("http://127.0.0.1:"+port,{autoConnect:false,transports:[transport],auth:{version:PROTOCOL_VERSION,room:"lease-room-"+index,clientId:"lease-client-"+index+"-0000000000",node:[2,0,0,31,2,1]}});
+   const c=io("http://127.0.0.1:"+port,{autoConnect:false,transports:[transport],agent:relayAgent as never,auth:{version:PROTOCOL_VERSION,room:"lease-room-"+index,clientId:"lease-client-"+index+"-0000000000",node:[2,0,0,31,2,1]}});
    clients.push(c);c.on("frame",raw=>{const bytes=asBytes(raw),d=bytes&&decodeDatagram(bytes);if(d)frames[index].push({data:[...d.payload],node:[...d.node]});});c.on("udpPeerLeased",(id,reply)=>replies[index].set(id,reply));
    await new Promise<void>((ok,no)=>{const timer=setTimeout(()=>no(Error("ready timeout")),5000);c.once("connect_error",e=>{clearTimeout(timer);no(e);});c.once("ready",()=>{clearTimeout(timer);ok();});c.connect();});
   }

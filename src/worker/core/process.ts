@@ -9,6 +9,7 @@ import { ThunkMemoryManager } from './thunking/thunk-memory-manager';
 import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
+import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
 import { Logger, LogCategory } from './logger';
 import { GUEST_COMPUTER_NAME } from './guest-identity';
 import {
@@ -1333,6 +1334,15 @@ export class Process {
         Logger.log(LogCategory.SYSTEM, "Process reset");
     }
 
+    /** Refresh the OS default after a bundle selects the platform, before guest startup. */
+    applyOsEnvironment(): void {
+        if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
+            this.environment.set("OS", "Windows_NT");
+        } else {
+            this.environment.delete("OS");
+        }
+    }
+
     /**
      * The environment block a fresh NT process inherits. The PROCESSOR_* set is not decoration:
      * build tools, script hosts and a fair number of engine launchers read %PROCESSOR_IDENTIFIER%
@@ -1344,6 +1354,7 @@ export class Process {
         this.environment.set("PATH", "C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS;C:\\");
         this.environment.set("SYSTEMROOT", "C:\\WINDOWS");
         this.environment.set("WINDIR", "C:\\WINDOWS");
+        this.applyOsEnvironment();
         this.environment.set("TEMP", "C:\\TEMP");
         this.environment.set("TMP", "C:\\TEMP");
         this.environment.set("USERNAME", "BottleShip");

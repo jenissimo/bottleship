@@ -18,7 +18,7 @@ import {
     surfaceInfo,
 } from './shared-state';
 import type { D3D8SurfaceInfo } from './shared-state';
-import { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
+import { D3D8DeviceAdapter, type D3D8ResetParams } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { createTextureSurface } from '../../backends/webgpu/shared/surface-factory';
 import { getD3DTextureLayout } from '../../backends/webgpu/shared/texture-formats';
 import { isD3D8DepthStencilFormat } from './format-support';
@@ -42,6 +42,7 @@ export function ensureBackBufferSurface(devicePtr: number, device: D3D8DeviceAda
     const rt = device.renderTarget;
     const surfPtr = createComObject(vtableAddr);
     deviceBackBufferSurfaces.set(devicePtr >>> 0, surfPtr);
+    device.registerSurfaceAlias(surfPtr, D3D8DeviceAdapter.BACK_BUFFER_ID);
     resourceToDevice.set(surfPtr, device);
     surfaceInfo.set(surfPtr, {
         texturePtr: 0,
@@ -60,6 +61,7 @@ export function invalidateDevicePresentationSurfaces(devicePtr: number): void {
     deviceRenderTargetOverride.delete(devicePtr >>> 0);
     const bb = deviceBackBufferSurfaces.get(devicePtr >>> 0);
     if (bb !== undefined) {
+        resourceToDevice.get(bb)?.releaseSurface(bb);
         surfaceInfo.delete(bb);
         resourceToDevice.delete(bb);
         forgetComObject(bb);
@@ -76,6 +78,7 @@ export function invalidateDevicePresentationSurfaces(devicePtr: number): void {
 function destroyImplicitDepthStencil(devicePtr: number): void {
     const prev = deviceBoundDepthStencil.get(devicePtr) ?? 0;
     if (prev !== 0 && implicitDepthStencils.has(prev)) {
+        resourceToDevice.get(prev)?.releaseSurface(prev);
         surfaceInfo.delete(prev);
         resourceToDevice.delete(prev);
         forgetComObject(prev);
@@ -133,6 +136,22 @@ export function clearSceneState(devicePtr: number): void {
     deviceInScene.delete(devicePtr);
 }
 
+/** The D3DPRESENT_PARAMETERS fields a Reset reads (d3d8 layout; null pointer: null). */
+export function readD3D8ResetParams(mem: Uint8Array, pPresentationParameters: number): D3D8ResetParams | null {
+    if (!pPresentationParameters) return null;
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    const pp = pPresentationParameters;
+    return {
+        width: view.getUint32(pp + 0, true),
+        height: view.getUint32(pp + 4, true),
+        // MultiSampleType @ +16 (D3D8 has no MultiSampleQuality).
+        multiSampleType: view.getUint32(pp + 16, true),
+        deviceWindow: view.getUint32(pp + 24, true),
+        windowed: view.getUint32(pp + 28, true) !== 0,
+        presentationInterval: view.getUint32(pp + 48, true),
+    };
+}
+
 /** Bind the implicit depth-stencil surface when EnableAutoDepthStencil is set. */
 export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresentationParameters: number): void {
     if (!pPresentationParameters) return;
@@ -145,7 +164,7 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     destroyImplicitDepthStencil(devicePtr);
 
     if (!enableAutoDS) {
-        device.depthStencilSurfacePtr = 0;
+        device.setDepthStencilSurfacePtr(0);
         deviceBoundDepthStencil.delete(devicePtr);
         return;
     }
@@ -164,10 +183,14 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     const process = System.getInstance().process;
     if (!process) return;
 
-    const surface = createTextureSurface(w, h, format);
-    surface.surfacePtr = process.memory.alloc(getD3DTextureLayout(format, w, h).bytes);
+    const guestPtr = device.allocateResourceStorage(getD3DTextureLayout(format, w, h).bytes);
+    if (!guestPtr) {
+        Logger.error(LogCategory.SYSTEM, 'D3D8 auto depth-stencil: out of guest memory');
+        return;
+    }
 
     const surfPtr = createComObject(vtableAddr);
+    const surface = device.registerSurface(surfPtr, { width: w, height: h, format, renderTarget: false }, guestPtr);
     resourceToDevice.set(surfPtr, device);
     const info: D3D8SurfaceInfo = {
         texturePtr: 0,
@@ -177,7 +200,7 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     };
     surfaceInfo.set(surfPtr, info);
 
-    device.depthStencilSurfacePtr = surfPtr;
+    device.setDepthStencilSurfacePtr(surfPtr);
     deviceBoundDepthStencil.set(devicePtr, surfPtr);
     implicitDepthStencils.add(surfPtr);
     Logger.log(LogCategory.SYSTEM, `D3D8 auto depth-stencil ${w}x${h} fmt=${format} -> 0x${surfPtr.toString(16)}`);

@@ -1,7 +1,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext } from "./context";
 import { Logger, LogCategory } from "../../core/logger";
-import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
+import { createOpenGLExecutor } from "./remote-executor";
 import { System } from "../../core/system";
 import { gammaService } from "../../core/gamma-service";
 import { resolveHleExportAddress } from "../../core/thunking/export-resolver";
@@ -143,7 +143,7 @@ export function createWglExports(
 
         // Lazily initialize OpenGL executor once WebGPU backend is available.
         if (!ctx.executor && ctx.backend) {
-            ctx.executor = new OpenGLBackendExecutor(ctx.backend);
+            ctx.executor = createOpenGLExecutor(ctx, ctx.backend);
         }
 
         // Mark OpenGL presenter as active so generic GDI compositor does not
@@ -169,7 +169,7 @@ export function createWglExports(
         const mem = ctx.process.getCurrentMemory();
         let end = namePtr;
         while (mem[end]) end++;
-        const name = new TextDecoder().decode(mem.subarray(namePtr, end));
+        const name = new TextDecoder().decode(mem.slice(namePtr, end));
         if (!name) return 0;
 
         // No current context => NULL, per the WGL contract (an entry point is only
@@ -222,22 +222,18 @@ export function createWglExports(
         return 0;
     };
 
-    exports['wglSwapBuffers'] = (_c, _m, args): number => {
+    exports['wglSwapBuffers'] = (_c, _m, args): number | Promise<number> => {
         const hdc = args[0] >>> 0;
         Logger.verbose(LogCategory.GDI32, `wglSwapBuffers(hdc=0x${hdc.toString(16)}) cmds=${ctx.commands.count} texs=${ctx.textures.size}`);
         // Present the frame
-        if (ctx.presenter && typeof ctx.presenter.present === 'function') {
-            ctx.presenter.present();
-        }
-        return 1;
+        const pending = ctx.presenter?.present();
+        return pending ? pending.then(() => 1) : 1;
     };
 
-    exports['wglSwapLayerBuffers'] = (_c, _m, args): number => {
+    exports['wglSwapLayerBuffers'] = (_c, _m, args): number | Promise<number> => {
         // Same as SwapBuffers for our purposes
-        if (ctx.presenter && typeof ctx.presenter.present === 'function') {
-            ctx.presenter.present();
-        }
-        return 1;
+        const pending = ctx.presenter?.present();
+        return pending ? pending.then(() => 1) : 1;
     };
 
     // The wgl* pixel-format entry points are the SAME driver-side query gdi32's

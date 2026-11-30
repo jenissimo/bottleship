@@ -31,6 +31,21 @@ function fixture() {
     return {ctx, mem, call, upload, read};
 }
 
+test('glReadPixels flushes queued commands before sampling the colour buffer', async () => {
+    const {ctx, mem, call} = fixture();
+    const order: string[] = [];
+    ctx.presenter = { flushForReadback: () => { order.push('flush'); } };
+    ctx.executor = {
+        readPixels: async () => {
+            order.push('read');
+            return Uint8Array.of(10, 20, 30, 255);
+        },
+    } as unknown as OpenGLContext['executor'];
+    await call('glReadPixels', 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x2000);
+    expect(order).toEqual(['flush', 'read']);
+    expect([...mem.subarray(0x2000, 0x2004)]).toEqual([10, 20, 30, 255]);
+});
+
 test('atlas read-modify-upload preserves every unmodified texel and reads active/default binding', () => {
     const {ctx, mem, call, upload, read} = fixture();
     const original = [10,20,30,40, 50,60,70,80, 90,100,110,120, 130,140,150,160];

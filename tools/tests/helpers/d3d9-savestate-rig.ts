@@ -147,6 +147,9 @@ export class FakeGpu {
         onSubmittedWorkDone: async () => undefined,
     };
 
+    // A GPUDevice carries its queue; the shared readback service submits through it.
+    readonly deviceWithQueue = Object.assign(this.device, { queue: this.queue });
+
     liveTextures(): number {
         return this.textures.filter(t => !t.destroyed).length;
     }

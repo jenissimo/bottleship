@@ -3,21 +3,19 @@ import { describe, expect, test } from "bun:test";
 import { createPublicLanServer as createLanServer } from "../../../packages/lan/test/public-server";
 import { LanNetwork, type LanDatagram } from "./lan-network";
 import { RelayLink, type RelayLinkOptions } from "./relay-link";
+import { relayClientAgent } from "../../../packages/lan/test/relay-client-agent";
+import { waitOn } from "../../../tools/tests/helpers/progress-wait";
+import { lanTraffic } from "../../../tools/tests/helpers/lan-progress";
+const relayAgent = relayClientAgent();
 import { RoomAccess } from "../../../packages/lan/src/access";
 import type { RoomCommsUpdate } from "../../../packages/lan/src/room-comms";
 import { PROTO_UDP, PROTO_TCP, UDP_MAX_PAYLOAD } from "./netplay-wire";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, description: string): Promise<void> {
-    const deadline = Date.now() + 5000;
-    while (!check()) {
-        if (Date.now() > deadline) throw new Error("Timed out: " + description);
-        await pause(5);
-    }
-}
+const until = waitOn(lanTraffic);
 function machine(host: number): LanNetwork { return new LanNetwork(Uint8Array.of(2, 0, 0, 2, 0, host)); }
 function link(url: string, room: string, net: LanNetwork, options: RelayLinkOptions): RelayLink {
-    const transport = new RelayLink(url, room, net, options);
+    const transport = new RelayLink(url, room, net, { agent: relayAgent, ...options });
     net.attach(transport);
     return transport;
 }

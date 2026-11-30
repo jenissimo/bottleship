@@ -4,6 +4,7 @@ import { createCoreExports } from "../../src/worker/modules/mss32/core";
 import { createStreamExports } from "../../src/worker/modules/mss32/stream";
 import type { MSSContext } from "../../src/worker/modules/mss32/context";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
 
 function minimalContext(memory: Uint8Array): MSSContext {
     let nextHandle = 0x700;
@@ -68,6 +69,37 @@ describe("MSS32 Miles ABI fixes", () => {
         const view = new DataView(memory.buffer);
         expect(view.getUint32(0x100, true)).toBe(2000);
         expect(view.getUint32(0x104, true)).toBe(500);
+    });
+
+    test("_AIL_open_stream@12 fails for a directory or a missing file, as Miles's own open does", () => {
+        // GTA III scans its mp3 folder and opens every entry, "." and ".." included; a handle
+        // with no length there becomes a zero divisor in its radio code.
+        const memory = new Uint8Array(0x10000);
+        Mem.bind(() => memory);
+        let next = 0x400;
+        const ctx = {
+            process: { memory: { alloc: () => (next += 0x200), free: () => {} } },
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            streamUserData: new Map(), nextStreamId: 1,
+        } as unknown as MSSContext;
+        const system = System.getInstance() as unknown as { fileSystem: unknown };
+        const saved = system.fileSystem;
+        system.fileSystem = {
+            openSync: () => null,
+            fileExists: (path: string) => path.toLowerCase().endsWith("track.mp3"),
+        };
+        try {
+            const open = createStreamExports(ctx)["_AIL_open_stream@12"]!;
+            const name = (text: string) => { memory.set(new TextEncoder().encode(text + "\0"), 0x100); return 0x100; };
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\."), 0])).toBe(0);
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\.."), 0])).toBe(0);
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\gone.mp3"), 0])).toBe(0);
+            expect(ctx.streams.size).toBe(0);
+            // A file that exists but is not resident yet still opens; its data arrives later.
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\track.mp3"), 0])).not.toBe(0);
+        } finally {
+            system.fileSystem = saved;
+        }
     });
 
     test("RIB provider handles retain registered interface tokens", () => {

@@ -11,6 +11,7 @@ import {
     RawVertexElement,
 } from "../d3d9/shader";
 import { parseVsdDeclaration } from "./vsd-parser";
+import { legacyZBias } from "../ddraw/depth-bias";
 import {
     D3D8_MAX_PS_CONST,
     D3D8_MAX_VS_CONST,
@@ -25,6 +26,8 @@ const D3DERR_INVALIDCALL = 0x8876086c;
 const RS_CULLMODE = 22;
 const RS_ZENABLE = 7;
 const RS_ZWRITEENABLE = 14;
+const RS_ZFUNC = 23;
+const RS_ZBIAS = 47;
 
 export interface D3D8VsObject {
     guestHandle: number;
@@ -63,21 +66,6 @@ export class D3D8ShaderRegistry {
         return (id << 1) | 1;
     }
 
-    readShaderTokens(bytecodePtr: number, mem: Uint8Array): Uint32Array {
-        if (!bytecodePtr) return new Uint32Array(0);
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const tokens = new Uint32Array(256);
-        let count = 0;
-        for (let i = 0; i < 256; i++) {
-            const addr = bytecodePtr + i * 4;
-            if (addr + 4 > mem.byteLength) break;
-            const token = view.getUint32(addr, true);
-            tokens[count++] = token;
-            if ((token & 0xffff) === 0xffff) break;
-        }
-        return tokens.subarray(0, count);
-    }
-
     private validateVsVersion(tokens: Uint32Array): boolean {
         if (tokens.length === 0) return false;
         const ver = tokens[0] >>> 0;
@@ -97,19 +85,18 @@ export class D3D8ShaderRegistry {
         return minor <= 4 && ver <= D3D8_PS_VERSION;
     }
 
-    createVertexShader(
-        pDecl: number,
-        pFunction: number,
-        mem: Uint8Array,
+    /** `declTokens` through D3DVSD_END; `fnTokens` null for a declaration-only shader. */
+    createVertexShaderFromTokens(
+        declTokens: Uint32Array,
+        fnTokens: Uint32Array | null,
     ): { hr: number; handle: number } {
-        if (!pDecl) return { hr: D3DERR_INVALIDCALL, handle: 0 };
         try {
-            const parsed = parseVsdDeclaration(mem, pDecl);
+            const parsed = parseVsdDeclaration(declTokens);
             let compiled: CompiledVs | null = null;
             let bytecode: Uint32Array | null = null;
 
-            if (pFunction !== 0) {
-                bytecode = this.readShaderTokens(pFunction, mem);
+            if (fnTokens !== null) {
+                bytecode = fnTokens;
                 if (!this.validateVsVersion(bytecode)) {
                     return { hr: D3DERR_INVALIDCALL, handle: 0 };
                 }
@@ -143,10 +130,8 @@ export class D3D8ShaderRegistry {
         return 0;
     }
 
-    createPixelShader(pFunction: number, mem: Uint8Array): { hr: number; handle: number } {
-        if (!pFunction) return { hr: D3DERR_INVALIDCALL, handle: 0 };
+    createPixelShaderFromTokens(bytecode: Uint32Array): { hr: number; handle: number } {
         try {
-            const bytecode = this.readShaderTokens(pFunction, mem);
             if (!this.validatePsVersion(bytecode)) {
                 return { hr: D3DERR_INVALIDCALL, handle: 0 };
             }
@@ -198,33 +183,28 @@ export class D3D8ShaderRegistry {
         return vs !== null && vs.compiled === null;
     }
 
-    private copyConstantsFromGuest(targetBits: Uint32Array, start: number, count: number, dataPtr: number, mem: Uint8Array): number {
-        const reg = start >>> 0;
-        const n = count >>> 0;
-        const floatCount = n * 4;
-        const byteEnd = dataPtr + floatCount * 4;
-        if (dataPtr < 0 || byteEnd > mem.byteLength) return D3DERR_INVALIDCALL;
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const baseIdx = reg * 4;
+    /** 1 when any register changed. Bits, not floats: a NaN payload survives bit-exact. */
+    private copyConstantBits(targetBits: Uint32Array, start: number, count: number, bits: Uint32Array): number {
+        const floatCount = (count >>> 0) * 4;
+        const baseIdx = (start >>> 0) * 4;
         let changed = false;
         for (let i = 0; i < floatCount; i++) {
-            const bits = view.getUint32(dataPtr + i * 4, true);
+            const v = bits[i]!;
             const dst = baseIdx + i;
-            if (targetBits[dst] !== bits) {
-                targetBits[dst] = bits;
+            if (targetBits[dst] !== v) {
+                targetBits[dst] = v;
                 changed = true;
             }
         }
         return changed ? 1 : 0;
     }
 
-    setVertexShaderConstant(start: number, dataPtr: number, count: number, mem: Uint8Array): number {
+    /** `count` vec4 registers from `bits`, which holds at least count × 4 dwords. */
+    setVertexShaderConstantBits(start: number, count: number, bits: Uint32Array): number {
         const reg = start >>> 0;
         const n = count >>> 0;
-        if (reg + n > D3D8_MAX_VS_CONST) return D3DERR_INVALIDCALL;
-        const result = this.copyConstantsFromGuest(this.vsConstantBits, reg, n, dataPtr, mem);
-        if (result === D3DERR_INVALIDCALL) return result;
-        if (result !== 0) this.vsConstantsVersion++;
+        if (reg + n > D3D8_MAX_VS_CONST || bits.length < n * 4) return D3DERR_INVALIDCALL;
+        if (this.copyConstantBits(this.vsConstantBits, reg, n, bits) !== 0) this.vsConstantsVersion++;
         return 0;
     }
 
@@ -260,13 +240,11 @@ export class D3D8ShaderRegistry {
         return 0;
     }
 
-    setPixelShaderConstant(start: number, dataPtr: number, count: number, mem: Uint8Array): number {
+    setPixelShaderConstantBits(start: number, count: number, bits: Uint32Array): number {
         const reg = start >>> 0;
         const n = count >>> 0;
-        if (reg + n > D3D8_MAX_PS_CONST) return D3DERR_INVALIDCALL;
-        const result = this.copyConstantsFromGuest(this.psConstantBits, reg, n, dataPtr, mem);
-        if (result === D3DERR_INVALIDCALL) return result;
-        if (result !== 0) this.psConstantsVersion++;
+        if (reg + n > D3D8_MAX_PS_CONST || bits.length < n * 4) return D3DERR_INVALIDCALL;
+        if (this.copyConstantBits(this.psConstantBits, reg, n, bits) !== 0) this.psConstantsVersion++;
         return 0;
     }
 
@@ -309,6 +287,22 @@ export class D3D8ShaderRegistry {
     }
 }
 
+/** A shader function's tokens through its END token (at most 256), copied out of guest memory. */
+export function readShaderTokens(bytecodePtr: number, mem: Uint8Array): Uint32Array {
+    if (!bytecodePtr) return new Uint32Array(0);
+    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    const tokens = new Uint32Array(256);
+    let count = 0;
+    for (let i = 0; i < 256; i++) {
+        const addr = bytecodePtr + i * 4;
+        if (addr + 4 > mem.byteLength) break;
+        const token = view.getUint32(addr, true);
+        tokens[count++] = token;
+        if ((token & 0xffff) === 0xffff) break;
+    }
+    return tokens.subarray(0, count);
+}
+
 /** Exported for unit tests — build pipeline cache key from D3D8 render state. */
 export function buildD3D8PipelineKey(
     renderStates: Int32Array,
@@ -328,7 +322,11 @@ export function buildD3D8PipelineKey(
     const cullMode = renderStates[RS_CULLMODE] ?? 0;
     const zEnable = renderStates[RS_ZENABLE] ?? 1;
     const zWrite = renderStates[RS_ZWRITEENABLE] ?? 1;
+    const zFunc = renderStates[RS_ZFUNC];
+    const depthCompare = zEnable === 0 ? 0 : zFunc >= 1 && zFunc <= 8 ? zFunc : 4;
+    const zBias = zEnable === 0 ? 0 : legacyZBias(renderStates[RS_ZBIAS]);
     const stateBits = (
+        depthCompare | (zBias << 4) |
         ((cullMode & 0xff) << 16) |
         ((zEnable !== 0 ? 1 : 0) << 25) |
         ((zWrite !== 0 ? 1 : 0) << 26)

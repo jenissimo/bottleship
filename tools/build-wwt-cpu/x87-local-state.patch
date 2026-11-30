@@ -1,0 +1,86 @@
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -139,4 +139,7 @@
+     f: Function,
+     cur: BlockId,
++    // The current IR block's logical x87 stack values. CPU memory is updated
++    // eagerly so faults and dispatcher exits still see the architectural state.
++    x87_stack: [Option<V>; 8],
+     cfg: &'a LiftConfig,
+     src: &'a dyn CodeSource,
+@@ -264,4 +267,5 @@
+         f,
+         cur: 0,
++        x87_stack: [None; 8],
+         cfg,
+         src,
+@@ -1134,4 +1138,5 @@
+     fn lift_block(&mut self, start: u64) {
+         self.cur = self.blocks[&start];
++        self.x87_stack = [None; 8];
+         self.loaded_from = [None; 16];
+         let (insts, fall) = self.disc.block(start);
+@@ -1194,4 +1199,7 @@
+             return self.lift_fpu(i);
+         }
++        // Non-x87 instructions can alias the stack (MMX and FXRSTOR) or
++        // introduce control flow. Restart forwarding at the next x87 run.
++        self.x87_stack = [None; 8];
+         match m {
+             M::Nop
+--- a/crates/wwt/src/lift/fpu.rs
++++ b/crates/wwt/src/lift/fpu.rs
+@@ -58,6 +58,9 @@
+ 
+     pub(super) fn st(&mut self, i: u32) -> V {
++        if let Some(v) = self.x87_stack[i as usize] {
++            return v;
++        }
+         let a = self.st_addr(i);
+-        self.emit(
++        let value = self.emit(
+             Ty::F64,
+             Op::Load {
+@@ -65,8 +68,11 @@
+                 mem: Mem::native(8, cpu::FPU_ST),
+             },
+-        )
++        );
++        self.x87_stack[i as usize] = Some(value);
++        value
+     }
+ 
+     pub(super) fn set_st(&mut self, i: u32, v: V) {
++        self.x87_stack[i as usize] = Some(v);
+         let a = self.st_addr(i);
+         self.effect(Op::Store {
+@@ -148,4 +154,5 @@
+         let t = self.bini(BinOp::I32And, t, 7);
+         self.emit_to(FPU_TOP, Op::Copy(t));
++        self.x87_stack.rotate_right(1);
+         self.set_st(0, v);
+         self.tag_update(true);
+@@ -153,4 +160,5 @@
+ 
+     fn fpop(&mut self) {
++        self.x87_stack.rotate_left(1);
+         self.tag_update(false);
+         self.set_i64_valid(0, false);
+@@ -390,4 +398,9 @@
+         use Mnemonic as M;
+         let m = i.mnemonic();
++        // These operations change TOP outside the push/pop helpers or replace
++        // the register file (FNSAVE reads every register, then reinitializes).
++        // Forwarded values are dropped once they complete.
++        let resets_stack = matches!(m, M::Fninit | M::Finit | M::Frstor | M::Fnsave | M::Fsave |
++            M::Fldenv | M::Fincstp | M::Fdecstp);
+         macro_rules! bail {
+             () => {{
+@@ -893,4 +906,7 @@
+             _ => bail!(),
+         }
++        if resets_stack {
++            self.x87_stack = [None; 8];
++        }
+         let _ = fl::ARITH;
+         true

@@ -236,20 +236,7 @@ class FramePacerImpl {
             return this.waitVsync();
         }
 
-        // If the game recently slept >= 5ms, it's self-throttling — skip rAF wait.
-        // The 20ms staleness window covers one full frame at ~50+ FPS.
-        if (this.recentSleepMs >= 5 && (performance.now() - this.recentSleepTime) < 20) {
-            this.recentSleepMs = 0;
-            this.totalWaits++;
-            return;
-        }
-
-        // Fast path: rAF already fired while we were rendering → no wait needed.
-        if (this.permitAvailable) {
-            this.permitAvailable = false;
-            this.totalWaits++;
-            return;
-        }
+        if (this.takeFramePermitNow()) return;
 
         // Non-blocking mode: skip yield if we yielded recently.
         // Prevents Blt-to-primary games from stalling 16ms on every Blt call.
@@ -278,6 +265,44 @@ class FramePacerImpl {
         frameVarianceDiagnostics.recordIdleTime('raf_wait', wallElapsed);
     }
 
+    /** The frame-slot permits that need no wait; true = one was taken (and counted). */
+    private takeFramePermitNow(): boolean {
+        // If the game recently slept >= 5ms, it's self-throttling — skip rAF wait.
+        // The 20ms staleness window covers one full frame at ~50+ FPS.
+        if (this.recentSleepMs >= 5 && (performance.now() - this.recentSleepTime) < 20) {
+            this.recentSleepMs = 0;
+            this.totalWaits++;
+            return true;
+        }
+
+        // Fast path: rAF already fired while we were rendering → no wait needed.
+        if (this.permitAvailable) {
+            this.permitAvailable = false;
+            this.totalWaits++;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Release a present without waiting when waitForPresentInterval would not hold it.
+     * True = released, with the same bookkeeping that call does; false = nothing was
+     * consumed and the caller awaits waitForPresentInterval. It lets a present thunk
+     * complete synchronously instead of parking the guest thread for a wait of zero.
+     */
+    tryReleasePresent(refreshes: number): boolean {
+        if (!this.enabled || !this.running) return true;
+        const n = this.presentRefreshes(refreshes);
+        if (n === PRESENT_INTERVAL_IMMEDIATE) return this.tryReleaseImmediate();
+        if (n > PRESENT_INTERVAL_ONE || this.pacingMode !== 'off') return false;
+        return this.takeFramePermitNow();
+    }
+
+    private presentRefreshes(refreshes: number): number {
+        const forced = (globalThis as Record<string, unknown>).__forcePresentInterval;
+        return Math.max(0, (typeof forced === 'number' ? forced : refreshes) | 0);
+    }
+
     /**
      * Present-side pacing: hold this present for `refreshes` display refreshes.
      *
@@ -288,8 +313,7 @@ class FramePacerImpl {
      */
     waitForPresentInterval(refreshes: number): Promise<void> {
         if (!this.enabled || !this.running) return Promise.resolve();
-        const forced = (globalThis as Record<string, unknown>).__forcePresentInterval;
-        const n = Math.max(0, (typeof forced === 'number' ? forced : refreshes) | 0);
+        const n = this.presentRefreshes(refreshes);
         if (n === PRESENT_INTERVAL_IMMEDIATE) return this.waitImmediate();
         // NOT `async`, and interval 1 RETURNS waitForFrameSlot rather than awaiting it.
         // An async wrapper costs a microtask turn before the wait even begins, and a
@@ -315,18 +339,33 @@ class FramePacerImpl {
      * explicitly selected pacing mode wins: 'vsync'/'smooth' exist to force a cadence.
      */
     private async waitImmediate(): Promise<void> {
+        if (this.tryReleaseImmediate()) return;
         this.immediatePresents++;
         if (this.pacingMode !== 'off') return this.waitForFrameSlot();
+        this.noteImmediateInTick();
+        await this.waitForFrameSlot();
+    }
 
+    /** An IMMEDIATE present inside the invisible-work bound, released with its bookkeeping;
+     *  false (nothing counted) when the bound or an explicit pacing mode makes it wait. */
+    private tryReleaseImmediate(): boolean {
+        if (this.pacingMode !== 'off') return false;
+        const inTick = this.immediateTick === this.rafTick ? this.immediateCount : 0;
+        if (inTick >= IMMEDIATE_PRESENTS_PER_REFRESH &&
+            !(globalThis as Record<string, unknown>).__noPresentBackstop) {
+            return false;
+        }
+        this.immediatePresents++;
+        this.noteImmediateInTick();
+        return true;
+    }
+
+    private noteImmediateInTick(): void {
         if (this.immediateTick !== this.rafTick) {
             this.immediateTick = this.rafTick;
             this.immediateCount = 0;
         }
-        if (++this.immediateCount <= IMMEDIATE_PRESENTS_PER_REFRESH ||
-            (globalThis as Record<string, unknown>).__noPresentBackstop) {
-            return;
-        }
-        await this.waitForFrameSlot();
+        this.immediateCount++;
     }
 
     setPacingMode(mode: 'off' | 'vsync' | 'smooth'): void {

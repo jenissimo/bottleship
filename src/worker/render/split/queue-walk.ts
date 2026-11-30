@@ -1,10 +1,10 @@
 /**
- * Walk a shipped split-D3D9 queue in order: ring entries go to their handlers by function id,
+ * Walk a shipped split queue in order: ring entries go to their handlers by function id,
  * the split record id goes to the replayer. Every handler sees `ptr` at the entry's first word
  * after the id — the same contract as the dispatcher's drain.
  */
 
-import { wbufEntryStride } from "../core/thunking/wbuf-format";
+import { wbufEntryStride } from "../../core/thunking/wbuf-format";
 
 export type QueueHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 

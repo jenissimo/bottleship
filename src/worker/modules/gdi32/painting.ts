@@ -788,7 +788,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     };
 
     // BOOL SwapBuffers(HDC hdc)
-    exports['SwapBuffers'] = (ctx, mem, args): number => {
+    exports['SwapBuffers'] = (ctx, mem, args): number | Promise<number> => {
         const hdc = args[0] >>> 0;
         // Delegate to OpenGL presenter if an OpenGL context is current
         const gl32 = System.getInstance().process?.getModule("opengl32") as any;
@@ -796,8 +796,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
             const glCtx = gl32.getContext?.();
             if (glCtx?.presenter) {
                 Logger.verbose(LogCategory.GDI32, `SwapBuffers(hdc=0x${hdc.toString(16)}) -> GL present`);
-                glCtx.presenter.present();
-                return 1;
+                const pending = glCtx.presenter.present() as Promise<void> | undefined;
+                return pending ? pending.then(() => 1) : 1;
             }
         }
         Logger.log(LogCategory.GDI32, `SwapBuffers(hdc=0x${hdc.toString(16)}) -> TRUE (no GL ctx)`);

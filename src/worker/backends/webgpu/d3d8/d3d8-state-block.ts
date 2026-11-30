@@ -18,6 +18,34 @@ import type { D3D8DeviceAdapter } from "./d3d8-device-adapter";
 import type { Viewport } from "../ddraw/types";
 import type { D3DMaterial7Data, D3DLight7Data } from "../../../modules/ddraw/d3d/types";
 
+/** Field-wise copy, so a stored light never aliases the object it was set from. */
+export function copyD3DLight(dst: D3DLight7Data, src: D3DLight7Data): void {
+    dst.type = src.type;
+    dst.diffuse.r = src.diffuse.r; dst.diffuse.g = src.diffuse.g; dst.diffuse.b = src.diffuse.b; dst.diffuse.a = src.diffuse.a;
+    dst.specular.r = src.specular.r; dst.specular.g = src.specular.g; dst.specular.b = src.specular.b; dst.specular.a = src.specular.a;
+    dst.ambient.r = src.ambient.r; dst.ambient.g = src.ambient.g; dst.ambient.b = src.ambient.b; dst.ambient.a = src.ambient.a;
+    dst.position.x = src.position.x; dst.position.y = src.position.y; dst.position.z = src.position.z;
+    dst.direction.x = src.direction.x; dst.direction.y = src.direction.y; dst.direction.z = src.direction.z;
+    dst.range = src.range;
+    dst.falloff = src.falloff;
+    dst.attenuation0 = src.attenuation0;
+    dst.attenuation1 = src.attenuation1;
+    dst.attenuation2 = src.attenuation2;
+    dst.theta = src.theta;
+    dst.phi = src.phi;
+}
+
+export function cloneD3DLight(src: D3DLight7Data): D3DLight7Data {
+    return {
+        ...src,
+        diffuse: { ...src.diffuse },
+        specular: { ...src.specular },
+        ambient: { ...src.ambient },
+        position: { ...src.position },
+        direction: { ...src.direction },
+    };
+}
+
 export const D3DSBT_ALL = 1;
 export const D3DSBT_PIXELSTATE = 2;
 export const D3DSBT_VERTEXSTATE = 3;
@@ -70,8 +98,7 @@ export function applyD3D8StateBlockEntries(device: D3D8DeviceAdapter, entries: D
                 break;
             case "texture": {
                 // Resolve by COM handle; a texture released since recording drops to NULL.
-                const surface = entry.texPtr !== 0 ? (device.texSurfaces.get(entry.texPtr) ?? null) : null;
-                device.setTexture(entry.stage, surface, surface ? entry.texPtr : 0);
+                device.setTextureByPtr(entry.stage, device.texSurfaces.has(entry.texPtr) ? entry.texPtr : 0);
                 break;
             }
             case "transform":
@@ -145,7 +172,7 @@ export function refreshD3D8CapturedEntries(device: D3D8DeviceAdapter, entries: D
                 break;
             case "light": {
                 const light = device.getLight(entry.index);
-                if (light) entries[i] = { op: "light", index: entry.index, light };
+                if (light) entries[i] = { op: "light", index: entry.index, light: cloneD3DLight(light) };
                 break;
             }
             case "lightEnable":
@@ -266,7 +293,7 @@ export function captureD3D8StateToEntries(device: D3D8DeviceAdapter, blockType: 
             }
         }
         for (const { index, light } of device.getAllLights()) {
-            entries.push({ op: "light", index, light });
+            entries.push({ op: "light", index, light: cloneD3DLight(light) });
         }
         for (const index of device.getEnabledLightIndices()) {
             entries.push({ op: "lightEnable", index, enable: true });
