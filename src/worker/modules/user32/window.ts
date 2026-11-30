@@ -58,7 +58,7 @@ import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessa
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
 const ERROR_CANNOT_FIND_WND_CLASS = 1407;
-import { noteDialogOverlayCandidate, eraseDialogOverlay, isWindowFullyCoveredByHigherTopLevel } from './dialog-overlay';
+import { noteDialogOverlayCandidate, eraseDialogOverlay, isWindowFullyCoveredByHigherTopLevel, isOverlayForm } from './dialog-overlay';
 import { eraseControlOverlayRect, eraseHiddenWindowPixels, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
 import {
     resetControlInteractionState,
@@ -414,7 +414,7 @@ function applyWindowPosGeometry(
 
     if ((moving || resizing) && !(uFlags & 0x0008 /* SWP_NOREDRAW */)
         && isEffectivelyVisible(window)) {
-        eraseHiddenWindowPixels(window);
+        eraseHiddenWindowPixels(window, true);
     }
     if (!(uFlags & SWP_NOMOVE_GEO)) {
         window.x = x;
@@ -1669,6 +1669,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         if (windowInfo.nativeClassName === '#32770') {
             eraseDialogOverlay(hWnd);
             resetControlInteractionState();
+        } else if (isOverlayForm(hWnd)) {
+            eraseDialogOverlay(hWnd);
         }
 
         const ownerHwnd = windowInfo.parent ?? 0;
@@ -2206,6 +2208,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         if (isWindowUpdateLocked(hWnd)) return 1;
 
         const win = windows.get(hWnd);
+        if (win && !isEffectivelyVisible(win)) return 1;
         if (win && isDialogLikeWindow(win)) {
             repaintDialogOverlayIfVisible(hWnd);
             return 1;
@@ -2499,6 +2502,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         if (isWindowUpdateLocked(hWnd)) return 1;
 
         const win = windows.get(hWnd);
+        if (win && !isEffectivelyVisible(win)) return 1;
         if (win?.isSystemControl && win.parent && requestSubclassedControlPaint(win)) {
             invalidateControlColors(hWnd);
         } else if (win?.isSystemControl && win.parent) {
@@ -3037,6 +3041,11 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, `ValidateRect(0x${hWnd.toString(16)}, 0x${lpRect.toString(16)})`);
         if (!hWnd) return 0;
         const rect = lpRect ? readClientRectFromMem(mem, lpRect) : null;
+        const win = windows.get(hWnd);
+        if (!lpRect && win?.wndProc && hasPendingUpdate(hWnd)
+            && ((win.overlayOnFlipScreen && isDialogLikeWindow(win)) || (win.isSystemControl && win.wndProcSubclassed))) {
+            win.guestValidatedPaint = true;
+        }
         validateWindow(hWnd, rect);
         retractPaintIfValidated(hWnd);
         return 1; // TRUE

@@ -854,6 +854,7 @@ export class TextureStore {
     getGpuTexture(index: number): GPUTexture | null { return this.gpuTextures[index]; }
     getView(index: number): GPUTextureView | null { return this.views[index]; }
     getPitch(index: number): number { return this.pitches[index]; }
+    getGuestPtr(index: number): number { return this.guestPtrs[index]; }
     isDirty(index: number): boolean { return this.dirtyFlags[index] !== 0; }
     isLocked(index: number): boolean { return this.lockedPtrs[index] !== -1; }
     getLockedPtr(index: number): number { return this.lockedPtrs[index]; }

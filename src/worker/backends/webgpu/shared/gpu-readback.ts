@@ -307,14 +307,24 @@ export const textureReadbackCounters = {
     /** Refused before submitting (no device, no layout, empty region), failed in flight, or
      *  refused by the sink. */
     failed: 0,
+    /** Why the last in-flight read failed (a lost device, a failed map), until taken. */
+    lastFailure: null as string | null,
     reset(): void {
         this.roundTrips = 0;
         this.bytesLanded = 0;
         this.stagingCreated = 0;
         this.dropped = 0;
         this.failed = 0;
+        this.lastFailure = null;
     },
 };
+
+/** The reason the last failed read gave, once: a caller that refuses by name reports it. */
+export function takeReadbackFailure(): string | null {
+    const reason = textureReadbackCounters.lastFailure;
+    textureReadbackCounters.lastFailure = null;
+    return reason;
+}
 
 interface StagingSlot {
     buffer: GPUBuffer;
@@ -417,8 +427,9 @@ export async function readTextureRegion(
         }
         textureReadbackCounters.bytesLanded += rowBytes * region.height;
         return true;
-    } catch {
+    } catch (e) {
         textureReadbackCounters.failed++;
+        textureReadbackCounters.lastFailure = e instanceof Error ? e.message : String(e);
         return false;
     } finally {
         staging?.release();

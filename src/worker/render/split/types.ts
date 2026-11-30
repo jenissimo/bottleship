@@ -41,6 +41,10 @@ export interface SplitDevice {
     copyTextureShadow(texPtr: number): Uint8Array | null;
     readPresentedRgba?(): Promise<SplitPresentedRgba | null>;
     capturePresentedLayer?(): Promise<Blob | null>;
+    /** Savestate: the back buffer as the twin rendered it. */
+    readSavestateBackbuffer?(): Promise<SplitPresentedRgba | null>;
+    /** On a front: readSavestateBackbuffer, answered by the twin once it is current. */
+    splitReadSavestateBackbuffer?: (() => Promise<SplitPresentedRgba | null>) | null;
     /** Render worker: query generations this twin resolved since the last call, each once. */
     collectSplitQueryResults?(): SplitQueryResult[];
     splitQueryHostCounters?(): Record<string, unknown> | null;
@@ -129,6 +133,7 @@ export interface RemoteTwinScreen {
     getLastPresentDrawCount(): number | null;
     capturePresentedLayer(): Promise<Blob | null>;
     readPresentedRgba(): Promise<SplitPresentedRgba | null>;
+    readSavestateBackbuffer(): Promise<SplitPresentedRgba | null>;
 }
 
 /**

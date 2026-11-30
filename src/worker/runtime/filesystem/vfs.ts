@@ -1,5 +1,5 @@
 import { enterIoReadPolicy, restoreIoReadPolicy, type IoReadPolicy } from "./io-read-policy";
-import { isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
+import { audioUnitEnd, isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
 import { harnessBus } from "../../harness/event-bus";
@@ -74,6 +74,7 @@ interface RomDirNode {
 }
 
 function syncWidenTarget(entry: ZipEntry, position: number, length: number): number {
+    if (entry.audio) return audioUnitEnd(entry.audio, position, length) - position;
     if (!entry.blocks) return VirtualFileSystem.SYNC_WIDEN_BYTES;
     const blockSize = 2 ** entry.blocks.shift;
     const blockEnd = (Math.floor((position + Math.max(1, length) - 1) / blockSize) + 1) * blockSize;
@@ -452,8 +453,8 @@ export class VirtualFileSystem {
                 `Invalid WGB archive: found ${compressedEntries} compressed ZIP entr` +
                 `${compressedEntries === 1 ? "y" : "ies"} ` +
                 `(first="${firstCompressedName ?? "n/a"}", method=${firstCompressedMethod ?? -1}). ` +
-                `BottleShip expects WGB entries STORED (method=0) or block-indexed DEFLATE (see docs/bundles.md). ` +
-                `Compressed entries without a block index force full decompression and break deterministic range reads. ` +
+                `BottleShip expects WGB entries STORED (method=0), block-indexed DEFLATE or indexed audio (see docs/bundles.md). ` +
+                `Compressed entries without a block index or audio index force full decompression and break deterministic range reads. ` +
                 `Repack archive with STORE-only entries, or block-compress it with tools/wgb-compress.ts, and retry.`;
             Logger.error(LogCategory.SYSTEM, `VFS: ${message}`);
             throw new Error(message);
@@ -1366,6 +1367,19 @@ export class VirtualFileSystem {
         publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
     }
 
+    async replaceFile(path: string, bytes: Uint8Array, overwrite = true): Promise<boolean> {
+        const full = this.resolvePath(path);
+        const overlay = this.overlay;
+        if (!overlay || !this.parentDirectoryExists(full)) return false;
+        const existsInRom = this.romIndex.has(this.relRomPath(full).toLowerCase());
+        if (!overwrite && existsInRom && !this.isRomWhiteout(full)) return false;
+        if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
+        this.bumpWindowEpoch(full);
+        this.clearRomWhiteout(full);
+        if (existsInRom) overlay.markShadowed(full);
+        return true;
+    }
+
     async flushFile(path: string): Promise<void> {
         if (!this.overlay) return;
         await this.overlay.flushFile(path);
@@ -2076,7 +2090,7 @@ export class VirtualFileSystem {
         if (!data) {
             // For uncompressed (STORED) large entries we read only requested range.
             // This avoids loading huge assets (e.g. videos) fully into memory.
-            if (isRangeReadableEntry(entry) && entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE) {
+            if (isRangeReadableEntry(entry) && (entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE || entry.audio)) {
                 return this.romArchive.readEntryRange(entry, offset, length);
             }
 
@@ -2258,7 +2272,7 @@ export class VirtualFileSystem {
         if (!archive) return;
         // Sort by size ascending so small files fill cache quickly
         const all = Array.from(this.romIndex.entries())
-            .filter(([, e]) => !e.isDirectory && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
+            .filter(([, e]) => !e.isDirectory && !e.audio && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
         // `__legacyRomPrefetch2` restores the pull-everything policy this replaced, so a
         // title that changes behaviour can be A/B'd against it without a rebuild.
         const legacy = (globalThis as { __legacyRomPrefetch2?: unknown }).__legacyRomPrefetch2 === true;
@@ -2912,6 +2926,49 @@ class OpfsOverlay {
             for (const segment of toOpfsSegments(path)) {
                 dir = (await this.physicalDirectory(dir, segment, true)).dir;
             }
+        });
+    }
+
+    async replaceFile(path: string, bytes: Uint8Array, overwrite: boolean): Promise<boolean> {
+        const key = toKey(path);
+        await this.flushFile(path);
+        return this.inNamespace(async () => {
+            if (!overwrite && this.entries.has(key)) return false;
+            if (this.policy.isEphemeral(path)) {
+                this.ephemeralFiles.set(key, bytes.slice());
+                this.entries.set(key, { size: bytes.length, kind: "file", path: normalizePath(path) });
+                return true;
+            }
+
+            this.invalidateNameLookups(path);
+            const { dirHandle, name, path: physicalPath } = await this.getDirectoryHandle(path, true);
+            let handle: FileSystemFileHandle;
+            let created = false;
+            let writer: FileSystemWritableFileStream | undefined;
+            try {
+                try {
+                    handle = await dirHandle.getFileHandle(name);
+                    if (!overwrite) return false;
+                } catch (error) {
+                    if ((error as { name?: string })?.name !== "NotFoundError") throw error;
+                    handle = await dirHandle.getFileHandle(name, { create: true });
+                    created = true;
+                }
+                this.closeSyncHandle(path);
+                writer = await handle.createWritable({ keepExistingData: false });
+                await writer.write(bytes.slice());
+                await writer.close();
+            } catch (error) {
+                try { await writer?.abort(); } catch {}
+                if (created) {
+                    try { await dirHandle.removeEntry(name); } catch {}
+                }
+                throw error;
+            }
+            this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath });
+            this.cacheReset(key);
+            this.cacheWrite(key, 0, bytes);
+            return true;
         });
     }
 
