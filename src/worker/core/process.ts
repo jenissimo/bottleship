@@ -1002,13 +1002,14 @@ export class MemoryManager {
 
         // Guest allocations grow UP and must never enter the slab-arena region (which
         // grows DOWN from limit). Once a slab arena exists (slabTop < limit), the guest
-        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks
-        // (and vice-versa). Expanding the bucket can't help (the slab sits at the top),
-        // so this is a genuine OOM at the slab boundary rather than a silent corruption.
+        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks.
+        // Expansion cannot help here, but earlier allocations may have left usable holes.
         const guestCeiling = bucket.slabTop ?? bucket.limit;
         if (bucket.slabTop !== undefined && bucket.slabTop < bucket.limit &&
             alignedStart + size > guestCeiling) {
-            return 0;
+            const kind = bucketKind ?? this.getBucketKindByState(bucket);
+            return this.carveFromFreeList(kind, size, alignment, Infinity)
+                || this.allocateLargeFromReleased(kind, size, alignment);
         }
         if (alignedStart + size > bucket.limit) {
             const bucketKind = this.getBucketKindByState(bucket);
