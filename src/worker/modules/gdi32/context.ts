@@ -1856,6 +1856,15 @@ export class GDIContext {
         return !!userObj && userObj.type === 'BITMAP';
     }
 
+    getDCObjectType(hdc: number): number {
+        const ctx = this.contexts.get(hdc);
+        if (!ctx) return 0;
+        const state = this.hdcStates.get(hdc);
+        return state?.hwnd || ctx.canvas === this.screenCanvas || ctx.canvas === this.overlayCanvas
+            ? 3 // OBJ_DC
+            : 10; // OBJ_MEMDC
+    }
+
     /** Return the GDI object handle currently selected into hdc (GetCurrentObject). */
     getCurrentObjectHandle(hdc: number, objectType: number): number {
         const state = this.hdcStates.get(hdc);

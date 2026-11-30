@@ -50,6 +50,10 @@ export function setRegionContents(hRgn: number, region: DcClipRegion): boolean {
     return true;
 }
 
+export function isRegionHandle(handle: number): boolean {
+    return _regionStore.has(handle);
+}
+
 const ERROR_REGION = 0;
 
 /** RECT is 16 bytes; a guest pointer is validated over that whole extent before use. */

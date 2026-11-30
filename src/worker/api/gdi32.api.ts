@@ -162,6 +162,8 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("SetWindowOrgEx", 4),
         makeFunc("SetBrushOrgEx", 4),
         makeFunc("GetObjectType", 1),
+        makeFunc("GetBitmapDimensionEx", 2),
+        makeFunc("SetBitmapDimensionEx", 4),
         makeFunc("Arc", 9),
         makeFunc("Chord", 9),
         makeFunc("CreateBitmapIndirect", 1),
