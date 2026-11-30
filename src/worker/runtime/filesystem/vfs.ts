@@ -1296,6 +1296,45 @@ export class VirtualFileSystem {
         });
     }
 
+    /** Fill only the untouched ROM prefix that a positioned overlay write would otherwise zero. */
+    private romPrefixEnd(overlay: OpfsOverlay, path: string, offset: number): number {
+        return overlay.isShadowed(path) ? 0 : Math.min(offset, this.romUncompressedSize(path));
+    }
+
+    private copyRomPrefixSync(overlay: OpfsOverlay, path: string, offset: number): boolean {
+        const end = this.romPrefixEnd(overlay, path, offset);
+        let cursor = overlay.getSize(path) ?? 0;
+        while (cursor < end) {
+            const count = Math.min(end - cursor, 1024 * 1024);
+            const rom: VfsFileHandle = { kind: "file", path, position: cursor, access: 0, source: "rom" };
+            const bytes = this.readRomSync(rom, count);
+            if (!bytes || bytes.length !== count || overlay.writeFileSync(path, cursor, bytes) !== count) return false;
+            cursor += count;
+        }
+        return true;
+    }
+
+    private async copyRomPrefix(overlay: OpfsOverlay, path: string, offset: number): Promise<void> {
+        const generation = this.romGeneration;
+        for (;;) {
+            const start = overlay.getSize(path) ?? 0;
+            const count = Math.min(this.romPrefixEnd(overlay, path, offset) - start, 1024 * 1024);
+            if (count <= 0) return;
+            const bytes = await this.readRom(path, start, count);
+            if (this.overlay !== overlay || this.romGeneration !== generation) {
+                throw new Error(`VFS: ROM changed while preserving "${path}"`);
+            }
+            // Another writer may have filled the prefix or truncated the file during the read.
+            const cursor = overlay.getSize(path) ?? 0;
+            const end = Math.min(start + count, this.romPrefixEnd(overlay, path, offset));
+            if (cursor < start || cursor >= end) continue;
+            const remaining = bytes.subarray(cursor - start, end - start);
+            if (remaining.length !== end - cursor || overlay.writeFileSync(path, cursor, remaining) !== remaining.length) {
+                throw new Error(`VFS: could not preserve ROM prefix for "${path}"`);
+            }
+        }
+    }
+
     /** Synchronous write for CRT _write paths — buffers to overlay and schedules OPFS flush. */
     writeSync(handle: VfsFileHandle, data: Uint8Array): number {
         if (!this.overlay || data.length === 0) {
@@ -1309,12 +1348,11 @@ export class VirtualFileSystem {
         const appendOnly = isAppendOnlyAccess(handle.access);
         const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
         const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
-        if (handle.source === "rom") {
-            handle.source = "overlay";
-        }
         try {
+            if (!this.copyRomPrefixSync(this.overlay, handle.path, offset)) return -1;
             const written = this.overlay.writeFileSync(handle.path, offset, data);
             if (written < 0) return -1;
+            if (handle.source === "rom") handle.source = "overlay";
             if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
@@ -1330,22 +1368,33 @@ export class VirtualFileSystem {
     async write(handle: VfsFileHandle, data: Uint8Array): Promise<number> {
         Logger.verbose(LogCategory.SYSTEM, `VFS: write(handle.path="${handle.path}", position=${handle.position}, size=${data.length}) starting`);
         this.invalidateReadWindow(handle);
-        if (!this.overlay) {
+        const overlay = this.overlay;
+        if (!overlay) {
             Logger.warn(LogCategory.SYSTEM, `VFS: write("${handle.path}") failed: overlay not initialized`);
             return 0;
         }
         const appendOnly = isAppendOnlyAccess(handle.access);
-        if (appendOnly && data.length === 0) return 0;
+        if (data.length === 0) return 0;
         try {
             const writeStart = performance.now();
-            const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
+            let offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
             const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
+            let payload = data;
+            if ((overlay.getSize(handle.path) ?? 0) < this.romPrefixEnd(overlay, handle.path, offset)) {
+                const generation = this.romGeneration;
+                payload = data.slice();
+                await this.copyRomPrefix(overlay, handle.path, offset);
+                if (this.overlay !== overlay || this.romGeneration !== generation) {
+                    throw new Error("VFS: mounted filesystem changed during write");
+                }
+                if (appendOnly) offset = this.getFileSize(handle.path);
+            }
             // Append admission must publish its EOF extension before another writer can
             // select EOF. The existing buffered path does so in this host turn; explicit
             // flush/close retains responsibility for durable OPFS persistence.
             const written = appendOnly
-                ? this.overlay.writeFileSync(handle.path, offset, data)
-                : await this.overlay.writeFile(handle.path, offset, data);
+                ? overlay.writeFileSync(handle.path, offset, payload)
+                : await overlay.writeFile(handle.path, offset, payload);
             const writeTime = performance.now() - writeStart;
             if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
