@@ -43,6 +43,7 @@ export const PARTICIPANT_IDS = [
     'xinput1_3',
     'dbghelp',
     'imagehlp',
+    'msvfw32',
     'dispatcher',
     'loaded-modules',
     'cpu',
