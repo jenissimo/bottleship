@@ -94,9 +94,10 @@ export class WwtCompiler {
 
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
-        const code = ex.wwt_alloc(memory.length);
+        // Wasm exposes wasm32 pointers as signed JS i32 values.
+        const code = ex.wwt_alloc(memory.length) >>> 0;
         const count = known.length + 1;
-        const entries = ex.wwt_alloc(count * 8);
+        const entries = ex.wwt_alloc(count * 8) >>> 0;
         try {
             new Uint8Array(ex.memory.buffer, code, memory.length).set(memory);
             const args = new DataView(ex.memory.buffer, entries, count * 8);
@@ -121,9 +122,9 @@ export class WwtCompiler {
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
             throw new Error("WWT compiler lacks the requested PE AOT policy");
         }
-        const input = ex.wwt_alloc(file.length);
+        const input = ex.wwt_alloc(file.length) >>> 0;
         const profileBytes = Math.max(profile.length, 1) * 8;
-        const seeds = ex.wwt_alloc(profileBytes);
+        const seeds = ex.wwt_alloc(profileBytes) >>> 0;
         try {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
             const view = new DataView(ex.memory.buffer, seeds, profileBytes);
@@ -163,7 +164,8 @@ export class WwtCompiler {
         return this.take(result);
     }
 
-    private take(address: number): Uint8Array<ArrayBuffer> {
+    private take(pointer: number): Uint8Array<ArrayBuffer> {
+        const address = pointer >>> 0;
         const length = new DataView(this.wasm.memory.buffer).getUint32(address, true);
         try {
             return new Uint8Array(this.wasm.memory.buffer, address + 4, length).slice();
