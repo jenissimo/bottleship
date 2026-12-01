@@ -40,7 +40,7 @@ import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { SystemResourceProvider } from "../core/resources/system-resource-provider";
 import { TimerKind } from "../core/scheduler/types";
-import { setTimerHandler } from "../core/scheduler/timer-wheel";
+
 import { System } from "../core/system";
 import { type GuestCall, type GuestRoutine, runGuestRoutine } from "../core/thunking/guest-routine";
 import { ThunkImplementation, type X86Context } from "../core/thunking/thunk-dispatcher";
@@ -210,9 +210,6 @@ export class DMusic implements IModule {
     private pumpTimer: number | null = null;
     private collectionObjects = new WeakMap<DlsCollection, CollectionObject>();
 
-    constructor() {
-        setTimerHandler(TimerKind.DMUSIC_SYNTH, () => this.pump());
-    }
     private mixLeft = new Float32Array(0);
     private mixRight = new Float32Array(0);
     /** Guest blocks AllocPMsg and GetNotificationPMsg handed out, with what FreePMsg owes each. */
@@ -220,6 +217,8 @@ export class DMusic implements IModule {
 
     initialize(process: Process): void {
         this.process = process;
+        // A new launch has its own scheduler. Bind before restoring any saved timers.
+        System.getInstance().scheduler?.timerWheel.bind(TimerKind.DMUSIC_SYNTH, () => this.pump());
         if (savestatesEnabled()) this.registerSavestate();
         InterfaceRegistry.getInstance().registerFromModuleDescriptor(dmusicModule);
         this.vtables = createVTablesFromDescriptor(this.process, dmusicModule);
