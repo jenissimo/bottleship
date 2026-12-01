@@ -54,6 +54,9 @@ export class BottleShipMachine implements WwtMachine {
     readonly stopAddress;
     readonly yieldAddress;
     private restartAfterSmc: number | undefined;
+    private hotSmcPage = -1;
+    private hotSmcHits = 0;
+    onHotSmc?: WwtMachine["onHotSmc"];
     private linkedPeBySource = new Map<number, Set<LinkedPeModule>>();
     readonly zeroL2;
     readonly storeMap;
@@ -200,6 +203,14 @@ export class BottleShipMachine implements WwtMachine {
         if (fault === this.abi.fault.SMC_EVICT) {
             this.invalidateTranslationPages(info >>> 0, (info >>> 0) + 1);
             return 0;
+        }
+        if (fault === this.abi.fault.SMC_RESUME && this.onHotSmc) {
+            const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu;
+            const page = eip >>> 12;
+            const singlePage = this.words[(cpu + SMC_FIRST_PAGE) >>> 2] === page &&
+                this.words[(cpu + SMC_END_PAGE) >>> 2] === page + 1;
+            this.hotSmcHits = singlePage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
+            this.hotSmcPage = singlePage ? page : -1;
         }
         const wroteCode = this.flushSmc(cpu);
         if (fault === this.abi.fault.SMC_RESUME) {
@@ -718,6 +729,9 @@ export class BottleShipMachine implements WwtMachine {
                 const resume = this.restartAfterSmc;
                 if (resume === undefined) return result;
                 this.restartAfterSmc = undefined;
+                if (this.hotSmcHits >= 16 && this.hotSmcPage === resume >>> 12 && this.onHotSmc?.(cpu, resume)) {
+                    return this.yieldAddress;
+                }
                 eip = resume;
             }
         } finally {

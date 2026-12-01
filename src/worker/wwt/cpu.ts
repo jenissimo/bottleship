@@ -15,6 +15,7 @@ import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
 import { WWT_WALL_QUANTUM_MS } from "./wall-clock";
+import { runSmcPage } from "./protected-smc";
 
 const PAGE = 0x1000;
 const ARITHMETIC_FLAGS = 0x8d5;
@@ -283,6 +284,9 @@ export class WwtCpu {
         }
         machine.onFault = (cpu, code, eip, info) => this.handleFault(cpu, code, eip, info);
         machine.onPreempt = (cpu, eip) => this.preempt(cpu, eip);
+        if (!machine.wallClock && machine.abi.fault.SMC_RESUME !== undefined) {
+            machine.onHotSmc = (cpu, eip) => this.runHotSmc(cpu, eip);
+        }
         machine.onMmio = (cpu, address, size, write) => {
             const offset = this.machine.abi.cpu.MMIO_DATA;
             if (offset === undefined) return address;
@@ -697,6 +701,36 @@ export class WwtCpu {
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);
         this.independentMmxRegisters.set(this.bytes.subarray(cpu + A.MMX, cpu + A.MMX + this.independentMmxRegisters.byteLength));
         this.fpu_simd_dirty[0] = 1;
+    }
+
+    private runHotSmc(cpu: number, entry: number): boolean {
+        const { abi } = this.machine;
+        const A = abi.cpu;
+        const directory = this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
+        if ((directory && directory !== this.managedPageDirectory) || this.io.mmio.hasApertures ||
+            this.segment_offsets[1] !== 0 || this.segment_offsets[2] !== 0 || this.segment_offsets[3] !== 0) return false;
+        if (this.shouldYield()) return this.preempt(cpu, entry);
+
+        const retired = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
+        const remaining = (this.cpuWord(cpu, A.PREEMPT_AT) - retired) >>> 0;
+        if (remaining === 0 || remaining > 0x7fffffff) return this.preempt(cpu, entry);
+        const firstReg = (cpu + A.GPR) >>> 2;
+        const result = runSmcPage(this.data, this.words.subarray(firstReg, firstReg + 8),
+            entry, this.machine.eflags(cpu), Math.min(remaining, 16384),
+            (address, write) => address >= abi.null_limit && address + 4 <= this.mem8.length &&
+                !(write && directory && address >= directory && address < directory + 1025 * PAGE) &&
+                this.translateAddress(address, write) === address);
+        if (!result.retired) return false;
+
+        for (const page of result.writtenPages) {
+            this.invalidateCode(page * PAGE, (page + 1) * PAGE);
+        }
+        this.setCpuWord(cpu, A.RETIRED_INSNS, retired + result.retired);
+        this.setCpuWord(cpu, A.FK, 0);
+        this.setCpuWord(cpu, A.FR, result.flags & ARITHMETIC_FLAGS);
+        this.setCpuWord(cpu, A.EIP, result.pc);
+        this.publishGuestState(cpu, result.pc);
+        return true;
     }
 
     private shouldYield(): boolean {

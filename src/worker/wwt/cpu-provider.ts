@@ -54,6 +54,7 @@ export interface WwtMachine {
     onFault?: (cpu: number, code: number, eip: number, info: number) => number | undefined;
     onPreempt?: (cpu: number, eip: number) => boolean;
     onMmio?: (cpu: number, address: number, size: number, write: boolean) => number;
+    onHotSmc?: (cpu: number, eip: number) => boolean;
     init(): Promise<void>;
     enableMmio(): boolean;
     newCpu(): number;
