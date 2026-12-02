@@ -1046,19 +1046,23 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             }
 
             const writePixels = (rgba: Uint8Array | null): number => {
-                // GPU readback can yield while the guest memory view is replaced.
-                const output = ctx.process.getCurrentMemory();
+                const contiguous = stride === rowBytes;
+                if (contiguous && format === GL_RGBA && rgba) {
+                    Mem.writeBytes(dst + start, rgba);
+                    return 0;
+                }
                 const swapRb = format === GL_BGR || format === GL_BGRA;
-                const packed = new Uint8Array(rowBytes);
+                const packed = new Uint8Array(contiguous ? rowBytes * height : rowBytes);
                 for (let row = 0; row < height; row++) {
                     const src = row * width * 4;
                     const dest = dst + start + row * stride;
                     if (rgba && format === GL_RGBA) {
-                        output.set(rgba.subarray(src, src + rowBytes), dest);
+                        Mem.writeBytes(dest, rgba.subarray(src, src + rowBytes));
                         continue;
                     }
+                    const rowOffset = contiguous ? row * rowBytes : 0;
                     if (rgba) for (let px = 0; px < width; px++) {
-                        const s = src + px * 4, o = px * components;
+                        const s = src + px * 4, o = rowOffset + px * components;
                         if (channel >= 0) {
                             packed[o] = rgba[s + channel];
                         } else {
@@ -1068,8 +1072,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                             if (components === 4) packed[o + 3] = rgba[s + 3];
                         }
                     }
-                    output.set(packed, dest);
+                    if (!contiguous) Mem.writeBytes(dest, packed);
                 }
+                if (contiguous) Mem.writeBytes(dst + start, packed);
                 return 0;
             };
             const executor = ctx.executor;
