@@ -22,7 +22,7 @@ import {
     DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR,
 } from "./context";
 import {
-    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_VALUE,
     GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_TEXTURE_2D,
@@ -1025,48 +1025,61 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const dst = args[6] >>> 0;
             if (!dst || width <= 0 || height <= 0) return 0;
 
-            const components = format === GL_RGB || format === GL_BGR ? 3
+            // GL_RED, GL_GREEN, GL_BLUE and GL_ALPHA are consecutive in RGBA order.
+            const channel = format >= GL_RED && format <= GL_ALPHA ? format - GL_RED : -1;
+            const components = channel >= 0 ? 1 : format === GL_RGB || format === GL_BGR ? 3
                 : format === GL_RGBA || format === GL_BGRA ? 4 : 0;
-            const alignment = ctx.packAlignment > 0 ? ctx.packAlignment : 1;
-            const rowBytes = width * components;
-            const stride = components > 0 ? (rowBytes + alignment - 1) & ~(alignment - 1) : 0;
 
             if (components === 0 || type !== GL_UNSIGNED_BYTE) {
                 stubWarn(`glReadPixels format=0x${format.toString(16)} type=0x${type.toString(16)} unsupported`);
                 return 0;
             }
-            // Validate the WHOLE extent once, at the boundary, before any write.
-            if (!isValidAddress(ctx.process.getCurrentMemory(), dst, stride * height, "rw")) {
+            const alignment = ctx.packAlignment || 4;
+            const rowBytes = width * components;
+            const stride = Math.ceil((ctx.packRowLength || width) * components / alignment) * alignment;
+            const start = (ctx.packSkipRows || 0) * stride + (ctx.packSkipPixels || 0) * components;
+            const extent = start + (height - 1) * stride + rowBytes;
+            const mem = ctx.process.getCurrentMemory();
+            if (!Number.isSafeInteger(extent) || dst + extent > mem.length || !isValidAddress(mem, dst, extent, "rw")) {
                 ctx.error = GL_INVALID_OPERATION;
                 return 0;
             }
 
-            const executor = ctx.executor;
-            const zeroFill = (): number => {
-                Mem.writeBytes(dst, new Uint8Array(stride * height));
+            const writePixels = (rgba: Uint8Array | null): number => {
+                // GPU readback can yield while the guest memory view is replaced.
+                const output = ctx.process.getCurrentMemory();
+                const swapRb = format === GL_BGR || format === GL_BGRA;
+                const packed = new Uint8Array(rowBytes);
+                for (let row = 0; row < height; row++) {
+                    const src = row * width * 4;
+                    const dest = dst + start + row * stride;
+                    if (rgba && format === GL_RGBA) {
+                        output.set(rgba.subarray(src, src + rowBytes), dest);
+                        continue;
+                    }
+                    if (rgba) for (let px = 0; px < width; px++) {
+                        const s = src + px * 4, o = px * components;
+                        if (channel >= 0) {
+                            packed[o] = rgba[s + channel];
+                        } else {
+                            packed[o] = rgba[s + (swapRb ? 2 : 0)];
+                            packed[o + 1] = rgba[s + 1];
+                            packed[o + 2] = rgba[s + (swapRb ? 0 : 2)];
+                            if (components === 4) packed[o + 3] = rgba[s + 3];
+                        }
+                    }
+                    output.set(packed, dest);
+                }
                 return 0;
             };
-            if (!executor) { stubWarn("glReadPixels with no GL executor"); return zeroFill(); }
+            const executor = ctx.executor;
+            if (!executor) { stubWarn("glReadPixels with no GL executor"); return writePixels(null); }
             ctx.presenter?.flushForReadback();
             legacyReadbackCounters.openglReadPixels++;
 
             return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
-                if (!rgba) { stubWarn("glReadPixels: nothing rendered yet"); return zeroFill(); }
-                const swapRb = format === GL_BGR || format === GL_BGRA;
-                const out = new Uint8Array(stride * height);
-                for (let row = 0; row < height; row++) {
-                    const src = row * width * 4;
-                    const d = row * stride;
-                    for (let px = 0; px < width; px++) {
-                        const s = src + px * 4, o = d + px * components;
-                        out[o] = rgba[s + (swapRb ? 2 : 0)];
-                        out[o + 1] = rgba[s + 1];
-                        out[o + 2] = rgba[s + (swapRb ? 0 : 2)];
-                        if (components === 4) out[o + 3] = rgba[s + 3];
-                    }
-                }
-                Mem.writeBytes(dst, out);
-                return 0;
+                if (!rgba) stubWarn("glReadPixels: nothing rendered yet");
+                return writePixels(rgba);
             });
         },
         glBitmap: () => stubWarn("glBitmap"),
