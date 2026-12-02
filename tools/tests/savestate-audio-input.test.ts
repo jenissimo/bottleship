@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { WinMM, WINMM_FIELDS, WINMM_TIMER_FIELDS, type WinMMState } from "../../src/worker/modules/winmm";
 import { resetWinmmJoystick } from "../../src/worker/modules/winmm-joystick";
@@ -379,6 +379,40 @@ describe("dinput", () => {
             const saved = { ...DirectInputDeviceObject.captureObject(device()), [field]: value } as SavedInputDevice;
             const back = DirectInputDeviceObject.restoreObject(structuredClone(saved));
             expect({ field, value: bytes(DirectInputDeviceObject.captureObject(back)[field]) }).toEqual({ field, value: bytes(value) });
+        }
+    });
+
+    test("a restored acquired keyboard signals its saved notification when input is buffered", () => {
+        const system = System.getInstance();
+        const input = system.inputManager;
+        const savedInput = input.captureDInputBuffers();
+        const fresh = new DInput();
+        const unregister = fresh.registerSavestate();
+        const setEvent = spyOn(system.scheduler, "setEvent").mockImplementation(() => true);
+        try {
+            const participant = savestateParticipants.all().find(x => x.id === "dinput")!;
+            input.setDInputKeyboardBufferSize(16);
+            const saved = participant.capture({} as never);
+            const savedDevice = DirectInputDeviceObject.captureObject(device());
+            const event = 0x30004;
+            DirectInputDeviceObject.restoreObject({ ...savedDevice, notifyEvent: event });
+            participant.restore(saved, {} as never);
+
+            const VK_RIGHT = 0x27;
+            const oldKey = input.keyStates[VK_RIGHT];
+            try {
+                input.keyStates[VK_RIGHT] = 0x80;
+                (input as unknown as { _bufferDInputKeyboardEvents(): void })._bufferDInputKeyboardEvents();
+                expect(input.drainDInputKeyboardEvents(1)[0]?.dwOfs).toBe(0xcd);
+                expect(setEvent).toHaveBeenCalledWith(event);
+            } finally {
+                input.keyStates[VK_RIGHT] = oldKey;
+            }
+        } finally {
+            fresh.reset();
+            unregister();
+            setEvent.mockRestore();
+            input.restoreDInputBuffers(savedInput);
         }
     });
 
