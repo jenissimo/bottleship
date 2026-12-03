@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "workspaces": ["packages/*"],
+  "overrides": {
+    "ws": "8.23.0"
+  },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
     "prebuild": "bun run generate-reference-argcounts && bun run generate-indexes",
