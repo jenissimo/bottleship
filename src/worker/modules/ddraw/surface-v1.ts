@@ -77,7 +77,9 @@ export function registerSurfaceV1Exports(
         return exports["IDirectDrawSurface7_GetFlipStatus"]?.(ctx, mem, args) ?? DD_OK;
     };
     exports["IDirectDrawSurface_GetOverlayPosition"] = () => DD_OK;
-    exports["IDirectDrawSurface_GetPalette"] = () => DD_OK;
+    exports["IDirectDrawSurface_GetPalette"] = (ctx, mem, args) => {
+        return exports["IDirectDrawSurface7_GetPalette"](ctx, mem, args);
+    };
     exports["IDirectDrawSurface_GetPixelFormat"] = (ctx, mem, args) => {
         return exports["IDirectDrawSurface7_GetPixelFormat"]?.(ctx, mem, args) ?? DD_OK;
     };

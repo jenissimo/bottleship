@@ -347,19 +347,21 @@ describe("Lock/Unlock dirty regions accumulate until uploaded", () => {
 });
 
 describe("IDirectDrawSurface::GetPalette hands back an interface or fails", () => {
-    test("no palette attached: out-pointer NULLed, DDERR_NOPALETTEATTACHED", () => {
+    const interfaces = ["IDirectDrawSurface_GetPalette", "IDirectDrawSurface7_GetPalette"];
+
+    test.each(interfaces)("%s clears the out-pointer and fails without a palette", (method) => {
         const h = harness();
         h.poison(OUT, 1);
-        expect(h.call(h.surf, "IDirectDrawSurface7_GetPalette", SURFACE_PTR, OUT)).toBe(DDERR_NOPALETTEATTACHED);
+        expect(h.call(h.surf, method, SURFACE_PTR, OUT)).toBe(DDERR_NOPALETTEATTACHED);
         expect(h.view.getUint32(OUT, true)).toBe(0);
     });
 
-    test("attached palette is returned AddRef'd", () => {
+    test.each(interfaces)("%s returns the attached palette AddRef'd", (method) => {
         const h = harness();
         h.surfaceState.paletteHandle = h.palette.handle;
         const before = h.palette.refs;
         h.poison(OUT, 1);
-        expect(h.call(h.surf, "IDirectDrawSurface7_GetPalette", SURFACE_PTR, OUT)).toBe(DD_OK);
+        expect(h.call(h.surf, method, SURFACE_PTR, OUT)).toBe(DD_OK);
         expect(h.view.getUint32(OUT, true)).toBe(PALETTE_PTR);
         expect(h.palette.refs).toBe(before + 1);
     });
