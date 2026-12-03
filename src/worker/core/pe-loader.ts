@@ -38,7 +38,7 @@ import {
     type ImportBindingDeps, type ImportFn,
 } from './pe-import-binding';
 import { planProcessCrt, processCrtBinding, type CrtScanImport } from './crt-binding';
-import { parsePeImports } from '@bottleship/formats/pe';
+import { parsePeImports, readPeSymbolName } from '@bottleship/formats/pe';
 import { applyBaseRelocations } from './pe-relocations';
 import { nameOrdinalImports, readExportNameDirectory, shippedExportNames } from './pe-export-names';
 import { normalizeDllBaseName, resolveThunkedDllAlias } from './dll-aliases';
@@ -681,7 +681,7 @@ export class PELoader {
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
-            await this.processImports(baseAddress, importDirRVA);
+            await this.processImports(baseAddress, importDirRVA, sizeOfImage);
         }
 
         // Process TLS directory (implicit __declspec(thread) variables)
@@ -1018,7 +1018,7 @@ export class PELoader {
             if (importDirRVA !== 0) {
                 Logger.warn(LogCategory.SYSTEM,
                     `[PE] === Processing imports for NATIVE DLL "${dllNameLower}" (base=0x${baseAddress.toString(16)}) ===`);
-                await this.processImports(baseAddress, importDirRVA, dependencyDirectories);
+                await this.processImports(baseAddress, importDirRVA, sizeOfImage, dependencyDirectories);
             }
 
             // Real-DLL export patchers (HLE replacements for a library the game ships), AFTER
@@ -1363,12 +1363,8 @@ export class PELoader {
                 const nameOffset = this.rvaToFileOffset(peData, nameRVA);
                 if (nameOffset === null) continue;
 
-                // Read name string
-                let name = '';
-                let j = nameOffset;
-                while (j < peData.length && peData[j] !== 0) {
-                    name += String.fromCharCode(peData[j++]);
-                }
+                const name = readPeSymbolName(peData, nameOffset);
+                if (!name) continue;
 
                 // Get function address
                 const funcRVA = peView.getUint32(functionsOffset + ordinalIndex * 4, true);
@@ -1619,7 +1615,7 @@ export class PELoader {
         }
     }
 
-    private async processImports(baseAddress: number, importDirRVA: number,
+    private async processImports(baseAddress: number, importDirRVA: number, sizeOfImage: number,
         searchDirectories: readonly string[] = this.getDllSearchDirectories()): Promise<void> {
         let descriptorAddr = baseAddress + importDirRVA;
         const allDependencies: Array<{
@@ -1641,7 +1637,7 @@ export class PELoader {
             const iltRVA = this.view.getUint32(descriptorAddr, true); // Import Lookup Table
             const iatRVA = this.view.getUint32(descriptorAddr + 16, true); // Import Address Table
 
-            const functions = this.parseImportTable(baseAddress, iltRVA || iatRVA);
+            const functions = this.parseImportTable(baseAddress, iltRVA || iatRVA, sizeOfImage);
             await this.nameOrdinalImportsFromShippedDll(dllNameRaw, functions, searchDirectories);
 
             const { dllName, aliasTarget, isThunked } = resolveImportBinding(dllNameRaw, functions, {
@@ -2317,29 +2313,25 @@ export class PELoader {
      * `base + entry + 2` would point outside the image entirely. An entry that cannot be
      * a name RVA is recorded as unnamed rather than used to index memory.
      */
-    private parseImportTable(baseAddress: number, tableRVA: number): Array<{ name?: string, ordinal?: number }> {
+    private parseImportTable(baseAddress: number, tableRVA: number, sizeOfImage: number): Array<{ name?: string, ordinal?: number }> {
         const functions: Array<{ name?: string, ordinal?: number }> = [];
+        const imageEnd = Math.min(baseAddress + sizeOfImage, this.memory.length);
         let addr = baseAddress + tableRVA;
         // No real module imports more than this from one DLL; a runaway loop here means the
         // table is not a table.
         const MAX_IMPORTS = 65536;
 
         for (let i = 0; i < MAX_IMPORTS; i++) {
-            if (addr < 0 || addr + 4 > this.memory.length) break;
+            if (addr < baseAddress || addr + 4 > imageEnd) break;
             const entry = this.view.getUint32(addr, true);
             if (entry === 0) break;
 
             if (entry & 0x80000000) {
                 functions.push({ ordinal: entry & 0xFFFF });
             } else {
-                const nameAddr = baseAddress + entry + 2; // skip the 2-byte hint
-                if (nameAddr >= 0 && nameAddr < this.memory.length) {
-                    functions.push({ name: this.readString(nameAddr, 0x200) });
-                } else {
-                    // Prebound / corrupt entry — no usable name. Recorded so the import
-                    // count still matches the IAT slot count the caller patches.
-                    functions.push({});
-                }
+                const name = readPeSymbolName(this.memory, baseAddress + entry + 2, imageEnd);
+                // Keep the IAT slot count when a prebound or invalid entry has no name.
+                functions.push(name === undefined ? {} : { name });
             }
             addr += 4;
         }
@@ -2347,15 +2339,7 @@ export class PELoader {
     }
 
     /**
-     * Read a NUL-terminated ASCII name out of the mapped image.
-     *
-     * Bounded on purpose. PE import/export names are <= 0xFF bytes by spec, but the
-     * addresses we feed here are derived from IAT/ILT entries, and those are not always
-     * name RVAs: a PREBOUND or packed import table stores resolved addresses instead, so
-     * `base + entry + 2` lands at an arbitrary offset. Unbounded, the walk then scans
-     * until it happens to find a zero byte — megabytes of garbage concatenated into a
-     * string, or an out-of-range index on a Uint8Array (undefined !== 0, so the loop never
-     * terminates). Stop at the cap or at the end of the image view instead.
+     * Read a bounded DLL file name from the mapped import descriptors.
      */
     private readString(addr: number, maxLen = 512): string {
         let str = '';
