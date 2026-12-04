@@ -1,3 +1,4 @@
+import { readD3D8ResetParams } from '../../src/worker/modules/d3d8/device-lifecycle';
 /**
  * A windowed D3D8/D3D9 frame is an image of its device window's client area. It is shown
  * where that client area lies inside the host view V, and a windowed device no longer
@@ -186,7 +187,7 @@ test('D3D9 Present places a windowed frame at its device window; a fullscreen fr
 test('a windowed D3D8 Reset publishes no view; a fullscreen one sets the mode', () => {
     const adapter = Object.create(D3D8DeviceAdapter.prototype) as object;
     const stubs: Record<string, unknown> = {
-        applyPresentMultiSampleType: () => true, setPresentationInterval: () => {}, flushProgrammablePending: () => {},
+        applyPresentMultiSampleType: () => true, setPresentationInterval: () => {}, submitProgrammablePending: () => {},
         dropPresentComposite: () => {}, clearTextureBindings: () => {}, initDefaultStates: () => {}, transforms: new Map(),
     };
     for (const [k, value] of Object.entries(stubs)) {
@@ -197,10 +198,10 @@ test('a windowed D3D8 Reset publishes no view; a fullscreen one sets the mode', 
     view.setUint32(16, 640, true);
     view.setUint32(20, 480, true);
     view.setUint32(16 + 28, 1, true);
-    expect((adapter as D3D8DeviceAdapter).reset(16, mem)).toBe(0);
+    expect((adapter as D3D8DeviceAdapter).reset(readD3D8ResetParams(mem, 16))).toBe(0);
     expect(published).toEqual([]);
     view.setUint32(16 + 28, 0, true);
-    expect((adapter as D3D8DeviceAdapter).reset(16, mem)).toBe(0);
+    expect((adapter as D3D8DeviceAdapter).reset(readD3D8ResetParams(mem, 16))).toBe(0);
     expect(published).toEqual([{ x: 0, y: 0, width: 640, height: 480 }]);
 });
 
