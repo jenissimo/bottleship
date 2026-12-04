@@ -17,7 +17,6 @@ import { System } from "../core/system";
 import { Mem } from "../core/memory/mem-accessor";
 import { Marshaler } from "../core/memory/marshaler";
 import { TimerKind } from "../core/scheduler/types";
-import { setTimerHandler } from "../core/scheduler/timer-wheel";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -356,6 +355,8 @@ const WHDR_ENDLOOP = 0x00000008;
 const WHDR_INQUEUE = 0x00000010;
 
 const WAVE_FORMAT_QUERY  = 0x0001;
+const WAVECAPS_SAMPLEACCURATE = 0x0020;
+const WAVEOUT_SUPPORT = WAVECAPS_SAMPLEACCURATE;
 const WAVE_FORMAT_DIRECT = 0x0008;
 
 // Target queued-ahead depth (ms of audio in the SAB ring past the play cursor)
@@ -830,21 +831,6 @@ export class WinMM implements IModule {
         drainBatches: 0, drainCallbacks: 0, multiCallbackDrains: 0, maxDrainBatch: 0,
     };
     private timerCallbackDrainCount = 0;
-
-    constructor() {
-        setTimerHandler(TimerKind.WINMM_TIMER, (_owner, _arg, wheelId) => {
-            const timer = this.timersByWheel.get(wheelId);
-            if (!timer) return;
-            if (!timer.isPeriodic && !timer.collapsedSelfRearm) this.timersByWheel.delete(wheelId);
-            this.onTimerFire(timer);
-        });
-        setTimerHandler(TimerKind.WAVEOUT_COMPLETION, (hwo, _arg, wheelId) => {
-            const device = this.waveOutDevices.get(hwo);
-            if (!device || device.completionPollerId !== wheelId) return;
-            this.syncGuestToSab(device);
-            this.checkCompletions(device);
-        });
-    }
 
     private armTimerWheel(timer: WinMMTimer, delayMs: number, periodic: boolean, now: number): void {
         this.timersByWheel.delete(timer.wheelId);
@@ -1715,6 +1701,21 @@ export class WinMM implements IModule {
     }
 
     initialize(process: Process): void {
+        // The closures own this launch's timers. Bind before restoring the wheel.
+        const wheel = System.getInstance().scheduler?.timerWheel;
+        wheel?.bind(TimerKind.WINMM_TIMER, (_owner, _arg, wheelId) => {
+            const timer = this.timersByWheel.get(wheelId);
+            if (!timer) return;
+            if (!timer.isPeriodic && !timer.collapsedSelfRearm) this.timersByWheel.delete(wheelId);
+            this.onTimerFire(timer);
+        });
+        wheel?.bind(TimerKind.WAVEOUT_COMPLETION, (hwo, _arg, wheelId) => {
+            const device = this.waveOutDevices.get(hwo);
+            if (!device || device.completionPollerId !== wheelId) return;
+            this.syncGuestToSab(device);
+            this.checkCompletions(device);
+        });
+
         if (savestatesEnabled()) this.registerSavestate();
 
         this.exports["timeGetTime"] = () => {
@@ -2206,7 +2207,8 @@ export class WinMM implements IModule {
                 }
                 view.setUint32(pwoc + 40, 0x00FF00FF, true);
                 view.setUint16(pwoc + 44, 2, true);
-                view.setUint32(pwoc + 48, 0x0033, true); // VOLUME | LRVOLUME | PITCH | PLAYBACKRATE
+                view.setUint16(pwoc + 46, 0, true);
+                view.setUint32(pwoc + 48, WAVEOUT_SUPPORT, true);
             }
             return MMSYSERR_NOERROR;
         };
@@ -2227,7 +2229,7 @@ export class WinMM implements IModule {
                 view.setUint32(pwoc + 72, 0x00FF00FF, true);
                 view.setUint16(pwoc + 76, 2, true);
                 view.setUint16(pwoc + 78, 0, true);
-                view.setUint32(pwoc + 80, 0x0033, true); // VOLUME | LRVOLUME | PITCH | PLAYBACKRATE
+                view.setUint32(pwoc + 80, WAVEOUT_SUPPORT, true);
             }
             return MMSYSERR_NOERROR;
         };

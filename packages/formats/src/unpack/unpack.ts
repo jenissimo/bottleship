@@ -33,6 +33,8 @@ type UnpackExports = {
     rar_ppm_block: (handle: number, offset: number, output: number, base: number, capacity: number) => number;
     rar_ppm_position: (handle: number) => number;
     rar_ppm_written: (handle: number) => number;
+    rar_ppm_filters_ptr?: (handle: number) => number;
+    rar_ppm_filters_len?: (handle: number) => number;
     rar_ppm_free: (handle: number) => void;
 };
 
@@ -99,7 +101,7 @@ function decodeError(code: number): never {
         [-4]: "output write aborted",
         [-5]: "invalid srep stream",
         [-6]: "unsupported RAR29 PPM framing or model size",
-        [-8]: "RAR29 PPM VM programs are unsupported",
+        [-8]: "unsupported RAR29 PPM filter framing (or stale WASM codec)",
     };
     throw new UnpackError(messages[code] ?? `unpack_decode failed (code=${code})`, code);
 }
@@ -148,7 +150,7 @@ export class UnpackDecoder {
         try { this.memView().set(input, ptr); handle = exp.rar_ppm_new(ptr, input.length); }
         finally { exp.unpack_free(ptr, input.length); }
         return {
-            decodeBlock: (offset, output, base) => {
+            decodeBlock: (offset, output, base, filter) => {
                 if (!handle) throw new Error('RAR PPM session is closed');
                 const outPtr = exp.unpack_alloc(Math.max(1, output.length));
                 if (!outPtr) throw new UnpackError('RAR PPM output allocation failed', -99);
@@ -161,6 +163,22 @@ export class UnpackDecoder {
                         throw new Error('RAR PPM: invalid codec extent');
                     }
                     output.set(this.memView().subarray(outPtr + base, outPtr + written), base);
+                    const filterLength = exp.rar_ppm_filters_len?.(handle) ?? 0;
+                    if (filterLength) {
+                        if (!filter || !exp.rar_ppm_filters_ptr) throw new Error("RAR29 PPM: missing filter handler");
+                        const frames = new DataView(exp.memory.buffer, exp.rar_ppm_filters_ptr(handle), filterLength);
+                        for (let at = 0; at < frames.byteLength;) {
+                            const position = frames.getUint32(at, true);
+                            const flags = frames.getUint8(at + 4);
+                            const size = frames.getUint16(at + 5, true);
+                            at += 7;
+                            if (position < base || position > written || at + size > frames.byteLength) {
+                                throw new Error("RAR29 PPM: invalid filter extent");
+                            }
+                            filter(position, flags, new Uint8Array(frames.buffer, frames.byteOffset + at, size));
+                            at += size;
+                        }
+                    }
                     return { written, consumed, ended: status === 0 };
                 } finally { exp.unpack_free(outPtr, Math.max(1, output.length)); }
             },

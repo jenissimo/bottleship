@@ -1,5 +1,5 @@
 import { enterIoReadPolicy, restoreIoReadPolicy, type IoReadPolicy } from "./io-read-policy";
-import { isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
+import { audioUnitEnd, isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
 import { harnessBus } from "../../harness/event-bus";
@@ -8,6 +8,10 @@ import { PathPolicy, DEFAULT_PATH_POLICY } from "./path-policy";
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
 import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
+import {
+    publishFsChange, fsChangeWatched, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_ADDED, FILE_ACTION_REMOVED,
+} from "./fs-change";
 
 export type VfsEntryKind = "file" | "dir";
 
@@ -70,6 +74,7 @@ interface RomDirNode {
 }
 
 function syncWidenTarget(entry: ZipEntry, position: number, length: number): number {
+    if (entry.audio) return audioUnitEnd(entry.audio, position, length) - position;
     if (!entry.blocks) return VirtualFileSystem.SYNC_WIDEN_BYTES;
     const blockSize = 2 ** entry.blocks.shift;
     const blockEnd = (Math.floor((position + Math.max(1, length) - 1) / blockSize) + 1) * blockSize;
@@ -448,8 +453,8 @@ export class VirtualFileSystem {
                 `Invalid WGB archive: found ${compressedEntries} compressed ZIP entr` +
                 `${compressedEntries === 1 ? "y" : "ies"} ` +
                 `(first="${firstCompressedName ?? "n/a"}", method=${firstCompressedMethod ?? -1}). ` +
-                `BottleShip expects WGB entries STORED (method=0) or block-indexed DEFLATE (see docs/bundles.md). ` +
-                `Compressed entries without a block index force full decompression and break deterministic range reads. ` +
+                `BottleShip expects WGB entries STORED (method=0), block-indexed DEFLATE or indexed audio (see docs/bundles.md). ` +
+                `Compressed entries without a block index or audio index force full decompression and break deterministic range reads. ` +
                 `Repack archive with STORE-only entries, or block-compress it with tools/wgb-compress.ts, and retry.`;
             Logger.error(LogCategory.SYSTEM, `VFS: ${message}`);
             throw new Error(message);
@@ -621,14 +626,14 @@ export class VirtualFileSystem {
                 return null;
             }
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, false);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> CREATE_NEW overlay`);
             return this.opened({ kind: "file" as const, path: full, position: 0, access, source: "overlay" });
         }
 
         if (createDisposition === 2) {
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, hasOverlay || existsInRom);
             // Truncation over a ROM file must mask it (empty read, overlay size). See shadowed set.
             if (existsInRom) this.overlay.markShadowed(full);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> CREATE_ALWAYS overlay`);
@@ -638,7 +643,7 @@ export class VirtualFileSystem {
         if (createDisposition === 4) {
             if (!hasOverlay && !existsInRom) {
                 this.clearRomWhiteout(full);
-                this.resetOverlayFileSync(full);
+                this.resetOverlayFileSync(full, false);
             }
             const source = hasOverlay ? "overlay" : (existsInRom ? "rom" : "overlay");
             const resolvedPath = source === "overlay"
@@ -654,7 +659,7 @@ export class VirtualFileSystem {
                 return null;
             }
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, true);
             if (existsInRom) this.overlay.markShadowed(full);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> TRUNCATE_EXISTING overlay`);
             return this.opened({ kind: "file" as const, path: full, position: 0, access, source: "overlay" });
@@ -687,14 +692,18 @@ export class VirtualFileSystem {
      * window epoch: any read window another open handle holds on this path now describes
      * a file that no longer exists, and the VFS cannot reach those handles directly.
      */
-    private resetOverlayFileSync(full: string): void {
+    private resetOverlayFileSync(full: string, existed: boolean): void {
         this.bumpWindowEpoch(full);
         this.overlay!.prepareCreateSync(full);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
-    private async resetOverlayFile(overlay: OpfsOverlay, full: string): Promise<void> {
+    private async resetOverlayFile(overlay: OpfsOverlay, full: string, existed: boolean): Promise<void> {
         this.bumpWindowEpoch(full);
         await overlay.truncateFile(full);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
     /** Parent directory must exist before CreateFile (Windows does not mkdir implicitly). */
@@ -765,6 +774,7 @@ export class VirtualFileSystem {
         void this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
+        publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
 
@@ -860,7 +870,7 @@ export class VirtualFileSystem {
                 }
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") CREATE_ALWAYS: calling truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, existsInOverlay || existsInRom);
                 if (existsInRom) overlay.markShadowed(full);
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") CREATE_ALWAYS: truncateFile completed`);
                 return this.opened({ kind: "file", path: full, position: 0, access, source: "overlay" });
@@ -899,7 +909,7 @@ export class VirtualFileSystem {
                 if (!existsInOverlay && !existsInRom) {
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: file doesn't exist, creating via truncateFile`);
                     this.clearRomWhiteout(full);
-                    await this.resetOverlayFile(overlay, full);
+                    await this.resetOverlayFile(overlay, full, false);
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: truncateFile completed`);
                 } else {
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: file exists, opening without truncate`);
@@ -924,7 +934,7 @@ export class VirtualFileSystem {
                 }
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") TRUNCATE_EXISTING: calling truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, true);
                 if (existsInRom) overlay.markShadowed(full);
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") TRUNCATE_EXISTING: truncateFile completed`);
                 return this.opened({ kind: "file", path: full, position: 0, access, source: "overlay" });
@@ -936,7 +946,7 @@ export class VirtualFileSystem {
             if (source === "overlay" && overlay && !existsInOverlay) {
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") default case: creating file via truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, false);
             }
             Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") default case: returning handle, source=${source}`);
             const resolvedPath = source === "overlay"
@@ -1286,6 +1296,45 @@ export class VirtualFileSystem {
         });
     }
 
+    /** Fill only the untouched ROM prefix that a positioned overlay write would otherwise zero. */
+    private romPrefixEnd(overlay: OpfsOverlay, path: string, offset: number): number {
+        return overlay.isShadowed(path) ? 0 : Math.min(offset, this.romUncompressedSize(path));
+    }
+
+    private copyRomPrefixSync(overlay: OpfsOverlay, path: string, offset: number): boolean {
+        const end = this.romPrefixEnd(overlay, path, offset);
+        let cursor = overlay.getSize(path) ?? 0;
+        while (cursor < end) {
+            const count = Math.min(end - cursor, 1024 * 1024);
+            const rom: VfsFileHandle = { kind: "file", path, position: cursor, access: 0, source: "rom" };
+            const bytes = this.readRomSync(rom, count);
+            if (!bytes || bytes.length !== count || overlay.writeFileSync(path, cursor, bytes) !== count) return false;
+            cursor += count;
+        }
+        return true;
+    }
+
+    private async copyRomPrefix(overlay: OpfsOverlay, path: string, offset: number): Promise<void> {
+        const generation = this.romGeneration;
+        for (;;) {
+            const start = overlay.getSize(path) ?? 0;
+            const count = Math.min(this.romPrefixEnd(overlay, path, offset) - start, 1024 * 1024);
+            if (count <= 0) return;
+            const bytes = await this.readRom(path, start, count);
+            if (this.overlay !== overlay || this.romGeneration !== generation) {
+                throw new Error(`VFS: ROM changed while preserving "${path}"`);
+            }
+            // Another writer may have filled the prefix or truncated the file during the read.
+            const cursor = overlay.getSize(path) ?? 0;
+            const end = Math.min(start + count, this.romPrefixEnd(overlay, path, offset));
+            if (cursor < start || cursor >= end) continue;
+            const remaining = bytes.subarray(cursor - start, end - start);
+            if (remaining.length !== end - cursor || overlay.writeFileSync(path, cursor, remaining) !== remaining.length) {
+                throw new Error(`VFS: could not preserve ROM prefix for "${path}"`);
+            }
+        }
+    }
+
     /** Synchronous write for CRT _write paths — buffers to overlay and schedules OPFS flush. */
     writeSync(handle: VfsFileHandle, data: Uint8Array): number {
         if (!this.overlay || data.length === 0) {
@@ -1298,12 +1347,13 @@ export class VirtualFileSystem {
         this.invalidateReadWindow(handle);
         const appendOnly = isAppendOnlyAccess(handle.access);
         const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
-        if (handle.source === "rom") {
-            handle.source = "overlay";
-        }
+        const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
         try {
+            if (!this.copyRomPrefixSync(this.overlay, handle.path, offset)) return -1;
             const written = this.overlay.writeFileSync(handle.path, offset, data);
             if (written < 0) return -1;
+            if (handle.source === "rom") handle.source = "overlay";
+            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
             if (appendOnly) this.setPosition(handle, offset, 0);
@@ -1318,22 +1368,35 @@ export class VirtualFileSystem {
     async write(handle: VfsFileHandle, data: Uint8Array): Promise<number> {
         Logger.verbose(LogCategory.SYSTEM, `VFS: write(handle.path="${handle.path}", position=${handle.position}, size=${data.length}) starting`);
         this.invalidateReadWindow(handle);
-        if (!this.overlay) {
+        const overlay = this.overlay;
+        if (!overlay) {
             Logger.warn(LogCategory.SYSTEM, `VFS: write("${handle.path}") failed: overlay not initialized`);
             return 0;
         }
         const appendOnly = isAppendOnlyAccess(handle.access);
-        if (appendOnly && data.length === 0) return 0;
+        if (data.length === 0) return 0;
         try {
             const writeStart = performance.now();
-            const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
+            let offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
+            const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
+            let payload = data;
+            if ((overlay.getSize(handle.path) ?? 0) < this.romPrefixEnd(overlay, handle.path, offset)) {
+                const generation = this.romGeneration;
+                payload = data.slice();
+                await this.copyRomPrefix(overlay, handle.path, offset);
+                if (this.overlay !== overlay || this.romGeneration !== generation) {
+                    throw new Error("VFS: mounted filesystem changed during write");
+                }
+                if (appendOnly) offset = this.getFileSize(handle.path);
+            }
             // Append admission must publish its EOF extension before another writer can
             // select EOF. The existing buffered path does so in this host turn; explicit
             // flush/close retains responsibility for durable OPFS persistence.
             const written = appendOnly
-                ? this.overlay.writeFileSync(handle.path, offset, data)
-                : await this.overlay.writeFile(handle.path, offset, data);
+                ? overlay.writeFileSync(handle.path, offset, payload)
+                : await overlay.writeFile(handle.path, offset, payload);
             const writeTime = performance.now() - writeStart;
+            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
             if (appendOnly) this.setPosition(handle, offset, 0);
             this.advanceCursor(handle, written);
@@ -1345,6 +1408,25 @@ export class VirtualFileSystem {
             Logger.error(LogCategory.SYSTEM, `VFS: write("${handle.path}", position=${handle.position}, size=${data.length}) failed: ${e}`);
             throw e;
         }
+    }
+
+    /** A write always changes the last-write time; it changes the size only past the old EOF. */
+    private publishWrite(path: string, sizeBefore: number, end: number): void {
+        if (!fsChangeWatched()) return;
+        publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
+    }
+
+    async replaceFile(path: string, bytes: Uint8Array, overwrite = true): Promise<boolean> {
+        const full = this.resolvePath(path);
+        const overlay = this.overlay;
+        if (!overlay || !this.parentDirectoryExists(full)) return false;
+        const existsInRom = this.romIndex.has(this.relRomPath(full).toLowerCase());
+        if (!overwrite && existsInRom && !this.isRomWhiteout(full)) return false;
+        if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
+        this.bumpWindowEpoch(full);
+        this.clearRomWhiteout(full);
+        if (existsInRom) overlay.markShadowed(full);
+        return true;
     }
 
     async flushFile(path: string): Promise<void> {
@@ -1367,8 +1449,10 @@ export class VirtualFileSystem {
         const deletedOverlay = await this.overlay.deleteFile(full);
         if (hasRomFile) {
             this.romWhiteouts.add(rel);
+            publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
             return true;
         }
+        if (deletedOverlay) publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
         return deletedOverlay;
     }
 
@@ -1451,6 +1535,7 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 };
         }
         const deleted = await this.overlay.deleteDirectory(full);
+        if (deleted) publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_REMOVED);
         return deleted ? { ok: true } : { ok: false, error: 5 };
     }
 
@@ -1465,7 +1550,7 @@ export class VirtualFileSystem {
         }
         try {
             // Ensure the file doesn't exist or is truncated
-            await this.resetOverlayFile(this.overlay, filename);
+            await this.resetOverlayFile(this.overlay, filename, false);
             await this.overlay.writeFile(filename, 0, data);
             Logger.verbose(LogCategory.SYSTEM, `VFS: Stored executable "${filename}" (${data.length} bytes)`);
         } catch (e) {
@@ -1484,6 +1569,7 @@ export class VirtualFileSystem {
         // interleaves with the truncate cannot install bytes under the old epoch.
         this.bumpWindowEpoch(normalizePath(full));
         await this.overlay.truncateFileAt(full, size);
+        publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         // SetEndOfFile sets the authoritative EOF; beyond it Windows reads zero, never ROM.
         // Once a ROM-backed file's end is set here, the overlay masks the ROM underlay.
         if (this.romUncompressedSize(normalizePath(full)) > 0) this.overlay.markShadowed(full);
@@ -1573,12 +1659,7 @@ export class VirtualFileSystem {
         const romSizeExact = this.romUncompressedSize(fullExact);
         const overlaySizeExact = this.overlay?.getSize(fullExact);
         if (overlaySizeExact !== undefined) {
-            // Shadowed (truncated/created-fresh) overlay size is authoritative — never report
-            // the larger ROM size (that would be a phantom EOF the game reads past the data).
-            if (romSizeExact > overlaySizeExact && !this.overlay!.isShadowed(fullExact)) {
-                return romSizeExact;
-            }
-            return overlaySizeExact;
+            return this.overlayFileSize(fullExact, overlaySizeExact, romSizeExact);
         }
         if (romSizeExact > 0) return romSizeExact;
 
@@ -1588,14 +1669,16 @@ export class VirtualFileSystem {
             const overlaySize = this.overlay?.getSize(full);
             const romSize = this.romUncompressedSize(full);
             if (overlaySize !== undefined) {
-                if (romSize > overlaySize && !this.overlay!.isShadowed(full)) {
-                    return romSize;
-                }
-                return overlaySize;
+                return this.overlayFileSize(full, overlaySize, romSize);
             }
             if (romSize > 0) return romSize;
         }
         return 0;
+    }
+
+    private overlayFileSize(path: string, storedSize: number, romSize = this.romUncompressedSize(path)): number {
+        // Partial writes keep the ROM tail. Truncation makes the overlay EOF authoritative.
+        return romSize > storedSize && !this.overlay!.isShadowed(path) ? romSize : storedSize;
     }
 
     private romUncompressedSize(fullPath: string): number {
@@ -1768,6 +1851,7 @@ export class VirtualFileSystem {
 
         if (this.overlay) {
             for (const entry of this.overlay.listDirectory(full)) {
+                if (entry.kind === "file") entry.size = this.overlayFileSize(entry.path, entry.size);
                 entries.set(entry.name.toLowerCase(), entry);
             }
         }
@@ -1808,7 +1892,7 @@ export class VirtualFileSystem {
                     path: ov.path,
                     name: basename(ov.path),
                     kind: ov.kind,
-                    size: ov.kind === "dir" ? 0 : ov.size,
+                    size: ov.kind === "dir" ? 0 : this.overlayFileSize(full, ov.size),
                     source: "overlay",
                 };
             }
@@ -2053,7 +2137,7 @@ export class VirtualFileSystem {
         if (!data) {
             // For uncompressed (STORED) large entries we read only requested range.
             // This avoids loading huge assets (e.g. videos) fully into memory.
-            if (isRangeReadableEntry(entry) && entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE) {
+            if (isRangeReadableEntry(entry) && (entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE || entry.audio)) {
                 return this.romArchive.readEntryRange(entry, offset, length);
             }
 
@@ -2235,7 +2319,7 @@ export class VirtualFileSystem {
         if (!archive) return;
         // Sort by size ascending so small files fill cache quickly
         const all = Array.from(this.romIndex.entries())
-            .filter(([, e]) => !e.isDirectory && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
+            .filter(([, e]) => !e.isDirectory && !e.audio && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
         // `__legacyRomPrefetch2` restores the pull-everything policy this replaced, so a
         // title that changes behaviour can be A/B'd against it without a rebuild.
         const legacy = (globalThis as { __legacyRomPrefetch2?: unknown }).__legacyRomPrefetch2 === true;
@@ -2889,6 +2973,49 @@ class OpfsOverlay {
             for (const segment of toOpfsSegments(path)) {
                 dir = (await this.physicalDirectory(dir, segment, true)).dir;
             }
+        });
+    }
+
+    async replaceFile(path: string, bytes: Uint8Array, overwrite: boolean): Promise<boolean> {
+        const key = toKey(path);
+        await this.flushFile(path);
+        return this.inNamespace(async () => {
+            if (!overwrite && this.entries.has(key)) return false;
+            if (this.policy.isEphemeral(path)) {
+                this.ephemeralFiles.set(key, bytes.slice());
+                this.entries.set(key, { size: bytes.length, kind: "file", path: normalizePath(path) });
+                return true;
+            }
+
+            this.invalidateNameLookups(path);
+            const { dirHandle, name, path: physicalPath } = await this.getDirectoryHandle(path, true);
+            let handle: FileSystemFileHandle;
+            let created = false;
+            let writer: FileSystemWritableFileStream | undefined;
+            try {
+                try {
+                    handle = await dirHandle.getFileHandle(name);
+                    if (!overwrite) return false;
+                } catch (error) {
+                    if ((error as { name?: string })?.name !== "NotFoundError") throw error;
+                    handle = await dirHandle.getFileHandle(name, { create: true });
+                    created = true;
+                }
+                this.closeSyncHandle(path);
+                writer = await handle.createWritable({ keepExistingData: false });
+                await writer.write(bytes.slice());
+                await writer.close();
+            } catch (error) {
+                try { await writer?.abort(); } catch {}
+                if (created) {
+                    try { await dirHandle.removeEntry(name); } catch {}
+                }
+                throw error;
+            }
+            this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath });
+            this.cacheReset(key);
+            this.cacheWrite(key, 0, bytes);
+            return true;
         });
     }
 

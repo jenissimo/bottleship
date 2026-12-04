@@ -32,13 +32,20 @@ test("a re-wrapped console.error counts each breakpoint hit once", () => {
 });
 
 test("a shader census with no device, or a device that threw, is not complete", () => {
-    expect(censusComplete(collectShaderCensus(false))).toBe(false);
-    d3d9Devices.set(0xdead, { shaderInstrumentationSnapshot: () => { throw new Error("torn down"); } } as never);
-    const collected = collectShaderCensus(false);
-    d3d9Devices.delete(0xdead);
-    expect(collected.deviceCount).toBe(1);
-    expect(collected.snapshotFailures).toBe(1);
-    expect(censusComplete(collected)).toBe(false);
+    // The registry is process-global: a device another file left behind is not "no device".
+    const others = [...d3d9Devices];
+    d3d9Devices.clear();
+    try {
+        expect(censusComplete(collectShaderCensus(false))).toBe(false);
+        d3d9Devices.set(0xdead, { shaderInstrumentationSnapshot: () => { throw new Error("torn down"); } } as never);
+        const collected = collectShaderCensus(false);
+        d3d9Devices.delete(0xdead);
+        expect(collected.deviceCount).toBe(1);
+        expect(collected.snapshotFailures).toBe(1);
+        expect(censusComplete(collected)).toBe(false);
+    } finally {
+        for (const [handle, device] of others) d3d9Devices.set(handle, device);
+    }
 });
 
 test("dropDraws({reset}) reports the window it closes", () => {

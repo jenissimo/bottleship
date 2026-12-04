@@ -17,7 +17,7 @@ import { shutdownProcess } from "./kernel32/process/process";
 import { exports as fileIo } from "./kernel32/file-io";
 import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs";
 import {
-    fpuGetST, fpuPop, fpuPush, fpuSetST0,
+    fpuGetST, fpuPop, fpuPush,
     getFpuControlWord, setFpuControlWord, getFpuStatusWord, setFpuStatusWord,
     msvcControlWordFromX87, msvcStatusWordFromX87, x87ControlWordFromMsvc, MSVC_MCW_DN,
 } from "../core/fpu-helper";
@@ -39,7 +39,7 @@ import { registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
 import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
-import { registerCrtMathExports } from "./crt-math";
+import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
 import { captureCrtTimeStatics, registerCrtTimeExports, resetCrtTimeStatics, restoreCrtTimeStatics, type CrtTimeStatics } from "./crt-time";
 import { registerCrtStringExports, type CrtStringState } from "./crt-string";
 import { registerCrtMbExports } from "./crt-mb";
@@ -490,6 +490,7 @@ export class Msvcrt implements IModule {
         exports["__p___mb_cur_max"] = () => this.mbCurMaxAddr;
         exports["__p___argc"] = () => this.argcAddr;
         exports["__p___argv"] = () => this.argvPtrVarAddr;
+        exports["__p__environ"] = () => this.environVarAddr;
         exports["_mbctype"] = () => this.mbctypeAddr;
         exports["__p__fmode"] = () => this.fmodeAddr;
         exports["__p__commode"] = () => this.commodeAddr;
@@ -542,9 +543,6 @@ export class Msvcrt implements IModule {
         exports["_initterm"] = (ctx, mem, args) => this.initterm(args[0] ?? 0, args[1] ?? 0);
         exports["_ftol"] = () => this.ftol();
         exports["_atoi64"] = (ctx, mem, args) => this.atoi64(args[0] ?? 0);
-        exports["_CItan"] = () => this.CItan();
-        exports["_CIatan2"] = () => this.CIatan2();
-        exports["_CIfmod"] = () => this.CIfmod();
         exports["ceil"] = (ctx, mem, args) => this.ceil(args[0] ?? 0, args[1] ?? 0);
         exports["floor"] = (ctx, mem, args) => this.floor(args[0] ?? 0, args[1] ?? 0);
         exports["_isnan"] = (ctx, mem, args) => this.isnan(args[0] ?? 0, args[1] ?? 0);
@@ -2921,67 +2919,6 @@ export class Msvcrt implements IModule {
     }
 
     /**
-     * _CItan: Compute tangent of ST(0), result replaces ST(0)
-     * Compiler intrinsic for tan() that operates directly on FPU stack
-     */
-    private CItan(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const result = Math.tan(x);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CItan failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    /**
-     * _CIatan2: Compute atan2(y, x) where y=ST(1), x=ST(0)
-     * Result replaces ST(1), and ST(0) is popped (net effect: pops one value, leaves result)
-     *
-     * Stack before: ST(0)=x, ST(1)=y
-     * Stack after:  ST(0)=atan2(y,x)
-     */
-    private CIatan2(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);  // ST(0) = x
-            const y = fpuGetST(this.process.v86, 1);  // ST(1) = y
-            const result = Math.atan2(y, x);
-
-            // Pop ST(0), so ST(1) becomes new ST(0).
-            fpuPop(this.process.v86);
-            // Now write result to new ST(0) (which was ST(1))
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CIatan2 failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    /**
-     * _CIfmod: fmod(y, x) where y=ST(1), x=ST(0)
-     * Result replaces ST(1), ST(0) is popped
-     */
-    private CIfmod(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const y = fpuGetST(this.process.v86, 1);
-            const result = x !== 0 ? y % x : 0;
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CIfmod failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    /**
      * ceil(x): args are a double passed as two u32 (lo, hi)
      * Returns double via FPU ST(0) — but MSVC cdecl ceil returns in ST(0),
      * and the thunk system puts EAX as return. We return the integer part in EAX
@@ -4205,24 +4142,11 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
     // _ftol fast path — JS fallback for when WASM hypercall falls through.
     // cdecl: no stack args, reads ST(0) from FPU, pops, returns int32.
     // =========================================================================
-    let cachedWasmBuf: ArrayBuffer | null = null;
-    let cachedWasmDv: DataView | null = null;
-
     const fastPathFtol: FastPathImplementation = (_esp, _view, _mem8, _mem32, cpu) => {
-        if (typeof cpu.fpu_get_sti_f64 !== 'function') return null;
+        if (typeof cpu.fpu_get_sti_f64 !== 'function' || !cpu.wasm_memory?.buffer?.byteLength) return null;
         const value = cpu.fpu_get_sti_f64(0);
-
-        // Pop FPU stack directly in WASM memory
-        const buf = cpu.wasm_memory?.buffer;
-        if (!buf || buf.byteLength === 0) return null;
-        if (buf !== cachedWasmBuf) {
-            cachedWasmBuf = buf;
-            cachedWasmDv = new DataView(buf);
-        }
-        const dv = cachedWasmDv!;
-        const oldTop = dv.getUint8(1032) & 7;  // FPU_STACK_PTR_OFFSET
-        dv.setUint8(816, dv.getUint8(816) | (1 << oldTop));  // mark old top as empty
-        dv.setUint8(1032, (oldTop + 1) & 7);  // advance stack pointer
+        // The FPU block sits at the CPU's state base, which is not 0 under every provider.
+        fpuPop(cpu);
 
         // _ftol returns a full __int64 in EDX:EAX (truncate toward zero). Returning only a clamped
         // int32 broke 64-bit users (e.g. UE1's `now = _ftol(seconds*2^32)` → frozen DeltaTime). Set
@@ -4247,6 +4171,17 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
     dispatcher.registerFastPath('msvcrt', '_ftol', fastPathFtol);
     dispatcher.registerFastPath('crtdll', '_ftol', fastPathFtol);
     dispatcher.registerFastPath('msvcr90', '_ftol', fastPathFtol);
+
+    // _CI* helpers touch only the x87 stack: the same operation the thunk runs, without the
+    // slow path's per-call bookkeeping. Without an FPU the slow thunk answers (and logs).
+    for (const [name, leaf] of CI_X87_LEAVES) {
+        const fastPathX87Leaf: FastPathImplementation = (_esp, _view, _mem8, _mem32, cpu) => {
+            if (typeof cpu?.fpu_get_sti_f64 !== 'function' || !cpu.wasm_memory?.buffer?.byteLength) return null;
+            leaf(cpu);
+            return 0;
+        };
+        for (const dll of ['msvcrt', 'crtdll', 'msvcr90']) dispatcher.registerFastPath(dll, name, fastPathX87Leaf, { trivial: true });
+    }
 
     registerFastPathMbsFunctions(dispatcher);
 }

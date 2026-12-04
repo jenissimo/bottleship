@@ -30,6 +30,7 @@ const SCOPE_DIRS = [
 ];
 const SCOPE_FILES = [
     "src/worker/backends/webgpu/shared/texture-converter.ts",
+    "src/worker/backends/webgpu/shared/gpu-readback.ts",
 ];
 
 interface Census { writeTexture: number; copyExternalImageToTexture: number; submit: number; guardedSubmit: number }
@@ -46,18 +47,21 @@ const PINS: Record<string, Census> = {
     "src/worker/backends/webgpu/ddraw/compute/vertex-converter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // mip levels of a texture (guarded).
     "src/worker/backends/webgpu/ddraw/mip-generator.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 1 },
+    // Render-worker canvas present. The source surface is flushed by prepareSurfaceReadback.
+    "src/worker/modules/ddraw/render-packets.ts": { writeTexture: 1, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
+    // DepthTransfer uses private staging buffers and the executor flushes before attachment copies.
+    "src/worker/backends/webgpu/ddraw/depth-transfer.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 4, guardedSubmit: 0 },
     // canvas readback, canvas present, phase blend, palette convert (after flush), RGB565 convert (guarded).
     "src/worker/modules/ddraw/presenter.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 5, guardedSubmit: 2 },
-    // debug readback; fresh-texture clear; partial, RGB565 x2 and full uploads (guarded).
-    "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 4, copyExternalImageToTexture: 0, submit: 2, guardedSubmit: 0 },
-    // debug surface probe (after flush).
-    "src/worker/modules/ddraw/index.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 1 },
+    // fresh-texture clear; partial, RGB565 x2 and full uploads (guarded).
+    "src/worker/modules/ddraw/gpu-texture-utils.ts": { writeTexture: 4, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
     // Blt copy branch (after the GPU-path flush).
     "src/worker/modules/ddraw/surface-blt-flip.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
-    // readback copy (after flush).
-    "src/worker/modules/ddraw/surface-sync.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
-    // CPU-fallback upload x2 (guarded), readback of a texture into a buffer.
-    "src/worker/backends/webgpu/shared/texture-converter.ts": { writeTexture: 2, copyExternalImageToTexture: 0, submit: 1, guardedSubmit: 0 },
+    // CPU-fallback upload x2 (guarded).
+    "src/worker/backends/webgpu/shared/texture-converter.ts": { writeTexture: 2, copyExternalImageToTexture: 0, submit: 0, guardedSubmit: 0 },
+    // every readback's copy (and conversion pass) into staging: buffers only, after the
+    // caller's flush (syncSurfaceToMemory, prepareSurfaceReadback, the debug probes).
+    "src/worker/backends/webgpu/shared/gpu-readback.ts": { writeTexture: 0, copyExternalImageToTexture: 0, submit: 3, guardedSubmit: 0 },
 };
 
 /** How far back a guard may sit before the write it covers. */

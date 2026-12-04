@@ -29,6 +29,14 @@ export const HANDLE_FLAG_PROTECT_FROM_CLOSE = 2;
 export const IO_COMPLETION_ALL_ACCESS = 0x001f0003;
 export const IO_COMPLETION_MODIFY_STATE = 2;
 export interface HandleAttributes { readonly grantedAccess: number; readonly flags: number; }
+
+export interface DirectoryFileHandle {
+    readonly kind: "directory-file";
+    readonly path: string;
+    readonly access: number;
+    readonly overlapped: boolean;
+    ioSignaled: boolean;
+}
 export interface ExternalHandleProvider {
     get(handle: number): HandleAttributes | undefined;
     set(handle: number, attributes: HandleAttributes): boolean;
@@ -593,7 +601,13 @@ export class SystemResourceProvider {
      * Get a file handle object
      */
     getFileHandle(handle: number): any {
-        return this.fileHandles.getByHandle(handle);
+        const file = this.fileHandles.getByHandle(handle);
+        return file?.kind === "directory-file" ? null : file;
+    }
+
+    getDirectoryHandle(handle: number): DirectoryFileHandle | null {
+        const file = this.fileHandles.getByHandle(handle);
+        return file?.kind === "directory-file" ? file : null;
     }
 
     /**

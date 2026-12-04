@@ -152,9 +152,10 @@ export class DepthManager {
         }
 
         // Determine usage flags
-        let usage = GPUTextureUsage.RENDER_ATTACHMENT;
-        if (this.enableDebugCopy) {
-            usage |= GPUTextureUsage.COPY_SRC;
+        let usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+        if (this.enableDebugCopy) usage |= GPUTextureUsage.COPY_SRC;
+        if (this.sampleCount === 1 && this.depthFormat.endsWith("stencil8")) {
+            usage |= GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
         }
 
         // Create new depth texture. sampleCount>1 makes it a multisample depth buffer that
@@ -204,6 +205,29 @@ export class DepthManager {
      */
     hasDepthForTarget(target: DirectDrawSurfaceState): boolean {
         return this.depthBySurface.has(this.depthKeyFor(target));
+    }
+
+    depthForTransfer(target: DirectDrawSurfaceState): GPUTexture | number | undefined {
+        const entry = this.depthBySurface.get(this.depthKeyFor(target));
+        if (!entry || entry.width !== target.width || entry.height !== target.height) return;
+        if (entry.needsClear) return entry.lastClearDepth ?? 1;
+        return entry.sampleCount === 1 ? entry.tex : undefined;
+    }
+
+    stencilForTransfer(target: DirectDrawSurfaceState): GPUTexture | number | undefined {
+        const entry = this.depthBySurface.get(this.depthKeyFor(target));
+        if (!entry || !entry.format.endsWith("stencil8") ||
+            entry.width !== target.width || entry.height !== target.height) return;
+        if (entry.needsStencilClear) return entry.lastClearStencil ?? 0;
+        return entry.sampleCount === 1 ? entry.tex : undefined;
+    }
+
+    acquireStencilForRestore(target: DirectDrawSurfaceState): GPUTexture | undefined {
+        this.ensureDepthForTarget(target);
+        const entry = this.depthBySurface.get(this.depthKeyFor(target));
+        if (!entry || entry.sampleCount !== 1 || !entry.format.endsWith("stencil8")) return;
+        entry.needsStencilClear = false;
+        return entry.tex;
     }
 
     /**

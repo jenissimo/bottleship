@@ -5,24 +5,16 @@ import { getCurrentProcessPriorityClass } from '../kernel32/process/process';
 import { VIRTUAL_CURRENT_PROCESS_ID } from '../kernel32/process/virtual-process-manager';
 import { TEB_OFFSETS } from '../../core/teb-manager';
 import type { StubAllocator } from '../../core/thunking/thunk-memory-manager';
+import { basePriority } from '../../core/scheduler/thread-priority';
 
 const SIZE = 28;
 const STATUS_NOT_IMPLEMENTED = 0xc0000002, STATUS_INFO_LENGTH_MISMATCH = 0xc0000004;
 const STATUS_ACCESS_VIOLATION = 0xc0000005, STATUS_INVALID_HANDLE = 0xc0000008;
 const STATUS_DATATYPE_MISALIGNMENT = 0x80000002, STATUS_NOT_SUPPORTED = 0xc00000bb;
-// @transient(constant table)
-const CLASS_BASES = new Map([[0x40,4],[0x4000,6],[0x20,8],[0x8000,10],[0x80,13],[0x100,24]]);
-
-/** NT effective priority, not THREAD_BASIC_INFORMATION.BasePriority (which is relative).
- * The HLE scheduler has no dynamic priority boosts, so report the unboosted value.
- */
+/** NT base priority for a class and relative priority (THREAD_BASIC_INFORMATION.Priority is
+ *  the CURRENT one, which the scheduler supplies for a live thread). */
 export function effectiveThreadPriority(priorityClass: number, relative: number): number | null {
-    const base = CLASS_BASES.get(priorityClass);
-    if (base === undefined) return null;
-    const realtime = priorityClass === 0x100;
-    if (relative === -15) return realtime ? 16 : 1;
-    if (relative === 15) return realtime ? 31 : 15;
-    return Math.max(realtime ? 16 : 1, Math.min(realtime ? 31 : 15, base + relative));
+    return basePriority(priorityClass, relative);
 }
 
 /** Validate the complete extent before any output, without a per-call closure. */
@@ -57,8 +49,9 @@ export const queryThreadBasicInformation: ThunkImplementation = (_ctx, mem, args
         || (returnLength && !writable(system, mem.length, returnLength, 4))) return STATUS_ACCESS_VIOLATION;
     const thread = system.scheduler.getThreadBasicInformation(handle);
     if (!thread) return STATUS_INVALID_HANDLE;
-    const priority = effectiveThreadPriority(getCurrentProcessPriorityClass(), thread.relativePriority);
-    if (priority === null) return STATUS_NOT_SUPPORTED;
+    const base = effectiveThreadPriority(getCurrentProcessPriorityClass(), thread.relativePriority);
+    if (base === null) return STATUS_NOT_SUPPORTED;
+    const priority = thread.currentPriority ?? base;
     // No temporary struct/view: retain Mem validation, write traps and watchpoints.
     // Preflight both extents above; there is no yield between these writes.
     // Signed priorities retain their two's-complement DWORD representation.

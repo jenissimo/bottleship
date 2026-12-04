@@ -288,7 +288,7 @@ export class FfpStagesState {
                 // Selecting vertex color can still require a texture for alpha.
                 samples = active && hasTexCoords && (hasRealTexture || hasDummyTexture) &&
                     hasRealTexture && wantsTexture;
-                enabled = true;
+                enabled = active;
                 if (hasTexCoords && !hasRealTexture && active && wantsTexture) {
                     missingMask |= 1 << s;
                 }
@@ -358,7 +358,7 @@ export class FfpStagesState {
      */
     demoteSampling(stage: number): void {
         this.sampledMask &= ~(1 << stage);
-        let prevEnabled = true;
+        let prevEnabled = this.colorOp[0] !== D3DTOP_DISABLE;
         let enabledMask = 1;
         for (let s = 1; s < MAX_FFP_STAGES; s++) {
             const bit = 1 << s;
@@ -376,7 +376,7 @@ export class FfpStagesState {
     pack(): void {
         const p = this.packed;
         for (let s = 0; s < MAX_FFP_STAGES; s++) {
-            const enabled = (this.enabledMask & (1 << s)) !== 0;
+            const enabled = (this.enabledMask & (1 << s)) !== 0 && this.colorOp[s] !== D3DTOP_DISABLE;
             const colorOp = enabled ? this.colorOp[s] : D3DTOP_DISABLE;
             const alphaOp = enabled ? this.alphaOp[s] : D3DTOP_DISABLE;
             p[s * 4 + 0] =

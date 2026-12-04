@@ -117,6 +117,7 @@ const toolhelpSnapshots = new Map<number, ToolhelpSnapshot>();
 
 export function resetProcessApiState(): void {
     currentPriorityClass = NORMAL_PRIORITY_CLASS;
+    System.getInstance().scheduler?.setProcessPriorityClass(NORMAL_PRIORITY_CLASS);
     threadExecutionState = 0x80000000;
     toolhelpSnapshots.clear();
     virtualProcessMemoryByPid.clear();
@@ -132,6 +133,7 @@ export function captureProcessApiState(): { priorityClass: number; executionStat
 
 export function restoreProcessApiState(state: { priorityClass: number; executionState: number }): void {
     currentPriorityClass = state.priorityClass;
+    System.getInstance().scheduler.setProcessPriorityClass(currentPriorityClass);
     threadExecutionState = state.executionState;
 }
 
@@ -1717,7 +1719,7 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         currentPriorityClass = priorityClass;
-        System.getInstance().scheduler.forgetAllPriorityMirrors();
+        System.getInstance().scheduler.setProcessPriorityClass(priorityClass);
         Logger.verbose(LogCategory.KERNEL32, `SetPriorityClass(hProcess=CURRENT_PROCESS, class=0x${priorityClass.toString(16)})`);
         return { value: 1, stackCleanup: 8 };
     },
@@ -2677,7 +2679,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const sched = System.getInstance().scheduler;
         const currentTid = sched.getCurrentThreadId();
         if (sched.hasOtherRunnableThreads(currentTid)) {
-            sched.requestSwitch();
+            sched.requestSwitchAny();
             return 1; // TRUE — another thread was available
         }
         return 0; // FALSE — no other runnable threads

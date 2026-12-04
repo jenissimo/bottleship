@@ -53,6 +53,23 @@ describe("IDirect3DDevice7 recorded state blocks", () => {
     beforeEach(() => { savedProcess = System.getInstance().process; System.getInstance().process = null; });
     afterEach(() => { System.getInstance().process = savedProcess; });
 
+    test("lighting defaults to enabled and preserves an explicitly unlit restored device", () => {
+        const { device, call, view } = setup();
+        expect(call("GetRenderState", D3DRENDERSTATE_LIGHTING, OUT)).toBe(0);
+        expect(view.getUint32(OUT, true)).toBe(1);
+
+        expect(call("SetRenderState", D3DRENDERSTATE_LIGHTING, 0)).toBe(0);
+        const snapshot = Direct3DDevice7Object.captureObject(device, () => {
+            throw new Error("unexpected object reference");
+        });
+        const restored = Direct3DDevice7Object.restoreObject(snapshot, () => {
+            throw new Error("unexpected object reference");
+        });
+        expect(restored.getRenderState(D3DRENDERSTATE_LIGHTING)).toBe(0);
+        restored.resetToDefaults();
+        expect(restored.getRenderState(D3DRENDERSTATE_LIGHTING)).toBe(1);
+    });
+
     test("recorded texture survives release until its state block is deleted", () => {
         const rp = SystemResourceProvider.getInstance();
         const device = new Direct3DDevice7Object(0);

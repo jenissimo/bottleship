@@ -62,6 +62,7 @@ beforeEach(() => {
     system.process = null;
     system.scheduler = {
         timerWheel: {
+            bind: () => {},
             add: (_ms: number, _periodic: boolean, _kind: number, owner: number) => { armed.set(++nextWheel, owner); return nextWheel; },
             cancel: (id: number) => { armed.delete(id); },
         },

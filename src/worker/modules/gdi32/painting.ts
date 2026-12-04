@@ -1,7 +1,7 @@
 import { registerGlyphOutlineExports } from './glyph-outline-api';
 
 import { type HleDispatcher, ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
-import { registerPaintingDcStateExports } from './painting-dc-state';
+import { isRegionHandle, mapLogicalRectToDevice, registerPaintingDcStateExports } from './painting-dc-state';
 import { registerPaintingMiscExports } from './painting-misc';
 import { registerOutlineMetricsExports } from './outline-metrics';
 import { installedFontExternalLeadingEm } from './font-resource';
@@ -15,7 +15,7 @@ import { profiler } from '../../core/profiler';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { SystemResourceProvider } from '../../core/resources/system-resource-provider';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
-import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss } from './gdi-objects';
+import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObject, isStockObject } from './gdi-objects';
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
 import { patBlt } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
@@ -231,6 +231,9 @@ export function getWglPixelFormat(hdc: number): number {
 interface DibScanRange {
     uStartScan?: number;
     scanLines?: number;
+    palette?: Uint8Array;
+    bitSize?: number;
+    bitmapWrite?: boolean;
 }
 
 /** DEBUG: encode a top-down RGBA buffer to PNG and post it to the main thread, which writes
@@ -268,10 +271,10 @@ function dumpRgbaToPng(name: string, rgba: Uint8Array | Uint8ClampedArray, w: nu
  *                 word boundary (RLE8: n bytes; RLE4: ceil(n/2) bytes).
  */
 function decodeDibRle(
-    mem: Uint8Array, dataOff: number, absW: number, absH: number, is4bit: boolean,
+    mem: Uint8Array, dataOff: number, absW: number, absH: number, is4bit: boolean, bitSize?: number,
 ): Uint8Array {
     const out = new Uint8Array(absW * absH); // zero-filled → palette index 0
-    const end = mem.length;
+    const end = bitSize === undefined ? mem.length : Math.min(mem.length, dataOff + bitSize);
     let p = dataOff;
     let x = 0;
     let y = 0; // scanline from bottom (0 = bottom)
@@ -298,10 +301,13 @@ function decodeDibRle(
         } else if (val === 1) {        // end of bitmap
             break;
         } else if (val === 2) {        // delta
+            if (p + 2 > end) break;
             const dx = mem[p++] | 0;
             const dy = mem[p++] | 0;
             x += dx; y += dy;
         } else {                        // absolute mode: `val` literal pixels
+            const literalBytes = is4bit ? (val + 1) >> 1 : val;
+            if (p + literalBytes > end) break;
             if (!is4bit) {
                 for (let i = 0; i < val; i++) put(mem[p++]);
                 if (val & 1) p++;       // pad to 16-bit word boundary
@@ -382,8 +388,8 @@ function dibToCanvas(
     }
 
     // Read palette for <= 8bpp
-    let palette: Uint8Array | null = null;
-    if (biBitCount <= 8) {
+    let palette: Uint8Array | null = scan?.palette ?? null;
+    if (!palette && biBitCount <= 8) {
         const paletteColors = biClrUsed || (1 << biBitCount);
         palette = new Uint8Array(paletteColors * 4);
         const palOffset = lpBmi + biSize;
@@ -401,7 +407,7 @@ function dibToCanvas(
     // uncompressed 8bpp DIB. RLE streams have no fixed row stride, so the
     // stride-based bounds check below is skipped for them.
     const rleIndices = isRle && palette
-        ? decodeDibRle(mem, lpBits, absWidth, absHeight, biCompression === 2)
+        ? decodeDibRle(mem, lpBits, absWidth, absHeight, biCompression === 2, scan?.bitSize)
         : null;
 
     // Convert source DIB pixels to RGBA (honor uStartScan / scanLines for tile strips).
@@ -424,9 +430,18 @@ function dibToCanvas(
             return false;
         }
     }
+    const usesNativeMasks = scan?.bitmapWrite && (biBitCount === 16 || biCompression === 3);
+    const masks = usesNativeMasks && biCompression === 3
+        ? [40, 44, 48].map(offset => view.getUint32(lpBmi + offset, true))
+        : undefined;
+    const decoded = usesNativeMasks
+        ? readDibSectionRgbaGeneric(mem, lpBits, absWidth, drawHeight, rowStride, isTopDown, biBitCount, undefined, masks)
+        : null;
+    if (usesNativeMasks && !decoded) return false;
     const rgbaData = new Uint8Array(absWidth * drawHeight * 4);
+    if (decoded) rgbaData.set(decoded);
 
-    for (let row = 0; row < drawHeight; row++) {
+    for (let row = 0; !decoded && row < drawHeight; row++) {
         // Map output row (top-down ImageData) to DIB scan line index.
         const srcRow = isTopDown
             ? (uStartScan + row)
@@ -788,7 +803,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
     };
 
     // BOOL SwapBuffers(HDC hdc)
-    exports['SwapBuffers'] = (ctx, mem, args): number => {
+    exports['SwapBuffers'] = (ctx, mem, args): number | Promise<number> => {
         const hdc = args[0] >>> 0;
         // Delegate to OpenGL presenter if an OpenGL context is current
         const gl32 = System.getInstance().process?.getModule("opengl32") as any;
@@ -796,8 +811,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
             const glCtx = gl32.getContext?.();
             if (glCtx?.presenter) {
                 Logger.verbose(LogCategory.GDI32, `SwapBuffers(hdc=0x${hdc.toString(16)}) -> GL present`);
-                glCtx.presenter.present();
-                return 1;
+                const pending = glCtx.presenter.present() as Promise<void> | undefined;
+                return pending ? pending.then(() => 1) : 1;
             }
         }
         Logger.log(LogCategory.GDI32, `SwapBuffers(hdc=0x${hdc.toString(16)}) -> TRUE (no GL ctx)`);
@@ -1061,6 +1076,47 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         return newHdc;
     };
 
+    exports['GetObjectType'] = (_ctx, _mem, args) => {
+        const [handle] = args;
+        const system = System.getInstance();
+        const gdi = system.gdiContext;
+        const dcType = gdi.getDCObjectType(handle);
+        if (dcType) return dcType;
+        const stock = isStockObject(handle);
+        if ((handle >>> 0) === STOCK_DEFAULT_PALETTE || paletteStore.has(handle)) return 5; // OBJ_PAL
+        if (isRegionHandle(handle)) return 8; // OBJ_REGION
+        const object = stock ? getStockObject(handle) : gdi.objects.get(handle) ?? system.resourceProvider.getUserObject(handle);
+        switch (object?.type) {
+            case 'PEN': return 1;
+            case 'BRUSH': return 2;
+            case 'FONT': return 6;
+            case 'BITMAP': return 7;
+            default: return 0;
+        }
+    };
+
+    exports['GetBitmapDimensionEx'] = (_ctx, mem, args) => {
+        const [handle, out] = args;
+        const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
+        if (bitmap?.type !== 'BITMAP' || !isValidAddress(mem, out, 8, 'rw')) return 0;
+        Mem.writeUint32(out, bitmap.logicalWidth ?? 0);
+        Mem.writeUint32(out + 4, bitmap.logicalHeight ?? 0);
+        return 1;
+    };
+
+    exports['SetBitmapDimensionEx'] = (_ctx, mem, args) => {
+        const [handle, width, height, out] = args;
+        const bitmap = System.getInstance().resourceProvider.getUserObject(handle);
+        if (bitmap?.type !== 'BITMAP' || (out && !isValidAddress(mem, out, 8, 'rw'))) return 0;
+        if (out) {
+            Mem.writeUint32(out, bitmap.logicalWidth ?? 0);
+            Mem.writeUint32(out + 4, bitmap.logicalHeight ?? 0);
+        }
+        bitmap.logicalWidth = width | 0;
+        bitmap.logicalHeight = height | 0;
+        return 1;
+    };
+
     // GetObjectA - for fonts writes LOGFONTA (60 bytes, CHAR lfFaceName[32])
     exports['GetObjectA'] = (ctx, mem, args): number => {
         const hgdiobj = args[0];
@@ -1155,9 +1211,10 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         
         const linkedSurface = System.getInstance().gdiContext.getLinkedSurface(hdcDest);
         const linkInfo = linkedSurface ? ` linkedSurface=0x${linkedSurface.toString(16)}` : " linkedSurface=none";
+        const dest = mapLogicalRectToDevice(hdcDest, xDest, yDest, wDest, hDest);
+        const source = mapLogicalRectToDevice(hdcSrc, xSrc, ySrc, wSrc, hSrc);
         const success = System.getInstance().gdiContext.stretchBlt(
-            hdcDest, xDest, yDest, wDest, hDest,
-            hdcSrc, xSrc, ySrc, wSrc, hSrc, rop
+            hdcDest, ...dest, hdcSrc, ...source, rop,
         );
 
         Logger.log(LogCategory.GDI32, `StretchBlt: hdcDest=0x${hdcDest.toString(16)}, hdcSrc=0x${hdcSrc.toString(16)}, src(${xSrc},${ySrc}) ${wSrc}x${hSrc} -> dest(${xDest},${yDest}) ${wDest}x${hDest}, rop=0x${rop.toString(16)}${linkInfo} -> ${success}`);
@@ -1963,6 +2020,75 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
             `CreateDIBSection(${width}x${height}, bpp=${bpp}) -> hbm=0x${handle.toString(16)} bits=0x${bitsPtr.toString(16)}`
         );
         return handle;
+    };
+
+    exports['SetDIBits'] = (_ctx, mem, args): number => {
+        const [hdc, bitmap, start, count, bits, bmi, colorUse] = args;
+        const system = System.getInstance();
+        const gdi = system.gdiContext;
+        const target = system.resourceProvider.getUserObject(bitmap);
+        if (target?.type !== 'BITMAP' || target.loading || gdi.isBitmapSelected(bitmap)) return 0;
+        if (colorUse > 1 || !isValidAddress(mem, bmi, 40, 'r') || !bits || !count) return 0;
+
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const headerSize = view.getUint32(bmi, true);
+        const width = view.getInt32(bmi + 4, true);
+        const signedHeight = view.getInt32(bmi + 8, true);
+        const height = Math.abs(signedHeight);
+        const bpp = view.getUint16(bmi + 14, true);
+        const compression = view.getUint32(bmi + 16, true);
+        const colorsUsed = view.getUint32(bmi + 32, true);
+        if (headerSize < 40 || width <= 0 || !height || width * height > MAX_DIB_PIXELS
+            || view.getUint16(bmi + 12, true) !== 1
+            || ![1, 4, 8, 16, 24, 32].includes(bpp)) return 0;
+        if (compression !== 0 && compression !== 3 && compression !== 1 && compression !== 2) return 0;
+        if (compression === 3 && bpp !== 16 && bpp !== 32) return 0;
+        if ((compression === 1 || compression === 2) && (signedHeight < 0 || bpp !== (compression === 1 ? 8 : 4))) return 0;
+
+        const rle = compression === 1 || compression === 2;
+        const scanStart = rle ? 0 : start >>> 0;
+        if (scanStart >= height) return 0;
+        const rows = rle ? height : Math.min(count >>> 0, height - scanStart);
+        const bitSize = rle ? view.getUint32(bmi + 20, true) : Math.ceil(width * bpp / 32) * 4 * rows;
+        if (!bitSize || bits + bitSize > mem.length || !isValidAddress(mem, bits, bitSize, 'r')) return 0;
+        const numColors = bpp <= 8 ? colorsUsed || 1 << bpp : 0;
+        const table = bmi + headerSize;
+        const extra = compression === 3 ? Math.max(0, 52 - headerSize) : numColors * (colorUse === 1 ? 2 : 4);
+        if (numColors > 256 || (numColors && numColors > (1 << bpp))
+            || !isValidAddress(mem, bmi, headerSize + extra, 'r')) return 0;
+
+        let palette: Uint8Array | undefined;
+        if (colorUse === 1 && numColors) {
+            const selected = dcPalette.get(hdc);
+            const entries = selected === undefined || selected === STOCK_DEFAULT_PALETTE
+                ? defaultColorTable8() : paletteStore.get(selected);
+            if (!entries) return 0;
+            palette = new Uint8Array(numColors * 4);
+            for (let i = 0; i < numColors; i++) {
+                const offset = view.getUint16(table + 2 * i, true) * 4;
+                if (offset + 3 >= entries.length) return 0;
+                palette.set(entries.subarray(offset, offset + 3), i * 4);
+                palette[i * 4 + 3] = 255;
+            }
+        }
+
+        const bitmapDC = gdi.createBitmapDC(bitmap);
+        if (bitmapDC === null) return 0;
+        const ctx = gdi.contexts.get(bitmapDC);
+        if (!ctx) return 0;
+        const y = height - scanStart - rows;
+        const drawWidth = Math.min(width, ctx.canvas.width);
+        const drawRows = Math.min(rows, ctx.canvas.height - y);
+        if (drawWidth <= 0 || drawRows <= 0) return rows;
+        if (!dibToCanvas(bitmapDC, mem, bmi, bits, 0, y, drawWidth, rows, 0, 0, drawWidth, rows, {
+            uStartScan: 0, scanLines: rows, palette, bitSize, bitmapWrite: true,
+        })) return 0;
+
+        writeBackDibSectionRect(bitmap, ctx, 0, y, drawWidth, drawRows);
+        gdi.bitmapImageBitmapCache.delete(bitmap);
+        gdi.bitmapImageBitmapReady.delete(bitmap);
+        gdi.invalidateBitmapVersion(bitmap);
+        return rows;
     };
 
     // SetDIBitsToDevice - sets DIB pixels directly to device

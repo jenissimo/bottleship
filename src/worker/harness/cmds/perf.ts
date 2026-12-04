@@ -17,12 +17,22 @@
 import type { HarnessService } from "../service";
 import { frameProfiler, type BadFrameCapture, type FrameSample } from "../../core/frame-profiler";
 import { profiler } from "../../core/profiler";
-import { readbackCounters } from "../../modules/ddraw/surface-sync";
+import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
+import type { DDrawContext } from "../../modules/ddraw/context";
+import { ddrawTransferSamples, startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
+import { DDrawWorkerCapture, ddrawWorkerCaptures } from "../../modules/ddraw/worker-capture";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
+import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
+import { legacyReadbackCounters, textureReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import { d3d9LockCounters, d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import { prefetchCounters } from "../../modules/ddraw/surface-readback-prefetch";
 import { drawCostProfiler } from "../../backends/webgpu/ddraw/draw-cost-profiler";
+import { ffpMultiBindGroupStats } from "../../backends/webgpu/ddraw/bind-group-manager";
+import { ffpVertexSourceUploadStats } from "../../backends/webgpu/ddraw/compute/vertex-converter";
+import { ffpRetainedIndexStats, ffpRetainedVertexStats } from "../../backends/webgpu/ddraw/retained-geometry";
+import { ffpDirectVertexStats } from "../../backends/webgpu/ddraw/direct-vertex-input";
+import { ffpEncoderSubmitStats, type DDrawWebGPUExecutor } from "../../backends/webgpu/ddraw/ddraw-backend-executor";
 import { lockCostProfiler } from "../../modules/ddraw/lock-cost-profiler";
 import { getBufferUploadCensus, resetBufferUploadCensus } from "../../backends/webgpu/buffer-upload";
 import { cpu, sys, symbolize, proc } from "../serialize";
@@ -32,8 +42,9 @@ import { dbg, type FastmemStats } from "../../core/debug/dbg-commands";
 import { guestCodeInvalidationStats, invalidateAllGuestCode } from "../../core/memory/guest-code";
 import { getWasmGrowthStats } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
+import { preemptionManager } from "../../core/cpu/preemption-manager";
 import { compareScenes, probeScene, type SceneProbe } from "./scene";
-import type { SplitReplayStats } from "../../backends/webgpu/d3d9/split-replay";
+import type { SplitReplayStats } from "../../render/split/replay";
 
 /** Compact a category record to ms (drop zero buckets) for terse output. */
 function categoriesMs(categories: Record<string, number>): Record<string, number> {
@@ -132,6 +143,12 @@ type CounterSnapshot = {
      *  it is not. */
     wasmGrowths: number;
     hypercalls: number;
+    ffpMultiBindGroups: typeof ffpMultiBindGroupStats;
+    ffpVertexSourceUploads: typeof ffpVertexSourceUploadStats;
+    ffpRetainedVertex: typeof ffpRetainedVertexStats;
+    ffpRetainedIndex: typeof ffpRetainedIndexStats;
+    ffpDirectVertex: typeof ffpDirectVertexStats;
+    ffpRender: { drawRequests: number; indexedRequests: number; encoderSubmits: number; passes: number };
     handlers: ReturnType<typeof hypercallDataManager.getHandlerReport>;
 };
 
@@ -143,12 +160,16 @@ function snapshotCounters(render: RenderLike | undefined): CounterSnapshot {
     } | undefined;
     let fastmem: CounterSnapshot["fastmem"] = null;
     let tier2: CounterSnapshot["tier2"] = null;
+    const exports = preemptionManager.getWasmExports();
     try {
-        fastmem = projectFastmem(dbg.fastmemStats?.() ?? null);
-    } catch { /* wasm debug exports absent in this build */ }
+        if (typeof exports?.get_jit_config === "function") fastmem = projectFastmem(dbg.fastmemStats());
+    } catch { /* A backend's optional diagnostics may be unavailable during reset. */ }
     try {
-        tier2 = (dbg.tier2Stats?.() as unknown as Record<string, number> | null) ?? null;
-    } catch { /* same */ }
+        if (typeof exports?.jit_get_tier2_page_count === "function") tier2 = dbg.tier2Stats();
+    } catch { /* Same lifecycle as the fast-memory counters. */ }
+    const ddraw = proc()?.getModule("ddraw") as { context?: { executor?: DDrawWebGPUExecutor } } | undefined;
+    const executor = ddraw?.context?.executor ?? (globalThis as { __ddrawExecutor?: DDrawWebGPUExecutor }).__ddrawExecutor;
+    const ffpStats = executor?.getRenderStats();
     return {
         atMs: Math.round(performance.now()),
         presentSerial: render?.getPresentSerial?.() ?? null,
@@ -160,6 +181,17 @@ function snapshotCounters(render: RenderLike | undefined): CounterSnapshot {
         codeInvalidations: guestCodeInvalidationStats(),
         wasmGrowths: getWasmGrowthStats().growths,
         hypercalls: hypercallDataManager.getCallCount(),
+        ffpMultiBindGroups: { ...ffpMultiBindGroupStats },
+        ffpVertexSourceUploads: { ...ffpVertexSourceUploadStats },
+        ffpRetainedVertex: { ...ffpRetainedVertexStats },
+        ffpRetainedIndex: { ...ffpRetainedIndexStats },
+        ffpDirectVertex: { ...ffpDirectVertexStats },
+        ffpRender: {
+            drawRequests: ffpStats?.drawReq ?? 0,
+            indexedRequests: ffpStats?.drawIndexedReq ?? 0,
+            encoderSubmits: ffpEncoderSubmitStats.count,
+            passes: ffpStats?.passes ?? 0,
+        },
         handlers: hypercallDataManager.getHandlerReport(),
     };
 }
@@ -200,7 +232,10 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     }
     const notes: string[] = [];
     const sched = diffNumbers(base.sched, now.sched);
-    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0) {
+    const presents = now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null;
+    // A game with one runnable thread never switches; only a window that also presented
+    // nothing is frozen.
+    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0 && !presents) {
         notes.push("scheduler made 0 REAL context switches over the window while ticking — the freeze signature (a pinned callback or an empty run queue).");
     }
     // 32-bit wrapping counter: a naive subtraction reads as 0 or negative. One wrap is
@@ -209,7 +244,7 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     return {
         available: true as const,
         windowMs: now.atMs - base.atMs,
-        presents: now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null,
+        presents,
         sched,
         fastmem: {
             writesEnabled: now.fastmem?.writesEnabled ?? null,
@@ -226,6 +261,12 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
             wired: now.codeInvalidations.wired,
         },
         wasmGrowths: now.wasmGrowths - base.wasmGrowths,
+        ffpMultiBindGroups: diffNumbers(base.ffpMultiBindGroups, now.ffpMultiBindGroups),
+        ffpVertexSourceUploads: diffNumbers(base.ffpVertexSourceUploads, now.ffpVertexSourceUploads),
+        ffpRetainedVertex: diffNumbers(base.ffpRetainedVertex, now.ffpRetainedVertex),
+        ffpRetainedIndex: diffNumbers(base.ffpRetainedIndex, now.ffpRetainedIndex),
+        ffpDirectVertex: diffNumbers(base.ffpDirectVertex, now.ffpDirectVertex),
+        ffpRender: diffNumbers(base.ffpRender, now.ffpRender),
         hypercalls: {
             delta: hcDelta,
             wrapCaveat: "32-bit wrapping total; delta is computed unsigned so ONE wrap is recovered.",
@@ -1060,8 +1101,79 @@ export function registerPerfCommands(svc: HarnessService): void {
             memoHits: readbackCounters.memoHits,
             scratchHits: readbackCounters.scratchHits,
             redundant: readbackCounters.redundant,
+            // Lock decisions the GPU-write ledger would have answered the other way: must
+            // stay 0 before the ledger may decide on its own (the split front).
+            ledgerDisagreements: readbackCounters.ledgerDisagreements,
         };
         if (opts.reset) readbackCounters.reset();
+        return snapshot;
+    });
+
+    /** Cumulative readback requests in this worker. The Glide mirror never parks the guest. */
+    svc.register("legacyReadbackCensus", () => ({
+        ...legacyReadbackCounters,
+        guestPresentSerial: sys().services.render.getGuestPresentSerial(),
+    }));
+
+    svc.register("ddrawRenderWorkerStats", () => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        return context ? ddrawWorkerCaptures.get(context)?.stats() ?? null : null;
+    });
+
+    /** Exercise worker-owned DirectDraw storage without changing the guest device. */
+    svc.register("ddrawRenderPacketProbe", async () => {
+        const process = proc();
+        if (!process) throw new HarnessError("Load a guest before the DirectDraw packet probe", HarnessErrorCode.NO_PROCESS);
+        const context = (process.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context) throw new HarnessError("Guest has no DirectDraw context", HarnessErrorCode.BAD_ARGS);
+        const { probeDDrawRenderPacket } = await import("../../modules/ddraw/render-packet-probe");
+        return probeDDrawRenderPacket(context);
+    });
+
+    /** Measure DDraw's contiguous geometry spans over a guest-present window. */
+    svc.register("ddrawTransferCensus", async (args) => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
+        let present = sys().services.render.getGuestPresentSerial();
+        const action = args[0];
+        let worker: Awaited<ReturnType<DDrawWorkerCapture["finish"]>> | undefined;
+        if (action === "arm") {
+            if (ddrawWorkerCaptures.has(context)) throw new HarnessError("Stop the active worker capture first", HarnessErrorCode.BAD_ARGS);
+            const live = args[2] === "live";
+            const capture = live || args[2] === true ? await DDrawWorkerCapture.start(context, live) : undefined;
+            if (capture) {
+                ddrawWorkerCaptures.set(context, capture);
+                present = sys().services.render.getGuestPresentSerial();
+            }
+            ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true || !!capture));
+        }
+        const sample = ddrawTransferSamples.get(context);
+        if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
+        if (action === "stop") {
+            ddrawTransferSamples.delete(context);
+            const capture = ddrawWorkerCaptures.get(context);
+            ddrawWorkerCaptures.delete(context);
+            if (capture) worker = await capture.finish(args[1] === true);
+        }
+        const { startPresent, ...geometry } = sample;
+        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent, worker };
+    });
+
+    /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made
+     *  it (memo hit / GPU holds the newest pixels / guest memory is current), and how many of
+     *  each the GPU-write ledger would answer the other way. The ledger is what a render-split
+     *  front can decide from; it may replace the version authority only on a census where
+     *  every `disagree` is 0. */
+    svc.register("ddrawLedgerCensus", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const row = (decisions: number, disagree: number) => ({ decisions, disagree });
+        const snapshot = {
+            memoHit: row(ledgerCensus.memoHit, ledgerCensus.memoHitDisagree),
+            gpuLatest: row(ledgerCensus.gpuLatest, ledgerCensus.gpuLatestDisagree),
+            cpuLatest: row(ledgerCensus.cpuLatest, ledgerCensus.cpuLatestDisagree),
+            disagree: ledgerCensus.memoHitDisagree + ledgerCensus.gpuLatestDisagree + ledgerCensus.cpuLatestDisagree,
+        };
+        if (opts.reset) ledgerCensus.reset();
         return snapshot;
     });
 
@@ -1090,6 +1202,87 @@ export function registerPerfCommands(svc: HarnessService): void {
             invalidCombos: c.invalidCombos,
         };
         if (opts.reset) c.reset();
+        return snapshot;
+    });
+
+    /** d3d8Split({reset?, audit?}) — the split D3D8 call stream (`__d3d8Split`, boot-time):
+     *  the shared stream's record/replay ledger (recorded, replayed by method, divergences,
+     *  replay errors), the audited getters compared front vs twin after a flush, and the
+     *  guest-memory reads made while a twin replayed (`replayGuestReads`, 0 when the twin
+     *  draws from its arena alone). */
+    svc.register("d3d8Split", async (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean; audit?: boolean };
+        const split = await import("../../modules/d3d8/split");
+        const stream = await import("../../render/split/stream");
+        const { devices } = await import("../../modules/d3d8/shared-state");
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const { emptyReplayStats } = await import("../../render/split/replay");
+        const fronts = [...devices.values()];
+        const client = fronts.some((f) => f.role === "front" && !f.renderTwin) ? getSplitRenderClient() : null;
+        // The front's side first, then the worker's answer to everything shipped up to the flush.
+        stream.splitFlush();
+        const front = stream.splitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
+        const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
+        const audit = !opts.audit ? undefined : client
+            ? await split.d3d8SplitAuditRemote(fronts, (kind, payload) => client.request(kind, payload))
+            : split.d3d8SplitAudit(fronts);
+        const dispatcher = proc()?.dispatcher as { getWbufDeferStats?: (reset?: boolean) => Record<string, unknown> } | undefined;
+        return {
+            wanted: split.d3d8SplitWanted(),
+            stream: front && report?.replay ? { ...front, ...report.replay } : front,
+            renderWorker: client ? {
+                counters: { ...client.counters }, lastError: client.lastError, orphanFrames: client.orphanFrames,
+                screens: client.screenStats(), report,
+                gpu: { status: client.gpuLifecycle.status(), generation: client.gpuLifecycle.generation() },
+            } : null,
+            queue: dispatcher?.getWbufDeferStats?.(!!opts.reset) ?? null,
+            audit,
+            replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),
+            devices: [...devices.values()].map((front) => ({
+                front: { ...front.getFrameSnapshot(), draws: { ...front.drawOutcomes } },
+                twin: front.renderTwin ? {
+                    ...front.renderTwin.getFrameSnapshot(), draws: { ...front.renderTwin.drawOutcomes },
+                    executor: front.renderTwin.getExecutorStats(),
+                } : null,
+            })),
+        };
+    });
+
+    /** d3d8Census({reset?}) — the D3D8 boundary census (modules/d3d8/census.ts): fences by
+     *  kind with how many were served from the GPU, draws and the guest bytes they consume,
+     *  buffer/texture Lock traffic, setter and lifetime calls. Counters are cumulative; read
+     *  it twice and divide the delta by `counters.presents` for per-frame figures. `ffp` and
+     *  `readback` are the shared FFP-executor and surface-sync counters (DDraw feeds them too);
+     *  `textureReadback` is the shared readback service D3D8's readbacks go through. */
+    svc.register("d3d8Census", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const snapshot = {
+            atMs: Math.round(performance.now()),
+            counters: snapshotD3D8Census(),
+            ffp: {
+                vertexSourceUploads: { ...ffpVertexSourceUploadStats },
+                direct: { ...ffpDirectVertexStats },
+                retainedVertex: { ...ffpRetainedVertexStats },
+                retainedIndex: { ...ffpRetainedIndexStats },
+            },
+            readback: {
+                calls: readbackCounters.calls,
+                callsFromPrefetch: readbackCounters.callsFromPrefetch,
+                roundTrips: readbackCounters.roundTrips,
+                pixelsDownloaded: readbackCounters.pixelsDownloaded,
+                scratchHits: readbackCounters.scratchHits,
+                memoHits: readbackCounters.memoHits,
+                prefetchAwaitedInflight: prefetchCounters.awaitedInflight,
+            },
+            textureReadback: {
+                roundTrips: textureReadbackCounters.roundTrips,
+                bytesLanded: textureReadbackCounters.bytesLanded,
+                stagingCreated: textureReadbackCounters.stagingCreated,
+                dropped: textureReadbackCounters.dropped,
+                failed: textureReadbackCounters.failed,
+            },
+        };
+        if (opts.reset) resetD3D8Census();
         return snapshot;
     });
 
@@ -1266,6 +1459,8 @@ export function registerPerfCommands(svc: HarnessService): void {
      *
      * Flow: frameReport({reset:true, budgetMs:33.34}) -> play/tickFrames -> frameReport().
      */
+    svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
+
     svc.register("frameReport", (args) => {
         const opts = (args[0] ?? {}) as FrameWindowOptions & { reset?: boolean };
         if (opts.reset) return armFrameWindow(opts);
@@ -1391,7 +1586,7 @@ export function registerPerfCommands(svc: HarnessService): void {
         // the await, and a later read counts calls the worker's answer cannot include. The flush
         // ships what the front holds, so the answer (in stream order) covers every record counted.
         split.d3d9SplitFlush();
-        const { emptyReplayStats } = await import("../../backends/webgpu/d3d9/split-replay");
+        const { emptyReplayStats } = await import("../../render/split/replay");
         const front = split.d3d9SplitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
         const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
         const stream = front && report?.replay ? { ...front, ...report.replay } : front;
@@ -1604,6 +1799,20 @@ export function registerPerfCommands(svc: HarnessService): void {
             counted,
             crossCheck: crossCheckGuestChannels(sampled, counted),
         };
+    });
+
+    /**
+     * threadMarks() — emit a `bottleship.thread` UserTiming mark on this worker ("emulator") and
+     * on the split render worker ("split-render"), INSIDE an active trace: every worker is a
+     * "DedicatedWorker thread" in a trace, and the mark is what lets `analyze-trace.ts --thread
+     * split-render` pick one. `bun tools/harness.ts trace` calls this itself.
+     */
+    svc.register("threadMarks", async () => {
+        performance.mark("bottleship.thread", { detail: "emulator" });
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const client = getSplitRenderClient();
+        const render = client ? await client.request("markThread") === true : false;
+        return { emulator: true, splitRender: render };
     });
 
     /**

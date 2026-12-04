@@ -2,6 +2,8 @@
 import { describe, expect, test } from "bun:test";
 import { io, type Socket } from "socket.io-client";
 import { createPublicLanServer as createLanServer } from "./public-server";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 import {
     BROADCAST_NODE, decodeDatagram, encodeDatagram, PROTOCOL_VERSION, PROTO_UDP, PROTO_TCP,
     type ClientEvents, type ServerEvents, type LanReady,
@@ -10,7 +12,7 @@ import {
 type Client = Socket<ServerEvents, ClientEvents>;
 const node = (host: number) => Uint8Array.of(2, 0, 0, 1, 0, host);
 function client(url: string, host: number, room: string, transports: ("websocket" | "polling")[] = ["websocket"], clientId = crypto.randomUUID()): Client {
-    return io(url, { autoConnect: false, forceNew: true, reconnection: false, timeout: 2000,
+    return io(url, { agent: relayAgent as never, autoConnect: false, forceNew: true, reconnection: false, timeout: 2000,
         transports, tryAllTransports: true,
         auth: { version: PROTOCOL_VERSION, room, node: Array.from(node(host)), clientId } });
 }

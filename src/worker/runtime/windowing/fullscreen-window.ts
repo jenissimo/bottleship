@@ -112,10 +112,29 @@ export function deviceWindowClientExtent(hwnd: number): { width: number; height:
  * which is reported as a screen position, lands on the picture. A fullscreen device is a
  * mode set and goes through System.requestHostResize instead.
  */
+// @transient(the window the last windowed device presented into; the next present sets it again)
+let windowedDeviceWindow = 0;
+
+/** The window a windowed device presented into last, 0 when none or when a device owns the screen. */
+export function presentingDeviceWindow(): number {
+    return windowedDeviceWindow;
+}
+
+export function notePresentingDeviceWindow(hwnd: number): void {
+    windowedDeviceWindow = hwnd >>> 0;
+}
+
 export function requestWindowedDeviceHostView(hwnd: number, width: number, height: number): void {
-    const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
-    const origin = win ? getAbsoluteWindowPosition(win) : null;
+    notePresentingDeviceWindow(hwnd);
+    const origin = deviceWindowClientOrigin(hwnd);
     System.getInstance().requestHostViewAt(origin?.x ?? 0, origin?.y ?? 0, width, height);
+}
+
+/** Screen position where a windowed device's picture is shown — also where it sits in
+ *  the desktop-sized image GetFrontBuffer returns. Null for a window we never tracked. */
+export function deviceWindowClientOrigin(hwnd: number): { x: number; y: number } | null {
+    const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
+    return win ? getAbsoluteWindowPosition(win) : null;
 }
 
 /**

@@ -12,7 +12,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { TimeService } from '../../runtime/time';
 import { TimerKind } from '../../core/scheduler/types';
-import { setTimerHandler } from '../../core/scheduler/timer-wheel';
+import { replaceTimerHandler } from '../../core/scheduler/timer-wheel';
 import { savestateParticipants, savestatesEnabled, stateKeys, pickDefined, type FieldPolicy } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
@@ -132,6 +132,13 @@ export function invokeGuestWndProcSync(
         skipStackCheck: true,
         preserveCallbackReturnAddress: reusedFrame,
     };
+}
+
+function finishSubclassedControlPaint(hwnd: number, mem: Uint8Array): void {
+    const control = windows.get(hwnd);
+    if (!control || control.guestValidatedPaint || !hasPendingUpdate(hwnd)) return;
+    clearWindowUpdate(hwnd);
+    handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
 }
 
 type CallbackManager = NonNullable<NonNullable<System['process']>['dispatcher']>['callbackManager'];
@@ -516,7 +523,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         );
     }
 
-    setTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
+    // The timer registry belongs to these exports. Rebuilding USER32 must replace
+    // the old closure so a due timer can find the state that scheduled it.
+    replaceTimerHandler(TimerKind.USER32_TIMER, (hWnd, timerId, wheelId) => {
         const system = System.getInstance();
         const state = timers.get(timerKey(hWnd, timerId));
         if (system.isExiting || !state || state.wheelTimerId !== wheelId) return;
@@ -696,12 +705,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         }
     }
 
-    /** Check whether WM_QUIT (0x0012) passes the message filter range. */
-    function isQuitInFilterRange(wMsgFilterMin: number, wMsgFilterMax: number): boolean {
-        if (wMsgFilterMin === 0 && wMsgFilterMax === 0) return true; // No filter
-        return WM_QUIT >= wMsgFilterMin && WM_QUIT <= wMsgFilterMax;
-    }
-
+    // WM_QUIT (0x0012) is retrieved regardless of wMsgFilterMin/wMsgFilterMax — GetMessageW and
+    // PeekMessageW document that the quit bypasses the message filter range — so the fallback
+    // synthesis below never consults the range.
     /** WH_KEYBOARD fires only for raw key up/down retrieval, not char messages. */
     function isKeyboardHookMessage(message: number): boolean {
         return message === 0x0100 || message === 0x0101 || message === 0x0104 || message === 0x0105;
@@ -1022,9 +1028,10 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             return { value: retVal, stackCleanup: 16 };
         }
 
-        // Queue empty — synthesize WM_QUIT if the per-thread flag is set
-        if (isQuitInFilterRange(wMsgFilterMin, wMsgFilterMax)) {
-            const quitState = system.scheduler.getQuitState(currentThreadId);
+        // Queue empty — synthesize WM_QUIT if the per-thread flag is set (the quit is
+        // retrieved regardless of the filter range).
+        {
+            const quitState = system.scheduler.getQuitState?.(currentThreadId);
             if (quitState && quitState.posted) {
                 system.scheduler.clearQuitFlag(currentThreadId);
                 Logger.log(LogCategory.USER32, `GetMessageW(sync): synthesizing WM_QUIT exitCode=${quitState.exitCode} for thread=${currentThreadId}`);
@@ -1054,8 +1061,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
                 // WM_NULL from timeout — check quit flag, otherwise keep waiting
                 if (waitMsg.message === WM_NULL && waitMsg.hwnd === 0) {
-                    if (isQuitInFilterRange(wMsgFilterMin, wMsgFilterMax)) {
-                        const quitState = system.scheduler.getQuitState(currentThreadId);
+                    {
+                        const quitState = system.scheduler.getQuitState?.(currentThreadId);
                         if (quitState && quitState.posted) {
                             system.scheduler.clearQuitFlag(currentThreadId);
                             // Note: Get fresh memory reference after async operation!
@@ -1343,9 +1350,10 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             if (paintTraceEnabled && system.windowManager.hasMessages(WM_PAINT, WM_PAINT, callerThreadId)) {
                 logPaintPendingBlocked('PeekMessageW', wMsgFilterMin, wMsgFilterMax, (wRemoveMsg & 1) !== 0);
             }
-            // Queue empty — synthesize WM_QUIT if per-thread flag is set
-            if (isQuitInFilterRange(wMsgFilterMin, wMsgFilterMax)) {
-                const quitState = system.scheduler.getQuitState(callerThreadId);
+            // Queue empty — synthesize WM_QUIT if per-thread flag is set (the quit is
+            // retrieved regardless of the filter range).
+            {
+                const quitState = system.scheduler.getQuitState?.(callerThreadId);
                 if (quitState && quitState.posted) {
                     if ((wRemoveMsg & 1) !== 0) {
                         system.scheduler.clearQuitFlag(callerThreadId);
@@ -1683,11 +1691,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         // Finalize a deferred-destroy window only after its wndProc has
                         // processed WM_NCDESTROY (MFC OnNcDestroy → detach).
                         if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
-                        if (subclassedPaint && hasPendingUpdate(hwnd)) {
-                            const control = windows.get(hwnd);
-                            clearWindowUpdate(hwnd);
-                            if (control) handleSystemControlMessage(control, WM_PAINT, 0, 0, mem);
-                        }
+                        if (subclassedPaint) finishSubclassedControlPaint(hwnd, mem);
                         return wndRet >>> 0;
                     },
                 );
@@ -1918,7 +1922,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     return buttonCheckStates.get(hWnd) ?? 0;
                 default: {
                     // Listbox/Combobox/Static messages: route through handleSystemControlMessage
-                    if ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174) || (msg >= 0x0180 && msg <= 0x01A0)) {
+                    if ((!allowGuestDispatch || !targetWindow.wndProcSubclassed)
+                        && ((msg >= 0x0140 && msg <= 0x0160) || (msg >= 0x0170 && msg <= 0x0174)
+                            || (msg >= 0x0180 && msg <= 0x01A0))) {
                         return handleSystemControlMessage(targetWindow, msg, wParam, lParam, mem);
                     }
                     break;
@@ -2182,9 +2188,11 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
             if (paintTraceEnabled && system.windowManager.hasMessages(WM_PAINT, WM_PAINT, callerThreadId)) {
                 logPaintPendingBlocked('PeekMessageW(fastpath)', wMsgFilterMin, wMsgFilterMax, (wRemoveMsg & 1) !== 0);
             }
-            // Queue empty — check per-thread quit flag before returning FALSE
-            if (wMsgFilterMin === 0 && wMsgFilterMax === 0 || (WM_QUIT >= wMsgFilterMin && WM_QUIT <= wMsgFilterMax)) {
-                const quitState = system.scheduler.getQuitState(callerThreadId);
+            // Queue empty — check per-thread quit flag before returning FALSE.
+            // Like the slow path, the quit is retrieved regardless of the filter
+            // range (no range check here — see the PeekMessageW slow handler).
+            {
+                const quitState = system.scheduler.getQuitState?.(callerThreadId);
                 if (quitState && quitState.posted) {
                     if ((wRemoveMsg & 1) !== 0) {
                         system.scheduler.clearQuitFlag(callerThreadId);
@@ -2269,9 +2277,10 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         }
         const msg = system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, callerThreadId);
         if (!msg) {
-            // Queue empty — check per-thread quit flag before falling to async
-            if (wMsgFilterMin === 0 && wMsgFilterMax === 0 || (WM_QUIT >= wMsgFilterMin && WM_QUIT <= wMsgFilterMax)) {
-                const quitState = system.scheduler.getQuitState(callerThreadId);
+            // Queue empty — check per-thread quit flag before falling to async.
+            // Like the slow path, the quit is retrieved regardless of the filter range.
+            {
+                const quitState = system.scheduler.getQuitState?.(callerThreadId);
                 if (quitState && quitState.posted) {
                     system.scheduler.clearQuitFlag(callerThreadId);
                     if (lpMsg && lpMsg + 28 <= mem8.length) {

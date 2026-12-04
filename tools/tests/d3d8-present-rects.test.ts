@@ -8,6 +8,7 @@
  */
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
+import { GpuWriteLedger } from '../../src/worker/core/gpu/gpu-write-ledger';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { createDeviceExports } from '../../src/worker/modules/d3d8/device';
@@ -104,11 +105,12 @@ async function presentWith(regions: Array<PresentRegion | undefined>) {
     };
     const blits: Array<{ src: unknown; dst: unknown; to: string }> = [];
     const adapter = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
+        gpuWrites: new GpuWriteLedger(),
         drawDiagCount: 0, presentInterval: 0, presentCount: 20,
         renderTarget: back, frameSnapshot: {}, prevPresentTime: 0,
         presentComposite: null, presentPlan: createPresentPlan(),
         presentCompositeDst: { left: 0, top: 0, right: 0, bottom: 0 },
-        flushProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
+        submitProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
         renderer: {
             syncSurfaceFromMemory: () => {},
             flush: () => events.push('flush'),

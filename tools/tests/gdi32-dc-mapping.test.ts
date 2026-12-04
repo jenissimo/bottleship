@@ -8,8 +8,10 @@
  * therefore uses a mapping that is NOT the identity.
  */
 import { describe, expect, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
+import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
 import {
-    applyMapMode, defaultDcMapping, dpToLp, lpToDp,
+    applyMapMode, captureDcRegionState, defaultDcMapping, dpToLp, lpToDp, restoreDcRegionState,
 } from "../../src/worker/modules/gdi32/painting-dc-state";
 
 const MM_TEXT = 1;
@@ -76,6 +78,32 @@ describe("DC coordinate mapping", () => {
         expect(m).toEqual(before);
         expect(applyMapMode(m, MM_TEXT, res)).toBe(true);
         expect(m.wndExtX).toBe(1);
+    });
+
+    test("StretchBlt maps both DCs before copying an OLE picture", () => {
+        const originalState = captureDcRegionState();
+        const gdi = System.getInstance().gdiContext;
+        const originalBlt = gdi.stretchBlt;
+        const calls: number[][] = [];
+        gdi.stretchBlt = (...args) => { calls.push(args); return true; };
+        try {
+            const api = createPaintingExports();
+            const mem = new Uint8Array(0);
+            const src = 0x20002;
+            const dest = 0x20003;
+            api.SetMapMode({} as never, mem, [src, MM_ANISOTROPIC]);
+            api.SetWindowExtEx({} as never, mem, [src, 13229, 9922, 0]);
+            api.SetViewportExtEx({} as never, mem, [src, 500, -375, 0]);
+            api.SetViewportOrgEx({} as never, mem, [src, 0, 375, 0]);
+            api.SetViewportOrgEx({} as never, mem, [dest, 20, 5, 0]);
+            expect(api.StretchBlt({} as never, mem, [
+                dest, 0, 0, 500, 375, src, 0, 9921, 13229, -9922, 0x00cc0020,
+            ])).toBe(1);
+            expect(calls).toEqual([[dest, 20, 5, 500, 375, src, 0, 0, 500, 375, 0x00cc0020]]);
+        } finally {
+            gdi.stretchBlt = originalBlt;
+            restoreDcRegionState(originalState);
+        }
     });
 
     test("a zero extent has no inverse — DPtoLP must fail, not divide by zero", () => {

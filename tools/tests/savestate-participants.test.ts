@@ -47,9 +47,13 @@ import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
 import { registerDDrawParticipant } from "../../src/worker/modules/ddraw/savestate";
 import { WinMM } from "../../src/worker/modules/winmm";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
+import { D3D9 } from "../../src/worker/modules/d3d9";
+import { Imm32 } from "../../src/worker/modules/imm32";
+import { XInput1_3 } from "../../src/worker/modules/xinput1_3";
 import { DSound } from "../../src/worker/modules/dsound/dsound";
 import { DInput } from "../../src/worker/modules/dinput/dinput";
 import { DMusic } from "../../src/worker/modules/dmusic";
+import { ImageHlp } from "../../src/worker/modules/imagehlp";
 import { clearTimerHandler } from "../../src/worker/core/scheduler/timer-wheel";
 import { exports as vistaRuntimeExports } from "../../src/worker/modules/kernel32/vista-runtime";
 import { exports as processExports } from "../../src/worker/modules/kernel32/process/process";
@@ -265,6 +269,7 @@ function registerAllParticipants(): void {
 }
 
 describe("participant ids", () => {
+    // Reads every source file under src/worker: well under a second alone, I/O-bound under load.
     test("every listed id is registered somewhere, and everything registered is listed", () => {
         registerAllParticipants();
         const listed = new Set<string>(PARTICIPANT_IDS);
@@ -282,7 +287,7 @@ describe("participant ids", () => {
             for (const m of src.matchAll(/savestateParticipants\.add\(\{\s*id: '([^']+)'/g)) registered.add(m[1]!);
         }
         expect([...registered].sort()).toEqual([...listed].sort());
-    });
+    }, 30_000);
 });
 
 describe("kernel32 refusals", () => {
@@ -332,7 +337,7 @@ describe("participant schemas", () => {
     test("each participant reports its version and a hash of its field policy", () => {
         registerCoreParticipants();
         const schemas = savestateParticipants.schemas();
-        expect(schemas.scheduler!.version).toBe(4);
+        expect(schemas.scheduler!.version).toBe(6);
         expect(schemas.scheduler!.schemaHash).toMatch(/^[0-9a-f]{16}$/);
         expect(schemas.scheduler!.schemaHash).not.toBe(schemas.cpu!.schemaHash);
         expect(schemaHash({ a: "save", b: "host" })).toBe(schemaHash({ b: "host", a: "save" }));
@@ -340,10 +345,35 @@ describe("participant schemas", () => {
     });
 });
 
+test("imagehlp restores image mappings and clears them for an empty state", async () => {
+    const module = new ImageHlp();
+    const undo = module.registerSavestate();
+    try {
+        const participant = savestateParticipants.all().find(p => p.id === 'imagehlp')!;
+        const capture = () => participant.capture(newCaptureRun());
+        const context = { object: () => undefined, blob: () => { throw new Error("unexpected blob"); } };
+        expect(savestateParticipants.coveredModules().has('imagehlp')).toBe(true);
+        expect(capture()).toBeNull();
+        const mappings = [[0x4000, 1024], [0x8000, 2048]];
+        await participant.restore(mappings, context);
+        const saved = capture();
+        expect(saved).toEqual(mappings);
+        module.reset();
+        expect(capture()).toBeNull();
+        await participant.restore(saved, context);
+        expect(capture()).toEqual(mappings);
+        await participant.restore(null, context);
+        expect(capture()).toBeNull();
+    } finally {
+        undo();
+    }
+});
+
 describe("schema pin and mutation", () => {
     test("participant versions and schema hashes are pinned; a change here needs a version bump", () => {
         registerAllParticipants();
-        const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32()].map(m => m.registerSavestate());
+        const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32(), new D3D9(), new Imm32(), new XInput1_3()]
+            .map(m => m.registerSavestate());
         const schemas = savestateParticipants.schemas();
         for (const u of undo) u();
         expect(schemas).toEqual({
@@ -354,9 +384,12 @@ describe("schema pin and mutation", () => {
             "memory-manager": { version: 1, schemaHash: "4a5dbc8ebbd40e94" },
             "kernel32-memory": { version: 2, schemaHash: "4e2a2400e2517640" },
             "thunk-generator": { version: 1, schemaHash: "2673e673145253a5" },
-            "resources": { version: 1, schemaHash: "de537d8b445269ef" },
+            "resources": { version: 2, schemaHash: "1796a780e89b3c64" },
+            "imm32": { version: 1, schemaHash: "5fd012243a1898bc" },
+            "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
+            "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 4, schemaHash: "fdd4fb1af912be88" },
+            "scheduler": { version: 6, schemaHash: "b9dd925ec6c3f638" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
             "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
@@ -366,13 +399,14 @@ describe("schema pin and mutation", () => {
             "user32": { version: 3, schemaHash: "27613b887125a206" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
             "user32-input": { version: 5, schemaHash: "f6f9a5ba9190e0b0" },
-            "user32-system": { version: 1, schemaHash: "b93e806912786ec3" },
+            "user32-system": { version: 2, schemaHash: "fadba1b947547be7" },
             "user32-accelerators": { version: 1, schemaHash: "4ab3bf298a09550d" },
             "gdi32": { version: 2, schemaHash: "ac40fa0b81963b47" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
-            "ddraw": { version: 1, schemaHash: "844462508bc4ae1e" },
-            "opengl32": { version: 3, schemaHash: "60414f0006c57b78" },
-            "dsound": { version: 3, schemaHash: "d59d33450645191b" },
+            "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
+            "opengl32": { version: 4, schemaHash: "d6f14fb250731270" },
+            "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
+            "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
             "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },

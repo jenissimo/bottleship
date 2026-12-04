@@ -9,6 +9,7 @@ import { ThunkMemoryManager } from './thunking/thunk-memory-manager';
 import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
+import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
 import { Logger, LogCategory } from './logger';
 import { GUEST_COMPUTER_NAME } from './guest-identity';
 import {
@@ -1001,13 +1002,14 @@ export class MemoryManager {
 
         // Guest allocations grow UP and must never enter the slab-arena region (which
         // grows DOWN from limit). Once a slab arena exists (slabTop < limit), the guest
-        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks
-        // (and vice-versa). Expanding the bucket can't help (the slab sits at the top),
-        // so this is a genuine OOM at the slab boundary rather than a silent corruption.
+        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks.
+        // Expansion cannot help here, but earlier allocations may have left usable holes.
         const guestCeiling = bucket.slabTop ?? bucket.limit;
         if (bucket.slabTop !== undefined && bucket.slabTop < bucket.limit &&
             alignedStart + size > guestCeiling) {
-            return 0;
+            const kind = bucketKind ?? this.getBucketKindByState(bucket);
+            return this.carveFromFreeList(kind, size, alignment, Infinity)
+                || this.allocateLargeFromReleased(kind, size, alignment);
         }
         if (alignedStart + size > bucket.limit) {
             const bucketKind = this.getBucketKindByState(bucket);
@@ -1333,6 +1335,15 @@ export class Process {
         Logger.log(LogCategory.SYSTEM, "Process reset");
     }
 
+    /** Refresh the OS default after a bundle selects the platform, before guest startup. */
+    applyOsEnvironment(): void {
+        if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
+            this.environment.set("OS", "Windows_NT");
+        } else {
+            this.environment.delete("OS");
+        }
+    }
+
     /**
      * The environment block a fresh NT process inherits. The PROCESSOR_* set is not decoration:
      * build tools, script hosts and a fair number of engine launchers read %PROCESSOR_IDENTIFIER%
@@ -1344,6 +1355,7 @@ export class Process {
         this.environment.set("PATH", "C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS;C:\\");
         this.environment.set("SYSTEMROOT", "C:\\WINDOWS");
         this.environment.set("WINDIR", "C:\\WINDOWS");
+        this.applyOsEnvironment();
         this.environment.set("TEMP", "C:\\TEMP");
         this.environment.set("TMP", "C:\\TEMP");
         this.environment.set("USERNAME", "BottleShip");

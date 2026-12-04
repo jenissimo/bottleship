@@ -4,7 +4,7 @@ import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
 import {createTextureUnit, type OpenGLContext} from '../../src/worker/modules/opengl32/context';
 import {
-    GL_TEXTURE_2D, GL_RGBA, GL_RGB, GL_BGRA, GL_UNSIGNED_BYTE,
+    GL_TEXTURE_2D, GL_RGBA, GL_RGB, GL_BGRA, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_UNSIGNED_BYTE,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
     GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS,
 } from '../../src/worker/modules/opengl32/constants';
@@ -30,6 +30,40 @@ function fixture() {
         call('glGetTexImage', GL_TEXTURE_2D, level, format, type, dst);
     return {ctx, mem, call, upload, read};
 }
+
+test('glReadPixels flushes queued commands before sampling the colour buffer', async () => {
+    const {ctx, mem, call} = fixture();
+    const order: string[] = [];
+    ctx.presenter = { flushForReadback: () => { order.push('flush'); } };
+    ctx.executor = {
+        readPixels: async () => {
+            order.push('read');
+            return Uint8Array.of(10, 20, 30, 255);
+        },
+    } as unknown as OpenGLContext['executor'];
+    await call('glReadPixels', 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x2000);
+    expect(order).toEqual(['flush', 'read']);
+    expect([...mem.subarray(0x2000, 0x2004)]).toEqual([10, 20, 30, 255]);
+});
+
+test('glReadPixels packs individual color channels without touching skipped bytes or row padding', async () => {
+    const {ctx, mem, call} = fixture();
+    ctx.executor = {
+        readPixels: async () => Uint8Array.of(10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160),
+    } as unknown as OpenGLContext['executor'];
+    call('glPixelStorei', GL_PACK_ROW_LENGTH, 5);
+    call('glPixelStorei', GL_PACK_SKIP_ROWS, 1);
+    call('glPixelStorei', GL_PACK_SKIP_PIXELS, 1);
+    const dst = 0x2000;
+    for (const [channel, format] of [GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA].entries()) {
+        mem.fill(0xa5, dst, dst + 24);
+        await call('glReadPixels', 0, 0, 2, 2, format, GL_UNSIGNED_BYTE, dst);
+        const expected = new Uint8Array(24).fill(0xa5);
+        expected.set([10 + channel * 10, 50 + channel * 10], 9);
+        expected.set([90 + channel * 10, 130 + channel * 10], 17);
+        expect(mem.subarray(dst, dst + 24)).toEqual(expected);
+    }
+});
 
 test('atlas read-modify-upload preserves every unmodified texel and reads active/default binding', () => {
     const {ctx, mem, call, upload, read} = fixture();

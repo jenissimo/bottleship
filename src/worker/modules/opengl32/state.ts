@@ -4,6 +4,7 @@
  */
 
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
     OpenGLContext, GLDrawCommandType, GLTexGenState, mat4Multiply, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
@@ -21,7 +22,7 @@ import {
     DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR,
 } from "./context";
 import {
-    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_VALUE,
     GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_TEXTURE_2D,
@@ -48,7 +49,6 @@ import {
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE,
     GL_RENDER, GL_SELECT, GL_FEEDBACK, GL_INVALID_OPERATION,
-    GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW, NAME_STACK_MAX_DEPTH,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
@@ -61,6 +61,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { convertPixelsToRGBA8 } from "./texture";
+import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
@@ -433,13 +434,9 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = true;
             }
-            // We publish GL_MAX_CLIP_PLANES = 6 because GL 1.3 forbids anything less,
-            // but nothing clips. The error is toward drawing MORE (a mirror/water pass
-            // shows geometry it should have cut), which is visible but not corrupting —
-            // still, say so the first time one is actually turned on rather than let the
-            // gap stay silent.
+            // Selection implements user planes; the GPU render path still does not.
             if (cap >= GL_CLIP_PLANE0 && cap <= GL_CLIP_PLANE5) {
-                stubWarn(`glEnable(GL_CLIP_PLANE${cap - GL_CLIP_PLANE0}): user clip planes are not applied`);
+                stubWarn(`glEnable(GL_CLIP_PLANE${cap - GL_CLIP_PLANE0}): user clip planes are not applied in GL_RENDER`);
             }
             return 0;
         },
@@ -507,6 +504,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Clear
         glClear: (_c, _m, args) => {
+            // Selection/feedback passes must not modify the framebuffer. Picking
+            // code may clear after the visible scene; emitting that clear here
+            // would erase it even though its non-rendering draws are suppressed.
+            if (ctx.renderMode !== GL_RENDER) return 0;
             // GL clears only the SCISSOR BOX when GL_SCISSOR_TEST is on; WebGPU's loadOp
             // clears the whole attachment. A mid-frame panel clear then wipes everything
             // drawn before it — Serious Sam's NETRICSA briefing came out as one flat green
@@ -806,65 +807,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glAccum: () => stubWarn("glAccum"),
         glClearAccum: () => stubWarn("glClearAccum"),
 
-        // ---- Render mode / selection ----
-        //
-        // The return value is the number of records the mode being LEFT produced, and a
-        // picking caller walks exactly that many records out of its own buffer. Answering
-        // with the GL_RENDER enum (7680) told every caller "7680 hits" over a buffer
-        // nothing had written — it then parses uninitialized memory as hit records and
-        // either picks a wrong object or walks off the end of its array.
-        //
-        // We record no hits, so selection fails CLOSED (0 hits = nothing under the
-        // cursor) instead of failing wild.
-        glRenderMode: (_c, _m, args) => {
-            const mode = args[0] >>> 0;
-            const previous = ctx.renderMode;
-            if (mode !== GL_RENDER && mode !== GL_SELECT && mode !== GL_FEEDBACK) {
-                ctx.error = GL_INVALID_ENUM;
-                return 0;
-            }
-            ctx.renderMode = mode;
-            if (previous === GL_SELECT) {
-                stubWarn("glRenderMode: leaving GL_SELECT with 0 hits (selection not implemented)");
-                return 0;
-            }
-            if (previous === GL_FEEDBACK) {
-                stubWarn("glRenderMode: leaving GL_FEEDBACK with 0 values (feedback not implemented)");
-                return 0;
-            }
-            return 0;
-        },
-
-        // Remembered so the buffers can be filled if selection is ever implemented, and
-        // so nothing else pretends they were consumed.
-        glSelectBuffer: (_c, _m, args) => {
-            ctx.selectBufferSize = args[0] | 0;
-            ctx.selectBufferPtr = args[1] >>> 0;
-            return 0;
-        },
+        ...createSelectionExports(ctx),
         glFeedbackBuffer: (_c, _m, args) => {
             ctx.feedbackBufferSize = args[0] | 0;
             ctx.feedbackBufferType = args[1] >>> 0;
             ctx.feedbackBufferPtr = args[2] >>> 0;
-            return 0;
-        },
-
-        // The name stack is real state independent of whether hits are recorded, and
-        // GL_MAX_NAME_STACK_DEPTH is published from the same constant.
-        glInitNames: () => { ctx.nameStackTop = -1; return 0; },
-        glPushName: (_c, _m, args) => {
-            if (ctx.nameStackTop + 1 >= NAME_STACK_MAX_DEPTH) { ctx.error = GL_STACK_OVERFLOW; return 0; }
-            ctx.nameStack[++ctx.nameStackTop] = args[0] | 0;
-            return 0;
-        },
-        glPopName: () => {
-            if (ctx.nameStackTop < 0) { ctx.error = GL_STACK_UNDERFLOW; return 0; }
-            ctx.nameStackTop--;
-            return 0;
-        },
-        glLoadName: (_c, _m, args) => {
-            if (ctx.nameStackTop < 0) { ctx.error = GL_INVALID_OPERATION; return 0; }
-            ctx.nameStack[ctx.nameStackTop] = args[0] | 0;
             return 0;
         },
 
@@ -874,15 +821,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glPushClientAttrib: () => stubWarn("glPushClientAttrib"),
         glPopClientAttrib: () => stubWarn("glPopClientAttrib"),
 
-        // Clip planes: the plane equations are real state even though nothing clips yet,
-        // so a caller that reads one back gets what it set instead of its own stack.
+        // Clip planes are captured in eye coordinates at definition time.
         glClipPlane: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
             const index = (args[0] >>> 0) - GL_CLIP_PLANE0;
             const ptr = args[1] >>> 0;
             if (index < 0 || index >= 6) { ctx.error = GL_INVALID_ENUM; return 0; }
             if (!ptr) return 0;
             const view = new DataView(getMem().buffer, getMem().byteOffset);
-            for (let i = 0; i < 4; i++) ctx.clipPlanes[index * 4 + i] = view.getFloat64(ptr + i * 8, true);
+            setClipPlane(ctx, index, view, ptr);
             return 0;
         },
         glGetClipPlane: (_c, _m, args) => {
@@ -899,6 +846,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glCopyPixels: () => stubWarn("glCopyPixels"),
 
         glDrawPixels: (_c: any, _m: any, args: number[]) => {
+            if (ctx.renderMode !== GL_RENDER) return 0;
             const width = args[0] | 0;
             const height = args[1] | 0;
             const format = args[2] >>> 0;
@@ -1077,46 +1025,66 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const dst = args[6] >>> 0;
             if (!dst || width <= 0 || height <= 0) return 0;
 
-            const components = format === GL_RGB || format === GL_BGR ? 3
+            // GL_RED, GL_GREEN, GL_BLUE and GL_ALPHA are consecutive in RGBA order.
+            const channel = format >= GL_RED && format <= GL_ALPHA ? format - GL_RED : -1;
+            const components = channel >= 0 ? 1 : format === GL_RGB || format === GL_BGR ? 3
                 : format === GL_RGBA || format === GL_BGRA ? 4 : 0;
-            const alignment = ctx.packAlignment > 0 ? ctx.packAlignment : 1;
-            const rowBytes = width * components;
-            const stride = components > 0 ? (rowBytes + alignment - 1) & ~(alignment - 1) : 0;
 
             if (components === 0 || type !== GL_UNSIGNED_BYTE) {
                 stubWarn(`glReadPixels format=0x${format.toString(16)} type=0x${type.toString(16)} unsupported`);
                 return 0;
             }
-            // Validate the WHOLE extent once, at the boundary, before any write.
-            if (!isValidAddress(ctx.process.getCurrentMemory(), dst, stride * height, "rw")) {
+            const alignment = ctx.packAlignment || 4;
+            const rowBytes = width * components;
+            const stride = Math.ceil((ctx.packRowLength || width) * components / alignment) * alignment;
+            const start = (ctx.packSkipRows || 0) * stride + (ctx.packSkipPixels || 0) * components;
+            const extent = start + (height - 1) * stride + rowBytes;
+            const mem = ctx.process.getCurrentMemory();
+            if (!Number.isSafeInteger(extent) || dst + extent > mem.length || !isValidAddress(mem, dst, extent, "rw")) {
                 ctx.error = GL_INVALID_OPERATION;
                 return 0;
             }
 
-            const executor = ctx.executor;
-            const zeroFill = (): number => {
-                Mem.writeBytes(dst, new Uint8Array(stride * height));
-                return 0;
-            };
-            if (!executor) { stubWarn("glReadPixels with no GL executor"); return zeroFill(); }
-
-            return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
-                if (!rgba) { stubWarn("glReadPixels: nothing rendered yet"); return zeroFill(); }
+            const writePixels = (rgba: Uint8Array | null): number => {
+                const contiguous = stride === rowBytes;
+                if (contiguous && format === GL_RGBA && rgba) {
+                    Mem.writeBytes(dst + start, rgba);
+                    return 0;
+                }
                 const swapRb = format === GL_BGR || format === GL_BGRA;
-                const out = new Uint8Array(stride * height);
+                const packed = new Uint8Array(contiguous ? rowBytes * height : rowBytes);
                 for (let row = 0; row < height; row++) {
                     const src = row * width * 4;
-                    const d = row * stride;
-                    for (let px = 0; px < width; px++) {
-                        const s = src + px * 4, o = d + px * components;
-                        out[o] = rgba[s + (swapRb ? 2 : 0)];
-                        out[o + 1] = rgba[s + 1];
-                        out[o + 2] = rgba[s + (swapRb ? 0 : 2)];
-                        if (components === 4) out[o + 3] = rgba[s + 3];
+                    const dest = dst + start + row * stride;
+                    if (rgba && format === GL_RGBA) {
+                        Mem.writeBytes(dest, rgba.subarray(src, src + rowBytes));
+                        continue;
                     }
+                    const rowOffset = contiguous ? row * rowBytes : 0;
+                    if (rgba) for (let px = 0; px < width; px++) {
+                        const s = src + px * 4, o = rowOffset + px * components;
+                        if (channel >= 0) {
+                            packed[o] = rgba[s + channel];
+                        } else {
+                            packed[o] = rgba[s + (swapRb ? 2 : 0)];
+                            packed[o + 1] = rgba[s + 1];
+                            packed[o + 2] = rgba[s + (swapRb ? 0 : 2)];
+                            if (components === 4) packed[o + 3] = rgba[s + 3];
+                        }
+                    }
+                    if (!contiguous) Mem.writeBytes(dest, packed);
                 }
-                Mem.writeBytes(dst, out);
+                if (contiguous) Mem.writeBytes(dst + start, packed);
                 return 0;
+            };
+            const executor = ctx.executor;
+            if (!executor) { stubWarn("glReadPixels with no GL executor"); return writePixels(null); }
+            ctx.presenter?.flushForReadback();
+            legacyReadbackCounters.openglReadPixels++;
+
+            return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
+                if (!rgba) stubWarn("glReadPixels: nothing rendered yet");
+                return writePixels(rgba);
             });
         },
         glBitmap: () => stubWarn("glBitmap"),
@@ -1177,7 +1145,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14] * w;
                 const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15] * w;
 
-                if (cw === 0) { ctx.rasterPosValid = false; return; }
+                if (cw <= 0) { ctx.rasterPosValid = false; return; }
                 const invW = 1 / cw;
                 const ndcX = cx * invW;
                 const ndcY = cy * invW;
@@ -1189,11 +1157,19 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     return;
                 }
 
+                if (!insideUserClipPlanes(ctx,
+                    mv[0]*x + mv[4]*y + mv[8]*z + mv[12]*w,
+                    mv[1]*x + mv[5]*y + mv[9]*z + mv[13]*w,
+                    mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w,
+                    mv[3]*x + mv[7]*y + mv[11]*z + mv[15]*w)) {
+                    ctx.rasterPosValid = false; return;
+                }
                 ctx.rasterPosX = ctx.viewportX + (ndcX + 1) * 0.5 * ctx.viewportW;
                 ctx.rasterPosY = ctx.viewportY + (ndcY + 1) * 0.5 * ctx.viewportH;
                 ctx.rasterPosZ = ctx.depthRangeNear + (ndcZ + 1) * 0.5 * (ctx.depthRangeFar - ctx.depthRangeNear);
                 ctx.rasterPosW = cw;
                 ctx.rasterPosValid = true;
+                if (ctx.renderMode === GL_SELECT) selectionDepth(ctx, ctx.rasterPosZ);
             }
 
             const readF32 = (ptr: number, n: number): number[] => {

@@ -10,6 +10,8 @@ import { describe, expect, test, beforeEach } from "bun:test";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 
+import { installFakeOpfs } from "./fixtures/fake-opfs";
+
 function romFile(name: string, size: number): [string, ZipEntry] {
     return [
         name,
@@ -33,6 +35,25 @@ describe("VFS ROM underlay sizing", () => {
 
     test("getFileSize reports ROM size for rom-only engine.ini", () => {
         expect(vfs.getFileSize("C:\\engine.ini")).toBe(252);
+    });
+
+    test("exact stat and enumeration report the logical EOF after a partial overwrite", async () => {
+        installFakeOpfs();
+        await vfs.initOverlay("test:rom-underlay-metadata");
+        const path = "C:\\engine.ini";
+        const handle = vfs.openSync(path, 0x40000000, 3)!;
+        expect(vfs.writeSync(handle, new Uint8Array(4))).toBe(4);
+
+        expect(vfs.statEntry(path)?.size).toBe(252);
+        expect(vfs.listDirectory("C:\\").find(entry => entry.name === "engine.ini")?.size).toBe(252);
+        expect(vfs.getFileSize(path)).toBe(252);
+
+        const truncated = vfs.openSync(path, 0x40000000, 2)!;
+        expect(vfs.writeSync(truncated, new Uint8Array(4))).toBe(4);
+        expect(vfs.statEntry(path)?.size).toBe(4);
+        expect(vfs.listDirectory("C:\\").find(entry => entry.name === "engine.ini")?.size).toBe(4);
+        expect(vfs.getFileSize(path)).toBe(4);
+        await vfs.flushAll();
     });
 
     test("fileExists finds rom-only files", () => {

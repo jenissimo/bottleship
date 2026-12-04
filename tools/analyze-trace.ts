@@ -736,11 +736,21 @@ function attributeRange(profile: MergedProfile, startTsUs: number, endTsUs: numb
 
 export function extractThreadNames(events: TraceEvent[]): Map<string, string> {
   const names = new Map<string, string>();
+  const roles = new Map<string, string>();
   for (const ev of events) {
+    const key = `${ev.pid}:${ev.tid}`;
     if (ev.ph === "M" && ev.name === "thread_name" && ev.args?.name) {
-      names.set(`${ev.pid}:${ev.tid}`, ev.args.name);
+      names.set(key, ev.args.name);
+    } else if (ev.name === "bottleship.thread") {
+      // harness threadMarks: which worker this is ("emulator", "split-render") — every worker
+      // is a "DedicatedWorker thread" otherwise.
+      const a = ev.args as { data?: { detail?: unknown }; detail?: unknown } | undefined;
+      const detail = a?.data?.detail ?? a?.detail;
+      const role = typeof detail === "string" ? detail.replace(/^"|"$/g, "") : null;
+      if (role) roles.set(key, role);
     }
   }
+  for (const [key, role] of roles) names.set(key, `${names.get(key) ?? "Thread"} [${role}]`);
   return names;
 }
 

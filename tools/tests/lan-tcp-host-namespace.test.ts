@@ -3,12 +3,12 @@ import {createServer} from "node:net";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {RootNetworkNamespace,ChildProcessNetworkNamespace} from "../../src/worker/core/network-namespace";
 import {LanNetwork} from "../../src/worker/net/lan-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean|Promise<boolean>,label:string) {
-    const end=Date.now()+5000;
-    while(!await check()){if(Date.now()>end)throw Error("TCP namespace deadline: "+label);await pause(2);}
-}
+const until = waitOn(lanTraffic);
 async function bindable(port:number):Promise<boolean> {
     const server=createServer();
     return new Promise(resolve=>{
@@ -38,7 +38,7 @@ for(const transport of ["websocket","polling"] as const)test("real TCP Host leas
         socket.on("openTcpHost",(id,request)=>opens.push({id,localPort:request.localPort,generation:request.bindingGeneration}));
         sendClosed=(id,lease)=>socket.emit("tcpHostClosed",id,lease,{code:10054,message:"late stale close"});
     });
-    const port=await server.listen(),network=new LanNetwork(),root=new RootNetworkNamespace(network,16,93001);
+    const port=await server.listen(),network=new LanNetwork(),root=new RootNetworkNamespace(network,16,93001,relayAgent);
     const boot=root.createChild(93002),childNet=new LanNetwork(),child=new ChildProcessNetworkNamespace(childNet,boot.boot);
     const a={deliver(){}},b={deliver(){}};
     let rootLease:Awaited<ReturnType<LanNetwork["openTcpHost"]>>|undefined;

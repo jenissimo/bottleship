@@ -11,7 +11,12 @@ import { Mem } from "../core/memory/mem-accessor";
 import { scanCString, scanWString, findString } from './crt-string-scan';
 import { System } from "../core/system";
 import { VfsFileHandle } from "../runtime/filesystem/vfs";
-import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
+import { fpuGetST, fpuPop } from "../core/fpu-helper";
+import { CI_X87_LEAVES, x87LeafThunk } from "./crt-math";
+
+/** The `_CI*` helpers CRTDLL.DLL exports (crtdll.api.ts).
+ *  @transient(constant table) */
+const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_CIpow"]);
 
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared } from "./crt-format";
 import { scanfCore } from "./crt-scanf";
@@ -138,9 +143,9 @@ export class Crtdll implements IModule {
 
         // FPU intrinsics
         exports["_ftol"] = () => this.ftol();
-        exports["_CItan"] = () => this.CItan();
-        exports["_CIatan2"] = () => this.CIatan2();
-        exports["_CIpow"] = () => this.CIpow();
+        for (const [name, leaf, fallback] of CI_X87_LEAVES) {
+            if (CRTDLL_CI_EXPORTS.has(name)) exports[name] = x87LeafThunk("crtdll", name, leaf, fallback, () => this.process.v86);
+        }
 
         // File I/O
         exports["_open"] = (ctx, mem, args) => this.open(args[0] ?? 0, args[1] ?? 0);
@@ -771,49 +776,6 @@ export class Crtdll implements IModule {
             return (v >>> 0) | 0;                               // EAX = low 32
         } catch (e) {
             Logger.log(LogCategory.SYSTEM, `crtdll._ftol failed: ${formatUnknownError(e)}`);
-            return 0;
-        }
-    }
-
-    private CItan(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const result = Math.tan(x);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CItan failed: ${formatUnknownError(e)}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    private CIatan2(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const y = fpuGetST(this.process.v86, 1);
-            const result = Math.atan2(y, x);
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CIatan2 failed: ${formatUnknownError(e)}`);
-            try { fpuSetST0(this.process.v86, 0); } catch {}
-            return 0;
-        }
-    }
-
-    private CIpow(): number {
-        try {
-            const exponent = fpuGetST(this.process.v86, 0);  // ST(0)
-            const base = fpuGetST(this.process.v86, 1);      // ST(1)
-            const result = Math.pow(base, exponent);         // ST(1)^ST(0)
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CIpow failed: ${formatUnknownError(e)}`);
-            try { fpuSetST0(this.process.v86, 1); } catch {}
             return 0;
         }
     }

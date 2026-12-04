@@ -531,14 +531,14 @@ export const D3DFVF_XYZ = 0x0002;
 export const D3DFVF_XYZRHW = 0x0004;
 export const D3DFVF_NORMAL = 0x0010;
 
-// Position mask + variants (D3D7). Parse position type via (fvf & D3DFVF_POSITION_MASK).
+// The shared renderer also accepts XYZW, whose high bit extends the position mask.
 export const D3DFVF_POSITION_MASK = 0x400e;
 export const D3DFVF_XYZW = 0x4002;
-export const D3DFVF_XYZB1 = 0x4006;
-export const D3DFVF_XYZB2 = 0x4008;
-export const D3DFVF_XYZB3 = 0x400a;
-export const D3DFVF_XYZB4 = 0x400c;
-export const D3DFVF_XYZB5 = 0x400e;
+export const D3DFVF_XYZB1 = 0x0006;
+export const D3DFVF_XYZB2 = 0x0008;
+export const D3DFVF_XYZB3 = 0x000a;
+export const D3DFVF_XYZB4 = 0x000c;
+export const D3DFVF_XYZB5 = 0x000e;
 export const D3DFVF_LASTBETA_UBYTE4 = 0x1000;
 export const D3DFVF_LASTBETA_D3DCOLOR = 0x8000;
 

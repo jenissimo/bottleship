@@ -3,7 +3,7 @@ import { stateKeys } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
-import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
+import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, VERT_FLOATS, resetOpenGLContext,
     type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack, type GLPrebakedItem,
@@ -99,6 +99,13 @@ export const OPENGL_CONTEXT_FIELDS = {
     nameStackTop: "save",
     selectBufferPtr: "save",
     selectBufferSize: "save",
+    selectBufferSet: "save",
+    selectWriteOffset: "save",
+    selectHits: "save",
+    selectOverflow: "save",
+    selectHit: "save",
+    selectMinZ: "save",
+    selectMaxZ: "save",
     feedbackBufferPtr: "save",
     feedbackBufferSize: "save",
     feedbackBufferType: "save",
@@ -661,7 +668,7 @@ export function restoreOpenGL(
 
 export function settleRestoreDebt(ctx: OpenGLContext, debt: OpenGLRestoreDebt): void {
     if (debt.executorOwed && ctx.backend) {
-        if (!ctx.executor) ctx.executor = new OpenGLBackendExecutor(ctx.backend);
+        if (!ctx.executor) ctx.executor = createOpenGLExecutor(ctx, ctx.backend);
         debt.executorOwed = false;
     }
     if (debt.colorSeed && ctx.executor) {
@@ -673,7 +680,7 @@ export function settleRestoreDebt(ctx: OpenGLContext, debt: OpenGLRestoreDebt): 
 export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     colorReadback = null;
     colorReadbackError = null;
-    const executor = ctx?.executor as OpenGLBackendExecutor | null | undefined;
+    const executor = ctx?.executor as ReturnType<typeof createOpenGLExecutor> | null | undefined;
     if (!executor) return;
     try {
         const [width, height] = executor.getDrawableSize();

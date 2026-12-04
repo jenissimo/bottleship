@@ -25,7 +25,9 @@ import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
 import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
-import { readD3DLight8 } from './state';
+import { d3d8Census, noteD3D8BufferLock } from './census';
+import { D3DLOCK_READONLY } from './lock-flags';
+import { blankD3DLight, readD3DLight8, readD3DMaterial8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
 import {
     peekDxDepthStencilMatch,
@@ -36,6 +38,16 @@ import {
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
 const D3DLIGHT8_SIZE = 104;
+
+/** Call-time copies of a guest matrix / light: the device copies them into its own storage,
+ *  so these setters allocate nothing outside state-block recording. */
+// @transient(call-time scratch, fully rewritten before every use)
+const transformScratch = new Float32Array(16);
+const lightScratch = blankD3DLight();
+// @transient(call-time scratch, fully rewritten before every use)
+const drainTransform = new Float32Array(16);
+// @transient(view of drainTransform)
+const drainTransformBits = new Uint32Array(drainTransform.buffer);
 
 export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
     if (!dispatcher || typeof dispatcher.registerFastPath !== 'function') return;
@@ -106,8 +118,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (!device) return D3DERR_INVALIDCALL;
             const stage = view.getUint32(esp + 8, true), texPtr = view.getUint32(esp + 12, true);
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'texture', stage, texPtr: texPtr >>> 0 }); return D3D_OK; }
-            if (texPtr === 0) { device.setTexture(stage, null, 0); return D3D_OK; }
-            device.setTexture(stage, device.texSurfaces.get(texPtr) ?? null, texPtr);
+            device.setTextureByPtr(stage, texPtr);
             return D3D_OK;
         }, { trivial: true });
 
@@ -130,9 +141,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (!device) return D3DERR_INVALIDCALL;
             const state = view.getUint32(esp + 8, true), pMatrix = view.getUint32(esp + 12, true) >>> 0;
             if (!pMatrix || pMatrix + 64 > mem.length) return null; // bad ptr → slow thunk
-            const matrix = new Float32Array(16);
+            const matrix = transformScratch;
             for (let i = 0; i < 16; i++) matrix[i] = view.getFloat32(pMatrix + i * 4, true);
-            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'transform', state, matrix }); return D3D_OK; }
+            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'transform', state, matrix: new Float32Array(matrix) }); return D3D_OK; }
             device.setTransform(state, matrix);
             return D3D_OK;
         }, { trivial: true });
@@ -203,8 +214,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                 minZ: view.getFloat32(pVP + 16, true),
                 maxZ: view.getFloat32(pVP + 20, true),
             }, rt.width, rt.height);
+            d3d8Census.setViewport++;
             if (device.recordingStateBlock) { device.recordStateBlock({ op: 'viewport', vp }); return D3D_OK; }
-            device.viewport = vp;
+            device.setViewportValues(vp);
             return D3D_OK;
         }, { trivial: true });
 
@@ -228,9 +240,8 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
         });
 
     // ── per-DRAW buffer traffic ────────────────────────────────────────────────
-    // Lock/Unlock of a VB/IB is a per-draw call on every FVF title; both Unlocks are
-    // literally `return D3D_OK` thunks that were still paying the whole OUT-trap prologue.
-    // These are FastPath-only (no WBUF): Lock has an out-param the guest reads immediately.
+    // FastPath-only (no WBUF): Lock has an out-param the guest reads immediately.
+    // Finish the same write generation at Unlock on both dispatcher paths.
 
     // IDirect3DVertexBuffer8_Lock(this, Offset, Size, ppData, Flags)
     dispatcher.registerFastPath('d3d8', 'IDirect3DVertexBuffer8_Lock',
@@ -251,9 +262,13 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (vbLock === null) return null;
             if (ppData + 4 > mem.length) return null;
             view.setUint32(ppData, (vb.guestPtr + offset) >>> 0, true);
+            const flags = view.getUint32(esp + 20, true);
+            noteD3D8BufferLock(false, flags);
             // The upload path keys on this mark, so a fast path that skipped it would leave
             // the buffer's new vertices on the CPU side and draw the previous frame's.
-            device.markBufferDirty("vb", pVB, offset, vbLock, vb.size);
+            if ((flags & D3DLOCK_READONLY) === 0) {
+                device.markBufferDirty("vb", pVB, offset, vbLock, vb.size);
+            }
             return D3D_OK;
         }, { trivial: true });
 
@@ -273,16 +288,28 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             if (ibLock === null) return null;
             if (ppData + 4 > mem.length) return null;
             view.setUint32(ppData, (ib.guestPtr + offset) >>> 0, true);
-            device.markBufferDirty("ib", pIB, offset, ibLock, ib.size);
+            const flags = view.getUint32(esp + 20, true);
+            noteD3D8BufferLock(true, flags);
+            if ((flags & D3DLOCK_READONLY) === 0) {
+                device.markBufferDirty("ib", pIB, offset, ibLock, ib.size);
+            }
             return D3D_OK;
         }, { trivial: true });
 
-    // Both Unlocks are no-ops in this implementation (the guest wrote straight into the
-    // buffer's own guest memory), so the fast path IS the whole contract.
     dispatcher.registerFastPath('d3d8', 'IDirect3DVertexBuffer8_Unlock',
-        (): number | null => D3D_OK, { trivial: true });
+        (esp: number, view: DataView): number => {
+            const ptr = view.getUint32(esp + 4, true);
+            d3d8Census.vbUnlocks++;
+            resourceToDevice.get(ptr)?.unlockGeometryBuffer("vb", ptr);
+            return D3D_OK;
+        }, { trivial: true });
     dispatcher.registerFastPath('d3d8', 'IDirect3DIndexBuffer8_Unlock',
-        (): number | null => D3D_OK, { trivial: true });
+        (esp: number, view: DataView): number => {
+            const ptr = view.getUint32(esp + 4, true);
+            d3d8Census.ibUnlocks++;
+            resourceToDevice.get(ptr)?.unlockGeometryBuffer("ib", ptr);
+            return D3D_OK;
+        }, { trivial: true });
 
     // IDirect3DDevice8_SetLight(this, Index, pLight) — reads the guest D3DLIGHT8 through
     // the same reader the thunk uses (state.ts readD3DLight8), so the two cannot drift.
@@ -294,9 +321,8 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             const pLight = view.getUint32(esp + 12, true) >>> 0;
             if (!pLight) return D3DERR_INVALIDCALL;
             if (pLight + D3DLIGHT8_SIZE > mem.length) return null; // bad ptr → slow thunk
-            const light = readD3DLight8(view, pLight);
-            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'light', index, light }); return D3D_OK; }
-            device.setLight(index, light);
+            if (device.recordingStateBlock) { device.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, pLight) }); return D3D_OK; }
+            device.setLight(index, readD3DLight8(view, pLight, lightScratch));
             return D3D_OK;
         }, { trivial: true });
 
@@ -346,9 +372,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
         (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
             const d = devices.get(m32[ptr >> 2]);
             if (!d) return;
-            const stage = m32[(ptr + 4) >> 2], texPtr = m32[(ptr + 8) >> 2] >>> 0;
-            if (texPtr === 0) { d.setTexture(stage, null, 0); return; }
-            d.setTexture(stage, d.texSurfaces.get(texPtr) ?? null, texPtr);
+            d.setTextureByPtr(m32[(ptr + 4) >> 2], m32[(ptr + 8) >> 2] >>> 0);
         }, true, 0x3);
 
     // LightEnable (3 args) — coalesce slot = (this, Index).
@@ -396,11 +420,45 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
                 const d = devices.get(m32[ptr >> 2]);
                 if (!d) return;
-                const f = new Float32Array(16);
-                const u = new Uint32Array(f.buffer);
                 const w = (ptr + 12) >> 2;
-                for (let i = 0; i < 16; i++) u[i] = m32[w + i];
-                d.setTransform(m32[(ptr + 4) >> 2], f);
+                for (let i = 0; i < 16; i++) drainTransformBits[i] = m32[w + i];
+                d.setTransform(m32[(ptr + 4) >> 2], drainTransform);
+            });
+
+        // The other struct setters answer D3D_OK for every non-null pointer, which is what the
+        // trampoline answers; a null pointer takes the OUT trap and gets the thunk's error.
+        // Each mirrors its thunk in state.ts, recording branch included.
+        // SetMaterial (this, pMaterial[17 floats]) — payload@+8.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetMaterial', 2, 1, 17,
+            (m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const mat = readD3DMaterial8(new DataView(m8.buffer, m8.byteOffset, m8.byteLength), ptr + 8);
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'material', mat });
+                else d.setMaterial(mat);
+            });
+
+        // SetLight (this, Index, pLight[26 dwords]) — payload@+12.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetLight', 3, 2, D3DLIGHT8_SIZE >> 2,
+            (m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const view = new DataView(m8.buffer, m8.byteOffset, m8.byteLength);
+                const index = m32[(ptr + 4) >> 2];
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'light', index, light: readD3DLight8(view, ptr + 12) });
+                else d.setLight(index, readD3DLight8(view, ptr + 12, lightScratch));
+            });
+
+        // SetClipPlane (this, Index, pPlane[4 floats]) — payload@+12.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d8', 'IDirect3DDevice8_SetClipPlane', 3, 2, 4,
+            (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                const d = devices.get(m32[ptr >> 2]);
+                if (!d) return;
+                const plane = new Float32Array(4);
+                new Uint32Array(plane.buffer).set(m32.subarray((ptr + 12) >> 2, ((ptr + 12) >> 2) + 4));
+                const index = m32[(ptr + 4) >> 2] >>> 0;
+                if (d.recordingStateBlock) d.recordStateBlock({ op: 'clipPlane', index, plane });
+                else d.setClipPlane(index, plane);
             });
     }
 

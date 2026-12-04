@@ -1,6 +1,6 @@
 import { normalizeNetworkConfig, type NetworkConfig } from "../../network-config";
 import { LanNetwork, type LanPortRegistry, type NetTransport, type LanState, type LanSocketError, type LanPortDisconnect, type RawDeliveryTarget } from "../net/lan-network";
-import { RelayLink } from "../net/relay-link";
+import { RelayLink, type RelayLinkOptions } from "../net/relay-link";
 import type { RoomCommsUpdate } from "../../../packages/lan/src/room-comms";
 import { copyLocalUdpContext, localUdpFrameBytes, type LocalUdpContext } from "../net/local-udp-context";
 import { UdpHostLeaseRpc, type UdpHostLease } from "../net/udp-host-lease-rpc";
@@ -315,7 +315,9 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
     private finishing:Promise<void>|null=null;
     private actorRequestId=0;
     private readonly actorRequests=new Map<number,{resolve:()=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>;reply:string}>();
-    constructor(readonly network: LanNetwork, capacity = 256,readonly pid=1234) {
+    constructor(readonly network: LanNetwork, capacity = 256,readonly pid=1234,
+        /** Test hook for a non-browser relay client; see RelayLinkOptions.agent. */
+        private readonly relayAgent?: RelayLinkOptions["agent"]) {
         if(!Number.isInteger(pid)||pid<1||pid>0x7fffffff)throw new Error("Invalid root namespace PID");
         this.ports = AtomicPorts.create(network.node, capacity,pid);
         this.backplane = new Backplane(network.node);
@@ -431,7 +433,7 @@ export class RootNetworkNamespace implements ProcessNetworkNamespace {
         this.backplane.configureWinsock(config?.winsock);
         this.active = null; this.backplane.attach(null);
         if (!config) { this.network.configureDirectPlay4(); this.network.configureDirectPlay8(); this.network.configureWinsock(); return; }
-        const link = new RelayLink(config.serverUrl, config.room, this.backplane, { invite: config.invite, onRoomComms });
+        const link = new RelayLink(config.serverUrl, config.room, this.backplane, { invite: config.invite, onRoomComms, agent: this.relayAgent });
         this.active = { key, link }; this.backplane.attach(link);
         try {
             await link.ready;
