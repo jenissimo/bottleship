@@ -188,12 +188,10 @@ function applyDisplayModeChange(system: System, ddrawCtx: DDrawContext, width: n
     system.requestHostResize(width, height, {
         modeSet: true, bpp: ddrawCtx.display.bpp, refreshRate: ddrawCtx.display.refresh,
     });
-    // In exclusive/fullscreen, normalize the coop window to borderless-fullscreen at the
-    // new mode and bring it to top; otherwise just track the size (resizeFullscreenWindow).
+    resizeFullscreenWindow(system, width, height);
     if (ddrawCtx.cooperative.exclusive) {
         normalizeExclusiveCoopWindow(system, ddrawCtx, width, height);
     }
-    resizeFullscreenWindow(system, width, height);
     const coopHwnd = ddrawCtx.cooperative.hwnd;
     const isDialogOverlayWindow = (win: WindowInfo): boolean => {
         return !!win.guestCustomPaint
