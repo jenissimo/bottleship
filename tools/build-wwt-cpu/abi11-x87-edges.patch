@@ -1,0 +1,68 @@
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 0cfe365..7753b59 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -231,11 +231,12 @@ pub fn lift_function(
+     // through jumps, branches and call continuations, without entering
+     // other functions.
+     let mut order: Vec<u64> = vec![];
+-    let mut seen: BTreeMap<u64, ()> = BTreeMap::new();
+-    let mut work = VecDeque::from([entry]);
++    let mut seen = BTreeMap::new();
++    let mut work = VecDeque::from([(entry, None)]);
+     let mut extra = vec![];
+-    while let Some(b) = work.pop_front() {
+-        if seen.contains_key(&b) {
++    while let Some((b, predecessor)) = work.pop_front() {
++        if let Some(previous) = seen.get_mut(&b) {
++            if *previous != predecessor { *previous = None; }
+             continue;
+         }
+         if b != entry && disc.functions.contains(&b) {
+@@ -250,10 +251,10 @@ pub fn lift_function(
+             extra.push(b);
+             continue;
+         }
+-        seen.insert(b, ());
++        seen.insert(b, predecessor);
+         order.push(b);
+         for s in x86_successors(src, disc, b) {
+-            work.push_back(s);
++            work.push_back((s, Some(b)));
+         }
+     }
+     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
+@@ -278,8 +279,14 @@ pub fn lift_function(
+         unsupported: vec![],
+         extra_entries: vec![],
+     };
++    let mut carried = HashMap::new();
+     for &b in &order {
++        l.x87_stack = seen[&b].and_then(|pred| carried.get(&pred).copied()).unwrap_or([None; 8]);
+         l.lift_block(b);
++        if l.cur == blocks[&b] && l.x87_stack.iter().any(Option::is_some)
++            && matches!(l.f.blocks[l.cur as usize].term, Term::Jump(_) | Term::Branch { .. }) {
++            carried.insert(b, l.x87_stack);
++        }
+     }
+     let mut extra_entries = l.extra_entries;
+     extra_entries.extend(extra.into_iter().filter(|e| !disc.functions.contains(e)));
+@@ -1137,7 +1144,6 @@ impl<'a> Lifter<'a> {
+ 
+     fn lift_block(&mut self, start: u64) {
+         self.cur = self.blocks[&start];
+-        self.x87_stack = [None; 8];
+         self.loaded_from = [None; 16];
+         let (insts, fall) = self.disc.block(start);
+         if insts.is_empty() {
+@@ -1200,7 +1206,9 @@ impl<'a> Lifter<'a> {
+         }
+         // Non-x87 instructions can alias the stack (MMX and FXRSTOR) or
+         // introduce control flow. Restart forwarding at the next x87 run.
+-        self.x87_stack = [None; 8];
++        if !matches!(m, M::Test | M::Cmp) && !i.is_jcc_short_or_near() && !i.is_jmp_short_or_near() {
++            self.x87_stack = [None; 8];
++        }
+         match m {
+             M::Nop
+             | M::Reservednop

@@ -21,9 +21,9 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `40817b65d69598ef500d893ace3f8936f3c55115580f97f4c61417a452cf9fa0`.
+The shipped fast compiler SHA-256 is `0cd16f6aad34383d8f206248f94d7a9e1a3ad8aeddd88320b6d7c68ce01dccca`.
 
-Both providers apply `x87-local-state.patch` after the exact-integer stack patches. It forwards binary64 stack values within consecutive x87 instructions. Native state stores remain eager for faults and dispatcher exits. The fast compiler also applies [`abi11-condition-flags.patch`](abi11-condition-flags.patch). The condition helper used by `SETcc` evaluates only the flags read by the condition codes that occur in the module instead of computing all lazy flags.
+Both providers apply `x87-local-state.patch` after the exact-integer stack patches. It forwards binary64 stack values within consecutive x87 instructions. Native state stores remain eager for faults and dispatcher exits. The fast compiler also applies [`abi11-condition-flags.patch`](abi11-condition-flags.patch). The condition helper used by `SETcc` evaluates only the flags read by the condition codes that occur in the module instead of computing all lazy flags. The fast compiler also applies [`abi11-x87-edges.patch`](abi11-x87-edges.patch). It carries the forwarded values into a successor block whose only predecessor in the lifted function ends in a direct jump or conditional branch, and keeps them across intervening `TEST`, `CMP` and branch instructions. Blocks with several predecessors, call continuations and jump-table targets start with an empty cache. Faults, dispatcher exits and scheduler preemption still read the eagerly stored CPU state.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
