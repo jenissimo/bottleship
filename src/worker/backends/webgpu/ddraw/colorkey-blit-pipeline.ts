@@ -52,7 +52,8 @@ const UNIFORM_FLOATS = UNIFORM_SIZE / 4;
 /**
  * Blits between two submits each read their own slot of the uniform ring, addressed by a
  * dynamic offset. A slot is written again RING_SLOTS blits later, so no more than that many
- * blits may sit in unsubmitted encoders at once. Both callers submit after every blit today.
+ * blits may sit in unsubmitted encoders at once: the caller asks hasFreeSlot() before a
+ * blit, submits when it is false, and reports every submit through slotsSubmitted().
  */
 const RING_SLOTS = 256;
 
@@ -88,6 +89,8 @@ export class ColorKeyBlitPipeline {
      *  uniform offset alignment. */
     private slotStride = 256;
     private nextSlot = 0;
+    /** Slots written since the caller's last submit. */
+    private unsubmittedSlots = 0;
     /** One blit's uniforms; written to the ring slot and reused by the next blit. */
     private readonly uniformScratch = new Float32Array(UNIFORM_FLOATS);
     private readonly dynamicOffset = [0];
@@ -219,12 +222,23 @@ export class ColorKeyBlitPipeline {
     }
 
     /**
-     * Perform a colorkey blit operation.
-     *
-     * @param encoder Command encoder to record commands into
-     * @param config Blit configuration
+     * Open a render pass on a blit destination, loading it (destination pixels stay under
+     * transparent areas). Consecutive blits to the same destination are encoded into this one pass.
      */
-    blit(encoder: GPUCommandEncoder, config: ColorKeyBlitConfig): void {
+    beginPass(encoder: GPUCommandEncoder, dstView: GPUTextureView): GPURenderPassEncoder {
+        return encoder.beginRenderPass({
+            colorAttachments: [
+                {
+                    view: dstView,
+                    loadOp: "load",
+                    storeOp: "store",
+                },
+            ],
+        });
+    }
+
+    /** Encode one blit into an open pass on `config.dstView`. */
+    encode(pass: GPURenderPassEncoder, config: ColorKeyBlitConfig): void {
         if (!this.uniformBuffer || !this.vertexBuffer || !this.pointSampler ||
             !this.linearSampler || !this.bindGroupLayout) {
             Logger.warn(LogCategory.DDRAW, `ColorKeyBlitPipeline: Not initialized`);
@@ -248,51 +262,49 @@ export class ColorKeyBlitPipeline {
         u[11] = config.enableColorKey !== false ? 1 : 0;
         const offset = this.nextSlot * this.slotStride;
         this.nextSlot = (this.nextSlot + 1) % RING_SLOTS;
+        this.unsubmittedSlots++;
         this.queue.writeBuffer(this.uniformBuffer, offset, u);
         this.dynamicOffset[0] = offset;
 
         const bindGroup = this.bindGroupFor(config.srcView, config.filter === "linear");
 
-        // Begin render pass with loadOp: "load" to preserve existing destination pixels
-        const renderPass = encoder.beginRenderPass({
-            colorAttachments: [
-                {
-                    view: config.dstView,
-                    loadOp: "load", // preserve destination pixels under transparent areas
-                    storeOp: "store",
-                },
-            ],
-        });
-
-        renderPass.setPipeline(pipeline);
-        renderPass.setBindGroup(0, bindGroup, this.dynamicOffset);
-        renderPass.setVertexBuffer(0, this.vertexBuffer);
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup, this.dynamicOffset);
+        pass.setVertexBuffer(0, this.vertexBuffer);
 
         // Set viewport and scissor to destination rect for correct clipping
         const rectWidth = config.dstRect.right - config.dstRect.left;
         const rectHeight = config.dstRect.bottom - config.dstRect.top;
-        renderPass.setViewport(
-            config.dstRect.left,
-            config.dstRect.top,
-            rectWidth,
-            rectHeight,
-            0,
-            1
-        );
-        renderPass.setScissorRect(
-            config.dstRect.left,
-            config.dstRect.top,
-            rectWidth,
-            rectHeight
-        );
+        pass.setViewport(config.dstRect.left, config.dstRect.top, rectWidth, rectHeight, 0, 1);
+        pass.setScissorRect(config.dstRect.left, config.dstRect.top, rectWidth, rectHeight);
 
-        renderPass.draw(4, 1, 0, 0);
-        renderPass.end();
+        pass.draw(4, 1, 0, 0);
 
         Logger.verbose(LogCategory.DDRAW,
             `ColorKeyBlitPipeline: ${config.srcWidth}x${config.srcHeight} -> ${config.dstWidth}x${config.dstHeight} ` +
             `colorkey=RGB[${config.colorKeyLow.r.toFixed(3)},${config.colorKeyLow.g.toFixed(3)},${config.colorKeyLow.b.toFixed(3)}]`
         );
+    }
+
+    /** One blit in a pass of its own. */
+    blit(encoder: GPUCommandEncoder, config: ColorKeyBlitConfig): void {
+        if (!this.uniformBuffer) {
+            Logger.warn(LogCategory.DDRAW, `ColorKeyBlitPipeline: Not initialized`);
+            return;
+        }
+        const pass = this.beginPass(encoder, config.dstView);
+        this.encode(pass, config);
+        pass.end();
+    }
+
+    /** False when the next blit would overwrite a slot an unsubmitted blit still reads. */
+    hasFreeSlot(): boolean {
+        return this.unsubmittedSlots < RING_SLOTS;
+    }
+
+    /** Every blit recorded so far has been submitted. */
+    slotsSubmitted(): void {
+        this.unsubmittedSlots = 0;
     }
 
     private bindGroupFor(srcView: GPUTextureView, linear: boolean): GPUBindGroup {

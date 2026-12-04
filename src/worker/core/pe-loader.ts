@@ -28,6 +28,8 @@ import { writeLocaleStubs, resetLocaleInlineStubs, type LocaleInlineStubs } from
 import { serializeLocaleStubTable, writeLocaleStubDestLimit } from '../modules/kernel32/locale-data';
 import { writeMbwcStubs, resetMbwcInlineStubs, type MbwcInlineStubs } from '../modules/kernel32/mbwc-stubs';
 import { serializeMbwcStubTable, writeMbwcStubDestLimit } from '../modules/kernel32/codepage-lut';
+import { writeTebStubs, TEB_STUB_EXPORTS, type TebInlineStubs } from '../modules/kernel32/teb-stubs';
+import { writeThreadInformationStub } from '../modules/ntdll/thread-information';
 import { loadDiagnostics } from './diagnostics/load-diagnostics';
 import { writeGuestCode, invalidateGuestCode } from './memory/guest-code';
 import { markGuestPagesDirty, zeroGuestRange } from './memory/guest-page-dirty';
@@ -36,7 +38,8 @@ import {
     type ImportBindingDeps, type ImportFn,
 } from './pe-import-binding';
 import { planProcessCrt, processCrtBinding, type CrtScanImport } from './crt-binding';
-import { parsePeImports } from '@bottleship/formats/pe';
+import { parsePeImports, readPeSymbolName } from '@bottleship/formats/pe';
+import { applyBaseRelocations } from './pe-relocations';
 import { nameOrdinalImports, readExportNameDirectory, shippedExportNames } from './pe-export-names';
 import { normalizeDllBaseName, resolveThunkedDllAlias } from './dll-aliases';
 import { dllSearchDirectories } from './dll-search-order';
@@ -77,6 +80,7 @@ export interface InlineStubState {
     mbwc: MbwcInlineStubs | null;
     mbwcDeclined: boolean;
     math: CrtMathStubs | null;
+    teb: TebInlineStubs | null;
 }
 
 export class PELoader {
@@ -270,6 +274,17 @@ export class PELoader {
      */
     private mathInlineStubs: CrtMathStubs | null = null;
 
+    /** Trap-free kernel32 LastError/TLS/FLS accessors over the TEB. Emitted on the first
+     *  kernel32 import; see kernel32/teb-stubs writeTebStubs. */
+    private tebInlineStubs: TebInlineStubs | null = null;
+    /** Guest NtQueryInformationThread stub (ntdll/thread-information); 0 until emitted.
+     *  Not part of InlineStubState: after a restore the redirect and the stub are both in
+     *  guest memory already, and a later emission would only point the export at a copy. */
+    // @transient(rebuilt from guest memory state)
+    private threadInfoStub = 0;
+    // @transient(rebuilt from guest memory state)
+    private threadInfoStubBound = false;
+
     /** Dynamically-linked C runtime modules that export the cdecl malloc/free pair
      *  and the MSVC operator new/delete aliases — all share one slab fast path. */
     private static readonly CRT_SLAB_MODULES = new Set<string>([
@@ -325,7 +340,7 @@ export class PELoader {
         return structuredClone({
             heap: this.heapInlineStubs, crt: this.crtInlineStubs, caseFold: this.caseFoldInlineStubs,
             locale: this.localeInlineStubs, mbwc: this.mbwcInlineStubs, mbwcDeclined: this.mbwcStubsDeclined,
-            math: this.mathInlineStubs,
+            math: this.mathInlineStubs, teb: this.tebInlineStubs,
         });
     }
 
@@ -338,6 +353,7 @@ export class PELoader {
         this.mbwcInlineStubs = saved.mbwc;
         this.mbwcStubsDeclined = saved.mbwcDeclined;
         this.mathInlineStubs = saved.math;
+        this.tebInlineStubs = saved.teb ?? null;
         const scheduler = System.getInstance().scheduler;
         for (const stubs of [saved.heap, saved.crt]) {
             if (stubs) scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.regionEnd);
@@ -373,6 +389,68 @@ export class PELoader {
         this.mbwcStubsDeclined = false;
         resetMbwcInlineStubs();
         this.mathInlineStubs = null;
+        this.tebInlineStubs = null;
+        hypercallDataManager.setTebStubsBound(false);
+        this.threadInfoStub = 0;
+        this.threadInfoStubBound = false;
+    }
+
+    /** Bind NtQueryInformationThread/ZwQueryInformationThread to the guest stub once ntdll's
+     *  image exports exist (an importer of ntdll or of kernel32 brings them); retried on the
+     *  next such import until both routes point at it. */
+    private bindThreadInformationStub(): void {
+        const tmm = System.getInstance().process?.thunkMemoryManager;
+        const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
+        const trap = this.thunkGenerator.findStubsByName('ntdll', 'NtQueryInformationThread')[0]?.functionId;
+        if (!tmm || !trap) return;
+        let bound = false;
+        for (const name of ['ntqueryinformationthread', 'zwqueryinformationthread']) {
+            const at = hleExportBindingAddress(this.thunkGenerator, 'ntdll', name, allowImage);
+            if (at === undefined) continue;
+            if (!this.threadInfoStub) this.threadInfoStub = writeThreadInformationStub(tmm.stubAllocator, this.getMemory, trap);
+            if (redirectHleImageExport(this.thunkGenerator, 'ntdll', name, this.threadInfoStub, at) !== undefined) bound = true;
+        }
+        this.threadInfoStubBound = bound;
+    }
+
+    /**
+     * Emit the TEB stubs and point every route to the exports at them: the image bodies are
+     * redirected here, not only when an importer's IAT names them, because the CRTs that
+     * storm FlsGetValue resolve it through GetProcAddress. Once bound, the WASM handlers that
+     * answer from the hypercall page's copy of LastError/FLS are routed to JS, which reads
+     * the TEB the stubs write.
+     */
+    private emitTebStubs(exportTable: Map<string, number>): TebInlineStubs | null {
+        const tmm = System.getInstance().process?.thunkMemoryManager;
+        const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
+        const functionIdOf = (name: string): number | undefined => {
+            const lower = name.toLowerCase();
+            for (const addr of [hleExportBindingAddress(this.thunkGenerator, 'kernel32', lower, allowImage),
+                exportTable.get(lower)]) {
+                const id = addr === undefined ? undefined : this.thunkGenerator.getStubByAddress(addr)?.functionId;
+                if (id) return id;
+            }
+            return this.thunkGenerator.findStubsByName('kernel32', name)[0]?.functionId;
+        };
+        const traps = {
+            tlsGetValue: functionIdOf('TlsGetValue'),
+            tlsSetValue: functionIdOf('TlsSetValue'),
+            flsSetValue: functionIdOf('FlsSetValue'),
+        };
+        if (!tmm || !traps.tlsGetValue || !traps.tlsSetValue || !traps.flsSetValue) {
+            Logger.warn(LogCategory.SYSTEM,
+                `[PE] TEB stubs skipped: tmm=${!!tmm} traps=${JSON.stringify(traps)}`);
+            return null;
+        }
+        const stubs = writeTebStubs(tmm.stubAllocator, this.getMemory, {
+            tlsGetValue: traps.tlsGetValue, tlsSetValue: traps.tlsSetValue, flsSetValue: traps.flsSetValue,
+        });
+        for (const [exportKey, field] of Object.entries(TEB_STUB_EXPORTS)) {
+            redirectHleImageExport(this.thunkGenerator, 'kernel32', exportKey, stubs[field],
+                hleExportBindingAddress(this.thunkGenerator, 'kernel32', exportKey, allowImage));
+        }
+        hypercallDataManager.setTebStubsBound(true);
+        return stubs;
     }
 
     /**
@@ -475,6 +553,24 @@ export class PELoader {
     /** The image is mapped: from here on the guest owns its pages (.bss included). */
     private markImageMapped(base: number, length: number): void {
         markGuestPagesDirty(base >>> 0, length);
+    }
+
+    private registerExecutableSections(
+        baseAddress: number, imageSize: number, sections: readonly import('./module-registry').PESection[],
+        originalFile: Uint8Array, name: string,
+    ): Promise<void> | undefined {
+        const v86 = System.getInstance().process?.v86;
+        const cpu = v86?.cpu ?? v86?.v86?.cpu;
+        if (!cpu?.registerCodeRange) return;
+        for (const section of sections) {
+            if (!(section.characteristics & 0x20000000)) continue; // IMAGE_SCN_MEM_EXECUTE
+            const size = Math.min(Math.max(section.virtualSize, section.rawSize), imageSize - section.virtualAddress);
+            if (size > 0) {
+                const start = baseAddress + section.virtualAddress;
+                cpu.registerCodeRange(start, start + size, Boolean(section.characteristics & 0x80000000));
+            }
+        }
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
     }
 
     async loadExecutable(peData: Uint8Array): Promise<LoadedModule> {
@@ -585,7 +681,7 @@ export class PELoader {
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
-            await this.processImports(baseAddress, importDirRVA);
+            await this.processImports(baseAddress, importDirRVA, sizeOfImage);
         }
 
         // Process TLS directory (implicit __declspec(thread) variables)
@@ -612,6 +708,9 @@ export class PELoader {
                 Logger.warn(LogCategory.SYSTEM, `[hooks] onModuleLoaded threw on EXE: ${e}`);
             }
         }
+
+        const aot = this.registerExecutableSections(baseAddress, sizeOfImage, sections, peData, system.executableName);
+        if (aot) await aot;
 
         // PE32 optional header offset 72 = SizeOfStackReserve
         const sizeOfStackReserve = peView.getUint32(optHeaderPtr + 72, true);
@@ -919,7 +1018,7 @@ export class PELoader {
             if (importDirRVA !== 0) {
                 Logger.warn(LogCategory.SYSTEM,
                     `[PE] === Processing imports for NATIVE DLL "${dllNameLower}" (base=0x${baseAddress.toString(16)}) ===`);
-                await this.processImports(baseAddress, importDirRVA, dependencyDirectories);
+                await this.processImports(baseAddress, importDirRVA, sizeOfImage, dependencyDirectories);
             }
 
             // Real-DLL export patchers (HLE replacements for a library the game ships), AFTER
@@ -943,10 +1042,15 @@ export class PELoader {
                 `[PE] Loaded real DLL "${dllName}" at 0x${baseAddress.toString(16)}, ` +
                 `exports: ${exports.size} by name, ${ordinals.size} by ordinal, entryPointRVA=0x${entryPointRVA.toString(16)}`);
 
+            const aot = this.registerExecutableSections(baseAddress, sizeOfImage, sections, peData, `${normalizeDllBaseName(dllPath)}.dll`);
+            if (aot) await aot;
+
             // Queue DllMain for bootloader trampoline (runs as x86 code before EXE entry).
             // Runtime LoadLibrary* path can defer this to thunk-dispatcher callback flow.
             if (invokeDllMain && entryPointRVA !== 0) {
                 module.initialized = true;
+                const sched = System.getInstance().scheduler;
+                sched?.dllNotify.noteDllInitialized(baseAddress, sched.getCurrentThread()?.id ?? 0);
                 this.pendingDllInits.push({
                     baseAddress,
                     entryPoint: baseAddress + entryPointRVA,
@@ -969,6 +1073,9 @@ export class PELoader {
                 searchDirectories: dependencyDirectories, reason: String(e) });
             if (registered) {
                 this.moduleRegistry.unregister(dllNameLower);
+                for (const p of this.pendingDllInits) {
+                    if (p.name === dllNameLower) System.getInstance().scheduler?.dllNotify.noteDllUnloaded(p.baseAddress);
+                }
                 this.pendingDllInits = this.pendingDllInits.filter(p => p.name !== dllNameLower);
                 Logger.warn(LogCategory.SYSTEM,
                     `[PE] Load of "${dllName}" failed after registration — unregistered half-linked module: ${e}`);
@@ -1100,48 +1207,13 @@ export class PELoader {
             return;
         }
 
-        // Work on guest memory (sections already copied there)
-        const mem = this.memory;
-        const memView = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-
-        let fixupCount = 0;
-        let blockOffset = relocDirRVA;
-        const relocEnd = relocDirRVA + relocDirSize;
-
-        while (blockOffset < relocEnd) {
-            const blockAddr = baseAddress + blockOffset;
-            if (blockAddr + 8 > mem.length) break;
-
-            const pageRVA = memView.getUint32(blockAddr, true);
-            const blockSize = memView.getUint32(blockAddr + 4, true);
-
-            if (blockSize < 8) break; // Invalid block
-
-            const entryCount = (blockSize - 8) / 2;
-            for (let i = 0; i < entryCount; i++) {
-                const entryOffset = blockAddr + 8 + i * 2;
-                if (entryOffset + 2 > mem.length) break;
-
-                const entry = memView.getUint16(entryOffset, true);
-                const type = (entry >> 12) & 0xF;
-                const offset = entry & 0xFFF;
-
-                if (type === 3) { // IMAGE_REL_BASED_HIGHLOW
-                    const targetAddr = baseAddress + pageRVA + offset;
-                    if (targetAddr + 4 <= mem.length) {
-                        const oldValue = memView.getUint32(targetAddr, true);
-                        memView.setUint32(targetAddr, (oldValue + delta) >>> 0, true);
-                        fixupCount++;
-                    }
-                }
-                // type 0 = IMAGE_REL_BASED_ABSOLUTE (padding, skip)
-            }
-
-            blockOffset += blockSize;
+        const { applied, duplicates } = applyBaseRelocations(this.memory, baseAddress, relocDirRVA, relocDirSize, delta);
+        if (duplicates > 0) {
+            Logger.warn(LogCategory.SYSTEM,
+                `[PE] Relocation table names ${duplicates} location(s) more than once; each is fixed up once`);
         }
-
         Logger.log(LogCategory.SYSTEM,
-            `[PE] Applied ${fixupCount} relocations (delta=0x${(delta >>> 0).toString(16)}, ` +
+            `[PE] Applied ${applied} relocations (delta=0x${(delta >>> 0).toString(16)}, ` +
             `preferred=0x${preferredBase.toString(16)} -> actual=0x${baseAddress.toString(16)})`);
     }
 
@@ -1190,10 +1262,10 @@ export class PELoader {
             `[PE] TLS directory in "${moduleName}": template=0x${startOfRawData.toString(16)}-0x${endOfRawData.toString(16)} ` +
             `(${templateSize}+${sizeOfZeroFill} bytes), index@0x${addressOfIndex.toString(16)}, callbacks@0x${addressOfCallbacks.toString(16)}`);
 
-        // Allocate TLS index via scheduler (uses same slot space as TlsAlloc)
+        // An implicit-TLS index, disjoint from every index TlsAlloc/TlsSetValue can reach.
         const system = System.getInstance();
         const scheduler = system.scheduler;
-        const tlsIndex = scheduler.tlsAlloc();
+        const tlsIndex = scheduler.implicitTlsAlloc();
 
         if (tlsIndex === 0xFFFFFFFF) {
             Logger.error(LogCategory.SYSTEM, `[PE] TLS: Failed to allocate index for "${moduleName}" (all slots full)`);
@@ -1291,12 +1363,8 @@ export class PELoader {
                 const nameOffset = this.rvaToFileOffset(peData, nameRVA);
                 if (nameOffset === null) continue;
 
-                // Read name string
-                let name = '';
-                let j = nameOffset;
-                while (j < peData.length && peData[j] !== 0) {
-                    name += String.fromCharCode(peData[j++]);
-                }
+                const name = readPeSymbolName(peData, nameOffset);
+                if (!name) continue;
 
                 // Get function address
                 const funcRVA = peView.getUint32(functionsOffset + ordinalIndex * 4, true);
@@ -1547,7 +1615,7 @@ export class PELoader {
         }
     }
 
-    private async processImports(baseAddress: number, importDirRVA: number,
+    private async processImports(baseAddress: number, importDirRVA: number, sizeOfImage: number,
         searchDirectories: readonly string[] = this.getDllSearchDirectories()): Promise<void> {
         let descriptorAddr = baseAddress + importDirRVA;
         const allDependencies: Array<{
@@ -1569,7 +1637,7 @@ export class PELoader {
             const iltRVA = this.view.getUint32(descriptorAddr, true); // Import Lookup Table
             const iatRVA = this.view.getUint32(descriptorAddr + 16, true); // Import Address Table
 
-            const functions = this.parseImportTable(baseAddress, iltRVA || iatRVA);
+            const functions = this.parseImportTable(baseAddress, iltRVA || iatRVA, sizeOfImage);
             await this.nameOrdinalImportsFromShippedDll(dllNameRaw, functions, searchDirectories);
 
             const { dllName, aliasTarget, isThunked } = resolveImportBinding(dllNameRaw, functions, {
@@ -1772,6 +1840,31 @@ export class PELoader {
                     }
                 }
 
+                // One-time trap-free TEB accessors (GetLastError/SetLastError, Tls/Fls Get/Set).
+                // The CRT's per-thread-data lookup brackets every FlsGetValue/TlsGetValue with
+                // GetLastError/SetLastError, thousands of times a frame. DEFAULT-ON; set
+                // window.__noTebStubs=true BEFORE loading a game for the A/B.
+                if (dllName === 'kernel32' && !this.tebInlineStubs
+                    && !(globalThis as { __noTebStubs?: boolean }).__noTebStubs) {
+                    try {
+                        this.tebInlineStubs = this.emitTebStubs(stubDll.exportTable);
+                    } catch (e) {
+                        Logger.warn(LogCategory.SYSTEM, `[PE] TEB stubs unavailable: ${e}`);
+                    }
+                }
+
+                // NtQueryInformationThread(GetCurrentThread(), ThreadBasicInformation) answered
+                // in guest code (ntdll/thread-information). DEFAULT-ON; window.__noNtQitStub=true
+                // before loading a game for the A/B.
+                if ((dllName === 'kernel32' || dllName === 'ntdll') && !this.threadInfoStubBound
+                    && !(globalThis as { __noNtQitStub?: boolean }).__noNtQitStub) {
+                    try {
+                        this.bindThreadInformationStub();
+                    } catch (e) {
+                        Logger.warn(LogCategory.SYSTEM, `[PE] NtQueryInformationThread stub unavailable: ${e}`);
+                    }
+                }
+
                 // One-time inline x86 stub generation for the msvcrt cdecl CRT
                 // allocator pair (malloc/operator new + free/operator delete). Rides
                 // the same WASM slab arena as the kernel32 heap stubs. Generated on the
@@ -1913,6 +2006,12 @@ export class PELoader {
                         if (this.caseFoldInlineStubs && PELoader.CRT_SLAB_MODULES.has(dllName)) {
                             if (funcKey === 'tolower') inlineTarget = this.caseFoldInlineStubs.tolowerStub;
                             else if (funcKey === 'toupper') inlineTarget = this.caseFoldInlineStubs.toupperStub;
+                        }
+                        // TEB accessors: answered in guest code through FS.
+                        if (this.tebInlineStubs && dllName === 'kernel32'
+                            && !(globalThis as { __noTebStubs?: boolean }).__noTebStubs) {
+                            const field = TEB_STUB_EXPORTS[funcKey];
+                            if (field) inlineTarget = this.tebInlineStubs[field];
                         }
                         // Pure-compute math: real x86 in guest memory, no trap at all.
                         if (this.mathInlineStubs && PELoader.CRT_MATH_MODULES.has(dllName)) {
@@ -2167,14 +2266,29 @@ export class PELoader {
         });
 
         markHleModuleLoaded(dllName);
-        const stubDll = this.thunkGenerator.generateStubDll(dllName, stubInfos);
+        const trapped = new Set<string>();
+        const stubbable = stubInfos.filter(info => {
+            if (this.thunkGenerator.canGenerateStub(info.name, info)) return true;
+            trapped.add(info.name.toLowerCase());
+            return false;
+        });
+        if (trapped.size) {
+            this.thunkGenerator.writeTrapStub(this.memory);
+            Logger.warn(LogCategory.SYSTEM,
+                `[PE] ${dllName}: ${trapped.size} import(s) without a known stack cleanup bound to the trap stub; ` +
+                `a call fails there instead of aborting the load`);
+        }
+        const stubDll = this.thunkGenerator.generateStubDll(dllName, stubbable);
 
         // Patch IAT
         let addr = iatAddr;
         for (const func of functions) {
-            const stubAddress = stubDll.exportTable.get(this.resolveImportName(dllName, func).toLowerCase());
+            const importName = this.resolveImportName(dllName, func).toLowerCase();
+            const stubAddress = stubDll.exportTable.get(importName);
             if (stubAddress) {
                 this.view.setUint32(addr, stubAddress, true);
+            } else if (trapped.has(importName)) {
+                this.view.setUint32(addr, this.thunkGenerator.getTrapStubAddress(), true);
             } else {
                 Logger.warn(LogCategory.SYSTEM, `[PE] Failed to generate stub for ${dllName}:${this.resolveImportName(dllName, func)}`);
             }
@@ -2199,29 +2313,25 @@ export class PELoader {
      * `base + entry + 2` would point outside the image entirely. An entry that cannot be
      * a name RVA is recorded as unnamed rather than used to index memory.
      */
-    private parseImportTable(baseAddress: number, tableRVA: number): Array<{ name?: string, ordinal?: number }> {
+    private parseImportTable(baseAddress: number, tableRVA: number, sizeOfImage: number): Array<{ name?: string, ordinal?: number }> {
         const functions: Array<{ name?: string, ordinal?: number }> = [];
+        const imageEnd = Math.min(baseAddress + sizeOfImage, this.memory.length);
         let addr = baseAddress + tableRVA;
         // No real module imports more than this from one DLL; a runaway loop here means the
         // table is not a table.
         const MAX_IMPORTS = 65536;
 
         for (let i = 0; i < MAX_IMPORTS; i++) {
-            if (addr < 0 || addr + 4 > this.memory.length) break;
+            if (addr < baseAddress || addr + 4 > imageEnd) break;
             const entry = this.view.getUint32(addr, true);
             if (entry === 0) break;
 
             if (entry & 0x80000000) {
                 functions.push({ ordinal: entry & 0xFFFF });
             } else {
-                const nameAddr = baseAddress + entry + 2; // skip the 2-byte hint
-                if (nameAddr >= 0 && nameAddr < this.memory.length) {
-                    functions.push({ name: this.readString(nameAddr, 0x200) });
-                } else {
-                    // Prebound / corrupt entry — no usable name. Recorded so the import
-                    // count still matches the IAT slot count the caller patches.
-                    functions.push({});
-                }
+                const name = readPeSymbolName(this.memory, baseAddress + entry + 2, imageEnd);
+                // Keep the IAT slot count when a prebound or invalid entry has no name.
+                functions.push(name === undefined ? {} : { name });
             }
             addr += 4;
         }
@@ -2229,15 +2339,7 @@ export class PELoader {
     }
 
     /**
-     * Read a NUL-terminated ASCII name out of the mapped image.
-     *
-     * Bounded on purpose. PE import/export names are <= 0xFF bytes by spec, but the
-     * addresses we feed here are derived from IAT/ILT entries, and those are not always
-     * name RVAs: a PREBOUND or packed import table stores resolved addresses instead, so
-     * `base + entry + 2` lands at an arbitrary offset. Unbounded, the walk then scans
-     * until it happens to find a zero byte — megabytes of garbage concatenated into a
-     * string, or an out-of-range index on a Uint8Array (undefined !== 0, so the loop never
-     * terminates). Stop at the cap or at the end of the image view instead.
+     * Read a bounded DLL file name from the mapped import descriptors.
      */
     private readString(addr: number, maxLen = 512): string {
         let str = '';

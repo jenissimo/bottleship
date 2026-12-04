@@ -9,11 +9,11 @@ import { decodeNativeProtocolFrame } from "../../src/worker/modules/dpnet/native
 import { encodeNativePlayerConnect, decodeNativeCoreConnectInfo } from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import { nativeCoreWords } from "../../src/worker/modules/dpnet/native-wire/core-operations";
 import { encodeNativeEnumQuery, decodeNativeEnumResponse } from "../../src/worker/modules/dpnet/native-wire/discovery-codec";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { PROCESS_TEST_TIMEOUT_MS } from "./helpers/process-test-timeout";
 
-async function until(check: () => boolean) {
-    const deadline = Date.now() + 3000;
-    while (!check()) { if (Date.now() > deadline) throw new Error("Wire host deadline"); await Bun.sleep(5); }
-}
+const until = waitOn(lanTraffic);
 
 test("wire host carries raw DNET 1.6 CONNECT and C1/C2 on a real UDP tuple", async () => {
     const received: Uint8Array[] = [], errors: Error[] = [];
@@ -81,4 +81,4 @@ test("wire-host CLI supports addr-file without ready and releases the owned sock
     try { await new Promise<void>((resolve, reject) => {
         probe.once("error", reject); probe.bind(port, "0.0.0.0", resolve);
     }); } finally { await new Promise<void>(resolve => probe.close(() => resolve())); }
-}, 5000);
+}, PROCESS_TEST_TIMEOUT_MS);

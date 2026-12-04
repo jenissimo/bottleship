@@ -13,11 +13,13 @@ import type { ResourceProviderState } from '../core/resources/system-resource-pr
 import type { MemoryManagerState } from '../core/process';
 import type { ThunkGeneratorState, ThunkStub } from '../core/thunking/thunk-generator';
 import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState } from '../modules/kernel32/memory';
-import { pickSaved, savestateParticipants, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
+import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
+import { WwtEmulator } from '../wwt/emulator';
 import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/cpu';
 import { MODULE_IMAGES_SCHEMA, moduleImagesHooks } from './participants/module-images';
 import { CaptureRefusal, objectCodecs } from './object-codecs';
 import { registerKernel32Participant } from '../modules/kernel32/savestate';
+import { captureFileMappings, restoreFileMappings, type FileMappingState } from '../modules/kernel32/file-io';
 import { registerUser32Participants } from '../modules/user32/savestate';
 import { registerGdi32Participants } from '../modules/gdi32/savestate';
 import type { SaveValue } from './value-codec';
@@ -156,8 +158,8 @@ const SCHEMAS = {
         stub: stateKeys<ThunkStub>({ address: true, dllName: true, functionName: true, functionId: true, argCount: true, stackCleanupBytes: true, absentDll: true, redirectedTo: true }),
     },
     resources: { state: stateKeys<ResourceProviderState>({ com: true, gdi: true, kernel: true, user: true, file: true, attributes: true, addressToHandle: true, handleToAddress: true, handleToPrimaryAddress: true, surfacePtrs: true, counters: true, freeCom: true, freeUser: true, freeFile: true, comGenerations: true, userGenerations: true }), kernelRecords: KERNEL_RECORDS },
-    hypercallPage: stateKeys<HypercallState>({ registered: true, enabled: true, slabControlAddr: true, mutexMirrorAddr: true, eaglTokenCfgAddr: true, eventTable: true, flsAllocated: true, flsValues: true, flsCurrentTid: true, captureHwnd: true, suspendSlots: true, suspendTable: true, wasmStringWritersOff: true }),
-    scheduler: { state: stateKeys<SchedulerState>({ threads: true, currentThreadId: true, nextThreadId: true, mainThreadId: true, runQueue: true, bootstrapUntilFirstWait: true, tlsSlots: true, nextTlsIndex: true, criticalSectionOwners: true, csLockSemaphores: true, stackPool: true, stackBytesPooled: true, stackBytesReserved: true, ownedStackBases: true, mainStack: true, threadExitStubAddr: true, apcDispatchStub: true, apcDispatchGeneration: true, alertedWaitResults: true, reapQueue: true, reapRetryQueue: true, teb: true, sync: true }), thread: THREAD_FIELDS },
+    hypercallPage: stateKeys<HypercallState>({ registered: true, enabled: true, slabControlAddr: true, mutexMirrorAddr: true, eaglTokenCfgAddr: true, eventTable: true, flsAllocated: true, flsValues: true, flsCurrentTid: true, captureHwnd: true, suspendSlots: true, suspendTable: true, wasmStringWritersOff: true, tebStubsBound: true }),
+    scheduler: { state: stateKeys<SchedulerState>({ threads: true, currentThreadId: true, nextThreadId: true, mainThreadId: true, runQueue: true, bootstrapUntilFirstWait: true, tlsSlots: true, nextTlsIndex: true, criticalSectionOwners: true, csLockSemaphores: true, stackPool: true, stackBytesPooled: true, stackBytesReserved: true, ownedStackBases: true, mainStack: true, threadExitStubAddr: true, apcDispatchStub: true, apcDispatchGeneration: true, alertedWaitResults: true, reapQueue: true, reapRetryQueue: true, teb: true, sync: true, dllNotify: true, threadStartStubAddr: true }), thread: THREAD_FIELDS },
     timerWheel: stateKeys<ReturnType<TimerWheel['captureState']>>({ nextId: true, entries: true }),
     dispatcher: {
         state: stateKeys<ReturnType<ThunkDispatcher['captureState']>>({ wbufTail: true, asyncEpoch: true, uef: true, callbacks: true }),
@@ -166,10 +168,19 @@ const SCHEMAS = {
     cpu: CPU_FIELDS,
 } as const;
 
+interface SavedResources extends ResourceProviderState {
+    fileMappings: FileMappingState;
+}
+
 const schema = (v: unknown) => v as SaveValue;
 
 export function registerCoreParticipants(): void {
     for (const [module, reason] of Object.entries(STATELESS_MODULES)) savestateParticipants.stateless(module, reason);
+    savestateParticipants.add({
+        id: 'mscoree', version: 1, order: 75, covers: ['mscoree'], schema: null,
+        capture: () => null,
+        restore: () => {},
+    });
     registerKernelRecordCodecs();
     registerKernel32Participant();
     registerUser32Participants();
@@ -211,26 +222,48 @@ export function registerCoreParticipants(): void {
     });
     const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
     savestateParticipants.add({
-        id: 'module-images', version: 1, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
+        id: 'module-images', version: 2, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
         capture: (ctx) => refusing('module images', () => moduleImages.capture(ctx)),
         verify: moduleImages.verify,
         restore: moduleImages.restore,
     });
     savestateParticipants.add({
-        id: 'resources', version: 1, order: 10, schema: schema(SCHEMAS.resources),
-        capture: (ctx) => save(System.getInstance().resourceProvider.captureState((o, w) => ctx.ref(o, w))),
-        restore: (s, ctx) => System.getInstance().resourceProvider.restoreState(as<ResourceProviderState>(s), r => ctx.object(r)),
+        id: 'resources', version: 2, order: 10,
+        schema: schema({
+            ...SCHEMAS.resources,
+            fileMappings: {
+                mapping: ['file', 'size', 'protect', 'name'],
+                file: ['path', 'source', 'access'],
+                names: ['handle', 'mappingRef'],
+                views: ['base', 'mappingRef', 'size', 'offset', 'access', 'writable'],
+            },
+        }),
+        migrations: {
+            1: {
+                schemaHash: schemaHash(schema(SCHEMAS.resources)),
+                migrate: s => save({ ...as<ResourceProviderState>(s), fileMappings: { names: [], views: [] } }),
+            },
+        },
+        capture: (ctx) => save({
+            ...System.getInstance().resourceProvider.captureState(ctx.ref),
+            fileMappings: captureFileMappings(ctx),
+        }),
+        restore: (s, ctx) => {
+            const state = as<SavedResources>(s);
+            System.getInstance().resourceProvider.restoreState(state, ctx.object);
+            restoreFileMappings(state.fileMappings, ctx);
+        },
     });
     savestateParticipants.add({
-        id: 'hypercall-page', version: 1, order: 11, schema: schema(SCHEMAS.hypercallPage),
+        id: 'hypercall-page', version: 2, order: 11, schema: schema(SCHEMAS.hypercallPage),
         capture: () => save(hypercallDataManager.captureState()),
         restore: (s) => hypercallDataManager.restoreState(as<HypercallState>(s)),
     });
-    // scheduler v2: TEB TLS arrays hold all 1088 TlsAlloc indices (teb-manager.ts). A v1
-    // snapshot's arrays are 64 slots in guest RAM, so restoring one would let a key >= 64 be
-    // written past its end.
+    // scheduler v4: native inline/expansion TLS and a distinct implicit vector,
+    // including allocator-owned expansion/FLS blocks. Older guest layouts are incompatible.
+    // v5/v6: transient anti-starvation and wait-boost fields on Thread; the saved record is unchanged.
     savestateParticipants.add({
-        id: 'scheduler', version: 2, order: 20, schema: schema(SCHEMAS.scheduler),
+        id: 'scheduler', version: 6, order: 20, schema: schema(SCHEMAS.scheduler),
         capture: (ctx) => {
             const state = refusing('scheduler', () => System.getInstance().scheduler.captureState((o, w) => ctx.ref(o, w)));
             refusing('scheduler', () => rewindRestartableParks(state, ctx));
@@ -253,11 +286,21 @@ export function registerCoreParticipants(): void {
         capture: () => touchedModules().sort(),
         restore: (s) => checkLoadedModules(s as string[], touchedModules()),
     });
-    savestateParticipants.add({
-        id: 'cpu', version: 1, order: 99, schema: schema(SCHEMAS.cpu),
-        capture: (ctx) => captureCpu(v86Cpu(), ctx.cpuOverride()),
-        restore: (s) => restoreCpu(v86Cpu(), s),
-    });
+    const engine = System.getInstance().process?.v86;
+    if (engine instanceof WwtEmulator) {
+        savestateParticipants.add({
+            id: 'cpu', version: 2, order: 99, schema: { logical: ['format', 'memorySize', 'registers'] },
+            capture: (ctx) => engine.cpu.saveRegisters(ctx.cpuOverride()),
+            verify: (s) => { engine.cpu.validateRegisterSnapshot(s); },
+            restore: (s) => engine.cpu.restoreRegisters(s),
+        });
+    } else {
+        savestateParticipants.add({
+            id: 'cpu', version: 1, order: 99, schema: schema(SCHEMAS.cpu),
+            capture: (ctx) => captureCpu(v86Cpu(), ctx.cpuOverride()),
+            restore: (s) => restoreCpu(v86Cpu(), s),
+        });
+    }
 }
 
 export function checkLoadedModules(saved: readonly string[], now: readonly string[]): void {

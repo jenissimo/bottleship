@@ -7,6 +7,7 @@
  */
 import { Logger, LogCategory } from "../../core/logger";
 import { invalidateTextExtentCache } from "./text-extent-cache";
+import { parseSfntCoverage, type SfntCoverage } from './sfnt-coverage.mjs';
 
 const SFNT_TTCF = 0x74746366; // 'ttcf'
 const SFNT_V1 = 0x00010000;
@@ -14,6 +15,8 @@ const SFNT_OTTO = 0x4f54544f; // 'OTTO'
 const SFNT_TRUE = 0x74727565; // 'true'
 const TAG_NAME = 0x6e616d65;  // 'name'
 const TAG_OS2 = 0x4f532f32;   // 'OS/2'
+const TAG_HEAD = 0x68656164;  // 'head'
+const TAG_HHEA = 0x68686561;  // 'hhea'
 const TAG_CMAP = 0x636d6170;  // 'cmap'
 const NAME_ID_FAMILY = 1;
 const NAME_ID_FULL = 4;
@@ -75,7 +78,9 @@ function parseSfntName(data: Uint8Array, nameId: number): string | null {
         } else {
             continue;
         }
-        s = s.trim();
+        // A name record may carry its terminator inside the stored length; GDI reads a C string.
+        const nul = s.indexOf('\0');
+        s = (nul < 0 ? s : s.slice(0, nul)).trim();
         if (!s) continue;
         const score = (platform === 3 ? 2 : 1) + (platform === 3 && language === 0x409 ? 1 : 0);
         if (score > bestScore) {
@@ -94,6 +99,23 @@ export interface SfntFace {
     /** OS/2 usWeightClass, 400 when the table is absent. */
     weight: number;
     italic: boolean;
+    /** tmExternalLeading as a fraction of the em, or null when the tables cannot say. */
+    externalLeadingEm: number | null;
+}
+
+/**
+ * The line gap GDI reports as tmExternalLeading: what the font's hhea line spacing adds
+ * beyond the usWinAscent + usWinDescent cell, never negative.
+ */
+function sfntExternalLeadingEm(data: Uint8Array): number | null {
+    const head = sfntTable(data, TAG_HEAD), hhea = sfntTable(data, TAG_HHEA), os2 = sfntTable(data, TAG_OS2);
+    if (!head || !hhea || !os2 || head + 20 > data.byteLength || hhea + 10 > data.byteLength || os2 + 78 > data.byteLength) return null;
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const unitsPerEm = dv.getUint16(head + 18);
+    if (!unitsPerEm) return null;
+    const lineSpacing = dv.getInt16(hhea + 4) - dv.getInt16(hhea + 6) + dv.getInt16(hhea + 8);
+    const cell = dv.getUint16(os2 + 74) + dv.getUint16(os2 + 76);
+    return Math.max(0, lineSpacing - cell) / unitsPerEm;
 }
 
 /** The names and style GDI selects a font file by. */
@@ -109,17 +131,22 @@ export function parseSfntFace(data: Uint8Array): SfntFace | null {
         weight: hasOs2 ? dv.getUint16(os2 + 4) || 400 : 400,
         // fsSelection bit 0: ITALIC.
         italic: hasOs2 ? (dv.getUint16(os2 + 62) & 1) !== 0 : false,
+        externalLeadingEm: sfntExternalLeadingEm(data),
     };
 }
 
 // The worker owns one guest process, so its FontFaceSet also scopes FR_PRIVATE fonts.
-interface InstalledFont { faces: FontFace[]; family: string; fullName: string | null; references: Map<number, number> }
+interface InstalledFont { faces: FontFace[]; family: string; fullName: string | null; externalLeadingEm: number | null; references: Map<number, number>; coverage: SfntCoverage | null }
 // @refuse(fonts added at run time are not part of a v1 savestate)
 const installedFonts = new Map<string, InstalledFont>();
 // @refuse(fonts added at run time are not part of a v1 savestate)
 const pendingFonts = new Map<string, Promise<InstalledFont | null>>();
 // @participant(gdi32)
 let fontGeneration = 0;
+// @refuse(fonts added at run time are not part of a v1 savestate)
+const memoryFontResources = new Map<number, string>();
+// @transient(handle counter for memory fonts, which a save refuses while any exist)
+let nextMemoryFontResource = 0x6f000000;
 
 /** A new guest container must not inherit installed faces or pending loads from the old one. */
 export function resetFontResources(): void {
@@ -130,6 +157,7 @@ export function resetFontResources(): void {
     invalidateTextExtentCache();
     installedFonts.clear();
     pendingFonts.clear();
+    memoryFontResources.clear();
 }
 
 /**
@@ -193,7 +221,7 @@ async function loadFontResource(resolvedPath: string, data: Uint8Array, generati
         if (generation !== fontGeneration) return null;
         Logger.log(LogCategory.GDI32,
             `AddFontResource: installed '${names.join("' / '")}' from "${resolvedPath}"`);
-        return { faces, family: face.family, fullName: face.fullName, references: new Map() };
+        return { faces, family: face.family, fullName: face.fullName, externalLeadingEm: face.externalLeadingEm, references: new Map(), coverage: parseSfntCoverage(new Uint8Array(buf)) };
     } catch (e) {
         Logger.warn(LogCategory.GDI32, `AddFontResource: FontFace load failed for "${resolvedPath}": ${e}`);
         return null;
@@ -229,6 +257,48 @@ export function isInstalledFontName(faceName: string): boolean {
         if (entry.family.toLowerCase() === name || entry.fullName?.toLowerCase() === name) return true;
     }
     return false;
+}
+
+/** tmExternalLeading of an installed font as a fraction of the em; null for any other face. */
+export function installedFontExternalLeadingEm(faceName: string): number | null {
+    const name = faceName.toLowerCase();
+    for (const entry of installedFonts.values()) {
+        if (entry.family.toLowerCase() === name || entry.fullName?.toLowerCase() === name) return entry.externalLeadingEm;
+    }
+    return null;
+}
+
+export function installedFontCoverage(faceName: string): SfntCoverage | null {
+    const name = faceName.toLowerCase();
+    for (const entry of installedFonts.values()) {
+        if (entry.family.toLowerCase() === name || entry.fullName?.toLowerCase() === name) return entry.coverage;
+    }
+    return null;
+}
+
+export function installedFontForCodePages(mask: number): string | null {
+    for (const entry of installedFonts.values()) {
+        if ((entry.coverage?.codePages ?? 0) & mask) return entry.family;
+    }
+    return null;
+}
+
+export async function addMemoryFontResource(data: Uint8Array): Promise<number> {
+    if (!parseSfntCoverage(data)) return 0;
+    const owned = new Uint8Array(data);
+    const handle = nextMemoryFontResource++;
+    const key = `memory-font:${handle}`;
+    if (await addFontResource(key, owned, 0x30) !== 1) return 0;
+    memoryFontResources.set(handle, key);
+    return handle;
+}
+
+export function removeMemoryFontResource(handle: number): boolean {
+    const key = memoryFontResources.get(handle >>> 0);
+    if (!key) return false;
+    if (!removeFontResource(key, 0x30)) return false;
+    memoryFontResources.delete(handle >>> 0);
+    return true;
 }
 
 /** Uninstall a font previously added by addFontResource. Returns false when the

@@ -120,6 +120,21 @@ bun tools/wgb-compress.ts game.wgb game.packed.wgb --block-kib 64
 
 `wgb.ts` edits store-only bundles; edit the store-only source and compress again.
 
+### Indexed Vorbis audio
+
+WGB readers also support ZIP method 22337 (`0x5741`) for 16-bit PCM WAV
+members stored as Vorbis. Reads return the original WAV header and trailer and
+the decoded PCM samples. The decoded file keeps the original size, and the ZIP
+CRC-32 describes the reconstructed bytes. Vorbis encoding is lossy.
+
+A STORED `wgb-audio.idx` member holds the versioned, CRC-checked audio index.
+Each row binds a member's name, local header offset, sizes and CRC-32 to its
+WAV layout and Vorbis chunk offsets. Each chunk starts with a preroll packet so
+range reads can decode it independently. A chunk is limited to 1 MiB of encoded
+data, including packet framing, and 24,576 decoded sample frames before
+trimming. A manifest can require the index with
+`"audioIndex": { "member": "wgb-audio.idx", "version": 1 }`.
+
 ## Inspecting & patching: `wgb.ts`
 
 A unified archive tool for existing bundles:
@@ -131,6 +146,14 @@ bun tools/wgb.ts extract game.wgb ./out    # (alias: x)
 bun tools/wgb.ts replace game.wgb path/in/zip local-file
 bun tools/wgb.ts patch-manifest game.wgb …  # (alias: pm)
 ```
+
+To test a game in the protected CPU mode, open its usual game URL with `wwtMode=protected` in the query string. If that resolves a compatibility issue, set the choice in the game’s store-only bundle before publishing or compressing it. The command updates the specified file in place.
+
+```sh
+bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
+```
+
+An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
 
 ## Bringing your own game
 
@@ -163,6 +186,12 @@ BottleShip is the engine; you supply games you legally own. Three ways to get a 
 
 ## Other installer payloads
 
+`bun tools/iso-to-wgb.ts image.iso output.wgb --exe bin/game.exe` converts a disc image.
+Use `--list` to inspect the disc first. When a detected installer omits the original
+executable from its payload and the file lives separately on the disc, specify its disc
+path with `--disc-exe Protect/bin/game.exe`. The converter adds that file at the explicit
+`--exe` destination and rejects overwriting an installer file at that path.
+
 `bun tools/msi-extract.ts installer.msi output-dir [--root INSTALLDIR] [--list]`
 reads a selected installed tree from MSI File, Component and Directory tables. It
 restores long filenames and extracts embedded cabinets or cabinets beside the MSI,
@@ -192,10 +221,13 @@ The browser's installer and ZIP imports use the same readers:
 | RAR4 / RAR SFX | Stored entries and non-solid version-29 LZ/PPMd blocks, including coding-table changes; header and file CRCs. Standard E8/E8E9, RGB, audio and delta filters; arbitrary VM programs are rejected |
 
 RAR4 split volumes, solid groups, encryption, Unicode filename coding and other compression
-versions are rejected explicitly. RAR5 retains its existing stored-entry and multi-volume
-reader. `bun tools/rar-extract.ts archive.rar output-dir` also detects RAR4 SFX files.
-PPMd uses the shared Rust WASM backend; rebuild it with `bun run build:unpack-streaming`
-after changing the codec. Wise and VISE script variants and compression methods outside
+versions are rejected explicitly. `bun tools/rar-extract.ts archive.rar output-dir` also
+detects RAR4 SFX files. RAR5 stored entries and stored multi-volume sets use the same
+command. For independent compressed RAR5 entries with codec version 0, pass `--rar50`.
+That mode verifies the decompressed CRC and rejects split or solid compressed entries.
+PPMd uses the shared Rust WASM backend. The RAR4 reader handles recognized standard filters
+in LZ and PPMd blocks and rejects unsupported VM programs. Rebuild the codec with
+`bun run build:unpack-streaming` after changing it. Wise and VISE script variants and compression methods outside
 these static layouts fail explicitly.
 
 `bun tools/nsis-extract.ts installer.exe output-dir [--list]` reads static file sections

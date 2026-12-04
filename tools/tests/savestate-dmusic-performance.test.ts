@@ -16,6 +16,7 @@ import {
     PORT_FIELDS, SEGMENT_STATE_FIELDS, SINK_FIELDS, SYNTH_CHANNEL_FIELDS, SYNTH_FIELDS, SYNTH_VOICE_FIELDS, type SavedAudioPath,
     type SavedModule, type SavedPerformance, type SavedPort, type SavedSegmentState,
 } from "../../src/worker/modules/dmusic-savestate";
+import { TimeService } from "../../src/worker/runtime/time";
 import { DirectSoundSink } from "../../src/worker/modules/dmusic-sink";
 import { guidBytes } from "../../src/worker/modules/dpnet/constants";
 import { DMUS_IO_INST_PATCH } from "../../packages/formats/src/dmusic/band";
@@ -381,7 +382,7 @@ const restoredOf = <T extends DMusicObject>(back: { roots: DMusicObject[] }, typ
 describe("dmusic without music", () => {
     test("nothing created saves and restores an empty module", () => {
         const snap = capture();
-        expect(snap.section).toEqual({ performances: [], ports: [], pathOutputs: [], messages: [], pumpTimer: -1 });
+        expect(snap.section).toEqual({ performances: [], ports: [], pathOutputs: [], volumeFades: [], messages: [], pumpTimer: -1 });
         const back = restore(snap);
         expect(again(back)).toBe(first(snap));
         expect(back.module.savestateRefusal()).toBeNull();
@@ -500,6 +501,7 @@ describe("dmusic with music playing", () => {
         expect(primary2!.state!.parts.map(p => p.variation)).toEqual(s.primary.state!.parts.map(p => p.variation));
         expect(sting2!.state!.pattern).toBe(motif2!.segment!.fixedPattern!.pattern);
         expect(effect2!.state!.output).toBe(path2);
+        expect(effect2!.state!.audioPath).toBe(path2);
         expect(effect2!.state!.wavePosition).toBe(s.effect.state!.wavePosition);
         for (const [b, l] of [[primary2, s.primary], [effect2, s.effect], [sting2, s.sting], [queued2, s.queued]] as const) {
             expect(BaseComObject.captureComBase(b!)).toEqual(BaseComObject.captureComBase(l));
@@ -597,6 +599,8 @@ describe("dmusic saved fields of the playing objects", () => {
     test("every saved value of a port, a performance, a segment state, an audio path and the module comes back", () => {
         scene();
         const snap = capture();
+        const pathState = (s: Snapshot): SavedAudioPath => s.objects.find(([tag, data]) =>
+            tag === "dmusic-audiopath" && (data as unknown as SavedAudioPath).sink !== null)![1] as unknown as SavedAudioPath;
         const edit = (change: (s: Snapshot) => void, check?: (back: { roots: DMusicObject[] }) => void): void => {
             const copy: Snapshot = { ...structuredClone({ objects: snap.objects, section: snap.section }), blobs: snap.blobs, refs: snap.refs };
             change(copy);
@@ -615,7 +619,7 @@ describe("dmusic saved fields of the playing objects", () => {
         edit((s) => { of<SavedPort>(s, "dmusic-port").sink = null; });
         for (const key of ["bufferBytes", "scratch", "writeOffset", "silentBytes"] as const) {
             edit((s) => { of<SavedPort>(s, "dmusic-port").sink![key] += 4; });
-            edit((s) => { of<SavedAudioPath>(s, "dmusic-audiopath").sink![key] += 4; });
+            edit((s) => { pathState(s).sink![key] += 4; });
         }
         edit((s) => { of<SavedPort>(s, "dmusic-port").sink!.playing = false; });
         edit((s) => { of<SavedPort>(s, "dmusic-port").synth.masterGain = 0.25; });
@@ -627,9 +631,10 @@ describe("dmusic saved fields of the playing objects", () => {
             expect(restoredOf(back, PerformanceObject).directMusic).toBeNull();
         });
         edit((s) => { of<SavedPerformance>(s, "dmusic-performance").engine!.now += 1; });
-        for (const key of ["pathType", "buffer", "channels"] as const) edit((s) => { of<SavedAudioPath>(s, "dmusic-audiopath")[key] += 1; });
-        edit((s) => { of<SavedAudioPath>(s, "dmusic-audiopath").performance = -1; });
+        for (const key of ["pathType", "buffer", "channels", "volume", "volumeFrom", "volumeTarget", "volumeStarted", "volumeDuration"] as const) edit((s) => { pathState(s)[key] += 1; });
+        edit((s) => { pathState(s).performance = -1; });
         edit((s) => { of<SavedSegmentState>(s, "dmusic-segment-state").state!.grooveLevel += 1; });
+        edit((s) => { of<SavedSegmentState>(s, "dmusic-segment-state").state!.audioPath = -1; });
         edit((s) => { of<SavedSegmentState>(s, "dmusic-segment-state", 3).performance = -1; });
         edit((s) => { s.section.pumpTimer += 1; });
         edit((s) => { s.section.messages[0]![0] += 8; });
@@ -666,7 +671,7 @@ describe("dmusic saved fields of the playing objects", () => {
             .toEqual(keys(SYNTH_VOICE_FIELDS).filter(k => k !== "channel" && k !== "region"));
         expect(Object.keys(port.sink!).sort()).toEqual(keys(SINK_FIELDS));
         expect(Object.keys(of<SavedPort>(capture(), "dmusic-port")).sort()).toEqual(DMUSIC_SCHEMA.savedPort);
-        expect(savestateParticipants.schemas().dmusic).toEqual({ version: 5, schemaHash: "2c7000ebe28c598d" });
+        expect(savestateParticipants.schemas().dmusic).toEqual({ version: 7, schemaHash: "c41279b80774487e" });
     });
 });
 
@@ -753,6 +758,9 @@ describe("dmusic object lifetimes", () => {
             flags.__savestates = saving;
             const c = content();
             const { perf, port } = audio();
+            // Include the lazily created default path in the baseline allocation count.
+            call("IDirectMusicPerformance8_GetDefaultAudioPath", [ptrOf(perf), OUT]);
+            at<AudioPathObject>(view().getUint32(OUT, true)).release();
             const composer = make<ComposerObject>(CLSID_DirectMusicComposer);
             expect(call("IDirectMusicStyle8_GetDefaultBand", [ptrOf(c.race), OUT])).toBe(0);
             const band = at<DMusicObject>(view().getUint32(OUT, true));
@@ -819,4 +827,30 @@ describe("dmusic object lifetimes", () => {
         const channel = of<SavedPort>(capture(ours().filter(o => o !== s.kit)), "dmusic-port").synth.channels.find(ch => ch.id === 7)!;
         expect(channel.collection).toBe(-1);
     });
+});
+
+
+test("an in-progress audio-path fade resumes through capture and restore", () => {
+    const clock = TimeService.getInstance(), readNow = clock.nowMs;
+    let now = 0;
+    clock.nowMs = () => now;
+    try {
+        const s = scene();
+        const volumes: number[] = [];
+        sound.exports.idirectsoundbuffer8_setvolume = (_c, _m, a) => { volumes.push(a[1]!); return 0; };
+        expect(call("IDirectMusicAudioPath_SetVolume", [ptrOf(s.path), -1000, 100])).toBe(0);
+        now = 50; internals.pump();
+        expect(s.path.volume).toBe(-500);
+        const snap = capture();
+        expect(snap.section.volumeFades).toHaveLength(1);
+        const back = restore(snap);
+        const path = restoredAt!.get(ptrOf(s.path)) as AudioPathObject;
+        expect(again(back)).toBe(first(snap));
+        expect(path.volume).toBe(-500);
+        expect((back.module as unknown as Internals).volumeFades.has(path)).toBe(true);
+        now = 100; (back.module as unknown as Internals).pump();
+        expect(path.volume).toBe(-1000);
+        expect(volumes.at(-1)).toBe(-1000);
+        expect((back.module as unknown as Internals).volumeFades.size).toBe(0);
+    } finally { clock.nowMs = readNow; }
 });

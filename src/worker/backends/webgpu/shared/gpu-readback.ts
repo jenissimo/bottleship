@@ -1,5 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { decodeDxtToRgba, D3DFMT_DXT1, D3DFMT_DXT3, D3DFMT_DXT5 } from "./dxt";
+import { gpuDeviceLifecycle } from "../../../core/gpu/gpu-device-lifecycle";
 
 /**
  * Read one mip level of a GPUTexture back to RGBA8, via copyTextureToBuffer + mapAsync.
@@ -8,7 +9,7 @@ import { decodeDxtToRgba, D3DFMT_DXT1, D3DFMT_DXT3, D3DFMT_DXT5 } from "./dxt";
  * in one place instead of being re-derived per backend.
  */
 /** Bytes per texel of the attachment formats this reader can copy out. */
-function readbackTexelBytes(format: GPUTextureFormat): number | null {
+export function readbackTexelBytes(format: GPUTextureFormat): number | null {
     switch (format) {
         case "r16float": return 2;
         case "rg16float": return 4;
@@ -222,5 +223,216 @@ export async function readGpuTextureStats(
         };
     } finally {
         readback.destroy();
+    }
+}
+
+// ── Readback service ────────────────────────────────────────────────────────────────────
+// The render-side half of every guest-visible read of GPU-authored pixels: texture + region
+// in, the region's rows in the texture's own format out, handed to the caller's sink inside
+// the mapping window. It owns what every API's readback needs and none should re-derive —
+// the staging pool, 256-byte row alignment, device loss and the stale-generation drop — and
+// nothing API-specific: the guest layout, format conversion and where the bytes land are
+// the sink's.
+
+/** A rect of one mip level, in texels. */
+export interface TextureRegion {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+/**
+ * Receives one readback. Row r of the region starts at `r * stride` in `rows` and holds
+ * `rowBytes` bytes in `format` (with a `convert` hook: in the conversion's output layout,
+ * and `format` still names the source texture). It runs after an await, which is where WASM
+ * growth detaches a plain guest view, so any guest view it writes through must be derived
+ * inside the call. False reports a refused landing (bounds, protection).
+ */
+export type ReadbackSink = (
+    rows: Uint8Array, stride: number, rowBytes: number, height: number, format: GPUTextureFormat,
+) => boolean;
+
+export interface TextureReadbackRequest {
+    /** Pool key: one MAP_READ staging buffer per owner, grown to its largest region. */
+    owner: object;
+    texture: GPUTexture;
+    region: TextureRegion;
+    mipLevel?: number;
+    /** Array layer (cube face) to read; 0 when omitted. */
+    layer?: number;
+    /** Re-checked once the map resolves; false drops bytes that belong to a superseded
+     *  generation of the resource (rewritten, retextured or torn down meanwhile). */
+    stillCurrent?: () => boolean;
+    /** Convert on the GPU before the copy out, so the sink receives the caller's pixel
+     *  layout instead of the texture's. */
+    convert?: ReadbackConversion;
+}
+
+/** A conversion pass's result: `size` bytes (a multiple of 4) in `buffer` (COPY_SRC), the
+ *  region's rows packed `rowBytes` apart. */
+export interface ReadbackConversionOutput {
+    buffer: GPUBuffer;
+    size: number;
+    rowBytes: number;
+}
+
+/**
+ * A GPU-side format conversion run inside a readback: `encode` records a pass that writes
+ * `region` of `texture`, already converted, into a buffer it owns; the service then copies
+ * that buffer to its staging and maps it. `release` runs once the mapping is gone, so the
+ * conversion can pool its output buffer.
+ */
+export interface ReadbackConversion {
+    encode(encoder: GPUCommandEncoder, texture: GPUTexture, region: TextureRegion): ReadbackConversionOutput | null;
+    release(output: ReadbackConversionOutput): void;
+}
+
+/** Legacy guest waits counted at the API boundary, separate from the background Glide mirror. */
+export const legacyReadbackCounters = {
+    openglReadPixels: 0,
+    glideLfbReadback: 0,
+    glideMirrorPump: 0,
+};
+
+export const textureReadbackCounters = {
+    /** copyTextureToBuffer + mapAsync round trips submitted. */
+    roundTrips: 0,
+    /** Region bytes handed to a sink that landed them (unpadded). */
+    bytesLanded: 0,
+    /** Staging buffers created: pool misses, growth, and throwaways for concurrent reads. */
+    stagingCreated: 0,
+    /** Maps that completed for a superseded generation (device or resource) and were dropped. */
+    dropped: 0,
+    /** Refused before submitting (no device, no layout, empty region), failed in flight, or
+     *  refused by the sink. */
+    failed: 0,
+    /** Why the last in-flight read failed (a lost device, a failed map), until taken. */
+    lastFailure: null as string | null,
+    reset(): void {
+        this.roundTrips = 0;
+        this.bytesLanded = 0;
+        this.stagingCreated = 0;
+        this.dropped = 0;
+        this.failed = 0;
+        this.lastFailure = null;
+    },
+};
+
+/** The reason the last failed read gave, once: a caller that refuses by name reports it. */
+export function takeReadbackFailure(): string | null {
+    const reason = textureReadbackCounters.lastFailure;
+    textureReadbackCounters.lastFailure = null;
+    return reason;
+}
+
+interface StagingSlot {
+    buffer: GPUBuffer;
+    capacity: number;
+    busy: boolean;
+    generation: number;
+}
+// @transient(host GPU staging buffers keyed by live resource objects)
+const stagingPool = new WeakMap<object, StagingSlot>();
+
+/** A staging buffer of at least `size` bytes for `owner`, and its release. A second read of
+ *  the same owner while the first still holds the mapping gets a throwaway. */
+function acquireStaging(
+    device: GPUDevice, owner: object, size: number, generation: number,
+): { buffer: GPUBuffer; release: () => void } {
+    const pooled = stagingPool.get(owner);
+    if (pooled && !pooled.busy && pooled.capacity >= size && pooled.generation === generation) {
+        pooled.busy = true;
+        return { buffer: pooled.buffer, release: () => releaseSlot(owner, pooled) };
+    }
+    textureReadbackCounters.stagingCreated++;
+    const buffer = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    if (pooled?.busy) {
+        return { buffer, release: () => { buffer.unmap(); buffer.destroy(); } };
+    }
+    pooled?.buffer.destroy();
+    const slot: StagingSlot = { buffer, capacity: size, busy: true, generation };
+    stagingPool.set(owner, slot);
+    return { buffer, release: () => releaseSlot(owner, slot) };
+}
+
+function releaseSlot(owner: object, slot: StagingSlot): void {
+    slot.buffer.unmap();
+    slot.busy = false;
+    // Released (or replaced) while this read was in flight: we are the last owner.
+    if (stagingPool.get(owner) !== slot) slot.buffer.destroy();
+}
+
+/** Drop `owner`'s staging buffer (resource teardown); a busy one is freed by its reader. */
+export function releaseReadbackStaging(owner: object): void {
+    const slot = stagingPool.get(owner);
+    if (!slot) return;
+    stagingPool.delete(owner);
+    if (!slot.busy) slot.buffer.destroy();
+}
+
+/**
+ * Copy `region` of `texture` to the CPU and hand its rows to `sink`. True when the sink
+ * landed them; false when nothing landed (refused, lost device, superseded generation).
+ */
+export async function readTextureRegion(
+    device: GPUDevice, request: TextureReadbackRequest, sink: ReadbackSink,
+): Promise<boolean> {
+    const { texture, region, convert } = request;
+    const texelBytes = readbackTexelBytes(texture.format);
+    if (!gpuDeviceLifecycle.isUsable() || (texelBytes === null && convert === undefined) ||
+        region.width <= 0 || region.height <= 0) {
+        textureReadbackCounters.failed++;
+        return false;
+    }
+    const generation = gpuDeviceLifecycle.generation();
+    let converted: ReadbackConversionOutput | null = null;
+    let staging: { buffer: GPUBuffer; release: () => void } | null = null;
+    try {
+        const encoder = device.createCommandEncoder();
+        let rowBytes: number, stride: number, size: number;
+        if (convert !== undefined) {
+            converted = convert.encode(encoder, texture, region);
+            if (converted === null) {
+                textureReadbackCounters.failed++;
+                return false;
+            }
+            rowBytes = stride = converted.rowBytes;
+            size = converted.size;
+            staging = acquireStaging(device, request.owner, size, generation);
+            encoder.copyBufferToBuffer(converted.buffer, 0, staging.buffer, 0, size);
+        } else {
+            rowBytes = region.width * texelBytes!;
+            stride = Math.ceil(rowBytes / 256) * 256;
+            size = stride * region.height;
+            staging = acquireStaging(device, request.owner, size, generation);
+            encoder.copyTextureToBuffer(
+                { texture, mipLevel: request.mipLevel ?? 0, origin: { x: region.x, y: region.y, z: request.layer ?? 0 } },
+                { buffer: staging.buffer, bytesPerRow: stride },
+                { width: region.width, height: region.height, depthOrArrayLayers: 1 },
+            );
+        }
+        device.queue.submit([encoder.finish()]);
+        textureReadbackCounters.roundTrips++;
+        await staging.buffer.mapAsync(GPUMapMode.READ, 0, size);
+        if (gpuDeviceLifecycle.generation() !== generation || !gpuDeviceLifecycle.isUsable() ||
+            (request.stillCurrent !== undefined && !request.stillCurrent())) {
+            textureReadbackCounters.dropped++;
+            return false;
+        }
+        const rows = new Uint8Array(staging.buffer.getMappedRange(0, size));
+        if (!sink(rows, stride, rowBytes, region.height, texture.format)) {
+            textureReadbackCounters.failed++;
+            return false;
+        }
+        textureReadbackCounters.bytesLanded += rowBytes * region.height;
+        return true;
+    } catch (e) {
+        textureReadbackCounters.failed++;
+        textureReadbackCounters.lastFailure = e instanceof Error ? e.message : String(e);
+        return false;
+    } finally {
+        staging?.release();
+        if (converted !== null) convert!.release(converted);
     }
 }

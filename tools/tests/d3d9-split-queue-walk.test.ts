@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split-queue-walk';
+import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split/queue-walk';
 import { WBUF_ARG_PAYLOAD, WBUF_ARG_SHADER_CONSTANT, WBUF_ARG_UP_DRAW } from '../../src/worker/core/thunking/wbuf-format';
 
 const PLAIN = 40, CONST = 41, UP = 42, NOHANDLER = 43, SPLIT = 0xffff;

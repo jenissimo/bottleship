@@ -15,7 +15,6 @@ import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-const PORT = 3971;
 const WORKDIR = join(tmpdir(), `bs-sidecar-test-${process.pid}`);
 const LOGS = join(WORKDIR, "logs");
 const ENTRY = join(import.meta.dir, "..", "dev-sidecar", "dev-sidecar.ts");
@@ -25,11 +24,28 @@ mkdirSync(LOGS, { recursive: true });
 
 const child = Bun.spawn(["bun", "run", ENTRY], {
   cwd: WORKDIR,
-  env: { ...process.env, BS_SIDECAR_PORT: String(PORT) },
+  // Port 0: the OS picks a free port, so concurrent suites never share one sidecar.
+  env: { ...process.env, BS_SIDECAR_PORT: "0" },
   stdin: "ignore",
-  stdout: "ignore",
+  stdout: "pipe",
   stderr: "ignore",
 });
+/** The port the sidecar reports it bound; stdout keeps draining afterwards so it never blocks. */
+async function boundPort(stream: ReadableStream<Uint8Array>): Promise<number> {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("sidecar exited before reporting its port");
+    text += decoder.decode(value, { stream: true });
+    const match = text.match(/Server started on \S+:(\d+)/);
+    if (match) {
+      void (async () => { while (!(await reader.read()).done) { /* drain */ } })();
+      return Number(match[1]);
+    }
+  }
+}
+const PORT = await boundPort(child.stdout);
 afterAll(async () => {
   child.kill();
   await child.exited;

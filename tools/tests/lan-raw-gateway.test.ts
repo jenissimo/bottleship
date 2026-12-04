@@ -7,14 +7,15 @@ import { ipv4RawPacket } from "../../src/worker/modules/wsa-raw";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address, ipv6Address } from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
 // Compiling the native helper can exceed the default 5 s hook budget under full-gate load.
 beforeAll(buildNativeForTests, 120_000);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, label: string): Promise<void> {
-    const deadline = Date.now() + 8000;
-    while (!check()) { if (Date.now() > deadline) throw new Error("Timeout: " + label); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function echo(id: number, sequence: number, family: 4 | 6): Uint8Array {
     const bytes = Uint8Array.of(family === 4 ? 8 : 128,0,0,0,id >>> 8,id & 255,sequence >>> 8,sequence & 255,11,22,33,44);
     if (family === 4) { const checksum = internetChecksum(bytes); bytes[2] = checksum >>> 8; bytes[3] = checksum; }
@@ -31,7 +32,7 @@ test("native raw ICMP" + family + " echo NAT preserves identifiers and isolates 
     ] } });
     const port = await server.listen(), url = "http://127.0.0.1:" + port;
     const networks = [new LanNetwork(Uint8Array.of(2,0,0,8,0,1)), new LanNetwork(Uint8Array.of(2,0,0,8,0,2))];
-    const links = networks.map((network, index) => new RelayLink(url, "raw" + index, network, { transports: [transport] }));
+    const links = networks.map((network, index) => new RelayLink(url, "raw" + index, network, { transports: [transport], agent: relayAgent }));
     networks.forEach((network, index) => network.attach(links[index]));
     const tables = networks.map(network => new WsaSocketTable(network));
     try {

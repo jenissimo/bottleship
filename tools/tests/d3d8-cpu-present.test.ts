@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
+import { GpuWriteLedger } from '../../src/worker/core/gpu/gpu-write-ledger';
 import { System } from '../../src/worker/core/system';
 import { surfaceSyncManager } from '../../src/worker/modules/ddraw/surface-sync';
 import type { RenderSurface } from '../../src/worker/modules/ddraw/com-objects';
@@ -32,9 +33,10 @@ async function presentCpuFrame(dirty: boolean, hasView = true, presents = 1) {
         videoRouting: { resolvePlanePlan: () => ({ onScreen: false }) },
     };
     const adapter = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
+        gpuWrites: new GpuWriteLedger(),
         drawDiagCount: 0, presentInterval: 0, presentCount: 20,
         renderTarget: surface, frameSnapshot: {}, prevPresentTime: 0,
-        flushProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
+        submitProgrammablePending: () => {}, pumpLockReadbackPrefetch: () => {},
         renderer: {
             syncSurfaceFromMemory: (target: RenderSurface) => {
                 events.push('sync');

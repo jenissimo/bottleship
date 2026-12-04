@@ -3,11 +3,10 @@ import { RootNetworkNamespace } from "../../src/worker/core/network-namespace";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { createWsaActorTable } from "../../src/worker/modules/wsa-actor-table";
 import { ipv4Address, WSA } from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-    const deadline = Date.now() + 5000;
-    while (!await check()) { if (Date.now() > deadline) throw Error("Multicast actor delivery timeout"); await pause(2); }
-}
+const until = waitOn(lanTraffic);
 function child(host: RootNetworkNamespace, pid: number) {
     const lease = host.createChild(pid);
     const worker = new Worker(new URL("./fixtures/wsa-multicast-process-worker.ts", import.meta.url).href, { type: "module" });

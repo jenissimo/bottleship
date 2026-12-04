@@ -86,11 +86,13 @@ const ALLOWED = new Set<string>([
     // The renderSpace harness verb REPORTS the canvas as the canvas, side by side with the
     // guest extent — naming the two spaces is the opposite of confusing them.
     "src/worker/backends/webgpu/d3d9/d3d9-device.ts#getRenderSpace",
-    // Split D3D9: the emulator worker's present target, sent to the render worker's resolver.
-    "src/worker/render/d3d9-render-client.ts#syncPresentTarget",
+    // Split engine: the emulator worker's present target, sent to the render worker's resolver.
+    "src/worker/render/split/render-client.ts#syncPresentTarget",
     // DDraw: the no-WebGPU present. That 2D drawImage IS the present pass, and it owes the
     // same host-sized stretch the GPU one does — the scratch it copies from is guest-sized.
     "src/worker/modules/ddraw/presenter.ts#drawFrame",
+    // Glide: internal scale for an offscreen submission without a swap-chain image.
+    "src/worker/backends/webgpu/glide/glide-backend-executor.ts#resolveOffscreenScale",
     // OpenGL: drawable sizing + the two present routes.
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#getDrawableSize",
     "src/worker/backends/webgpu/opengl/opengl-backend-executor.ts#executeFrame",

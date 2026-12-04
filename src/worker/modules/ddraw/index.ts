@@ -16,6 +16,7 @@ import { System } from '../../core/system';
 import { DDrawContext } from './context';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { DDrawPresenter } from './presenter';
+import { resetDDrawWorkerCapture } from './worker-capture';
 import { framePacer } from '../../core/frame-pacer';
 import { WebGPUBackend } from '../../backends/webgpu/webgpu-backend';
 import { DDrawWebGPUExecutor } from '../../backends/webgpu/ddraw/ddraw-backend-executor';
@@ -97,6 +98,7 @@ import { resolveBitmapRgba, bitmapHasPixelSource } from '../gdi32/bitmap-resolve
 import { setAuthorityCpu } from './surface-sync';
 import { startCapture as frameCaptureStart } from './frame-capture';
 import type { CapturedFrame } from './frame-capture-types';
+import { readTextureRegion } from "../../backends/webgpu/shared/gpu-readback";
 
 // Frame Debug Snapshot types
 export type FrameDebugSnapshot = {
@@ -197,6 +199,7 @@ export class DDraw implements IModule {
 
     setBackend(backend: WebGPUBackend): void {
         if (this.context) {
+            resetDDrawWorkerCapture(this.context);
             this.context.executor?.destroy();
             this.context.backend = backend;
             this.context.executor = new DDrawWebGPUExecutor(backend);
@@ -500,54 +503,45 @@ export class DDraw implements IModule {
         this.context.executor?.flush();
 
         const w = state.width, h = state.height;
-        const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
-        device.pushErrorScope("validation");
-        const buf = device.createBuffer({
-            size: bytesPerRow * h,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-        const enc = device.createCommandEncoder();
-        enc.copyTextureToBuffer(
-            { texture: state.gpuTexture },
-            { buffer: buf, bytesPerRow },
-            { width: w, height: h, depthOrArrayLayers: 1 },
-        );
-        queue.submit([enc.finish()]);
-        const verr = await device.popErrorScope();
-        if (verr) {
-            recordGpuError("scope", "ddrawSurfaceProbe", verr.message);
-            buf.destroy();
-            return { err: `validation: ${verr.message}` };
-        }
-        await buf.mapAsync(GPUMapMode.READ);
-        const data = new Uint8Array(buf.getMappedRange());
         let min = 255, max = 0, nonBlack = 0;
         let sum = 0;
         const grid: number[][] = [];
-        for (let gy = 0; gy < 8; gy++) {
-            const row: number[] = [];
-            for (let gx = 0; gx < 8; gx++) {
-                const x = Math.floor(((gx + 0.5) / 8) * w);
-                const y = Math.floor(((gy + 0.5) / 8) * h);
-                const o = y * bytesPerRow + x * 4;
-                row.push((data[o] << 16) | (data[o + 1] << 8) | data[o + 2]);
+        device.pushErrorScope("validation");
+        // The copy is submitted before readTextureRegion first awaits, so the scope covers it.
+        const landing = readTextureRegion(device, {
+            owner: state, texture: state.gpuTexture, region: { x: 0, y: 0, width: w, height: h },
+        }, (data, bytesPerRow) => {
+            for (let gy = 0; gy < 8; gy++) {
+                const row: number[] = [];
+                for (let gx = 0; gx < 8; gx++) {
+                    const x = Math.floor(((gx + 0.5) / 8) * w);
+                    const y = Math.floor(((gy + 0.5) / 8) * h);
+                    const o = y * bytesPerRow + x * 4;
+                    row.push((data[o] << 16) | (data[o + 1] << 8) | data[o + 2]);
+                }
+                grid.push(row);
             }
-            grid.push(row);
-        }
-        // Full-coverage stats on a subsampled lattice (every 7th px) to keep it fast.
-        for (let y = 0; y < h; y += 7) {
-            for (let x = 0; x < w; x += 7) {
-                const o = y * bytesPerRow + x * 4;
-                const lum = (data[o] + data[o + 1] + data[o + 2]) / 3;
-                if (lum < min) min = lum;
-                if (lum > max) max = lum;
-                sum += lum;
-                if (lum > 2) nonBlack++;
+            // Full-coverage stats on a subsampled lattice (every 7th px) to keep it fast.
+            for (let y = 0; y < h; y += 7) {
+                for (let x = 0; x < w; x += 7) {
+                    const o = y * bytesPerRow + x * 4;
+                    const lum = (data[o] + data[o + 1] + data[o + 2]) / 3;
+                    if (lum < min) min = lum;
+                    if (lum > max) max = lum;
+                    sum += lum;
+                    if (lum > 2) nonBlack++;
+                }
             }
+            return true;
+        });
+        const verr = await device.popErrorScope();
+        if (verr) {
+            recordGpuError("scope", "ddrawSurfaceProbe", verr.message);
+            await landing;
+            return { err: `validation: ${verr.message}` };
         }
+        if (!await landing) return { err: "readback did not land" };
         const samples = Math.ceil(h / 7) * Math.ceil(w / 7);
-        buf.unmap();
-        buf.destroy();
         return {
             ptr: `0x${want.toString(16)}`, w, h, fmt: state.gpuTextureFormat ?? "?",
             min: Math.round(min), max: Math.round(max), avg: +(sum / samples).toFixed(2),
@@ -643,6 +637,7 @@ export class DDraw implements IModule {
             ddraw7ObjectAddr: 0,
             usedVidMem: 0,
             textureHandles: new Map(),
+            matrices: new Set(),
             nextTextureHandle: 1,
             defaults: {
                 displayRefreshHz: 60,
@@ -713,6 +708,7 @@ export class DDraw implements IModule {
             const state = primaryObj.getState();
             if (!isRenderSurface(state)) return;
             const locked = state.activeLeaseId !== undefined;
+            if (locked && ctx.presenter.hasPendingCommit(state)) return;
             const indexedCpu = state.format.bpp === 8 && state.everLocked && state.mode === 'CPU'
                 && state.gpuWrittenVersion !== state.version;
             if (!locked && !indexedCpu) return;
@@ -850,6 +846,7 @@ export class DDraw implements IModule {
         this.primaryScanout.reset();
 
         if (this.context) {
+            resetDDrawWorkerCapture(this.context);
             this.flushDeferredSurfacePtrFrees();
             freeExecuteBufferScratch(this.context.process.memory);
             freeStridedDrawScratch(this.context.process.memory);
@@ -874,6 +871,7 @@ export class DDraw implements IModule {
                 // Note: GPU resources will be cleaned up by deferred destruction in executor
                 this.context.textureHandles.clear();
             }
+            this.context.matrices.clear();
             this.context.nextTextureHandle = this.context.defaults.nextTextureHandleStart;
             
             // Rebuild the GPU executor — pipeline/depth/texture caches are keyed for one

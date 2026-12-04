@@ -79,6 +79,9 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("GetTextExtentPointA", 4),
         makeFunc("GetTextExtentExPointA", 7),
         makeFunc("GetCharWidthA", 4),
+        makeFunc("GetCharWidthW", 4),
+        makeFunc("GetCharWidth32A", 4),
+        makeFunc("GetCharWidth32W", 4),
         makeFunc("ExtTextOutA", 8),
 
         // Bitmap creation
@@ -159,6 +162,8 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("SetWindowOrgEx", 4),
         makeFunc("SetBrushOrgEx", 4),
         makeFunc("GetObjectType", 1),
+        makeFunc("GetBitmapDimensionEx", 2),
+        makeFunc("SetBitmapDimensionEx", 4),
         makeFunc("Arc", 9),
         makeFunc("Chord", 9),
         makeFunc("CreateBitmapIndirect", 1),
@@ -231,6 +236,17 @@ export const gdi32Module: ModuleDescriptor = {
         makeFunc("PtInRegion", 3),
         makeFunc("GetCharABCWidthsA", 4),
         makeFunc("GetCharABCWidthsW", 4),
+        makeFunc("GetCharABCWidthsFloatA", 4),
+        makeFunc("GetCharABCWidthsFloatW", 4),
+        // Declared for its stack shape; there is no handler. Outline metrics would send the
+        // caller on to native glyph outlines (GGO_NATIVE), which GetGlyphOutline refuses.
+        makeFunc("GetOutlineTextMetricsA", 3),
+
+        makeFunc("GetCharacterPlacementA", 6),
+        makeFunc("GetGlyphOutlineA", 7),
+        makeFunc("GetGlyphOutlineW", 7),
+        makeFunc("GetKerningPairsA", 3),
+        makeFunc("GetKerningPairsW", 3),
 
         // Auto-generated from reference signatures
         makeFunc("CreateBrushIndirect", 1),

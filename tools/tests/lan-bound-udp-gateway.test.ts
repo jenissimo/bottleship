@@ -6,12 +6,12 @@ import {parseIpv6} from "../../packages/lan/src/ip-address";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import {WsaSocketTable,WsaFailure,WSA,ipv4Address,ipv6Address} from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
-const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean|Promise<boolean>,label:string):Promise<void>{
-    const deadline=Date.now()+10000;
-    while(!await check()){if(Date.now()>=deadline)throw Error("Timeout: "+label);await pause(2);}
-}
+const until = waitOn(lanTraffic, { idleMs: 10000 });
 async function send(run:()=>number):Promise<number>{
     let count=0;
     await until(()=>{try{count=run();return true;}catch(error){if(error instanceof WsaFailure&&error.code===WSA.EWOULDBLOCK)return false;throw error;}},"UDP writable");
@@ -47,7 +47,7 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
         const ips=family===4?["203.0.113.141","203.0.113.142"]:["2001:db8::141","2001:db8::142"];
         const server=createLanServer({port:0,gateway:{nativeUdpHelperPath:await buildBoundUdpHelper(),routes:ips.map((address,index)=>({host,address,ports:[ports[index]],protocols:["udp" as const]}))}});
         const relayPort=await server.listen(),network=new LanNetwork();
-        const link=new RelayLink("http://127.0.0.1:"+relayPort,"udp-multiple-peers",network,{transports:[transport]});
+        const link=new RelayLink("http://127.0.0.1:"+relayPort,"udp-multiple-peers",network,{transports:[transport],agent:relayAgent});
         network.attach(link);const table=new WsaSocketTable(network);
         let nativePort=0;
         try{
@@ -94,7 +94,7 @@ for(const transport of ["websocket","polling"] as const)test("bound helper alias
     const remotePort=native.address().port,ips=[Uint8Array.of(203,0,113,151),Uint8Array.of(203,0,113,152)];
     const server=createLanServer({port:0,gateway:{nativeUdpHelperPath:await buildBoundUdpHelper(),routes:ips.map(ip=>({host:"127.0.0.1",address:ip.join("."),ports:[remotePort],protocols:["udp" as const]}))}});
     const port=await server.listen(),network=new LanNetwork();
-    const link=new RelayLink("http://127.0.0.1:"+port,"udp-native-alias",network,{transports:[transport]});
+    const link=new RelayLink("http://127.0.0.1:"+port,"udp-native-alias",network,{transports:[transport],agent:relayAgent});
     network.attach(link);const table=new WsaSocketTable(network);
     try{
         await link.ready;

@@ -17,12 +17,11 @@ import {
     D3DRENDERSTATE_FOGEND,
     D3DRENDERSTATE_FOGSTART,
     D3DRENDERSTATE_FOGTABLEMODE,
-    D3DRENDERSTATE_FOGVERTEXMODE,
-    D3DRENDERSTATE_LIGHTING,
-    D3DRENDERSTATE_NORMALIZENORMALS,
-    D3DRENDERSTATE_RANGEFOGENABLE,
     D3DRENDERSTATE_TEXTUREFACTOR,
+    D3DCMP_LESSEQUAL,
+    D3DRENDERSTATE_ZBIAS,
     D3DRENDERSTATE_ZENABLE,
+    D3DRENDERSTATE_ZFUNC,
     D3DRENDERSTATE_ZWRITEENABLE,
     D3DTOP_DISABLE,
     D3DTSS_ALPHAARG0,
@@ -77,25 +76,22 @@ import { DxSamplerCache, dxSamplerShaderStatesKey, type SamplerSpec } from "../s
 import { decodeD3d8TssSampler } from "./d3d8-sampler";
 import { sanitizeViewportInto, type SanitizedViewport } from "../ddraw/types";
 import { dwordToFloat } from "../ddraw/dword-float";
+import { legacyDepthBias } from "../ddraw/depth-bias";
+import { mapDepthCompareFunction } from "../ddraw/pipeline-factory";
 import { pixelCenterClipDx, pixelCenterClipDy, withPixelCenterVersion } from "../pixel-center";
-import { buildD3D8PipelineKey, D3D8ShaderRegistry, type D3D8VsObject } from "./d3d8-shader-registry";
+import { buildD3D8PipelineKey, D3D8ShaderRegistry } from "./d3d8-shader-registry";
 import {
-    describeDeclInputs,
     ffpProjectedMask,
-    ffpVertexFogOutput,
     ffpVertexSpecKey,
     FFP_SYNTH_CONSTANT_COUNT,
-    FFP_SYNTH_MAX_TEXCOORDS,
     FFP_SYNTH_POSITION,
     FFP_SYNTH_LIGHTING,
     FFP_SYNTH_LIGHTING_SLOT,
-    isFfpVertexSpecSupported,
     synthesizeFfpVertexShader,
-    TTFF_PROJECTED,
     writeFfpVertexConstants,
-    type FfpVertexSpec,
 } from "./ffp-vertex-synth";
 import type { D3D8DeviceAdapter } from "./d3d8-device-adapter";
+import type { FfpVertexPlan } from "./d3d8-draw-planner";
 import type { DDrawWebGPUExecutor } from "../ddraw/ddraw-backend-executor";
 
 /** D3DTSS_CONSTANT — not in the shared ddraw constants table; mirrors d3d9-device.ts's
@@ -104,20 +100,6 @@ const D3DTSS_CONSTANT = 32;
 const D3DTSS_BUMPENVMAT00 = 7;
 const D3DTSS_BUMPENVLSCALE = 22;
 const D3DTSS_BUMPENVLOFFSET = 23;
-const D3DRENDERSTATE_VERTEXBLEND = 151;
-
-/** The render states a synthesized fixed-function vertex stage is a function of (besides
- *  the shader pair and each stage's TEXCOORDINDEX / TEXTURETRANSFORMFLAGS). */
-const FFP_VERTEX_RENDER_STATES = [
-    D3DRENDERSTATE_LIGHTING,
-    D3DRENDERSTATE_VERTEXBLEND,
-    D3DRENDERSTATE_NORMALIZENORMALS,
-    D3DRENDERSTATE_FOGENABLE,
-    D3DRENDERSTATE_FOGTABLEMODE,
-    D3DRENDERSTATE_FOGVERTEXMODE,
-    D3DRENDERSTATE_RANGEFOGENABLE,
-] as const;
-const FFP_VERTEX_STATE_WORDS = FFP_VERTEX_RENDER_STATES.length + FFP_SYNTH_MAX_TEXCOORDS * 2;
 
 /** A synthesized fixed-function vertex stage and the link state it implies. */
 export interface FfpVertexStage {
@@ -168,13 +150,9 @@ export class D3D8ProgrammableRenderer {
     private readonly ffpVertexStages = new Map<string, FfpVertexStage>();
     private readonly ffpVertexConstants = new Float32Array((FFP_SYNTH_CONSTANT_COUNT + FFP_VERTEX_LIGHTING_REGISTERS) * 4);
     private readonly ffpVertexLighting = new FfpVertexLightingPacker();
-    // resolveFfpVertexStage memo: the inputs of the last resolution, compared field-wise so a
-    // draw whose state has not changed resolves without allocating.
-    private readonly ffpMemoState = new Int32Array(FFP_VERTEX_STATE_WORDS);
-    private ffpMemoVs = -1;
-    private ffpMemoPs = -1;
-    private ffpMemoResult: FfpVertexStage | null = null;
-    private readonly ffpVertexRefusals = new Set<string>();
+    // The planner returns one object per spec, so its identity keys the last compile.
+    private ffpLastPlan: FfpVertexPlan | null | undefined = undefined;
+    private ffpLastStage: FfpVertexStage | null = null;
     private readonly viewportScratch: SanitizedViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
     private readonly drawViewportScratch: DrawViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
 
@@ -198,109 +176,33 @@ export class D3D8ProgrammableRenderer {
     /**
      * The vertex stage for a declaration-only vertex shader paired with a pixel shader:
      * D3D runs fixed-function vertex processing into the programmable pixel stage, so the
-     * link gets that processing as synthesized vs_1_1 (ffp-vertex-synth.ts). Null when the
-     * draw is not that pairing or needs fixed-function work the synthesis does not cover
-     * (vertex blending or unsupported texgen); such a draw stays on the fixed-function path.
-     *
-     * Called several times per draw; the answer is memoized on the state it depends on, so
-     * only a state change pays for building the spec.
+     * link gets that processing as synthesized vs_1_1 (ffp-vertex-synth.ts). Whether the
+     * pairing has one is the adapter's CPU planner's answer (d3d8-draw-planner.ts); this
+     * compiles the stage it names, once per spec.
      */
     resolveFfpVertexStage(adapter: D3D8DeviceAdapter, shaders: D3D8ShaderRegistry): FfpVertexStage | null {
-        const vsObj = shaders.getActiveVs();
-        if (!vsObj || vsObj.compiled) return null;
-        const ps = shaders.getActivePs()?.compiled;
-        if (!ps) return null;
-
-        const memo = this.ffpMemoState;
-        const rs = adapter.renderStates;
-        const ts = adapter.textureStates;
-        let hit = this.ffpMemoVs === shaders.activeVsHandle && this.ffpMemoPs === shaders.activePsHandle;
-        let w = 0;
-        for (let i = 0; i < FFP_VERTEX_RENDER_STATES.length; i++, w++) {
-            const v = rs[FFP_VERTEX_RENDER_STATES[i]!]! | 0;
-            if (memo[w] !== v) { memo[w] = v; hit = false; }
-        }
-        for (let stage = 0; stage < FFP_SYNTH_MAX_TEXCOORDS; stage++) {
-            const tci = ts[stage * 32 + D3DTSS_TEXCOORDINDEX]! | 0;
-            if (memo[w] !== tci) { memo[w] = tci; hit = false; }
-            w++;
-            const ttff = ts[stage * 32 + D3DTSS_TEXTURETRANSFORMFLAGS]! | 0;
-            if (memo[w] !== ttff) { memo[w] = ttff; hit = false; }
-            w++;
-        }
-        if (hit) return this.ffpMemoResult;
-        this.ffpMemoVs = shaders.activeVsHandle;
-        this.ffpMemoPs = shaders.activePsHandle;
-        this.ffpMemoResult = this.buildFfpVertexStage(adapter, vsObj, ps);
-        return this.ffpMemoResult;
+        const plan = adapter.ffpVertexPlanner.resolve(adapter.renderStates, adapter.textureStates, shaders);
+        if (plan === this.ffpLastPlan) return this.ffpLastStage;
+        this.ffpLastPlan = plan;
+        this.ffpLastStage = plan ? this.compileFfpVertexStage(plan) : null;
+        return this.ffpLastStage;
     }
 
-    private buildFfpVertexStage(
-        adapter: D3D8DeviceAdapter,
-        vsObj: D3D8VsObject,
-        ps: CompiledPs,
-    ): FfpVertexStage | null {
-        if (this.getRS(adapter, D3DRENDERSTATE_VERTEXBLEND) !== 0) {
-            return this.unsupportedFfpVertex("vertex blending with a programmable pixel shader");
-        }
-        const inputs = describeDeclInputs(vsObj.decl);
-        if (!inputs.hasPosition) return this.unsupportedFfpVertex("declaration has no position input");
-
-        // D3DTTFF_PROJECTED is honoured by ps_1_1-1_3 `tex` alone; ps_1_4 and later project
-        // explicitly (texld _dw / texldp), so there the flag is not part of the coordinate.
-        const projectiveTex = ps.prog.major === 1 && !ps.analysis.isPs14;
-        const outputs = new Set<number>(ps.analysis.readsTexcoord);
-        for (const n of ps.analysis.samplers) outputs.add(n);
-        const ts = adapter.textureStates;
-        const spec: FfpVertexSpec = {
-            lighting: this.getRS(adapter, D3DRENDERSTATE_LIGHTING) !== 0,
-            hasDiffuse: inputs.hasDiffuse,
-            hasSpecular: inputs.hasSpecular,
-            hasNormal: inputs.hasNormal,
-            normalizeNormals: this.getRS(adapter, D3DRENDERSTATE_NORMALIZENORMALS) !== 0,
-            texcoordComponents: inputs.texcoordComponents,
-            texcoords: [...outputs].filter(n => n < FFP_SYNTH_MAX_TEXCOORDS).sort((a, b) => a - b).map(n => {
-                const tci = ts[n * 32 + D3DTSS_TEXCOORDINDEX] >>> 0;
-                const ttff = ts[n * 32 + D3DTSS_TEXTURETRANSFORMFLAGS] | 0;
-                return {
-                    output: n,
-                    mode: tci >>> 16,
-                    set: tci & 0xffff,
-                    transformFlags: projectiveTex ? ttff : ttff & ~TTFF_PROJECTED,
-                };
-            }),
-            fog: ffpVertexFogOutput(
-                this.getRS(adapter, D3DRENDERSTATE_FOGENABLE),
-                this.getRS(adapter, D3DRENDERSTATE_FOGTABLEMODE),
-                this.getRS(adapter, D3DRENDERSTATE_FOGVERTEXMODE),
-            ),
-            rangeFog: this.getRS(adapter, D3DRENDERSTATE_RANGEFOGENABLE) !== 0,
-        };
-        if (!isFfpVertexSpecSupported(spec)) return this.unsupportedFfpVertex(
-            `texture-coordinate generation/transform unsupported: ${JSON.stringify(spec.texcoords)}`);
-        const key = ffpVertexSpecKey(spec);
-        let stage = this.ffpVertexStages.get(key);
+    private compileFfpVertexStage(plan: FfpVertexPlan): FfpVertexStage {
+        let stage = this.ffpVertexStages.get(plan.key);
         if (!stage) {
-            const projectedMask = ffpProjectedMask(spec);
+            const projectedMask = ffpProjectedMask(plan.spec);
             stage = {
-                lighting: spec.lighting ? { ...FFP_SYNTH_LIGHTING, normalRegister: inputs.hasNormal ? 3 : null } : null,
-                hasDiffuse: inputs.hasDiffuse,
-                hasSpecular: inputs.hasSpecular,
-                compiled: compileVertexShader(synthesizeFfpVertexShader(spec)),
-                variantKey: `${buildD3D8FfpVariantKey(0, projectedMask, null)}:fv${key}`,
+                lighting: plan.spec.lighting ? { ...FFP_SYNTH_LIGHTING, normalRegister: plan.hasNormal ? 3 : null } : null,
+                hasDiffuse: plan.hasDiffuse,
+                hasSpecular: plan.hasSpecular,
+                compiled: compileVertexShader(synthesizeFfpVertexShader(plan.spec)),
+                variantKey: `${buildD3D8FfpVariantKey(0, projectedMask, null)}:fv${plan.key}`,
                 projectedMask,
             };
-            this.ffpVertexStages.set(key, stage);
+            this.ffpVertexStages.set(plan.key, stage);
         }
         return stage;
-    }
-
-    private unsupportedFfpVertex(reason: string): null {
-        if (!this.ffpVertexRefusals.has(reason)) {
-            this.ffpVertexRefusals.add(reason);
-            Logger.warn(LogCategory.SYSTEM, `D3D8 fixed-function vertex stage unsupported: ${reason}; fallback cannot execute the bound pixel shader`);
-        }
-        return null;
     }
 
     /**
@@ -627,7 +529,10 @@ export class D3D8ProgrammableRenderer {
                     depthStencil: {
                         format: depthFormat,
                         depthWriteEnabled: zWrite !== 0,
-                        depthCompare: zEnable !== 0 ? "less-equal" : "always",
+                        depthCompare: zEnable !== 0
+                            ? mapDepthCompareFunction(this.getRS(adapter, D3DRENDERSTATE_ZFUNC) || D3DCMP_LESSEQUAL)
+                            : "always",
+                        ...legacyDepthBias(this.getRS(adapter, D3DRENDERSTATE_ZBIAS), zEnable !== 0, topology),
                     },
                 });
             } catch (error) {

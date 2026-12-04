@@ -3,15 +3,10 @@ import { expect, test } from "bun:test";
 import { createPublicLanServer as createLanServer } from "../../../packages/lan/test/public-server";
 import { configureNetplay, getNetplayState } from "./configure-netplay";
 import { lanNetwork } from "./lan-network";
+import { waitOn } from "../../../tools/tests/helpers/progress-wait";
+import { lanTraffic } from "../../../tools/tests/helpers/lan-progress";
 
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean): Promise<void> {
-    const deadline = Date.now() + 4000;
-    while (!check()) {
-        if (Date.now() > deadline) throw new Error("Network state timed out");
-        await pause(5);
-    }
-}
+const until = waitOn(lanTraffic);
 test("configuration is idempotent online and awaits a new ready after disconnect", async () => {
     const server = createLanServer({ port: 0 });
     const port = await server.listen(), config = { serverUrl: "http://127.0.0.1:" + port, room: "configure" };

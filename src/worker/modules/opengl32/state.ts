@@ -4,8 +4,9 @@
  */
 
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { legacyReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import {
-    OpenGLContext, GLDrawCommandType, GLTexGenState, mat4Multiply, VERT_FLOATS,
+    OpenGLContext, GLDrawCommandType, GLTexGenState, mat4Multiply, VERT_FLOATS, applyColorMaterial,
     CMD_I32, CMD_F32, CI_TYPE,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -21,7 +22,7 @@ import {
     DF_BLEND, DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_SCISSOR,
 } from "./context";
 import {
-    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
+    GL_RGBA, GL_RGB, GL_BGR, GL_BGRA, GL_RED, GL_ALPHA, GL_UNSIGNED_BYTE, GL_QUADS, GL_COLOR_BUFFER_BIT, GL_TRIANGLES,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS,
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_VALUE,
     GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_TEXTURE_2D,
@@ -32,7 +33,7 @@ import {
     GL_TEXTURE0,
     GL_FOG_MODE, GL_FOG_DENSITY, GL_FOG_START, GL_FOG_END, GL_FOG_COLOR,
     GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE,
-    GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL,
+    GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR, GL_SEPARATE_SPECULAR_COLOR,
     GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR, GL_POSITION,
     GL_SPOT_DIRECTION, GL_SPOT_EXPONENT, GL_SPOT_CUTOFF,
     GL_CONSTANT_ATTENUATION, GL_LINEAR_ATTENUATION, GL_QUADRATIC_ATTENUATION,
@@ -48,7 +49,6 @@ import {
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
     GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE,
     GL_RENDER, GL_SELECT, GL_FEEDBACK, GL_INVALID_OPERATION,
-    GL_STACK_OVERFLOW, GL_STACK_UNDERFLOW, NAME_STACK_MAX_DEPTH,
     GL_CLIP_PLANE0, GL_CLIP_PLANE5,
     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS,
     GL_UNPACK_SKIP_ROWS, GL_PACK_ALIGNMENT,
@@ -61,7 +61,9 @@ import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { convertPixelsToRGBA8 } from "./texture";
+import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
+import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
 // ---- Helpers ----
 
@@ -203,6 +205,7 @@ function emitScissorColorClear(ctx: OpenGLContext): void {
         d[o + 4] = r; d[o + 5] = g; d[o + 6] = b; d[o + 7] = a;
         d[o + 8] = 0; d[o + 9] = 0; d[o + 10] = 1;
         d[o + 11] = 0; d[o + 12] = 0; d[o + 13] = 0; d[o + 14] = 0;
+        d[o + 15] = 0; d[o + 16] = 0; d[o + 17] = 0;
     }
     arena.used = base + 6 * VERT_FLOATS;
 
@@ -285,26 +288,162 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
     }
     const getMem = () => ctx.process.getCurrentMemory();
 
+    function outsidePrimitive(): boolean {
+        if (!ctx.immediateMode) return true;
+        ctx.error = GL_INVALID_OPERATION;
+        return false;
+    }
+
+    // Integer colour components use the signed normalized range; positions and
+    // directions are ordinary integers and must not undergo this conversion.
+    function lightingValues(ptr: number, count: number, integer: boolean, color: boolean): number[] {
+        const mem = getMem();
+        const out: number[] = [];
+        for (let i = 0; i < count; i++) {
+            const value = integer ? readU32(mem, ptr + i * 4) | 0 : readF32(mem, ptr + i * 4);
+            out.push(integer && color ? Math.max(-1, value / 2147483647) : value);
+        }
+        return out;
+    }
+
+    function lightCall(args: number[], integer: boolean, vector: boolean): number {
+        if (!outsidePrimitive()) return 0;
+        const index = (args[0] >>> 0) - GL_LIGHT0;
+        const pname = args[1] >>> 0;
+        if (index < 0 || index >= ctx.lights.length) { ctx.error = GL_INVALID_ENUM; return 0; }
+        const color = pname === GL_AMBIENT || pname === GL_DIFFUSE || pname === GL_SPECULAR;
+        const count = color || pname === GL_POSITION ? 4 : pname === GL_SPOT_DIRECTION ? 3
+            : pname === GL_SPOT_EXPONENT || pname === GL_SPOT_CUTOFF
+                || pname === GL_CONSTANT_ATTENUATION || pname === GL_LINEAR_ATTENUATION
+                || pname === GL_QUADRATIC_ATTENUATION ? 1 : 0;
+        if (!count || (!vector && count !== 1)) { ctx.error = GL_INVALID_ENUM; return 0; }
+        const values = vector ? lightingValues(args[2] >>> 0, count, integer, color)
+            : [integer ? args[2] | 0 : bitsToF32(args[2])];
+        const value = values[0];
+        if ((pname === GL_SPOT_EXPONENT && !(value >= 0 && value <= 128))
+            || (pname === GL_SPOT_CUTOFF && !(value === 180 || (value >= 0 && value <= 90)))
+            || ((pname === GL_CONSTANT_ATTENUATION || pname === GL_LINEAR_ATTENUATION
+                || pname === GL_QUADRATIC_ATTENUATION) && !(value >= 0))) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        const light = ctx.lights[index];
+        switch (pname) {
+            case GL_AMBIENT: light.ambient.set(values); break;
+            case GL_DIFFUSE: light.diffuse.set(values); break;
+            case GL_SPECULAR: light.specular.set(values); break;
+            case GL_POSITION:
+            case GL_SPOT_DIRECTION: {
+                // GL 1.5 §2.14.2: both are captured in eye coordinates at set time.
+                // A spot direction uses Mu (upper-left 3x3), not the normal matrix.
+                const m = ctx.modelviewStack.stack[ctx.modelviewStack.top];
+                const w = pname === GL_POSITION ? values[3] : 0;
+                const target = pname === GL_POSITION ? light.position : light.spotDirection;
+                for (let row = 0; row < count; row++) {
+                    target[row] = m[row] * values[0] + m[4 + row] * values[1]
+                        + m[8 + row] * values[2] + m[12 + row] * w;
+                }
+                break;
+            }
+            case GL_SPOT_EXPONENT: light.spotExponent = value; break;
+            case GL_SPOT_CUTOFF: light.spotCutoff = value; break;
+            case GL_CONSTANT_ATTENUATION: light.constantAttenuation = value; break;
+            case GL_LINEAR_ATTENUATION: light.linearAttenuation = value; break;
+            case GL_QUADRATIC_ATTENUATION: light.quadraticAttenuation = value; break;
+        }
+        return 0;
+    }
+
+    function lightModelCall(args: number[], integer: boolean, vector: boolean): number {
+        if (!outsidePrimitive()) return 0;
+        const pname = args[0] >>> 0;
+        if (pname !== GL_LIGHT_MODEL_AMBIENT && pname !== GL_LIGHT_MODEL_TWO_SIDE
+            && pname !== GL_LIGHT_MODEL_LOCAL_VIEWER && pname !== GL_LIGHT_MODEL_COLOR_CONTROL) {
+            ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        if (!vector && pname === GL_LIGHT_MODEL_AMBIENT) { ctx.error = GL_INVALID_ENUM; return 0; }
+        const values = vector ? lightingValues(args[1] >>> 0,
+            pname === GL_LIGHT_MODEL_AMBIENT ? 4 : 1, integer, pname === GL_LIGHT_MODEL_AMBIENT)
+            : [integer ? args[1] | 0 : bitsToF32(args[1])];
+        if (pname === GL_LIGHT_MODEL_AMBIENT) ctx.lightModelAmbient.set(values);
+        else if (pname === GL_LIGHT_MODEL_COLOR_CONTROL) {
+            if (values[0] !== GL_SINGLE_COLOR && values[0] !== GL_SEPARATE_SPECULAR_COLOR) {
+                ctx.error = GL_INVALID_ENUM;
+                return 0;
+            }
+            ctx.hints.set(pname, values[0]);
+        } else ctx.hints.set(pname, values[0] !== 0 ? 1 : 0);
+        return 0;
+    }
+
+    function materialCall(args: number[], integer: boolean, vector: boolean): number {
+        const face = args[0] >>> 0;
+        const pname = args[1] >>> 0;
+        const color = pname === GL_AMBIENT || pname === GL_DIFFUSE || pname === GL_SPECULAR
+            || pname === GL_EMISSION || pname === GL_AMBIENT_AND_DIFFUSE;
+        if ((face !== GL_FRONT && face !== GL_BACK && face !== GL_FRONT_AND_BACK)
+            || (!color && pname !== GL_SHININESS) || (!vector && pname !== GL_SHININESS)) {
+            ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        const values = vector ? lightingValues(args[2] >>> 0, color ? 4 : 1, integer, color)
+            : [integer ? args[2] | 0 : bitsToF32(args[2])];
+        if (pname === GL_SHININESS && !(values[0] >= 0 && values[0] <= 128)) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        // glMaterial is legal between vertices; preserve the material each earlier
+        // vertex used before changing the context's current material.
+        if (ctx.immediateMode) beforeImmediateMaterialChange(ctx);
+        for (const front of [true, false]) {
+            if ((front && face === GL_BACK) || (!front && face === GL_FRONT)) continue;
+            switch (pname) {
+                case GL_AMBIENT:
+                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values); break;
+                case GL_DIFFUSE:
+                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values); break;
+                case GL_SPECULAR:
+                    (front ? ctx.materialFrontSpecular : ctx.materialBackSpecular).set(values); break;
+                case GL_EMISSION:
+                    (front ? ctx.materialFrontEmission : ctx.materialBackEmission).set(values); break;
+                case GL_AMBIENT_AND_DIFFUSE:
+                    (front ? ctx.materialFrontAmbient : ctx.materialBackAmbient).set(values);
+                    (front ? ctx.materialFrontDiffuse : ctx.materialBackDiffuse).set(values);
+                    break;
+                case GL_SHININESS:
+                    if (front) ctx.materialFrontShininess = values[0];
+                    else ctx.materialBackShininess = values[0];
+                    break;
+            }
+        }
+        // Tracked parameters cannot be changed by glMaterial while color material
+        // is enabled (GL 1.5 §2.14.3); untracked channels retain the explicit value.
+        applyColorMaterial(ctx);
+        if (ctx.immediateMode) afterImmediateMaterialChange(ctx);
+        return 0;
+    }
+
+
     return {
         glEnable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
+            if (!outsidePrimitive()) return 0;
             ctx.enableFlags.add(cap);
+            if (cap === GL_COLOR_MATERIAL) applyColorMaterial(ctx);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = true;
             }
-            // We publish GL_MAX_CLIP_PLANES = 6 because GL 1.3 forbids anything less,
-            // but nothing clips. The error is toward drawing MORE (a mirror/water pass
-            // shows geometry it should have cut), which is visible but not corrupting —
-            // still, say so the first time one is actually turned on rather than let the
-            // gap stay silent.
+            // Selection implements user planes; the GPU render path still does not.
             if (cap >= GL_CLIP_PLANE0 && cap <= GL_CLIP_PLANE5) {
-                stubWarn(`glEnable(GL_CLIP_PLANE${cap - GL_CLIP_PLANE0}): user clip planes are not applied`);
+                stubWarn(`glEnable(GL_CLIP_PLANE${cap - GL_CLIP_PLANE0}): user clip planes are not applied in GL_RENDER`);
             }
             return 0;
         },
 
         glDisable: (_c, _m, args) => {
             const cap = args[0] >>> 0;
+            if (!outsidePrimitive()) return 0;
             ctx.enableFlags.delete(cap);
             if (cap === GL_TEXTURE_2D) {
                 ctx.textureUnits[ctx.activeTextureUnit].enabled2d = false;
@@ -365,6 +504,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Clear
         glClear: (_c, _m, args) => {
+            // Selection/feedback passes must not modify the framebuffer. Picking
+            // code may clear after the visible scene; emitting that clear here
+            // would erase it even though its non-rendering draws are suppressed.
+            if (ctx.renderMode !== GL_RENDER) return 0;
             // GL clears only the SCISSOR BOX when GL_SCISSOR_TEST is on; WebGPU's loadOp
             // clears the whole attachment. A mid-frame panel clear then wipes everything
             // drawn before it — Serious Sam's NETRICSA briefing came out as one flat green
@@ -499,218 +642,34 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         },
 
         // Lighting
-        glLightf: (_c, _m, args) => {
-            const lightIdx = (args[0] >>> 0) - GL_LIGHT0;
-            if (lightIdx < 0 || lightIdx >= 8) return 0;
-            const light = ctx.lights[lightIdx];
-            const pname = args[1] >>> 0;
-            const param = bitsToF32(args[2]);
-            switch (pname) {
-                case GL_SPOT_EXPONENT: light.spotExponent = param; break;
-                case GL_SPOT_CUTOFF: light.spotCutoff = param; break;
-                case GL_CONSTANT_ATTENUATION: light.constantAttenuation = param; break;
-                case GL_LINEAR_ATTENUATION: light.linearAttenuation = param; break;
-                case GL_QUADRATIC_ATTENUATION: light.quadraticAttenuation = param; break;
-            }
-            return 0;
-        },
+        glLightf: (_c, _m, args) => lightCall(args, false, false),
+        glLightfv: (_c, _m, args) => lightCall(args, false, true),
+        glLighti: (_c, _m, args) => lightCall(args, true, false),
+        glLightiv: (_c, _m, args) => lightCall(args, true, true),
 
-        glLightfv: (_c, _m, args) => {
-            const lightIdx = (args[0] >>> 0) - GL_LIGHT0;
-            if (lightIdx < 0 || lightIdx >= 8) return 0;
-            const light = ctx.lights[lightIdx];
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_AMBIENT: readF32x4(mem, ptr, light.ambient); break;
-                case GL_DIFFUSE: readF32x4(mem, ptr, light.diffuse); break;
-                case GL_SPECULAR: readF32x4(mem, ptr, light.specular); break;
-                case GL_POSITION: readF32x4(mem, ptr, light.position); break;
-                case GL_SPOT_DIRECTION: readF32x3(mem, ptr, light.spotDirection); break;
-                case GL_SPOT_EXPONENT: light.spotExponent = readF32(mem, ptr); break;
-                case GL_SPOT_CUTOFF: light.spotCutoff = readF32(mem, ptr); break;
-                case GL_CONSTANT_ATTENUATION: light.constantAttenuation = readF32(mem, ptr); break;
-                case GL_LINEAR_ATTENUATION: light.linearAttenuation = readF32(mem, ptr); break;
-                case GL_QUADRATIC_ATTENUATION: light.quadraticAttenuation = readF32(mem, ptr); break;
-            }
-            return 0;
-        },
+        glLightModelf: (_c, _m, args) => lightModelCall(args, false, false),
+        glLightModelfv: (_c, _m, args) => lightModelCall(args, false, true),
+        glLightModeli: (_c, _m, args) => lightModelCall(args, true, false),
+        glLightModeliv: (_c, _m, args) => lightModelCall(args, true, true),
 
-        glLighti: (_c, _m, args) => {
-            const lightIdx = (args[0] >>> 0) - GL_LIGHT0;
-            if (lightIdx < 0 || lightIdx >= 8) return 0;
-            const light = ctx.lights[lightIdx];
-            const pname = args[1] >>> 0;
-            const param = args[2] | 0;
-            switch (pname) {
-                case GL_SPOT_EXPONENT: light.spotExponent = param; break;
-                case GL_SPOT_CUTOFF: light.spotCutoff = param; break;
-                case GL_CONSTANT_ATTENUATION: light.constantAttenuation = param; break;
-                case GL_LINEAR_ATTENUATION: light.linearAttenuation = param; break;
-                case GL_QUADRATIC_ATTENUATION: light.quadraticAttenuation = param; break;
-            }
-            return 0;
-        },
+        glMaterialf: (_c, _m, args) => materialCall(args, false, false),
+        glMaterialfv: (_c, _m, args) => materialCall(args, false, true),
+        glMateriali: (_c, _m, args) => materialCall(args, true, false),
+        glMaterialiv: (_c, _m, args) => materialCall(args, true, true),
 
-        glLightiv: (_c, _m, args) => {
-            const lightIdx = (args[0] >>> 0) - GL_LIGHT0;
-            if (lightIdx < 0 || lightIdx >= 8) return 0;
-            const light = ctx.lights[lightIdx];
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_AMBIENT:
-                case GL_DIFFUSE:
-                case GL_SPECULAR:
-                case GL_POSITION: {
-                    const target = pname === GL_AMBIENT ? light.ambient
-                        : pname === GL_DIFFUSE ? light.diffuse
-                        : pname === GL_SPECULAR ? light.specular
-                        : light.position;
-                    for (let i = 0; i < 4; i++) {
-                        target[i] = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                    }
-                    break;
-                }
-                case GL_SPOT_DIRECTION: {
-                    for (let i = 0; i < 3; i++) {
-                        light.spotDirection[i] = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                    }
-                    break;
-                }
-                case GL_SPOT_EXPONENT: light.spotExponent = readU32(mem, ptr) | 0; break;
-                case GL_SPOT_CUTOFF: light.spotCutoff = readU32(mem, ptr) | 0; break;
-                case GL_CONSTANT_ATTENUATION: light.constantAttenuation = readU32(mem, ptr) | 0; break;
-                case GL_LINEAR_ATTENUATION: light.linearAttenuation = readU32(mem, ptr) | 0; break;
-                case GL_QUADRATIC_ATTENUATION: light.quadraticAttenuation = readU32(mem, ptr) | 0; break;
-            }
-            return 0;
-        },
-
-        // Light model
-        glLightModelf: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = bitsToF32(args[1]);
-            if (pname === GL_LIGHT_MODEL_TWO_SIDE || pname === GL_LIGHT_MODEL_LOCAL_VIEWER || pname === GL_LIGHT_MODEL_COLOR_CONTROL) {
-                ctx.hints.set(pname, param | 0);
-            }
-            return 0;
-        },
-
-        glLightModelfv: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const ptr = args[1] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_LIGHT_MODEL_AMBIENT: readF32x4(mem, ptr, ctx.lightModelAmbient); break;
-                case GL_LIGHT_MODEL_TWO_SIDE:
-                case GL_LIGHT_MODEL_LOCAL_VIEWER:
-                case GL_LIGHT_MODEL_COLOR_CONTROL:
-                    ctx.hints.set(pname, readF32(mem, ptr) | 0);
-                    break;
-            }
-            return 0;
-        },
-
-        glLightModeli: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const param = args[1] | 0;
-            if (pname === GL_LIGHT_MODEL_TWO_SIDE || pname === GL_LIGHT_MODEL_LOCAL_VIEWER || pname === GL_LIGHT_MODEL_COLOR_CONTROL) {
-                ctx.hints.set(pname, param);
-            }
-            return 0;
-        },
-
-        glLightModeliv: (_c, _m, args) => {
-            const pname = args[0] >>> 0;
-            const ptr = args[1] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_LIGHT_MODEL_AMBIENT: {
-                    for (let i = 0; i < 4; i++) {
-                        ctx.lightModelAmbient[i] = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                    }
-                    break;
-                }
-                case GL_LIGHT_MODEL_TWO_SIDE:
-                case GL_LIGHT_MODEL_LOCAL_VIEWER:
-                case GL_LIGHT_MODEL_COLOR_CONTROL:
-                    ctx.hints.set(pname, readU32(mem, ptr) | 0);
-                    break;
-            }
-            return 0;
-        },
-
-        // Material
-        glMaterialf: (_c, _m, args) => {
-            const pname = args[1] >>> 0;
-            if (pname === GL_SHININESS) ctx.materialFrontShininess = bitsToF32(args[2]);
-            return 0;
-        },
-
-        glMaterialfv: (_c, _m, args) => {
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_AMBIENT: readF32x4(mem, ptr, ctx.materialFrontAmbient); break;
-                case GL_DIFFUSE: readF32x4(mem, ptr, ctx.materialFrontDiffuse); break;
-                case GL_SPECULAR: readF32x4(mem, ptr, ctx.materialFrontSpecular); break;
-                case GL_EMISSION: readF32x4(mem, ptr, ctx.materialFrontEmission); break;
-                case GL_SHININESS: ctx.materialFrontShininess = readF32(mem, ptr); break;
-                case GL_AMBIENT_AND_DIFFUSE:
-                    readF32x4(mem, ptr, ctx.materialFrontAmbient);
-                    ctx.materialFrontDiffuse.set(ctx.materialFrontAmbient);
-                    break;
-            }
-            return 0;
-        },
-
-        glMateriali: (_c, _m, args) => {
-            const pname = args[1] >>> 0;
-            if (pname === GL_SHININESS) ctx.materialFrontShininess = args[2] | 0;
-            return 0;
-        },
-
-        glMaterialiv: (_c, _m, args) => {
-            const pname = args[1] >>> 0;
-            const ptr = args[2] >>> 0;
-            const mem = getMem();
-            switch (pname) {
-                case GL_AMBIENT:
-                case GL_DIFFUSE:
-                case GL_SPECULAR:
-                case GL_EMISSION: {
-                    const target = pname === GL_AMBIENT ? ctx.materialFrontAmbient
-                        : pname === GL_DIFFUSE ? ctx.materialFrontDiffuse
-                        : pname === GL_SPECULAR ? ctx.materialFrontSpecular
-                        : ctx.materialFrontEmission;
-                    for (let i = 0; i < 4; i++) {
-                        target[i] = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                    }
-                    break;
-                }
-                case GL_SHININESS:
-                    ctx.materialFrontShininess = readU32(mem, ptr) | 0;
-                    break;
-                case GL_AMBIENT_AND_DIFFUSE: {
-                    for (let i = 0; i < 4; i++) {
-                        const v = (readU32(mem, ptr + i * 4) | 0) / 2147483647;
-                        ctx.materialFrontAmbient[i] = v;
-                        ctx.materialFrontDiffuse[i] = v;
-                    }
-                    break;
-                }
-            }
-            return 0;
-        },
-
-        // Color material
         glColorMaterial: (_c, _m, args) => {
-            ctx.colorMaterialFace = args[0] >>> 0;
-            ctx.colorMaterialParam = args[1] >>> 0;
+            if (!outsidePrimitive()) return 0;
+            const face = args[0] >>> 0;
+            const param = args[1] >>> 0;
+            if ((face !== GL_FRONT && face !== GL_BACK && face !== GL_FRONT_AND_BACK)
+                || (param !== GL_AMBIENT && param !== GL_DIFFUSE && param !== GL_SPECULAR
+                    && param !== GL_EMISSION && param !== GL_AMBIENT_AND_DIFFUSE)) {
+                ctx.error = GL_INVALID_ENUM;
+                return 0;
+            }
+            ctx.colorMaterialFace = face;
+            ctx.colorMaterialParam = param;
+            applyColorMaterial(ctx);
             return 0;
         },
 
@@ -848,65 +807,11 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glAccum: () => stubWarn("glAccum"),
         glClearAccum: () => stubWarn("glClearAccum"),
 
-        // ---- Render mode / selection ----
-        //
-        // The return value is the number of records the mode being LEFT produced, and a
-        // picking caller walks exactly that many records out of its own buffer. Answering
-        // with the GL_RENDER enum (7680) told every caller "7680 hits" over a buffer
-        // nothing had written — it then parses uninitialized memory as hit records and
-        // either picks a wrong object or walks off the end of its array.
-        //
-        // We record no hits, so selection fails CLOSED (0 hits = nothing under the
-        // cursor) instead of failing wild.
-        glRenderMode: (_c, _m, args) => {
-            const mode = args[0] >>> 0;
-            const previous = ctx.renderMode;
-            if (mode !== GL_RENDER && mode !== GL_SELECT && mode !== GL_FEEDBACK) {
-                ctx.error = GL_INVALID_ENUM;
-                return 0;
-            }
-            ctx.renderMode = mode;
-            if (previous === GL_SELECT) {
-                stubWarn("glRenderMode: leaving GL_SELECT with 0 hits (selection not implemented)");
-                return 0;
-            }
-            if (previous === GL_FEEDBACK) {
-                stubWarn("glRenderMode: leaving GL_FEEDBACK with 0 values (feedback not implemented)");
-                return 0;
-            }
-            return 0;
-        },
-
-        // Remembered so the buffers can be filled if selection is ever implemented, and
-        // so nothing else pretends they were consumed.
-        glSelectBuffer: (_c, _m, args) => {
-            ctx.selectBufferSize = args[0] | 0;
-            ctx.selectBufferPtr = args[1] >>> 0;
-            return 0;
-        },
+        ...createSelectionExports(ctx),
         glFeedbackBuffer: (_c, _m, args) => {
             ctx.feedbackBufferSize = args[0] | 0;
             ctx.feedbackBufferType = args[1] >>> 0;
             ctx.feedbackBufferPtr = args[2] >>> 0;
-            return 0;
-        },
-
-        // The name stack is real state independent of whether hits are recorded, and
-        // GL_MAX_NAME_STACK_DEPTH is published from the same constant.
-        glInitNames: () => { ctx.nameStackTop = -1; return 0; },
-        glPushName: (_c, _m, args) => {
-            if (ctx.nameStackTop + 1 >= NAME_STACK_MAX_DEPTH) { ctx.error = GL_STACK_OVERFLOW; return 0; }
-            ctx.nameStack[++ctx.nameStackTop] = args[0] | 0;
-            return 0;
-        },
-        glPopName: () => {
-            if (ctx.nameStackTop < 0) { ctx.error = GL_STACK_UNDERFLOW; return 0; }
-            ctx.nameStackTop--;
-            return 0;
-        },
-        glLoadName: (_c, _m, args) => {
-            if (ctx.nameStackTop < 0) { ctx.error = GL_INVALID_OPERATION; return 0; }
-            ctx.nameStack[ctx.nameStackTop] = args[0] | 0;
             return 0;
         },
 
@@ -916,15 +821,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glPushClientAttrib: () => stubWarn("glPushClientAttrib"),
         glPopClientAttrib: () => stubWarn("glPopClientAttrib"),
 
-        // Clip planes: the plane equations are real state even though nothing clips yet,
-        // so a caller that reads one back gets what it set instead of its own stack.
+        // Clip planes are captured in eye coordinates at definition time.
         glClipPlane: (_c, _m, args) => {
+            if (!outsidePrimitive()) return 0;
             const index = (args[0] >>> 0) - GL_CLIP_PLANE0;
             const ptr = args[1] >>> 0;
             if (index < 0 || index >= 6) { ctx.error = GL_INVALID_ENUM; return 0; }
             if (!ptr) return 0;
             const view = new DataView(getMem().buffer, getMem().byteOffset);
-            for (let i = 0; i < 4; i++) ctx.clipPlanes[index * 4 + i] = view.getFloat64(ptr + i * 8, true);
+            setClipPlane(ctx, index, view, ptr);
             return 0;
         },
         glGetClipPlane: (_c, _m, args) => {
@@ -941,6 +846,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glCopyPixels: () => stubWarn("glCopyPixels"),
 
         glDrawPixels: (_c: any, _m: any, args: number[]) => {
+            if (ctx.renderMode !== GL_RENDER) return 0;
             const width = args[0] | 0;
             const height = args[1] | 0;
             const format = args[2] >>> 0;
@@ -1024,6 +930,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 vertData[b+4]  = 1;     vertData[b+5]  = 1;     vertData[b+6]  = 1;  vertData[b+7]  = 1;
                 vertData[b+8]  = 0;     vertData[b+9]  = 0;     vertData[b+10] = 1;
                 vertData[b+11] = qv[2]; vertData[b+12] = qv[3]; vertData[b+13] = 0;  vertData[b+14] = 0;
+                vertData[b+15] = 0; vertData[b+16] = 0; vertData[b+17] = 0;
             }
 
             // Depth/alpha/stencil test and culling stay OFF for the raster quad, so
@@ -1118,46 +1025,66 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const dst = args[6] >>> 0;
             if (!dst || width <= 0 || height <= 0) return 0;
 
-            const components = format === GL_RGB || format === GL_BGR ? 3
+            // GL_RED, GL_GREEN, GL_BLUE and GL_ALPHA are consecutive in RGBA order.
+            const channel = format >= GL_RED && format <= GL_ALPHA ? format - GL_RED : -1;
+            const components = channel >= 0 ? 1 : format === GL_RGB || format === GL_BGR ? 3
                 : format === GL_RGBA || format === GL_BGRA ? 4 : 0;
-            const alignment = ctx.packAlignment > 0 ? ctx.packAlignment : 1;
-            const rowBytes = width * components;
-            const stride = components > 0 ? (rowBytes + alignment - 1) & ~(alignment - 1) : 0;
 
             if (components === 0 || type !== GL_UNSIGNED_BYTE) {
                 stubWarn(`glReadPixels format=0x${format.toString(16)} type=0x${type.toString(16)} unsupported`);
                 return 0;
             }
-            // Validate the WHOLE extent once, at the boundary, before any write.
-            if (!isValidAddress(ctx.process.getCurrentMemory(), dst, stride * height, "rw")) {
+            const alignment = ctx.packAlignment || 4;
+            const rowBytes = width * components;
+            const stride = Math.ceil((ctx.packRowLength || width) * components / alignment) * alignment;
+            const start = (ctx.packSkipRows || 0) * stride + (ctx.packSkipPixels || 0) * components;
+            const extent = start + (height - 1) * stride + rowBytes;
+            const mem = ctx.process.getCurrentMemory();
+            if (!Number.isSafeInteger(extent) || dst + extent > mem.length || !isValidAddress(mem, dst, extent, "rw")) {
                 ctx.error = GL_INVALID_OPERATION;
                 return 0;
             }
 
-            const executor = ctx.executor;
-            const zeroFill = (): number => {
-                Mem.writeBytes(dst, new Uint8Array(stride * height));
-                return 0;
-            };
-            if (!executor) { stubWarn("glReadPixels with no GL executor"); return zeroFill(); }
-
-            return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
-                if (!rgba) { stubWarn("glReadPixels: nothing rendered yet"); return zeroFill(); }
+            const writePixels = (rgba: Uint8Array | null): number => {
+                const contiguous = stride === rowBytes;
+                if (contiguous && format === GL_RGBA && rgba) {
+                    Mem.writeBytes(dst + start, rgba);
+                    return 0;
+                }
                 const swapRb = format === GL_BGR || format === GL_BGRA;
-                const out = new Uint8Array(stride * height);
+                const packed = new Uint8Array(contiguous ? rowBytes * height : rowBytes);
                 for (let row = 0; row < height; row++) {
                     const src = row * width * 4;
-                    const d = row * stride;
-                    for (let px = 0; px < width; px++) {
-                        const s = src + px * 4, o = d + px * components;
-                        out[o] = rgba[s + (swapRb ? 2 : 0)];
-                        out[o + 1] = rgba[s + 1];
-                        out[o + 2] = rgba[s + (swapRb ? 0 : 2)];
-                        if (components === 4) out[o + 3] = rgba[s + 3];
+                    const dest = dst + start + row * stride;
+                    if (rgba && format === GL_RGBA) {
+                        Mem.writeBytes(dest, rgba.subarray(src, src + rowBytes));
+                        continue;
                     }
+                    const rowOffset = contiguous ? row * rowBytes : 0;
+                    if (rgba) for (let px = 0; px < width; px++) {
+                        const s = src + px * 4, o = rowOffset + px * components;
+                        if (channel >= 0) {
+                            packed[o] = rgba[s + channel];
+                        } else {
+                            packed[o] = rgba[s + (swapRb ? 2 : 0)];
+                            packed[o + 1] = rgba[s + 1];
+                            packed[o + 2] = rgba[s + (swapRb ? 0 : 2)];
+                            if (components === 4) packed[o + 3] = rgba[s + 3];
+                        }
+                    }
+                    if (!contiguous) Mem.writeBytes(dest, packed);
                 }
-                Mem.writeBytes(dst, out);
+                if (contiguous) Mem.writeBytes(dst + start, packed);
                 return 0;
+            };
+            const executor = ctx.executor;
+            if (!executor) { stubWarn("glReadPixels with no GL executor"); return writePixels(null); }
+            ctx.presenter?.flushForReadback();
+            legacyReadbackCounters.openglReadPixels++;
+
+            return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
+                if (!rgba) stubWarn("glReadPixels: nothing rendered yet");
+                return writePixels(rgba);
             });
         },
         glBitmap: () => stubWarn("glBitmap"),
@@ -1218,7 +1145,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14] * w;
                 const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15] * w;
 
-                if (cw === 0) { ctx.rasterPosValid = false; return; }
+                if (cw <= 0) { ctx.rasterPosValid = false; return; }
                 const invW = 1 / cw;
                 const ndcX = cx * invW;
                 const ndcY = cy * invW;
@@ -1230,11 +1157,19 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                     return;
                 }
 
+                if (!insideUserClipPlanes(ctx,
+                    mv[0]*x + mv[4]*y + mv[8]*z + mv[12]*w,
+                    mv[1]*x + mv[5]*y + mv[9]*z + mv[13]*w,
+                    mv[2]*x + mv[6]*y + mv[10]*z + mv[14]*w,
+                    mv[3]*x + mv[7]*y + mv[11]*z + mv[15]*w)) {
+                    ctx.rasterPosValid = false; return;
+                }
                 ctx.rasterPosX = ctx.viewportX + (ndcX + 1) * 0.5 * ctx.viewportW;
                 ctx.rasterPosY = ctx.viewportY + (ndcY + 1) * 0.5 * ctx.viewportH;
                 ctx.rasterPosZ = ctx.depthRangeNear + (ndcZ + 1) * 0.5 * (ctx.depthRangeFar - ctx.depthRangeNear);
                 ctx.rasterPosW = cw;
                 ctx.rasterPosValid = true;
+                if (ctx.renderMode === GL_SELECT) selectionDepth(ctx, ctx.rasterPosZ);
             }
 
             const readF32 = (ptr: number, n: number): number[] => {

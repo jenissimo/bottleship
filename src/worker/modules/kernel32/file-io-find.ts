@@ -2,6 +2,7 @@
  * kernel32 directory-enumeration handlers (FindFirstFile/FindNextFile/FindClose
  * families) plus their pattern-matching and WIN32_FIND_DATA fill helpers.
  */
+import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
@@ -12,6 +13,7 @@ import { objectCodecs } from '../../savestate/object-codecs';
 
 const INVALID_HANDLE_VALUE = -1;
 const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_INVALID_HANDLE = 6;
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_NO_MORE_FILES = 18;
@@ -145,6 +147,12 @@ objectCodecs.add<FindHandle>({
     }),
 });
 
+
+function findTableFull(): number {
+    System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
+    return 0xFFFFFFFF;
+}
+
 export function registerFileIoFindExports(exports: Record<string, ThunkImplementation>): void {
     exports['FindFirstFileA'] = (ctx, mem, args) => {
         const lpFileName = args[0];
@@ -158,13 +166,24 @@ export function registerFileIoFindExports(exports: Record<string, ThunkImplement
             return INVALID_HANDLE_VALUE;
         }
 
+        // An empty spec names nothing to search; it is not a listing of the root.
+        if (pattern === '') {
+            System.getInstance().scheduler.setLastError(ERROR_PATH_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: an explicit path with no wildcard is an existence check, not an
         // enumeration. Stat it directly (O(1)) instead of scanning the whole ROM index.
         const exactPath = pattern.replace(/\//g, '\\');
-        if (exactPath.includes('\\') && !/[*?]/.test(exactPath)) {
-            const entry = vfs.statEntry(exactPath) ?? vfs.statVirtualSystemFile(exactPath);
+        const isDotPath = /(?:^|[\\:])\.{1,2}$/.test(exactPath);
+        if ((exactPath.includes('\\') || isDotPath) && !/[*?]/.test(exactPath)) {
+            // Exact . / .. name the resolved directory, not a literal child entry.
+            // A drive root has no directory entry, including in a writable overlay.
+            const resolved = isDotPath ? vfs.resolvePath(exactPath) : exactPath;
+            const entry = isDotPath && /^[A-Za-z]:\\?$/.test(resolved)
+                ? null : (vfs.statEntry(exactPath) ?? vfs.statVirtualSystemFile(exactPath));
             if (!entry) {
                 System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
                 return INVALID_HANDLE_VALUE;
@@ -175,6 +194,7 @@ export function registerFileIoFindExports(exports: Record<string, ThunkImplement
                 entries: [entry],
                 index: 1,
             });
+            if (!handleId) return findTableFull();
             Logger.log(LogCategory.KERNEL32, `FindFirstFileA("${pattern}") -> handle=0x${handleId.toString(16)} first="${entry.name}" (exact)`);
             return handleId;
         }
@@ -200,6 +220,7 @@ export function registerFileIoFindExports(exports: Record<string, ThunkImplement
         };
 
         const handleId = System.getInstance().resourceProvider.registerKernelObject(findHandle);
+        if (!handleId) return findTableFull();
         Logger.log(LogCategory.KERNEL32, `FindFirstFileA("${pattern}") -> handle=0x${handleId.toString(16)} first="${matches[0].name}" (${matches.length} match${matches.length === 1 ? '' : 'es'})`);
         return handleId;
     };
@@ -216,22 +237,33 @@ export function registerFileIoFindExports(exports: Record<string, ThunkImplement
             return INVALID_HANDLE_VALUE;
         }
 
+        if (pattern === '') {
+            System.getInstance().scheduler.setLastError(ERROR_PATH_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+
         const vfs = System.getInstance().fileSystem;
 
         // Fast path: explicit path, no wildcard → direct stat (see FindFirstFileA).
         const exactPath = pattern.replace(/\//g, '\\');
-        if (exactPath.includes('\\') && !/[*?]/.test(exactPath)) {
-            const entry = vfs.statEntry(exactPath) ?? vfs.statVirtualSystemFile(exactPath);
+        const isDotPath = /(?:^|[\\:])\.{1,2}$/.test(exactPath);
+        if ((exactPath.includes('\\') || isDotPath) && !/[*?]/.test(exactPath)) {
+            // Exact . / .. name the resolved directory, not a literal child entry.
+            // A drive root has no directory entry, including in a writable overlay.
+            const resolved = isDotPath ? vfs.resolvePath(exactPath) : exactPath;
+            const entry = isDotPath && /^[A-Za-z]:\\?$/.test(resolved)
+                ? null : (vfs.statEntry(exactPath) ?? vfs.statVirtualSystemFile(exactPath));
             if (!entry) {
                 System.getInstance().scheduler.setLastError(ERROR_FILE_NOT_FOUND);
                 return INVALID_HANDLE_VALUE;
             }
             fillFindDataW(mem, lpFindFileData, entry);
-            return System.getInstance().resourceProvider.registerKernelObject({
+            const exactId = System.getInstance().resourceProvider.registerKernelObject({
                 kind: 'find' as const,
                 entries: [entry],
                 index: 1,
             });
+            return exactId || findTableFull();
         }
 
         const { searchPath, searchMask } = splitFindPattern(pattern);
@@ -254,6 +286,7 @@ export function registerFileIoFindExports(exports: Record<string, ThunkImplement
         };
 
         const handleId = System.getInstance().resourceProvider.registerKernelObject(findHandle);
+        if (!handleId) return findTableFull();
         return handleId;
     };
 

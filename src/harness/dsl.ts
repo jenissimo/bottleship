@@ -401,7 +401,8 @@ export class HarnessChain {
      *  (drawable x internalScale), the viewport/scissor that were active, and each draw's
      *  NDC + resulting screen box. Separates "wrong quad" from "wrong viewport/render
      *  target" — and a guest-space quantity from a render-space one — without guessing. */
-    glFrame(opts?: { timeoutMs?: number }): this { return this.push("glFrame", [opts]); }
+    /** drawState opts into bounded per-emission lighting/material + pre-fog normals. */
+    glFrame(opts?: { timeoutMs?: number; drawState?: boolean; maxDrawStates?: number }): this { return this.push("glFrame", [opts]); }
     glTextures(): this { return this.push("glTextures", []); }
     glDumpTexture(id: number): this { return this.push("glDumpTexture", [id]); }
 
@@ -503,9 +504,11 @@ export class HarnessChain {
     /** Where the GUEST burns CPU: symbolized EIP/page histogram over a sampling window.
      *  The instrument for a stall the thunk profiler can't see (level loads, decode loops) —
      *  a Chrome trace only says `wasm-function[N]`, this says `module+0xrva`. Read
-     *  `stoppedPct` first: high means the guest was parked, not computing. */
-    eipProfile(opts?: { ms?: number; intervalMs?: number; top?: number }): this {
-        return this.pushTimed("eipProfile", [opts], (opts?.ms ?? 3000) + 10_000);
+     *  `stoppedPct` first: high means the guest was parked, not computing. Samples are
+     *  instruction-weighted per slice; default `attribution:'exitSite'` names the code that
+     *  spent the slice (recompiles around the window), `'nextEip'` the block entered next. */
+    eipProfile(opts?: { ms?: number; intervalMs?: number; top?: number; attribution?: "exitSite" | "nextEip"; warmupMs?: number }): this {
+        return this.pushTimed("eipProfile", [opts], (opts?.ms ?? 3000) + (opts?.warmupMs ?? 1500) + 10_000);
     }
     /** GPU→CPU readback accounting: roundTrips (the real cost), memoHits, scratchHits,
      *  redundant (must be 0). {reset:true} zeroes after reading, so bracketing a
@@ -579,6 +582,10 @@ export class HarnessChain {
     record(): this { return this.push("record", []); }
     recordStop(): this { return this.push("recordStop", []); }
     replay(recording: unknown): this { return this.pushTimed("replay", [recording], 0); }
+    /** Capture exact presented frames at relative offsets and optionally compare their pixels. */
+    replayFrames(recording: unknown, offsets: number[], expected?: unknown, opts?: { startSerial?: number }): this {
+        return this.push("replayFrames", [recording, offsets, expected, opts]);
+    }
 
     // ── host record / replay (captures MANUAL play: the human's SAB publications) ──
     hostRecord(): this { return this.push("hostRecord", []); }

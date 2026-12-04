@@ -112,7 +112,7 @@ const exInheritedBound = new WeakSet<object>();
 export function registerFastPathD3D9Functions(dispatcher: HleDispatcher): void {
     registerD3D9Paths(dispatcher, D3D9_BASE_NAMES, false);
     // The split render twin rebuilds its ring-handler table BY NAME from this very function
-    // (d3d9-render-worker captureRingHandlers) once, at init, and the front names an Ex stub's
+    // (render/split/render-worker.ts captureRingHandlers) once, at load, and the front names an Ex stub's
     // entries `d3d9:IDirect3DDevice9Ex_*`. It has no stubs to patch, so it learns the Ex
     // spellings up front; the front binds them only when an Ex device exists (ex.ts).
     if (isD3D9SplitReplay()) registerD3D9Paths(dispatcher, D3D9_EX_NAMES, true);

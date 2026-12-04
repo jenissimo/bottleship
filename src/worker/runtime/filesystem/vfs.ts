@@ -1,5 +1,5 @@
 import { enterIoReadPolicy, restoreIoReadPolicy, type IoReadPolicy } from "./io-read-policy";
-import { isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
+import { audioUnitEnd, isRangeReadableEntry, ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
 import { harnessBus } from "../../harness/event-bus";
@@ -8,6 +8,10 @@ import { PathPolicy, DEFAULT_PATH_POLICY } from "./path-policy";
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
 import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
+import {
+    publishFsChange, fsChangeWatched, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_ADDED, FILE_ACTION_REMOVED,
+} from "./fs-change";
 
 export type VfsEntryKind = "file" | "dir";
 
@@ -70,6 +74,7 @@ interface RomDirNode {
 }
 
 function syncWidenTarget(entry: ZipEntry, position: number, length: number): number {
+    if (entry.audio) return audioUnitEnd(entry.audio, position, length) - position;
     if (!entry.blocks) return VirtualFileSystem.SYNC_WIDEN_BYTES;
     const blockSize = 2 ** entry.blocks.shift;
     const blockEnd = (Math.floor((position + Math.max(1, length) - 1) / blockSize) + 1) * blockSize;
@@ -420,7 +425,7 @@ export class VirtualFileSystem {
         let firstCompressedName: string | null = null;
         let firstCompressedMethod: number | null = null;
         for (const [key, entry] of index) {
-            const lowerKey = key.toLowerCase();
+            const lowerKey = canonicalRomRel(key).toLowerCase();
             this.romIndex.set(lowerKey, entry);
             // Record every parent directory (and explicit dir entries) for O(1) lookup.
             const normKey = lowerKey.replace(/\/+$/, "");
@@ -448,8 +453,8 @@ export class VirtualFileSystem {
                 `Invalid WGB archive: found ${compressedEntries} compressed ZIP entr` +
                 `${compressedEntries === 1 ? "y" : "ies"} ` +
                 `(first="${firstCompressedName ?? "n/a"}", method=${firstCompressedMethod ?? -1}). ` +
-                `BottleShip expects WGB entries STORED (method=0) or block-indexed DEFLATE (see docs/bundles.md). ` +
-                `Compressed entries without a block index force full decompression and break deterministic range reads. ` +
+                `BottleShip expects WGB entries STORED (method=0), block-indexed DEFLATE or indexed audio (see docs/bundles.md). ` +
+                `Compressed entries without a block index or audio index force full decompression and break deterministic range reads. ` +
                 `Repack archive with STORE-only entries, or block-compress it with tools/wgb-compress.ts, and retry.`;
             Logger.error(LogCategory.SYSTEM, `VFS: ${message}`);
             throw new Error(message);
@@ -621,14 +626,14 @@ export class VirtualFileSystem {
                 return null;
             }
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, false);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> CREATE_NEW overlay`);
             return this.opened({ kind: "file" as const, path: full, position: 0, access, source: "overlay" });
         }
 
         if (createDisposition === 2) {
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, hasOverlay || existsInRom);
             // Truncation over a ROM file must mask it (empty read, overlay size). See shadowed set.
             if (existsInRom) this.overlay.markShadowed(full);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> CREATE_ALWAYS overlay`);
@@ -638,7 +643,7 @@ export class VirtualFileSystem {
         if (createDisposition === 4) {
             if (!hasOverlay && !existsInRom) {
                 this.clearRomWhiteout(full);
-                this.resetOverlayFileSync(full);
+                this.resetOverlayFileSync(full, false);
             }
             const source = hasOverlay ? "overlay" : (existsInRom ? "rom" : "overlay");
             const resolvedPath = source === "overlay"
@@ -654,7 +659,7 @@ export class VirtualFileSystem {
                 return null;
             }
             this.clearRomWhiteout(full);
-            this.resetOverlayFileSync(full);
+            this.resetOverlayFileSync(full, true);
             if (existsInRom) this.overlay.markShadowed(full);
             Logger.verbose(LogCategory.SYSTEM, `VFS: openSync("${path}") -> TRUNCATE_EXISTING overlay`);
             return this.opened({ kind: "file" as const, path: full, position: 0, access, source: "overlay" });
@@ -687,14 +692,18 @@ export class VirtualFileSystem {
      * window epoch: any read window another open handle holds on this path now describes
      * a file that no longer exists, and the VFS cannot reach those handles directly.
      */
-    private resetOverlayFileSync(full: string): void {
+    private resetOverlayFileSync(full: string, existed: boolean): void {
         this.bumpWindowEpoch(full);
         this.overlay!.prepareCreateSync(full);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
-    private async resetOverlayFile(overlay: OpfsOverlay, full: string): Promise<void> {
+    private async resetOverlayFile(overlay: OpfsOverlay, full: string, existed: boolean): Promise<void> {
         this.bumpWindowEpoch(full);
         await overlay.truncateFile(full);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     }
 
     /** Parent directory must exist before CreateFile (Windows does not mkdir implicitly). */
@@ -719,6 +728,11 @@ export class VirtualFileSystem {
         }
         if (!this.overlay && disp !== 3) {
             return 5; // ERROR_ACCESS_DENIED
+        }
+        // A directory is not openable as a file: ERROR_ACCESS_DENIED, never "not found".
+        // Callers probe for a folder exactly this way and create it only on "not found".
+        if (this.directoryExists(full)) {
+            return 5;
         }
         const relRom = this.relRomPath(full).toLowerCase();
         const existsInRom = !this.isRomWhiteout(full) && this.romIndex.has(relRom);
@@ -760,6 +774,7 @@ export class VirtualFileSystem {
         void this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
+        publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
 
@@ -855,7 +870,7 @@ export class VirtualFileSystem {
                 }
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") CREATE_ALWAYS: calling truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, existsInOverlay || existsInRom);
                 if (existsInRom) overlay.markShadowed(full);
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") CREATE_ALWAYS: truncateFile completed`);
                 return this.opened({ kind: "file", path: full, position: 0, access, source: "overlay" });
@@ -894,7 +909,7 @@ export class VirtualFileSystem {
                 if (!existsInOverlay && !existsInRom) {
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: file doesn't exist, creating via truncateFile`);
                     this.clearRomWhiteout(full);
-                    await this.resetOverlayFile(overlay, full);
+                    await this.resetOverlayFile(overlay, full, false);
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: truncateFile completed`);
                 } else {
                     Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") OPEN_ALWAYS: file exists, opening without truncate`);
@@ -919,7 +934,7 @@ export class VirtualFileSystem {
                 }
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") TRUNCATE_EXISTING: calling truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, true);
                 if (existsInRom) overlay.markShadowed(full);
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") TRUNCATE_EXISTING: truncateFile completed`);
                 return this.opened({ kind: "file", path: full, position: 0, access, source: "overlay" });
@@ -931,7 +946,7 @@ export class VirtualFileSystem {
             if (source === "overlay" && overlay && !existsInOverlay) {
                 Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") default case: creating file via truncateFile`);
                 this.clearRomWhiteout(full);
-                await this.resetOverlayFile(overlay, full);
+                await this.resetOverlayFile(overlay, full, false);
             }
             Logger.verbose(LogCategory.SYSTEM, `VFS: open("${path}") default case: returning handle, source=${source}`);
             const resolvedPath = source === "overlay"
@@ -1281,6 +1296,45 @@ export class VirtualFileSystem {
         });
     }
 
+    /** Fill only the untouched ROM prefix that a positioned overlay write would otherwise zero. */
+    private romPrefixEnd(overlay: OpfsOverlay, path: string, offset: number): number {
+        return overlay.isShadowed(path) ? 0 : Math.min(offset, this.romUncompressedSize(path));
+    }
+
+    private copyRomPrefixSync(overlay: OpfsOverlay, path: string, offset: number): boolean {
+        const end = this.romPrefixEnd(overlay, path, offset);
+        let cursor = overlay.getSize(path) ?? 0;
+        while (cursor < end) {
+            const count = Math.min(end - cursor, 1024 * 1024);
+            const rom: VfsFileHandle = { kind: "file", path, position: cursor, access: 0, source: "rom" };
+            const bytes = this.readRomSync(rom, count);
+            if (!bytes || bytes.length !== count || overlay.writeFileSync(path, cursor, bytes) !== count) return false;
+            cursor += count;
+        }
+        return true;
+    }
+
+    private async copyRomPrefix(overlay: OpfsOverlay, path: string, offset: number): Promise<void> {
+        const generation = this.romGeneration;
+        for (;;) {
+            const start = overlay.getSize(path) ?? 0;
+            const count = Math.min(this.romPrefixEnd(overlay, path, offset) - start, 1024 * 1024);
+            if (count <= 0) return;
+            const bytes = await this.readRom(path, start, count);
+            if (this.overlay !== overlay || this.romGeneration !== generation) {
+                throw new Error(`VFS: ROM changed while preserving "${path}"`);
+            }
+            // Another writer may have filled the prefix or truncated the file during the read.
+            const cursor = overlay.getSize(path) ?? 0;
+            const end = Math.min(start + count, this.romPrefixEnd(overlay, path, offset));
+            if (cursor < start || cursor >= end) continue;
+            const remaining = bytes.subarray(cursor - start, end - start);
+            if (remaining.length !== end - cursor || overlay.writeFileSync(path, cursor, remaining) !== remaining.length) {
+                throw new Error(`VFS: could not preserve ROM prefix for "${path}"`);
+            }
+        }
+    }
+
     /** Synchronous write for CRT _write paths — buffers to overlay and schedules OPFS flush. */
     writeSync(handle: VfsFileHandle, data: Uint8Array): number {
         if (!this.overlay || data.length === 0) {
@@ -1293,12 +1347,13 @@ export class VirtualFileSystem {
         this.invalidateReadWindow(handle);
         const appendOnly = isAppendOnlyAccess(handle.access);
         const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
-        if (handle.source === "rom") {
-            handle.source = "overlay";
-        }
+        const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
         try {
+            if (!this.copyRomPrefixSync(this.overlay, handle.path, offset)) return -1;
             const written = this.overlay.writeFileSync(handle.path, offset, data);
             if (written < 0) return -1;
+            if (handle.source === "rom") handle.source = "overlay";
+            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             // Harness fileWritten event (gated — this is the hot guest-write path).
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: true });
             if (appendOnly) this.setPosition(handle, offset, 0);
@@ -1313,22 +1368,35 @@ export class VirtualFileSystem {
     async write(handle: VfsFileHandle, data: Uint8Array): Promise<number> {
         Logger.verbose(LogCategory.SYSTEM, `VFS: write(handle.path="${handle.path}", position=${handle.position}, size=${data.length}) starting`);
         this.invalidateReadWindow(handle);
-        if (!this.overlay) {
+        const overlay = this.overlay;
+        if (!overlay) {
             Logger.warn(LogCategory.SYSTEM, `VFS: write("${handle.path}") failed: overlay not initialized`);
             return 0;
         }
         const appendOnly = isAppendOnlyAccess(handle.access);
-        if (appendOnly && data.length === 0) return 0;
+        if (data.length === 0) return 0;
         try {
             const writeStart = performance.now();
-            const offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
+            let offset = appendOnly ? this.getFileSize(handle.path) : handle.position;
+            const sizeBefore = fsChangeWatched() ? this.getFileSize(handle.path) : 0;
+            let payload = data;
+            if ((overlay.getSize(handle.path) ?? 0) < this.romPrefixEnd(overlay, handle.path, offset)) {
+                const generation = this.romGeneration;
+                payload = data.slice();
+                await this.copyRomPrefix(overlay, handle.path, offset);
+                if (this.overlay !== overlay || this.romGeneration !== generation) {
+                    throw new Error("VFS: mounted filesystem changed during write");
+                }
+                if (appendOnly) offset = this.getFileSize(handle.path);
+            }
             // Append admission must publish its EOF extension before another writer can
             // select EOF. The existing buffered path does so in this host turn; explicit
             // flush/close retains responsibility for durable OPFS persistence.
             const written = appendOnly
-                ? this.overlay.writeFileSync(handle.path, offset, data)
-                : await this.overlay.writeFile(handle.path, offset, data);
+                ? overlay.writeFileSync(handle.path, offset, payload)
+                : await overlay.writeFile(handle.path, offset, payload);
             const writeTime = performance.now() - writeStart;
+            if (written > 0) this.publishWrite(handle.path, sizeBefore, offset + written);
             if (harnessBus.fileEvents && written > 0) harnessBus.emit("fileWritten", { path: handle.path, offset, length: written, sync: false });
             if (appendOnly) this.setPosition(handle, offset, 0);
             this.advanceCursor(handle, written);
@@ -1340,6 +1408,25 @@ export class VirtualFileSystem {
             Logger.error(LogCategory.SYSTEM, `VFS: write("${handle.path}", position=${handle.position}, size=${data.length}) failed: ${e}`);
             throw e;
         }
+    }
+
+    /** A write always changes the last-write time; it changes the size only past the old EOF. */
+    private publishWrite(path: string, sizeBefore: number, end: number): void {
+        if (!fsChangeWatched()) return;
+        publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
+    }
+
+    async replaceFile(path: string, bytes: Uint8Array, overwrite = true): Promise<boolean> {
+        const full = this.resolvePath(path);
+        const overlay = this.overlay;
+        if (!overlay || !this.parentDirectoryExists(full)) return false;
+        const existsInRom = this.romIndex.has(this.relRomPath(full).toLowerCase());
+        if (!overwrite && existsInRom && !this.isRomWhiteout(full)) return false;
+        if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
+        this.bumpWindowEpoch(full);
+        this.clearRomWhiteout(full);
+        if (existsInRom) overlay.markShadowed(full);
+        return true;
     }
 
     async flushFile(path: string): Promise<void> {
@@ -1362,8 +1449,10 @@ export class VirtualFileSystem {
         const deletedOverlay = await this.overlay.deleteFile(full);
         if (hasRomFile) {
             this.romWhiteouts.add(rel);
+            publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
             return true;
         }
+        if (deletedOverlay) publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
         return deletedOverlay;
     }
 
@@ -1446,6 +1535,7 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 };
         }
         const deleted = await this.overlay.deleteDirectory(full);
+        if (deleted) publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_REMOVED);
         return deleted ? { ok: true } : { ok: false, error: 5 };
     }
 
@@ -1460,7 +1550,7 @@ export class VirtualFileSystem {
         }
         try {
             // Ensure the file doesn't exist or is truncated
-            await this.resetOverlayFile(this.overlay, filename);
+            await this.resetOverlayFile(this.overlay, filename, false);
             await this.overlay.writeFile(filename, 0, data);
             Logger.verbose(LogCategory.SYSTEM, `VFS: Stored executable "${filename}" (${data.length} bytes)`);
         } catch (e) {
@@ -1479,6 +1569,7 @@ export class VirtualFileSystem {
         // interleaves with the truncate cannot install bytes under the old epoch.
         this.bumpWindowEpoch(normalizePath(full));
         await this.overlay.truncateFileAt(full, size);
+        publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
         // SetEndOfFile sets the authoritative EOF; beyond it Windows reads zero, never ROM.
         // Once a ROM-backed file's end is set here, the overlay masks the ROM underlay.
         if (this.romUncompressedSize(normalizePath(full)) > 0) this.overlay.markShadowed(full);
@@ -1568,12 +1659,7 @@ export class VirtualFileSystem {
         const romSizeExact = this.romUncompressedSize(fullExact);
         const overlaySizeExact = this.overlay?.getSize(fullExact);
         if (overlaySizeExact !== undefined) {
-            // Shadowed (truncated/created-fresh) overlay size is authoritative — never report
-            // the larger ROM size (that would be a phantom EOF the game reads past the data).
-            if (romSizeExact > overlaySizeExact && !this.overlay!.isShadowed(fullExact)) {
-                return romSizeExact;
-            }
-            return overlaySizeExact;
+            return this.overlayFileSize(fullExact, overlaySizeExact, romSizeExact);
         }
         if (romSizeExact > 0) return romSizeExact;
 
@@ -1583,14 +1669,16 @@ export class VirtualFileSystem {
             const overlaySize = this.overlay?.getSize(full);
             const romSize = this.romUncompressedSize(full);
             if (overlaySize !== undefined) {
-                if (romSize > overlaySize && !this.overlay!.isShadowed(full)) {
-                    return romSize;
-                }
-                return overlaySize;
+                return this.overlayFileSize(full, overlaySize, romSize);
             }
             if (romSize > 0) return romSize;
         }
         return 0;
+    }
+
+    private overlayFileSize(path: string, storedSize: number, romSize = this.romUncompressedSize(path)): number {
+        // Partial writes keep the ROM tail. Truncation makes the overlay EOF authoritative.
+        return romSize > storedSize && !this.overlay!.isShadowed(path) ? romSize : storedSize;
     }
 
     private romUncompressedSize(fullPath: string): number {
@@ -1763,6 +1851,7 @@ export class VirtualFileSystem {
 
         if (this.overlay) {
             for (const entry of this.overlay.listDirectory(full)) {
+                if (entry.kind === "file") entry.size = this.overlayFileSize(entry.path, entry.size);
                 entries.set(entry.name.toLowerCase(), entry);
             }
         }
@@ -1803,7 +1892,7 @@ export class VirtualFileSystem {
                     path: ov.path,
                     name: basename(ov.path),
                     kind: ov.kind,
-                    size: ov.kind === "dir" ? 0 : ov.size,
+                    size: ov.kind === "dir" ? 0 : this.overlayFileSize(full, ov.size),
                     source: "overlay",
                 };
             }
@@ -2005,6 +2094,7 @@ export class VirtualFileSystem {
         if (this.romPrefix && p.toLowerCase().startsWith(`${this.romPrefix.toLowerCase()}/`)) {
             p = p.slice(this.romPrefix.length + 1);
         }
+        p = canonicalRomRel(p);
         return p.toLowerCase() === lowerRel ? p : lowerRel;
     }
 
@@ -2047,7 +2137,7 @@ export class VirtualFileSystem {
         if (!data) {
             // For uncompressed (STORED) large entries we read only requested range.
             // This avoids loading huge assets (e.g. videos) fully into memory.
-            if (isRangeReadableEntry(entry) && entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE) {
+            if (isRangeReadableEntry(entry) && (entry.uncompressedSize > this.MAX_CACHE_ENTRY_SIZE || entry.audio)) {
                 return this.romArchive.readEntryRange(entry, offset, length);
             }
 
@@ -2229,7 +2319,7 @@ export class VirtualFileSystem {
         if (!archive) return;
         // Sort by size ascending so small files fill cache quickly
         const all = Array.from(this.romIndex.entries())
-            .filter(([, e]) => !e.isDirectory && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
+            .filter(([, e]) => !e.isDirectory && !e.audio && e.uncompressedSize <= this.MAX_CACHE_ENTRY_SIZE);
         // `__legacyRomPrefetch2` restores the pull-everything policy this replaced, so a
         // title that changes behaviour can be A/B'd against it without a rebuild.
         const legacy = (globalThis as { __legacyRomPrefetch2?: unknown }).__legacyRomPrefetch2 === true;
@@ -2666,6 +2756,8 @@ class OpfsOverlay {
             clearTimeout(this.writerCleanupTimer);
             this.writerCleanupTimer = null;
         }
+        this.namespaceClosed = true;
+        await this.namespaceQueue;
         this.writerCache.clear();
         for (const sah of this.syncHandleCache.values()) {
             try { sah.close(); } catch { /* ignore */ }
@@ -2675,6 +2767,7 @@ class OpfsOverlay {
         this.contentCache.clear();
         this.ephemeralFiles.clear();
         this.entries.clear();
+        this.directoryNameIndexes.clear();
         this.pendingFlushes.clear();
         this.shadowed.clear();
         this.shadowDirty = false;
@@ -2683,9 +2776,12 @@ class OpfsOverlay {
     }
 
     async loadIndex(): Promise<void> {
-        if (!this.root) return;
-        this.entries.clear();
-        await this.scanDirectory(this.root, []);
+        await this.inNamespace(async () => {
+            this.directoryNameIndexes.clear();
+            if (!this.root) return;
+            this.entries.clear();
+            await this.scanDirectory(this.root, []);
+        });
     }
 
     hasFile(path: string): boolean {
@@ -2870,24 +2966,57 @@ class OpfsOverlay {
     }
 
     async ensureDirectory(path: string): Promise<void> {
-        if (!this.root) {
-            throw new Error("OPFS not initialized");
-        }
-        const segments = toOpfsSegments(path);
-        let dir = this.root;
-        for (const segment of segments) {
-            try {
-                dir = await dir.getDirectoryHandle(segment, { create: true });
-            } catch (e: any) {
-                if (e.name === 'TypeMismatchError') {
-                    Logger.warn(LogCategory.SYSTEM, `VFS: Replacing file with directory at segment "${segment}" while ensuring directory "${path}"`);
-                    await dir.removeEntry(segment);
-                    dir = await dir.getDirectoryHandle(segment, { create: true });
-                } else {
-                    throw e;
-                }
+        await this.inNamespace(async () => {
+            this.invalidateNameLookups(path);
+            if (!this.root) throw new Error("OPFS not initialized");
+            let dir = this.root;
+            for (const segment of toOpfsSegments(path)) {
+                dir = (await this.physicalDirectory(dir, segment, true)).dir;
             }
-        }
+        });
+    }
+
+    async replaceFile(path: string, bytes: Uint8Array, overwrite: boolean): Promise<boolean> {
+        const key = toKey(path);
+        await this.flushFile(path);
+        return this.inNamespace(async () => {
+            if (!overwrite && this.entries.has(key)) return false;
+            if (this.policy.isEphemeral(path)) {
+                this.ephemeralFiles.set(key, bytes.slice());
+                this.entries.set(key, { size: bytes.length, kind: "file", path: normalizePath(path) });
+                return true;
+            }
+
+            this.invalidateNameLookups(path);
+            const { dirHandle, name, path: physicalPath } = await this.getDirectoryHandle(path, true);
+            let handle: FileSystemFileHandle;
+            let created = false;
+            let writer: FileSystemWritableFileStream | undefined;
+            try {
+                try {
+                    handle = await dirHandle.getFileHandle(name);
+                    if (!overwrite) return false;
+                } catch (error) {
+                    if ((error as { name?: string })?.name !== "NotFoundError") throw error;
+                    handle = await dirHandle.getFileHandle(name, { create: true });
+                    created = true;
+                }
+                this.closeSyncHandle(path);
+                writer = await handle.createWritable({ keepExistingData: false });
+                await writer.write(bytes.slice());
+                await writer.close();
+            } catch (error) {
+                try { await writer?.abort(); } catch {}
+                if (created) {
+                    try { await dirHandle.removeEntry(name); } catch {}
+                }
+                throw error;
+            }
+            this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath });
+            this.cacheReset(key);
+            this.cacheWrite(key, 0, bytes);
+            return true;
+        });
     }
 
     async truncateFile(path: string): Promise<void> {
@@ -2994,6 +3123,7 @@ class OpfsOverlay {
         const key = toKey(path);
 
         if (this.policy.isEphemeral(path)) return this.ephemeralRead(key, offset, length);
+        this.assertKnownIdentity(path);
 
         // Authoritative in-memory content (files written/truncated this session) — exact
         // read-after-write without touching OPFS handles.
@@ -3161,6 +3291,7 @@ class OpfsOverlay {
         const key = toKey(path);
 
         if (this.policy.isEphemeral(path)) return this.ephemeralRead(key, offset, length);
+        this.assertKnownIdentity(path);
 
         // Authoritative in-memory content (files written/truncated this session).
         const cached = this.cacheRead(key, offset, length);
@@ -3272,18 +3403,26 @@ class OpfsOverlay {
             // only point at which the anchor may be moved.
             const flush = this.flushWriteBuffer(cacheEntry);
             cacheEntry.bufferOffset = offset + data.length;
-            await flush;
+            const run = (async () => {
+                await flush;
+                await this.ensureWriter(cacheEntry);
+                const buffer = new Uint8Array(data).buffer;
+                const doWrite = async () => {
+                    await cacheEntry!.writer!.seek(offset);
+                    await cacheEntry!.writer!.write(buffer);
+                    cacheEntry!.lastUsed = performance.now();
+                };
+                cacheEntry.queue = cacheEntry.queue.then(doWrite, doWrite);
+                await cacheEntry.queue;
+            })();
 
-            await this.ensureWriter(cacheEntry);
-            const buffer = new Uint8Array(data).buffer;
-            const doWrite = async () => {
-                await cacheEntry!.writer!.seek(offset);
-                await cacheEntry!.writer!.write(buffer);
-                cacheEntry!.lastUsed = performance.now();
-            };
-
-            cacheEntry.queue = cacheEntry.queue.then(doWrite, doWrite);
-            await cacheEntry.queue;
+            // Close/idle cleanup must drain admission as well as the queued stream write.
+            cacheEntry.flushInFlight = run;
+            try {
+                await run;
+            } finally {
+                if (cacheEntry.flushInFlight === run) cacheEntry.flushInFlight = null;
+            }
 
             this.scheduleWriterCleanup();
 
@@ -3590,6 +3729,47 @@ class OpfsOverlay {
         if (inFlight) { try { await inFlight; } catch { /* commit error already logged */ } }
     }
 
+    /** Resolve identity without holding the lock while waiting for file commits. */
+    private async deletionTarget(path: string): Promise<{ path: string }> {
+        return this.inNamespace(() => this.getDirectoryHandle(path, false, true));
+    }
+
+    private async removePhysicalEntry(path: string, kind: "file" | "directory"): Promise<void> {
+        await this.inNamespace(async () => {
+            this.invalidateNameLookups(path);
+            const { dirHandle, name } = await this.getDirectoryHandle(path, false, true);
+            // An index entry may be stale; never remove a different physical type.
+            if (kind === "file") await dirHandle.getFileHandle(name);
+            else await dirHandle.getDirectoryHandle(name);
+            await dirHandle.removeEntry(name);
+        });
+    }
+
+    /** Drain admitted work before removal; a promise in this map is not cancellable. */
+    private async settleWritesBeforeDelete(path: string): Promise<void> {
+        const key = toKey(path);
+        for (;;) {
+            const pending = this.pendingFlushes.get(key);
+            if (pending) await pending; // propagate refusal; never erase it as cancellation
+            const writer = this.writerCache.get(key);
+            if (writer) {
+                let physicalPath = writer.path;
+                try {
+                    physicalPath = (await this.deletionTarget(writer.path)).path;
+                } catch (error) {
+                    // A newly created path may not be on disk yet. Its ordinary writer
+                    // creates the missing parents; collisions and I/O failures must escape.
+                    if ((error as { name?: string }).name !== "NotFoundError") throw error;
+                }
+                writer.path = physicalPath;
+                await this.flushFile(physicalPath);
+                continue; // a successor admitted during the await must also settle
+            }
+            const current = this.pendingFlushes.get(key);
+            if (!current || current === pending) return;
+        }
+    }
+
     async deleteFile(path: string): Promise<boolean> {
         const ephKey = toKey(path);
         if (this.ephemeralFiles.has(ephKey)) {
@@ -3598,36 +3778,15 @@ class OpfsOverlay {
             this.clearShadowed(ephKey);
             return true;
         }
-        this.closeSyncHandle(path);
         const key = toKey(path);
-        this.contentCache.delete(key);
-        this.pendingFlushes.delete(key);
-        this.clearShadowed(key);
         const existing = this.entries.get(key);
-        if (!existing || existing.kind !== "file") {
-            return false;
-        }
-
-        const cacheEntry = this.writerCache.get(key);
-        if (cacheEntry) {
-            this.writerCache.delete(key);
-            if (cacheEntry.flushTimer !== null) {
-                clearTimeout(cacheEntry.flushTimer);
-                cacheEntry.flushTimer = null;
-            }
-
-            await this.flushWriteBuffer(cacheEntry);
-            await cacheEntry.queue;
-            try {
-                await cacheEntry.writer?.close();
-            } catch (e) {
-                Logger.warn(LogCategory.SYSTEM, `OPFS: Error closing writer before delete for key "${key}": ${e}`);
-            }
-        }
-
+        if (!existing || existing.kind !== "file") return false;
+        await this.settleWritesBeforeDelete(path);
+        this.closeSyncHandle(path);
         try {
-            const { dirHandle, name } = await this.getDirectoryHandle(path, false);
-            await dirHandle.removeEntry(name);
+            await this.removePhysicalEntry(path, "file");
+            this.contentCache.delete(key);
+            this.clearShadowed(key);
             this.entries.delete(key);
             return true;
         } catch (e: any) {
@@ -3637,6 +3796,8 @@ class OpfsOverlay {
                 // from the index makes it invisible — that IS a successful delete;
                 // returning false here made DeleteFile/remove() fail on files the
                 // guest just created (Max Payne re-saving over a fresh slot).
+                this.contentCache.delete(key);
+                this.clearShadowed(key);
                 this.entries.delete(key);
                 return true;
             }
@@ -3653,8 +3814,7 @@ class OpfsOverlay {
             return false;
         }
         try {
-            const { dirHandle, name } = await this.getDirectoryHandle(path, false);
-            await dirHandle.removeEntry(name);
+            await this.removePhysicalEntry(path, "directory");
         } catch (e: any) {
             if (e?.name !== "NotFoundError") throw e; // never persisted → index-only dir
         }
@@ -3690,74 +3850,123 @@ class OpfsOverlay {
     }
 
     private async getFileHandle(path: string, create: boolean): Promise<FileSystemFileHandle> {
-        Logger.verbose(LogCategory.SYSTEM, `OPFS: getFileHandle("${path}", create=${create}) starting`);
-        try {
-            const dirStart = performance.now();
-            const { dirHandle, name } = await this.getDirectoryHandle(path, create);
-            const dirTime = performance.now() - dirStart;
-            Logger.verbose(LogCategory.SYSTEM, `OPFS: getFileHandle got directory handle in ${dirTime.toFixed(2)}ms, filename="${name}"`);
+        return this.inNamespace(async () => {
+            if (create) this.invalidateNameLookups(path);
+            try {
+                const { dirHandle, name } = await this.getDirectoryHandle(path, create);
+                return await dirHandle.getFileHandle(name, { create });
+            } catch (error) {
+                if (create || (error as { name?: string }).name !== "NotFoundError") throw error;
+                // An out-of-band deletion/rename can invalidate a read snapshot.
+                // Retry identity once from disk; never turn a create into a cached lookup.
+                this.invalidateNameLookups(path);
+                const { dirHandle, name } = await this.getDirectoryHandle(path, false, true);
+                return dirHandle.getFileHandle(name);
+            }
+        });
+    }
 
-            const fileStart = performance.now();
-            const fileHandle = await dirHandle.getFileHandle(name, { create });
-            const fileTime = performance.now() - fileStart;
-            Logger.verbose(LogCategory.SYSTEM, `OPFS: getFileHandle got file handle in ${fileTime.toFixed(2)}ms`);
-            return fileHandle;
-        } catch (e) {
-            Logger.error(LogCategory.SYSTEM, `OPFS: getFileHandle("${path}", create=${create}) failed: ${e}`);
-            throw e;
+    // @transient(derived complete directory-name snapshots; namespace owner invalidates mutations)
+    private directoryNameIndexes = new Map<string, Map<string, string | null>>();
+
+    /** Reads share the existing session snapshot contract; refresh rebuilds collision state.
+     * Creates/removals always enumerate disk afresh, including external case twins. */
+    private invalidateNameLookups(path: string): void {
+        let key = "";
+        this.directoryNameIndexes.delete(key);
+        for (const segment of toOpfsSegments(path)) {
+            key = key ? key + "/" + segment.toLowerCase() : segment.toLowerCase();
+            this.directoryNameIndexes.delete(key);
+        }
+        for (const existing of this.directoryNameIndexes.keys()) {
+            if (existing.startsWith(key + "/")) this.directoryNameIndexes.delete(existing);
         }
     }
 
-    private async getDirectoryHandle(path: string, create: boolean): Promise<{ dirHandle: FileSystemDirectoryHandle; name: string }> {
-        Logger.verbose(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}", create=${create}) starting`);
-        if (!this.root) {
-            Logger.error(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}") failed: OPFS not initialized`);
-            throw new Error("OPFS not initialized");
-        }
-        const segments = toOpfsSegments(path);
-        if (segments.length === 0) {
-            Logger.error(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}") failed: Invalid path (empty segments)`);
-            throw new Error("Invalid path");
-        }
-        Logger.verbose(LogCategory.SYSTEM, `OPFS: getDirectoryHandle path segments: [${segments.join(", ")}]`);
-
-        let dir = this.root;
-        for (let i = 0; i < segments.length - 1; i++) {
-            const segment = segments[i];
-            const segmentStart = performance.now();
-            try {
-                dir = await dir.getDirectoryHandle(segment, { create });
-                const segmentTime = performance.now() - segmentStart;
-                Logger.verbose(LogCategory.SYSTEM, `OPFS: getDirectoryHandle got segment "${segment}" (${i + 1}/${segments.length - 1}) in ${segmentTime.toFixed(2)}ms`);
-            } catch (e: any) {
-                if (e.name === 'TypeMismatchError') {
-                    // Path exists but is a file, replace it with a directory if creating
-                    if (create) {
-                        Logger.warn(LogCategory.SYSTEM, `OPFS: Replacing file with directory at segment "${segment}" for path "${path}"`);
-                        await dir.removeEntry(segment);
-                        dir = await dir.getDirectoryHandle(segment, { create: true });
-                        const segmentTime = performance.now() - segmentStart;
-                        Logger.verbose(LogCategory.SYSTEM, `OPFS: getDirectoryHandle replaced and got segment "${segment}" in ${segmentTime.toFixed(2)}ms`);
-                    } else {
-                        Logger.error(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}") failed at segment "${segment}": TypeMismatchError and create=false`);
-                        throw e;
-                    }
-                } else {
-                    Logger.error(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}") failed at segment "${segment}": ${e}`);
-                    throw e;
-                }
+    /** Known snapshot collisions must not be bypassed by content or sync-handle caches. */
+    private assertKnownIdentity(path: string): void {
+        let parent = "";
+        for (const segment of toOpfsSegments(path)) {
+            const folded = segment.toLowerCase();
+            if (this.directoryNameIndexes.get(parent)?.get(folded) === null) {
+                throw new Error(`OPFS case collision for "${segment}"`);
             }
+            parent = parent ? parent + "/" + folded : folded;
         }
-        const fileName = segments[segments.length - 1];
-        Logger.verbose(LogCategory.SYSTEM, `OPFS: getDirectoryHandle("${path}") completed, returning directory with filename="${fileName}"`);
-        return { dirHandle: dir, name: fileName };
+    }
+
+    // @transient(runtime infrastructure) Serializes metadata identity, not file I/O.
+    private namespaceQueue: Promise<void> = Promise.resolve();
+    // @transient(runtime infrastructure)
+    private namespaceClosed = false;
+
+    private async inNamespace<T>(work: () => Promise<T>): Promise<T> {
+        if (this.namespaceClosed) throw new Error("OPFS overlay is closed");
+        const previous = this.namespaceQueue;
+        let release!: () => void;
+        this.namespaceQueue = new Promise<void>(resolve => { release = resolve; });
+        await previous;
+        try { return await work(); }
+        finally { release(); }
+    }
+
+    /** Win32 has one name per case-insensitive component; OPFS itself does not. */
+    private async physicalName(dir: FileSystemDirectoryHandle, requested: string, indexKey?: string): Promise<string> {
+        let names = indexKey === undefined ? undefined : this.directoryNameIndexes.get(indexKey);
+        if (!names) {
+            names = new Map<string, string | null>();
+            const children = dir as unknown as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> };
+            for await (const [name] of children.entries()) {
+                const folded = name.toLowerCase();
+                names.set(folded, names.has(folded) ? null : name);
+            }
+            // Publish only a COMPLETE enumeration. Null retains every ambiguous spelling.
+            if (indexKey !== undefined) this.directoryNameIndexes.set(indexKey, names);
+        }
+        const name = names.get(requested.toLowerCase());
+        if (name === null) throw new Error(`OPFS case collision for "${requested}"`);
+        return name ?? requested;
+    }
+
+    /** Called with the namespace held; lookup and creation are one atomic admission. */
+    private async physicalDirectory(dir: FileSystemDirectoryHandle, requested: string, create: boolean, indexKey?: string): Promise<{
+        dir: FileSystemDirectoryHandle; name: string;
+    }> {
+        const name = await this.physicalName(dir, requested, indexKey);
+        // A file is not an absent directory. Preserve it and propagate TypeMismatch.
+        return { dir: await dir.getDirectoryHandle(name, { create }), name };
+    }
+
+    /** Caller holds namespace until its final getFileHandle/removeEntry also completes. */
+    private async getDirectoryHandle(path: string, create: boolean, fresh = false): Promise<{
+        dirHandle: FileSystemDirectoryHandle; name: string; path: string;
+    }> {
+        if (!this.root) throw new Error("OPFS not initialized");
+        const segments = toOpfsSegments(path);
+        if (!segments.length) throw new Error("Invalid path");
+        let dir = this.root;
+        const actual: string[] = [];
+        let parentKey = "";
+        const cachedRead = !create && !fresh;
+        for (const segment of segments.slice(0, -1)) {
+            const resolved = await this.physicalDirectory(dir, segment, create, cachedRead ? parentKey : undefined);
+            dir = resolved.dir;
+            actual.push(resolved.name);
+            parentKey = parentKey ? parentKey + "/" + resolved.name.toLowerCase() : resolved.name.toLowerCase();
+        }
+        const name = await this.physicalName(dir, segments.at(-1)!, cachedRead ? parentKey : undefined);
+        actual.push(name);
+        return { dirHandle: dir, name, path: `${actual[0]}:\\${actual.slice(1).join("\\")}` };
     }
 
     private async scanDirectory(dir: FileSystemDirectoryHandle, prefix: string[]): Promise<void> {
         // FileSystemDirectoryHandle.entries() exists but TypeScript types may not include it
         // Use type assertion to access the async iterator
         const dirEntries = (dir as any as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> }).entries();
+        const names = new Map<string, string | null>();
         for await (const [name, handle] of dirEntries) {
+            const folded = name.toLowerCase();
+            names.set(folded, names.has(folded) ? null : name);
             const nextPrefix = prefix.concat(name);
             const vfsPath = fromOpfsSegments(nextPrefix);
             if (handle.kind === "file") {
@@ -3768,6 +3977,7 @@ class OpfsOverlay {
                 await this.scanDirectory(handle as FileSystemDirectoryHandle, nextPrefix);
             }
         }
+        this.directoryNameIndexes.set(prefix.map(part => part.toLowerCase()).join("/"), names);
     }
 }
 
@@ -3818,9 +4028,22 @@ function normalizePathUncached(path: string): string {
             stack.pop();
             continue;
         }
-        stack.push(part);
+        stack.push(trimComponent(part));
     }
     return `${drive}:\\${stack.join("\\")}`;
+}
+
+/** Win32 drops trailing dots and spaces from each component: "Saves." is "Saves". */
+function trimComponent(part: string): string {
+    return part.replace(/[. ]+$/, "") || part;
+}
+
+/**
+ * A ROM entry's relative path with each component trimmed as Win32 trims it, so the
+ * ROM index holds the same names that path lookups normalize to.
+ */
+function canonicalRomRel(rel: string): string {
+    return rel.split("/").map((seg) => (seg ? trimComponent(seg) : seg)).join("/");
 }
 
 function toKey(path: string): string {

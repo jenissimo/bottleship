@@ -231,6 +231,28 @@ describe("MemoryManager: zeroed handouts without touching fresh memory", () => {
         expect(mem[at + 4]).toBe(0);
     });
 
+    it("reuses a released large range for a small request when the slab blocks the bump", () => {
+        const { mem, manager } = mm(true);
+        const large = 0x100000;
+        const released = manager.alloc(large, "HEAP", "rw", 0x10000);
+        const neighbor = manager.alloc(0x1000, "HEAP");
+        mem.fill(0x7b, released, released + large);
+        mem[neighbor] = 0x27;
+        manager.free(released);
+
+        const state = manager.captureState();
+        const [, heap] = state.bucketState.find(([kind]) => kind === "HEAP")!;
+        heap.slabTop = heap.next + 0x10000;
+        manager.restoreState(state);
+
+        const size = 0x2b110;
+        const small = manager.alloc(size, "HEAP", "rw");
+        expect(small).toBe(released);
+        expect(mem.subarray(small, small + size).every(byte => byte === 0)).toBe(true);
+        expect(mem[neighbor]).toBe(0x27);
+        expect(manager.alloc(0x90000, "HEAP", "rw", 0x10000)).toBe(released + 0x30000);
+    });
+
     it("a re-carve at the slab frontier returns zeros", () => {
         const { mem, manager } = mm(true);
         const a = manager.allocFromHigh(0x20000);

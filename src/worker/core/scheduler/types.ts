@@ -242,6 +242,16 @@ export interface Thread {
     // TEB guest memory address
     tebAddress: number;
 
+    // Virtual ms at which the thread last became READY; absent while it is not READY.
+    readySinceMs?: number;
+    // Retired-instruction budget left on an anti-starvation boost; absent = not boosted.
+    starvationBoostInsns?: number;
+    // Current priority while a wait boost lifts it above base; absent = at base.
+    dynPriority?: number;
+    // Quantum already used when it was preempted, restored on resume (NT keeps the remainder).
+    quantumUsedInsns?: number;
+    quantumUsedMs?: number;
+
     // HLE kernel pin — prevents preemptive switch when > 0
     kernelPinCount: number;
 
@@ -255,6 +265,10 @@ export interface Thread {
     // Monotonic token for async HLE parking. A pending async restore is valid
     // only for the same thread id and generation that produced it.
     asyncParkGeneration: number;
+
+    // DLL_THREAD_ATTACH/DETACH phase (DllNotifyPhase) plus DLL_NOTIFY_WAITING while the thread
+    // waits for the loader. Absent = NONE: the thread is never notified.
+    dllNotify?: number;
 }
 
 // ─── State Transition Validation ────────────────────────────────────────────────

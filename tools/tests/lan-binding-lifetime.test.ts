@@ -7,13 +7,14 @@ import { decodeDatagram, encodeDatagram, ipv4ToNode, PROTO_UDP, PROTO_TCP } from
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { encodeTcpFrame, RST } from "../../packages/lan/src/tcp-protocol";
 import { RelayLink } from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const relayAgent = relayClientAgent();
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean | Promise<boolean>, label: string): Promise<void> {
-    const deadline = Date.now() + 10000;
-    while (!await check()) { if (Date.now() >= deadline) throw Error("Timeout: " + label); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 10000 });
 async function send(operation: () => number): Promise<number> {
     let count = 0;
     await until(() => {
@@ -45,7 +46,7 @@ for (const transport of ["websocket", "polling"] as const) {
             { host: "127.0.0.1", address: ip.join("."), ports: [remotePort], protocols: ["udp", "tcp"] },
         ] } });
         const port = await server.listen(), net = new LanNetwork();
-        const link = new RelayLink("http://127.0.0.1:" + port, "binding-legacy", net, { transports: [transport] });
+        const link = new RelayLink("http://127.0.0.1:" + port, "binding-legacy", net, { transports: [transport], agent: relayAgent });
         net.attach(link);
         const replies: number[] = [], generations: unknown[] = [];
         link.socket.on("frame", (input, generation) => {
@@ -77,7 +78,7 @@ for (const transport of ["websocket", "polling"] as const) {
             { host: "127.0.0.1", address: ip.join("."), names: ["binding.game.test"], ports: [remotePort], protocols: ["udp"] },
         ] } });
         const relayPort = await server.listen(), net = new LanNetwork();
-        const link = new RelayLink("http://127.0.0.1:" + relayPort, "binding-lifetime", net, { transports: [transport] });
+        const link = new RelayLink("http://127.0.0.1:" + relayPort, "binding-lifetime", net, { transports: [transport], agent: relayAgent });
         net.attach(link); const table = new WsaSocketTable(net), target = ipv4Address(ip, remotePort);
         try {
             await link.ready;
@@ -129,7 +130,7 @@ for (const transport of ["websocket", "polling"] as const) {
         const port = await server.listen(), node = Uint8Array.of(2, 0, 0, 7, 1, 21);
         const networks = [new LanNetwork(node), new LanNetwork(node)];
         const links = networks.map((net, index) => {
-            const link = new RelayLink("http://127.0.0.1:" + port, "binding-room-" + index, net, { transports: [transport] });
+            const link = new RelayLink("http://127.0.0.1:" + port, "binding-room-" + index, net, { transports: [transport], agent: relayAgent });
             net.attach(link); return link;
         });
         const tables = networks.map(net => new WsaSocketTable(net)), sockets = tables.map(table => {
@@ -171,7 +172,7 @@ for (const transport of ["websocket", "polling"] as const) {
         const server = createLanServer({ port: 0, gateway: { ...(helper ? { nativeHelperPath: nativeTestHelper } : {}),
             routes: [{ host: "127.0.0.1", address: ip.join("."), ports: [remotePort], protocols: ["tcp"] }] } });
         const port = await server.listen(), net = new LanNetwork();
-        const link = new RelayLink("http://127.0.0.1:" + port, "binding-tcp", net, { transports: [transport] });
+        const link = new RelayLink("http://127.0.0.1:" + port, "binding-tcp", net, { transports: [transport], agent: relayAgent });
         net.attach(link); const table = new WsaSocketTable(net);
         async function connect() {
             const socket = table.socket(); table.bind(socket, ipv4Address(new Uint8Array(4), localPort));

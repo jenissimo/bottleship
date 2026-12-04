@@ -10,12 +10,14 @@ import {rawUdpPorts} from "../../packages/lan/src/raw-udp";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import {WsaSocketTable,WsaFailure,WSA,ipv4Address,ipv6Address} from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 // Compiling the native helper can exceed the default 5 s hook budget under full-gate load.
 beforeAll(buildNativeForTests, 120_000);
 const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean|Promise<boolean>,reason:string):Promise<void>{
-    const deadline=Date.now()+8000;while(!await check()){if(Date.now()>deadline)throw new Error("Timeout: "+reason);await pause(5);}
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(fn:()=>unknown):number{try{fn();return 0;}catch(error){if(error instanceof WsaFailure)return error.code;throw error;}}
 async function send(fn:()=>number):Promise<void>{
     await until(()=>{const result=code(fn);if(result===WSA.EWOULDBLOCK)return false;if(result)throw new Error("send failed "+result);return true;},"transport writable");
@@ -65,7 +67,7 @@ for(const family of [4,6] as const)for(const transport of ["websocket","polling"
     ]}});
     const port=await server.listen(),networks=[new LanNetwork(),new LanNetwork()];
     const tables=networks.map(network=>new WsaSocketTable(network));
-    const links=networks.map((network,index)=>new RelayLink("http://127.0.0.1:"+port,"tuple-room-"+index,network,{transports:[transport]}));
+    const links=networks.map((network,index)=>new RelayLink("http://127.0.0.1:"+port,"tuple-room-"+index,network,{transports:[transport],agent:relayAgent}));
     networks.forEach((network,index)=>network.attach(links[index]));
     const rawIp=family===4?Uint8Array.of(203,0,113,202):parseIpv6(address)!;
     const peer=(port:number)=>family===4?ipv4Address(rawIp,port):ipv6Address(rawIp,port);

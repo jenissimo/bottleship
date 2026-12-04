@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { SplitPresentBacklog } from "../../src/worker/render/d3d9-render-client";
+import { SplitPresentBacklog } from "../../src/worker/render/split/render-client";
 
 describe("split present backlog", () => {
     test("mid-frame ships do not count as frames", () => {

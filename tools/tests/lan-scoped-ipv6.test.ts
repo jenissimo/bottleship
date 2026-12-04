@@ -1,6 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
-import { networkInterfaces } from "node:os";
-import { createSocket } from "node:dgram";
+import { type Socket as UdpSocket } from "node:dgram";
 import { createServer, type Socket } from "node:net";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { buildNativeForTests, nativeTestHelper } from "../../packages/lan/native/testing";
@@ -8,26 +7,24 @@ import { parseIpv6 } from "../../packages/lan/src/ip-address";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
 import { WsaSocketTable, WsaFailure, WSA, ipv6Address } from "../../src/worker/modules/wsa-network";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { bindSameUdpPort, loopbackLinkLocalIpv6 } from "./helpers/host-interfaces";
+const relayAgent = relayClientAgent();
 
 // Compiling the native helper can exceed the default 5 s hook budget under full-gate load.
 beforeAll(buildNativeForTests, 120_000);
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, reason: string): Promise<void> {
-    const deadline = Date.now()+8000;
-    while (!check()) { if(Date.now()>deadline)throw new Error("Timeout: "+reason); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(fn: () => unknown): number {
     try { fn(); return 0; } catch(error) { if(error instanceof WsaFailure)return error.code; throw error; }
 }
 for(const transport of ["websocket","polling"] as const) test("native scoped IPv6 preserves distinct same-address interfaces over "+transport,async()=>{
-    const scoped=Object.values(networkInterfaces()).flat().find(item=>item?.family==="IPv6"&&item.address.startsWith("fe80:")&&item.scopeid);
+    const scoped=await loopbackLinkLocalIpv6();
     const host=scoped?scoped.address.split("%")[0]+"%"+scoped.scopeid:"::1";
-    const udp6=createSocket("udp6"),udp4=createSocket("udp4"),sockets=new Set<Socket>();
-    udp6.on("message",(bytes,peer)=>udp6.send(Buffer.concat([Buffer.from([6]),bytes]),peer.port,peer.address));
-    udp4.on("message",(bytes,peer)=>udp4.send(Buffer.concat([Buffer.from([4]),bytes]),peer.port,peer.address));
-    await new Promise<void>((resolve,reject)=>{udp6.once("error",reject);udp6.bind({address:host,port:0,ipv6Only:true},resolve);});
-    const nativePort=udp6.address().port;
-    await new Promise<void>((resolve,reject)=>{udp4.once("error",reject);udp4.bind(nativePort,"127.0.0.1",resolve);});
+    const sockets=new Set<Socket>();
+    const echo=(marker:number)=>(socket:UdpSocket)=>{socket.on("message",(bytes,peer)=>socket.send(Buffer.concat([Buffer.from([marker]),bytes]),peer.port,peer.address));};
+    const {first:udp6,second:udp4,port:nativePort}=await bindSameUdpPort({type:"udp6",address:host,ipv6Only:true},{type:"udp4",address:"127.0.0.1"},[echo(6),echo(4)]);
     const tcp=createServer({allowHalfOpen:true},socket=>{
         sockets.add(socket);socket.on("data",bytes=>socket.write(bytes));socket.on("end",()=>socket.end());
         socket.on("error",()=>{});socket.on("close",()=>sockets.delete(socket));
@@ -40,7 +37,7 @@ for(const transport of ["websocket","polling"] as const) test("native scoped IPv
         {host:"127.0.0.1",address,scopeId:12,names:["scoped.game.test"],ports:[nativePort],protocols:["udp"]},
     ]}});
     const port=await server.listen(),network=new LanNetwork();
-    const link=new RelayLink("http://127.0.0.1:"+port,"scopes",network,{transports:[transport]});
+    const link=new RelayLink("http://127.0.0.1:"+port,"scopes",network,{transports:[transport],agent:relayAgent});
     network.attach(link);const table=new WsaSocketTable(network),ip=parseIpv6(address)!;
     try {
         await link.ready;

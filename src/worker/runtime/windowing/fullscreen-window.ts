@@ -45,6 +45,12 @@ export function resizeFullscreenWindowToMode(
     const system = System.getInstance();
 
     const winObj = system.windowManager?.getWindow(hwnd);
+    const sharedWin = sharedWindows.get(hwnd);
+    const sizeChanged = sharedWin
+        ? sharedWin.width !== width || sharedWin.height !== height
+        : !!winObj && (winObj.rect.w !== width || winObj.rect.h !== height);
+    const wasVisible = sharedWin ? sharedWin.visible : winObj?.visible;
+
     if (winObj) {
         winObj.rect.x = 0;
         winObj.rect.y = 0;
@@ -52,7 +58,6 @@ export function resizeFullscreenWindowToMode(
         winObj.rect.h = height;
     }
 
-    const sharedWin = sharedWindows.get(hwnd);
     if (sharedWin) {
         sharedWin.x = 0;
         sharedWin.y = 0;
@@ -65,9 +70,14 @@ export function resizeFullscreenWindowToMode(
     showFullscreenWindow(hwnd, source);
 
     // The app updates its viewport/projection from this, exactly as it does for a real
-    // fullscreen switch.
-    system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED,
-        ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0);
+    // fullscreen switch. A mode-set that leaves the client area at the size it already
+    // had sends none: SetWindowPos to an unchanged client rect carries SWP_NOCLIENTSIZE
+    // and DefWindowProc then has no WM_SIZE to send. Engines that answer WM_SIZE with a
+    // device Reset would otherwise Reset, hear WM_SIZE, and Reset again without end.
+    if (sizeChanged || !wasVisible) {
+        system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED,
+            ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0);
+    }
     Logger.log(LogCategory.SYSTEM,
         `${source}: fullscreen window resize hwnd=0x${hwnd.toString(16)} -> ${width}x${height}`);
 }
@@ -130,6 +140,14 @@ export const EMPTY_CLIENT_BACK_BUFFER_EXTENT = 8;
  * A fullscreen device with a zero extent is malformed; it is left for the parameter
  * validator to refuse.
  */
+// @transient(the window the last windowed device presented into; the next present sets it again)
+let windowedDeviceWindow = 0;
+
+/** The window a windowed device presented into last, 0 when none or when a device owns the screen. */
+export function presentingDeviceWindow(): number {
+    return windowedDeviceWindow;
+}
+
 export function resolveWindowedBackBufferExtent(
     mem: Uint8Array,
     pPresentationParameters: number,
@@ -181,6 +199,7 @@ const loggedOffScreenClients = new Set<number>();
  * Windows; that is logged once per window, since such a package needs a larger desktop.
  */
 export function publishPresentedClient(hwnd: number): void {
+    windowedDeviceWindow = hwnd >>> 0;
     const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
     if (!win) {
         clearPresentedClientRect();
@@ -204,6 +223,13 @@ export function publishPresentedClient(hwnd: number): void {
                 + `reaches past the screen (0,0-${screenW},${screenH}); only its on-screen part is shown`);
         }
     }
+}
+
+/** Screen position where a windowed device's picture is shown — also where it sits in
+ *  the desktop-sized image GetFrontBuffer returns. Null for a window we never tracked. */
+export function deviceWindowClientOrigin(hwnd: number): { x: number; y: number } | null {
+    const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
+    return win ? getAbsoluteWindowPosition(win) : null;
 }
 
 /**

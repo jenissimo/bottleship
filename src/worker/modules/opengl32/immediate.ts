@@ -11,17 +11,20 @@ import {
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
     DF_DEPTH_TEST, DF_DEPTH_MASK, DF_BLEND, DF_ALPHA_TEST, DF_CULL, DF_FOG,
     DF_COLOR_MASK_R, DF_COLOR_MASK_G, DF_COLOR_MASK_B, DF_COLOR_MASK_A, DF_STENCIL_TEST, DF_SCISSOR,
-    writeTexEnvSlots, boundTextureStorageId,
+    writeTexEnvSlots, boundTextureStorageId, applyColorMaterial,
 } from "./context";
 import {
     GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN, GL_QUADS, GL_QUAD_STRIP,
     GL_POLYGON, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP,
     GL_INVALID_OPERATION,
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
-    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_FOG,
+    GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
+import { selectDraw } from "./selection";
 import { Logger, LogCategory } from "../../core/logger";
 import { guestViews } from "./client-arrays";
+import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
+import { applyLightingFlat, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
 
 /** @transient(float bit-conversion scratch, written before every read) */
 const _f32ab = new ArrayBuffer(4);
@@ -62,6 +65,7 @@ function pushVertex(ctx: OpenGLContext, x: number, y: number, z: number, w: numb
     buf[b+8]  = ctx.currentNormal[0]; buf[b+9]  = ctx.currentNormal[1]; buf[b+10] = ctx.currentNormal[2];
     buf[b+11] = ctx.currentTexCoord[0][0]; buf[b+12] = ctx.currentTexCoord[0][1];
     buf[b+13] = ctx.currentTexCoord[1][0]; buf[b+14] = ctx.currentTexCoord[1][1];
+    buf[b+15] = immediateMaterialIndex(ctx); buf[b+16] = buf[b+17] = 0;
     ctx.immediateFlatCount++;
 }
 
@@ -78,7 +82,7 @@ export function immediateReserveVertex(ctx: OpenGLContext): number {
     return base;
 }
 
-/** Copy one 15-float vertex. Explicit stores, not subarray()/set(): the view pair
+/** Copy one interleaved vertex. Explicit stores, not subarray()/set(): the view pair
  *  allocated per vertex dominated primitive assembly. */
 function copyVert(src: Float32Array, srcVert: number, dst: Float32Array, d: number): void {
     const s = srcVert * VERT_FLOATS;
@@ -86,6 +90,7 @@ function copyVert(src: Float32Array, srcVert: number, dst: Float32Array, d: numb
     dst[d+4]  = src[s+4];  dst[d+5]  = src[s+5];  dst[d+6]  = src[s+6];  dst[d+7]  = src[s+7];
     dst[d+8]  = src[s+8];  dst[d+9]  = src[s+9];  dst[d+10] = src[s+10];
     dst[d+11] = src[s+11]; dst[d+12] = src[s+12]; dst[d+13] = src[s+13]; dst[d+14] = src[s+14];
+    dst[d+15] = src[s+15]; dst[d+16] = src[s+16]; dst[d+17] = src[s+17];
 }
 
 /**
@@ -296,7 +301,7 @@ function drawStateEqual(i32: Int32Array, f32: Float32Array, a: number, b: number
     return true;
 }
 
-function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number): void {
+function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number, vertCount: number, capture?: GLDrawEmissionCapture): void {
     // GL_SELECT and GL_FEEDBACK do not touch the framebuffer (GL 1.3 §5.2). A picking
     // pass re-renders the whole scene, so rasterizing it would overwrite the frame the
     // guest just presented.
@@ -383,16 +388,19 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
             drawStateEqual(I, F, idx - 1, idx)) {
             I[p + CI_VERT_COUNT] += vertCount;
             stream.pop();
+            if (capture) capture.commandIndex = idx - 1;
             return;
         }
     }
 
+    if (capture) capture.commandIndex = idx;
     ctx.frameSnapshot.drawCalls++;
 }
 
 export function emitDrawCommandFlat(
     ctx: OpenGLContext, mode: number, src: Float32Array, srcCount: number, preTransformed = false,
 ): void {
+    if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, src, 0, srcCount); return; }
     const expected = assembledVertCount(mode, srcCount);
     if (expected === 0) return;
 
@@ -419,17 +427,20 @@ export function emitArenaDraw(
     ctx: OpenGLContext, mode: number, base: number, count: number, preTransformed = false,
 ): void {
     if (count === 0) return;
+    if (ctx.renderMode === GL_SELECT) { selectDraw(ctx, mode, ctx.vertArena.data, base, count); return; }
     const arena = ctx.vertArena;
     arena.used = base + count * VERT_FLOATS;
+    const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
     if (!preTransformed) {
         if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
             applyTexGenFlat(ctx, arena.data, base, count);
         }
-        transformFlatVerts(ctx, arena.data, base, count);
     }
+    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
+    if (!preTransformed) transformFlatVerts(ctx, arena.data, base, count);
 
-    pushGLDrawCommand(ctx, mode, base, count);
+    pushGLDrawCommand(ctx, mode, base, count, capture);
 }
 
 /** For pre-baked display list items — data is already triangle-assembled, apply texgen + transform now */
@@ -443,13 +454,15 @@ export function emitDrawCommandFromPrebaked(ctx: OpenGLContext, mode: number, fl
     if (flatVerts.length === floats) arena.data.set(flatVerts, base);
     else arena.data.set(flatVerts.subarray(0, floats), base);
     arena.used = base + floats;
+    const capture = captureGLDrawEmissionIfArmed(ctx, base, count);
 
     if (ctx.enableFlags.has(GL_TEXTURE_GEN_S) || ctx.enableFlags.has(GL_TEXTURE_GEN_T)) {
         applyTexGenFlat(ctx, arena.data, base, count);
     }
+    applyLightingFlat(ctx, arena.data, base, count, mode, ctx.immediateFlatCount > 0);
     transformFlatVerts(ctx, arena.data, base, count);
 
-    pushGLDrawCommand(ctx, mode, base, count);
+    pushGLDrawCommand(ctx, mode, base, count, capture);
 }
 
 export function createImmediateExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
@@ -463,6 +476,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.immediateMode = true;
         ctx.immediatePrimMode = args[0] >>> 0;
         ctx.immediateFlatCount = 0;
+        resetImmediateMaterials(ctx);
         return 0;
     };
 
@@ -474,6 +488,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.immediateMode = false;
         emitDrawCommandFlat(ctx, ctx.immediatePrimMode, ctx.immediateFlatBuf, ctx.immediateFlatCount);
         ctx.immediateFlatCount = 0;
+        resetImmediateMaterials(ctx);
         return 0;
     };
 
@@ -598,6 +613,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = bitsToF32(args[1]);
         ctx.currentColor[2] = bitsToF32(args[2]);
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4f'] = (_c, _m, args): number => {
@@ -605,6 +621,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = bitsToF32(args[1]);
         ctx.currentColor[2] = bitsToF32(args[2]);
         ctx.currentColor[3] = bitsToF32(args[3]);
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3ub'] = (_c, _m, args): number => {
@@ -612,6 +629,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] & 0xFF) / 255;
         ctx.currentColor[2] = (args[2] & 0xFF) / 255;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4ub'] = (_c, _m, args): number => {
@@ -619,6 +637,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] & 0xFF) / 255;
         ctx.currentColor[2] = (args[2] & 0xFF) / 255;
         ctx.currentColor[3] = (args[3] & 0xFF) / 255;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3d'] = (_c, _m, args): number => {
@@ -626,6 +645,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = args[1] as number;
         ctx.currentColor[2] = args[2] as number;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4d'] = (_c, _m, args): number => {
@@ -633,6 +653,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = args[1] as number;
         ctx.currentColor[2] = args[2] as number;
         ctx.currentColor[3] = args[3] as number;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3b'] = (_c, _m, args): number => {
@@ -640,6 +661,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((args[1] << 24) >> 24) / 127;
         ctx.currentColor[2] = ((args[2] << 24) >> 24) / 127;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4b'] = (_c, _m, args): number => {
@@ -647,6 +669,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((args[1] << 24) >> 24) / 127;
         ctx.currentColor[2] = ((args[2] << 24) >> 24) / 127;
         ctx.currentColor[3] = ((args[3] << 24) >> 24) / 127;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3i'] = (_c, _m, args): number => {
@@ -654,6 +677,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] | 0) / 2147483647;
         ctx.currentColor[2] = (args[2] | 0) / 2147483647;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4i'] = (_c, _m, args): number => {
@@ -661,6 +685,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] | 0) / 2147483647;
         ctx.currentColor[2] = (args[2] | 0) / 2147483647;
         ctx.currentColor[3] = (args[3] | 0) / 2147483647;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3s'] = (_c, _m, args): number => {
@@ -668,6 +693,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((args[1] << 16) >> 16) / 32767;
         ctx.currentColor[2] = ((args[2] << 16) >> 16) / 32767;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4s'] = (_c, _m, args): number => {
@@ -675,6 +701,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((args[1] << 16) >> 16) / 32767;
         ctx.currentColor[2] = ((args[2] << 16) >> 16) / 32767;
         ctx.currentColor[3] = ((args[3] << 16) >> 16) / 32767;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3ui'] = (_c, _m, args): number => {
@@ -682,6 +709,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] >>> 0) / 4294967295;
         ctx.currentColor[2] = (args[2] >>> 0) / 4294967295;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4ui'] = (_c, _m, args): number => {
@@ -689,6 +717,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] >>> 0) / 4294967295;
         ctx.currentColor[2] = (args[2] >>> 0) / 4294967295;
         ctx.currentColor[3] = (args[3] >>> 0) / 4294967295;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3us'] = (_c, _m, args): number => {
@@ -696,6 +725,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] & 0xFFFF) / 65535;
         ctx.currentColor[2] = (args[2] & 0xFFFF) / 65535;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4us'] = (_c, _m, args): number => {
@@ -703,6 +733,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = (args[1] & 0xFFFF) / 65535;
         ctx.currentColor[2] = (args[2] & 0xFFFF) / 65535;
         ctx.currentColor[3] = (args[3] & 0xFFFF) / 65535;
+        applyColorMaterial(ctx);
         return 0;
     };
 
@@ -714,6 +745,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getFloat32(ptr+4, true);
         ctx.currentColor[2] = dv.getFloat32(ptr+8, true);
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4fv'] = (_c, _m, args): number => {
@@ -723,6 +755,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getFloat32(ptr+4, true);
         ctx.currentColor[2] = dv.getFloat32(ptr+8, true);
         ctx.currentColor[3] = dv.getFloat32(ptr+12, true);
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3dv'] = (_c, _m, args): number => {
@@ -732,6 +765,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getFloat64(ptr+8, true);
         ctx.currentColor[2] = dv.getFloat64(ptr+16, true);
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4dv'] = (_c, _m, args): number => {
@@ -741,6 +775,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getFloat64(ptr+8, true);
         ctx.currentColor[2] = dv.getFloat64(ptr+16, true);
         ctx.currentColor[3] = dv.getFloat64(ptr+24, true);
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3bv'] = (_c, _m, args): number => {
@@ -749,6 +784,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((mem[ptr + 1] << 24) >> 24) / 127;
         ctx.currentColor[2] = ((mem[ptr + 2] << 24) >> 24) / 127;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4bv'] = (_c, _m, args): number => {
@@ -757,6 +793,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = ((mem[ptr + 1] << 24) >> 24) / 127;
         ctx.currentColor[2] = ((mem[ptr + 2] << 24) >> 24) / 127;
         ctx.currentColor[3] = ((mem[ptr + 3] << 24) >> 24) / 127;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3ubv'] = (_c, _m, args): number => {
@@ -765,6 +802,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = mem[ptr + 1] / 255;
         ctx.currentColor[2] = mem[ptr + 2] / 255;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4ubv'] = (_c, _m, args): number => {
@@ -773,6 +811,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = mem[ptr + 1] / 255;
         ctx.currentColor[2] = mem[ptr + 2] / 255;
         ctx.currentColor[3] = mem[ptr + 3] / 255;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3iv'] = (_c, _m, args): number => {
@@ -782,6 +821,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getInt32(ptr+4, true) / 2147483647;
         ctx.currentColor[2] = dv.getInt32(ptr+8, true) / 2147483647;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4iv'] = (_c, _m, args): number => {
@@ -791,6 +831,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getInt32(ptr+4, true) / 2147483647;
         ctx.currentColor[2] = dv.getInt32(ptr+8, true) / 2147483647;
         ctx.currentColor[3] = dv.getInt32(ptr+12, true) / 2147483647;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3sv'] = (_c, _m, args): number => {
@@ -800,6 +841,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getInt16(ptr+2, true) / 32767;
         ctx.currentColor[2] = dv.getInt16(ptr+4, true) / 32767;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4sv'] = (_c, _m, args): number => {
@@ -809,6 +851,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getInt16(ptr+2, true) / 32767;
         ctx.currentColor[2] = dv.getInt16(ptr+4, true) / 32767;
         ctx.currentColor[3] = dv.getInt16(ptr+6, true) / 32767;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3uiv'] = (_c, _m, args): number => {
@@ -818,6 +861,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getUint32(ptr + 4, true) / 4294967295;
         ctx.currentColor[2] = dv.getUint32(ptr + 8, true) / 4294967295;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4uiv'] = (_c, _m, args): number => {
@@ -827,6 +871,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getUint32(ptr + 4, true) / 4294967295;
         ctx.currentColor[2] = dv.getUint32(ptr + 8, true) / 4294967295;
         ctx.currentColor[3] = dv.getUint32(ptr + 12, true) / 4294967295;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor3usv'] = (_c, _m, args): number => {
@@ -836,6 +881,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getUint16(ptr + 2, true) / 65535;
         ctx.currentColor[2] = dv.getUint16(ptr + 4, true) / 65535;
         ctx.currentColor[3] = 1;
+        applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4usv'] = (_c, _m, args): number => {
@@ -845,6 +891,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         ctx.currentColor[1] = dv.getUint16(ptr + 2, true) / 65535;
         ctx.currentColor[2] = dv.getUint16(ptr + 4, true) / 65535;
         ctx.currentColor[3] = dv.getUint16(ptr + 6, true) / 65535;
+        applyColorMaterial(ctx);
         return 0;
     };
 
@@ -979,6 +1026,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
     exports['glTexCoord1fv'] = (_c, _m, args): number => {
         const ptr = args[0] >>> 0;
         ctx.currentTexCoord[ctx.activeTextureUnit][0] = getMemDV(ctx).getFloat32(ptr, true);
+        ctx.currentTexCoord[ctx.activeTextureUnit][1] = 0;
         return 0;
     };
     exports['glTexCoord2fv'] = (_c, _m, args): number => {
@@ -1005,6 +1053,7 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
     exports['glTexCoord1dv'] = (_c, _m, args): number => {
         const ptr = args[0] >>> 0;
         ctx.currentTexCoord[ctx.activeTextureUnit][0] = getMemDV(ctx).getFloat64(ptr, true);
+        ctx.currentTexCoord[ctx.activeTextureUnit][1] = 0;
         return 0;
     };
     exports['glTexCoord2dv'] = (_c, _m, args): number => {
@@ -1053,10 +1102,40 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         tc[0] = dv.getInt32(ptr, true); tc[1] = dv.getInt32(ptr+4, true); tc[2] = dv.getInt32(ptr+8, true); tc[3] = dv.getInt32(ptr+12, true);
         return 0;
     };
-    exports['glTexCoord1sv'] = exports['glTexCoord1iv'];
-    exports['glTexCoord2sv'] = exports['glTexCoord2iv'];
-    exports['glTexCoord3sv'] = exports['glTexCoord3iv'];
-    exports['glTexCoord4sv'] = exports['glTexCoord4iv'];
+    exports['glTexCoord1sv'] = (_c, _m, args): number => {
+        const ptr = args[0] >>> 0;
+        const dv = getMemDV(ctx);
+        const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+        tc[0] = dv.getInt16(ptr, true);
+        return 0;
+    };
+    exports['glTexCoord2sv'] = (_c, _m, args): number => {
+        const ptr = args[0] >>> 0;
+        const dv = getMemDV(ctx);
+        const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+        tc[0] = dv.getInt16(ptr, true);
+        tc[1] = dv.getInt16(ptr+2, true);
+        return 0;
+    };
+    exports['glTexCoord3sv'] = (_c, _m, args): number => {
+        const ptr = args[0] >>> 0;
+        const dv = getMemDV(ctx);
+        const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+        tc[0] = dv.getInt16(ptr, true);
+        tc[1] = dv.getInt16(ptr+2, true);
+        tc[2] = dv.getInt16(ptr+4, true);
+        return 0;
+    };
+    exports['glTexCoord4sv'] = (_c, _m, args): number => {
+        const ptr = args[0] >>> 0;
+        const dv = getMemDV(ctx);
+        const tc = ctx.currentTexCoord[ctx.activeTextureUnit];
+        tc[0] = dv.getInt16(ptr, true);
+        tc[1] = dv.getInt16(ptr+2, true);
+        tc[2] = dv.getInt16(ptr+4, true);
+        tc[3] = dv.getInt16(ptr+6, true);
+        return 0;
+    };
 
     return exports;
 }
@@ -1137,6 +1216,44 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
                 ctx.currentNormal[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             });
 
+        if ((globalThis as { __noGlColorPtrDerefWbuf?: boolean }).__noGlColorPtrDerefWbuf !== true) {
+        // glColor4ubv(const GLubyte *v) — ring contains the 4 bytes as one dword (r in the low
+        // byte), record as glColor4ub with one byte per argument word.
+        regPd('glColor4ubv', 'glColor4ub', 1,
+            (m32, p) => { const c = m32[p >> 2]; return [c & 0xFF, (c >>> 8) & 0xFF, (c >>> 16) & 0xFF, c >>> 24]; },
+            (_mem8, mem32, ptr) => {
+                const c = mem32[ptr >> 2];
+                ctx.currentColor[0] = (c & 0xFF) / 255;
+                ctx.currentColor[1] = ((c >>> 8) & 0xFF) / 255;
+                ctx.currentColor[2] = ((c >>> 16) & 0xFF) / 255;
+                ctx.currentColor[3] = (c >>> 24) / 255;
+                applyColorMaterial(ctx);
+            });
+
+        // glColor4fv(const GLfloat *v) — ring contains 4 float bits, record as glColor4f
+        regPd('glColor4fv', 'glColor4f', 4,
+            (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2], m32[(p + 12) >> 2]],
+            (_mem8, mem32, ptr) => {
+                ctx.currentColor[0] = bitsToF32(mem32[ptr >> 2]);
+                ctx.currentColor[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
+                ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
+                applyColorMaterial(ctx);
+            });
+
+        // glColor3fv(const GLfloat *v) — ring contains 3 float bits, record as glColor3f
+        regPd('glColor3fv', 'glColor3f', 3,
+            (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2], m32[(p + 8) >> 2]],
+            (_mem8, mem32, ptr) => {
+                ctx.currentColor[0] = bitsToF32(mem32[ptr >> 2]);
+                ctx.currentColor[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
+                ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
+                ctx.currentColor[3] = 1.0;
+                applyColorMaterial(ctx);
+            });
+
+        }
+
         // glTexCoord2fv(const GLfloat *v) — ring contains 2 float bits, record as glTexCoord2f
         regPd('glTexCoord2fv', 'glTexCoord2f', 2,
             (m32, p) => [m32[p >> 2], m32[(p + 4) >> 2]],
@@ -1160,6 +1277,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.immediateMode = true;
             ctx.immediatePrimMode = mem32[ptr >> 2] >>> 0;
             ctx.immediateFlatCount = 0;
+            resetImmediateMaterials(ctx);
         });
 
     // --- glVertex3f (x, y, z) ---
@@ -1206,6 +1324,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = bitsToF32(mem32[(ptr + 12) >> 2]);
+            applyColorMaterial(ctx);
         });
 
     // --- glColor3f (r, g, b) ---
@@ -1216,6 +1335,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[1] = bitsToF32(mem32[(ptr + 4) >> 2]);
             ctx.currentColor[2] = bitsToF32(mem32[(ptr + 8) >> 2]);
             ctx.currentColor[3] = 1.0;
+            applyColorMaterial(ctx);
         });
 
     // --- glColor4ub (r, g, b, a) — byte args packed as separate u32 words in ring buffer ---
@@ -1226,6 +1346,7 @@ export function registerWriteBufferGLFunctions(dispatcher: any, ctx: OpenGLConte
             ctx.currentColor[1] = (mem32[(ptr + 4) >> 2] & 0xFF) / 255;
             ctx.currentColor[2] = (mem32[(ptr + 8) >> 2] & 0xFF) / 255;
             ctx.currentColor[3] = (mem32[(ptr + 12) >> 2] & 0xFF) / 255;
+            applyColorMaterial(ctx);
         });
 
     Logger.log(LogCategory.SYSTEM,

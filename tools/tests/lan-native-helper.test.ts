@@ -5,17 +5,17 @@ import { createServer, type Socket as NativeSocket } from "node:net";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const relayAgent = relayClientAgent();
 import { buildNativeForTests } from "../../packages/lan/native/testing";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 
 const nativePath = fileURLToPath(new URL("../../packages/lan/native/", import.meta.url));
 const executable = nativePath + "build/socket-helper" + (process.platform === "win32" ? ".exe" : "");
 const peerExecutable = nativePath + "build/test-peer" + (process.platform === "win32" ? ".exe" : "");
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, label: string): Promise<void> {
-    const deadline = Date.now() + 8000;
-    while (!check()) { if (Date.now() > deadline) throw new Error("Timeout: " + label); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function code(fn: () => unknown): number {
     try { fn(); return 0; } catch (error) { if (error instanceof WsaFailure) return error.code; throw error; }
 }
@@ -32,7 +32,7 @@ for (const initialInline of [false, true]) for (const transport of ["websocket",
         { host: "127.0.0.1", address: "203.0.113.70", ports: [nativePort], protocols: ["tcp"] },
     ] } });
     const port = await server.listen(), network = new LanNetwork(Uint8Array.of(2,0,0,7,7,1));
-    const link = new RelayLink("http://127.0.0.1:" + port, "urgent", network, { transports: [transport] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "urgent", network, { transports: [transport], agent: relayAgent });
     network.attach(link); const table = new WsaSocketTable(network);
     try {
         await link.ready;
@@ -81,7 +81,7 @@ test("helper TCP uses bounded credit for large streams and closes native flows o
         { host: "127.0.0.1", address: "203.0.113.71", ports: [nativePort], protocols: ["tcp"] },
     ] } });
     const port = await server.listen(), network = new LanNetwork();
-    const link = new RelayLink("http://127.0.0.1:" + port, "helper-stream", network, { transports: ["polling"] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "helper-stream", network, { transports: ["polling"], agent: relayAgent });
     network.attach(link); const table = new WsaSocketTable(network);
     try {
         await link.ready;

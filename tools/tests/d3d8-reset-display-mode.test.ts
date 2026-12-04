@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
+import { readD3D8ResetParams } from '../../src/worker/modules/d3d8/device-lifecycle';
 import { System } from '../../src/worker/core/system';
 
 test('D3D8 Reset updates the desktop only for a fullscreen backbuffer', () => {
@@ -23,7 +24,7 @@ test('D3D8 Reset updates the desktop only for a fullscreen backbuffer', () => {
         view.setUint32(pp, width, true);
         view.setUint32(pp + 4, height, true);
         view.setUint32(pp + 28, windowed ? 1 : 0, true);
-        expect(adapter.reset(pp, mem)).toBe(0);
+        expect(adapter.reset(readD3D8ResetParams(mem, pp))).toBe(0);
         expect(adapter.presentsExclusiveFullscreen).toBe(!windowed);
     };
     try {
