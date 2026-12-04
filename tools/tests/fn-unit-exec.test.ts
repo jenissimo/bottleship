@@ -366,12 +366,23 @@ describe.skipIf(!HAVE_V86)('function units in v86 through the host', () => {
 
     /** pair(n) = sum(n) + get(): a unit whose two direct calls go to units. */
     const PAIR = BASE + 0x5000;
-    function chainImage(withHalt: boolean): Uint8Array {
+    function chainImage(withHalt: boolean, patchCaller = false): Uint8Array {
         const mem = new Uint8Array(BASE + IMG);
         header(mem);
         functions(mem);
         const p = new Asm(mem, PAIR);
-        p.e(0x55, 0x8b, 0xec, 0x53, 0xff, 0x75, 0x08).call(FN).e(0x89, 0xc3).call(GET).e(0x01, 0xd8, 0x5b, 0x5d, 0xc2, 0x04, 0x00);
+        p.e(0x55, 0x8b, 0xec, 0x53, 0xff, 0x75, 0x08).call(FN).e(0x89, 0xc3).call(GET);
+        if (patchCaller) {
+            const immediate = p.p + 2;
+            p.e(0x83, 0xc0, 0); // add eax, imm8, immediately after the chained return
+            new Asm(mem, GET)
+                .e(0x80, 0x3d).u(RES + 4).e(1) // cmp byte [flag], 1
+                .e(0x75, 14) // skip both stores after the one-shot patch
+                .e(0xc6, 0x05).u(immediate).e(7)
+                .e(0xc6, 0x05).u(RES + 4).e(0)
+                .e(0xb8).u(0x11).e(0xc3);
+        }
+        p.e(0x01, 0xd8, 0x5b, 0x5d, 0xc2, 0x04, 0x00);
         const a = new Asm(mem, ENTRY);
         a.e(0xbc).u(STACK).e(0x31, 0xff);
         const phase = () => {
@@ -390,6 +401,23 @@ describe.skipIf(!HAVE_V86)('function units in v86 through the host', () => {
         return mem.slice(BASE);
     }
     const expectedChain = (get2: number, get1 = 0x11) => (expectedMain(get2, get1) + get2) >>> 0;
+
+    for (const chain of [0, 1, 2]) test(`a callee invalidates its active caller before the return continuation (chain ${chain})`, async () => withoutWindow(async () => {
+        const m = await machine(chain !== 0, chain);
+        try {
+            m.cpu.load_multiboot(chainImage(true, true).buffer);
+            expect(await runToHalt(m, () => { m.cpu.reg32[4] = STACK; m.cpu.instruction_pointer[0] = ENTRY; })).toBe(true);
+            if (chain) expect(m.w.fn_unit_chain_linked(PAIR, GET) >>> 0).toBe(1);
+            const before = m.stats();
+            m.mem()[RES + 4] = 1;
+            m.cpu.in_hlt[0] = 0;
+            expect(await runToHalt(m)).toBe(true);
+            expect(m.u32(RES)).toBe((expectedChain(0x11) + 7 * (ITER + 1)) >>> 0);
+            expect(m.mem()[RES + 4]).toBe(0);
+            expect(m.stats()['chain.callerTokenExit']).toBe(before['chain.callerTokenExit']! + (chain ? 1 : 0));
+            expect(m.w.fn_unit_chain_depth() >>> 0).toBe(0);
+        } finally { await m.em.destroy(); }
+    }), 60000);
 
     test('chain verbs: modes, and-esp, counting, status; each switch frees the units', async () => withoutWindow(async () => {
         const m = await machine(false);
@@ -410,6 +438,9 @@ describe.skipIf(!HAVE_V86)('function units in v86 through the host', () => {
             expect(st.chainCounters.retMatched).toBeGreaterThan(ITER);
             expect(st.stats.chainSites).toBeGreaterThanOrEqual(2);
             expect(st.units).toBeGreaterThan(0);
+            expect(() => v.call('fnUnitEnable', { on: false, threshold: 8, chain: 'invalid', andEsp: false, counting: false }))
+                .toThrow('chain must be');
+            expect(v.call('fnUnitStatus')).toEqual(st);
             const canon = v.call('fnUnitEnable', { chain: 'canonical' });
             expect([canon.chain, canon.units]).toEqual(['canonical', 0]);
             const off = v.call('fnUnitEnable', { on: false, chain: 'off', andEsp: false, counting: false });

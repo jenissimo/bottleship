@@ -138,23 +138,26 @@ export function registerFnUnitCommands(svc: HarnessService): void {
             throw new HarnessError("function units are admitted from census rows: arm fnCensusArm() first",
                 HarnessErrorCode.BAD_ARGS);
         }
-        if (opts.threshold !== undefined) {
-            if (!Number.isInteger(opts.threshold) || opts.threshold < 1) {
-                throw new HarnessError("threshold must be a positive integer", HarnessErrorCode.BAD_ARGS);
+        const { threshold, chain, andEsp, counting } = opts;
+        if (threshold !== undefined && (!Number.isInteger(threshold) || threshold < 1)) {
+            throw new HarnessError("threshold must be a positive integer", HarnessErrorCode.BAD_ARGS);
+        }
+        const mode = chain === undefined ? undefined : FN_UNIT_CHAIN_MODES.indexOf(chain as (typeof FN_UNIT_CHAIN_MODES)[number]);
+        if (mode === -1) {
+            throw new HarnessError(`chain must be one of ${FN_UNIT_CHAIN_MODES.join(", ")}`, HarnessErrorCode.BAD_ARGS);
+        }
+        for (const [name, value] of Object.entries({ on: opts.on, andEsp, counting })) {
+            if (value !== undefined && typeof value !== "boolean") {
+                throw new HarnessError(`${name} must be a boolean`, HarnessErrorCode.BAD_ARGS);
             }
-            w.fn_unit_set_threshold!(opts.threshold);
         }
-        if (opts.chain !== undefined) {
-            const mode = FN_UNIT_CHAIN_MODES.indexOf(opts.chain as (typeof FN_UNIT_CHAIN_MODES)[number]);
-            if (mode < 0) {
-                throw new HarnessError(`chain must be one of ${FN_UNIT_CHAIN_MODES.join(", ")}`, HarnessErrorCode.BAD_ARGS);
-            }
-            if (mode !== (w.fn_unit_get_chain!() >>> 0)) w.fn_unit_set_chain!(mode);
+
+        if (threshold !== undefined) w.fn_unit_set_threshold!(threshold);
+        if (mode !== undefined && mode !== (w.fn_unit_get_chain!() >>> 0)) w.fn_unit_set_chain!(mode);
+        if (andEsp !== undefined && (andEsp ? 1 : 0) !== (w.fn_unit_get_and_esp!() >>> 0)) {
+            w.fn_unit_set_and_esp!(andEsp ? 1 : 0);
         }
-        if (opts.andEsp !== undefined && (opts.andEsp ? 1 : 0) !== (w.fn_unit_get_and_esp!() >>> 0)) {
-            w.fn_unit_set_and_esp!(opts.andEsp ? 1 : 0);
-        }
-        if (opts.counting !== undefined) w.fn_unit_set_chain_counting!(opts.counting ? 1 : 0);
+        if (counting !== undefined) w.fn_unit_set_chain_counting!(counting ? 1 : 0);
         w.fn_unit_set_enabled!(on ? 1 : 0);
         const status = readStatus();
         return {
