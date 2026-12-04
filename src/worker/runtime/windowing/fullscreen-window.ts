@@ -177,14 +177,6 @@ export function resolveWindowedBackBufferExtent(
 const MAX_PARENT_DEPTH = 32;
 
 // @transient(log-once marks for device windows whose client area reaches past the screen; diagnostics only)
-// @transient(the window the last windowed device presented into; the next present sets it again)
-let windowedDeviceWindow = 0;
-
-/** The window a windowed device presented into last, 0 when none or when a device owns the screen. */
-export function presentingDeviceWindow(): number {
-    return windowedDeviceWindow;
-}
-
 const loggedOffScreenClients = new Set<number>();
 
 // @transient(the window the last windowed Present went to; the next Present sets it again)
