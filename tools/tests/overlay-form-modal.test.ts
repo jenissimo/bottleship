@@ -1,9 +1,19 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { isOverlayFormCandidate, floatsOverGameWindow, ownsGameSurface, isFloatingOverlayForm } from '../../src/worker/modules/user32/dialog-overlay';
 import { windows } from '../../src/worker/modules/user32/shared-state';
-import { notePresentingDeviceWindow as publishPresentedClient } from '../../src/worker/runtime/windowing/fullscreen-window';
+import { publishPresentedClient } from '../../src/worker/runtime/windowing/fullscreen-window';
 import type { WindowInfo } from '../../src/worker/modules/user32/shared-state';
+
+import { System } from '../../src/worker/core/system';
+
+let previousMode: System['emulatedDisplayMode'];
+beforeEach(() => {
+    const system = System.getInstance();
+    previousMode = system.emulatedDisplayMode;
+    system.emulatedDisplayMode = { width: 1024, height: 768, bpp: 32, refreshRate: 60 };
+});
+afterEach(() => { System.getInstance().emulatedDisplayMode = previousMode; });
 
 const WS_POPUP = 0x80000000;
 const WS_CHILD = 0x40000000;

@@ -29,7 +29,7 @@ export function presentD3D8FrameToCanvas(
     backend.drawTexture(
         sourceView, targetView, encoder, true, undefined, undefined,
         EmulatorConfig.getInstance().screenBackgroundColor, true,
-        { srcW: meta?.guestWidth ?? srcW, srcH: meta?.guestHeight ?? srcH, outW: canvasTex.width, outH: canvasTex.height, toCanvas: true },
+        { srcW: meta?.guestWidth ?? srcW, srcH: meta?.guestHeight ?? srcH, outW: canvasTex.width, outH: canvasTex.height, toCanvas: true, clientPlane: true },
     );
     // GDI first, then the video plane (D3D8's order). Rects: only live-dialog rects, [] none.
     if (overlays?.gdiOverlayCanvas) {

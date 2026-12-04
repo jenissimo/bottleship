@@ -1603,10 +1603,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.setWindowed(params.windowed);
         const resetDeviceWindow = params.deviceWindow >>> 0;
         if (resetDeviceWindow) this.presentWindow = resetDeviceWindow;
-        if (this.role !== "render") {
-            System.getInstance().requestHostResize(width, height, {
-                modeSet: this.presentsExclusiveFullscreen,
-            });
+        if (this.role !== "render" && this.presentsExclusiveFullscreen) {
+            System.getInstance().requestHostResize(width, height, { modeSet: true });
         }
         this.renderTarget = createRenderTarget(width, height);
         this.dropPresentComposite();
