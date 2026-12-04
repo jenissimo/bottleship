@@ -545,6 +545,19 @@ export class DDrawPresenter implements RenderActive {
                         if (ddrawContext && ensureGpuTextureForBlt(surface, ddrawContext, mem, webgpu.getFormat() ?? "bgra8unorm")) {
                             textureCreatedAfterRestore(surface);
                         }
+                    } else if (isRenderSurface(surface) && surface.mode === "CPU" && !surface.gpuTexture && !presentTextureView) {
+                        const format = webgpu.getFormat() ?? "bgra8unorm";
+                        const result = createGPUTexture(device, queue, surface.width, surface.height,
+                            GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
+                            GPUTextureUsage.RENDER_ATTACHMENT, format);
+                        if (result) {
+                            surface.gpuTexture = result.texture;
+                            surface.gpuTextureView = result.view;
+                            surface.gpuTextureFormat = format;
+                            surface.gpuDirty = true;
+                            surface.lastUploadVersion = -1;
+                            surface.dirtyRegion = undefined;
+                        }
                     }
 
                     // DEFERRED UPLOAD: Batch upload all dirty surfaces accumulated during frame
