@@ -17,7 +17,7 @@ import { System } from "../../core/system";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
-import { virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
+import { getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
 import { clearPresentedClientRect, setPresentedClientRect } from "../../backends/webgpu/shared/present-geometry";
 import { activateTopLevelWindow } from "../../modules/user32/activation-messages";
 
