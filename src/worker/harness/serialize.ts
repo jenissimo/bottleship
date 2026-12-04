@@ -68,10 +68,22 @@ export function getModule(name: string): any {
 /** Symbolize a guest linear address against loaded PE modules ("core.dll+0x.. [Func]"). */
 export function symbolize(addr: number): string | null {
     try {
-        return proc()?.moduleRegistry?.resolveAddress?.(addr >>> 0) ?? null;
+        return proc()?.moduleRegistry?.resolveAddress?.(addr >>> 0) ?? symbolizeThunkStub(addr >>> 0);
     } catch {
         return null;
     }
+}
+
+/** An address inside an HLE export stub (in-image or THUNK_CODE) names that export. Stubs
+ *  are 16-byte aligned and short, so the start is at most a few lines back. */
+function symbolizeThunkStub(addr: number): string | null {
+    const stubs = (proc()?.thunkGenerator as { addressToStub?: Map<number, { dllName: string; functionName: string }> } | undefined)?.addressToStub;
+    if (!stubs) return null;
+    for (let back = 0; back < 0x40; back++) {
+        const stub = stubs.get((addr - back) >>> 0);
+        if (stub) return `${stub.dllName}!${stub.functionName}+0x${back.toString(16)} [HLE stub]`;
+    }
+    return null;
 }
 
 /* ───────────────────────────── section serializers ───────────────────────── */
@@ -229,6 +241,10 @@ export function serializeThreads(): unknown {
                 tebAddress: u32(t.tebAddress),
                 suspendCount: t.suspendCount ?? 0,
                 priority: t.priority ?? 0,
+                currentPriority: sched.currentPriorityOf?.(t) ?? null,
+                // Remaining anti-starvation boost (retired insns); virtual ms it last became READY.
+                starvationBoostInsns: t.starvationBoostInsns ?? 0,
+                readySinceMs: t.readySinceMs ?? null,
                 running: isRunning,
                 startAddress: u32(t.startAddress),
                 retiredInsns: retired[t.id] ?? 0,
@@ -242,6 +258,13 @@ export function serializeThreads(): unknown {
     return {
         currentThreadId, runQueue, count: threads.length, threads,
         suspendWait: sched.suspendWaitStats ? { ...sched.suspendWaitStats } : null,
+        starvation: sched.starvationStats ? { ...sched.starvationStats } : null,
+        dispatch: sched.dispatchStats ? {
+            ...sched.dispatchStats,
+            keptAt: [...(sched.dispatchStats.keptAt as Map<number, number>)]
+                .sort((a, b) => b[1] - a[1]).slice(0, 16)
+                .map(([eip, count]) => ({ eip: "0x" + (eip >>> 0).toString(16), eipSym: symbolize(eip), count })),
+        } : null,
         // Stack footprint + release ledger: a thread-churn leak is invisible in a point
         // sample of the thread list, and `stats.held*` names whatever is refusing release.
         stacks: sched.getStackFootprint?.() ?? null,

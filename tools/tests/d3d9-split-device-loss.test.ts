@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { RemoteGpuLifecycle } from "../../src/worker/render/d3d9-remote-state";
+import { RemoteGpuLifecycle } from "../../src/worker/render/split/remote-state";
 import {
     acknowledgeDeviceReset, deviceCooperativeLevel, forgetLossTrackedDevice, registerLossTrackedDevice,
 } from "../../src/worker/core/gpu/gpu-device-loss-contract";

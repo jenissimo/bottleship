@@ -3,8 +3,11 @@ import {createSocket,type Socket as UdpSocket} from "node:dgram";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {RootNetworkNamespace,ChildProcessNetworkNamespace} from "../../src/worker/core/network-namespace";
 import {LanNetwork} from "../../src/worker/net/lan-network";
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean){const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error("Namespace Host control deadline");await pause(2);}}
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
+const until = waitOn(lanTraffic);
 for(const transport of ["websocket","polling"]as const)test("physical Host lease control crosses an authenticated child namespace, "+transport,async()=>{
  const server=createLanServer({port:0,transports:[transport]}),allowedNodes=[[2,1,127,0,0,1]];
  const opens:any[]=[],leases=new Map<number,{socket:UdpSocket;requestId:number;port:number;end(code?:number):Promise<void>}>();
@@ -29,7 +32,7 @@ for(const transport of ["websocket","polling"]as const)test("physical Host lease
   socket.on("releaseUdpHost",id=>{void leases.get(id)?.end();});
   socket.on("cancelUdpHost",id=>{for(const lease of leases.values())if(lease.requestId===id)void lease.end();});
  });
- const port=await server.listen(),network=new LanNetwork(),root=new RootNetworkNamespace(network,16,92001);
+ const port=await server.listen(),network=new LanNetwork(),root=new RootNetworkNamespace(network,16,92001,relayAgent);
  const childBoot=root.createChild(92002),childNet=new LanNetwork(),child=new ChildProcessNetworkNamespace(childNet,childBoot.boot);
  const a={deliver(){}},b={deliver(){}};
  try{

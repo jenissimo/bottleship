@@ -94,6 +94,14 @@ describe("D3D9 parity evidence capability", () => {
         );
         expect(rejected).toMatchObject({ status: "rejected", passed: false });
         expect(rejected.reason).toContain("rejected the module");
+        // A killed validator (bun's test timeout reaps the in-flight child) is not a verdict.
+        const killed = validateWgslOffline(
+            "@compute @workgroup_size(1) fn main() {}",
+            capability,
+            () => ({ status: null, stdout: "", stderr: "", signal: "SIGTERM" }),
+        );
+        expect(killed).toMatchObject({ status: "incomplete", passed: false });
+        expect(killed.reason).toContain("did not complete (exit none: SIGTERM)");
     });
 
     test("decodes native caps rawHex into all typed D3DCAPS9 fields", () => {

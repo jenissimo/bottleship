@@ -17,8 +17,7 @@
  *   - nothing was counted, because no present boundary closed;
  *   - the window spans a counter reset, so every count in it is a fragment;
  *   - the present serial moved by more (or less) than the boundaries we saw;
- *   - a fence path exists that NOBODY counts (glide, opengl) — reported by name, so a Glide
- *     title cannot read as "zero fences";
+ *   - Glide and OpenGL are covered by legacyReadbackCensus, outside this D3D9 frame ring;
  *   - the classified byte ledger disagrees with what WebGPU's queue actually received.
  */
 
@@ -36,21 +35,18 @@ import { getD3D9PerfSnapshotWithDevices } from "../../modules/d3d9/shared-state"
 import { readbackCounters } from "../../modules/ddraw/surface-sync";
 
 /**
- * Fence paths that exist in the code and that NOTHING counts. Shipped in the report so a
- * zero can be read correctly: "0 because it never happened" vs "0 because nobody counts it".
- * Closing these needs edits in files this stage does not own (see the stage report).
+ * Backends outside the D3D9 frame ring. Read their request counts with legacyReadbackCensus.
  */
 const UNINSTRUMENTED_FENCES = [
     {
         kind: "glideMirrorPump",
         site: "backends/webgpu/glide/glide-backend-executor.ts (mapAsync, fire-and-forget)",
-        note: "grLfbLock reads a frame-stale CPU mirror and never parks the guest, so it is not the "
-            + "same quantity as a D3D9 fence and must not be summed with one.",
+        note: "legacyReadbackCensus reports the background mirror separately from opted-in Glide LFB waits.",
     },
     {
         kind: "openglReadPixels",
         site: "backends/webgpu/opengl/opengl-backend-executor.ts readPixels",
-        note: "a real guest-blocking fence, uncounted. A GL title reads as 0 fences here.",
+        note: "guest readback requests are counted by legacyReadbackCensus.",
     },
 ] as const;
 

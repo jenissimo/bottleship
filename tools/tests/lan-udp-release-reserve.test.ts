@@ -6,7 +6,11 @@ import {ipv4ToNode,PROTO_UDP,PROTO_TCP} from "../../packages/lan/src/protocol";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
 import {buildBoundUdpHelper} from "../lan-conformance/build-bound-udp-helper";
-const until=async(check:()=>boolean|Promise<boolean>,label:string)=>{const end=Date.now()+5000;while(!await check()){if(Date.now()>end)throw Error("Timeout: "+label);await new Promise(r=>setTimeout(r,2));}};
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
+const until = waitOn(lanTraffic);
 async function free(port:number):Promise<boolean>{
  const socket=createSocket("udp4");return new Promise(ok=>{socket.once("error",()=>{socket.close();ok(false);});socket.bind(port,"0.0.0.0",()=>socket.close(()=>ok(true)));});
 }
@@ -15,7 +19,7 @@ for(const helper of [false,true])for(const transport of ["websocket","polling"] 
  peer.on("message",(bytes,remote)=>{nativePort=remote.port;peer.send(bytes,remote.port,remote.address);});
  await new Promise<void>((ok,no)=>{peer.once("error",no);peer.bind(0,"127.0.0.1",ok);});
  const server=createLanServer({port:0,gateway:{...(helper?{nativeUdpHelperPath:await buildBoundUdpHelper()}:{}),routes:[{host:"127.0.0.1",address:"203.0.113.218",ports:[peer.address().port],protocols:["udp"]}]}});
- const serverPort=await server.listen(),network=new LanNetwork(),link=new RelayLink("http://127.0.0.1:"+serverPort,"release-reserve",network,{transports:[transport]});
+ const serverPort=await server.listen(),network=new LanNetwork(),link=new RelayLink("http://127.0.0.1:"+serverPort,"release-reserve",network,{transports:[transport],agent:relayAgent});
  network.attach(link);
  const udpPort=49318,tcpPort=49319,udpEndpoint={deliver(){received++;}},tcpEndpoint={deliver(){}};
  let lease:{release():void}|undefined,savedTransport:{writable:boolean}|undefined,wasWritable=false;

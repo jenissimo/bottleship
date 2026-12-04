@@ -68,6 +68,19 @@ export class Legacy3DCommandStream {
         this.commandsUsed = 0;
     }
 
+    /** Rehydrate the exact lanes from an owned render packet. Packed colour uses uint32. */
+    restore(commands: Int32Array, vertices: Uint32Array): void {
+        if (commands.length % LEGACY3D_CMD_STRIDE !== 0 || vertices.length % LEGACY3D_VERTEX_FLOATS !== 0) {
+            throw new RangeError("Glide frame has incomplete records");
+        }
+        while (this.vertexU32.length < vertices.length) this.growVertices();
+        this.vertexU32.set(vertices);
+        this.vertices = vertices.length / LEGACY3D_VERTEX_FLOATS;
+        if (this.commands.length < commands.length) this.commands = new Int32Array(commands.length);
+        this.commands.set(commands);
+        this.commandsUsed = commands.length / LEGACY3D_CMD_STRIDE;
+    }
+
     hasCommands(): boolean {
         return this.commandsUsed > 0;
     }

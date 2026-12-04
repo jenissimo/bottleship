@@ -1,4 +1,4 @@
-import { DirectDrawSurfaceState, isBitmapTexture, isRenderSurface } from "./com-objects";
+import { DirectDrawSurfaceState, isBitmapTexture, isRenderSurface, type RenderSurface } from "./com-objects";
 import { registerSurfaceTeardownHook } from "./surface-teardown";
 import { System } from "../../core/system";
 import { Logger, LogCategory, LogLevel } from "../../core/logger";
@@ -25,6 +25,9 @@ import {
 import { awaitInflightPrefetch } from "./surface-readback-prefetch";
 import { compareStaleServe, skipStaleServeComparison } from "./lock-flags";
 import { clipLockRect, landRegionRows, regionOfBox, type LockRect } from "./readback-region";
+import { readTextureRegion, releaseReadbackStaging } from "../../backends/webgpu/shared/gpu-readback";
+import { guestMemoryBytes, type GuestBytes } from "../../core/memory/guest-bytes";
+import { ddrawGpuWrites } from "./ddraw-gpu-writes";
 
 // ============================================================================
 // LEASE VALIDATION (single source of truth for pixel-write safety)
@@ -146,6 +149,7 @@ export const setAuthorityCpu = (state: DirectDrawSurfaceState): void => {
     // CPU-First: surfacePtr always authoritative, just mark GPU as dirty
     state.version += 1;
     state.gpuDirty = true; // GPU texture needs re-upload
+    ddrawGpuWrites.noteCpuWrite(state);
 };
 
 /** Add a CPU-written rectangle to the region that the next upload must copy. */
@@ -192,6 +196,7 @@ export const setAuthorityGpu = (state: DirectDrawSurfaceState, _setCpuValidFalse
     // it reports lastUploadVersion < version and the next BeginScene re-uploads the (often
     // black/stale) CPU memory over GPU-authored content (StretchDIBits intro video → black).
     state.lastUploadVersion = state.version;
+    ddrawGpuWrites.noteGpuWrite(state);
 };
 
 /** Reset to no content (e.g. LOST/Restore, or empty CreateSurface).
@@ -211,6 +216,7 @@ export const setAuthorityNone = (state: DirectDrawSurfaceState): void => {
     state.gpuWrittenVersion = undefined;
     state.lastUploadVersion = -1;
     state.cpuSyncedVersion = undefined; // version rewinds to 0 here
+    ddrawGpuWrites.noteCpuWrite(state);
 };
 
 /** After sync CPU→GPU: GPU now has current content.
@@ -231,12 +237,14 @@ export const markGpuSyncedFromCpu = (state: DirectDrawSurfaceState): void => {
 /** After sync GPU→CPU (readback): guest memory at surfacePtr now holds this version's
  *  GPU content, so needsCPUSync must stop asking for it until something writes again.
  *  Every writer bumps `version`, so recording the synced version is sufficient and
- *  cannot serve stale pixels.
+ *  cannot serve stale pixels. `ledgerToken` is the ddrawGpuWrites checkpoint the landed
+ *  bytes are current as of (taken before the copy was submitted); omitted = now.
  *  BitmapTextureSurface never syncs GPU→CPU.
  */
 export const markCpuSyncedFromGpu = (
     state: DirectDrawSurfaceState,
     expectedVersion?: number,
+    ledgerToken?: number,
 ): boolean => {
     if (isBitmapTexture(state)) {
         // BitmapTextureSurface is immutable - this should never be called
@@ -253,16 +261,23 @@ export const markCpuSyncedFromGpu = (
         return false;
     }
     state.cpuSyncedVersion = version;
+    ddrawGpuWrites.completeReadback(state, ledgerToken ?? ddrawGpuWrites.checkpoint());
     return true;
 };
 
 /** Drop the readback memo. Required wherever `version` is assigned rather than
  *  incremented (flip rotation, sibling propagation across surfaces sharing one
  *  surfacePtr): such an assignment can move `version` backwards onto a value this
- *  surface already recorded, which would otherwise memoise a stale readback. */
-export const invalidateCpuSyncedVersion = (state: DirectDrawSurfaceState): void => {
+ *  surface already recorded, which would otherwise memoise a stale readback.
+ *  `source` is the sibling whose state was propagated: both name the same pixels, so this
+ *  surface takes its GPU-written version and its GPU-write ledger record. */
+export const invalidateCpuSyncedVersion = (state: DirectDrawSurfaceState, source?: DirectDrawSurfaceState): void => {
     if (isBitmapTexture(state)) return;
     state.cpuSyncedVersion = undefined;
+    if (!source) return;
+    // The version alone would claim guest memory is current for pixels only the GPU holds.
+    if (isRenderSurface(state) && isRenderSurface(source)) state.gpuWrittenVersion = source.gpuWrittenVersion;
+    ddrawGpuWrites.copy(source, state);
 };
 
 /** GPU→CPU readback accounting. `roundTrips` is the honest cost metric (one
@@ -298,6 +313,10 @@ export const readbackCounters = {
     /** Pixels a partial trip did NOT pull (whole surface minus its box) — the saving. Zero
      *  with partialRoundTrips>0 would mean the boxes are covering the surface anyway. */
     pixelsAvoided: 0,
+    /** needsCPUSync answers the ddrawGpuWrites ledger answered the other way. The ledger is
+     *  the decision a front without executor state can make; it may replace the version
+     *  authority only while this stays 0. */
+    ledgerDisagreements: 0,
     reset(): void {
         this.calls = 0;
         this.callsFromPrefetch = 0;
@@ -309,92 +328,31 @@ export const readbackCounters = {
         this.partialRoundTrips = 0;
         this.pixelsDownloaded = 0;
         this.pixelsAvoided = 0;
+        this.ledgerDisagreements = 0;
     },
 };
 
-/** Per-surface MAP_READ staging buffer for the CPU slow path. The buffer is the size of
- *  the whole padded surface, so creating and destroying one per Lock is the single
- *  largest allocation on the readback path; a surface's size changes only on a mode
- *  switch, so one buffer per surface serves every readback of it.
- *  `busy` covers the window where a second readback of the SAME surface starts while
- *  the first still holds the mapping — that one gets a throwaway buffer. */
-interface PooledReadbackBuffer {
-    buffer: GPUBuffer;
-    size: number;
-    busy: boolean;
-}
-// @transient(host GPU buffers)
-const readbackBufferPool = new WeakMap<object, PooledReadbackBuffer>();
+registerSurfaceTeardownHook(releaseReadbackStaging);
 
-/** Acquire a readback buffer for `state`; `release()` unmaps it and returns it to the
- *  pool (or destroys it, when it was a throwaway). Idempotent. */
-function acquireReadbackBuffer(
-    device: GPUDevice,
-    state: DirectDrawSurfaceState,
-    size: number
-): { buffer: GPUBuffer; release: () => void } {
-    const pooled = readbackBufferPool.get(state);
-    if (pooled && !pooled.busy && pooled.size === size) {
-        pooled.busy = true;
-        let released = false;
-        return {
-            buffer: pooled.buffer,
-            release: () => {
-                if (released) return;
-                released = true;
-                pooled.buffer.unmap();
-                pooled.busy = false;
-                // Surface torn down while this readback was in flight: we are the last owner.
-                if (readbackBufferPool.get(state) !== pooled) pooled.buffer.destroy();
-            },
-        };
-    }
-
-    const buffer = device.createBuffer({
-        size,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
-
-    if (pooled?.busy) {
-        // Concurrent readback of the same surface owns the pooled buffer — throwaway.
-        let released = false;
-        return {
-            buffer,
-            release: () => {
-                if (released) return;
-                released = true;
-                buffer.unmap();
-                buffer.destroy();
-            },
-        };
-    }
-
-    if (pooled) pooled.buffer.destroy(); // size changed (mode switch) — replace
-    const entry: PooledReadbackBuffer = { buffer, size, busy: true };
-    readbackBufferPool.set(state, entry);
-    let released = false;
-    return {
-        buffer,
-        release: () => {
-            if (released) return;
-            released = true;
-            buffer.unmap();
-            entry.busy = false;
-            if (readbackBufferPool.get(state) !== entry) buffer.destroy();
-        },
-    };
-}
-
-/** Drop the pooled staging buffer of a surface being torn down; nothing else ever frees
- *  it, and it is the size of the whole padded surface. */
-function releaseReadbackBufferPool(state: DirectDrawSurfaceState): void {
-    const pooled = readbackBufferPool.get(state);
-    if (!pooled) return;
-    readbackBufferPool.delete(state);
-    // A busy slot is still mapped by an in-flight readback; its own release() destroys it.
-    if (!pooled.busy) pooled.buffer.destroy();
-}
-registerSurfaceTeardownHook(releaseReadbackBufferPool);
+/** needsCPUSync decisions by the rule that made them, and how many of each the
+ *  ddrawGpuWrites ledger would answer the other way: the data that lets the ledger replace
+ *  the version authority, once every `*Disagree` stays 0 over a wide census. */
+export const ledgerCensus = {
+    /** cpuSyncedVersion === version: already read back, no. */
+    memoHit: 0,
+    memoHitDisagree: 0,
+    /** gpuWrittenVersion === version: the GPU holds the newest pixels, yes. */
+    gpuLatest: 0,
+    gpuLatestDisagree: 0,
+    /** Otherwise: guest memory is current, no. */
+    cpuLatest: 0,
+    cpuLatestDisagree: 0,
+    reset(): void {
+        this.memoHit = this.memoHitDisagree = 0;
+        this.gpuLatest = this.gpuLatestDisagree = 0;
+        this.cpuLatest = this.cpuLatestDisagree = 0;
+    },
+};
 
 /** Last version each surface was actually read back at, for the redundancy assertion.
  *  Separate from `cpuSyncedVersion` on purpose: this one is never cleared by the
@@ -597,11 +555,30 @@ export interface SyncToGPUOptions {
     encoder?: GPUCommandEncoder;
 }
 
+function decideLedgerOverride(state: DirectDrawSurfaceState, kind: "memoHit" | "gpuLatest" | "cpuLatest"): SyncDecision | undefined {
+    ledgerCensus[kind]++;
+    const needed = ddrawGpuWrites.needsReadback(state);
+    if (needed === (kind === "gpuLatest")) return;
+    if (kind === "memoHit") ledgerCensus.memoHitDisagree++;
+    else if (kind === "gpuLatest") ledgerCensus.gpuLatestDisagree++;
+    else ledgerCensus.cpuLatestDisagree++;
+    readbackCounters.ledgerDisagreements++;
+    if ((globalThis as { __ddrawLedgerAuthority?: boolean }).__ddrawLedgerAuthority !== false) {
+        return { needed, reason: needed ? "GPU ledger has a pending write" : "GPU ledger has no pending write" };
+    }
+}
+
+/** No lease was taken: the bytes are not guest memory, so the guest cannot hold one. */
+const NO_LEASE = -1;
+
 /**
  * Centralized surface synchronization manager.
- * Handles CPU↔GPU sync decisions and operations.
+ * Handles CPU↔GPU sync decisions and operations. Every byte it reads or lands goes
+ * through `bytes` (guest memory unless a render twin supplies its own arena).
  */
 export class SurfaceSyncManager {
+    constructor(readonly bytes: GuestBytes = guestMemoryBytes) {}
+
     /**
      * Check if surface needs to be synced from CPU to GPU (CPU-First architecture).
      *
@@ -685,17 +662,23 @@ export class SurfaceSyncManager {
             // would copy identical bytes. Any writer bumps `version` and invalidates this.
             // Diagnostic A/B only: setWorkerFlag('__noReadbackMemo', true) restores the
             // one-round-trip-per-Lock behaviour so the saving can be measured, not assumed.
-            if (state.cpuSyncedVersion === state.version &&
-                !(globalThis as { __noReadbackMemo?: boolean }).__noReadbackMemo) {
+            const noMemo = !!(globalThis as { __noReadbackMemo?: boolean }).__noReadbackMemo;
+            if (state.cpuSyncedVersion === state.version && !noMemo) {
+                const override = decideLedgerOverride(state, "memoHit");
+                if (override) return override;
                 readbackCounters.memoHits++;
                 return { needed: false, reason: `already synced at version ${state.version}` };
+            }
+            if (!noMemo) {
+                const override = decideLedgerOverride(state, "gpuLatest");
+                if (override) return override;
             }
             const modeInfo = isRenderSurface(state) ? state.mode : "bitmap";
             return { needed: true, reason: `GPU has latest data (mode=${modeInfo}, gpuWrittenVersion=version)` };
         }
 
         // CPU has latest data - no readback needed
-        return { needed: false, reason: "CPU has latest data" };
+        return decideLedgerOverride(state, "cpuLatest") ?? { needed: false, reason: "CPU has latest data" };
     }
 
     /**
@@ -727,8 +710,7 @@ export class SurfaceSyncManager {
             return false;
         }
 
-        const process = System.getInstance()?.process;
-        const targetMem = mem ?? process?.getCurrentMemory();
+        const targetMem = mem ?? this.bytes.view();
         if (!targetMem) {
             return false;
         }
@@ -796,6 +778,8 @@ export class SurfaceSyncManager {
         if (state.surfacePtr < 0 || state.surfacePtr + totalSize > mem.length) {
             return false;
         }
+
+        if (!this.bytes.isGuestMemory) return true;
 
         // Check for protected regions
         const process = System.getInstance().process;
@@ -876,13 +860,8 @@ export class SurfaceSyncManager {
         profiler.start("SurfaceSyncManager.syncToGPU");
         try {
             const system = System.getInstance();
-            const process = system?.process;
-            if (!process) {
-                return false;
-            }
-
-            const mem = process.getCurrentMemory();
-            if (!this.validateSurfacePtr(state, mem)) {
+            const mem = this.bytes.view();
+            if (!mem || !this.validateSurfacePtr(state, mem)) {
                 Logger.warn(
                     LogCategory.DDRAW,
                     `syncToGPU: Invalid surface pointer 0x${state.surfacePtr.toString(16)}`
@@ -923,13 +902,9 @@ export class SurfaceSyncManager {
                 return false; // ABORT to prevent corruption
             }
 
-            const borrowedLeaseId = leaseRegistry.createLease(
-                state.surfacePtr,
-                totalSize,
-                "SurfaceSyncManager_GPU",
-                "r",
-                { tag: "sync_to_gpu" }
-            );
+            const borrowedLeaseId = this.bytes.isGuestMemory
+                ? leaseRegistry.createLease(state.surfacePtr, totalSize, "SurfaceSyncManager_GPU", "r", { tag: "sync_to_gpu" })
+                : NO_LEASE;
 
             // Check for lease conflict (surface locked for writing)
             if (borrowedLeaseId === 0) {
@@ -969,7 +944,7 @@ export class SurfaceSyncManager {
                     );
                     return true;
                 } finally {
-                    leaseRegistry.revokeLease(borrowedLeaseId);
+                    if (borrowedLeaseId !== NO_LEASE) leaseRegistry.revokeLease(borrowedLeaseId);
                 }
             }
 
@@ -1055,7 +1030,7 @@ export class SurfaceSyncManager {
                     }
                 }
             } finally {
-                leaseRegistry.revokeLease(borrowedLeaseId);
+                if (borrowedLeaseId !== NO_LEASE) leaseRegistry.revokeLease(borrowedLeaseId);
             }
 
             // Format conversion (RGBA/BGRA) is handled at upload time in uploadToGPUTexture
@@ -1128,7 +1103,7 @@ export class SurfaceSyncManager {
     async syncToCPU(
         state: DirectDrawSurfaceState,
         device: GPUDevice,
-        queue: GPUQueue,
+        _queue: GPUQueue,
         textureConverter?: TextureConverter,
         opts?: { fromPrefetch?: boolean; box?: LockRect | null }
     ): Promise<boolean> {
@@ -1156,21 +1131,12 @@ export class SurfaceSyncManager {
 
         // Token span: syncToCPU crosses awaits, so concurrent readbacks would corrupt
         // each other's start time under the Map-keyed start/end. The token is closed
-        // exactly once (in `finally`), which also fixes the double-counting the
-        // per-branch profiler.end()s used to produce.
+        // exactly once (in `finally`).
         const syncToken = profiler.startToken("SurfaceSyncManager.syncToCPU");
-        // The pool slot is marked busy at acquire; a rejected mapAsync (or any throw past
-        // it) must still hand it back or every later readback of this surface allocates.
-        let releasePooledReadback: (() => void) | null = null;
         try {
-            const system = System.getInstance();
-            const process = system?.process;
-            if (!process) {
-                return false;
-            }
-
-            const mem = process.getCurrentMemory();
-            if (!this.validateSurfacePtr(state, mem)) {
+            const bytes = this.bytes;
+            const mem = bytes.view();
+            if (!mem || !this.validateSurfacePtr(state, mem)) {
                 Logger.warn(
                     LogCategory.DDRAW,
                     `syncToCPU: Invalid surface pointer 0x${state.surfacePtr.toString(16)}`
@@ -1178,7 +1144,7 @@ export class SurfaceSyncManager {
                 return false;
             }
 
-            // Lease guard: a GPU→CPU readback writes guest pixel memory. Skip
+            // Lease guard: a GPUв†’CPU readback writes guest pixel memory. Skip
             // while the guest holds a writable Lock lease to avoid racing its writes.
             if (surfaceHasActiveWriteLease(state)) {
                 Logger.warn(
@@ -1201,10 +1167,11 @@ export class SurfaceSyncManager {
             if (!isRenderSurface(state)) return false;
 
             // Capture only after the synchronous scratch path. All GPU bytes copied
-            // below belong to this version even if another writer advances the state
-            // while mapAsync is pending.
+            // below belong to this version (and ledger serial) even if another writer
+            // advances the state while mapAsync is pending.
             const readbackVersion = state.version;
             const readbackPtr = state.surfacePtr;
+            const ledgerToken = ddrawGpuWrites.checkpoint();
             const guestMemoryStillThisVersion = (): boolean =>
                 state.version === readbackVersion && state.surfacePtr === readbackPtr;
 
@@ -1229,12 +1196,14 @@ export class SurfaceSyncManager {
             /** True when `versionStillCurrent`; only a whole-surface trip may memoise. */
             const commitReadback = (): boolean =>
                 wholeSurface
-                    ? markCpuSyncedFromGpu(state, readbackVersion)
+                    ? markCpuSyncedFromGpu(state, readbackVersion, ledgerToken)
                     : state.version === readbackVersion;
+            const texture = state.gpuTexture!;
+            const gpuFormat = state.gpuTextureFormat ?? "rgba8unorm";
 
             // ================================================================
             // GPU COMPUTE FAST PATH: Use compute shader for format conversion
-            // This avoids expensive CPU loops (187ms → ~5ms)
+            // This avoids expensive CPU loops (187ms в†’ ~5ms)
             // ================================================================
             // Set once the compute-convert path issued its round trip: the CPU slow path
             // below is then a legitimate SECOND trip (convert failed), not an eroded memo.
@@ -1251,40 +1220,40 @@ export class SurfaceSyncManager {
             if (gpuConvertSupported) {
                 const gpuConvertToken = profiler.startToken("syncToCPU:gpuConvert");
                 Logger.log(LogCategory.DDRAW,
-                    `🚀 syncToCPU GPU COMPUTE PATH: Converting ${region.width}x${region.height} ` +
+                    `рџљЂ syncToCPU GPU COMPUTE PATH: Converting ${region.width}x${region.height} ` +
                     `@(${region.x},${region.y}) format=${surfacePixelFormat} on GPU`);
 
                 noteGpuRoundTrip(state, "gpuConvert", wholeSurface);
                 attemptedGpuRoundTrip = true;
-                const gpuFormat = state.gpuTextureFormat ?? "rgba8unorm";
-                // The mapped range lands straight in guest memory: an intermediate array
-                // would be a second copy of the whole surface plus an allocation per
-                // readback. The view is re-derived inside the callback — it runs after a
-                // mapAsync, which is exactly where WASM growth detaches a plain guest view.
-                const converted = await textureConverter.convertFromTexture(
-                    state.gpuTexture!,
-                    gpuFormat,
-                    surfacePixelFormat,
+                // The converted rows land straight in guest memory: an intermediate array
+                // would be a second copy of the whole surface. The view is re-derived inside
+                // the sink вЂ” it runs after a mapAsync, which is exactly where WASM growth
+                // detaches a plain guest view.
+                const converted = await readTextureRegion(device, {
+                    owner: state,
+                    texture,
                     region,
-                    (mapped, rowBytes, rows): boolean => {
-                        const memNow = process.getCurrentMemory();
-                        // NOTE: surfacePtr is a guest address that maps directly to mem[]
-                        // index. Do NOT subtract mem.byteOffset.
-                        const writeSpan = (rows - 1) * pitch + rowBytes;
-                        const inBounds = regionPtr >= 0 && regionPtr + writeSpan <= memNow.length;
-                        if (!inBounds || overlapsThunkCode(regionPtr, writeSpan)) {
-                            Logger.warn(LogCategory.DDRAW,
-                                `syncToCPU: GPU convert succeeded but write blocked ` +
-                                `(bounds=${inBounds}, thunk=${overlapsThunkCode(regionPtr, writeSpan)})`);
-                            return false;
-                        }
-                        if (!guestMemoryStillThisVersion()) return true;
-                        compareStaleServe(state, readbackVersion, memNow, regionPtr, pitch,
-                            mapped, rowBytes, rows, bytesPerPixel);
-                        landRegionRows(mapped, rowBytes, rows, memNow, regionPtr, pitch);
-                        return true;
+                    stillCurrent: guestMemoryStillThisVersion,
+                    convert: textureConverter!.reverseConversion(gpuFormat, surfacePixelFormat),
+                }, (mapped, _stride, rowBytes, rows): boolean => {
+                    const memNow = bytes.view();
+                    if (!memNow) return false;
+                    // NOTE: surfacePtr is a guest address that maps directly to mem[]
+                    // index. Do NOT subtract mem.byteOffset.
+                    const writeSpan = (rows - 1) * pitch + rowBytes;
+                    const inBounds = regionPtr >= 0 && regionPtr + writeSpan <= memNow.length;
+                    const intoThunk = bytes.isGuestMemory && overlapsThunkCode(regionPtr, writeSpan);
+                    if (!inBounds || intoThunk) {
+                        Logger.warn(LogCategory.DDRAW,
+                            `syncToCPU: GPU convert succeeded but write blocked ` +
+                            `(bounds=${inBounds}, thunk=${intoThunk})`);
+                        return false;
                     }
-                );
+                    compareStaleServe(state, readbackVersion, memNow, regionPtr, pitch,
+                        mapped, rowBytes, rows, bytesPerPixel);
+                    landRegionRows(mapped, rowBytes, rows, memNow, regionPtr, pitch);
+                    return true;
+                });
 
                 if (converted) {
                     const versionStillCurrent = commitReadback();
@@ -1296,10 +1265,11 @@ export class SurfaceSyncManager {
                         `(${regionBytes} bytes, format=${surfacePixelFormat}, whole=${wholeSurface})`);
                     return versionStillCurrent;
                 }
+                profiler.endToken(gpuConvertToken);
+                // Superseded while in flight: a second trip would only read a newer frame.
+                if (!guestMemoryStillThisVersion()) return false;
                 Logger.warn(LogCategory.DDRAW,
                     `syncToCPU: GPU convert failed, falling back to CPU path`);
-                profiler.endToken(gpuConvertToken);
-                // Fall through to CPU path
             }
 
             // ================================================================
@@ -1310,156 +1280,50 @@ export class SurfaceSyncManager {
             // leaving the debt to be silently attributed to a later readback.
             skipStaleServeComparison(state);
 
-            // WebGPU alignment: 256 bytes per row
             const unpaddedBytesPerRow = region.width * 4;
-            const align = 256;
-            const paddedBytesPerRow = Math.ceil(unpaddedBytesPerRow / align) * align;
-            const bufferSize = paddedBytesPerRow * region.height;
-
             noteGpuRoundTrip(state, "copyTextureToBuffer", !attemptedGpuRoundTrip && wholeSurface);
 
-            const { buffer: readback, release: releaseReadback } =
-                acquireReadbackBuffer(device, state, bufferSize);
-            releasePooledReadback = releaseReadback;
-
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                { texture: state.gpuTexture!, origin: { x: region.x, y: region.y } },
-                { buffer: readback, bytesPerRow: paddedBytesPerRow },
-                { width: region.width, height: region.height, depthOrArrayLayers: 1 }
-            );
-            queue.submit([encoder.finish()]);
-
-            // DIAGNOSTIC: Log expensive blocking operation with caller stack
+            // DIAGNOSTIC: Log expensive blocking operation
             const beforeWait = performance.now();
             Logger.warn(LogCategory.DDRAW,
-                `⚠️ syncToCPU BLOCKING: Starting GPU→CPU readback for surface 0x${state.surfacePtr.toString(16)} ` +
-                `(${region.width}x${region.height} = ${bufferSize} bytes). This will STALL the frame!`
+                `вљ пёЏ syncToCPU BLOCKING: Starting GPUв†’CPU readback for surface 0x${state.surfacePtr.toString(16)} ` +
+                `(${region.width}x${region.height} = ${Math.ceil(unpaddedBytesPerRow / 256) * 256 * region.height} bytes). This will STALL the frame!`
             );
 
-            // mapAsync already resolves after the submitted copy completes; an
-            // onSubmittedWorkDone() fence in front of it is a second wait on the same event.
             const mapAsyncToken = profiler.startToken("syncToCPU:mapAsync");
-            await readback.mapAsync(GPUMapMode.READ);
-            profiler.endToken(mapAsyncToken);
-            const afterMap = performance.now();
-            Logger.log(LogCategory.DDRAW,
-                `syncToCPU: mapAsync completed in ${(afterMap - beforeWait).toFixed(2)}ms`
-            );
-            if (!guestMemoryStillThisVersion()) {
-                releaseReadback();
-                return false;
-            }
-            const mapped = new Uint8Array(readback.getMappedRange());
-
-            const copyConvertToken = profiler.startToken("syncToCPU:copyConvert");
-            // Re-derived after the await: a plain guest view detaches on WASM growth, and
-            // mapAsync is precisely the window in which that happens.
-            const memNow = process.getCurrentMemory();
-            const gpuFormat = state.gpuTextureFormat ?? "rgba8unorm";
-            const pixelFormat = detectPixelFormat(state.format);
-            const regionWriteSpan = (region.height - 1) * pitch + region.width * bytesPerPixel;
-            // NOTE: surfacePtr maps directly to mem[] index. Do NOT subtract mem.byteOffset.
-            const inBounds = regionPtr >= 0 && regionPtr + regionWriteSpan <= memNow.length;
-
-            // FAST PATH: BGRA readback -> ARGB/XRGB surface is a direct row copy (no swizzle/convert).
-            if (
-                gpuFormat === "bgra8unorm" &&
-                (pixelFormat === PixelFormat.ARGB8888 || pixelFormat === PixelFormat.XRGB8888) &&
-                pitch >= unpaddedBytesPerRow &&
-                inBounds &&
-                !overlapsThunkCode(regionPtr, regionWriteSpan)
-            ) {
-                if (paddedBytesPerRow === unpaddedBytesPerRow && pitch === unpaddedBytesPerRow) {
-                    memNow.set(mapped.subarray(0, unpaddedBytesPerRow * region.height), regionPtr);
-                } else {
-                    for (let row = 0; row < region.height; row++) {
-                        const srcStart = row * paddedBytesPerRow;
-                        const dstStart = regionPtr + row * pitch;
-                        memNow.set(mapped.subarray(srcStart, srcStart + unpaddedBytesPerRow), dstStart);
-                    }
-                }
-
-                releaseReadback();
-
-                profiler.endToken(copyConvertToken);
-                const versionStillCurrent = commitReadback();
-                noteRegionDownloaded();
-                profiler.increment("SurfaceSyncManager.syncToCPU", "bytes", unpaddedBytesPerRow * region.height);
-                Logger.log(
-                    LogCategory.DDRAW,
-                    `syncToCPU: FAST BGRA copy completed for 0x${regionPtr.toString(16)} ${region.width}x${region.height}`
+            let mapTokenOpen = true;
+            const landed = await readTextureRegion(device, {
+                owner: state,
+                texture,
+                region,
+                stillCurrent: guestMemoryStillThisVersion,
+            }, (mapped, paddedBytesPerRow, rowBytes, rows): boolean => {
+                profiler.endToken(mapAsyncToken);
+                mapTokenOpen = false;
+                Logger.log(LogCategory.DDRAW,
+                    `syncToCPU: mapAsync completed in ${(performance.now() - beforeWait).toFixed(2)}ms`
                 );
-                return versionStillCurrent;
-            }
-
-            // Extract RGBA data (remove padding when needed)
-            const unpaddedSize = unpaddedBytesPerRow * region.height;
-            let rgbaData: Uint8Array;
-            // The scratch is the WHOLE surface's RGBA; a sub-rect readback neither fills it
-            // nor may be staged in it.
-            const canReuseScratch = wholeSurface && isRenderSurface(state)
-                && state.rgbaScratch && state.rgbaScratch.length === unpaddedSize;
-            const needsDepad = paddedBytesPerRow !== unpaddedBytesPerRow;
-
-            if (!needsDepad) {
-                rgbaData = mapped.subarray(0, unpaddedSize);
-            } else {
-                rgbaData = canReuseScratch ? state.rgbaScratch! : new Uint8Array(unpaddedSize);
-                for (let row = 0; row < region.height; row++) {
-                    const srcStart = row * paddedBytesPerRow;
-                    const dstStart = row * unpaddedBytesPerRow;
-                    rgbaData.set(mapped.subarray(srcStart, srcStart + unpaddedBytesPerRow), dstStart);
+                // The landing below indexes four bytes per texel.
+                if (rowBytes !== unpaddedBytesPerRow) return false;
+                // Re-derived after the await: a plain guest view detaches on WASM growth, and
+                // mapAsync is precisely the window in which that happens.
+                const memNow = bytes.view();
+                if (!memNow) return false;
+                const copyConvertToken = profiler.startToken("syncToCPU:copyConvert");
+                try {
+                    this.landRgbaReadback(state, mapped, paddedBytesPerRow, rows, region.width,
+                        memNow, regionPtr, pitch, gpuFormat, wholeSurface, readbackVersion);
+                } finally {
+                    profiler.endToken(copyConvertToken);
                 }
-            }
+                return true;
+            });
+            if (mapTokenOpen) profiler.endToken(mapAsyncToken);
+            if (!landed) return false;
 
-            // Convert and write to CPU memory
-            // If GPU texture is BGRA, swizzle to logical RGBA before conversion
-            if (gpuFormat === "bgra8unorm") {
-                const view32 = new Uint32Array(rgbaData.buffer, rgbaData.byteOffset, rgbaData.length / 4);
-                for (let i = 0; i < view32.length; i++) {
-                    const rgba = view32[i];
-                    view32[i] =
-                        (rgba & 0xFF00FF00) |
-                        ((rgba & 0x00FF0000) >> 16) |
-                        ((rgba & 0x000000FF) << 16);
-                }
-            }
-            // Cache the (depadded, RGBA-swizzled) readback so the NEXT syncToCPU of
-            // this same surface version hits the CPU-only fast path above (~1ms) instead
-            // of repeating the ~190ms GPU→CPU readback. The fast path keys on
-            // rgbaScratchVersion===version, so any GPU write (which bumps version)
-            // correctly invalidates this. Covers BOTH needsDepad and !needsDepad — the
-            // latter previously skipped caching, so 256-aligned widths re-read every time.
-            if (wholeSurface && isRenderSurface(state) && rgbaData.length === unpaddedSize) {
-                if (needsDepad) {
-                    // rgbaData is already a standalone buffer (the depad target).
-                    state.rgbaScratch = rgbaData;
-                } else {
-                    // rgbaData is a view into the readback buffer (unmapped below) — copy out.
-                    if (!state.rgbaScratch || state.rgbaScratch.length !== unpaddedSize) {
-                        state.rgbaScratch = new Uint8Array(unpaddedSize);
-                    }
-                    state.rgbaScratch.set(rgbaData);
-                }
-                state.rgbaScratchVersion = readbackVersion;
-            }
-
-            const rgbaClamped = rgbaData instanceof Uint8ClampedArray
-                ? rgbaData
-                : new Uint8ClampedArray(rgbaData.buffer, rgbaData.byteOffset, rgbaData.byteLength);
-
-            try {
-                convertRGBAToSurface(rgbaClamped, memNow, regionPtr,
-                    region.width, region.height, pitch, state.format);
-            } finally {
-                releaseReadback();
-            }
-            profiler.endToken(copyConvertToken);
             const versionStillCurrent = commitReadback();
             noteRegionDownloaded();
-
-            profiler.increment("SurfaceSyncManager.syncToCPU", "bytes", rgbaData.byteLength);
+            profiler.increment("SurfaceSyncManager.syncToCPU", "bytes", unpaddedBytesPerRow * region.height);
             Logger.log(
                 LogCategory.DDRAW,
                 `syncToCPU: completed for 0x${regionPtr.toString(16)} ${region.width}x${region.height}`
@@ -1469,9 +1333,107 @@ export class SurfaceSyncManager {
             Logger.warn(LogCategory.SYSTEM, `syncToCPU: Failed: ${e}`);
             return false;
         } finally {
-            releasePooledReadback?.();
             profiler.endToken(syncToken);
         }
+    }
+
+    /** Land the rows of an RGBA8/BGRA8 readback in `mem` at `regionPtr`, in the surface's
+     *  own format. A whole-surface readback also refreshes the cached RGBA copy, so the
+     *  next sync of this version is served by syncToCPUFromScratch with no GPU trip. */
+    private landRgbaReadback(
+        state: RenderSurface,
+        mapped: Uint8Array,
+        paddedBytesPerRow: number,
+        rows: number,
+        width: number,
+        mem: Uint8Array,
+        regionPtr: number,
+        pitch: number,
+        gpuFormat: GPUTextureFormat,
+        wholeSurface: boolean,
+        readbackVersion: number,
+    ): void {
+        const unpaddedBytesPerRow = width * 4;
+        const bytesPerPixel = Math.max(1, Math.floor(state.format.bpp / 8));
+        const pixelFormat = detectPixelFormat(state.format);
+        const regionWriteSpan = (rows - 1) * pitch + width * bytesPerPixel;
+        // NOTE: surfacePtr maps directly to mem[] index. Do NOT subtract mem.byteOffset.
+        const inBounds = regionPtr >= 0 && regionPtr + regionWriteSpan <= mem.length;
+
+        // FAST PATH: BGRA readback -> ARGB/XRGB surface is a direct row copy (no swizzle/convert).
+        if (
+            gpuFormat === "bgra8unorm" &&
+            (pixelFormat === PixelFormat.ARGB8888 || pixelFormat === PixelFormat.XRGB8888) &&
+            pitch >= unpaddedBytesPerRow &&
+            inBounds &&
+            !(this.bytes.isGuestMemory && overlapsThunkCode(regionPtr, regionWriteSpan))
+        ) {
+            if (paddedBytesPerRow === unpaddedBytesPerRow && pitch === unpaddedBytesPerRow) {
+                mem.set(mapped.subarray(0, unpaddedBytesPerRow * rows), regionPtr);
+            } else {
+                for (let row = 0; row < rows; row++) {
+                    const srcStart = row * paddedBytesPerRow;
+                    mem.set(mapped.subarray(srcStart, srcStart + unpaddedBytesPerRow), regionPtr + row * pitch);
+                }
+            }
+            Logger.log(
+                LogCategory.DDRAW,
+                `syncToCPU: FAST BGRA copy completed for 0x${regionPtr.toString(16)} ${width}x${rows}`
+            );
+            return;
+        }
+
+        // Extract RGBA data (remove padding when needed)
+        const unpaddedSize = unpaddedBytesPerRow * rows;
+        let rgbaData: Uint8Array;
+        // The scratch is the WHOLE surface's RGBA; a sub-rect readback neither fills it
+        // nor may be staged in it.
+        const canReuseScratch = wholeSurface && state.rgbaScratch && state.rgbaScratch.length === unpaddedSize;
+        const needsDepad = paddedBytesPerRow !== unpaddedBytesPerRow;
+
+        if (!needsDepad) {
+            rgbaData = mapped.subarray(0, unpaddedSize);
+        } else {
+            rgbaData = canReuseScratch ? state.rgbaScratch! : new Uint8Array(unpaddedSize);
+            for (let row = 0; row < rows; row++) {
+                const srcStart = row * paddedBytesPerRow;
+                rgbaData.set(mapped.subarray(srcStart, srcStart + unpaddedBytesPerRow), row * unpaddedBytesPerRow);
+            }
+        }
+
+        // If GPU texture is BGRA, swizzle to logical RGBA before conversion
+        if (gpuFormat === "bgra8unorm") {
+            const view32 = new Uint32Array(rgbaData.buffer, rgbaData.byteOffset, rgbaData.length / 4);
+            for (let i = 0; i < view32.length; i++) {
+                const rgba = view32[i];
+                view32[i] =
+                    (rgba & 0xFF00FF00) |
+                    ((rgba & 0x00FF0000) >> 16) |
+                    ((rgba & 0x000000FF) << 16);
+            }
+        }
+        // Cache the (depadded, RGBA-swizzled) readback so the NEXT syncToCPU of this same
+        // surface version hits the CPU-only scratch path instead of repeating the GPUв†’CPU
+        // readback. The scratch path keys on rgbaScratchVersion===version, so any GPU
+        // write (which bumps version) invalidates this.
+        if (wholeSurface && rgbaData.length === unpaddedSize) {
+            if (needsDepad) {
+                // rgbaData is already a standalone buffer (the depad target).
+                state.rgbaScratch = rgbaData;
+            } else {
+                // rgbaData is a view into the mapped staging buffer вЂ” copy out.
+                if (!state.rgbaScratch || state.rgbaScratch.length !== unpaddedSize) {
+                    state.rgbaScratch = new Uint8Array(unpaddedSize);
+                }
+                state.rgbaScratch.set(rgbaData);
+            }
+            state.rgbaScratchVersion = readbackVersion;
+        }
+
+        const rgbaClamped = rgbaData instanceof Uint8ClampedArray
+            ? rgbaData
+            : new Uint8ClampedArray(rgbaData.buffer, rgbaData.byteOffset, rgbaData.byteLength);
+        convertRGBAToSurface(rgbaClamped, mem, regionPtr, width, rows, pitch, state.format);
     }
 }
 

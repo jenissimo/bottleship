@@ -26,7 +26,7 @@ import { CTRL_PLAY_CURSOR, CTRL_BUFFER_BYTES, CTRL_BLOCK_ALIGN, CTRL_SAMPLE_RATE
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, isRenderSurface, type BitmapTextureSurface } from "./ddraw/com-objects";
 import { setAuthorityCpu, surfaceHasActiveWriteLease, unionSurfaceDirtyRegion } from "./ddraw/surface-sync";
 import { BB, BINKBUFFER_ALLOC_BYTES, binkSurfaceForPixelFormat, blitBinkRects, type BinkRect } from "./bink-buffer";
-import { resolveD3D8TextureSurface } from "./d3d8/shared-state";
+import { markD3D8SurfaceWritten, resolveD3D8TextureSurface } from "./d3d8/shared-state";
 import { resolveD3D9LockedTextureTarget, d3d9TextureUploadSeq } from "./d3d9/shared-state";
 import { readAnsiFromGuest } from "./codepage-utils";
 import { Mem } from "../core/memory/mem-accessor";
@@ -589,6 +589,11 @@ export class BinkW32 implements IModule {
         return resolveD3D8TextureSurface(addr);
     }
 
+    /** A D3D8 texture uploads through its device; a DDraw surface is flagged directly. */
+    private markCopyTargetWritten(dest: BitmapTextureSurface | null): void {
+        if (dest && !markD3D8SurfaceWritten(dest)) dest.gpuNeedsUpload = true;
+    }
+
     private resolveGlideLfbPointer(surfacePtr: number): number {
         if (!surfacePtr) return 0;
         const glide = System.getInstance().process?.getModule("glide2x") as Glide2x | undefined;
@@ -1027,8 +1032,10 @@ export class BinkW32 implements IModule {
      * The file still has to EXIST and still has to be Bink — skipping playback is not a
      * licence to answer for a clip the bundle does not carry, and a guest that handles a
      * genuinely missing video must keep seeing that. What it gets instead of decoded
-     * frames is an HBINK whose FrameNum already equals Frames, so the guest's own loop
-     * observes end-of-stream on its next poll and completes normally.
+     * frames is a finished one-frame clip. FrameNum already equals Frames for callers
+     * that poll HBINK; BinkGetSummary also reports one frame for callers that count
+     * frames themselves. Advertising the original duration can otherwise make a
+     * guest repeatedly render and present a movie that has already been skipped.
      *
      * Dimensions come from the 44-byte Bink header rather than being invented: a guest
      * sizes its video panel from HBINK before the first frame.
@@ -1066,7 +1073,8 @@ export class BinkW32 implements IModule {
         }
 
         const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-        const frames = view.getUint32(8, true);
+        const sourceFrames = view.getUint32(8, true);
+        const frames = 1;
         const width = view.getUint32(20, true);
         const height = view.getUint32(24, true);
         const fpsDividend = view.getUint32(28, true);
@@ -1109,7 +1117,7 @@ export class BinkW32 implements IModule {
         });
         Logger.log(LogCategory.SYSTEM,
             `BinkOpen(${label}) → 0x${guestPtr.toString(16)} SKIPPED as a finished stream ` +
-            `(${width}×${height} ${frames}f)`);
+            `(${width}×${height}, ${sourceFrames} source frames)`);
         return guestPtr;
     }
 
@@ -1758,7 +1766,7 @@ export class BinkW32 implements IModule {
                             return 0;
                         }
                     }
-                    if (destSurface) destSurface.gpuNeedsUpload = true;
+                    this.markCopyTargetWritten(destSurface);
                     return 0;
                 }
                 // Fallback: BGRA → luminance
@@ -1776,7 +1784,7 @@ export class BinkW32 implements IModule {
                         return 0;
                     }
                 }
-                if (destSurface) destSurface.gpuNeedsUpload = true;
+                this.markCopyTargetWritten(destSurface);
                 return 0;
             }
 
@@ -1795,7 +1803,7 @@ export class BinkW32 implements IModule {
                             return 0;
                         }
                     }
-                    if (destSurface) destSurface.gpuNeedsUpload = true;
+                    this.markCopyTargetWritten(destSurface);
                     return 0;
                 }
                 // Fallthrough: use JS-side typed array conversion (Tier 1)
@@ -1816,7 +1824,7 @@ export class BinkW32 implements IModule {
                     return 0;
                 }
             }
-            if (destSurface) destSurface.gpuNeedsUpload = true;
+            this.markCopyTargetWritten(destSurface);
             return 0;
         };
 

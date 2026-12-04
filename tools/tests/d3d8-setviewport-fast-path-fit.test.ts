@@ -29,6 +29,7 @@ function setup(targetWidth: number, targetHeight: number) {
         activeRenderTarget: { width: targetWidth, height: targetHeight },
         viewport: { x: 0, y: 0, width: targetWidth, height: targetHeight, minZ: 0, maxZ: 1 },
         recordingStateBlock: false,
+        setViewportValues(vp: typeof device.viewport) { device.viewport = vp; },
     };
     devices.set(DEVICE, device as unknown as D3D8DeviceAdapter);
     const mem = new Uint8Array(0x400);

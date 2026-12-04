@@ -5,14 +5,14 @@ import { createPublicLanServer as createLanServer } from "../../packages/lan/tes
 import { NativeHelperSocket } from "../../packages/lan/src/native-helper";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const relayAgent = relayClientAgent();
 import { PROTO_TCP, SYN, SYNACK, DATA, RST, TCP_OPTION, TCP_WINDOW, SYN_KEEPALIVE_FLAG, SYN_NODELAY_FLAG,
     TCP_OPTION_KEEPALIVE, TCP_OPTION_NODELAY, encodeTcpFrame, decodeTcpFrame, type TcpFrame } from "../../src/worker/net/netplay-wire";
 
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, label: string) {
-    const deadline = Date.now() + 8000;
-    while (!check()) { if (Date.now() >= deadline) throw Error("Timeout: " + label); await pause(5); }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 // Compiling the native helper can exceed the default 5 s hook budget under full-gate load.
 beforeAll(buildNativeForTests, 120_000);
 for (const transport of ["websocket", "polling"] as const) for (const helper of [false, true])
@@ -46,7 +46,7 @@ test("native TCP option bridge " + scenario + ", helper=" + helper + ", " + tran
     const server = createLanServer({ port: 0, gateway: { ...(helper ? { nativeHelperPath: nativeTestHelper } : {}),
         routes: [{ host: "127.0.0.1", address: "203.0.113.123", ports: [nativePort], protocols: ["tcp"] }] } });
     const port = await server.listen(), network = new LanNetwork();
-    const link = new RelayLink("http://127.0.0.1:" + port, "tcp-options", network, { transports: [transport] });
+    const link = new RelayLink("http://127.0.0.1:" + port, "tcp-options", network, { transports: [transport], agent: relayAgent });
     network.attach(link);
     const frames: TcpFrame[] = [], endpoint = { deliver(packet: { data: Uint8Array }) { const frame = decodeTcpFrame(packet.data); if (frame) frames.push(frame); } };
     const localPort = network.bindEphemeral(endpoint, PROTO_TCP), node = network.routeIpv4(Uint8Array.of(203, 0, 113, 123)), clientId = 77;

@@ -16,8 +16,8 @@
  */
 
 import type { RandomAccessSource } from "../unpack/source";
-export { findRar4, parseRar4, extractRar4 } from './rar4';
-export type { Rar4Entry, Rar4Archive, Rar4Options } from './rar4';
+export { findRar4, parseRar4, extractRar4, extractRar4ToSink, assertRar4Extractable } from './rar4';
+export type { Rar4Entry, Rar4Archive, Rar4Options, Rar4Sink } from './rar4';
 
 export const RAR5_SIGNATURE = Uint8Array.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]);
 const RAR4_SIGNATURE = Uint8Array.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
@@ -70,6 +70,8 @@ export interface RarEntry {
     dataOffset: number;
     /** 0 = stored; 1-5 = the RAR LZSS/PPMd methods, which this reader cannot decode. */
     method: number;
+    /** The packed codec version and dictionary declaration from the file header. */
+    compressionInfo?: number;
     /** Part of a solid group — its data depends on preceding files' history. */
     solid: boolean;
     /** Continues from the previous volume / continues into the next one. */
@@ -267,6 +269,7 @@ export function parseRar(src: RandomAccessSource, startOffset = 0): RarArchive {
                 packedSize: dataSize,
                 dataOffset: headerEnd,
                 method: (compInfo >> 7) & 0x07,
+                compressionInfo: compInfo,
                 solid: ((compInfo >> 6) & 1) === 1,
                 splitBefore: (flags & HFLAG_SPLIT_BEFORE) !== 0,
                 splitAfter: (flags & HFLAG_SPLIT_AFTER) !== 0,

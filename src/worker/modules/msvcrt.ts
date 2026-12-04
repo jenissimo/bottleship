@@ -10,13 +10,14 @@ import { Process } from "../core/process";
 import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
+import { scanCString, scanWString, findString } from './crt-string-scan';
 import type { Vc6LocaleSnapshot } from "./crt-cpp-locale-vc6";
 import { System } from "../core/system";
 import { shutdownProcess } from "./kernel32/process/process";
 import { exports as fileIo } from "./kernel32/file-io";
 import { VfsFileHandle, type VirtualFileSystem } from "../runtime/filesystem/vfs";
 import {
-    fpuGetST, fpuPop, fpuPush, fpuSetST0,
+    fpuGetST, fpuPop, fpuPush,
     getFpuControlWord, setFpuControlWord, getFpuStatusWord, setFpuStatusWord,
     msvcControlWordFromX87, msvcStatusWordFromX87, x87ControlWordFromMsvc, MSVC_MCW_DN,
 } from "../core/fpu-helper";
@@ -38,7 +39,7 @@ import { registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
 import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
-import { registerCrtMathExports } from "./crt-math";
+import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
 import { captureCrtTimeStatics, registerCrtTimeExports, resetCrtTimeStatics, restoreCrtTimeStatics, type CrtTimeStatics } from "./crt-time";
 import { registerCrtStringExports, type CrtStringState } from "./crt-string";
 import { registerCrtMbExports } from "./crt-mb";
@@ -47,9 +48,13 @@ import { registerMsvcrtTimeLocaleExports } from "./msvcrt-time-locale";
 import { MsvcrtTimezoneState } from "./msvcrt-timezone";
 import { readWindowsTimezoneSnapshot } from "../runtime/windows-timezone";
 import { crtFileCharBytes, decodeCrtFileChar, encodeCrtFileChar } from "./crt-file-codec";
+import { registerCrtWideFormatExports } from "./crt-wide-format";
+import { registerCrtWideIntegerExports } from "./crt-wide-integer";
 import { captureCrtConvStatics, registerCrtConvExports, resetCrtConvStatics, restoreCrtConvStatics } from "./crt-conv";
+import { registerCrtWidePathExports } from "./crt-wide-path";
 import { registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
+import { registerCrtWideCopyExports } from "./crt-wide-copy";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
@@ -485,6 +490,7 @@ export class Msvcrt implements IModule {
         exports["__p___mb_cur_max"] = () => this.mbCurMaxAddr;
         exports["__p___argc"] = () => this.argcAddr;
         exports["__p___argv"] = () => this.argvPtrVarAddr;
+        exports["__p__environ"] = () => this.environVarAddr;
         exports["_mbctype"] = () => this.mbctypeAddr;
         exports["__p__fmode"] = () => this.fmodeAddr;
         exports["__p__commode"] = () => this.commodeAddr;
@@ -537,9 +543,6 @@ export class Msvcrt implements IModule {
         exports["_initterm"] = (ctx, mem, args) => this.initterm(args[0] ?? 0, args[1] ?? 0);
         exports["_ftol"] = () => this.ftol();
         exports["_atoi64"] = (ctx, mem, args) => this.atoi64(args[0] ?? 0);
-        exports["_CItan"] = () => this.CItan();
-        exports["_CIatan2"] = () => this.CIatan2();
-        exports["_CIfmod"] = () => this.CIfmod();
         exports["ceil"] = (ctx, mem, args) => this.ceil(args[0] ?? 0, args[1] ?? 0);
         exports["floor"] = (ctx, mem, args) => this.floor(args[0] ?? 0, args[1] ?? 0);
         exports["_isnan"] = (ctx, mem, args) => this.isnan(args[0] ?? 0, args[1] ?? 0);
@@ -605,6 +608,8 @@ export class Msvcrt implements IModule {
             vsnprintf: (dest, count, fmt, va) => this.vsnprintf(dest, count, fmt, va),
         });
 
+        registerCrtWideCopyExports(exports, { setErrno: (e) => { this.setErrno(e); } });
+
         // --- String functions (see crt-string.ts) ---
         this.stringState = registerCrtStringExports(exports, {
             readCString: (p, max) => this.readCString(p, max),
@@ -620,6 +625,7 @@ export class Msvcrt implements IModule {
         });
 
         // --- Conversion functions — see crt-conv.ts ---
+        registerCrtWideIntegerExports(exports, { setErrno: e => { this.setErrno(e); } });
         registerCrtConvExports(exports, {
             process: this.process,
             readCString: (p, max) => this.readCString(p, max),
@@ -631,6 +637,10 @@ export class Msvcrt implements IModule {
         });
         exports["setlocale"] = (ctx, mem, args) => this.setlocale(args[0] ?? 0, args[1] ?? 0);
         exports["localeconv"] = () => this.localeconv();
+
+        registerCrtWideFormatExports(exports, {
+            setErrno: (e) => { this.setErrno(e); },
+        });
 
         // --- Formatted output ---
         exports["_vsnprintf"] = (ctx, mem, args) => this.vsnprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
@@ -645,6 +655,10 @@ export class Msvcrt implements IModule {
             malloc: (n) => this.malloc(n),
             setErrno: (e) => this.setErrno(e),
             nextTempnamSeq: () => (this.tempnamCounter++ & 0xffff),
+        });
+        registerCrtWidePathExports(exports, {
+            malloc: (n) => this.malloc(n),
+            setErrno: (e) => { this.setErrno(e); },
         });
         exports["_setmode"] = () => 0;
         exports["_fileno"] = (ctx, mem, args) => this.fileno(args[0] ?? 0);
@@ -677,7 +691,7 @@ export class Msvcrt implements IModule {
                 stackSize,
                 0,
                 0,
-                mem,
+                mem, true,
             );
             if (handle === 0) {
                 sched.setLastError(8);
@@ -704,7 +718,7 @@ export class Msvcrt implements IModule {
                 stackSize,
                 creationFlags,
                 thrdAddr,
-                mem,
+                mem, true,
             );
             if (handle === 0) {
                 sched.setLastError(8);
@@ -714,12 +728,16 @@ export class Msvcrt implements IModule {
         };
         exports["_endthread"] = (ctx, mem, args) => {
             Logger.log(LogCategory.KERNEL32, "_endthread()");
+            const detach = System.getInstance().scheduler.exitThreadThroughStub(ctx.esp >>> 0, 0, 0, mem);
+            if (detach) return detach;
             System.getInstance().scheduler.exitThread(0);
             return { value: 0, terminated: true, stackCleanup: 0 };
         };
         exports["_endthreadex"] = (ctx, mem, args) => {
             const retCode = args[0] >>> 0;
             Logger.log(LogCategory.KERNEL32, `_endthreadex(code=0x${retCode.toString(16)})`);
+            const detach = System.getInstance().scheduler.exitThreadThroughStub(ctx.esp >>> 0, retCode, 4, mem);
+            if (detach) return detach;
             System.getInstance().scheduler.exitThread(retCode);
             return { value: 0, terminated: true, stackCleanup: 4 };
         };
@@ -1862,17 +1880,16 @@ export class Msvcrt implements IModule {
 
     private strlen(ptr: number): number {
         if (!ptr) return 0;
-        let len = 0;
-        while (len < 0x100000) {
-            const b = Mem.readUint8(ptr + len);
-            if (b === 0 || b === null) break;
-            len++;
-        }
-        return len;
+        return scanCString(ptr).length;
     }
 
     private strcpy(dest: number, src: number): number {
-        const value = this.readCString(src, 0x100000);
+        const scan = src ? scanCString(src) : null;
+        if (dest && scan?.terminated) {
+            Mem.memmove(dest, src, scan.length + 1);
+            return dest >>> 0;
+        }
+        const value = this.readCString(src, scan ? scan.length : 0);
         this.writeCString(dest, value);
         return dest >>> 0;
     }
@@ -2043,6 +2060,13 @@ export class Msvcrt implements IModule {
         return (flags & mask) !== 0 ? 1 : 0;
     }
 
+    /** The CRT's _dosmaperr for a failed open: the Win32 error decides errno, not "ENOENT" for all. */
+    private static errnoForOpenFailure(win32Error: number): number {
+        if (win32Error === 5 || win32Error === 32) return 13;      // ACCESS_DENIED / SHARING_VIOLATION -> EACCES
+        if (win32Error === 80 || win32Error === 183) return 17;    // FILE_EXISTS / ALREADY_EXISTS -> EEXIST
+        return 2;                                                  // FILE/PATH_NOT_FOUND -> ENOENT
+    }
+
     private open(pathPtr: number, oflag: number, wide = false): number {
         // _wopen differs only in the filename encoding; flags and fd ownership
         // follow the same path as _open (MSVC CRT open-wopen contract).
@@ -2083,7 +2107,7 @@ export class Msvcrt implements IModule {
         const vfs = System.getInstance().fileSystem;
         const handle = vfs.openSync(path, access, disposition);
         if (!handle) {
-            this.setErrno(2);
+            this.setErrno(Msvcrt.errnoForOpenFailure(vfs.classifyOpenFailure(path, disposition)));
             return -1;
         }
         if ((oflag & O_APPEND) !== 0) {
@@ -2413,20 +2437,16 @@ export class Msvcrt implements IModule {
 
     private wcslen(ptr: number): number {
         if (!ptr) return 0;
-        const region = this.process.addressSpace.getRegion(ptr);
-        const maxByRegion = region ? ((region.base + region.size - ptr) >>> 1) : Msvcrt.MAX_WIDE_SCAN_CHARS;
-        const maxChars = Math.max(1, Math.min(Msvcrt.MAX_WIDE_SCAN_CHARS, maxByRegion));
-        let chars = 0;
-        for (let i = 0; i < maxChars * 2; i += 2) {
-            const codeUnit = Mem.readUint16(ptr + i);
-            if (codeUnit === null || codeUnit === 0) break;
-            chars++;
-        }
-        return chars;
+        return scanWString(ptr).length;
     }
 
     private wcscpy(dest: number, src: number): number {
         if (!dest || !src) return dest >>> 0;
+        const scan = scanWString(src);
+        if (scan.terminated) {
+            Mem.memmove(dest, src, (scan.length + 1) * 2);
+            return dest >>> 0;
+        }
         const maxCharsToCopy = this.computeSafeWideCopyChars(dest);
         if (maxCharsToCopy <= 0) {
             this.setErrno(34);
@@ -2465,9 +2485,9 @@ export class Msvcrt implements IModule {
     private wcschr(ptr: number, ch: number): number {
         if (!ptr) return 0;
         const target = ch & 0xffff;
-        for (let i = 0; i < 0x100000; i += 2) {
+        for (let i = 0; ; i += 2) {
             const codeUnit = Mem.readUint16(ptr + i);
-            if (codeUnit === null) break;
+            if (codeUnit == null || ptr + i > 0xfffffffe) break;
             if (codeUnit === target) return (ptr + i) >>> 0;
             if (codeUnit === 0) break;
         }
@@ -2525,12 +2545,7 @@ export class Msvcrt implements IModule {
     private wcsstr(hayPtr: number, needlePtr: number): number {
         if (this.dbgStrCap) this._dbgCapPair('wcsstr', hayPtr, needlePtr);
         if (!hayPtr || !needlePtr) return 0;
-        const needle = this.readWString(needlePtr, Msvcrt.MAX_WIDE_SCAN_CHARS);
-        if (needle.length === 0) return hayPtr >>> 0;
-        const haystack = this.readWString(hayPtr, Msvcrt.MAX_WIDE_SCAN_CHARS);
-        const idx = haystack.indexOf(needle);
-        if (idx < 0) return 0;
-        return (hayPtr + idx * 2) >>> 0;
+        return findString(hayPtr, needlePtr, true);
     }
 
     private wcsnicmp(aPtr: number, bPtr: number, count: number): number {
@@ -2560,7 +2575,7 @@ export class Msvcrt implements IModule {
         const mem = getMemory(this.process.v86);
         if (!mem) return 0;
         let i = 0;
-        const limit = max > 0 ? max : Msvcrt.MAX_WIDE_SCAN_CHARS;
+        const limit = max > 0 ? max : Infinity;
         const memLen = mem.length - 1;
         while (i < limit) {
             const aOff = aPtr + i * 2;
@@ -2899,67 +2914,6 @@ export class Msvcrt implements IModule {
             return Number(v & 0xffffffffn) | 0;                      // EAX = low 32
         } catch (e) {
             Logger.log(LogCategory.SYSTEM, `msvcrt._atoi64 failed: ${e}`);
-            return 0;
-        }
-    }
-
-    /**
-     * _CItan: Compute tangent of ST(0), result replaces ST(0)
-     * Compiler intrinsic for tan() that operates directly on FPU stack
-     */
-    private CItan(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const result = Math.tan(x);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CItan failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    /**
-     * _CIatan2: Compute atan2(y, x) where y=ST(1), x=ST(0)
-     * Result replaces ST(1), and ST(0) is popped (net effect: pops one value, leaves result)
-     *
-     * Stack before: ST(0)=x, ST(1)=y
-     * Stack after:  ST(0)=atan2(y,x)
-     */
-    private CIatan2(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);  // ST(0) = x
-            const y = fpuGetST(this.process.v86, 1);  // ST(1) = y
-            const result = Math.atan2(y, x);
-
-            // Pop ST(0), so ST(1) becomes new ST(0).
-            fpuPop(this.process.v86);
-            // Now write result to new ST(0) (which was ST(1))
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CIatan2 failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    /**
-     * _CIfmod: fmod(y, x) where y=ST(1), x=ST(0)
-     * Result replaces ST(1), ST(0) is popped
-     */
-    private CIfmod(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const y = fpuGetST(this.process.v86, 1);
-            const result = x !== 0 ? y % x : 0;
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CIfmod failed: ${e}`);
-            fpuSetST0(this.process.v86, 0);
             return 0;
         }
     }
@@ -4188,24 +4142,11 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
     // _ftol fast path — JS fallback for when WASM hypercall falls through.
     // cdecl: no stack args, reads ST(0) from FPU, pops, returns int32.
     // =========================================================================
-    let cachedWasmBuf: ArrayBuffer | null = null;
-    let cachedWasmDv: DataView | null = null;
-
     const fastPathFtol: FastPathImplementation = (_esp, _view, _mem8, _mem32, cpu) => {
-        if (typeof cpu.fpu_get_sti_f64 !== 'function') return null;
+        if (typeof cpu.fpu_get_sti_f64 !== 'function' || !cpu.wasm_memory?.buffer?.byteLength) return null;
         const value = cpu.fpu_get_sti_f64(0);
-
-        // Pop FPU stack directly in WASM memory
-        const buf = cpu.wasm_memory?.buffer;
-        if (!buf || buf.byteLength === 0) return null;
-        if (buf !== cachedWasmBuf) {
-            cachedWasmBuf = buf;
-            cachedWasmDv = new DataView(buf);
-        }
-        const dv = cachedWasmDv!;
-        const oldTop = dv.getUint8(1032) & 7;  // FPU_STACK_PTR_OFFSET
-        dv.setUint8(816, dv.getUint8(816) | (1 << oldTop));  // mark old top as empty
-        dv.setUint8(1032, (oldTop + 1) & 7);  // advance stack pointer
+        // The FPU block sits at the CPU's state base, which is not 0 under every provider.
+        fpuPop(cpu);
 
         // _ftol returns a full __int64 in EDX:EAX (truncate toward zero). Returning only a clamped
         // int32 broke 64-bit users (e.g. UE1's `now = _ftol(seconds*2^32)` → frozen DeltaTime). Set
@@ -4230,6 +4171,17 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
     dispatcher.registerFastPath('msvcrt', '_ftol', fastPathFtol);
     dispatcher.registerFastPath('crtdll', '_ftol', fastPathFtol);
     dispatcher.registerFastPath('msvcr90', '_ftol', fastPathFtol);
+
+    // _CI* helpers touch only the x87 stack: the same operation the thunk runs, without the
+    // slow path's per-call bookkeeping. Without an FPU the slow thunk answers (and logs).
+    for (const [name, leaf] of CI_X87_LEAVES) {
+        const fastPathX87Leaf: FastPathImplementation = (_esp, _view, _mem8, _mem32, cpu) => {
+            if (typeof cpu?.fpu_get_sti_f64 !== 'function' || !cpu.wasm_memory?.buffer?.byteLength) return null;
+            leaf(cpu);
+            return 0;
+        };
+        for (const dll of ['msvcrt', 'crtdll', 'msvcr90']) dispatcher.registerFastPath(dll, name, fastPathX87Leaf, { trivial: true });
+    }
 
     registerFastPathMbsFunctions(dispatcher);
 }

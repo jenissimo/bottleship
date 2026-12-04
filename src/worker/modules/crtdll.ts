@@ -8,9 +8,15 @@ import { Process } from "../core/process";
 import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
+import { scanCString, scanWString, findString } from './crt-string-scan';
 import { System } from "../core/system";
 import { VfsFileHandle } from "../runtime/filesystem/vfs";
-import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
+import { fpuGetST, fpuPop } from "../core/fpu-helper";
+import { CI_X87_LEAVES, x87LeafThunk } from "./crt-math";
+
+/** The `_CI*` helpers CRTDLL.DLL exports (crtdll.api.ts).
+ *  @transient(constant table) */
+const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_CIpow"]);
 
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared } from "./crt-format";
 import { scanfCore } from "./crt-scanf";
@@ -137,9 +143,9 @@ export class Crtdll implements IModule {
 
         // FPU intrinsics
         exports["_ftol"] = () => this.ftol();
-        exports["_CItan"] = () => this.CItan();
-        exports["_CIatan2"] = () => this.CIatan2();
-        exports["_CIpow"] = () => this.CIpow();
+        for (const [name, leaf, fallback] of CI_X87_LEAVES) {
+            if (CRTDLL_CI_EXPORTS.has(name)) exports[name] = x87LeafThunk("crtdll", name, leaf, fallback, () => this.process.v86);
+        }
 
         // File I/O
         exports["_open"] = (ctx, mem, args) => this.open(args[0] ?? 0, args[1] ?? 0);
@@ -350,11 +356,17 @@ export class Crtdll implements IModule {
     // ==================== String ====================
 
     private strlen(ptr: number): number {
-        return this.readCString(ptr, 0x100000).length;
+        if (!ptr) return 0;
+        return scanCString(ptr).length;
     }
 
     private strcpy(dest: number, src: number): number {
-        const value = this.readCString(src, 0x100000);
+        const scan = src ? scanCString(src) : null;
+        if (dest && scan?.terminated) {
+            Mem.memmove(dest, src, scan.length + 1);
+            return dest >>> 0;
+        }
+        const value = this.readCString(src, scan ? scan.length : 0);
         this.writeCString(dest, value);
         return dest >>> 0;
     }
@@ -413,12 +425,7 @@ export class Crtdll implements IModule {
 
     private strstr(haystack: number, needle: number): number {
         if (!haystack || !needle) return 0;
-        const str = this.readCString(haystack, 0x100000);
-        const sub = this.readCString(needle, 0x100000);
-        if (sub.length === 0) return haystack >>> 0;
-        const idx = str.indexOf(sub);
-        if (idx < 0) return 0;
-        return (haystack + idx) >>> 0;
+        return findString(haystack, needle, false);
     }
 
     private strpbrk(str: number, charset: number): number {
@@ -474,14 +481,7 @@ export class Crtdll implements IModule {
 
     private wcslen(ptr: number): number {
         if (!ptr) return 0;
-        let len = 0;
-        for (let i = 0; i < 0x100000; i += 2) {
-            const lo = Mem.readUint8(ptr + i);
-            const hi = Mem.readUint8(ptr + i + 1);
-            if (lo === null || hi === null || (lo === 0 && hi === 0)) break;
-            len++;
-        }
-        return len;
+        return scanWString(ptr).length;
     }
 
     private wcstombs(dest: number, src: number, count: number): number {
@@ -780,49 +780,6 @@ export class Crtdll implements IModule {
         }
     }
 
-    private CItan(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const result = Math.tan(x);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CItan failed: ${formatUnknownError(e)}`);
-            fpuSetST0(this.process.v86, 0);
-            return 0;
-        }
-    }
-
-    private CIatan2(): number {
-        try {
-            const x = fpuGetST(this.process.v86, 0);
-            const y = fpuGetST(this.process.v86, 1);
-            const result = Math.atan2(y, x);
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CIatan2 failed: ${formatUnknownError(e)}`);
-            try { fpuSetST0(this.process.v86, 0); } catch {}
-            return 0;
-        }
-    }
-
-    private CIpow(): number {
-        try {
-            const exponent = fpuGetST(this.process.v86, 0);  // ST(0)
-            const base = fpuGetST(this.process.v86, 1);      // ST(1)
-            const result = Math.pow(base, exponent);         // ST(1)^ST(0)
-            fpuPop(this.process.v86);
-            fpuSetST0(this.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `crtdll._CIpow failed: ${formatUnknownError(e)}`);
-            try { fpuSetST0(this.process.v86, 1); } catch {}
-            return 0;
-        }
-    }
-
     // ==================== File I/O ====================
 
     private open(pathPtr: number, oflag: number): number {
@@ -997,6 +954,8 @@ export class Crtdll implements IModule {
             return -1;
         }
         const vfs = System.getInstance().fileSystem;
+        // _access asks about the path's attributes, so a directory answers like a file.
+        if (vfs.directoryExists(path)) return 0;
         if (vfs.hasRomFile(path)) return 0;
         const handle = vfs.openSync(path, 0x80000000, 3);
         if (handle) return 0;

@@ -13,7 +13,7 @@
  */
 
 import type { D3D9QueryManager, QueryRecordContract } from "../../../modules/d3d9/query-manager";
-import type { SplitQueryResult } from "../../../render/d3d9-remote-state";
+import type { SplitQueryResult } from "../../../render/split/remote-state";
 
 const D3DQUERYTYPE_EVENT = 8;
 const D3DQUERYTYPE_OCCLUSION = 9;

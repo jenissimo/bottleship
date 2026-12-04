@@ -8,19 +8,15 @@ import { DN, decodeNativeProtocolFrame } from "../../src/worker/modules/dpnet/na
 import { decodeNativeCoreConnectInfo, encodeNativePlayerConnect } from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import { decodeNativeCoreOperation, nativeCoreWords } from "../../src/worker/modules/dpnet/native-wire/core-operations";
 import { DPN } from "../../src/worker/modules/dpnet/constants";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0)) close(); });
 const reference = decodeNativeCoreConnectInfo(Uint8Array.from(Buffer.from(fixture.messages.find(m => m.core === 0xc2 && m.target === 2)!.payload, "hex")))!;
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((value, i) => value === b[i]);
 async function turns() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
-async function until(check: () => boolean, label: string) {
-    const deadline = performance.now() + 1500;
-    while (!check()) {
-        if (performance.now() >= deadline) throw Error("Committed D1 progress deadline: " + label);
-        await Bun.sleep(1);
-    }
-}
+const until = waitOn(lanTraffic);
 interface Peer { role: number; link: NativeReliableLink; core: Uint8Array[]; user: Uint8Array[]; }
 function scene(options: { returned?: (role: number) => void | Promise<void>; onChange?: () => void; onAbort?: (role: number) => void; onWire?: (source: number, target: number, data: Uint8Array) => void } = {}) {
     const networks = [0, 1, 2, 3, 4].map(role => new LanNetwork(Uint8Array.of(2, 0, 0, 33, 0, 60 + role)));

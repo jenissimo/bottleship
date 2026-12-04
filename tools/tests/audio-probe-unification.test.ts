@@ -26,6 +26,8 @@ import { getBytesPerSecond, inspectEncodedAudio, isMp3, isOgg } from "../../src/
 import type { MSSSample } from "../../src/worker/modules/mss32/types";
 import { detectAudioPayload } from "../../src/worker/modules/bass";
 import { detectRenderFileAudio } from "../../src/worker/modules/quartz/index";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 // --- fixtures ---------------------------------------------------------------
 

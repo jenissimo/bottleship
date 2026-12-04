@@ -17,23 +17,34 @@
 import type { HarnessService } from "../service";
 import { frameProfiler, type BadFrameCapture, type FrameSample } from "../../core/frame-profiler";
 import { profiler } from "../../core/profiler";
-import { readbackCounters } from "../../modules/ddraw/surface-sync";
+import { ledgerCensus, readbackCounters } from "../../modules/ddraw/surface-sync";
+import type { DDrawContext } from "../../modules/ddraw/context";
+import { ddrawTransferSamples, startDDrawTransferCensus } from "../../modules/ddraw/d3d/transfer-census";
+import { DDrawWorkerCapture, ddrawWorkerCaptures } from "../../modules/ddraw/worker-capture";
 import { readLockDivergenceCounters } from "../../modules/ddraw/lock-flags";
 import { d3d8LockCounters } from "../../modules/d3d8/lock-flags";
+import { resetD3D8Census, snapshotD3D8Census } from "../../modules/d3d8/census";
+import { legacyReadbackCounters, textureReadbackCounters } from "../../backends/webgpu/shared/gpu-readback";
 import { d3d9LockCounters, d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import { prefetchCounters } from "../../modules/ddraw/surface-readback-prefetch";
 import { drawCostProfiler } from "../../backends/webgpu/ddraw/draw-cost-profiler";
+import { ffpMultiBindGroupStats } from "../../backends/webgpu/ddraw/bind-group-manager";
+import { ffpVertexSourceUploadStats } from "../../backends/webgpu/ddraw/compute/vertex-converter";
+import { ffpRetainedIndexStats, ffpRetainedVertexStats } from "../../backends/webgpu/ddraw/retained-geometry";
+import { ffpDirectVertexStats } from "../../backends/webgpu/ddraw/direct-vertex-input";
+import { ffpEncoderSubmitStats, type DDrawWebGPUExecutor } from "../../backends/webgpu/ddraw/ddraw-backend-executor";
 import { lockCostProfiler } from "../../modules/ddraw/lock-cost-profiler";
 import { getBufferUploadCensus, resetBufferUploadCensus } from "../../backends/webgpu/buffer-upload";
 import { cpu, sys, symbolize, proc } from "../serialize";
 import { HarnessError, HarnessErrorCode } from "../rpc";
 import { type FrameTail } from "../../core/frame-time-distribution";
 import { dbg, type FastmemStats } from "../../core/debug/dbg-commands";
-import { guestCodeInvalidationStats } from "../../core/memory/guest-code";
+import { guestCodeInvalidationStats, invalidateAllGuestCode } from "../../core/memory/guest-code";
 import { getWasmGrowthStats } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
+import { preemptionManager } from "../../core/cpu/preemption-manager";
 import { compareScenes, probeScene, type SceneProbe } from "./scene";
-import type { SplitReplayStats } from "../../backends/webgpu/d3d9/split-replay";
+import type { SplitReplayStats } from "../../render/split/replay";
 
 /** Compact a category record to ms (drop zero buckets) for terse output. */
 function categoriesMs(categories: Record<string, number>): Record<string, number> {
@@ -132,6 +143,12 @@ type CounterSnapshot = {
      *  it is not. */
     wasmGrowths: number;
     hypercalls: number;
+    ffpMultiBindGroups: typeof ffpMultiBindGroupStats;
+    ffpVertexSourceUploads: typeof ffpVertexSourceUploadStats;
+    ffpRetainedVertex: typeof ffpRetainedVertexStats;
+    ffpRetainedIndex: typeof ffpRetainedIndexStats;
+    ffpDirectVertex: typeof ffpDirectVertexStats;
+    ffpRender: { drawRequests: number; indexedRequests: number; encoderSubmits: number; passes: number };
     handlers: ReturnType<typeof hypercallDataManager.getHandlerReport>;
 };
 
@@ -143,12 +160,16 @@ function snapshotCounters(render: RenderLike | undefined): CounterSnapshot {
     } | undefined;
     let fastmem: CounterSnapshot["fastmem"] = null;
     let tier2: CounterSnapshot["tier2"] = null;
+    const exports = preemptionManager.getWasmExports();
     try {
-        fastmem = projectFastmem(dbg.fastmemStats?.() ?? null);
-    } catch { /* wasm debug exports absent in this build */ }
+        if (typeof exports?.get_jit_config === "function") fastmem = projectFastmem(dbg.fastmemStats());
+    } catch { /* A backend's optional diagnostics may be unavailable during reset. */ }
     try {
-        tier2 = (dbg.tier2Stats?.() as unknown as Record<string, number> | null) ?? null;
-    } catch { /* same */ }
+        if (typeof exports?.jit_get_tier2_page_count === "function") tier2 = dbg.tier2Stats();
+    } catch { /* Same lifecycle as the fast-memory counters. */ }
+    const ddraw = proc()?.getModule("ddraw") as { context?: { executor?: DDrawWebGPUExecutor } } | undefined;
+    const executor = ddraw?.context?.executor ?? (globalThis as { __ddrawExecutor?: DDrawWebGPUExecutor }).__ddrawExecutor;
+    const ffpStats = executor?.getRenderStats();
     return {
         atMs: Math.round(performance.now()),
         presentSerial: render?.getPresentSerial?.() ?? null,
@@ -160,6 +181,17 @@ function snapshotCounters(render: RenderLike | undefined): CounterSnapshot {
         codeInvalidations: guestCodeInvalidationStats(),
         wasmGrowths: getWasmGrowthStats().growths,
         hypercalls: hypercallDataManager.getCallCount(),
+        ffpMultiBindGroups: { ...ffpMultiBindGroupStats },
+        ffpVertexSourceUploads: { ...ffpVertexSourceUploadStats },
+        ffpRetainedVertex: { ...ffpRetainedVertexStats },
+        ffpRetainedIndex: { ...ffpRetainedIndexStats },
+        ffpDirectVertex: { ...ffpDirectVertexStats },
+        ffpRender: {
+            drawRequests: ffpStats?.drawReq ?? 0,
+            indexedRequests: ffpStats?.drawIndexedReq ?? 0,
+            encoderSubmits: ffpEncoderSubmitStats.count,
+            passes: ffpStats?.passes ?? 0,
+        },
         handlers: hypercallDataManager.getHandlerReport(),
     };
 }
@@ -200,7 +232,10 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     }
     const notes: string[] = [];
     const sched = diffNumbers(base.sched, now.sched);
-    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0) {
+    const presents = now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null;
+    // A game with one runnable thread never switches; only a window that also presented
+    // nothing is frozen.
+    if (sched && sched.realSwitch === 0 && (sched.ticks ?? 0) > 0 && !presents) {
         notes.push("scheduler made 0 REAL context switches over the window while ticking — the freeze signature (a pinned callback or an empty run queue).");
     }
     // 32-bit wrapping counter: a naive subtraction reads as 0 or negative. One wrap is
@@ -209,7 +244,7 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
     return {
         available: true as const,
         windowMs: now.atMs - base.atMs,
-        presents: now.presentSerial !== null && base.presentSerial !== null ? now.presentSerial - base.presentSerial : null,
+        presents,
         sched,
         fastmem: {
             writesEnabled: now.fastmem?.writesEnabled ?? null,
@@ -226,6 +261,12 @@ function counterDelta(base: CounterSnapshot | null, now: CounterSnapshot) {
             wired: now.codeInvalidations.wired,
         },
         wasmGrowths: now.wasmGrowths - base.wasmGrowths,
+        ffpMultiBindGroups: diffNumbers(base.ffpMultiBindGroups, now.ffpMultiBindGroups),
+        ffpVertexSourceUploads: diffNumbers(base.ffpVertexSourceUploads, now.ffpVertexSourceUploads),
+        ffpRetainedVertex: diffNumbers(base.ffpRetainedVertex, now.ffpRetainedVertex),
+        ffpRetainedIndex: diffNumbers(base.ffpRetainedIndex, now.ffpRetainedIndex),
+        ffpDirectVertex: diffNumbers(base.ffpDirectVertex, now.ffpDirectVertex),
+        ffpRender: diffNumbers(base.ffpRender, now.ffpRender),
         hypercalls: {
             delta: hcDelta,
             wrapCaveat: "32-bit wrapping total; delta is computed unsigned so ONE wrap is recovered.",
@@ -420,6 +461,9 @@ export function stopRetiredAccumulator(acc: RetiredAccumulator): number {
 }
 
 let countedWindow: CountedWindow | null = null;
+
+/** Whether guestBlocks owns an armed counted window, so another verb must not re-arm trace2 under it. */
+export function countedWindowActive(): boolean { return countedWindow !== null; }
 /** Ranges the ARMED window covers, so `phase:'read'` rolls up against exactly the spans
  *  whose pages `phase:'arm'` guaranteed a slot to. */
 let countedRanges: { resolved: ResolvedRange[]; unresolved: string[] } = { resolved: [], unresolved: [] };
@@ -428,6 +472,21 @@ const traceExports = (): TraceExports | undefined =>
     (globalThis as { preemption?: { getWasmExports?: () => TraceExports | null } }).preemption?.getWasmExports?.() ?? undefined;
 
 type ArmResult = { ok: true; window: CountedWindow } | { ok: false; reason: string };
+
+/** RPC metadata only: the live counter reader and timer remain owned by countedWindow. */
+function countedWindowReport(window: CountedWindow): Omit<CountedWindow, "retired"> {
+    return {
+        armedAtMs: window.armedAtMs,
+        presentSerialBegin: window.presentSerialBegin,
+        watchedPages: window.watchedPages,
+        watchedRequested: window.watchedRequested,
+        watchedTier2: window.watchedTier2,
+        tier2Total: window.tier2Total,
+        requestedPages: window.requestedPages,
+        requestedDropped: window.requestedDropped,
+        armedRequested: window.armedRequested,
+    };
+}
 
 /**
  * Zero the recorder, then instrument pages. `trace2_reset` is the only zeroing primitive
@@ -671,7 +730,7 @@ function countedGuestBlocks(top: number, window: CountedWindow | null, render: R
             note: `REFUSED: recorder is disarmed at read time (trace2_enabled=0, watched=${watchedNow}) — something reset or `
                 + "unwatched it mid-window (dbg.trace2Reset/trace2UnwatchAll, jitRegions, or a game switch), so these counts "
                 + "cover an unknown prefix of the window rather than the window.",
-            window: { ...window, disarmedMidWindow: true },
+            window: { ...countedWindowReport(window), disarmedMidWindow: true },
         };
     }
     const n = w.trace2_block_snapshot() >>> 0;
@@ -1042,8 +1101,79 @@ export function registerPerfCommands(svc: HarnessService): void {
             memoHits: readbackCounters.memoHits,
             scratchHits: readbackCounters.scratchHits,
             redundant: readbackCounters.redundant,
+            // Lock decisions the GPU-write ledger would have answered the other way: must
+            // stay 0 before the ledger may decide on its own (the split front).
+            ledgerDisagreements: readbackCounters.ledgerDisagreements,
         };
         if (opts.reset) readbackCounters.reset();
+        return snapshot;
+    });
+
+    /** Cumulative readback requests in this worker. The Glide mirror never parks the guest. */
+    svc.register("legacyReadbackCensus", () => ({
+        ...legacyReadbackCounters,
+        guestPresentSerial: sys().services.render.getGuestPresentSerial(),
+    }));
+
+    svc.register("ddrawRenderWorkerStats", () => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        return context ? ddrawWorkerCaptures.get(context)?.stats() ?? null : null;
+    });
+
+    /** Exercise worker-owned DirectDraw storage without changing the guest device. */
+    svc.register("ddrawRenderPacketProbe", async () => {
+        const process = proc();
+        if (!process) throw new HarnessError("Load a guest before the DirectDraw packet probe", HarnessErrorCode.NO_PROCESS);
+        const context = (process.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context) throw new HarnessError("Guest has no DirectDraw context", HarnessErrorCode.BAD_ARGS);
+        const { probeDDrawRenderPacket } = await import("../../modules/ddraw/render-packet-probe");
+        return probeDDrawRenderPacket(context);
+    });
+
+    /** Measure DDraw's contiguous geometry spans over a guest-present window. */
+    svc.register("ddrawTransferCensus", async (args) => {
+        const context = (proc()?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
+        if (!context?.executor) throw new HarnessError("No active DirectDraw executor", HarnessErrorCode.NOT_FOUND);
+        let present = sys().services.render.getGuestPresentSerial();
+        const action = args[0];
+        let worker: Awaited<ReturnType<DDrawWorkerCapture["finish"]>> | undefined;
+        if (action === "arm") {
+            if (ddrawWorkerCaptures.has(context)) throw new HarnessError("Stop the active worker capture first", HarnessErrorCode.BAD_ARGS);
+            const live = args[2] === "live";
+            const capture = live || args[2] === true ? await DDrawWorkerCapture.start(context, live) : undefined;
+            if (capture) {
+                ddrawWorkerCaptures.set(context, capture);
+                present = sys().services.render.getGuestPresentSerial();
+            }
+            ddrawTransferSamples.set(context, startDDrawTransferCensus(present, args[1] === true || !!capture));
+        }
+        const sample = ddrawTransferSamples.get(context);
+        if (!sample) throw new HarnessError("Arm ddrawTransferCensus before sampling", HarnessErrorCode.BAD_ARGS);
+        if (action === "stop") {
+            ddrawTransferSamples.delete(context);
+            const capture = ddrawWorkerCaptures.get(context);
+            ddrawWorkerCaptures.delete(context);
+            if (capture) worker = await capture.finish(args[1] === true);
+        }
+        const { startPresent, ...geometry } = sample;
+        return { ...geometry, startPresent, endPresent: present, presents: present - startPresent, worker };
+    });
+
+    /** ddrawLedgerCensus({reset?}) — every DDraw Lock readback decision by the rule that made
+     *  it (memo hit / GPU holds the newest pixels / guest memory is current), and how many of
+     *  each the GPU-write ledger would answer the other way. The ledger is what a render-split
+     *  front can decide from; it may replace the version authority only on a census where
+     *  every `disagree` is 0. */
+    svc.register("ddrawLedgerCensus", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const row = (decisions: number, disagree: number) => ({ decisions, disagree });
+        const snapshot = {
+            memoHit: row(ledgerCensus.memoHit, ledgerCensus.memoHitDisagree),
+            gpuLatest: row(ledgerCensus.gpuLatest, ledgerCensus.gpuLatestDisagree),
+            cpuLatest: row(ledgerCensus.cpuLatest, ledgerCensus.cpuLatestDisagree),
+            disagree: ledgerCensus.memoHitDisagree + ledgerCensus.gpuLatestDisagree + ledgerCensus.cpuLatestDisagree,
+        };
+        if (opts.reset) ledgerCensus.reset();
         return snapshot;
     });
 
@@ -1072,6 +1202,87 @@ export function registerPerfCommands(svc: HarnessService): void {
             invalidCombos: c.invalidCombos,
         };
         if (opts.reset) c.reset();
+        return snapshot;
+    });
+
+    /** d3d8Split({reset?, audit?}) — the split D3D8 call stream (`__d3d8Split`, boot-time):
+     *  the shared stream's record/replay ledger (recorded, replayed by method, divergences,
+     *  replay errors), the audited getters compared front vs twin after a flush, and the
+     *  guest-memory reads made while a twin replayed (`replayGuestReads`, 0 when the twin
+     *  draws from its arena alone). */
+    svc.register("d3d8Split", async (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean; audit?: boolean };
+        const split = await import("../../modules/d3d8/split");
+        const stream = await import("../../render/split/stream");
+        const { devices } = await import("../../modules/d3d8/shared-state");
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const { emptyReplayStats } = await import("../../render/split/replay");
+        const fronts = [...devices.values()];
+        const client = fronts.some((f) => f.role === "front" && !f.renderTwin) ? getSplitRenderClient() : null;
+        // The front's side first, then the worker's answer to everything shipped up to the flush.
+        stream.splitFlush();
+        const front = stream.splitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
+        const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
+        const audit = !opts.audit ? undefined : client
+            ? await split.d3d8SplitAuditRemote(fronts, (kind, payload) => client.request(kind, payload))
+            : split.d3d8SplitAudit(fronts);
+        const dispatcher = proc()?.dispatcher as { getWbufDeferStats?: (reset?: boolean) => Record<string, unknown> } | undefined;
+        return {
+            wanted: split.d3d8SplitWanted(),
+            stream: front && report?.replay ? { ...front, ...report.replay } : front,
+            renderWorker: client ? {
+                counters: { ...client.counters }, lastError: client.lastError, orphanFrames: client.orphanFrames,
+                screens: client.screenStats(), report,
+                gpu: { status: client.gpuLifecycle.status(), generation: client.gpuLifecycle.generation() },
+            } : null,
+            queue: dispatcher?.getWbufDeferStats?.(!!opts.reset) ?? null,
+            audit,
+            replayGuestReads: split.d3d8SplitReplayGuestReads(!!opts.reset),
+            devices: [...devices.values()].map((front) => ({
+                front: { ...front.getFrameSnapshot(), draws: { ...front.drawOutcomes } },
+                twin: front.renderTwin ? {
+                    ...front.renderTwin.getFrameSnapshot(), draws: { ...front.renderTwin.drawOutcomes },
+                    executor: front.renderTwin.getExecutorStats(),
+                } : null,
+            })),
+        };
+    });
+
+    /** d3d8Census({reset?}) — the D3D8 boundary census (modules/d3d8/census.ts): fences by
+     *  kind with how many were served from the GPU, draws and the guest bytes they consume,
+     *  buffer/texture Lock traffic, setter and lifetime calls. Counters are cumulative; read
+     *  it twice and divide the delta by `counters.presents` for per-frame figures. `ffp` and
+     *  `readback` are the shared FFP-executor and surface-sync counters (DDraw feeds them too);
+     *  `textureReadback` is the shared readback service D3D8's readbacks go through. */
+    svc.register("d3d8Census", (args) => {
+        const opts = (args[0] ?? {}) as { reset?: boolean };
+        const snapshot = {
+            atMs: Math.round(performance.now()),
+            counters: snapshotD3D8Census(),
+            ffp: {
+                vertexSourceUploads: { ...ffpVertexSourceUploadStats },
+                direct: { ...ffpDirectVertexStats },
+                retainedVertex: { ...ffpRetainedVertexStats },
+                retainedIndex: { ...ffpRetainedIndexStats },
+            },
+            readback: {
+                calls: readbackCounters.calls,
+                callsFromPrefetch: readbackCounters.callsFromPrefetch,
+                roundTrips: readbackCounters.roundTrips,
+                pixelsDownloaded: readbackCounters.pixelsDownloaded,
+                scratchHits: readbackCounters.scratchHits,
+                memoHits: readbackCounters.memoHits,
+                prefetchAwaitedInflight: prefetchCounters.awaitedInflight,
+            },
+            textureReadback: {
+                roundTrips: textureReadbackCounters.roundTrips,
+                bytesLanded: textureReadbackCounters.bytesLanded,
+                stagingCreated: textureReadbackCounters.stagingCreated,
+                dropped: textureReadbackCounters.dropped,
+                failed: textureReadbackCounters.failed,
+            },
+        };
+        if (opts.reset) resetD3D8Census();
         return snapshot;
     });
 
@@ -1248,6 +1459,8 @@ export function registerPerfCommands(svc: HarnessService): void {
      *
      * Flow: frameReport({reset:true, budgetMs:33.34}) -> play/tickFrames -> frameReport().
      */
+    svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
+
     svc.register("frameReport", (args) => {
         const opts = (args[0] ?? {}) as FrameWindowOptions & { reset?: boolean };
         if (opts.reset) return armFrameWindow(opts);
@@ -1373,7 +1586,7 @@ export function registerPerfCommands(svc: HarnessService): void {
         // the await, and a later read counts calls the worker's answer cannot include. The flush
         // ships what the front holds, so the answer (in stream order) covers every record counted.
         split.d3d9SplitFlush();
-        const { emptyReplayStats } = await import("../../backends/webgpu/d3d9/split-replay");
+        const { emptyReplayStats } = await import("../../render/split/replay");
         const front = split.d3d9SplitStats(!!opts.reset, client ? emptyReplayStats() : undefined);
         const report = client ? await client.request("stats", { reset: !!opts.reset }) as { replay?: SplitReplayStats | null } | null : null;
         const stream = front && report?.replay ? { ...front, ...report.replay } : front;
@@ -1478,6 +1691,9 @@ export function registerPerfCommands(svc: HarnessService): void {
      *     `module+rva`. This is the only sound wasm-function[N] -> guest-address route:
      *     v86's table indices do NOT match Chrome's numbering, so the mapping is established
      *     by sampling, never computed. No rows => attribution unavailable, said plainly.
+     *     It reads instruction_pointer between slices, i.e. the block entered NEXT (see
+     *     eipProfile): good for the wasm-function join, biased toward short callees as a
+     *     ranking.
      *   - `counted` (COUNT-weighted): the trace2 recorder's per-block `exec * static
      *     instructions`, resolved to `module+rva` — the ranking that survives a noisy machine
      *     because it never looks at time.
@@ -1543,7 +1759,7 @@ export function registerPerfCommands(svc: HarnessService): void {
             countedRanges = ranges;
             return arm.ok
                 ? {
-                    phase: "arm", armed: true, window: { ...arm.window, armedAtMs: Math.round(arm.window.armedAtMs) },
+                    phase: "arm", armed: true, window: { ...countedWindowReport(arm.window), armedAtMs: Math.round(arm.window.armedAtMs) },
                     biasCaveat: BIAS, note: `${RESET_NOTE} Drive the scene, then guestBlocks({phase:'read'}).`,
                 }
                 : { phase: "arm", armed: false, refused: arm.reason };
@@ -1586,6 +1802,20 @@ export function registerPerfCommands(svc: HarnessService): void {
     });
 
     /**
+     * threadMarks() — emit a `bottleship.thread` UserTiming mark on this worker ("emulator") and
+     * on the split render worker ("split-render"), INSIDE an active trace: every worker is a
+     * "DedicatedWorker thread" in a trace, and the mark is what lets `analyze-trace.ts --thread
+     * split-render` pick one. `bun tools/harness.ts trace` calls this itself.
+     */
+    svc.register("threadMarks", async () => {
+        performance.mark("bottleship.thread", { detail: "emulator" });
+        const { getSplitRenderClient } = await import("../../render/split/render-client");
+        const client = getSplitRenderClient();
+        const render = client ? await client.request("markThread") === true : false;
+        return { emulator: true, splitRender: render };
+    });
+
+    /**
      * hotBlocksMark({ms?=3000, intervalMs?=5}) — emit the `bottleship.hotblocks` UserTiming
      * mark INSIDE an active trace recording, which is what lets `analyze-trace.ts` resolve
      * `wasm-function[N]` frames to `module:rva` with no --map and no sidecar. `bun
@@ -1612,13 +1842,29 @@ export function registerPerfCommands(svc: HarnessService): void {
     });
 
     /**
-     * eipProfile({ms?=3000, intervalMs?=5, top?=15}) — where the GUEST burns CPU, as data.
+     * eipProfile({ms?=3000, intervalMs?=5, top?=15, attribution?, warmupMs?=1500}) — where the
+     * GUEST burns CPU, as data.
      *
      * The frame/thunk profilers only see OUR side; when a stall is guest code (a level
      * load, a decode loop) they report a few hundred ms out of several seconds and the
-     * Chrome trace attributes JIT blocks to opaque `wasm-function[N]`. This samples
-     * cpu.instruction_pointer and symbolizes it against the loaded PE modules, so the
+     * Chrome trace attributes JIT blocks to opaque `wasm-function[N]`. This samples the
+     * guest between v86 slices and symbolizes against the loaded PE modules, so the
      * answer is "module+rva", which `re decompile` takes directly.
+     *
+     * WHAT A SAMPLE IS: the timer runs on the CPU's own thread, so it only fires between
+     * slices, and a slice ends at the first budget check after its instruction budget ran
+     * out. Samples are therefore INSTRUCTION-weighted at activation granularity, not
+     * wall-time-weighted. `attribution` picks what a sample names:
+     *   - 'exitSite' (default when the engine has it): the exit instruction of the last module
+     *     activation, i.e. the code that spent the budget. Turning it on recompiles (JIT cache
+     *     clear, then `warmupMs` before sampling, and again on the way out), so the window
+     *     around the call is not a clean timing window.
+     *   - 'nextEip': instruction_pointer, which at a budget exit already holds the TARGET.
+     *     A short leaf entered from long code is charged for that code (a ~2% leaf read as
+     *     19-31%). Kept for engines without the switch and for comparison — `nextEipTop` is
+     *     always reported alongside.
+     * Exact per-block counts are `guestBlocks` (counted channel); this verb is the cheap,
+     * unarmed one that covers every page.
      *
      * `stoppedPct` is the instrument's own blind spot, reported rather than hidden: while
      * v86 is stopped (async park / intentional yield) the register holds the LAST executed
@@ -1627,9 +1873,13 @@ export function registerPerfCommands(svc: HarnessService): void {
      * CPU — read that before reading the histogram.
      */
     svc.register("eipProfile", async (args) => {
-        const opts = (args[0] ?? {}) as { ms?: number; intervalMs?: number; top?: number };
+        const opts = (args[0] ?? {}) as {
+            ms?: number; intervalMs?: number; top?: number;
+            attribution?: EipAttribution; warmupMs?: number;
+        };
         const durationMs = Math.max(50, Math.min(60_000, opts.ms ?? 3000));
         const intervalMs = Math.max(1, opts.intervalMs ?? 5);
+        const warmupMs = Math.max(0, Math.min(30_000, opts.warmupMs ?? 1500));
         const top = opts.top ?? 15;
 
         const c = cpu();
@@ -1638,41 +1888,100 @@ export function registerPerfCommands(svc: HarnessService): void {
         const scheduler: any = sys().scheduler;
         const v86: any = (sys().process as any)?.v86;
 
-        const exact = new Map<number, number>();
-        const pages = new Map<number, number>();
-        let running = 0, stopped = 0;
+        const ex = traceExports();
+        const supported = exitSiteSupported(ex);
+        const attribution: EipAttribution = opts.attribution ?? (supported ? "exitSite" : "nextEip");
+        if (attribution === "exitSite" && !supported) {
+            throw new HarnessError("attribution:'exitSite' needs set_jit_exit_site_sampling/jit_exit_site_eip — rebuild vendor/v86", HarnessErrorCode.INTERNAL);
+        }
 
-        await new Promise<void>((resolve) => {
-            const id = setInterval(() => {
-                if (scheduler?.intentionalYield || v86?.running === false) { stopped++; return; }
-                running++;
-                const eip = ip[0] >>> 0;
-                exact.set(eip, (exact.get(eip) ?? 0) + 1);
-                const page = eip & ~0xfff;
-                pages.set(page, (pages.get(page) ?? 0) + 1);
-            }, intervalMs) as unknown as number;
-            setTimeout(() => { clearInterval(id); resolve(); }, durationMs);
-        });
+        const site = new EipHistogram(), next = new EipHistogram();
+        let stopped = 0;
+        const sample = async () => {
+            await new Promise<void>((resolve) => {
+                const id = setInterval(() => {
+                    if (scheduler?.intentionalYield || v86?.running === false) { stopped++; return; }
+                    next.add(ip[0] >>> 0);
+                    if (attribution === "exitSite") site.add(ex!.jit_exit_site_eip() >>> 0);
+                }, intervalMs) as unknown as number;
+                setTimeout(() => { clearInterval(id); resolve(); }, durationMs);
+            });
+        };
+        if (attribution === "exitSite") await withExitSiteSampling(ex!, warmupMs, sample);
+        else await sample();
 
-        const rank = (m: Map<number, number>, denom: number) =>
-            Array.from(m.entries())
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, top)
-                .map(([addr, n]) => ({
-                    addr: "0x" + addr.toString(16),
-                    sym: symbolize(addr),
-                    count: n,
-                    pct: denom > 0 ? Math.round((n / denom) * 1000) / 10 : 0,
-                }));
-
+        const primary = attribution === "exitSite" ? site : next;
+        const running = next.total;
         const total = running + stopped;
         return {
-            durationMs, intervalMs,
+            durationMs, intervalMs, attribution,
+            ...(attribution === "exitSite" ? { warmupMs } : {}),
+            weighting: "instruction-weighted per v86 slice (a slice ends after a fixed instruction budget), not wall time",
+            note: attribution === "exitSite"
+                ? "each sample is the exit instruction of the last JIT activation before the slice ended (the dispatch entry for interpreted code); the JIT cache was cleared on entry and exit"
+                : "each sample is instruction_pointer between slices: the block entered NEXT after the activation that spent the budget, so a short callee of long code is over-charged. Use attribution:'exitSite' or guestBlocks for exact counts.",
             samples: total,
             runningSamples: running,
             stoppedPct: total > 0 ? Math.round((stopped / total) * 1000) / 10 : 0,
-            topPages: rank(pages, running),
-            topEips: rank(exact, running),
+            topPages: primary.rankPages(top),
+            topEips: primary.rank(top),
+            nextEipTop: next.rank(Math.min(top, 5)),
         };
     });
+}
+
+export type EipAttribution = "exitSite" | "nextEip";
+
+class EipHistogram {
+    readonly exact = new Map<number, number>();
+    total = 0;
+    add(eip: number): void { this.total++; this.exact.set(eip, (this.exact.get(eip) ?? 0) + 1); }
+    rank(top: number, m: Map<number, number> = this.exact) {
+        return Array.from(m.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, top)
+            .map(([addr, n]) => ({
+                addr: "0x" + addr.toString(16),
+                sym: symbolize(addr),
+                count: n,
+                pct: this.total > 0 ? Math.round((n / this.total) * 1000) / 10 : 0,
+            }));
+    }
+    rankPages(top: number) {
+        const pages = new Map<number, number>();
+        for (const [eip, n] of this.exact) { const p = (eip & ~0xfff) >>> 0; pages.set(p, (pages.get(p) ?? 0) + n); }
+        return this.rank(top, pages);
+    }
+}
+
+export function exitSiteSupported(ex: TraceExports | undefined): boolean {
+    return typeof ex?.set_jit_exit_site_sampling === "function"
+        && typeof ex?.get_jit_exit_site_sampling === "function"
+        && typeof ex?.jit_exit_site_eip === "function";
+}
+
+// @transient(harness measurement window lock; restored in finally, never part of a guest snapshot)
+let exitSiteWindowOpen = false;
+
+/** Run `body` with exit-site sampling compiled in. The switch shapes generated code, so it
+ *  only reaches modules compiled after it flips: clear, let the hot set recompile for
+ *  `warmupMs`, and on the way out restore the previous state and clear again so the session
+ *  goes back to the code it was running. One window at a time — a second caller would
+ *  restore the switch under the first. The full clear goes through guest-code.ts, the one owner
+ *  of JIT invalidation; tests pass their own. */
+export async function withExitSiteSampling<T>(
+    ex: TraceExports, warmupMs: number, body: () => Promise<T>,
+    clearAll: () => boolean = invalidateAllGuestCode,
+): Promise<T> {
+    if (exitSiteWindowOpen) throw new HarnessError("an exit-site eipProfile window is already open", HarnessErrorCode.INTERNAL);
+    exitSiteWindowOpen = true;
+    const prev = ex.get_jit_exit_site_sampling() >>> 0;
+    try {
+        if (prev !== 1) { ex.set_jit_exit_site_sampling(1); clearAll(); }
+        if (warmupMs > 0) await new Promise((r) => setTimeout(r, warmupMs));
+        return await body();
+    } finally {
+        if (prev !== 1) { ex.set_jit_exit_site_sampling(prev); clearAll(); }
+        exitSiteWindowOpen = false;
+    }
 }

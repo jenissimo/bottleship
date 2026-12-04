@@ -1,6 +1,7 @@
 // Process-related functions for kernel32
 // GetCurrentProcessId, GetCurrentThreadId, ExitProcess, GetStartupInfo*, IsProcessorFeaturePresent
 
+import { ERROR_NO_SYSTEM_RESOURCES } from '../../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../../core/thunking/thunk-dispatcher';
 import {
     promoteChildSession, hasChildSession, pendingChildHandoff, win32ErrorOf,
@@ -116,6 +117,7 @@ const toolhelpSnapshots = new Map<number, ToolhelpSnapshot>();
 
 export function resetProcessApiState(): void {
     currentPriorityClass = NORMAL_PRIORITY_CLASS;
+    System.getInstance().scheduler?.setProcessPriorityClass(NORMAL_PRIORITY_CLASS);
     threadExecutionState = 0x80000000;
     toolhelpSnapshots.clear();
     virtualProcessMemoryByPid.clear();
@@ -131,6 +133,7 @@ export function captureProcessApiState(): { priorityClass: number; executionStat
 
 export function restoreProcessApiState(state: { priorityClass: number; executionState: number }): void {
     currentPriorityClass = state.priorityClass;
+    System.getInstance().scheduler.setProcessPriorityClass(currentPriorityClass);
     threadExecutionState = state.executionState;
 }
 
@@ -1347,7 +1350,7 @@ export const exports: Record<string, ThunkImplementation> = {
             dwStackSize,
             dwCreationFlags,
             lpThreadId,
-            mem
+            mem, true
         );
 
         if (handle === 0) {
@@ -1447,6 +1450,9 @@ export const exports: Record<string, ThunkImplementation> = {
     'ExitThread': (ctx, mem, args) => {
         const exitCode = args[0] >>> 0;
         Logger.log(LogCategory.KERNEL32, `ExitThread(code=0x${exitCode.toString(16)})`);
+        // A thread owed DLL_THREAD_DETACH ends in its exit stub, which delivers it first.
+        const detach = System.getInstance().scheduler.exitThreadThroughStub(ctx.esp >>> 0, exitCode, 4, mem);
+        if (detach) return detach;
         System.getInstance().scheduler.exitThread(exitCode);
         return { value: 0, terminated: true };
     },
@@ -1713,6 +1719,7 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         currentPriorityClass = priorityClass;
+        System.getInstance().scheduler.setProcessPriorityClass(priorityClass);
         Logger.verbose(LogCategory.KERNEL32, `SetPriorityClass(hProcess=CURRENT_PROCESS, class=0x${priorityClass.toString(16)})`);
         return { value: 1, stackCleanup: 8 };
     },
@@ -1956,8 +1963,13 @@ export const exports: Record<string, ThunkImplementation> = {
             } else {
                 const virtual = getVirtualProcessManager().duplicateHandle(hSourceHandle >>> 0);
                 target = virtual ?? (sourceObject.kind === 'event'
-                    ? System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle)!
+                    ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
                     : resourceProvider.registerKernelObject(sourceObject));
+                if (!target) {
+                    if (closeSource) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
+                    System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
+                    return { value: 0, stackCleanup: 28 };
+                }
                 resourceProvider.setHandleAttributes(target, attributes);
             }
             if (lpTargetHandle) Mem.writeUint32(lpTargetHandle, target);
@@ -1975,13 +1987,11 @@ export const exports: Record<string, ThunkImplementation> = {
             const sched = System.getInstance().scheduler;
             const currentThread = sched.getCurrentThread();
             if (currentThread) {
-                const resourceProvider = System.getInstance().resourceProvider;
-                const threadResource = resourceProvider.getResource(currentThread.handle >>> 0);
-                if (threadResource?.type === 'kernel_object') {
-                    targetHandle = resourceProvider.registerKernelObject(threadResource.resource) >>> 0;
-                } else {
-                    targetHandle = currentThread.handle >>> 0;
-                }
+                // The pseudo handle names the running thread itself, never whatever object now
+                // holds the value of its (possibly closed and reused) creation handle.
+                targetHandle = System.getInstance().resourceProvider.registerKernelObject(
+                    currentThread.kernelObject ?? { kind: 'thread', threadId: currentThread.id },
+                ) >>> 0;
             } else {
                 targetHandle = CURRENT_THREAD;
             }
@@ -1997,13 +2007,19 @@ export const exports: Record<string, ThunkImplementation> = {
                 if (resource?.type === 'kernel_object') {
                     // Event aliases must share signal consumption and all wait lists.
                     targetHandle = resource.resource?.kind === "event"
-                        ? System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle)!
+                        ? (System.getInstance().scheduler.syncObjects.duplicateEvent(hSourceHandle) ?? 0)
                         : resourceProvider.registerKernelObject(resource.resource) >>> 0;
                 } else {
                     // Fallback for non-virtual handles: preserve legacy behavior.
                     targetHandle = hSourceHandle;
                 }
             }
+        }
+
+        if (!targetHandle && hSourceHandle) {
+            if (dwOptions & DUPLICATE_CLOSE_SOURCE) fileIo.CloseHandle!(ctx, mem, [hSourceHandle]);
+            System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
+            return { value: 0, stackCleanup: 28 };
         }
 
         // A handle this call created carries the caller's bInheritHandle — the usual way a
@@ -2081,7 +2097,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const required = 24; // sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) on x86
 
         if (!returnLengthPtr) {
-            System.getInstance().process!.lastError = 87; // ERROR_INVALID_PARAMETER
+            System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
             return 0;
         }
 
@@ -2092,7 +2108,7 @@ export const exports: Record<string, ThunkImplementation> = {
         Mem.writeUint32(returnLengthPtr, required);
 
         if (!bufferPtr || length < required) {
-            System.getInstance().process!.lastError = 122; // ERROR_INSUFFICIENT_BUFFER
+            System.getInstance().scheduler.setLastError(122); // ERROR_INSUFFICIENT_BUFFER
             return 0;
         }
 
@@ -2408,6 +2424,10 @@ export const exports: Record<string, ThunkImplementation> = {
 
         const resourceProvider = SystemResourceProvider.getInstance();
         const handle = resourceProvider.registerKernelObject({ kind: 'toolhelp_snapshot' });
+        if (!handle) {
+            System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
+            return 0xFFFFFFFF;
+        }
         toolhelpSnapshots.set(handle, snap);
 
         Logger.log(LogCategory.KERNEL32,
@@ -2659,7 +2679,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const sched = System.getInstance().scheduler;
         const currentTid = sched.getCurrentThreadId();
         if (sched.hasOtherRunnableThreads(currentTid)) {
-            sched.requestSwitch();
+            sched.requestSwitchAny();
             return 1; // TRUE — another thread was available
         }
         return 0; // FALSE — no other runnable threads
@@ -2712,7 +2732,7 @@ export const exports: Record<string, ThunkImplementation> = {
             dwStackSize,
             dwCreationFlags,
             lpThreadId,
-            mem
+            mem, true
         );
 
         if (handle === 0) {

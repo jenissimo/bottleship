@@ -1,13 +1,18 @@
 import { test, expect } from 'bun:test';
 import { createJitPublicationCapture } from '../../src/worker/harness/jit-publications';
 import { joinJitProfile, sha256 } from '../bench-v86/join-jit-profile.mjs';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-test('real finalize hook records actual published, mutated bytes and failed instantiations', async () => {
-    const source = readFileSync('vendor/v86/src/cpu.js', 'utf8');
+const CPU_JS = fileURLToPath(new URL('../../vendor/v86/src/cpu.js', import.meta.url));
+
+test.skipIf(process.env.BS_RUN_LEGACY_TESTS === '0' || !existsSync(CPU_JS))('real finalize hook (legacy v86 checkout) records actual published, mutated bytes and failed instantiations', async () => {
+    const source = readFileSync(CPU_JS, 'utf8');
     const begin = source.indexOf('CPU.prototype.codegen_finalize = function');
     const end = source.indexOf('CPU.prototype.log_uncompiled_code', begin);
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(begin);
     const capture = createJitPublicationCapture();
     const pending: Array<{ resolve: (value: any) => void; reject: (error: any) => void }> = [];
     const CPU = function () {} as any;

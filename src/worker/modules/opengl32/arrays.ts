@@ -1,5 +1,6 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext } from "./context";
+import { immediateMaterialIndex } from "./lighting";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
@@ -79,13 +80,13 @@ function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, co
     if (direct >= 0) {
         if (direct === 0) return;
         const base = arenaReserve(ctx, direct);
-        const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, true);
+        const space = gatherVertices(ctx, idx, direct, ctx.vertArena.data, base, ctx.renderMode !== 0x1c02 /* GL_SELECT */);
         emitArenaDraw(ctx, mode, base, direct, space === VertexSpace.CLIP);
         return;
     }
 
     const scratch = ensureGatherScratch(count);
-    const space = gatherVertices(ctx, idx, count, scratch, 0, true);
+    const space = gatherVertices(ctx, idx, count, scratch, 0, ctx.renderMode !== 0x1c02 /* GL_SELECT */);
     emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
 }
 
@@ -164,6 +165,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const base = immediateReserveVertex(ctx);
         // The immediate buffer is transformed at glEnd, so object space is mandatory here.
         gatherVertices(ctx, idx, 1, ctx.immediateFlatBuf, base, false);
+        ctx.immediateFlatBuf[base+15] = immediateMaterialIndex(ctx);
         return 0;
     };
 

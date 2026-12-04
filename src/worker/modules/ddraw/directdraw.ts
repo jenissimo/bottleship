@@ -10,6 +10,7 @@ import { memoryWatch } from "../../core/memory/memory-watch";
 import {
     EMU_DDRAW_DEFAULT_CAPS,
     DDCAPS2_CANRENDERWINDOWED,
+    DDCAPS_OVERLAY,
     MEM_SURFACE_BASE,
     MEM_SURFACE_SIZE,
 } from "../../core/cpu/emulator-config";
@@ -49,6 +50,11 @@ import {
     DDSCAPS_MIPMAP,
     DDSCAPS_3DDEVICE,
     DDSCAPS_VIDEOMEMORY,
+    DDSCAPS_OVERLAY,
+    DDPF_FOURCC,
+    DDERR_NOOVERLAYHW,
+    DDERR_INVALIDPIXELFORMAT,
+    isSupportedFourCC,
     DDSURFACEDESC_SIZE,
     DDSURFACEDESC2_SIZE,
     E_FAIL,
@@ -93,7 +99,7 @@ import { bytesToGuid, surfaceAt } from "./helpers";
 import { resolveDDrawTearOff } from "./com-tearoff";
 import { isValidAddress, isSafeSurfaceAddress, overlapsThunkCode } from "../../core/memory/address-guard";
 import { computePitch, normalizeSurfaceDesc, readSurfaceDesc, readSurfaceDescV1, writeDisplayModeDesc, writeDisplayModeDescV1, writeSurfaceDesc, writeSurfaceDescV1 } from "./structs";
-import { rasterStatusAt } from "./raster-status";
+import { nextVerticalBlankEdgeMs, rasterStatusAt } from "./raster-status";
 import { DirectDrawSurfaceObject, DirectDrawSurfaceState, DirectDrawPaletteObject } from "./com-objects";
 import { createGPUTexture, convertRGBAToSurface } from "./gpu-texture-utils";
 import { gpuDeviceUsable } from "../../core/gpu/gpu-device-lifecycle";
@@ -346,6 +352,30 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                 `(DDERR_NOCOLORKEYHW); no DirectDraw hardware supports one`);
             view.setUint32(lplpSurf, 0, true);
             return DDERR_NOCOLORKEYHW;
+        }
+
+        // An overlay is a hardware plane: without DDCAPS_OVERLAY the create fails and the
+        // caller (a movie player, typically) falls back to blitting RGB itself. Handing it
+        // a surface whose UpdateOverlay shows nothing plays the movie into the dark.
+        if ((rawDesc.caps & DDSCAPS_OVERLAY) !== 0
+            && (EmulatorConfig.getInstance().ddrawCaps.dwCaps & DDCAPS_OVERLAY) === 0) {
+            Logger.log(LogCategory.DDRAW,
+                `CreateSurface: refused — DDSCAPS_OVERLAY without overlay hardware (DDERR_NOOVERLAYHW)`);
+            view.setUint32(lplpSurf, 0, true);
+            return DDERR_NOOVERLAYHW;
+        }
+
+        // A FourCC surface is creatable only in a format GetFourCCCodes reports. The flag
+        // decides that this IS a FourCC request; a zero code is then as unlisted as any other.
+        const declaresFourCC = (rawDesc.flags & DDSD_PIXELFORMAT) !== 0
+            && ((rawDesc.pixelFormat?.flags ?? 0) & DDPF_FOURCC) !== 0;
+        const requestedFourCC = (rawDesc.pixelFormat?.fourCC ?? 0) >>> 0;
+        if (declaresFourCC && !isSupportedFourCC(requestedFourCC)) {
+            Logger.log(LogCategory.DDRAW,
+                `CreateSurface: refused — unsupported FourCC 0x${requestedFourCC.toString(16)} ` +
+                `(DDERR_INVALIDPIXELFORMAT)`);
+            view.setUint32(lplpSurf, 0, true);
+            return DDERR_INVALIDPIXELFORMAT;
         }
 
         if (lpDesc && (rawDesc.flags & DDSD_PIXELFORMAT) !== 0) {
@@ -900,6 +930,7 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                     // reference, and a shared list would detach the root's members with this one.
                     attachedSurfaceAddrs: undefined,
                     zOwnerSurfaces: undefined,
+                    mipSublevels: undefined,
                     mode: surfaceState.mode,
                     version: 0,
                     // Do not mark gpuDirty until guest writes — pre-Load bind must not upload zeros.
@@ -1371,11 +1402,24 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
         return sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_SETDISPLAYMODE_V1, "IDirectDraw_SetDisplayMode", DD_OK);
     };
 
-    // v1/v2/v4: WaitForVerticalBlank returns DD_OK synchronously.
-    // Only v7 is async (games that explicitly request v7 are newer and expect real VSync).
-    // Making older versions async breaks hover/tooltip handling: during the async spin-loop
-    // wait, no x86 code runs → hover detection logic doesn't execute.
-    exports["IDirectDraw_WaitForVerticalBlank"] = () => DD_OK;
+    exports["IDirectDraw_WaitForVerticalBlank"] = (_ctx, _mem, args) => {
+        const flags = args[1];
+        if ((globalThis as { __ddrawLegacyVBlank?: boolean }).__ddrawLegacyVBlank !== true ||
+            (flags !== DDWAITVB_BLOCKBEGIN && flags !== DDWAITVB_BLOCKEND)) {
+            return DD_OK;
+        }
+        const deadline = nextVerticalBlankEdgeMs(
+            performance.now(), context.display.refresh, flags === DDWAITVB_BLOCKEND,
+        );
+        return new Promise<number>(resolve => {
+            const wait = () => {
+                const remaining = deadline - performance.now();
+                if (remaining <= 0) resolve(DD_OK);
+                else setTimeout(wait, Math.ceil(remaining));
+            };
+            wait();
+        });
+    };
 
     // IDirectDraw4 methods (DX6)
     exports["IDirectDraw4_QueryInterface"] = (ctx, mem, args) => commonQueryInterface(args[0], args[1], args[2], mem);
@@ -1946,6 +1990,9 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             const state = obj.getState();
             const address = context.resourceProvider.getAddressForHandle(obj.handle);
             if (!address) continue;
+            // Only root surfaces are enumerated; the implicit members of a flip or mip
+            // chain are reached through GetAttachedSurface.
+            if (state.implicitChainMember) continue;
 
             // DOESEXIST flag: only enumerate existing surfaces
             if (!(dwFlags & DDENUMSURFACES_DOESEXIST)) continue;
@@ -2013,9 +2060,10 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
                 if (useV1Desc) writeSurfaceDescV1(mem, descAddr, surfDesc);
                 else writeSurfaceDesc(mem, descAddr, surfDesc);
 
-                // NOTE: Not calling AddRef here — many games don't
-                // Release the surface in their EnumSurfaces callback, so AddRef would leak refs.
-                // The surface stays alive as long as the DirectDraw object owns it.
+                // The callback owns a reference to every surface it is handed and is the one
+                // to Release it; a guest that keeps the pointer and releases it later would
+                // otherwise free a surface it never held.
+                context.resourceProvider.getComObjectByAddress(surfAddr)?.addRef(surfAddr);
 
                 Logger.log(LogCategory.SYSTEM,
                     `IDirectDraw7_EnumSurfaces: callback #${index} surface=0x${surfAddr.toString(16)} ` +

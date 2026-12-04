@@ -6,24 +6,62 @@ import { frameProfiler } from "../../core/frame-profiler";
 import { statsOverlay } from "../../core/stats-overlay";
 import { captureGLFrameIfArmed } from "./frame-capture";
 import { guestDrawableSize } from "./drawable";
+import { beginGLWorkPresent, finishGLWorkPresent, failGLWorkPresent } from "./work-digest";
+import { PresentPipeline } from "../../render/split/present-pipeline";
 
 export class OpenGLPresenter implements RenderActive {
     readonly suppressGdiOverlay = true;
     private ctx: OpenGLContext;
     private prevPresentTime = 0;
+    private readonly pipeline = new PresentPipeline();
 
     constructor(ctx: OpenGLContext) {
         this.ctx = ctx;
     }
 
-    present(): void {
+    /** Submit earlier GL commands before a synchronous guest read, without a swap. */
+    flushForReadback(): void {
+        const ctx = this.ctx;
+        const executor = ctx.executor;
+        if (!executor || ctx.commands.count === 0) return;
+        const size = guestDrawableSize(ctx.drawableDC);
+        executor.setDrawableSize(size.width, size.height);
+        const submitted = executor.executeFrame({
+            commands: ctx.commands,
+            vertArena: ctx.vertArena.data,
+            usedVertices: ctx.vertArena.used,
+            textures: ctx.textures,
+        }, undefined, false);
+        if (submitted instanceof Promise) {
+            void submitted.catch((error) => Logger.warn(LogCategory.SYSTEM, `OpenGL readback flush: ${String(error)}`));
+        }
+        if (submitted) {
+            ctx.commands.reset();
+            ctx.vertArena.reset();
+        }
+    }
+
+    present(): void | Promise<void> {
+        const previous = this.pipeline.previous();
+        return previous ? previous.then(() => this.presentNow()) : this.presentNow();
+    }
+
+    /** Resolves once every submitted frame reached the screen (or failed). */
+    presentsSettled(): Promise<void> {
+        return this.pipeline.previous() ?? Promise.resolve();
+    }
+
+    private presentNow(): void {
         const ctx = this.ctx;
         ctx.frameSnapshot.presents++;
         ctx.frameId++;
 
         // Claim screen ownership on every present. Fast-path wglMakeCurrent may bypass the
         // JS handler, so present() is the reliable point to mark the GL renderer active.
-        System.getInstance().services.render.setActive(this);
+        const render = System.getInstance().services.render;
+        render.setActive(this);
+        const work = beginGLWorkPresent(ctx, render.getPresentSerial?.() ?? null);
+        let pending: Promise<boolean> | undefined;
 
         if (!ctx.executor) {
             Logger.warn(LogCategory.SYSTEM,
@@ -35,7 +73,7 @@ export class OpenGLPresenter implements RenderActive {
                 `OpenGL present: cmds=${ctx.commands.count} texs=${ctx.textures.size} frame=${ctx.frameId}`);
         }
 
-        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0)) {
+        if (ctx.executor && (ctx.commands.count > 0 || ctx.textures.size > 0 || ctx.executor.hasPendingPresentation())) {
             // The module owns the DC→window mapping, so the drawable is resolved here and
             // handed to the executor; the executor may not read user32, and must not fall
             // back to the canvas (a different space) once a context is current.
@@ -43,11 +81,20 @@ export class OpenGLPresenter implements RenderActive {
             ctx.executor.setDrawableSize(d.width, d.height);
             const [dw, dh] = ctx.executor.getDrawableSize();
             captureGLFrameIfArmed(ctx, dw, dh);
-            ctx.executor.executeFrame({
-                commands: ctx.commands,
-                vertArena: ctx.vertArena.data,
-                textures: ctx.textures,
-            });
+            if (work) work.executorCalled = true;
+            try {
+                const submitted = ctx.executor.executeFrame({
+                    commands: ctx.commands,
+                    vertArena: ctx.vertArena.data,
+                    usedVertices: ctx.vertArena.used,
+                    textures: ctx.textures,
+                }, work);
+                if (submitted instanceof Promise) pending = submitted;
+                else if (work) work.returned = true;
+            } catch (e) {
+                failGLWorkPresent(work, e);
+                throw e;
+            }
         }
 
         // Commands and the vertex arena they point into are frame-scoped: reuse the
@@ -55,9 +102,11 @@ export class OpenGLPresenter implements RenderActive {
         ctx.commands.reset();
         ctx.vertArena.reset();
 
-        // Notify render service
-        const system = System.getInstance();
-        system.services.render.notifyPresent("opengl");
+        if (pending) render.notifyGuestPresent();
+        else {
+            render.notifyPresent("opengl");
+            finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
+        }
 
         // Frame profiler & stats overlay
         frameProfiler.markFrame("opengl");
@@ -72,6 +121,15 @@ export class OpenGLPresenter implements RenderActive {
         ctx.frameSnapshot.clearCalls = 0;
         ctx.frameSnapshot.texUploads = 0;
         ctx.frameSnapshot.vertexCount = 0;
+
+        if (pending) this.pipeline.track(pending.then(submitted => {
+            if (work) work.returned = submitted;
+            if (submitted && render.getActive() === this) render.notifyCanvasPresent("opengl");
+            finishGLWorkPresent(work, render.getPresentSerial?.() ?? null);
+        }, error => {
+            failGLWorkPresent(work, error);
+            Logger.error(LogCategory.SYSTEM, `OpenGL remote present: ${String(error)}`);
+        }));
     }
 
     /** Re-blit the last GL frame to the canvas (see executor.repaintLastFrame). */

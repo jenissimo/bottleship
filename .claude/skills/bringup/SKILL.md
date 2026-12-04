@@ -102,6 +102,14 @@ CLI invocation reconnects without it.
 - A Win32 FRONT-END presents nothing — its dialogs run before the render device does. Gate on
   `waitForControl("New Game")`, never `tickFrames`, or you wait on presents that never come and
   it reads exactly like a hang.
+  `report().awaitingInput` names that case after the fact: non-null means a UI thread is
+  blocked on its message queue in front of a window with enabled controls (listed) - a
+  launcher or setup dialog waiting for a click, not a stall at the last present serial.
+- A guest that EXITS CLEANLY while a wait is parked (tickFrames, stepFrames, sleep, waitUntil,
+  waitForControl, waitForEvent) ends that wait with `{guestExited:{exitCode, presentSerial,
+  lastOutput, lastOutputLine, report}}` instead of an error, and `run()` carries it as
+  `guestExited` - assert on `exitCode`. Input and expect* verbs after the exit still fail with
+  EXITED; a crash is still CRASHED. `exitOutcome()` reads the same record at any time.
 - DEAD control (the click does nothing) → `hitTest(x,y)` before anything else. It prints the
   window a mouse message is ADDRESSED to next to the control the container hit-test finds, and
   `agrees:false` is a routing bug the pixels cannot show: every control we drive ourselves keeps
@@ -139,6 +147,45 @@ CLI invocation reconnects without it.
   overwrites init-time evidence in ~20s and it is gone before a late crash fires. Quiet the
   firehose category first — `logLevel("DDRAW","WARN")` (`logLevel()` resets) — rather than
   just enlarging the ring, which only postpones losing the same lines.
+- "WHICH GUEST CODE burns the CPU?" — two instruments, and they answer different questions:
+  - `eipProfile()` — cheap, covers every page, nothing armed. A sample is taken BETWEEN v86
+    slices, and a slice ends after a fixed instruction budget, so samples are
+    INSTRUCTION-weighted per activation, not wall time. Default `attribution:'exitSite'`
+    names the exit instruction of the JIT activation that spent the budget; it recompiles
+    (JIT cache clear, `warmupMs` warm-up, clear again on exit), so never take timings from
+    that window. `attribution:'nextEip'` (and the `nextEipTop` column) is the raw
+    `instruction_pointer`, which at a budget exit already holds the block entered NEXT — a
+    short leaf called from long code gets that code's share (a measured ~2% leaf read as
+    19-31%). Never rank functions from `nextEip`.
+  - `guestBlocks()` — EXACT `exec x instructions` per block from the trace2 census, the
+    number to quote. It arms at most 64 tier-2 pages (name others with `pages`/`ranges`) and
+    slows the guest while armed. When `eipProfile` and `guestBlocks` disagree on a hot block,
+    trust the counts.
+- Errors the user SEES in the browser console are not in the worker log stream.
+  `bun tools/harness.ts console <sec> [--all]` captures the page's and the emulator worker's
+  console (errors/warnings/uncaught exceptions) over a window, deduplicated by template with
+  the emitting frame. For errors tied to an action, start it in the background, then act.
+- "HOW MUCH Wasm does the hot guest code turn into?" — EXECUTED density, Wasm ops per
+  retired guest instruction, = sum(exec x ops_block) / sum(exec x instructions_block). A static
+  density over a module averages in every cold slow arm; this weights each block by its trace2
+  count. The census window dirties and recompiles the armed pages, so arming the journal right
+  before it captures their modules:
+  ```bash
+  bun tools/harness.ts jitPublications arm '{"blockMap":true}'
+  bun tools/harness.ts guestBlocks '{"ms":5000,"top":100000}' > gb.json   # every row, not the top 15
+  sleep 5   # disarming recompiles the pages WITHOUT the trace2 counter; let those publish
+  bun tools/harness.ts jitPublications seal
+  bun tools/harness.ts jitPublications export > pub.json
+  bun tools/harness.ts jitPublications clear
+  bun tools/bench-v86/jit-exec-density.mjs pub.json gb.json [--ranges ranges.json] [--json]
+  ```
+  Read `coverage` first: `matchedPct` is the share of counted instructions the map could price.
+  `unmapped` = blocks whose module was compiled before the arm (arm earlier); `tracedOnlyIns` =
+  matched only to copies compiled under the counter, whose ops include the instrument (wait
+  longer before `seal`). `executedDensityRange` spans a block's recompiled copies — a wide range
+  means the code changed during the window. Dispatcher/epilogue ops belong to no block and are
+  left out (`unattributedOps` per JIT module). Per function: `--ranges` with
+  `[{name, from, to}]` physical addresses. Groups: per guest module, per JIT module, per range.
 - A guest blocked on a **MessageBox** looks exactly like a freeze: the host draws it as DOM,
   so no canvas capture shows it and the one string naming the problem is invisible.
   `report().pendingModals` lists them (text, caption, how long it has waited);

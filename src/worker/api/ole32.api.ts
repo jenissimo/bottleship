@@ -23,6 +23,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoInitializeEx", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoUninitialize", 0),
         makeFunc("CoCreateInstance", 5),
+        makeFunc("CoCreateInstanceEx", 6, { onUnimplemented: "hresult" }),
         makeFunc("CoCreateGuid", 1),
         makeFunc("StringFromGUID2", 3),
         makeFunc("CLSIDFromString", 2),
@@ -64,7 +65,8 @@ export const ole32Module: ModuleDescriptor = {
         // Stream persistence
         makeFunc("OleSaveToStream", 2),
         makeFunc("OleLoadFromStream", 3),
-        makeFunc("CreateStreamOnHGlobal", 3, { onUnimplemented: "hresult" }),
+        makeFunc("CreateStreamOnHGlobal", 3),
+        makeFunc("GetHGlobalFromStream", 2),
 
         // Auto-generated from reference signatures
         makeFunc("CoAddRefServerProcess", 0),

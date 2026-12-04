@@ -3,13 +3,13 @@ import { createPublicLanServer as createLanServer } from "../../packages/lan/tes
 import {RootNetworkNamespace,ChildProcessNetworkNamespace,type NetworkNamespaceBoot} from "../../src/worker/core/network-namespace";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import type {TcpHostLease} from "../../src/worker/net/tcp-host-lease-rpc";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
 const allowedNodes=[[2,1,127,0,0,1]];
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,label:string) {
-    const end=Date.now()+5000;
-    while(!check()){if(Date.now()>end)throw Error("Namespace race deadline: "+label);await pause(2);}
-}
+const until = waitOn(lanTraffic);
 function providerLease() {
     let live=true,releases=0,releaseCalls=0,end!:(v:{code:number;message:string})=>void;
     const closed=new Promise<{code:number;message:string}>(resolve=>{end=resolve;});
@@ -53,9 +53,9 @@ async function setup(service=false) {
     let root:RootNetworkNamespace;
     if(service){
         const previous=globalThis.Worker;
-        try{globalThis.Worker=ServiceWorker as unknown as typeof Worker;root=new RootNetworkNamespace(network,16,94001);}
+        try{globalThis.Worker=ServiceWorker as unknown as typeof Worker;root=new RootNetworkNamespace(network,16,94001,relayAgent);}
         finally{globalThis.Worker=previous;}
-    }else root=new RootNetworkNamespace(network,16,94001);
+    }else root=new RootNetworkNamespace(network,16,94001,relayAgent);
     await root.configure({serverUrl:"http://127.0.0.1:"+port,room:"tcp-race"});
     const probe=root as unknown as Probe;
     return {server,network,root,probe,async close(){

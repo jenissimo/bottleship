@@ -231,6 +231,13 @@ const WASM_WRITE_HANDLERS = new Set<number>([
     HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY,
 ]);
 
+/** Handlers that answer from a page CACHE of TEB state (LastError, the current thread's FLS
+ *  values). The trap-free guest stubs (kernel32/teb-stubs.ts) update the TEB without telling
+ *  the page, so while they are bound a call that still reaches the trap is answered by JS,
+ *  which reads the TEB. The writers (SetLastError, Tls*) write the TEB and stay routed. */
+// @transient(constant handler-id set, never mutated)
+const TEB_STUB_CACHE_HANDLERS = new Set<number>([HANDLER_GET_LAST_ERROR, HANDLER_FLS_GET_VALUE]);
+
 const HANDLER_MAP: Record<string, number> = {
     'kernel32.gettickcount': HANDLER_GET_TICK_COUNT,
     'kernel32.gettickcount64': HANDLER_GET_TICK_COUNT64,
@@ -487,6 +494,7 @@ export interface HypercallState {
     suspendSlots: number[][];
     suspendTable: Uint8Array;
     wasmStringWritersOff: boolean;
+    tebStubsBound?: boolean;
 }
 
 export class HypercallDataManager {
@@ -572,12 +580,17 @@ export class HypercallDataManager {
     // or a WASM-buffer change would silently re-enable them mid-run and the write trap
     // would report a clean range it never actually covered.
     private wasmStringWritersOff = false;
+    /** TEB stubs require GetLastError to bypass its cache; FLS always bypasses the cache. */
+    private tebStubsBound = false;
     /** thread handle -> slot index in the shared suspend table (packed from the front). */
     private readonly threadSuspendSlots = new Map<number, number>();
 
-    initialize(cpu: any, hpBase: number): void {
+    private backendSupportsHandler?: (id: number) => boolean;
+
+    initialize(cpu: any, hpBase: number, supportsHandler?: (id: number) => boolean): void {
         this.cpu = cpu;
         this.hpBase = hpBase;
+        this.backendSupportsHandler = supportsHandler;
         if (hpBase === 0) return;
 
         this.refreshViews();
@@ -679,6 +692,7 @@ export class HypercallDataManager {
             suspendSlots: [...this.threadSuspendSlots],
             suspendTable: page(OFF_HC_THREAD_SUSPEND, HC_THREAD_SUSPEND_SLOTS * 8),
             wasmStringWritersOff: this.wasmStringWritersOff,
+            tebStubsBound: this.tebStubsBound,
         };
     }
 
@@ -697,6 +711,7 @@ export class HypercallDataManager {
         this.flsCurrentTid = state.flsCurrentTid;
         this.captureHwndShadow = state.captureHwnd;
         this.wasmStringWritersOff = state.wasmStringWritersOff;
+        this.tebStubsBound = state.tebStubsBound ?? false;
         this.threadSuspendSlots.clear();
         for (const [h, slot] of state.suspendSlots) this.threadSuspendSlots.set(h, slot);
         new Uint8Array(view.buffer, this.hpBase + OFF_HC_THREAD_SUSPEND, HC_THREAD_SUSPEND_SLOTS * 8).set(state.suspendTable);
@@ -720,8 +735,8 @@ export class HypercallDataManager {
 
         // Dispatch table entries
         for (const [functionId, handlerId] of this.registeredEntries) {
-            const suppressed = this.wasmStringWritersOff && WASM_WRITE_HANDLERS.has(handlerId);
-            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), suppressed ? 0 : handlerId);
+            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
+                this.isSuppressed(handlerId) ? 0 : handlerId);
         }
 
         // Slab control-block pointer (the slab control fields themselves live in guest RAM,
@@ -1165,11 +1180,11 @@ export class HypercallDataManager {
 
         const key = `${dllName.toLowerCase()}.${functionName.toLowerCase()}`;
         const handlerId = HANDLER_MAP[key];
-        if (!handlerId) return;
+        if (!handlerId || this.backendSupportsHandler?.(handlerId) === false) return;
         // A v86 built before these kernels has no handler behind the id, and an unhandled
         // dispatch answers with an untouched EAX rather than declining. Registering only
         // when the engine reports the ABI keeps such a build on its JS fallbacks.
-        if (BULK_MEMORY_HANDLERS.has(handlerId) && this.bulkMemoryAbi() !== BULK_MEMORY_ABI) return;
+        if (!this.backendSupportsHandler && BULK_MEMORY_HANDLERS.has(handlerId) && this.bulkMemoryAbi() !== BULK_MEMORY_ABI) return;
 
         this.refreshViews();
         if (!this.view) return;
@@ -1177,8 +1192,7 @@ export class HypercallDataManager {
         // Write handler_id into dispatch_table[functionId]
         const offset = this.hpBase + this.dispatchEntryOffset(functionId);
         // Use setUint8 since dispatch table entries are single bytes
-        const suppressed = this.wasmStringWritersOff && WASM_WRITE_HANDLERS.has(handlerId);
-        this.view.setUint8(offset, suppressed ? 0 : handlerId);
+        this.view.setUint8(offset, this.isSuppressed(handlerId) ? 0 : handlerId);
         this.registeredEntries.set(functionId, handlerId);
 
         Logger.verbose(LogCategory.SYSTEM,
@@ -1205,6 +1219,7 @@ export class HypercallDataManager {
                 `[HYPERCALL] registerRawHandler: handlerId ${handlerId} not a u8`);
             return;
         }
+        if (this.backendSupportsHandler?.(handlerId) === false) return;
         this.registeredEntries.set(functionId, handlerId);
         this.refreshViews();
         if (this.view) {
@@ -1241,6 +1256,30 @@ export class HypercallDataManager {
             `[HYPERCALL] WASM string/mem WRITERS ${on ? "enabled" : "DISABLED (JS fallback)"} ` +
             `for ${affected.length} functionIds`);
         return { enabled: on, affected };
+    }
+
+    private isSuppressed(handlerId: number): boolean {
+        // FLS values and block presence are authoritative in guest RTL_FLS_DATA.
+        // The old cache reader neither clears LastError nor detects a thread without a block.
+        return handlerId === HANDLER_FLS_GET_VALUE
+            || (this.wasmStringWritersOff && WASM_WRITE_HANDLERS.has(handlerId))
+            || (this.tebStubsBound && TEB_STUB_CACHE_HANDLERS.has(handlerId));
+    }
+
+    /** The TEB guest stubs were bound (pe-loader): route the page-cache readers to JS. */
+    setTebStubsBound(bound: boolean): void {
+        this.tebStubsBound = bound;
+        this.refreshViews();
+        if (!this.view || this.hpBase === 0) return;
+        for (const [functionId, handlerId] of this.registeredEntries) {
+            if (!TEB_STUB_CACHE_HANDLERS.has(handlerId)) continue;
+            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
+                this.isSuppressed(handlerId) ? 0 : handlerId);
+        }
+    }
+
+    areTebStubsBound(): boolean {
+        return this.tebStubsBound;
     }
 
     /** True while the write-capable string/mem handlers are forced to JS. */
@@ -1285,7 +1324,13 @@ export class HypercallDataManager {
         // (observed: vtActive=false). Then GetTickCount/QPC/timeGetTime — and now RDTSC, which reads
         // the SAME HYPERCALL_PAGE base — all fell back to raw performance.now(). enableVirtualTime()
         // is idempotent (guards on virtualTimeActive), so calling it unconditionally up-front is safe.
-        TimeService.getInstance().enableVirtualTime();
+        const machine = this.cpu?.machine;
+        if (machine?.wallClock) {
+            TimeService.getInstance().useWallTime();
+            machine.refreshWallTimers = () => this.refreshTimeAfterThunk(this.cpu);
+        } else {
+            TimeService.getInstance().enableVirtualTime();
+        }
 
         this.refreshViews();
         if (!this.view) {
@@ -1348,6 +1393,7 @@ export class HypercallDataManager {
         this.registeredEntries.clear();
         this.enabled = false;
         this.enablePending = false;
+        this.tebStubsBound = false;
         this.clearFlsSlots();
     }
 

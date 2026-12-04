@@ -21,6 +21,9 @@
  * Options:
  *   --name <str>          Display name        (default: volume label of disc 1)
  *   --exe  <str>          Entrypoint exe relative to rom/ (default: auto-detect)
+ *   --disc-exe <path>    Copy an original executable from the disc to the explicit --exe path
+ *                        when an installer stores the rest of the game payload separately
+ *   --codepage/--lcid    Guest code page / locale ID (decimal, as in make-wgb)
  *   --args <str>          Command-line args
  *   --width/--height/--bpp/--ram/--os    same as make-wgb (def 640x480x16, 64MB, win98)
  *   --game-id <scheme:id> Stable save key (default: app:<slug(name)>)
@@ -336,6 +339,7 @@ function parseArgs(argv: string[]) {
     const flagsWithValue = new Set([
         "--name", "--exe", "--args", "--width", "--height", "--bpp", "--ram", "--os",
         "--game-id", "--reg-hive", "--reg-path", "--reg-install", "--cd-path", "--cd-label",
+        "--disc-exe", "--codepage", "--lcid",
     ]);
     const positionals: string[] = [];
     for (let i = 0; i < args.length; i++) {
@@ -519,9 +523,34 @@ const entries: PackEntry[] = installed
     }));
 
 // --- manifest synthesis ---
+const explicitExe = get("--exe")?.replace(/\\/g, "/");
+const discExe = get("--disc-exe")?.replace(/\\/g, "/");
+if (discExe) {
+    if (!installed || !explicitExe || !/\.exe$/i.test(explicitExe) ||
+        explicitExe.split("/").some((part) => !part || part === "." || part === ".." || part.includes(":"))) {
+        throw new Error("--disc-exe requires a detected installer and an explicit relative --exe destination");
+    }
+    if (entries.some((entry) => entry.romPath.toLowerCase() === explicitExe.toLowerCase())) {
+        throw new Error(`--disc-exe would overwrite installer file "${explicitExe}"`);
+    }
+    const source = packItems.find((item) => item.romPath.toLowerCase() === discExe.toLowerCase());
+    if (!source || !/\.exe$/i.test(source.romPath)) throw new Error(`Disc executable "${discExe}" was not found`);
+    entries.push({
+        romPath: explicitExe,
+        size: source.entry.size,
+        write: (write) => source.disc.image.readExtentChunked(source.entry.lba, source.entry.size, write),
+    });
+    console.log(`  → copying original disc file ${source.romPath} to ${explicitExe}`);
+}
 const relPaths = entries.map((e) => e.romPath);
-const exeName = get("--exe") ?? detectExeFromPaths(relPaths);
-if (!exeName) { console.error("Error: no entrypoint .exe found; pass --exe <relative path>"); process.exit(1); }
+const exeName = explicitExe
+    ? relPaths.find((path) => path.toLowerCase() === explicitExe.toLowerCase())
+    : detectExeFromPaths(relPaths);
+if (!exeName) {
+    throw new Error(explicitExe
+        ? `Entrypoint "${explicitExe}" is absent from the ${installed ? installed.via + " installer payload" : "disc"}`
+        : "No entrypoint .exe found; pass --exe <relative path>");
+}
 const name = get("--name") ?? (discs[0]!.volumeName || basename(output!, ".wgb"));
 const osKey = get("--os") ?? "win98";
 const osVer = OS_PRESETS[osKey];
@@ -557,6 +586,8 @@ const manifest: Record<string, unknown> = {
         },
         memory: { ram: parseInt(get("--ram") ?? "64", 10) * 1024 * 1024 },
         ...(has("--skip-video") ? { skipVideo: true } : {}),
+        ...(get("--codepage") ? { codepage: Number(get("--codepage")) } : {}),
+        ...(get("--lcid") ? { lcid: Number(get("--lcid")) } : {}),
         ...(cdPath ? { cdPath } : {}),
         ...(cdLabel ? { cdLabel } : {}),
     },

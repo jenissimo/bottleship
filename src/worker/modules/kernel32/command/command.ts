@@ -66,7 +66,10 @@ function initCommandLine(mem: Uint8Array): void {
     ensureCommandLineAllocated();
     if (!cmdLineAddrA || !cmdLineAddrW) return;
 
-    const cmdLineA = system.executableCommandLine ?? buildGuestCommandLine(exeName, system.executableArgs);
+    // A direct launch has a full image path. Child launches with an explicit command
+    // line preserve the caller's spelling, including an argv[0] it chose itself.
+    const cmdLineA = system.executableCommandLine
+        ?? buildGuestCommandLine(system.executablePath, system.executableArgs);
     const cmdLineABytes = encodeAnsi(cmdLineA);
     const cmdLineACopy = Math.min(cmdLineABytes.length, CMD_LINE_BUF_SIZE - 1);
     mem.set(cmdLineABytes.subarray(0, cmdLineACopy), cmdLineAddrA);

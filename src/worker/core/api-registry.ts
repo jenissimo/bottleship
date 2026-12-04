@@ -1,11 +1,17 @@
 import { ModuleDescriptor, UnimplementedReturn, calculateStackCleanup } from "../api/types";
 import { setupapiModule } from "../api/setupapi.api";
+import { cfgmgr32Module } from "../api/cfgmgr32.api";
+import { mprModule } from "../api/mpr.api";
 import { hidModule } from "../api/hid.api";
 import { combaseModule } from "../api/combase.api";
 import { shcoreModule } from "../api/shcore.api";
 import { kernelbaseModule } from "../api/kernelbase.api";
 import { lgvidModule } from "../api/lgvid.api";
+import { avicap32Module } from '../api/avicap32.api';
 import { oledlgModule } from "../api/oledlg.api";
+import { dnsapiModule } from "../api/dnsapi.api";
+import { winhttpModule } from "../api/winhttp.api";
+import { mscoreeModule } from "../api/mscoree.api";
 import { msiModule } from "../api/msi.api";
 import { xinput1_3Module } from "../api/xinput1_3.api";
 import { msvcp140Module } from "../api/msvcp140.api";
@@ -88,12 +94,18 @@ export class APIRegistry {
         // Static imports for modules added after the last Vite glob scan (import.meta.glob
         // is fixed at compile time — new *.api.ts files are invisible until rebuild).
         this.registerModule(setupapiModule);
+        this.registerModule(cfgmgr32Module);
+        this.registerModule(mprModule);
         this.registerModule(hidModule);
         this.registerModule(combaseModule);
         this.registerModule(shcoreModule);
         this.registerModule(kernelbaseModule);
         this.registerModule(lgvidModule);
         this.registerModule(oledlgModule);
+        this.registerModule(avicap32Module);
+        this.registerModule(dnsapiModule);
+        this.registerModule(winhttpModule);
+        this.registerModule(mscoreeModule);
         this.registerModule(msiModule);
         this.registerModule(xinput1_3Module);
         this.registerModule(msvcp140Module);

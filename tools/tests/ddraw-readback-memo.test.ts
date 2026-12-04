@@ -165,9 +165,10 @@ describe("ddraw GPU→CPU readback memo", () => {
         markCpuSyncedFromGpu(s);
         expect(surfaceSyncManager.needsCPUSync(s).needed).toBe(false);
 
-        invalidateCpuSyncedVersion(s);
-        s.version = 1; // as if a sibling's older version were propagated in
-        s.gpuWrittenVersion = 1;
+        const sibling = renderSurface(s.surfacePtr);
+        setAuthorityGpu(sibling);
+        s.version = sibling.version;
+        invalidateCpuSyncedVersion(s, sibling);
         expect(surfaceSyncManager.needsCPUSync(s).needed).toBe(true);
     });
 

@@ -6,6 +6,7 @@ import { System } from "../../core/system";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { leaseRegistry } from "../../core/memory/lease-registry";
 import { runSurfaceTeardownHooks } from "./surface-teardown";
+import { retireDDrawBacking } from "./packet-observer";
 import {
     IID_IDirect3D,
     IID_IDirect3D2,
@@ -467,7 +468,7 @@ export function moveRestoredTextureDebt(st: DirectDrawSurfaceState, owed: boolea
 
 export type MipRef = (mip: DirectDrawSurfaceState) => number | null;
 
-export function captureSurfaceState(st: DirectDrawSurfaceState, mipRef: MipRef = () => null): Record<string, unknown> {
+function captureSurfaceFields(st: DirectDrawSurfaceState): Record<string, unknown> {
     if (st.activeLeaseId !== undefined) throw new CaptureRefusal('ddraw: a surface is locked');
     if (gpuHoldsLatest(st)) {
         throw new CaptureRefusal(`ddraw: surface 0x${st.surfacePtr.toString(16)} has pixels only on the GPU and could not be read back`);
@@ -476,29 +477,61 @@ export function captureSurfaceState(st: DirectDrawSurfaceState, mipRef: MipRef =
     const own = isBitmapTexture(st) ? BITMAP_TEXTURE_FIELDS : RENDER_SURFACE_FIELDS;
     for (const table of [SURFACE_FIELDS, own] as Record<string, FieldPolicy>[]) {
         for (const [key, policy] of Object.entries(table)) {
-            if (policy !== 'save') continue;
+            if (policy !== 'save' || key === 'mipSublevels') continue;
             const v = (st as unknown as Record<string, unknown>)[key];
             if (v === undefined) continue;
-            if (key === 'mipSublevels') {
-                out[key] = (v as DirectDrawSurfaceState[]).map(m => {
-                    const id = mipRef(m);
-                    return id === null ? captureSurfaceState(m, mipRef) : { mipRef: id };
-                });
-            }
-            else if (key === 'privateData') out[key] = [...(v as Map<string, PrivateDataEntry>)].map(([k, e]) => [k, copyValue(e)]);
+            if (key === 'privateData') out[key] = [...(v as Map<string, PrivateDataEntry>)].map(([k, e]) => [k, copyValue(e)]);
             else out[key] = copyValue(v);
         }
     }
     return out;
 }
 
-export function restoreSurfaceState(saved: Record<string, unknown>): DirectDrawSurfaceState {
-    const st: Record<string, unknown> = {};
-    for (const [key, v] of Object.entries(saved)) st[key] = copyValue(v);
-    if (Array.isArray(saved.mipSublevels)) {
-        st.mipSublevels = (saved.mipSublevels as Record<string, unknown>[]).map(m => ('mipRef' in m ? { ...m } : restoreSurfaceState(m)));
+export function captureSurfaceState(root: DirectDrawSurfaceState, mipRef: MipRef = () => null): Record<string, unknown> {
+    const out = captureSurfaceFields(root);
+    const stack: Array<{
+        surface: DirectDrawSurfaceState;
+        mips: DirectDrawSurfaceState[];
+        savedMips: Record<string, unknown>[];
+        next: number;
+    }> = [];
+    const ancestors = new Set<DirectDrawSurfaceState>();
+    const push = (surface: DirectDrawSurfaceState, saved: Record<string, unknown>) => {
+        const mips = surface.mipSublevels;
+        if (!mips || (surface.implicitChainMember && mips.includes(surface))) return;
+        const savedMips: Record<string, unknown>[] = [];
+        saved.mipSublevels = savedMips;
+        ancestors.add(surface);
+        stack.push({ surface, mips, savedMips, next: 0 });
+    };
+    push(root, out);
+    while (stack.length) {
+        const entry = stack[stack.length - 1]!;
+        if (entry.next === entry.mips.length) {
+            ancestors.delete(entry.surface);
+            stack.pop();
+            continue;
+        }
+        const mip = entry.mips[entry.next++]!;
+        if (ancestors.has(mip)) throw new CaptureRefusal('ddraw: mipmap list contains a cycle');
+        const id = mipRef(mip);
+        if (id !== null) {
+            entry.savedMips.push({ mipRef: id });
+        } else {
+            const fields = captureSurfaceFields(mip);
+            entry.savedMips.push(fields);
+            push(mip, fields);
+        }
     }
-    if (Array.isArray(saved.privateData)) st.privateData = new Map(saved.privateData as Array<[string, PrivateDataEntry]>);
+    return out;
+}
+
+function restoreSurfaceFields(saved: Record<string, unknown>): DirectDrawSurfaceState {
+    const st: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(saved)) {
+        if (key !== 'mipSublevels') st[key] = copyValue(v);
+    }
+    if (Array.isArray(st.privateData)) st.privateData = new Map(st.privateData as Array<[string, PrivateDataEntry]>);
     if (st.surfaceType === 'bitmap_texture') {
         st.gpuNeedsUpload = true;
     } else {
@@ -509,6 +542,21 @@ export function restoreSurfaceState(saved: Record<string, unknown>): DirectDrawS
         restoredSurfacesSeen = true;
     }
     return st as unknown as DirectDrawSurfaceState;
+}
+
+export function restoreSurfaceState(saved: Record<string, unknown>): DirectDrawSurfaceState {
+    const root = restoreSurfaceFields(saved);
+    const work = [{ saved, state: root }];
+    for (const entry of work) {
+        if (!Array.isArray(entry.saved.mipSublevels)) continue;
+        entry.state.mipSublevels = entry.saved.mipSublevels.map((mip: Record<string, unknown>) => {
+            if ('mipRef' in mip) return { ...mip } as unknown as DirectDrawSurfaceState;
+            const state = restoreSurfaceFields(mip);
+            work.push({ saved: mip, state });
+            return state;
+        });
+    }
+    return root;
 }
 
 export interface SavedSurfaceObject {
@@ -587,9 +635,16 @@ export class DirectDrawSurfaceObject extends BaseComObject {
     }
 
     static linkObject(o: DirectDrawSurfaceObject, resolve: (ref: number) => unknown): void {
-        const mips = o.state.mipSublevels as Array<DirectDrawSurfaceState | { mipRef: number }> | undefined;
-        if (!mips) return;
-        o.state.mipSublevels = mips.map(m => ('mipRef' in m ? (resolve(m.mipRef) as DirectDrawSurfaceObject).state : m));
+        const work = [o.state];
+        for (const state of work) {
+            const mips = state.mipSublevels as Array<DirectDrawSurfaceState | { mipRef: number }> | undefined;
+            if (!mips) continue;
+            state.mipSublevels = mips.map(mip => {
+                if ('mipRef' in mip) return (resolve(mip.mipRef) as DirectDrawSurfaceObject).state;
+                work.push(mip);
+                return mip;
+            });
+        }
     }
 
     static ownerOf(state: DirectDrawSurfaceState): DirectDrawSurfaceObject | null {
@@ -797,6 +852,7 @@ export class DirectDrawSurfaceObject extends BaseComObject {
         }
 
         runSurfaceTeardownHooks(this.state);
+        retireDDrawBacking(this.state);
 
         // Deferred destruction of GPU resources
         // WebGPU commands are asynchronous - if we destroy texture immediately,
@@ -814,6 +870,7 @@ export class DirectDrawSurfaceObject extends BaseComObject {
                     );
                 } else {
                     try {
+                        retireDDrawBacking(deadGpu);
                         deadGpu.destroy();
                         Logger.log(LogCategory.COM,
                             `DirectDrawSurfaceObject: destroyed GPU texture for surface ` +
@@ -1034,9 +1091,34 @@ export class Direct3D3Object extends BaseComObject {
 /**
  * Direct3DDevice3 COM object implementation.
  */
+type SavedStateBlock = Omit<D3DStateBlock, 'lights' | 'lightsEnabled' | 'recorded'> & {
+    lights: Array<[number, D3DLight7Data]>;
+    lightsEnabled: number[];
+    recorded?: Omit<D3DStateBlockMask, 'lightEnable'> & { lightEnable: Array<[number, boolean]> };
+};
+
+function captureStateBlock(block: D3DStateBlock): SavedStateBlock {
+    const { lights, lightsEnabled, recorded, ...values } = block;
+    return {
+        ...values, lights: [...lights], lightsEnabled: [...lightsEnabled],
+        ...(recorded && { recorded: { ...recorded, lightEnable: [...recorded.lightEnable] } }),
+    };
+}
+
+function restoreStateBlock(block: SavedStateBlock): D3DStateBlock {
+    const { lights, lightsEnabled, recorded, ...values } = structuredClone(block);
+    return {
+        ...values, lights: new Map(lights), lightsEnabled: new Set(lightsEnabled),
+        ...(recorded && { recorded: { ...recorded, lightEnable: new Map(recorded.lightEnable) } }),
+    };
+}
+
+export type ParentD3Iface = "IDirect3D7" | "IDirect3D3" | "IDirect3D2" | "IDirect3D";
+
 export class Direct3DDevice3Object extends BaseComObject {
     protected get leakOnZeroRef(): boolean { return true; }
     /** IDirect3D3* that created this device (IDirect3DDevice3::GetDirect3D). */
+    readonly parentInterfaces = new Map<ParentD3Iface, number>();
     private parentD3Addr: number = 0;
     private renderTargetAddr: number = 0;
     private currentViewportAddr: number = 0;
@@ -1089,6 +1171,61 @@ export class Direct3DDevice3Object extends BaseComObject {
     private nextStateBlockId: number = 1;
     private isRecordingStateBlock: boolean = false;
     private recordingStateBlock: D3DStateBlock | null = null;
+
+    static captureObject(o: Direct3DDevice3Object) {
+        return structuredClone({
+            base: BaseComObject.captureComBase(o),
+            parentD3Addr: o.parentD3Addr,
+            renderTargetAddr: o.renderTargetAddr,
+            currentViewportAddr: o.currentViewportAddr,
+            textureAddrs: o.textureAddrs,
+            renderStates: o.renderStates,
+            textureStageStates: o.textureStageStates,
+            worldMatrix: o.worldMatrix,
+            viewMatrix: o.viewMatrix,
+            projMatrix: o.projMatrix,
+            material: o.material,
+            materialSet: o.materialSet,
+            nextStateBlockId: o.nextStateBlockId,
+            isRecordingStateBlock: o.isRecordingStateBlock,
+            textureMatrices: o.textureMatrices,
+            textureMatricesSet: o.textureMatricesSet,
+            lightStateMaterial: o.lightStateMaterial,
+            colorModel: o.colorModel,
+            parentInterfaces: [...o.parentInterfaces],
+            lights: [...o.lights], lightsEnabled: [...o.lightsEnabled],
+            stateBlocks: [...o.stateBlocks].map(([id, block]) => [id, captureStateBlock(block)] as const),
+            recordingStateBlock: o.recordingStateBlock ? captureStateBlock(o.recordingStateBlock) : null,
+        });
+    }
+
+    static restoreObject(saved: ReturnType<typeof Direct3DDevice3Object.captureObject>): Direct3DDevice3Object {
+        const state = structuredClone(saved);
+        const o = BaseComObject.restoreComBase(() => new Direct3DDevice3Object(0), state.base);
+        o.parentD3Addr = state.parentD3Addr;
+        o.renderTargetAddr = state.renderTargetAddr;
+        o.currentViewportAddr = state.currentViewportAddr;
+        o.textureAddrs = state.textureAddrs;
+        o.renderStates = state.renderStates;
+        o.textureStageStates = state.textureStageStates;
+        o.worldMatrix = state.worldMatrix;
+        o.viewMatrix = state.viewMatrix;
+        o.projMatrix = state.projMatrix;
+        o.material = state.material;
+        o.materialSet = state.materialSet;
+        o.nextStateBlockId = state.nextStateBlockId;
+        o.isRecordingStateBlock = state.isRecordingStateBlock;
+        o.textureMatrices = state.textureMatrices;
+        o.textureMatricesSet = state.textureMatricesSet;
+        o.lightStateMaterial = state.lightStateMaterial;
+        o.colorModel = state.colorModel;
+        for (const [name, address] of state.parentInterfaces) o.parentInterfaces.set(name, address);
+        o.lights = new Map(state.lights);
+        o.lightsEnabled = new Set(state.lightsEnabled);
+        o.stateBlocks = new Map(state.stateBlocks.map(([id, block]) => [id, restoreStateBlock(block)]));
+        o.recordingStateBlock = state.recordingStateBlock ? restoreStateBlock(state.recordingStateBlock) : null;
+        return o;
+    }
 
     constructor(vtableAddress: number) {
         super(IID_IDirect3DDevice3V5, vtableAddress);
@@ -1579,6 +1716,31 @@ export class Direct3DViewport3Object extends BaseComObject {
         super(IID_IDirect3DViewport3, vtableAddress);
     }
 
+    static captureObject(o: Direct3DViewport3Object) {
+        return {
+            base: BaseComObject.captureComBase(o),
+            backgroundMaterial: o.backgroundMaterial,
+            backgroundColor: o.backgroundColor,
+            deviceAddr: o.deviceAddr,
+            viewport: { ...o.viewport },
+            clipVolume: { ...o.clipVolume },
+            clipSpace: { ...o.clipSpace },
+            viewport2Address: o.viewport2Address,
+        };
+    }
+
+    static restoreObject(state: ReturnType<typeof Direct3DViewport3Object.captureObject>): Direct3DViewport3Object {
+        const o = BaseComObject.restoreComBase(() => new Direct3DViewport3Object(0), state.base);
+        o.backgroundMaterial = state.backgroundMaterial;
+        o.backgroundColor = state.backgroundColor;
+        o.deviceAddr = state.deviceAddr;
+        o.viewport = { ...state.viewport };
+        o.clipVolume = { ...state.clipVolume };
+        o.clipSpace = { ...state.clipSpace };
+        o.viewport2Address = state.viewport2Address;
+        return o;
+    }
+
     setClipVolume(x: number, y: number, width: number, height: number): void {
         this.clipVolume = { x, y, width, height };
     }
@@ -1746,6 +1908,27 @@ export class Direct3DMaterial3Object extends BaseComObject {
     private materialHandle: number = 0;
     private activeDevice: Direct3DDevice3Object | null = null;
 
+    readonly interfaceAddresses = new Map<string, number>();
+
+    static captureObject(o: Direct3DMaterial3Object, ref: (o: BaseComObject, where: string) => number) {
+        const device = o.getActiveDevice();
+        return {
+            base: BaseComObject.captureComBase(o),
+            material: structuredClone(o.materialData),
+            handle: o.materialHandle,
+            interfaces: [...o.interfaceAddresses],
+            device: device ? ref(device, 'active material device') : null,
+        };
+    }
+
+    static restoreObject(s: ReturnType<typeof Direct3DMaterial3Object.captureObject>): Direct3DMaterial3Object {
+        const o = BaseComObject.restoreComBase(() => new Direct3DMaterial3Object(0), s.base);
+        o.materialData = structuredClone(s.material);
+        o.materialHandle = s.handle;
+        for (const [name, addr] of s.interfaces) o.interfaceAddresses.set(name, addr);
+        return o;
+    }
+
     constructor(vtableAddress: number) {
         super(IID_IDirect3DMaterial3, vtableAddress);
     }
@@ -1797,6 +1980,7 @@ export type Device7Viewport = {
 export class Direct3DDevice7Object extends BaseComObject implements FFPLightingSource {
     protected get leakOnZeroRef(): boolean { return true; }
     /** IDirect3D7* that created this device (IDirect3DDevice7::GetDirect3D). */
+    readonly parentInterfaces = new Map<ParentD3Iface, number>();
     private parentD3Addr: number = 0;
     /**
      * Which enumerated DX7 device GUID the game passed to CreateDevice
@@ -1875,6 +2059,72 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
         const refs = this.stateBlockTextureRefs.get(block);
         this.stateBlockTextureRefs.delete(block);
         if (refs) for (const ref of refs) ref?.release();
+    }
+
+    static captureObject(o: Direct3DDevice7Object, ref: (o: BaseComObject, where: string) => number) {
+        const refs = (block: D3DStateBlock) =>
+            (o.stateBlockTextureRefs.get(block) ?? []).map(obj => obj ? ref(obj, 'state block texture') : null);
+
+        return structuredClone({
+            base: BaseComObject.captureComBase(o),
+            parentD3Addr: o.parentD3Addr,
+            renderTargetAddr: o.renderTargetAddr,
+            currentViewportAddr: o.currentViewportAddr,
+            textureAddrs: o.textureAddrs,
+            renderStates: o.renderStates,
+            textureStageStates: o.textureStageStates,
+            worldMatrix: o.worldMatrix,
+            viewMatrix: o.viewMatrix,
+            projMatrix: o.projMatrix,
+            material: o.material,
+            materialSet: o.materialSet,
+            nextStateBlockId: o.nextStateBlockId,
+            isRecordingStateBlock: o.isRecordingStateBlock,
+            d3d7DeviceKind: o.d3d7DeviceKind,
+            viewportData: o.viewportData,
+            parentInterfaces: [...o.parentInterfaces],
+            lights: [...o.lights], lightsEnabled: [...o.lightsEnabled],
+            stateBlocks: [...o.stateBlocks].map(([id, block]) => [id, captureStateBlock(block)] as const),
+            recordingStateBlock: o.recordingStateBlock ? captureStateBlock(o.recordingStateBlock) : null,
+            blockTextureRefs: [...o.stateBlocks].map(([id, block]) => [id, refs(block)] as const),
+            recordingTextureRefs: o.recordingStateBlock ? refs(o.recordingStateBlock) : [],
+
+        });
+    }
+
+    static restoreObject(saved: ReturnType<typeof Direct3DDevice7Object.captureObject>, object: (ref: number) => unknown): Direct3DDevice7Object {
+        const state = structuredClone(saved);
+        const o = BaseComObject.restoreComBase(() => new Direct3DDevice7Object(0), state.base);
+        o.parentD3Addr = state.parentD3Addr;
+        o.renderTargetAddr = state.renderTargetAddr;
+        o.currentViewportAddr = state.currentViewportAddr;
+        o.textureAddrs = state.textureAddrs;
+        o.renderStates = state.renderStates;
+        o.textureStageStates = state.textureStageStates;
+        o.worldMatrix = state.worldMatrix;
+        o.viewMatrix = state.viewMatrix;
+        o.projMatrix = state.projMatrix;
+        o.material = state.material;
+        o.materialSet = state.materialSet;
+        o.nextStateBlockId = state.nextStateBlockId;
+        o.isRecordingStateBlock = state.isRecordingStateBlock;
+        o.d3d7DeviceKind = state.d3d7DeviceKind;
+        o.viewportData = state.viewportData;
+        for (const [name, address] of state.parentInterfaces) o.parentInterfaces.set(name, address);
+        o.lights = new Map(state.lights);
+        o.lightsEnabled = new Set(state.lightsEnabled);
+        o.stateBlocks = new Map(state.stateBlocks.map(([id, block]) => [id, restoreStateBlock(block)]));
+        o.recordingStateBlock = state.recordingStateBlock ? restoreStateBlock(state.recordingStateBlock) : null;
+        for (const [id, refs] of state.blockTextureRefs) {
+            const block = o.stateBlocks.get(id);
+            if (block) o.stateBlockTextureRefs.set(block, refs.map(ref => ref === null ? null : object(ref) as BaseComObject));
+        }
+        if (o.recordingStateBlock && state.recordingTextureRefs.length) {
+            o.stateBlockTextureRefs.set(o.recordingStateBlock,
+                state.recordingTextureRefs.map(ref => ref === null ? null : object(ref) as BaseComObject));
+        }
+
+        return o;
     }
 
     constructor(vtableAddress: number) {

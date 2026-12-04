@@ -38,6 +38,8 @@ import {
 import { computeFvfStride } from "../../../backends/webgpu/ddraw/compute/vertex-converter";
 import { drawCostProfiler, DC } from "../../../backends/webgpu/ddraw/draw-cost-profiler";
 import * as frameCapture from "../frame-capture";
+import { ddrawTransferSamples, sampleDDrawGeometry } from "./transfer-census";
+import { ddrawWorkerCaptures } from "../worker-capture";
 import { MAX_FFP_SAMPLED_STAGES } from "../../../backends/webgpu/ddraw/ffp-stages";
 
 // Reusable per-draw stage-texture array (index = stage; stage 0 rides its own param).
@@ -129,7 +131,8 @@ function getStateFromTexOrSurface(
     return null;
 }
 
-function getOrCreateRegistrySurfaceState(entry: TextureHandleEntry): RenderSurface {
+function getOrCreateRegistrySurfaceState(entry: TextureHandleEntry): DirectDrawSurfaceState {
+    if (entry.restoredSurface) return entry.restoredSurface;
     const format = entry.format;
     const registryTextureFormat =
         entry.gpuTextureFormat ??
@@ -214,8 +217,13 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         const entry = context.textureHandles.get(texId);
         if (!entry) return undefined;
         const live = resourceProvider.getComObjectByAddress(texId) as DirectDrawSurfaceObject | null;
-        if (live) {
-            const liveGpu = live.getState().gpuTexture;
+        if (live instanceof DirectDrawSurfaceObject) {
+            const liveState = live.getState();
+            if (entry.restoredSurface && entry.restoredSurface !== liveState) {
+                context.textureHandles.delete(texId);
+                return undefined;
+            }
+            const liveGpu = liveState.gpuTexture;
             if (liveGpu && entry.gpuTexture && liveGpu !== entry.gpuTexture) {
                 context.textureHandles.delete(texId);
                 return undefined;
@@ -593,16 +601,37 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
         }
         drawCostProfiler.add(DC.resolve, _tResolve);
 
-        if (isIndexed) {
+        const capture = ddrawWorkerCaptures.get(context);
+        const transferSample = ddrawTransferSamples.get(context) ?? capture?.geometry;
+        const geometry = transferSample && sampleDDrawGeometry(transferSample, mem, lpVertices >>> 0, count,
+            computeFvfStride(vtype), isIndexed ? lpIndices >>> 0 : 0, iCount);
+        const vertices = geometry?.vertexOffset ?? lpVertices;
+        const vertexCount = geometry?.vertexCount ?? count;
+        const drawMemory = geometry ?? mem;
+        const workerCapture = geometry && capture;
+        const replayDraw = geometry && workerCapture ? () => {
+            const lighting = devObj?.getFFPLightingState();
+            return workerCapture.draw(rtState, [texStateObj, ...stageTexturesScratch.slice(1)], mem, {
+                primitive: type, fvf: vtype, indexCount: isIndexed ? iCount : 0, geometry,
+                viewport: { ...viewportScratch }, renderStates: renderStates.slice(), textureStates: texStates.slice(),
+                mvp: mvpMatrix?.slice(), texMatrices: texMatrices?.map(matrix => matrix?.slice() ?? null),
+                lighting: lighting ? structuredClone(lighting) : undefined,
+            });
+        } : null;
+        const delegated = workerCapture?.live === true && replayDraw?.() === true;
+        // A declined live draw still has to respect the worker's ownership of the scene.
+        const drawLocally = delegated ? false : capture?.live !== true ||
+            capture.allowLocalDraw(rtState, [texStateObj ?? null, ...stageTexturesScratch.slice(1)], !geometry);
+        if (drawLocally && isIndexed) {
             context.executor.drawIndexedPrimitive(
                 rtState,
                 type,
                 vtype,
-                lpVertices,
-                count,
-                lpIndices,
+                vertices,
+                vertexCount,
+                geometry?.indexOffset ?? lpIndices,
                 iCount,
-                mem,
+                drawMemory,
                 viewportScratch,
                 texStateObj,
                 renderStates,
@@ -613,14 +642,14 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 0,
                 devObj?.getFFPLightingState() ?? undefined
             );
-        } else {
+        } else if (drawLocally) {
             context.executor.drawPrimitive(
                 rtState,
                 type,
                 vtype,
-                lpVertices,
-                count,
-                mem,
+                vertices,
+                vertexCount,
+                drawMemory,
                 viewportScratch,
                 texStateObj,
                 renderStates,
@@ -631,6 +660,8 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 devObj?.getFFPLightingState() ?? undefined
             );
         }
+
+        if (workerCapture && !workerCapture.live) replayDraw?.();
 
         // 'tail' = post-draw bookkeeping in this handler (VTX-DIAG ran in 'resolve'; this
         // covers frame-capture + per-draw snapshot update, which fire on every draw).
@@ -653,7 +684,7 @@ export const createDrawHandler = (context: DDrawContext, textureManager: Texture
                 mvp: mvpMatrix ?? null,
                 viewport: viewportScratch,
                 lighting: devObj?.getFFPLightingState() ?? null,
-                executionDiagnostics: context.executor.getLastDrawDiagnostics(),
+                executionDiagnostics: drawLocally ? context.executor.getLastDrawDiagnostics() : null,
             });
         }
 

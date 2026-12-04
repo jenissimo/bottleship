@@ -15,6 +15,7 @@ import { registerFileIoTempExports } from './file-io-temp';
 
 const ERROR_FILE_NOT_FOUND = 2;
 const ERROR_INVALID_PARAMETER = 87;
+const ERROR_INVALID_NAME = 123;
 
 /** A drive prefix alone is relative to that drive's current directory, not its root. */
 function qualifyDriveRelativePath(path: string): string {
@@ -123,6 +124,12 @@ export function ensureTempDirectories(environment: Map<string, string>, vfs: Pic
     }
 }
 
+/** GetCurrentDirectory carries a trailing backslash only for a drive root ("C:\\"). */
+function windowsCurrentDirectory(): string {
+    const dir = System.getInstance().fileSystem.currentDir || 'C:\\';
+    return dir.length > 3 && dir.endsWith('\\') ? dir.slice(0, -1) : dir;
+}
+
 export function registerFileIoPathExports(exports: Record<string, ThunkImplementation>): void {
     registerFileIoTempExports(exports);
     exports['GetCurrentDirectoryA'] = (ctx, mem, args) => {
@@ -131,12 +138,7 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
 
         Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryA(${nBufferLength})`);
 
-        let currentDir = System.getInstance().fileSystem.currentDir || 'C:\\';
-        // Many old games expect trailing backslash and concatenate filenames directly
-        // Add trailing backslash for compatibility (technically wrong per Windows spec, but works)
-        if (!currentDir.endsWith('\\')) {
-            currentDir += '\\';
-        }
+        const currentDir = windowsCurrentDirectory();
 
         const dirBytes = encodeFileApiString(currentDir + '\0');
 
@@ -155,11 +157,7 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
 
         Logger.verbose(LogCategory.KERNEL32, `GetCurrentDirectoryW(${nBufferLength})`);
 
-        let currentDir = System.getInstance().fileSystem.currentDir || 'C:\\';
-        // Many old games expect trailing backslash - add for compatibility
-        if (!currentDir.endsWith('\\')) {
-            currentDir += '\\';
-        }
+        const currentDir = windowsCurrentDirectory();
 
         const dirBytes = encodeUTF16LE(currentDir);
         const dirLengthChars = dirBytes.length / 2 - 1; // Length without null terminator (in characters)
@@ -183,6 +181,10 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
 
         const fileName = lpFileName ? readStringA(mem, lpFileName) : '';
         Logger.verbose(LogCategory.KERNEL32, `GetFullPathNameA("${fileName}", ${nBufferLength})`);
+        if (fileName === '') {
+            System.getInstance().scheduler.setLastError(ERROR_INVALID_NAME);
+            return 0;
+        }
 
         // Check if input ends with backslash (directory path) - we need to preserve this
         const endsWithSlash = fileName.endsWith('\\') || fileName.endsWith('/');
@@ -263,6 +265,10 @@ export function registerFileIoPathExports(exports: Record<string, ThunkImplement
 
         const fileName = lpFileName ? readStringW(mem, lpFileName) : '';
         Logger.verbose(LogCategory.KERNEL32, `GetFullPathNameW("${fileName}", ${nBufferLength})`);
+        if (fileName === '') {
+            System.getInstance().scheduler.setLastError(ERROR_INVALID_NAME);
+            return 0;
+        }
 
         const endsWithSlash = fileName.endsWith('\\') || fileName.endsWith('/');
 

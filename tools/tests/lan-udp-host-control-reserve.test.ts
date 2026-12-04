@@ -5,11 +5,10 @@ import {encodeTcpFrame,DATA} from "../../packages/lan/src/tcp-protocol";
 import {PROTO_UDP,PROTO_TCP} from "../../packages/lan/src/protocol";
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {RelayLink} from "../../src/worker/net/relay-link";
-const pause=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean|Promise<boolean>,label:string){
- const deadline=Date.now()+5000;
- while(!await check()){if(Date.now()>=deadline)throw Error("Deadline: "+label);await pause(2);}
-}
+import {relayClientAgent} from "../../packages/lan/test/relay-client-agent";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const until = waitOn(lanTraffic);
 async function available(port:number){
  const socket=createSocket("udp4");
  return new Promise<boolean>(resolve=>{
@@ -18,6 +17,8 @@ async function available(port:number){
   socket.bind(port,"0.0.0.0",()=>socket.close(()=>resolve(true)));
  });
 }
+// The polling drain is ~500 sequential HTTP round trips; its waits are progress-bounded, so
+// the test budget must not be the thing that fails a saturated host.
 for(const transport of ["websocket","polling"]as const)test("Host and peer cleanup retain separate slots behind a shared TCP queue, "+transport,async()=>{
  const peer=createSocket("udp4");let sourcePort=0,received=0,host:UdpSocket|undefined,hostPort=0;
  peer.on("message",(bytes,remote)=>{sourcePort=remote.port;peer.send(bytes,remote.port,remote.address);});
@@ -37,7 +38,8 @@ for(const transport of ["websocket","polling"]as const)test("Host and peer clean
   const close=()=>{const owned=host;host=undefined;if(owned)owned.close();};
   socket.on("releaseUdpHost",close);socket.on("cancelUdpHost",close);socket.on("disconnect",close);
  });
- const port=await server.listen(),network=new LanNetwork(),link=new RelayLink("http://127.0.0.1:"+port,"mixed-cleanup",network,{transports:[transport]});
+ const agent=relayClientAgent();
+ const port=await server.listen(),network=new LanNetwork(),link=new RelayLink("http://127.0.0.1:"+port,"mixed-cleanup",network,{transports:[transport],agent});
  network.attach(link);
  const ordinary={deliver(){received++;}},hosting={deliver(){}},tcp={deliver(){}};
  let peerLease:{release():void}|undefined,hostLease:{release():void}|undefined,blocked:{writable:boolean}|undefined;
@@ -73,6 +75,6 @@ for(const transport of ["websocket","polling"]as const)test("Host and peer clean
   if(blocked)blocked.writable=true;
   hostLease?.release();peerLease?.release();network.reset();network.attach(null);link.close();
   if(host){const owned=host;host=undefined;await new Promise<void>(resolve=>owned.close(()=>resolve()));}
-  await server.close();await new Promise<void>(resolve=>peer.close(()=>resolve()));
+  agent.destroy();await server.close();await new Promise<void>(resolve=>peer.close(()=>resolve()));
  }
-},15000);
+},60_000);

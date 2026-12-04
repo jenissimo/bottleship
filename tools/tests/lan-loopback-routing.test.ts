@@ -5,14 +5,12 @@ import { WsaSocketTable, ipv4Address } from "../../src/worker/modules/wsa-networ
 import { DirectPlay8Session } from "../../src/worker/modules/dpnet/peer";
 import type { SessionDesc } from "../../src/worker/modules/dplayx/session";
 import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
-async function until(check: () => boolean) {
-    const deadline = Date.now() + 3000;
-    while (!check()) {
-        if (Date.now() > deadline) throw new Error("LAN delivery deadline");
-        await Bun.sleep(5);
-    }
-}
+const until = waitOn(lanTraffic);
 
 test("loopback resolves against the current identity without aliasing 10.0.0.1", () => {
     const network = new LanNetwork(Uint8Array.of(2, 0, 0, 9, 0, 2));
@@ -37,7 +35,7 @@ test("UDP to 10.0.0.1 crosses the relay while loopback stays local on the same p
     const port = await relay.listen();
     const local = new LanNetwork(Uint8Array.of(2, 0, 0, 9, 0, 2));
     const remote = new LanNetwork(Uint8Array.of(2, 0, 0, 0, 0, 1));
-    const roots = [new RootNetworkNamespace(local, 8), new RootNetworkNamespace(remote, 8)];
+    const roots = [new RootNetworkNamespace(local, 8, undefined, relayAgent), new RootNetworkNamespace(remote, 8, undefined, relayAgent)];
     const tables = [new WsaSocketTable(local), new WsaSocketTable(remote)];
     try {
         const config = { serverUrl: "http://127.0.0.1:" + port, room: "loopback-routing" };
@@ -68,7 +66,7 @@ test("UDP to 10.0.0.1 crosses the relay while loopback stays local on the same p
 
 test("DirectPlay child loopback discovery uses the adopted namespace identity", async () => {
     const network = new LanNetwork(Uint8Array.of(2, 0, 0, 9, 0, 2));
-    const root = new RootNetworkNamespace(network, 8);
+    const root = new RootNetworkNamespace(network, 8, undefined, relayAgent);
     const lease = root.createChild();
     const child = new LanNetwork();
     const namespace = new ChildProcessNetworkNamespace(child, lease.boot);

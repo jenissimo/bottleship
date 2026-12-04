@@ -3,7 +3,9 @@ import {mkdtempSync,mkdirSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
+import {PROCESS_TEST_TIMEOUT_MS} from './helpers/process-test-timeout';
 
+// About 40 git and sh processes (the hook forks per command): ~2 s alone, past 20 s at full load.
 test('pre-push in a linked worktree accepts published submodule pins and refuses unpublished ones',()=>{
     const root=mkdtempSync(join(tmpdir(),'bs-pre-push-'));
     const hookDir=fileURLToPath(new URL('../../.githooks',import.meta.url));
@@ -47,6 +49,7 @@ test('pre-push in a linked worktree accepts published submodule pins and refuses
     } finally {
         const actual=realpathSync(root),base=realpathSync(tmpdir());
         if(!resolve(actual).startsWith(resolve(base)+'\\')&&!resolve(actual).startsWith(resolve(base)+'/'))throw Error('unsafe fixture cleanup');
-        rmSync(actual,{recursive:true,force:true});
+        // A git child reaped late still holds the tree on Windows; rm retries EBUSY.
+        rmSync(actual,{recursive:true,force:true,maxRetries:20,retryDelay:100});
     }
-},20000);
+},PROCESS_TEST_TIMEOUT_MS*3);

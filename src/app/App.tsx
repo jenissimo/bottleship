@@ -1,5 +1,9 @@
+import { ArrowLeft, ArrowRight, ArrowsIn, ArrowsOut, DotsThree, Pause, Play } from "@phosphor-icons/react";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionWorker } from './session-worker';
+import { PeAotLoading } from "./PeAotLoading";
+import { updatePeAotLoadingStatus, type PeAotLoadingStatus } from "./pe-aot-loading";
+import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
 import { AudioPauseSync } from "../audio/pause-sync";
 import { ChildSessionSurface } from './child-session-surface';
 import { hardwareKeyText, hardwareKeyVk } from "./hardware-key-vk";
@@ -41,6 +45,7 @@ import {
   type NetworkConfig, type NetworkStatus, type RememberedConsent,
 } from "../network-config";
 import NetworkPanel, { NetworkIndicator } from "./NetworkPanel";
+import { RoomCommsClient } from "./room-comms-client";
 import { useHostModal } from "../harness/use-host-modal";
 import DevPanel from "./DevPanel";
 import ExitOverlay from "./ExitOverlay";
@@ -195,6 +200,15 @@ const PENDING_BUNDLE_KEY = "bs_pending_bundle";
 /** Chrome refuses requestPointerLock for ~1.25 s after a user-initiated exit; retries
  *  inside that window are silently rejected, so gate them rather than burn the gesture. */
 const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
+/**
+ * How long a guest-driven "stop wanting relative mouse" has to hold before it actually
+ * releases Pointer Lock (see pointerLockReleaseTimerRef). Generous on purpose: the
+ * guest's own pointer renders from the same tracked absolute position whether or not
+ * the lock is held (guest-cursor.ts), so waiting here is invisible to the player — it
+ * only delays the real API round trip (and its banner) for a drop that turns out to be
+ * a momentary graze, not a committed interaction.
+ */
+const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
 /** Bundle URL a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
 let reExecBundleUrl: string | null = null;
 let globalWorker: Worker | null = null;
@@ -318,6 +332,7 @@ export default function App() {
   // `fadingOut` triggers the crossfade-out once the guest composites its first frame.
   const [loadingProgress, setLoadingProgress] = useState<{
     phase: string; percent: number; label?: string; indeterminate?: boolean; fadingOut?: boolean;
+    peAot?: PeAotLoadingStatus;
   } | null>(null);
   /** Display name from the loaded WGB manifest (title || name). Used so ?game=dev&load=…
    *  doesn't keep saying "Dev" / "Starting Dev" once the bundle is known. */
@@ -418,6 +433,9 @@ export default function App() {
   const [network, setNetwork] = useState<NetworkConfig | null>(() => loadNetworkConfig());
   const networkRef = useRef(network);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus>({ state: "offline" });
+  const [roomComms] = useState(() => new RoomCommsClient(request =>
+    globalWorker?.postMessage({ type: "room_comms_send", request })));
+  useEffect(() => () => roomComms.reset(), [roomComms]);
   const handleNetworkChange = useCallback((config: NetworkConfig | null) => {
     networkRef.current = config;
     window.history.replaceState(null, "", networkInviteUrl(window.location.href, config));
@@ -441,9 +459,10 @@ export default function App() {
   }, []);
   /** Leave the relay without forgetting the saved server and room. */
   const dropNetwork = useCallback(() => {
+    roomComms.reset();
     globalWorker?.postMessage({ type: "set_network", network: null });
     setNetworkStatus({ state: "offline" });
-  }, []);
+  }, [roomComms]);
   const handleConsentConnect = useCallback((config: NetworkConfig, remember: boolean) => {
     const request = consentRequest;
     const memory: RememberedConsent | null = remember ? { choice: "connect", serverUrl: config.serverUrl, room: config.room } : null;
@@ -698,10 +717,15 @@ export default function App() {
   // A deployment may admit only the browser it was rehearsed on (see deployment-config).
   // undefined = policy not loaded yet; null = allowed.
   const [policyBlock, setPolicyBlock] = useState<string | null | undefined>(undefined);
+  const physicalKeysRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     loadDeploymentConfig().then(
-      (cfg) => { if (!cancelled) setPolicyBlock(browserPolicyBlock(cfg, browserSupport.detectedBrowser)); },
+      (cfg) => {
+        if (cancelled) return;
+        physicalKeysRef.current = cfg.keyMap === "physical";
+        setPolicyBlock(browserPolicyBlock(cfg, browserSupport.detectedBrowser));
+      },
       () => { if (!cancelled) setPolicyBlock(null); },
     );
     return () => { cancelled = true; };
@@ -794,10 +818,8 @@ export default function App() {
     // saw a blocked launch would also be the last, and the game would never start.
   }, [launchBlocked, selectedGame, workerStatus]);
 
-  // Cover the worker/v86 boot phase too: before the worker posts "ready" there is no
-  // load_bundle progress yet, so without this the user stares at a bare canvas while
-  // v86.wasm + BIOS download and instantiate (often the slowest part of a cold start).
-  // Show an indeterminate "Booting emulator" overlay for any game that will auto-launch.
+  // Show an indeterminate "Booting emulator" overlay for games that auto-launch
+  // while the worker initializes the CPU backend. Bundle progress starts once the worker is ready.
   useEffect(() => {
     if (!browserSupport.supported || !displayGame) return;
     const params = new URLSearchParams(window.location.search);
@@ -832,6 +854,23 @@ export default function App() {
   // Right Ctrl deliberately released the lock — suppress auto re-acquire until the next
   // explicit re-engage gesture (a canvas click).
   const userReleasedLockRef = useRef(false);
+  /**
+   * Pending guest-driven release (updatePointerLockIntent's `else if`) — cancelled if
+   * intent returns before it fires. A title that toggles exclusive DirectInput
+   * acquisition on hover — unacquiring so a text-entry panel reads a normal caret
+   * cursor, reacquiring the instant the pointer leaves it — is faithful to real
+   * Windows, where that toggle is instantaneous and invisible. Pointer Lock is not:
+   * every engage shows the browser's own "press Esc to exit" banner. Requiring the
+   * drop to SUSTAIN past POINTER_LOCK_RELEASE_SUSTAIN_MS before acting on it costs
+   * nothing visible while it waits — guest-cursor.ts's renderer draws the guest's
+   * pointer from the same tracked absolute position regardless of lock state, and
+   * writePointer's locked branch still forwards button state, so a click lands
+   * correctly even if it arrives before the sustain timer fires. A steady back-and-
+   * forth graze across the panel's edge keeps re-arming this timer and so never once
+   * releases the lock; only an actual stop (or a deliberate Right-Ctrl/ESC, neither of
+   * which goes through this path) does.
+   */
+  const pointerLockReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Host F11 fullscreen — ref so the mount-stable input effect can call it. */
   const toggleFullscreenRef = useRef<() => void>(() => {});
   /** Reads the host pointer as motion whenever the guest has moved its own pointer out
@@ -844,6 +883,7 @@ export default function App() {
     // Pointer Lock nor meaningful movementX/Y, so it belongs on the touch transport.
     if (pointerSourceRef.current !== "mouse") return;
     const req = canvas.requestPointerLock as (opts?: { unadjustedMovement?: boolean }) => Promise<void> | void;
+    hostPointerTrackRef.current.markLockForSession();
     Promise.resolve(req.call(canvas, { unadjustedMovement: true })).catch(() => {
       // Options unsupported (older Chromium) — retry bare.
       Promise.resolve(canvas.requestPointerLock()).catch(() => {});
@@ -889,21 +929,35 @@ export default function App() {
   // Pointer Lock is the MOUSE transport for relative intent. Engaging always requires a
   // user gesture, so when not yet locked we only attempt an opportunistic acquire
   // (succeeds inside a gesture, otherwise armed for the next click via handlePointerDown).
-  // Releasing happens immediately when intent drops. The touch transport subscribes to
-  // the same store independently.
+  // Releasing waits for the drop to SUSTAIN (see pointerLockReleaseTimerRef) rather than
+  // acting on every momentary one. The touch transport subscribes to the same store
+  // independently.
   const updatePointerLockIntent = () => {
     const wants = relativeIntent.get();
     if (wants) {
+      if (pointerLockReleaseTimerRef.current) {
+        clearTimeout(pointerLockReleaseTimerRef.current);
+        pointerLockReleaseTimerRef.current = null;
+      }
       const c = canvasRef.current;
-      if (c && document.hasFocus() && !pointerLockedRef.current && !userReleasedLockRef.current) {
+      if (pointerLockedRef.current) {
+        // A new game can claim a lock that the browser has yet to release.
+        hostPointerTrackRef.current.markLockForSession();
+      } else if (c && document.hasFocus() && !userReleasedLockRef.current) {
         requestPointerLockSafe(c);
         armPointerLockGesture();
       }
     } else if (document.pointerLockElement) {
-      pointerLockCooldownRef.current = true;
-      document.exitPointerLock();
-      setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
-      disarmPointerLockGesture();
+      if (!pointerLockReleaseTimerRef.current) {
+        pointerLockReleaseTimerRef.current = setTimeout(() => {
+          pointerLockReleaseTimerRef.current = null;
+          if (relativeIntent.get() || !document.pointerLockElement) return;
+          pointerLockCooldownRef.current = true;
+          document.exitPointerLock();
+          setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
+          disarmPointerLockGesture();
+        }, POINTER_LOCK_RELEASE_SUSTAIN_MS);
+      }
     } else {
       disarmPointerLockGesture();
     }
@@ -1185,6 +1239,15 @@ export default function App() {
         { type: "module" }
       ));
 
+      const cpuQuery = new URLSearchParams(window.location.search);
+      if (cpuQuery.get("engine") === "wwt-hle" || cpuQuery.has("wwtMode") ||
+          cpuQuery.has("wwtMemory") || cpuQuery.has("wwtLinkage")) {
+        globalWorker.postMessage({
+          type: "set_cpu_backend", backend: "wwt", mode: cpuQuery.get("wwtMode"),
+          memory: cpuQuery.get("wwtMemory"), linkage: cpuQuery.get("wwtLinkage"),
+        });
+      }
+
       // Expose worker to console for debugging
       (window as any).worker = globalWorker;
 
@@ -1242,6 +1305,18 @@ export default function App() {
         }
         if (Object.keys(merged).length) console.info("[bs] replayed debug flags:", merged);
       } catch { /* corrupt/no flags */ }
+      const linkage = cpuQuery.get("wwtLinkage");
+      if (linkage === "full" || linkage === "page-local") {
+        globalWorker.postMessage({type: "set_debug_flag", key: "__wwtPeAotLinkage", value: linkage});
+      }
+      const aot = cpuQuery.get("wwtAot")?.trim().toLowerCase();
+      if (aot) {
+        const modules = aot.split(",").map(name => name.trim()).filter(Boolean);
+        globalWorker.postMessage({
+          type: "set_debug_flag", key: "__wwtPeAot",
+          value: aot === "learn" || aot === "auto" ? aot : aot === "on" ? true : aot === "off" ? false : modules,
+        });
+      }
       (window as any).dbgFlag = (key: string, value: unknown, opts?: { scope?: "session" | "global" }) => {
         if (key === "__hostTools" && !session) {
           throw new Error("dbgFlag('__hostTools', ...): a ?bs=<session> URL is required");
@@ -1462,6 +1537,10 @@ export default function App() {
 
     // 3. Setup Worker Message Handling
     worker.onmessage = (event: MessageEvent) => {
+      if (event.data?.type === "room_comms_update") {
+        roomComms.receive(event.data.update);
+        return;
+      }
       if (event.data?.type === "network_state") {
         consentHandlersRef.current.handleNetworkState(event.data.status as NetworkStatus);
         return;
@@ -1481,6 +1560,7 @@ export default function App() {
       }
       if (event.data?.type === 'child_session_reset') {
         childSurface.clear();
+        if (event.data.freshLaunch) setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
         if (event.data.resumeParent) {
           audioEngine?.stopAll();
           setExitInfo(null); exitInfoRef.current = null;
@@ -1620,6 +1700,15 @@ export default function App() {
         setGameId(typeof event.data.gameId === "string" ? event.data.gameId : null);
         setManifestTouch((event.data.touch as ManifestTouch | null) ?? null);
       }
+      if (event.data?.type === "pe_aot_progress") {
+        if (exitInfoRef.current) return;
+        const progress = event.data as PeAotProgress;
+        setLoadingProgress(prev => {
+          if (!prev || prev.fadingOut) return prev;
+          return { ...prev, peAot: updatePeAotLoadingStatus(prev.peAot, progress) };
+        });
+        return;
+      }
       if (event.data?.type === "loading_progress") {
         const { phase, percent, label } = event.data;
         // Progress belonging to a load that already died is stale — a fresh load clears
@@ -1632,7 +1721,7 @@ export default function App() {
           // signals `first_present` (the real first flip). Hiding now exposes a black canvas
           // through CRT/DirectX/asset init.
           setIsLoadingApp(false);
-          setLoadingProgress({ phase: "booting", percent: 100, indeterminate: true });
+          setLoadingProgress(prev => ({ phase: "booting", percent: 0, indeterminate: true, peAot: prev?.peAot }));
           // Present mode resets with the presenter on each load — re-apply the saved preference.
           if (presentModeRef.current !== "off") {
             globalWorker?.postMessage({ type: "set_present_mode", mode: presentModeRef.current });
@@ -1644,7 +1733,7 @@ export default function App() {
           // Byte-counted phases (downloading/caching/installing) show a real bar; the rest
           // (loading/starting) have no measurable progress → indeterminate shimmer.
           const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch";
-          setLoadingProgress({ phase, percent: percent ?? 0, label, indeterminate: !determinate });
+          setLoadingProgress(prev => ({ phase, percent: percent ?? 0, label, indeterminate: !determinate, peAot: prev?.peAot }));
         }
       }
       if (event.data?.type === "perf_hint") {
@@ -1867,9 +1956,12 @@ export default function App() {
         touchDriver.reset();
         assertVirtualPad();
         inputDevice.commit({ immediate: true });
+        hostPointerTrackRef.current.reset();
         relativeIntent.reset();
-        hostPointerTrackRef.current.lose();
-        hostPointerTrackRef.current.setConfine(null);
+        if (pointerLockReleaseTimerRef.current) {
+          clearTimeout(pointerLockReleaseTimerRef.current);
+          pointerLockReleaseTimerRef.current = null;
+        }
         updatePointerLockIntent();
       }
       if (event.data?.type === "set_cursor_pos") {
@@ -2103,8 +2195,7 @@ export default function App() {
         inputDevice.setButtonsMask(event.buttons, "hw-mouse");
         inputDevice.commit();
         recordSample(inputView, 0, 0, event.movementX, event.movementY);
-        // The lock supplies motion directly; nothing here tracks an absolute host
-        // position, so releasing it must re-seat rather than resume an old one.
+        // Relative motion cannot establish an absolute host baseline.
         hostPointerTrackRef.current.lose();
         return;
       }
@@ -2230,7 +2321,7 @@ export default function App() {
         void audioEngine?.resumeIfNotPaused();
       }
 
-      const vk = hardwareKeyVk(event.code, event.keyCode);
+      const vk = hardwareKeyVk(event.code, event.keyCode, physicalKeysRef.current);
       inputDevice.setKey(vk, state === 1, "hw-key", state === 1 ? hardwareKeyText(event) : undefined);
       inputDevice.commit();
       recordSample(inputView, vk, state);
@@ -2378,6 +2469,7 @@ export default function App() {
     // Windows behavior where ShowCursor(FALSE) doesn't move the cursor. Seeding at screen
     // center would make LBUTTONUP jump to (width/2, height/2) mid-click (drag mismatch).
     const handlePointerLockChange = () => {
+      const wasLocked = pointerLockedRef.current;
       pointerLockedRef.current = document.pointerLockElement === canvas;
       syncCursorPresence();
       if (pointerLockedRef.current && !relativeIntent.get()) {
@@ -2392,10 +2484,14 @@ export default function App() {
         // seed we want; nothing to publish because the position has not changed.
       } else {
         // Lock was lost (commonly ESC, which is also Unreal's menu key — the browser
-        // force-exits lock on ESC). If the guest still wants relative mouse and the user did
-        // NOT deliberately release via Right Ctrl, arm a re-acquire. handlePointerDown
-        // re-requests on the next click (the reliable gesture); we also opportunistically
-        // attempt on the next pointermove via writePointer.
+        // force-exits lock on ESC). The next absolute-mode sample must resume from the
+        // guest's own cursor, not re-seat at the physical pointer's position — see
+        // HostPointerTrack.resumeFromLock.
+        if (wasLocked) hostPointerTrackRef.current.resumeFromLock();
+        // If the guest still wants relative mouse and the user did NOT deliberately
+        // release via Right Ctrl, arm a re-acquire. handlePointerDown re-requests on the
+        // next click (the reliable gesture); we also opportunistically attempt on the
+        // next pointermove via writePointer.
         if (relativeIntent.get() && !userReleasedLockRef.current) {
           // A browser-initiated exit rejects re-acquire for over a second, so the retry
           // cannot be a one-shot: arm the gesture listener as well, so the next trusted
@@ -2805,6 +2901,10 @@ export default function App() {
       // The armed capture-phase listener outlives this effect otherwise, and would keep
       // requesting lock against a stale canvasRef after unmount/remount.
       disarmPointerLockGesture();
+      if (pointerLockReleaseTimerRef.current) {
+        clearTimeout(pointerLockReleaseTimerRef.current);
+        pointerLockReleaseTimerRef.current = null;
+      }
       guestCursor.dispose();
       childSurface.dispose();
       // Keep loadApp exposed for buttons
@@ -3421,7 +3521,7 @@ export default function App() {
       {/* Top bar */}
       <header className={s["emu-topbar"]}>
         <button className={cx(s, "emu-topbar-btn", "emu-back-btn")} onClick={() => window.location.assign("/")} title="Back to game selection">
-          ← Menu
+          <ArrowLeft size={16} aria-hidden /> Menu
         </button>
         <div className={s["emu-game-title"]}>
           {(displayGame!.id !== "dev" || bundleDisplayName) && (
@@ -3435,7 +3535,8 @@ export default function App() {
         </div>
         <div className={s["emu-topbar-actions"]}>
           {networkTouched && (
-            <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network} onClick={() => setNetworkPanelOpen(true)} />
+            <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network}
+              roomComms={roomComms} onClick={() => setNetworkPanelOpen(true)} />
           )}
           <button
             className={cx(s, "emu-topbar-btn", isPaused && "emu-btn-active")}
@@ -3443,29 +3544,21 @@ export default function App() {
             disabled={workerStatus !== "ready" || isLoadingApp}
             title={isPaused ? "Resume" : "Pause"}
           >
-            {isPaused ? "▶" : "⏸"}
+            {isPaused ? <Play size={16} weight="fill" aria-hidden /> : <Pause size={16} weight="fill" aria-hidden />}
           </button>
           <button
             className={cx(s, "emu-topbar-btn", isFullscreen && "emu-btn-active")}
             onClick={toggleFullscreen}
             title={isFullscreen ? "Exit fullscreen (F11)" : "Fullscreen (F11)"}
           >
-            {isFullscreen ? (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path d="M5 1H1v4h1.5V2.5H5V1zM9 1v1.5h2.5V5H13V1H9zM1 9v4h4v-1.5H2.5V9H1zM11.5 11.5H9V13h4V9h-1.5v2.5z"/>
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path d="M1 5V1h4v1.5H2.5V5H1zM9 1h4v4h-1.5V2.5H9V1zM1 9h1.5v2.5H5V13H1V9zM11.5 11.5V9H13v4H9v-1.5h2.5z"/>
-              </svg>
-            )}
+            {isFullscreen ? <ArrowsIn size={16} aria-hidden /> : <ArrowsOut size={16} aria-hidden />}
           </button>
           <button
             className={cx(s, "emu-topbar-btn", devPanelOpen && "emu-btn-active")}
             onClick={toggleDevPanel}
             title="Developer tools"
           >
-            ···
+            <DotsThree size={19} weight="bold" aria-hidden />
           </button>
         </div>
       </header>
@@ -3476,7 +3569,7 @@ export default function App() {
             <small>Include setup.exe and every setup-*.bin part. Download your WGB or free cached files in Settings → Storage.</small>
           </div>
           <button className={s["emu-topbar-btn"]} disabled={isLoadingApp} onClick={() => installerInputRef.current?.click()}>Import full game</button>
-          <a className={s["emu-info-gog"]} href={displayGame!.gogUrl} target="_blank" rel="noopener noreferrer">Get it on GOG →</a>
+          <a className={s["emu-info-gog"]} href={displayGame!.gogUrl} target="_blank" rel="noopener noreferrer">Get it on GOG <ArrowRight size={14} aria-hidden /></a>
           <input ref={installerInputRef} type="file" accept=".exe,.bin" multiple hidden onChange={(e) => {
             if (e.target.files?.length) handleDroppedFiles(e.target.files);
             e.target.value = "";
@@ -3578,6 +3671,7 @@ export default function App() {
         <VirtualKeyboardSheet open={oskOpen} onClose={() => setOskOpen(false)} />
         {loadingProgress && !errorMessage && !exitInfo && (() => {
           const activeStage = loadPhaseStageIndex(loadingProgress.phase);
+          const { peAot, indeterminate } = loadingProgress;
           const status = loadPhaseStatus(loadingProgress.phase, gameDisplayName);
           return (
             <div className={cx(s, "loading-overlay", loadingProgress.fadingOut && "loading-overlay--done")}>
@@ -3599,17 +3693,25 @@ export default function App() {
                   ))}
                 </ol>
 
-                <div className={cx(s, "loading-overlay__bar-wrap", loadingProgress.indeterminate && "is-indeterminate")}>
+                {!peAot?.pending.length && (
                   <div
-                    className={s["loading-overlay__bar"]}
-                    style={loadingProgress.indeterminate ? undefined : { width: `${loadingProgress.percent}%` }}
-                  />
-                </div>
+                    className={cx(s, "loading-overlay__bar-wrap", indeterminate && "is-indeterminate")}
+                    role="progressbar"
+                    aria-label={status}
+                    aria-valuenow={indeterminate ? undefined : loadingProgress.percent}
+                  >
+                    <div
+                      className={s["loading-overlay__bar"]}
+                      style={indeterminate ? undefined : { width: `${loadingProgress.percent}%` }}
+                    />
+                  </div>
+                )}
 
-                <div className={s["loading-overlay__label"]}>
+                <div className={s["loading-overlay__label"]} role="status">
                   {status}
                   {loadingProgress.label ? ` · ${loadingProgress.label}` : ""}
                 </div>
+                {peAot && <PeAotLoading {...peAot} />}
               </div>
             </div>
           );
@@ -3669,6 +3771,7 @@ export default function App() {
           status={networkStatus}
           game={shareableGame}
           canRemember={!!consentRequest && !!consentGameKey}
+          roomComms={roomComms}
           onConnect={handleConsentConnect}
           onNotNow={handleConsentNotNow}
           onDisconnect={() => { consentDecisionRef.current = "denied"; dropNetwork(); }}

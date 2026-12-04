@@ -4,15 +4,12 @@ import { LanNetwork } from "../../src/worker/net/lan-network";
 import { RelayLink } from "../../src/worker/net/relay-link";
 import { WsaSocketTable, WsaFailure, WSA, ipv4Address } from "../../src/worker/modules/wsa-network";
 import { DirectPlaySession, DP, type SessionDesc } from "../../src/worker/modules/dplayx/session";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check: () => boolean, description: string): Promise<void> {
-    const deadline = Date.now() + 8000;
-    while (!check()) {
-        if (Date.now() >= deadline) throw new Error("Timed out: " + description);
-        await pause(5);
-    }
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function failure(operation: () => unknown, code: number): void {
     try { operation(); throw new Error("Expected Winsock failure " + code); }
     catch (error) {
@@ -41,8 +38,8 @@ test("Winsock UDP/IPX/TCP and DirectPlay compose through a real polling relay, i
     const port = await server.listen(), url = "http://127.0.0.1:" + port;
     const na = new LanNetwork(Uint8Array.of(2, 0, 0, 3, 0, 1));
     const nb = new LanNetwork(Uint8Array.of(2, 0, 0, 3, 0, 2));
-    const la = new RelayLink(url, "composition", na, { transports: ["polling"] });
-    const lb = new RelayLink(url, "composition", nb, { transports: ["polling"] });
+    const la = new RelayLink(url, "composition", na, { transports: ["polling"], agent: relayAgent });
+    const lb = new RelayLink(url, "composition", nb, { transports: ["polling"], agent: relayAgent });
     na.attach(la); nb.attach(lb);
     const a = new WsaSocketTable(na), b = new WsaSocketTable(nb);
     const host = new DirectPlaySession(nb, 5000), client = new DirectPlaySession(na, 5000);

@@ -50,6 +50,10 @@ export function setRegionContents(hRgn: number, region: DcClipRegion): boolean {
     return true;
 }
 
+export function isRegionHandle(handle: number): boolean {
+    return _regionStore.has(handle);
+}
+
 const ERROR_REGION = 0;
 
 /** RECT is 16 bytes; a guest pointer is validated over that whole extent before use. */
@@ -66,8 +70,8 @@ const POINT_SIZE = 8;
 // detect (a dialog that measures a font through DPtoLP under a non-MM_TEXT mode
 // gets a nonsense point size back and asks for a nonsense font).
 //
-// Only the coordinate queries consume it: our primitives draw in device space, so
-// nothing here silently rescales existing output.
+// Drawing backends use device coordinates. Win32 entry points that accept
+// logical rectangles map them before passing them to a drawing backend.
 
 const MM_TEXT = 1;
 const MM_LOMETRIC = 2;
@@ -179,6 +183,13 @@ export function applyMapMode(m: DcMapping, mode: number, res = screenRes()): boo
     return true;
 }
 
+export function dcFontScale(hdc: number): number {
+    const mapping = readMapping(hdc);
+    if (mapping.mapMode === MM_TEXT || !mapping.wndExtY) return 1;
+    const scale = Math.abs(mapping.vportExtY / mapping.wndExtY);
+    return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+
 /** Logical → device (Wine's construct_window_to_viewport, win32u/dc.c:417). */
 export function lpToDp(m: DcMapping, x: number, y: number): { x: number; y: number } {
     const scaleX = m.vportExtX / m.wndExtX;
@@ -187,6 +198,16 @@ export function lpToDp(m: DcMapping, x: number, y: number): { x: number; y: numb
         x: Math.round(x * scaleX + (m.vportOrgX - scaleX * m.wndOrgX)),
         y: Math.round(y * scaleY + (m.vportOrgY - scaleY * m.wndOrgY)),
     };
+}
+
+/** Map both corners so the mapped extent keeps its direction and rounding. */
+export function mapLogicalRectToDevice(
+    hdc: number, x: number, y: number, width: number, height: number,
+): [number, number, number, number] {
+    const mapping = readMapping(hdc);
+    const origin = lpToDp(mapping, x, y);
+    const end = lpToDp(mapping, x + width, y + height);
+    return [origin.x, origin.y, end.x - origin.x, end.y - origin.y];
 }
 
 /** Device → logical: the inverse transform. Null when it has no inverse (zero extent). */
