@@ -460,6 +460,10 @@ export class PageTableManager {
         return this.pagingEnabled;
     }
 
+    syncPagingFromCr0(cr0: number): void {
+        this.pagingEnabled = (cr0 & CR0_PG) !== 0;
+    }
+
     /** Harness `footprint`: PTE census over guest RAM (present RW / present RO / not present). */
     pageCensus(): { pagingEnabled: boolean; ramPages: number; presentRw: number; presentRo: number; notPresent: number } {
         const mem = this.getMemory();
