@@ -1347,7 +1347,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     }
 
     getTransform(type: number): Float32Array | null {
-        return this.transforms.get(type) ?? null;
+        const matrix = this.transforms.get(type);
+        if (matrix) return matrix;
+        // A valid unset transform has the identity value at creation and after Reset.
+        if (type === D3DTS_VIEW || type === D3DTS_PROJECTION
+            || (type >= D3DTS_TEXTURE0 && type < D3DTS_TEXTURE0 + 8)
+            || (type >= D3DTS_WORLD && type < D3DTS_WORLD + 256)) {
+            return identityMatrix();
+        }
+        return null;
     }
 
     // Reused per-draw texture-matrix list (index = stage 0..2); zero-alloc hot path.
