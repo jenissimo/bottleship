@@ -2141,6 +2141,8 @@ export class Direct3DDevice7Object extends BaseComObject implements FFPLightingS
     resetToDefaults(): void {
         // Reset render states to defaults
         this.renderStates.set(EMPTY_RENDER_STATES);
+        // Device7 applies fixed-function lighting unless the guest explicitly disables it.
+        this.renderStates[D3DRENDERSTATE_LIGHTING] = 1;
         // Reset texture stage states to defaults
         this.textureStageStates.set(EMPTY_TEX_STATES);
 
