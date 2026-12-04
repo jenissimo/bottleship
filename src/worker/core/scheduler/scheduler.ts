@@ -979,6 +979,11 @@ export class Scheduler {
         for (const t of this.threads.values()) {
             if (t.state === ThreadState.WAITING && t.waitInfo) this.waitEngine.registerWait(t);
         }
+        // The restored guest may already be about to enter this stub. Its address
+        // is saved, but the new worker's dispatcher needs the host handler.
+        if (this.apcDispatchStub && this.process) {
+            this.registerAlertedApcDispatch(this.process);
+        }
     }
 
     private readInsnCounterForRestore(): number {
@@ -4535,6 +4540,17 @@ export class Scheduler {
     private apcDispatchStub = 0;
     private apcDispatchGeneration = -1;
 
+    private registerAlertedApcDispatch(process: Process): void {
+        this.apcDispatchGeneration = process.resetGeneration;
+        process.dispatcher.register('bottleship.runtime', 'DispatchAlertedApcs', ctx => {
+            const tid = this.getCurrentThreadId();
+            const result = this.alertedWaitResults.get(tid) ?? WAIT_IO_COMPLETION;
+            this.alertedWaitResults.delete(tid);
+            return dispatchThreadApcs(this, process.dispatcher.callbackManager,
+                ctx, 'AlertedWait:APC', 0, () => result) ?? result;
+        });
+    }
+
     /**
      * An APC arriving after a wait has parked must execute before the wait returns.
      * Redirect only the saved owner context to an ordinary zero-argument thunk;
@@ -4550,14 +4566,7 @@ export class Scheduler {
             ]);
             if (Mem.writeBytes(stub.baseAddress, stub.stubCode) !== stub.stubCode.length) return;
             this.apcDispatchStub = stub.exportTable.get('dispatchalertedapcs') ?? 0;
-            this.apcDispatchGeneration = process.resetGeneration;
-            process.dispatcher.register('bottleship.runtime', 'DispatchAlertedApcs', ctx => {
-                const tid = this.getCurrentThreadId();
-                const result = this.alertedWaitResults.get(tid) ?? WAIT_IO_COMPLETION;
-                this.alertedWaitResults.delete(tid);
-                return dispatchThreadApcs(this, process.dispatcher.callbackManager,
-                    ctx, 'AlertedWait:APC', 0, () => result) ?? result;
-            });
+            this.registerAlertedApcDispatch(process);
         }
         if (!this.apcDispatchStub) return;
         const context = thread.context;

@@ -2,29 +2,25 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { createTimerExports } from "../../src/worker/modules/mss32/timer";
 import type { MSSContext } from "../../src/worker/modules/mss32/context";
-import { clearTimerHandler, getTimerHandler } from "../../src/worker/core/scheduler/timer-wheel";
+import { clearTimerHandler, TimerWheel } from "../../src/worker/core/scheduler/timer-wheel";
 import { TimerKind } from "../../src/worker/core/scheduler/types";
+import { TimeService } from "../../src/worker/runtime/time";
 
 type Posted = { callbackAddr: number; args: number[]; onReturn?: () => void };
 const CB = 0x401000, USER = 0x1234;
 const system = System.getInstance();
 const saved = { scheduler: system.scheduler, process: system.process, isExiting: system.isExiting };
-afterEach(() => Object.assign(system, saved));
+afterEach(() => {
+    Object.assign(system, saved);
+    clearTimerHandler(TimerKind.MSS_TIMER);
+});
 
 /** A scheduler whose timer pump is a plain queue; `pump: false` = no pump thread. */
-function rig(pump = true) {
-    const fires = new Map<number, () => void>();
+function rig(pump = true, timerWheel = new TimerWheel(), callback = CB) {
     let queue: Posted[] = [];
-    let nextWheelId = 1;
+    let now = TimeService.getInstance().nowMs();
     const scheduler = {
-        timerWheel: {
-            add: (_ms: number, _periodic: boolean, kind: TimerKind, owner: number) => {
-                const id = nextWheelId++;
-                fires.set(id, () => getTimerHandler(kind)!(owner, 0, id));
-                return id;
-            },
-            cancel: (id: number) => fires.delete(id),
-        },
+        timerWheel,
         ensureTimerPumpThread: () => {},
         postTimerCallback: (callbackAddr: number, args: number[], onReturn?: () => void) =>
             pump && (queue.push({ callbackAddr, args: [...args], onReturn }), true),
@@ -33,19 +29,33 @@ function rig(pump = true) {
     };
     Object.assign(system, { scheduler, process: {}, isExiting: false });
     const ctx = { timers: new Map(), nextTimerId: 1, pendingTimerCallbacks: [] } as unknown as MSSContext;
-    clearTimerHandler(TimerKind.MSS_TIMER);
     const api = createTimerExports(ctx);
     const call = (name: string, ...args: number[]) => api[name]!({} as never, new Uint8Array(0), args);
-    const tick = () => [...fires.values()].forEach((fn) => fn());
+    const tick = () => timerWheel.poll(now += 20);
     /** Run the pump: deliver every queued callback and report what ran. */
     const drain = () => { const ran = queue; queue = []; ran.forEach((cb) => cb.onReturn?.()); return ran; };
-    const h = call("_AIL_register_timer@4", CB);
+    const h = call("_AIL_register_timer@4", callback);
     call("_AIL_set_timer_user@8", h, USER);
     call("_AIL_set_timer_frequency@8", h, 100);
     return { ctx, call, tick, drain, h, lose: () => { queue = []; } };
 }
 
 describe("MSS32 AIL timer on the timer pump", () => {
+    test("binds timer callbacks to the Miles context after a runtime restart", () => {
+        const wheel = new TimerWheel();
+        const first = rig(true, wheel);
+        first.call("_AIL_start_timer@4", first.h);
+        first.tick();
+        expect(first.drain().map(cb => cb.callbackAddr)).toEqual([CB]);
+
+        wheel.reset();
+        first.ctx.timers.clear();
+        const second = rig(true, wheel, CB + 4);
+        second.call("_AIL_start_timer@4", second.h);
+        second.tick();
+        expect(second.drain().map(cb => cb.callbackAddr)).toEqual([CB + 4]);
+    });
+
     test("posts with the user arg and coalesces ticks until the callback returns", () => {
         const r = rig();
         r.call("_AIL_start_timer@4", r.h);

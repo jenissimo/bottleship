@@ -594,7 +594,7 @@ export class DirectInputDeviceObject extends BaseComObject {
         o.actionMapGuid = d.actionMapGuid;
         o.seq = d.seq;
         o.mousePollPrevButtons = d.mousePollPrevButtons;
-        if (o.notifyEvent) notifyRegistry.setEventNotification(o, o.notifyEvent);
+        notifyRegistry.restoreEventNotification(o);
         if (o.acquired && o.exclusive && o.deviceType === "mouse") setExclusiveMouseOwner(o, true);
         return o;
     }
@@ -657,6 +657,9 @@ export class DInput implements IModule {
                 const st = saved as unknown as DInputSavestate;
                 this.savedActionMaps = new Map(st.savedActionMaps.map(([k, v]) => [k, structuredClone(v)]));
                 System.getInstance().inputManager.restoreDInputBuffers(st.input);
+                // Resources have restored the devices and their handles before this
+                // participant runs. Reconnect their producer in the fresh worker.
+                if (notifyRegistry.armedCount) this.armDInputNotifier();
             },
         });
     }
