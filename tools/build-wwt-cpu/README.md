@@ -21,9 +21,9 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py WebWindows-5c8
 sha256sum public/wwt-provider/wwt_abi11.wasm
 ```
 
-The shipped fast compiler SHA-256 is `40817b65d69598ef500d893ace3f8936f3c55115580f97f4c61417a452cf9fa0`.
+The shipped fast compiler SHA-256 is `0bc2630dce9e33c320fc0a5019e33e476c933ce6fe5bb46d98865a94489b0a6c`.
 
-Both providers apply `x87-local-state.patch` after the exact-integer stack patches. It forwards binary64 stack values within consecutive x87 instructions. Native state stores remain eager for faults and dispatcher exits. The fast compiler also applies [`abi11-condition-flags.patch`](abi11-condition-flags.patch). The condition helper used by `SETcc` evaluates only the flags read by the condition codes that occur in the module instead of computing all lazy flags.
+Both providers apply `x87-local-state.patch` after the exact-integer stack patches. It forwards binary64 stack values within consecutive x87 instructions. Native state stores remain eager for faults and dispatcher exits. The fast compiler also applies [`abi11-condition-flags.patch`](abi11-condition-flags.patch). The condition helper used by `SETcc` evaluates only the flags read by the condition codes that occur in the module instead of computing all lazy flags. The fast compiler also applies [`abi11-rep-fill.patch`](abi11-rep-fill.patch). It fills repeated word and dword patterns of bounded forward `REP STOSW`/`REP STOSD` 16 bytes at a time and finishes the tail with the existing stores. Repeated bytes keep the existing fill.
 
 Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from the optional submodule.
 
