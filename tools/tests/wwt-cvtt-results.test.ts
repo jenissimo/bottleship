@@ -1,0 +1,40 @@
+import { expect, test } from 'bun:test';
+import { BottleShipMachine } from '../../src/worker/wwt/machine';
+import { WwtCompiler } from '../../src/worker/wwt/translator';
+
+test('CVTT scalar and packed lanes produce the x86 integer-indefinite bit pattern', async () => {
+    const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm), 4 << 20);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const { GPR, XMM, PREEMPT_AT } = machine.abi.cpu;
+        const ram = new Uint8Array(machine.memory.buffer);
+        const words = new Uint32Array(ram.buffer);
+        const values = [NaN, Infinity, -Infinity, -0, 7.99, -7.99, -2147483648.9, 2147483647.9, 2147483648, -2147483904];
+        for (const [index, [prefix, opcode, single, packed]] of [
+            [0xf3, 0x2c, true, false], [0xf2, 0x2c, false, false],
+            [0xf3, 0x5b, true, true], [0x66, 0xe6, false, true],
+        ].entries()) {
+            const pc = 0x20000 + index * 4096;
+            ram.set([Number(prefix), 0x0f, Number(opcode), 0xc0, 0xc3], pc);
+            for (let start = 0; start < values.length; start++) {
+                const input = single ? new Float32Array(ram.buffer, cpu + XMM, 4)
+                    : new Float64Array(ram.buffer, cpu + XMM, 2);
+                input.set(Array.from(input, (_, lane) => values[(start + lane) % values.length]!));
+                const expected = Array.from(input, value => Number.isFinite(value) && Math.trunc(value) >= -2147483648
+                    && Math.trunc(value) < 2147483648 ? Math.trunc(value) >>> 0 : 0x80000000);
+                words[(cpu + GPR + 16) >>> 2] = 0x54000;
+                words[0x54000 >>> 2] = machine.stopAddress;
+                words[(cpu + PREEMPT_AT) >>> 2] = 0x70000000;
+                expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+                if (packed) {
+                    if (!single) expected.push(0, 0);
+                    expect(Array.from(new Uint32Array(ram.buffer, cpu + XMM, 4))).toEqual(expected);
+                } else {
+                    expect(words[(cpu + GPR) >>> 2]).toBe(expected[0]);
+                }
+            }
+        }
+    } finally { machine.dispose(); }
+});
