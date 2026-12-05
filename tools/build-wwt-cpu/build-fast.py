@@ -16,7 +16,7 @@ RUST_COMMIT = "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4"
 WINE_PROVIDER_SHA256 = "95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42"
 CI_REGISTRY = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
 PATCHES = [ROOT / name for name in ("abi11-osr-preempt.patch", "abi11-pe-progress.patch", "x86-coverage.patch",
-                                    "abi11-bcd-exact.patch", "fast-exact-copies-masked-stores.patch", "x87-local-state.patch")]
+                                    "abi11-bcd-exact.patch", "fast-exact-copies-masked-stores.patch", "x87-local-state.patch", "abi11-condition-flags.patch")]
 
 
 def sha256(file):

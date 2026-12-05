@@ -1,0 +1,195 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index dba319d..13153aa 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -144,6 +144,7 @@ pub struct ModuleGen<'a> {
+     pub code64: bool,
+     helpers: Vec<Helper>,
+     helper_types: Vec<(Vec<Ty>, Ty)>,
++    lazy_conditions: u8,
+     /// Names of the native implementations the functions leave through or
+     /// try, with the number of constant arguments they take after the CPU
+     /// state.
+@@ -164,6 +165,7 @@ impl<'a> ModuleGen<'a> {
+         // The flag helpers come first, in every module.
+         let mut helpers = vec![Helper::Eflags, Helper::EvalCond];
+         let mut natives = vec![];
++        let mut lazy_conditions = 0;
+         for f in funcs {
+             for b in &f.blocks {
+                 let native = match &b.term {
+@@ -176,11 +178,18 @@ impl<'a> ModuleGen<'a> {
+                         natives.push(n);
+                     }
+                 }
+-                for inst in &b.insts {
++                for (i, inst) in b.insts.iter().enumerate() {
+                     if matches!(inst.op, Op::RoundPc { .. }) && !helpers.contains(&Helper::RoundSignificand24) {
+                         helpers.push(Helper::RoundSignificand24);
+                     }
+-                    if let Op::CallHelper(h, _) = &inst.op {
++                    if let Op::CallHelper(h, args) = &inst.op {
++                        if *h == Helper::EvalCond {
++                            let cc = b.insts[..i].iter().rfind(|inst| inst.dst == Some(args[0]));
++                            lazy_conditions |= match cc.map(|inst| &inst.op) {
++                                Some(Op::Const(c)) => 1 << ((c & 15) >> 1),
++                                _ => u8::MAX,
++                            };
++                        }
+                         if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
+                             helpers.push(Helper::Eflags64);
+                         }
+@@ -198,6 +207,7 @@ impl<'a> ModuleGen<'a> {
+             code64,
+             helpers,
+             helper_types: vec![],
++            lazy_conditions,
+             natives,
+             names: HashMap::new(),
+             code: None,
+@@ -464,7 +474,7 @@ impl<'a> ModuleGen<'a> {
+                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                 _ => eflags,
+             };
+-            code.function(&gen_helper(h, eflags));
++            code.function(&gen_helper(h, eflags, self.lazy_conditions));
+         }
+         let mut residue = Vec::with_capacity(funcs.len());
+         // Trapping accesses, at first by their offset in the code section's
+@@ -3267,8 +3277,100 @@ fn emit_e(out: &mut Vec<W<'static>>, e: &E, map: [u32; 4]) {
+     }
+ }
+ 
++/// Evaluate only the flags read by the condition. Equal expressions use
++/// the same branch target and each pair of conditions shares one formula.
++fn gen_lazy_condition(out: &mut Vec<W<'static>>, mask: u8, eflags: u32) {
++    let groups: Vec<u8> = (0..8).filter(|cc| mask & (1 << cc) != 0).collect();
++    let fallback = groups.len() as u32;
++    out.push(W::Block(BlockType::Empty));
++    for _ in &groups {
++        out.push(W::Block(BlockType::Empty));
++    }
++    out.push(W::LocalGet(0));
++    out.push(W::I32Const(1));
++    out.push(W::I32ShrU);
++    out.push(W::I32Const(7));
++    out.push(W::I32And);
++    let branches = (0..8).map(|cc| groups.iter().position(|g| *g == cc)
++        .map_or(fallback, |i| i as u32)).collect::<Vec<_>>();
++    out.push(W::BrTable(Cow::Owned(branches), fallback));
++
++    let kinds: Vec<_> = flags::all_kinds().collect();
++    for cc in groups {
++        out.push(W::End);
++        let cc = Cc::from_u8(cc * 2);
++        let mut formulas = Vec::new();
++        let indices: Vec<_> = kinds.iter().map(|&kind| {
++            let formula = flags::cond(cc, kind);
++            formulas.iter().position(|e| *e == formula).unwrap_or_else(|| {
++                formulas.push(formula);
++                formulas.len() - 1
++            }) as u32
++        }).collect();
++
++        out.push(W::Block(BlockType::Empty));
++        for _ in &formulas {
++            out.push(W::Block(BlockType::Empty));
++        }
++        // Match the kind indexing of the i386 EFLAGS helper.
++        out.push(W::LocalGet(1));
++        out.push(W::I32Const(0xff));
++        out.push(W::I32And);
++        out.push(W::I32Const(3));
++        out.push(W::I32Mul);
++        out.push(W::LocalGet(1));
++        out.push(W::I32Const(8));
++        out.push(W::I32ShrU);
++        out.push(W::I32Const(3));
++        out.push(W::I32And);
++        out.push(W::I32Add);
++        out.push(W::BrTable(Cow::Owned(indices), formulas.len() as u32));
++        let result = |out: &mut Vec<W<'static>>| {
++            out.push(W::LocalGet(0));
++            out.push(W::I32Const(1));
++            out.push(W::I32And);
++            out.push(W::I32Xor);
++            out.push(W::Return);
++        };
++        for formula in &formulas {
++            out.push(W::End);
++            emit_e(out, formula, [2, 3, 4, 5]);
++            result(out);
++        }
++        out.push(W::End);
++        emit_e(out, &flags::cond_from_eflags(cc, E::Fr), [2; 4]);
++        result(out);
++    }
++    out.push(W::End);
++    gen_eager_condition(out, eflags);
++}
++
++fn gen_eager_condition(out: &mut Vec<W<'static>>, eflags: u32) {
++    for p in 1..=5 {
++        out.push(W::LocalGet(p));
++    }
++    out.push(W::Call(eflags));
++    out.push(W::LocalSet(6));
++    out.push(W::Block(BlockType::Empty));
++    for _ in 0..16 {
++        out.push(W::Block(BlockType::Empty));
++    }
++    out.push(W::LocalGet(0));
++    out.push(W::I32Const(15));
++    out.push(W::I32And);
++    out.push(W::BrTable(Cow::Owned((0..16).collect()), 16));
++    for cc in 0..16u8 {
++        out.push(W::End);
++        let e = flags::cond_from_eflags(Cc::from_u8(cc), E::Fr);
++        emit_e(out, &e, [6, 6, 6, 6]);
++        out.push(W::Return);
++    }
++    out.push(W::End);
++    out.push(W::I32Const(0));
++}
++
+ /// `eflags`: the function index of the Eflags helper.
+-fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
++fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Function {
+     let mut out: Vec<W<'static>> = vec![];
+     let mut locals: Vec<ValType> = vec![];
+     match h {
+@@ -3304,29 +3406,13 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
+             out.push(W::I32And);
+         }
+         Helper::EvalCond => {
+-            // params: cc fk fr fa fb fc; local 6 = eflags
++            // params: cc fk fr fa fb fc; local 6 holds EFLAGS on the fallback path.
+             locals.push(ValType::I32);
+-            for p in 1..=5 {
+-                out.push(W::LocalGet(p));
+-            }
+-            out.push(W::Call(eflags));
+-            out.push(W::LocalSet(6));
+-            out.push(W::Block(BlockType::Empty));
+-            for _ in 0..16 {
+-                out.push(W::Block(BlockType::Empty));
+-            }
+-            out.push(W::LocalGet(0));
+-            out.push(W::I32Const(15));
+-            out.push(W::I32And);
+-            out.push(W::BrTable(Cow::Owned((0..16).collect()), 16));
+-            for cc in 0..16u8 {
+-                out.push(W::End);
+-                let e = flags::cond_from_eflags(Cc::from_u8(cc), E::Fr);
+-                emit_e(&mut out, &e, [6, 6, 6, 6]);
+-                out.push(W::Return);
++            if lazy_conditions != 0 {
++                gen_lazy_condition(&mut out, lazy_conditions, eflags);
++            } else {
++                gen_eager_condition(&mut out, eflags);
+             }
+-            out.push(W::End);
+-            out.push(W::I32Const(0));
+         }
+         Helper::Eflags64 => {
+             // params: fk (i32), fr fa fb fc (i64)
