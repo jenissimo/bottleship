@@ -25,6 +25,10 @@ function canMapWasmTrap(): boolean {
     return supportsTrapOffsets = false;
 }
 
+const HEAP_LIMIT = 3.75 * 1024 ** 3;
+const HEAP_STEP = 64 << 20;
+const HEAP_MIN_STEP = 16 << 20;
+
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
 type PeProgressSink = (phase: number, completed: number, total: number) => void;
@@ -49,6 +53,7 @@ export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
     private wasm: TranslatorExports;
+    private heapMark = Infinity;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly cacheId: string, private readonly peProgress?: PeProgressSink) {
@@ -122,6 +127,7 @@ export class WwtCompiler {
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
             throw new Error("WWT compiler lacks the requested PE AOT policy");
         }
+        if (this.peProgress) this.reserveHeap(Math.max(HEAP_STEP, file.length * 4));
         const input = ex.wwt_alloc(file.length) >>> 0;
         const profileBytes = Math.max(profile.length, 1) * 8;
         const seeds = ex.wwt_alloc(profileBytes) >>> 0;
@@ -143,8 +149,40 @@ export class WwtCompiler {
         }
     }
 
+    // Rust's allocator grows linear memory by the bytes it needs right now. A whole-PE
+    // translation then calls memory.grow thousands of times, which in Chrome costs
+    // milliseconds each and stalls Wasm compilation in other workers. Keep a
+    // geometric reserve instead, taken as one allocation and released to the allocator.
+    private reserveHeap(bytes: number): void {
+        const ex = this.wasm;
+        const size = ex.memory.buffer.byteLength;
+        const length = Math.min(bytes, HEAP_LIMIT - size);
+        if (length >= HEAP_MIN_STEP) {
+            try {
+                const at = ex.wwt_alloc(length) >>> 0;
+                if (at) ex.wwt_free(at, length);
+            } catch {
+                this.heapMark = HEAP_LIMIT;
+                return;
+            }
+        }
+        this.heapMark = Math.min(ex.memory.buffer.byteLength, HEAP_LIMIT);
+    }
+
+    private growHeap(): void {
+        const size = this.wasm.memory.buffer.byteLength;
+        if (size <= this.heapMark) return;
+        // A whole-PE translation that outgrows this cannot finish below 4 GiB and only
+        // competes with the guest until it fails; leave the image to demand translation.
+        if (size > HEAP_LIMIT) throw new Error(`PE translation exceeded ${HEAP_LIMIT / 2 ** 20} MiB`);
+        this.reserveHeap(Math.max(HEAP_STEP, size >>> 1));
+    }
+
     private instantiate(): TranslatorExports {
-        const imports = { bottleship: { pe_progress: this.peProgress ?? (() => {}) } };
+        const progress = this.peProgress;
+        const imports = { bottleship: { pe_progress: progress
+            ? (phase: number, completed: number, total: number) => { this.growHeap(); progress(phase, completed, total); }
+            : () => {} } };
         return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
     }
 
