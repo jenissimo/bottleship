@@ -1,0 +1,270 @@
+diff --git a/crates/wwt-wasm/src/lib.rs b/crates/wwt-wasm/src/lib.rs
+index 3c9dfc8..2664768 100644
+--- a/crates/wwt-wasm/src/lib.rs
++++ b/crates/wwt-wasm/src/lib.rs
+@@ -107,6 +107,9 @@ pub unsafe extern "C" fn wwt_translate(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
++        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
++    }
+     let src = FlatCode { base, bytes: code };
+     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+         Ok(t) => result(t.wasm),
+@@ -180,6 +183,9 @@ unsafe fn translate_pe_impl(
+         flags,
+     );
+     cfg.codegen.guest_limit = guest_limit(flags);
++    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
++        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
++    }
+     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
+         return result(vec![]);
+     };
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index dba319d..063a712 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -2539,6 +2539,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+                     self.emit(W::End);
+                 }
+             }
++            Op::MemFillPattern { dst, val, len, size } => self.fill_pattern(*dst, *val, *len, *size),
+             Op::MemCopy { dst, src, len } => {
+                 // With 64-bit memory the code-write check needs the range
+                 // checked (the store map covers the guest region only).
+@@ -2816,6 +2817,60 @@ impl<'g, 'a> FnGen<'g, 'a> {
+     }
+ 
+     /// Notifies the host for each code page in [addr, addr+len).
++    fn fill_pattern(&mut self, dst: V, val: V, len: V, size: u8) {
++        let cursor = self.tmp_i32b;
++        let vectors_end = self.tmp_i32;
++        let end = self.tmp_map;
++        let pattern = self.new_local(ValType::V128);
++        self.get(dst);
++        self.emit(W::LocalSet(cursor));
++        self.get(dst);
++        self.get(len);
++        self.emit(W::I32Add);
++        self.emit(W::LocalSet(end));
++        self.get(dst);
++        self.get(len);
++        self.emit(W::I32Const(-16));
++        self.emit(W::I32And);
++        self.emit(W::I32Add);
++        self.emit(W::LocalSet(vectors_end));
++
++        self.get(val);
++        self.emit(if size == 2 { W::I16x8Splat } else { W::I32x4Splat });
++        self.emit(W::LocalSet(pattern));
++        self.emit(W::Loop(BlockType::Empty));
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::LocalGet(pattern));
++        self.emit(W::V128Store(memarg(0, 0)));
++        self.fill_next(cursor, vectors_end, 16);
++        self.emit(W::End);
++
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::LocalGet(end));
++        self.emit(W::I32Ne);
++        self.emit(W::If(BlockType::Empty));
++        self.emit(W::Loop(BlockType::Empty));
++        self.emit(W::LocalGet(cursor));
++        self.get(val);
++        self.emit(if size == 2 { W::I32Store16(memarg(0, 0)) } else { W::I32Store(memarg(0, 0)) });
++        self.fill_next(cursor, end, size);
++        self.emit(W::End);
++        self.emit(W::End);
++        if self.m.cfg.smc_checks {
++            self.check_code_write_range(dst, len);
++        }
++    }
++
++    fn fill_next(&mut self, cursor: u32, end: u32, step: u8) {
++        self.emit(W::LocalGet(cursor));
++        self.emit(W::I32Const(i32::from(step)));
++        self.emit(W::I32Add);
++        self.emit(W::LocalTee(cursor));
++        self.emit(W::LocalGet(end));
++        self.emit(W::I32Ne);
++        self.emit(W::BrIf(0));
++    }
++
+     fn check_code_write_range(&mut self, addr: V, len: V) {
+         // if (code_writable) for (p = addr & ~0xfff; p < addr + len; p += 0x1000) check(p)
+         self.code_writable();
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 26f0f05..f3c1d1f 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -762,6 +762,13 @@ pub enum Op {
+         val: V,
+         len: V,
+     },
++    /// Repeats a little-endian word or dword over a range checked by the lifter.
++    MemFillPattern {
++        dst: V,
++        val: V,
++        len: V,
++        size: u8,
++    },
+     /// Reads a condition from the current flag state. Lowered away by the
+     /// flag pass before optimization.
+     Cond(Cc),
+@@ -810,7 +817,7 @@ impl Op {
+                 ..
+             } => vec![*addr, *expected, *new],
+             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
+-            Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
++            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => vec![*dst, *val, *len],
+             Op::CallHelper(_, args) => args.clone(),
+             Op::RoundPc { single, value } => vec![*single, *value],
+             Op::Math { a, b, .. } => vec![*a, *b],
+@@ -836,7 +843,7 @@ impl Op {
+                 ..
+             } => vec![addr, expected, new],
+             Op::MemCopy { dst, src, len } => vec![dst, src, len],
+-            Op::MemFill { dst, val, len } => vec![dst, val, len],
++            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => vec![dst, val, len],
+             Op::CallHelper(_, args) => args.iter_mut().collect(),
+             Op::RoundPc { single, value } => vec![single, value],
+             Op::Math { a, b, .. } => vec![a, b],
+@@ -854,6 +861,7 @@ impl Op {
+             | Op::AtomicCmpxchg { .. }
+             | Op::MemCopy { .. }
+             | Op::MemFill { .. }
++            | Op::MemFillPattern { .. }
+             | Op::FaultIf { .. } => true,
+             // Checked guest loads can fault; atomic loads order memory.
+             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
+@@ -871,7 +879,7 @@ impl Op {
+             | Op::StoreIf { mem, .. }
+             | Op::AtomicRmw { mem, .. }
+             | Op::AtomicCmpxchg { mem, .. } => mem.space == Space::Guest,
+-            Op::MemCopy { .. } | Op::MemFill { .. } => true,
++            Op::MemCopy { .. } | Op::MemFill { .. } | Op::MemFillPattern { .. } => true,
+             _ => false,
+         }
+     }
+@@ -1339,6 +1347,13 @@ impl fmt::Display for Op {
+                 VName(*val),
+                 VName(*len)
+             ),
++            Op::MemFillPattern { dst, val, len, size } => write!(
++                f,
++                "memfill_pattern.{size} {}, {}, {}",
++                VName(*dst),
++                VName(*val),
++                VName(*len)
++            ),
+             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
+             Op::Eflags => write!(f, "eflags"),
+             Op::RoundPc { single, value } => {
+diff --git a/crates/wwt/src/lift.rs b/crates/wwt/src/lift.rs
+index 0cfe365..64269b6 100644
+--- a/crates/wwt/src/lift.rs
++++ b/crates/wwt/src/lift.rs
+@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
+ 
+ use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
+ 
+-use crate::abi::{fault, flags as fl};
++use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
+ use crate::discover::{CodeSource, Discovery};
+ use crate::ir::*;
+ 
+@@ -62,6 +62,7 @@ const CPUID1_ECX: u32 = 0;
+ const CPUID_80000001_ECX: u32 = 0;
+ /// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
+ const CPUID7_EBX: u32 = 0;
++const REP_FILL_MAX_BYTES: u32 = 4096;
+ const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
+ const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
+ 
+@@ -77,6 +78,7 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
+ 
+ #[derive(Debug, Clone)]
+ pub struct LiftConfig {
++    pub rep_fill_limit: Option<u32>,
+     /// Emit null-region/guest-limit checks on accesses the translator cannot
+     /// prove valid.
+     pub mem_checks: bool,
+@@ -101,6 +103,7 @@ pub struct LiftConfig {
+ impl Default for LiftConfig {
+     fn default() -> Self {
+         LiftConfig {
++            rep_fill_limit: None,
+             mem_checks: true,
+             smc_checks: true,
+             strict_ordering: false,
+@@ -3342,12 +3345,30 @@ impl<'a> Lifter<'a> {
+                 let same = self.wop(BinOp::I32Eq, w, rep_, v);
+                 self.bin(BinOp::I32And, fwd, same)
+             };
++            let ok = if !self.x64() && size > 1 {
++                // A wrapped byte count must use scalar iterations so the
++                // copy cannot silently finish early.
++                let fits = self.bini(BinOp::I32LeU, ECX, u32::MAX / size);
++                self.bin(BinOp::I32And, ok, fits)
++            } else {
++                ok
++            };
++            let pattern_limit = self.cfg.rep_fill_limit.filter(|&limit| {
++                !self.x64() && !self.cfg.strict_ordering
++                    && limit > NULL_LIMIT + 16 + REP_FILL_MAX_BYTES
++                    && matches!(m, M::Stosw | M::Stosd)
++            });
++            let other = if pattern_limit.is_some() { self.new_block() } else { body };
+             let fast = self.new_block();
+             self.terminate(Term::Branch {
+                 cond: ok,
+                 t: fast,
+-                f: body,
++                f: other,
+             });
++            if let Some(limit) = pattern_limit {
++                self.switch_to(other);
++                self.rep_fill_pattern(size, len, limit, fwd, body, done);
++            }
+             self.switch_to(fast);
+             if matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq) {
+                 self.effect(Op::MemCopy {
+@@ -3407,6 +3428,36 @@ impl<'a> Lifter<'a> {
+         true
+     }
+ 
++    fn rep_fill_pattern(
++        &mut self, size: u32, len: V, limit: u32, forward: V, scalar: BlockId, done: BlockId,
++    ) {
++        // Check the count before using the shifted length. Leave small and
++        // long ranges, backward fills, and possible faults on the scalar
++        // path, where EDI and ECX retain their precise partial progress.
++        let min = 16 / size;
++        let count = self.bini(BinOp::I32Sub, ECX, min);
++        let short = self.bini(BinOp::I32LeU, count, REP_FILL_MAX_BYTES / size - min);
++        let start = self.bini(BinOp::I32Sub, EDI, NULL_LIMIT);
++        // Preserve the scalar path's existing 16-byte guest-limit margin.
++        let last = self.c32(limit - NULL_LIMIT - 16);
++        let last = self.bin(BinOp::I32Sub, last, len);
++        let in_ram = self.bin(BinOp::I32LeU, start, last);
++        let allowed = self.bin(BinOp::I32And, short, forward);
++        let allowed = self.bin(BinOp::I32And, allowed, in_ram);
++        let watched = self.load_native(Ty::I32, 4, crate::abi::cpu::CODE_WRITABLE);
++        let unwatched = self.is_zero(watched);
++        let allowed = self.bin(BinOp::I32And, allowed, unwatched);
++        let fill = self.new_block();
++        self.terminate(Term::Branch { cond: allowed, t: fill, f: scalar });
++        self.switch_to(fill);
++        let val = self.r32(EAX);
++        self.effect(Op::MemFillPattern { dst: EDI, val, len, size: size as u8 });
++        let end = self.bin(BinOp::I32Add, EDI, len);
++        self.set_gpr(EDI, end);
++        self.emit_to(ECX, Op::Const(0));
++        self.terminate(Term::Jump(done));
++    }
++
+     fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
+         let mut addr = self.read_reg(reg);
+         if self.x64() {
