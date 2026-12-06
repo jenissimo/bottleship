@@ -1,0 +1,261 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index edbc7f5..fb659b9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -62,6 +62,13 @@ codegen-units = 1
+ panic = "abort"
+ strip = true
+ 
++# The translator runs on the frame path: optimize it for speed.
++[profile.release-wasm.package.wwt]
++opt-level = 3
++
++[profile.release-wasm.package.wwt-wasm]
++opt-level = 3
++
+ # The native heap runs on every allocation: optimize it for speed.
+ [profile.release-wasm.package.wwt-heap]
+ opt-level = 3
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 13153aa..e031c10 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -474,7 +474,12 @@ impl<'a> ModuleGen<'a> {
+                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                 _ => eflags,
+             };
+-            code.function(&gen_helper(h, eflags, self.lazy_conditions));
++            HELPER_BODIES.with(|cache| {
++                let mut cache = cache.borrow_mut();
++                let body = cache.entry((h, eflags, self.lazy_conditions))
++                    .or_insert_with(|| gen_helper(h, eflags, self.lazy_conditions).into_raw_body());
++                code.raw(body);
++            });
+         }
+         let mut residue = Vec::with_capacity(funcs.len());
+         // Trapping accesses, at first by their offset in the code section's
+@@ -3370,6 +3375,13 @@ fn gen_eager_condition(out: &mut Vec<W<'static>>, eflags: u32) {
+ }
+ 
+ /// `eflags`: the function index of the Eflags helper.
++// Helper bodies depend only on the helper, the Eflags index and the
++// condition set, and most modules carry the same few: encode each once per
++// thread.
++thread_local! {
++    static HELPER_BODIES: std::cell::RefCell<HashMap<(Helper, u32, u8), Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
++}
++
+ fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Function {
+     let mut out: Vec<W<'static>> = vec![];
+     let mut locals: Vec<ValType> = vec![];
+diff --git a/crates/wwt/src/ir.rs b/crates/wwt/src/ir.rs
+index 26f0f05..061eabf 100644
+--- a/crates/wwt/src/ir.rs
++++ b/crates/wwt/src/ir.rs
+@@ -793,7 +793,31 @@ pub enum Op {
+ 
+ impl Op {
+     /// Registers read by the operation.
+-    pub fn uses(&self) -> Vec<V> {
++    /// Registers read by the operation, without a heap allocation for
++    /// the fixed-arity operations (the passes call this per instruction).
++    pub fn uses(&self) -> Uses {
++        match self {
++            Op::Const(_) | Op::Cond(_) | Op::Eflags => Uses::new(&[]),
++            Op::Copy(a) | Op::Un(_, a) => Uses::new(&[*a]),
++            Op::Bin(_, a, b) => Uses::new(&[*a, *b]),
++            Op::Select { cond, t, f } => Uses::new(&[*cond, *t, *f]),
++            Op::Load { addr, .. } => Uses::new(&[*addr]),
++            Op::Store { addr, val, .. } => Uses::new(&[*addr, *val]),
++            Op::StoreIf { cond, addr, val, .. } => Uses::new(&[*cond, *addr, *val]),
++            Op::AtomicRmw { addr, val, .. } => Uses::new(&[*addr, *val]),
++            Op::AtomicCmpxchg { addr, expected, new, .. } => Uses::new(&[*addr, *expected, *new]),
++            Op::MemCopy { dst, src, len } => Uses::new(&[*dst, *src, *len]),
++            Op::MemFill { dst, val, len } => Uses::new(&[*dst, *val, *len]),
++            Op::RoundPc { single, value } => Uses::new(&[*single, *value]),
++            Op::Math { a, b, .. } => Uses::new(&[*a, *b]),
++            Op::FaultIf { cond, info, .. } => Uses::new(&[*cond, *info]),
++            Op::CallHelper(_, args) | Op::Vec(_, args) if args.len() <= 4 => Uses::new(args),
++            _ => Uses::heap(self.uses_vec()),
++        }
++    }
++
++    /// Registers read by the operation.
++    pub fn uses_vec(&self) -> Vec<V> {
+         match self {
+             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
+             Op::Copy(a) | Op::Un(_, a) => vec![*a],
+@@ -983,18 +1007,18 @@ impl Term {
+         }
+     }
+ 
+-    pub fn uses(&self) -> Vec<V> {
++    pub fn uses(&self) -> Uses {
+         match self {
+-            Term::Branch { cond, .. } => vec![*cond],
++            Term::Branch { cond, .. } => Uses::new(&[*cond]),
+             Term::Switch {
+                 index, fallback, ..
+-            } => vec![*index, *fallback],
++            } => Uses::new(&[*index, *fallback]),
+             Term::Call {
+                 target: CallTarget::Indirect(v),
+                 ..
+-            } => vec![*v],
+-            Term::Ret(v) | Term::JmpInd(v) => vec![*v],
+-            _ => vec![],
++            } => Uses::new(&[*v]),
++            Term::Ret(v) | Term::JmpInd(v) => Uses::new(&[*v]),
++            _ => Uses::new(&[]),
+         }
+     }
+ 
+@@ -1431,3 +1455,53 @@ impl fmt::Display for Function {
+         Ok(())
+     }
+ }
++
++/// The registers an operation or terminator reads: up to four inline.
++#[derive(Debug, Clone)]
++pub struct Uses {
++    inline: [V; 4],
++    len: u8,
++    heap: Option<Vec<V>>,
++}
++
++impl Uses {
++    #[inline]
++    pub fn new(vs: &[V]) -> Uses {
++        let mut inline = [0; 4];
++        inline[..vs.len()].copy_from_slice(vs);
++        Uses { inline, len: vs.len() as u8, heap: None }
++    }
++
++    pub fn heap(vs: Vec<V>) -> Uses {
++        Uses { inline: [0; 4], len: 0, heap: Some(vs) }
++    }
++}
++
++pub struct UsesIter {
++    uses: Uses,
++    at: usize,
++}
++
++impl Iterator for UsesIter {
++    type Item = V;
++
++    #[inline]
++    fn next(&mut self) -> Option<V> {
++        let v = match &self.uses.heap {
++            Some(vs) => vs.get(self.at).copied(),
++            None => (self.at < self.uses.len as usize).then(|| self.uses.inline[self.at]),
++        };
++        self.at += 1;
++        v
++    }
++}
++
++impl IntoIterator for Uses {
++    type Item = V;
++    type IntoIter = UsesIter;
++
++    #[inline]
++    fn into_iter(self) -> UsesIter {
++        UsesIter { uses: self, at: 0 }
++    }
++}
+diff --git a/crates/wwt/src/opt.rs b/crates/wwt/src/opt.rs
+index 809c678..8fee79c 100644
+--- a/crates/wwt/src/opt.rs
++++ b/crates/wwt/src/opt.rs
+@@ -658,16 +658,19 @@ pub fn preempt_points(f: &Function) -> Vec<bool> {
+ }
+ 
+ pub fn analyze(f: &Function) -> Analysis {
++    analyze_cfg(f, &f.rpo(), preempt_points(f))
++}
++
++/// `analyze` with the control-flow facts precomputed (DCE keeps the CFG).
++fn analyze_cfg(f: &Function, order: &[BlockId], preempt: Vec<bool>) -> Analysis {
+     let n = f.blocks.len();
+-    let order = f.rpo();
+-    let preempt = preempt_points(f);
+     // Forward: dirty state.
+     let mut dirty_in = vec![0 as StateMask; n];
+     let mut dirty_end = vec![0 as StateMask; n];
+     let mut changed = true;
+     while changed {
+         changed = false;
+-        for &b in &order {
++        for &b in order {
+             let blk = &f.blocks[b as usize];
+             let end = *dirty_trace(blk, dirty_in[b as usize]).last().unwrap();
+             dirty_end[b as usize] = end;
+@@ -718,15 +721,29 @@ pub fn analyze(f: &Function) -> Analysis {
+     }
+     let ng = global.len();
+     let mut live_in = vec![BitSet::new(ng); n];
+-    let mut changed = true;
+-    let post: Vec<BlockId> = order.iter().rev().copied().collect();
+-    while changed {
+-        changed = false;
+-        for &b in &post {
+-            let live = block_live_in(f, b, &dirty_in, &dirty_end, &dense, &live_in, ng, &preempt);
+-            if live != live_in[b as usize] {
+-                live_in[b as usize] = live;
+-                changed = true;
++    // The same least fixpoint as sweeping all blocks until nothing changes:
++    // a block is recomputed only after a successor's live-in set grew.
++    let traces: Vec<Vec<StateMask>> = (0..n).map(|b| dirty_trace(&f.blocks[b], dirty_in[b])).collect();
++    let mut reachable = vec![false; n];
++    for &b in order {
++        reachable[b as usize] = true;
++    }
++    let preds = f.predecessors();
++    let mut queued = vec![false; n];
++    let mut work: std::collections::VecDeque<BlockId> = order.iter().rev().copied().collect();
++    for &b in &work {
++        queued[b as usize] = true;
++    }
++    while let Some(b) = work.pop_front() {
++        queued[b as usize] = false;
++        let live = block_live_in(f, b, &traces[b as usize], &dirty_end, &dense, &live_in, ng, &preempt);
++        if live != live_in[b as usize] {
++            live_in[b as usize] = live;
++            for &p in &preds[b as usize] {
++                if reachable[p as usize] && !queued[p as usize] {
++                    queued[p as usize] = true;
++                    work.push_back(p);
++                }
+             }
+         }
+     }
+@@ -800,7 +817,7 @@ fn term_live(
+ fn block_live_in(
+     f: &Function,
+     b: BlockId,
+-    dirty_in: &[StateMask],
++    trace: &[StateMask],
+     dirty_end: &[StateMask],
+     dense: &[u32],
+     live_in: &[BitSet],
+@@ -809,7 +826,6 @@ fn block_live_in(
+ ) -> BitSet {
+     let blk = &f.blocks[b as usize];
+     let mut live = term_live(f, b, dirty_end[b as usize], dense, live_in, ng, preempt);
+-    let trace = dirty_trace(blk, dirty_in[b as usize]);
+     for (k, inst) in blk.insts.iter().enumerate().rev() {
+         // Strong liveness: a pure instruction whose result is dead does not
+         // make its operands live (a shift by a variable count reads the old
+@@ -843,8 +859,10 @@ fn block_live_in(
+ /// Removes instructions whose results are never used. Repeats until stable.
+ pub fn dce(f: &mut Function) -> usize {
+     let mut removed = 0;
++    let order = f.rpo();
++    let preempt = preempt_points(f);
+     loop {
+-        let a = analyze(f);
++        let a = analyze_cfg(f, &order, preempt.clone());
+         let ng = a.global.len();
+         let mut round = 0;
+         for b in 0..f.blocks.len() {
