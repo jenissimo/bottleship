@@ -84,6 +84,10 @@ export class Oleaut32 implements IModule {
 
         this.typeLibRuntime.initialize(process);
 
+        // The build identifier returned by Windows OLE Automation.
+        this.exports["OaBuildVersion"] = () => 0x00321396;
+        this.exports["ord_170"] = this.exports["OaBuildVersion"];
+
         // ---- BSTR functions ----
 
         this.exports["ord_2"] = (ctx, mem, args) => {
