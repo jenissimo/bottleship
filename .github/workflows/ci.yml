@@ -65,10 +65,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
-          # The gitlink lives on the submodule's bottleship branch. The JIT freshness
-          # validator also needs its full history, so a shallow submodule is insufficient.
+          submodules: false
           fetch-depth: 0
+
+      - name: Fetch the legacy CPU source and its history
+        run: git submodule update --init vendor/v86
 
       - uses: oven-sh/setup-bun@v2
         with:

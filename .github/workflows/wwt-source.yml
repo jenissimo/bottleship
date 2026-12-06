@@ -1,0 +1,49 @@
+name: WWT source
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/wwt-source.yml
+      - .gitmodules
+      - vendor/webwindows
+      - tools/build-wwt-cpu/**
+      - public/wwt-provider/*.wasm
+  push:
+    branches: [main, develop]
+    paths:
+      - .github/workflows/wwt-source.yml
+      - .gitmodules
+      - vendor/webwindows
+      - tools/build-wwt-cpu/**
+      - public/wwt-provider/*.wasm
+
+permissions:
+  contents: read
+
+jobs:
+  reproducible-providers:
+    name: Rebuild WWT providers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
+
+      - name: Fetch pinned WebWindows sources
+        run: git submodule update --init vendor/webwindows
+
+      - name: Rebuild and compare with shipped Wasm
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          output="$RUNNER_TEMP/wwt-provider"
+          python3 tools/build-wwt-cpu/build-fast.py "$output"
+          python3 tools/build-wwt-cpu/build.py "$output"
+          cmp "$output/wwt_abi11.wasm" public/wwt-provider/wwt_abi11.wasm
+          cmp "$output/wwt_wasm.wasm" public/wwt-provider/wwt_wasm.wasm

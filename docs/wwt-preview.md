@@ -1,6 +1,6 @@
 # Trying the WebWindows CPU backend in BottleShip
 
-This branch connects the WebWindows ABI 11 i386-to-Wasm compiler to BottleShip's PE loader, scheduler, Win32 HLE, and graphics backends. It uses the compiler from WebWindows commit `5c845c1b45659cfb5ed00a0da5d3870025c022f3`. The upstream licenses are MIT or Apache-2.0. BottleShip distributes the compiler under Apache-2.0 with its modifications and license text. [Upstream license declaration](https://github.com/Glavin001/WebWindows/blob/5c845c1b45659cfb5ed00a0da5d3870025c022f3/Cargo.toml) · [Build and source patches](../tools/build-wwt-cpu/README.md) · [Notices](../THIRD-PARTY-NOTICES.md)
+This branch connects the WebWindows ABI 11 i386-to-Wasm compiler to BottleShip's PE loader, scheduler, Win32 HLE, and graphics backends. BottleShip's compiler fork is based on WebWindows commit `5c845c1b45659cfb5ed00a0da5d3870025c022f3`. The upstream licenses are MIT or Apache-2.0. BottleShip distributes the compiler under Apache-2.0 with its modifications and license text. [Upstream license declaration](https://github.com/Glavin001/WebWindows/blob/5c845c1b45659cfb5ed00a0da5d3870025c022f3/Cargo.toml) · [Source and build instructions](../tools/build-wwt-cpu/README.md) · [Notices](../THIRD-PARTY-NOTICES.md)
 
 ## Run the same workload
 
