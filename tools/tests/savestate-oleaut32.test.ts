@@ -14,7 +14,7 @@ const bytes = (v: unknown) => {
 
 type Handler = (ctx: unknown, mem: Uint8Array, args: number[]) => number;
 type Internals = Record<string, unknown> & { exports: Record<string, Handler> };
-interface Booted { ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[] }
+interface Booted { ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[]; nextAllocation: () => number }
 
 const system = System.getInstance();
 const savedProcess = system.process;
@@ -37,7 +37,7 @@ function boot(heapStart = 0x100000): Booted {
     system.process = process as never;
     const ole = new Oleaut32() as Oleaut32 & Internals;
     ole.initialize(process as never);
-    return { ole, handlers, freed };
+    return { ole, handlers, freed, nextAllocation: () => next };
 }
 
 function createArray(b: Booted, elements: number): number {
@@ -155,5 +155,38 @@ describe("oleaut32 participant", () => {
             undo();
         }
         expect(savestateParticipants.coveredModules().has("oleaut32")).toBe(false);
+    });
+});
+
+describe("SAFEARRAY split allocation", () => {
+    test("allocates zeroed data for a caller-supplied descriptor by ordinal", () => {
+        const b = boot();
+        const psa = 0x3000;
+        Mem.writeUint16(psa, 2);
+        Mem.writeUint32(psa + 4, 4);
+        Mem.writeUint32(psa + 16, 2);
+        Mem.writeUint32(psa + 24, 3);
+        const next = b.nextAllocation();
+        memory.fill(0xff, next, next + 24);
+
+        expect(b.ole.exports.ord_37!({}, memory, [psa])).toBe(0);
+        const data = Mem.readUint32(psa + 12)!;
+        expect(data).toBe(next);
+        expect(memory.subarray(data, data + 24)).toEqual(new Uint8Array(24));
+        expect([...b.ole.captureSavestate().safeArrays]).toEqual([psa, data]);
+    });
+
+    test("keeps locked descriptors intact and frees only the descriptor on ordinal 38", () => {
+        const b = boot();
+        const psa = createArray(b, 2);
+        Mem.writeUint32(psa + 8, 1);
+        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0x8002000d);
+        expect(b.ole.exports.SafeArrayDestroy!({}, memory, [psa])).toBe(0x8002000d);
+        expect(b.freed).toEqual([]);
+
+        Mem.writeUint32(psa + 8, 0);
+        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0);
+        expect(b.freed).toEqual([psa]);
+        expect(b.ole.captureSavestate().safeArrays).toEqual(new Uint32Array(0));
     });
 });
