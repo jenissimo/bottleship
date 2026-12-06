@@ -6,6 +6,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBMODULE = "vendor/webwindows"
+CRATES_IO_INDEX = "index.crates.io-1949cf8c6b5b557f"
 UPSTREAM_REVISION = "5c845c1b45659cfb5ed00a0da5d3870025c022f3"
 PROTECTED_REVISION = "f0d41d72edf17ebe8d463e711075cd43220af76a"
 

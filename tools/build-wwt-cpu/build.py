@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from source import PROTECTED_REVISION, export_source
+from source import CRATES_IO_INDEX, PROTECTED_REVISION, export_source
 
 
 def main():
@@ -31,7 +31,7 @@ def main():
                        "--config", f"source.bottleship-vendor.directory={json.dumps(vendor.as_posix())}"]
         # Dependency paths end up in panic messages. Keep the local Cargo home out of the artifact.
         cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
-        registry = vendor or cargo_home / "registry/src"
+        registry = vendor or cargo_home / "registry/src" / CRATES_IO_INDEX
         env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={registry}=/cargo/registry")
         subprocess.run(command, cwd=workspace, env=env, check=True)
         output.mkdir(parents=True, exist_ok=True)

@@ -8,12 +8,12 @@ import shutil
 import subprocess
 import tempfile
 
-from source import UPSTREAM_REVISION, export_source, fast_revision
+from source import CRATES_IO_INDEX, UPSTREAM_REVISION, export_source, fast_revision
 
 RUST_HOST = "x86_64-unknown-linux-gnu"
 RUST_COMMIT = "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4"
 WINE_PROVIDER_SHA256 = "95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42"
-CI_REGISTRY = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
+CI_REGISTRY = f"/home/runner/.cargo/registry/src/{CRATES_IO_INDEX}"
 
 
 def sha256(file):
@@ -35,7 +35,7 @@ def main():
 
     vendor = args.vendor.resolve() if args.vendor else None
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
-    registry = vendor or cargo_home / "registry/src/index.crates.io-1949cf8c6b5b557f"
+    registry = vendor or cargo_home / "registry/src" / CRATES_IO_INDEX
     env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={registry}={CI_REGISTRY}")
     command = ["cargo", "build", "--locked", "-p", "wwt-wasm", "-p", "wwt-heap", "-p", "wwt-strings",
                "--target", "wasm32-unknown-unknown", "--profile", "release-wasm"]
