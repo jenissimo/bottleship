@@ -154,6 +154,9 @@ export class WwtCpu {
 
     is_jumping = false;
     private readonly data: DataView;
+    private readonly hostState: DataView;
+    private guestStateCpu = -1;
+    private guestStateView?: DataView;
     private readonly words: Int32Array;
     private readonly bytes: Uint8Array;
     private readonly cycleBudget: Uint32Array;
@@ -208,6 +211,7 @@ export class WwtCpu {
         this.bytes = new Uint8Array(buffer);
         this.words = new Int32Array(buffer);
         this.data = new DataView(buffer);
+        this.hostState = new DataView(buffer, cpuStateBase, PAGE);
         this.mem8 = new Uint8Array(buffer, 0, memorySize);
         this.mem16 = new Uint16Array(buffer, 0, memorySize >>> 1);
         this.mem32s = new Int32Array(buffer, 0, memorySize >>> 2);
@@ -628,16 +632,28 @@ export class WwtCpu {
     private cpuWord(cpu: number, offset: number): number { return this.words[(cpu + offset) >>> 2]; }
     private setCpuWord(cpu: number, offset: number, value: number): void { this.words[(cpu + offset) >>> 2] = value; }
 
+    // A CPU state above 2 GiB makes absolute typed-array and DataView offsets
+    // non-int32, and V8 then deoptimizes the per-exit sync code for good. Views
+    // based at the state blocks keep every offset small.
+    private guestState(cpu: number): DataView {
+        if (cpu !== this.guestStateCpu || !this.guestStateView) {
+            this.guestStateView = new DataView(this.data.buffer, cpu, this.machine.abi.cpu.SIZE);
+            this.guestStateCpu = cpu;
+        }
+        return this.guestStateView;
+    }
+
     private readFpuSlot(index: number): number {
-        const at = this.cpuStateBase + FPU_ST_OFFSET + index * F80_SIZE;
-        const exponent = this.data.getUint16(at + 8, true);
+        const at = FPU_ST_OFFSET + index * F80_SIZE;
+        const exponent = this.hostState.getUint16(at + 8, true);
         return exponent === RELAXED_TAG
-            ? this.data.getFloat64(at, true)
-            : decodeF80(this.data.getUint32(at, true), this.data.getUint32(at + 4, true), exponent);
+            ? this.hostState.getFloat64(at, true)
+            : decodeF80(this.hostState.getUint32(at, true), this.hostState.getUint32(at + 4, true), exponent);
     }
 
     private applyHostState(cpu: number): void {
         const A = this.machine.abi.cpu;
+        const g = this.guestState(cpu);
         this.words.set(this.reg32, (cpu + A.GPR) >>> 2);
         this.setCpuWord(cpu, A.EIP, this.instruction_pointer[0]);
         this.setCpuWord(cpu, A.FS_BASE, this.segment_offsets[4]);
@@ -653,25 +669,25 @@ export class WwtCpu {
             }
             if (A.PAGE_HAS_MMIO !== undefined) this.setCpuWord(cpu, A.PAGE_HAS_MMIO, Number(this.io.mmio.hasApertures));
         }
-        for (let segment = 0; segment < 6; segment++) this.data.setUint16(cpu + A.SEG_SEL + 2 * segment, this.sreg[segment], true);
+        for (let segment = 0; segment < 6; segment++) g.setUint16(A.SEG_SEL + 2 * segment, this.sreg[segment], true);
         const flags = this.flags[0];
         this.setCpuWord(cpu, A.FK, 0);
         this.setCpuWord(cpu, A.FR, flags & ARITHMETIC_FLAGS);
         this.setCpuWord(cpu, A.DF, (flags & EFLAGS_DIRECTION) >>> 10);
         this.setCpuWord(cpu, A.EFLAGS_SYS, flags & SYSTEM_FLAGS);
         this.setCpuWord(cpu, A.FPU_TOP, this.fpu_stack_ptr[0] & 7);
-        this.data.setUint16(cpu + A.FPU_CW, this.fpu_control_word[0], true);
-        this.data.setUint16(cpu + A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
-        this.bytes[cpu + A.FPU_TAG] = ~this.fpu_stack_empty[0];
-        let i64Valid = A.FPU_I64_VALID !== undefined ? this.bytes[cpu + A.FPU_I64_VALID] : 0;
+        g.setUint16(A.FPU_CW, this.fpu_control_word[0], true);
+        g.setUint16(A.FPU_SW, this.fpu_status_word[0] & ~0x3800, true);
+        g.setUint8(A.FPU_TAG, ~this.fpu_stack_empty[0]);
+        let i64Valid = A.FPU_I64_VALID !== undefined ? g.getUint8(A.FPU_I64_VALID) : 0;
         for (let i = 0; i < 8; i++) {
-            const at = cpu + A.FPU_ST + i * 8;
+            const at = A.FPU_ST + i * 8;
             const value = this.readFpuSlot(i);
             if ((i64Valid & (1 << i)) !== 0 &&
-                !Object.is(this.data.getFloat64(at, true), value)) i64Valid &= ~(1 << i);
-            this.data.setFloat64(at, value, true);
+                !Object.is(g.getFloat64(at, true), value)) i64Valid &= ~(1 << i);
+            g.setFloat64(at, value, true);
         }
-        if (A.FPU_I64_VALID !== undefined) this.bytes[cpu + A.FPU_I64_VALID] = i64Valid & this.bytes[cpu + A.FPU_TAG];
+        if (A.FPU_I64_VALID !== undefined) g.setUint8(A.FPU_I64_VALID, i64Valid & g.getUint8(A.FPU_TAG));
         this.setCpuWord(cpu, A.MXCSR, this.mxcsr[0]);
         this.bytes.copyWithin(cpu + A.XMM, this.reg_xmm.byteOffset, this.reg_xmm.byteOffset + 128);
         this.bytes.set(this.independentMmxRegisters, cpu + A.MMX);
@@ -679,6 +695,8 @@ export class WwtCpu {
 
     private publishGuestState(cpu: number, eip: number): void {
         const A = this.machine.abi.cpu;
+        const g = this.guestState(cpu);
+        const h = this.hostState;
         if (A.RETIRED_INSNS !== undefined) this.instruction_counter[0] = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
         this.reg32.set(this.words.subarray((cpu + A.GPR) >>> 2, ((cpu + A.GPR) >>> 2) + 8));
         this.instruction_pointer[0] = eip;
@@ -686,16 +704,16 @@ export class WwtCpu {
         this.flags_changed[0] = 0;
         this.segment_offsets[4] = this.cpuWord(cpu, A.FS_BASE);
         this.segment_offsets[5] = this.cpuWord(cpu, A.GS_BASE);
-        for (let segment = 0; segment < 6; segment++) this.sreg[segment] = this.data.getUint16(cpu + A.SEG_SEL + 2 * segment, true);
+        for (let segment = 0; segment < 6; segment++) this.sreg[segment] = g.getUint16(A.SEG_SEL + 2 * segment, true);
         this.fpu_stack_ptr[0] = this.cpuWord(cpu, A.FPU_TOP) & 7;
-        this.fpu_control_word[0] = this.data.getUint16(cpu + A.FPU_CW, true);
+        this.fpu_control_word[0] = g.getUint16(A.FPU_CW, true);
         this.precisionControlExits[(this.fpu_control_word[0] >> 8) & 3]++;
-        this.fpu_status_word[0] = this.data.getUint16(cpu + A.FPU_SW, true);
-        this.fpu_stack_empty[0] = ~this.bytes[cpu + A.FPU_TAG];
+        this.fpu_status_word[0] = g.getUint16(A.FPU_SW, true);
+        this.fpu_stack_empty[0] = ~g.getUint8(A.FPU_TAG);
         for (let i = 0; i < 8; i++) {
-            const at = this.cpuStateBase + FPU_ST_OFFSET + i * F80_SIZE;
-            this.data.setFloat64(at, this.data.getFloat64(cpu + A.FPU_ST + i * 8, true), true);
-            this.data.setUint16(at + 8, RELAXED_TAG, true);
+            const at = FPU_ST_OFFSET + i * F80_SIZE;
+            h.setFloat64(at, g.getFloat64(A.FPU_ST + i * 8, true), true);
+            h.setUint16(at + 8, RELAXED_TAG, true);
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);
