@@ -1,0 +1,45 @@
+import { expect, test } from "bun:test";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { WwtCompiler } from "../../src/worker/wwt/translator";
+
+for (const writable of [false, true]) {
+    for (const backwards of [false, true]) {
+        test(`REP STOS preserves sentinel bytes and guest registers (writable=${writable}, backwards=${backwards})`, async () => {
+            const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+            const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+            const machine = new BottleShipMachine(provider, 4 << 20);
+            machine.canWriteCode = () => writable;
+            await machine.init();
+            try {
+                const state = machine.newCpu();
+                const { GPR, PREEMPT_AT } = machine.abi.cpu;
+                const memory = new Uint8Array(machine.memory.buffer);
+                const view = new DataView(memory.buffer);
+                const regs = new Uint32Array(memory.buffer, state + GPR, 8);
+                const pc = 0x20000, dst = 0x30003, stack = 0x54000;
+                for (const width of [2, 4]) {
+                    const prefix = width === 2 ? [0x66] : [];
+                    memory.set([backwards ? 0xfd : 0xfc, ...prefix, 0xf3, 0xab, 0xc3], pc + width * 16);
+                    for (const count of [0, 1, 7, 8, 9, 17, 33]) {
+                        const bytes = count * width;
+                        memory.fill(0x55, dst - 1, dst + bytes + 1);
+                        regs[0] = 0x87654321;
+                        regs[1] = count;
+                        regs[4] = stack;
+                        const initial = backwards && count ? dst + bytes - width : dst;
+                        regs[7] = initial;
+                        view.setUint32(stack, machine.stopAddress, true);
+                        view.setUint32(state + PREEMPT_AT, 0x70000000, true);
+                        expect(machine.run(state, pc + width * 16)).toBe(machine.stopAddress);
+                        expect([regs[0], regs[1], regs[4], regs[7]]).toEqual([
+                            0x87654321, 0, stack + 4, initial + (backwards ? -bytes : bytes),
+                        ]);
+                        const expected = new Uint8Array(bytes + 2).fill(0x55);
+                        for (let i = 0; i < bytes; ++i) expected[i + 1] = [0x21, 0x43, 0x65, 0x87][i % width];
+                        expect(memory.slice(dst - 1, dst + bytes + 1)).toEqual(expected);
+                    }
+                }
+            } finally { machine.dispose(); }
+        });
+    }
+}
