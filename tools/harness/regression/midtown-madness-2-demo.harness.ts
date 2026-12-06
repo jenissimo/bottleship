@@ -32,7 +32,7 @@ const VK_UP = 0x26;
 /** The loading screen presents when its bar advances, about once a second; a race presents every frame. */
 const RACING_PRESENTS_PER_SECOND = 8;
 
-interface Screen { width: number; height: number; presentSerial: number }
+interface Screen { width: number; height: number; presentSerial: number; presenter?: string }
 
 async function screen(): Promise<Screen> {
     const r = await harness().state(["screen"]).run();
@@ -69,7 +69,28 @@ try {
         : await harness().reload().sleep(1500).openWgb(wgb!).sleep(8000).run();
     if (!boot.ok) throw new Error(`boot: ${JSON.stringify(boot.error)}`);
 
-    await waitFor("the main menu", 60_000, async () => (await screen()).width === MENU_WIDTH);
+    // The license dialog is also 640x480, so dimensions alone cannot identify the menu.
+    await waitFor("the main menu", 60_000, async () => {
+        const state = await harness().state(["screen", "windows"]).run();
+        if (!state.ok) throw new Error(`state: ${JSON.stringify(state.error)}`);
+        const { screen: frame, windows } = state.named.state as {
+            screen: Screen;
+            windows: Array<{ title: string; visible: boolean; parent?: number }>;
+        };
+        const licenses = new Map<number, Set<string>>();
+        for (const window of windows) {
+            if (!window.visible || !window.parent) continue;
+            const label = window.title.replaceAll("&", "").trim().toLowerCase();
+            if (label !== "accept" && label !== "decline") continue;
+            const buttons = licenses.get(window.parent) ?? new Set<string>();
+            buttons.add(label);
+            if (buttons.size === 2) {
+                throw new Error("The trial is waiting for license acceptance. After accepting it in the dedicated test tab, rerun with MM2_AT_MENU=1.");
+            }
+            licenses.set(window.parent, buttons);
+        }
+        return frame.width === MENU_WIDTH && frame.presenter !== "gdi";
+    });
     await harness().sleep(4000).run();
     if (await litFraction("menu") < 0.5) throw new Error("main menu is mostly black");
 
