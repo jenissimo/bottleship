@@ -254,6 +254,32 @@ for (const v of [123456789012345678n, -1n, 0n, TEN18, -(TEN18 - 1n), -(2n ** 63n
     });
 }
 
+// FST/FSTP use the old TOP to copy both the value and the exact-integer shadow.
+const wide = 2n ** 53n + 1n;
+const fild = [0xdf, 0x2e];    // fild qword [esi]
+const fistp = [0xdf, 0x3f];   // fistp qword [edi]
+const fstCopies: Array<[string, number[], bigint, bigint[]]> = [
+    ["FST ST(0) preserves its own shadow",
+        [...fild, 0xdd, 0xd0, ...fistp], wide, [wide]],
+    ["FST ST(1) copies the shadow and keeps its source",
+        [0xd9, 0xee, ...fild, 0xdd, 0xd1, ...fistp, 0xdf, 0x7f, 0x08], -wide, [-wide, -wide]],
+    ["FSTP ST(1) copies the shadow across the TOP wrap",
+        [0xd9, 0xf7, 0xd9, 0xee, ...fild, 0xdd, 0xd9, ...fistp], wide, [wide]],
+    ["FSTP ST(0) pops and preserves the exact neighbor",
+        [...fild, 0xd9, 0xe8, 0xdd, 0xd8, ...fistp], wide, [wide]],
+    ["FST ST(1) overwrites a stale shadow with a floating value",
+        [...fild, 0xd9, 0xe8, 0xdd, 0xd1, ...fistp, 0xdf, 0x7f, 0x08], wide, [1n, 1n]],
+    ["FSTP ST(1) overwrites a stale shadow before popping",
+        [...fild, 0xd9, 0xe8, 0xdd, 0xd9, ...fistp], wide, [1n]],
+];
+for (const [name, ops, value, stored] of fstCopies) {
+    cases.push({
+        name, body: [...FNINIT, ...ops], input: i64(value), output: 8 * stored.length,
+        expect: e => e === "v86" ? undefined : stored.flatMap(i64),
+    });
+}
+
+
 // fldcw; fld qword; fbstp; fnstsw: rounding control, signs, range and the invalid-operation flag.
 const STORE_CASES: Array<[number, number]> = [
     [1234.5, 0], [1235.5, 0], [-2.5, 0], [-0.25, 0], [-0, 0], [0.5, 0], [2.5, 1], [-2.5, 1], [2.1, 2], [-2.9, 3],
