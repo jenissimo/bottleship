@@ -18,20 +18,32 @@ async function cacheDirectory(): Promise<Directory | null> {
     }
 }
 
+export async function getPeAotFile(key: string, dir?: Directory): Promise<File | undefined> {
+    if (!/^[0-9a-f]{64}\.wasm$/.test(key)) return;
+    try {
+        const cache = dir ?? await cacheDirectory();
+        const file = await (await cache?.getFileHandle(key))?.getFile();
+        if (file && file.size > HEADER_BYTES && file.size <= DISK_BUDGET) return file;
+    } catch { /* Missing or unreadable cache entries are rebuilt from the PE. */ }
+}
+
+export async function decodePeAotFile(raw: Uint8Array<ArrayBuffer>): Promise<PeAotCacheEntry | undefined> {
+    if (raw.length <= HEADER_BYTES + 4 || raw.length > DISK_BUDGET) return;
+    const payload = raw.subarray(HEADER_BYTES);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
+    if (!raw.subarray(0, HEADER_BYTES).every((b, i) => b === hash[i])) return;
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const count = view.getUint32(0, true);
+    const wasmStart = 4 + count * 4;
+    if (count > 65_536 || wasmStart >= payload.length) return;
+    const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
+    return { bytes: payload.subarray(wasmStart), seeds };
+}
+
 async function readEntry(dir: Directory, key: string): Promise<PeAotCacheEntry | undefined> {
     try {
-        const file = await (await dir.getFileHandle(key)).getFile();
-        if (file.size <= HEADER_BYTES || file.size > DISK_BUDGET) return;
-        const header = new Uint8Array(await file.slice(0, HEADER_BYTES).arrayBuffer());
-        const payload = new Uint8Array(await file.slice(HEADER_BYTES).arrayBuffer());
-        const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
-        if (!header.every((b, i) => b === hash[i]) || payload.length <= 4) return;
-        const view = new DataView(payload.buffer);
-        const count = view.getUint32(0, true);
-        const wasmStart = 4 + count * 4;
-        if (wasmStart >= payload.length) return;
-        const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
-        return { bytes: payload.subarray(wasmStart), seeds };
+        const file = await getPeAotFile(key, dir);
+        if (file) return await decodePeAotFile(new Uint8Array(await file.arrayBuffer()));
     } catch { /* Missing or unreadable cache entries are rebuilt from the PE. */ }
 }
 

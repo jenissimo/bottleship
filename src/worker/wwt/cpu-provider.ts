@@ -1,5 +1,6 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
@@ -66,7 +67,7 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void): Promise<void>;
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

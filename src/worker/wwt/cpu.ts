@@ -7,6 +7,7 @@ import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe } from "./pe-aot";
 import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -301,6 +302,7 @@ export class WwtCpu {
     }
 
     private peAotGeneration = 0;
+    bundlePeAot?: BundlePeAot;
     private wallDeadline = 0;
     private timerSliceMs = 0;
     private readCodePermission?: (address: number) => boolean;
@@ -350,6 +352,7 @@ export class WwtCpu {
 
     reset(): void {
         this.peAotGeneration++;
+        this.bundlePeAot = undefined;
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
         this.bytes.fill(0, this.cpuStateBase, this.cpuStateBase + PAGE);
@@ -558,6 +561,7 @@ export class WwtCpu {
         if (ranges.length === 0) return;
         const reportFailure = (error: unknown) => console.warn(`[WWT AOT] ${name}: ${String(error)}`);
         const generation = this.peAotGeneration;
+        const bundle = this.bundlePeAot;
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
             const digest = await sha256Hex(file);
@@ -573,7 +577,7 @@ export class WwtCpu {
                 this.profileRecorder ??= new PeProfileRecorder();
                 this.profileRecorder.watch(digest, base, ranges);
             }
-            if (learnOnly) return;
+            if (learnOnly && (selector === "learn" || !bundle?.hasLayer)) return;
             const publish = this.beginPeAot?.(name);
             if (publish) {
                 onStatus = status => {
@@ -588,7 +592,7 @@ export class WwtCpu {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus);
+            }, profile, imageBounds, onStatus, bundle, !learnOnly);
         } catch (error) {
             reportFailure(error);
             onStatus?.(error instanceof PeAotCompileTimeoutError

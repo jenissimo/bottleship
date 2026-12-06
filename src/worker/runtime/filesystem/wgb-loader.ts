@@ -1,3 +1,4 @@
+import { isWgbLayerMember, normalizeWgbZipPath as normalizeZipPath } from "@bottleship/formats/wgb/layers";
 import {
     BlobSource, BufferSource, SyncHttpRangeSource, WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD,
     WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive, ZipEntry,
@@ -475,7 +476,7 @@ export class WgbLoader {
  */
 export async function readEntrypointBytes(archive: ZipArchive, entrypoint: string): Promise<Uint8Array> {
     const entrypointPath = normalizeZipPath(entrypoint);
-    const entry = findEntry(archive, entrypointPath);
+    const entry = isWgbLayerMember(entrypointPath) ? undefined : findEntry(archive, entrypointPath);
     if (!entry) {
         const available = archive.listEntries().map((e) => e.name).join(", ");
         throw new Error(`entrypoint missing: ${entrypointPath}. entries: ${available}`);
@@ -526,7 +527,7 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
 
     for (const entry of archive.listEntries()) {
         const entryName = normalizeZipPath(entry.name);
-        if (!entryName.startsWith(prefix) || entry.isDirectory || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
+        if (!entryName.startsWith(prefix) || entry.isDirectory || isWgbLayerMember(entry.name) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
         const rel = entryName.slice(prefix.length);
         index.set(rel, entry);
     }
@@ -541,10 +542,6 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
         Logger.log(LogCategory.SYSTEM, `VFS: ROM index sample (${sample.length}/${index.size}): ${sample.join(", ")}`);
     }
     return index;
-}
-
-function normalizeZipPath(path: string): string {
-    return path.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^\.\/+/, "");
 }
 
 function findEntry(archive: ZipArchive, path: string): ZipEntry | undefined {

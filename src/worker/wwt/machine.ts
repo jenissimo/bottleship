@@ -3,6 +3,7 @@ import { WwtCompiler, WwtTranslationStackOverflow } from "./translator";
 import { notePeAotLookup, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
 import { trapAddress, WwtTrapMap } from "./traps";
 
@@ -470,7 +471,7 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void): Promise<void> {
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true): Promise<void> {
         const guestMmio = this.guestMmio;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
@@ -482,15 +483,30 @@ export class BottleShipMachine implements WwtMachine {
         let translateMs = 0;
         let translated = false;
         const key = await peAotCacheKey(file, modeKey);
-        const cached = await readPeAot(key);
-        const background = !!this.wallClock && typeof Worker !== "undefined";
+        const cached = allowCompile ? await readPeAot(key) : null;
+        const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
-        notePeAotLookup(plan === "rebuild" ? null : cached!.bytes);
+        let layerModule: WebAssembly.Module | undefined;
+        const baked = plan !== "use" ? await bundle?.read(key).catch(() => undefined) : undefined;
+        if (baked && planPeAot(baked.seeds, profile, false) === "use") {
+            layerModule = await WebAssembly.compile(baked.bytes).catch(() => undefined);
+        }
+        if (!allowCompile && !layerModule) {
+            onStatus?.({ phase: "fallback", reason: "ineligible" });
+            return;
+        }
+        notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
         const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit };
-        const store = (wasm: Uint8Array<ArrayBuffer>) => writePeAot(key, wasm, profile);
+        const store = async (wasm: Uint8Array<ArrayBuffer>) => {
+            await writePeAot(key, wasm, profile);
+            await bundle?.record(key);
+        };
         let bytes: Uint8Array<ArrayBuffer>;
-        if (plan !== "rebuild") {
+        if (layerModule) {
+            bytes = baked!.bytes;
+        } else if (plan !== "rebuild") {
             bytes = cached!.bytes;
+            void bundle?.record(key);
             if (plan === "use-and-refresh") {
                 const refresh = this.peCompiler.refresh(request, key, store);
                 if (refresh) this.peAotWrites.push(refresh);
@@ -520,7 +536,7 @@ export class BottleShipMachine implements WwtMachine {
         const source = translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });
         const compiling = performance.now();
-        const compiled = await WebAssembly.compile(bytes);
+        const compiled = layerModule ?? await WebAssembly.compile(bytes);
         if (this.guestMmio !== guestMmio || !verifyCurrent()) {
             onStatus?.({ phase: "fallback", reason: "image-changed" });
             return;
@@ -534,7 +550,7 @@ export class BottleShipMachine implements WwtMachine {
         const report = { name, policy, seeds: profile.length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
             installMs: performance.now() - installing,
-            wasmBytes: bytes.length, entries: module.entries };
+            wasmBytes: bytes.length, entries: module.entries, ...(layerModule ? { baked: true } : {}) };
         console.info("[WWT AOT] " + JSON.stringify(report));
         onStatus?.({ phase: "ready", source });
     }

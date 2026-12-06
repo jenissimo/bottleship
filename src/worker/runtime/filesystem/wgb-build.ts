@@ -8,6 +8,8 @@ import { detectFormat, detectSourceFormat, sniffBlobHead, type DetectedFormat } 
 import { buildInstallerOnDisk, blobRandomAccess } from "./installer-opfs";
 import { writeZipStream, type ZipStreamEntry } from "@bottleship/formats/wgb/zip-stream";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
+import { attachAotLayer, isWgbLayerMember, normalizeWgbZipPath } from "@bottleship/formats/wgb/layers";
+import { bakeBundlePeAot } from "../../wwt/pe-aot-layer";
 import {
     guessCacheKey,
     parseGogGameInfo,
@@ -105,6 +107,8 @@ export interface FinalizeArgs {
      * Their UTF-8 text overwrites the corresponding staged entry bytes before re-pack.
      */
     editedFiles?: Record<string, string>;
+    bakeAot?: boolean;
+    aotSidecar?: Blob;
     destination: FinalizeDestination;
     onProgress?: FinalizeProgressFn;
 }
@@ -763,7 +767,7 @@ export async function readStagedEntry(stagedPath: string, name: string): Promise
     const archive = new ZipArchive(new BlobSource(await stagedFile(stagedPath)));
     await archive.init();
     const entry = archive.getEntry(name);
-    if (!entry) throw new Error(`entry "${name}" not found in staged bundle`);
+    if (!entry || isWgbLayerMember(name)) throw new Error(`entry "${name}" not found in staged bundle`);
     if (entry.uncompressedSize > 16 * 1024 * 1024) throw new Error("Text editor supports files up to 16 MB");
     return archive.readEntry(entry);
 }
@@ -787,16 +791,34 @@ export async function finalizeBundle(args: FinalizeArgs): Promise<FinalizeResult
     ]);
     if (args.registry !== undefined) replacements.set("registry.json", enc.encode(JSON.stringify(args.registry, null, 2)));
     for (const [name, text] of Object.entries(args.editedFiles ?? {})) {
-        if (archive.getEntry(name)) replacements.set(name, enc.encode(text));
+        if (archive.getEntry(name) && !isWgbLayerMember(name)) replacements.set(name, enc.encode(text));
     }
     const sources: ZipStreamEntry[] = [];
+    const romRoot = typeof args.manifest.rom === "string" ? args.manifest.rom : "assets";
+    const normalizedRoot = normalizeWgbZipPath(romRoot);
+    const romPrefix = normalizedRoot.endsWith("/") ? normalizedRoot : normalizedRoot + "/";
+    const changedRom = [...replacements.keys()].some(name => normalizeWgbZipPath(name).startsWith(romPrefix));
+    const buildLayer = args.bakeAot || !!args.aotSidecar;
+    let layer: ZipStreamEntry[] = [];
+    if (buildLayer) {
+        if (changedRom) throw new Error("Save or discard guest file edits before baking an AOT layer for this revision.");
+        report(0, "Verifying the AOT layer");
+        if (args.aotSidecar) {
+            const sidecar = new ZipArchive(new BlobSource(args.aotSidecar));
+            await sidecar.init();
+            layer = await attachAotLayer(archive, romRoot, sidecar);
+        } else {
+            layer = await bakeBundlePeAot(archive, romRoot);
+        }
+    }
     for (const entry of archive.listEntries()) {
-        if (entry.isDirectory || replacements.has(entry.name)) continue;
+        if (entry.isDirectory || replacements.has(entry.name) || ((buildLayer || changedRom) && isWgbLayerMember(entry.name))) continue;
         if (entry.compression !== 0) throw new Error(`WGB finalization requires store-only entries; ${entry.name} is compressed. Run "bun tools/wgb.ts repack <bundle>" first (a block-compressed bundle is made from the store-only one with tools/wgb-compress.ts).`);
         sources.push({ name: entry.name, source: { size: entry.uncompressedSize,
             readRange: (start, end) => archive.readEntryRange(entry, start, end - start) } });
     }
     for (const [name, bytes] of replacements) sources.push({ name, source: new ZipBufferSource(bytes) });
+    sources.push(...layer);
     const gameId = resolveGameId(args.manifest);
     const suggestedFilename = manifestToWgbFilename(args.manifest);
     const bs = await getBottleshipRoot(true);
