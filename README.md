@@ -137,6 +137,8 @@ BottleShip is free and open source. If it brought a game back to life for you, y
 
 ## Documentation
 
+- [WGB layers and AOT baking](docs/wgb-layers.md) — use store-only WGBs in the browser finalizer and CLI. Convert legacy Deflate bundles with `bun tools/wgb.ts repack game.wgb`.
+
 - [Architecture](docs/architecture.md) — how the engine fits together
 - [Compatibility](docs/compatibility.md) — tested titles and their status
 - [Importing games](docs/bundles.md) · [GOG import](docs/gog-import.md)

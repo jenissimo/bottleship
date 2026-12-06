@@ -294,6 +294,7 @@ export class SyncAccessHandleSource implements ZipSource {
 export class ZipArchive {
     private source: ZipSource;
     private entries: Map<string, ZipEntry> = new Map();
+    private readonly duplicateNames = new Set<string>();
     private localDataOffsets: Map<string, number> = new Map();
     /**
      * Byte offset of the actual ZIP data from the start of the source. Non-zero for a
@@ -320,6 +321,8 @@ export class ZipArchive {
     getEntry(name: string): ZipEntry | undefined {
         return this.entries.get(name);
     }
+
+    hasDuplicateEntry(name: string): boolean { return this.duplicateNames.has(name); }
 
     listEntries(): ZipEntry[] {
         return Array.from(this.entries.values());
@@ -423,6 +426,8 @@ export class ZipArchive {
     }
 
     private parseCentralDirectory(cd: Uint8Array): void {
+        this.duplicateNames.clear();
+        const encounteredNames = new Set<string>();
         const view = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
         const decoderUtf8 = new TextDecoder("utf-8");
         let offset = 0;
@@ -468,6 +473,8 @@ export class ZipArchive {
             const name = (flags & 0x0800) ? decoderUtf8.decode(nameBytes) : decoderUtf8.decode(nameBytes);
             const isDirectory = name.endsWith("/");
 
+            if (encounteredNames.has(name)) this.duplicateNames.add(name);
+            encounteredNames.add(name);
             this.entries.set(name, {
                 name,
                 compressedSize,

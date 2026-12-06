@@ -1,6 +1,7 @@
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
+import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -2326,6 +2327,10 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // A failed load has already torn the process down and told the host (crash dialog).
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
+    if (system.process?.v86 instanceof WwtEmulator) {
+      const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
+      system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
+    }
     if (await loadPeData(bundle.entrypointBytes, true) === "failed") return;
     bootMark("pe-loaded");
     if (savestatesEnabled()) {
@@ -4141,6 +4146,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       manifest: message.manifest,
       registry: message.registry,
       editedFiles: message.editedFiles,
+      bakeAot: message.bakeAot === true,
+      aotSidecar: message.aotSidecar instanceof Blob ? message.aotSidecar : undefined,
       destination,
       onProgress: (percent, label) => {
         self.postMessage({ type: "wgb_finalize_progress", percent, label });

@@ -376,6 +376,8 @@ export default function WgbWizardModal({
   const [editedFiles, setEditedFiles] = useState<Record<string, string>>({});
 
   const [destination, setDestination] = useState<FinalizeDestination>("play");
+  const [bakeAot, setBakeAot] = useState(false);
+  const [aotSidecar, setAotSidecar] = useState<File>();
   const [urlInput, setUrlInput] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
@@ -437,6 +439,8 @@ export default function WgbWizardModal({
     setEditorError(null);
     setEditedFiles({});
     setDestination("play");
+    setBakeAot(false);
+    setAotSidecar(undefined);
     setUrlInput("");
     setFinalizing(false);
     setFinalizeProgress(null);
@@ -800,6 +804,8 @@ export default function WgbWizardModal({
       stagedPath,
       manifest,
       destination: finalizeDest,
+      bakeAot,
+      aotSidecar,
       editedFiles: Object.keys(editedFiles).length > 0 ? editedFiles : undefined,
     });
   }, [
@@ -808,6 +814,8 @@ export default function WgbWizardModal({
     buildEditedManifest,
     writeFilesList,
     editedFiles,
+    bakeAot,
+    aotSidecar,
     getWorker,
     onPlay,
     onClose,
@@ -1248,6 +1256,21 @@ export default function WgbWizardModal({
                 <span className={s["dest__tag"]}>portable package</span>
               </button>
             </div>
+            )}
+            {!finalizing && detections?.kind === "wgb" && (
+              <fieldset style={{ marginTop: 18 }}>
+                <legend>AOT layer</legend>
+                <label>
+                  <input type="checkbox" checked={bakeAot} disabled={!!aotSidecar}
+                    onChange={event => setBakeAot(event.currentTarget.checked)} />
+                  Bake AOT from this game's local cache
+                </label>
+                <label style={{ display: "block" }}>
+                  Attach a signed AOT layer
+                  <input type="file" accept=".zip" disabled={bakeAot}
+                    onChange={event => setAotSidecar(event.currentTarget.files?.[0])} />
+                </label>
+              </fieldset>
             )}
             {!finalizing && (
             <div className={cx(s, "note", "note--warn")} style={{ marginTop: 18 }}>
