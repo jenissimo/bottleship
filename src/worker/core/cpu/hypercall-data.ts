@@ -163,6 +163,10 @@ const HANDLER_FLS_GET_VALUE = 69;
 // Heap arena hypercalls (Tier 5)
 const HANDLER_HEAP_ALLOC = 70;
 const HANDLER_HEAP_FREE = 71;
+const WWT_HANDLER_TRY_ENTER_CS = 87;
+const WWT_HANDLER_INTERLOCKED_XADD = 88;
+// @transient(constant handler-id set, never mutated)
+const WWT_ONLY_HANDLERS = new Set([WWT_HANDLER_TRY_ENTER_CS, WWT_HANDLER_INTERLOCKED_XADD]);
 const HANDLER_SET_EVENT = 72;
 // Tier 1/3 additions
 const HANDLER_GET_CURRENT_THREAD_ID = 73;
@@ -246,6 +250,8 @@ const HANDLER_MAP: Record<string, number> = {
     'kernel32.queryperformancefrequency': HANDLER_QPF,
     'kernel32.entercriticalsection': HANDLER_ENTER_CS,
     'kernel32.leavecriticalsection': HANDLER_LEAVE_CS,
+    'kernel32.tryentercriticalsection': WWT_HANDLER_TRY_ENTER_CS,
+    'kernel32.interlockedexchangeadd': WWT_HANDLER_INTERLOCKED_XADD,
     'user32.isiconic': HANDLER_IS_ICONIC,
     // NOTE: ScreenToClient is intentionally NOT hypercall-dispatched. The WASM
     // handler (handle_screen_to_client) subtracts a single global window offset
@@ -1181,6 +1187,7 @@ export class HypercallDataManager {
         const key = `${dllName.toLowerCase()}.${functionName.toLowerCase()}`;
         const handlerId = HANDLER_MAP[key];
         if (!handlerId || this.backendSupportsHandler?.(handlerId) === false) return;
+        if (WWT_ONLY_HANDLERS.has(handlerId) && !this.backendSupportsHandler) return;
         // A v86 built before these kernels has no handler behind the id, and an unhandled
         // dispatch answers with an untouched EAX rather than declining. Registering only
         // when the engine reports the ABI keeps such a build on its JS fallbacks.

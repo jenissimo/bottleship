@@ -304,3 +304,49 @@ test("clock reads republish the guest clock as real time passes, not on the tick
     timed.dispatch(11);
     expect(refreshes).toBe(before + 1);
 });
+
+test("critical-section release, try-enter and exchange-add stay in Wasm without waiters", () => {
+    const thread = 0x44;
+    const cs = 0x13000;
+    set32(page + 0x34, thread);
+    const reset = (lock: number, recursion: number, owner: number, semaphore: number) => {
+        set32(cs, 0); set32(cs + 4, lock); set32(cs + 8, recursion); set32(cs + 12, owner); set32(cs + 16, semaphore); set32(cs + 20, 0);
+    };
+    const slot = 5, semaphore = 0x30000 + slot * 4;
+    reset(0, 1, thread, semaphore);
+    bytes[page + 0x1448 + slot] = 0x01;
+    bind(30, 12, [cs]);
+    expect(portable.dispatch(30)).toBe(true);
+    expect([get32(cs + 4), get32(cs + 8), get32(cs + 12), get32(cs + 16)]).toEqual([0xffffffff, 0, 0, semaphore]);
+    reset(0, 1, thread, semaphore);
+    bytes[page + 0x1448 + slot] = 0x01 | 0x08;
+    expect(portable.dispatch(30)).toBe(false);
+    expect(get32(cs + 12)).toBe(thread);
+    bytes[page + 0x1448 + slot] = 0;
+    expect(portable.dispatch(30)).toBe(false);
+
+    reset(-1, 0, 0, 0);
+    bind(31, 87, [cs]);
+    expect(portable.dispatch(31)).toBe(true);
+    expect(cpu.reg32[0]).toBe(1);
+    expect([get32(cs + 4), get32(cs + 8), get32(cs + 12)]).toEqual([0, 1, thread]);
+    bind(31, 87, [cs]);
+    expect(portable.dispatch(31)).toBe(true);
+    expect([cpu.reg32[0], get32(cs + 8)]).toEqual([1, 2]);
+    for (const recursion of [0, -1]) {
+        reset(0, recursion, thread, 0);
+        bind(31, 87, [cs]);
+        expect(portable.dispatch(31)).toBe(false);
+        expect([get32(cs + 4), get32(cs + 8) | 0, get32(cs + 12)]).toEqual([0, recursion, thread]);
+    }
+    reset(0, 1, thread + 1, 0);
+    bind(31, 87, [cs]);
+    expect(portable.dispatch(31)).toBe(false);
+    expect(get32(cs + 12)).toBe(thread + 1);
+
+    const addend = 0x13100;
+    set32(addend, 0xfffffffe);
+    bind(32, 88, [addend, 5]);
+    expect(portable.dispatch(32)).toBe(true);
+    expect([cpu.reg32[0] >>> 0, get32(addend)]).toEqual([0xfffffffe, 3]);
+});
