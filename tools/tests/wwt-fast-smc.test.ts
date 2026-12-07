@@ -105,3 +105,51 @@ test("an active read-only caller unwinds before entering the first writable code
     code.set(Uint8Array.of(0xb8, 1, 0, 0, 0, 0xc3), PAGE);
     expect(await execute(code, START, undefined, true)).toBe(42);
 });
+
+test("making a jump alias writable drops it and tracks its instruction bytes", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const bytes = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(bytes.buffer);
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const target = START + PAGE;
+        const warm = target + PAGE;
+        const writer = warm + 16;
+        const jump = Uint8Array.of(0xe9, 0, 0, 0, 0, 0xc3);
+        dword(jump, 1, target - START - 5);
+        const store = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 0xb8, 0xc3);
+        dword(store, 2, START);
+        bytes.set(jump, START);
+        bytes.set(Uint8Array.of(0xb8, 42, 0, 0, 0, 0xc3), target);
+        bytes[warm] = 0xc3;
+        bytes.set(store, writer);
+        machine.codeEnd = address => address < warm ? (address & ~(PAGE - 1)) + 6
+            : address < writer ? warm + 1 : writer + store.length;
+        let writable = false;
+        machine.canWriteCode = page => page === warm || (writable && page === START);
+        const run = (address: number) => {
+            view.setUint32(STACK, machine.stopAddress, true);
+            view.setUint32(cpu + GPR + 16, STACK, true);
+            view.setUint32(cpu + PREEMPT_AT, 1000, true);
+            expect(machine.run(cpu, address)).toBe(machine.stopAddress);
+            return view.getUint32(cpu + GPR, true);
+        };
+        run(warm);
+        expect(run(START)).toBe(42);
+        expect(machine.translationStats.jumpAliases).toBe(1);
+
+        writable = true;
+        const page = START >>> 12;
+        expect(machine.updateCodePermissions(page, page + 1)).toBe(true);
+        expect(machine.lookup(START)).toBe(0);
+        expect(run(START)).toBe(42);
+        expect(machine.translationStats.jumpAliases).toBe(1);
+
+        run(writer);
+        expect(machine.lookup(START)).toBe(0);
+        expect(run(START)).toBe(target - START - 5);
+    } finally { machine.dispose(); }
+});

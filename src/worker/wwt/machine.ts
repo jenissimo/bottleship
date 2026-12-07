@@ -448,6 +448,8 @@ export class BottleShipMachine implements WwtMachine {
      */
     private aliasJump(cpu: number, address: number): number {
         if (!this.wallClock || this.aliasDepth >= 4 || (address & (PAGE - 1)) > PAGE - 5) return 0;
+        // Writable jumps need their own decoded source range.
+        if (this.abi.fault.SMC_RESUME !== undefined && this.isWritableCodePage(address >>> 12)) return 0;
         const b = this.bytes;
         let target: number;
         if (b[address] === 0xe9) {
@@ -802,7 +804,7 @@ export class BottleShipMachine implements WwtMachine {
             if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);
             if (writable && this.activatePreciseFast()) return true;
-            if (writable && this.linkedBySource.has(page)) {
+            if (writable && (this.preciseFast || this.linkedBySource.has(page))) {
                 invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
             }
             if (writable && (this.bytes[this.storeMap + page] & STORE_MAP_CODE)) this.writableCodePages.add(page);
