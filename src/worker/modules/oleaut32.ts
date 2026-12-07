@@ -8,6 +8,7 @@ import { isValidAddress } from "../core/memory/address-guard";
 import { TypeLibRuntime } from "../core/com/typelib/typelib-objects";
 import { createSafeArrayExports } from "./oleaut32-safearray";
 import { createVariantOpExports } from "./oleaut32-variant-ops";
+import { errorInfoExports, hasErrorInfo, forgetErrorInfo } from "./oleaut32-error-info";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -50,6 +51,7 @@ export class Oleaut32 implements IModule {
     private safeArray = createSafeArrayExports();
 
     captureSavestate(): Oleaut32State {
+        if (hasErrorInfo(this.process)) throw new CaptureRefusal("oleaut32: live Automation error info");
         const open = this.typeLibRuntime.openForSavestate();
         if (open.length > 0) {
             throw new Error(`oleaut32: not idle, ${open.length} thing(s) open: ${open.slice(0, 4).join(', ')}${open.length > 4 ? ', …' : ''}`);
@@ -58,6 +60,7 @@ export class Oleaut32 implements IModule {
     }
 
     restoreSavestate(s: Oleaut32State): void {
+        if (hasErrorInfo(this.process)) throw new CaptureRefusal("oleaut32: live Automation error info");
         const open = this.typeLibRuntime.openForSavestate();
         if (open.length > 0) throw new Error(`oleaut32: the fresh session is not idle: ${open.slice(0, 4).join(', ')}`);
         this.safeArray.restoreState(s.safeArrays);
@@ -344,32 +347,18 @@ export class Oleaut32 implements IModule {
         };
         this.exports["RegisterTypeLib"] = this.exports["ord_163"];
 
-        // ---- Error Info ----
-
-        // HRESULT GetErrorInfo(ULONG dwReserved, IErrorInfo** pperrinfo)
-        this.exports["ord_200"] = (ctx, mem, args) => {
-            const pperrinfo = args[1] >>> 0;
-            if (pperrinfo) Mem.writeUint32(pperrinfo, 0);
-            return 0x00000001; // S_FALSE — no error object on this thread
-        };
-        this.exports["GetErrorInfo"] = this.exports["ord_200"];
-
-        // HRESULT SetErrorInfo(ULONG dwReserved, IErrorInfo* perrinfo)
-        this.exports["ord_201"] = () => S_OK;
-        this.exports["SetErrorInfo"] = this.exports["ord_201"];
-
-        this.exports["CreateErrorInfo"] = (ctx, mem, args) => {
-            const pperrinfo = args[0] >>> 0;
-            if (pperrinfo) Mem.writeUint32(pperrinfo, 0);
-            return 0x80004001;
-        };
-        this.exports["ord_202"] = this.exports["CreateErrorInfo"];
+        const errorInfo = errorInfoExports(process);
+        Object.assign(this.exports, errorInfo);
+        this.exports["ord_200"] = errorInfo.GetErrorInfo;
+        this.exports["ord_201"] = errorInfo.SetErrorInfo;
+        this.exports["ord_202"] = errorInfo.CreateErrorInfo;
 
         Object.assign(this.exports, this.safeArray.exports);
         Object.assign(this.exports, createVariantOpExports());
     }
 
     reset(): void {
+        forgetErrorInfo(this.process);
         this.typeLibRuntime.reset();
         this.safeArray.reset();
     }

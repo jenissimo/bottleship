@@ -3,6 +3,7 @@ import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-co
 import { Oleaut32, OLEAUT32_FIELDS, type Oleaut32State } from "../../src/worker/modules/oleaut32";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { readGuidFromMem, writeGuidToMem } from "../../src/worker/core/com/typelib/typelib-types";
 import { System } from "../../src/worker/core/system";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
@@ -189,4 +190,70 @@ describe("SAFEARRAY split allocation", () => {
         expect(b.freed).toEqual([psa]);
         expect(b.ole.captureSavestate().safeArrays).toEqual(new Uint32Array(0));
     });
+});
+
+test("Automation error info survives interface changes and is retrieved once on the originating thread", () => {
+    const { ole, handlers } = boot();
+    const getThreadId = system.scheduler.getCurrentThreadId;
+    let threadId = 1;
+    system.scheduler.getCurrentThreadId = () => threadId;
+    try {
+        const out = 0x10100;
+        const iid = 0x10200;
+        const text = 0x10300;
+        const call = (handler: Handler, ...args: number[]) => handler({}, memory, args);
+        const infoGuid = "1cf2b120-547d-101b-8e65-08002b2bd119";
+        const unknownGuid = "00000000-0000-0000-c000-000000000046";
+
+        expect(ole.exports.ord_202).toBe(ole.exports.CreateErrorInfo);
+        expect(ole.exports.ord_201).toBe(ole.exports.SetErrorInfo);
+        expect(ole.exports.ord_200).toBe(ole.exports.GetErrorInfo);
+        expect(call(ole.exports.CreateErrorInfo!, 0)).toBe(0x80070057);
+        expect(call(ole.exports.GetErrorInfo!, 0, 0)).toBe(0x80070057);
+        expect(call(ole.exports.CreateErrorInfo!, out)).toBe(0);
+        const create = Mem.readUint32(out)!;
+        expect(create).toBeGreaterThan(0);
+        expect(() => ole.captureSavestate()).toThrow("live Automation error info");
+        writeGuidToMem(memory, iid, infoGuid);
+        expect(call(handlers.SetGUID, create, iid)).toBe(0);
+        expect(call(handlers.QueryInterface, create, iid, out)).toBe(0);
+        const info = Mem.readUint32(out)!;
+        expect(info).not.toBe(create);
+
+        const description = "Missing 路";
+        for (let i = 0; i < description.length; i++) Mem.writeUint16(text + i * 2, description.charCodeAt(i));
+        expect(call(handlers.SetDescription, create, text)).toBe(0);
+        expect(call(handlers.SetHelpContext, create, 98)).toBe(0);
+        expect(call(handlers.GetDescription, info, out)).toBe(0);
+        const bstr = Mem.readUint32(out)!;
+        expect(Mem.readUint32(bstr - 4)).toBe(description.length * 2);
+        expect(new TextDecoder("utf-16le").decode(memory.subarray(bstr, bstr + description.length * 2))).toBe(description);
+        call(ole.exports.SysFreeString!, bstr);
+        expect(call(handlers.GetGUID, info, iid)).toBe(0);
+        expect(readGuidFromMem(memory, iid)).toBe(infoGuid);
+        expect(call(handlers.GetHelpContext, info, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(98);
+
+        writeGuidToMem(memory, iid, unknownGuid);
+        expect(call(handlers.QueryInterface, info, iid, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(create);
+        expect(call(handlers.Release, create)).toBe(2);
+
+        expect(call(ole.exports.SetErrorInfo!, 1, info)).toBe(0x80070057);
+        expect(call(ole.exports.SetErrorInfo!, 0, info)).toBe(0);
+        expect(call(handlers.Release, create)).toBe(2);
+        expect(call(handlers.Release, info)).toBe(1);
+        threadId = 2;
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(1);
+        expect(Mem.readUint32(out)).toBe(0);
+        threadId = 1;
+        expect(call(ole.exports.GetErrorInfo!, 1, out)).toBe(0x80070057);
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(info);
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(1);
+        expect(call(handlers.Release, info)).toBe(0);
+        expect(ole.captureSavestate().safeArrays.length).toBe(0);
+    } finally {
+        system.scheduler.getCurrentThreadId = getThreadId;
+    }
 });
