@@ -284,7 +284,7 @@ describe("msacm32 participant", () => {
         const foreign = structuredClone(good);
         foreign.streams[1]!.src.formatTag = 0x55;
         expect(() => target.acm.restoreSavestate(foreign))
-            .toThrow("msacm32: saved conversion stream 0xacd30002 (tag 0x55 4bit/2ch/11025Hz → PCM 16bit/2ch/11025Hz) is not a conversion this build performs");
+            .toThrow("msacm32: saved conversion stream 0xacd30002 (MPEG Layer-3 4bit/2ch/11025Hz → PCM 16bit/2ch/11025Hz) is not a conversion this build performs");
 
         const encode = structuredClone(good);
         encode.streams[2]!.dst = structuredClone(encode.streams[0]!.src);
