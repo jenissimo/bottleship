@@ -113,6 +113,8 @@ export class InterThreadMarshaling {
         const owner = currentThread();
         const apartment = comApartments.identity(owner);
         if (!apartment) return CO_E_NOTINITIALIZED;
+        // An outbound MTA server needs an RPC dispatch thread; the message pump serves STA owners.
+        if (comApartments.model(owner) !== "sta") return E_NOTIMPL;
         if (!isValidUserAddress(mem, riid, 16, "r") || !isValidUserAddress(mem, unknown, 4, "r")) return E_POINTER;
         const iid = readGuidFromMem(mem, riid);
         return runGuestRoutine(ctx, mem, this.makePacket(ctx, owner, apartment, unknown, iid, out), 12, "CoMarshalInterThreadInterfaceInStream");

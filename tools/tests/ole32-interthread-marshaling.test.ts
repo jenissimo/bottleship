@@ -210,3 +210,11 @@ test("the old proxy cannot enter an STA after its owner leaves and reinitializes
     expect(unknown.Release(start(2), mem, [proxy])).toBe(0);
     expect(hasApartmentCalls(system.process)).toBe(false);
 });
+
+test("an unsupported MTA owner fails without publishing a stream", () => {
+    comApartments.enter(1, "mta");
+    Mem.writeUint32(out, 0xdeadbeef);
+    expect(runtime.marshal(start(1), mem, [iid, native, out])).toBe(0x80004001);
+    expect(Mem.readUint32(out)).toBe(0);
+    expect(manager.getPendingCount()).toBe(0);
+});
