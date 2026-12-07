@@ -209,7 +209,7 @@ import {
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
-// The sampled view is derived from the native texture and dies with it.
+// @transient(sampled views are derived from the live GPU textures that weakly key the cache)
 const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
