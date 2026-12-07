@@ -85,7 +85,7 @@ export const USER32_SCHEMA = {
     hook: keys<HookRegistration>({ handle: true, idHook: true, lpfn: true, hMod: true, dwThreadId: true }),
     menus: keys<MenuState>({ menus: true, nextMenuHandle: true, systemMenus: true }),
     menu: keys<MenuData>({ handle: true, isPopup: true, items: true }),
-    menuItem: keys<MenuItem>({ id: true, flags: true, text: true, hSubMenu: true, itemData: true }),
+    menuItem: keys<MenuItem>({ id: true, flags: true, text: true, hSubMenu: true }),
     scrollBar: SCROLL_BAR_FIELDS,
     placement: keys<StoredWindowPlacement>({
         flags: true, showCmd: true, ptMinX: true, ptMinY: true, ptMaxX: true, ptMaxY: true,

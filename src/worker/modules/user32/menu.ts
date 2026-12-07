@@ -9,7 +9,8 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { windows } from './shared-state';
 import { findResourceInPE } from '../kernel32/resource';
-import { encodeAnsi, readAnsiFromGuest } from '../codepage-utils';
+import { encodeAnsi, getAnsiCodePage, readAnsiFromGuest } from '../codepage-utils';
+import { decodeDbcsText } from '../gdi32/font-charset';
 import { isValidUserAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 
@@ -43,7 +44,6 @@ export interface MenuItem {
     flags: number;
     text: string;
     hSubMenu: number;
-    itemData?: number;
 }
 
 export interface MenuData {
@@ -190,6 +190,13 @@ function findMenuCommand(
     }
 }
 
+function readAnsiMenuText(mem: Uint8Array, address: number): string {
+    const text = readAnsiFromGuest(mem, address);
+    const codePage = getAnsiCodePage();
+    if (codePage !== 932 && codePage !== 936 && codePage !== 949 && codePage !== 950) return text;
+    return decodeDbcsText(new Uint8Array(encodeAnsi(text)), codePage) ?? text;
+}
+
 function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
     const handle = args[0] >>> 0;
     const position = args[1] >>> 0;
@@ -204,7 +211,7 @@ function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
     const stringItem = !(flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR));
     if (stringItem && data && !isValidUserAddress(mem, data, wide ? 2 : 1, 'r')) return 0;
     const text = stringItem && data
-        ? (wide ? Marshaler.readWideString(mem, data) : readAnsiFromGuest(mem, data))
+        ? (wide ? Marshaler.readWideString(mem, data) : readAnsiMenuText(mem, data))
         : '';
     const target = (flags & MF_BYPOSITION)
         ? { menu, index: Math.min(position, menu.items.length) }
@@ -215,7 +222,6 @@ function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
         flags: flags & ~MF_BYPOSITION,
         text,
         hSubMenu,
-        itemData: (flags & (MF_BITMAP | MF_OWNERDRAW)) ? data : undefined,
     });
     return 1;
 }
@@ -695,7 +701,7 @@ export interface MenuState { menus: MenuData[]; nextMenuHandle: number; systemMe
 
 export function captureMenus(): MenuState {
     return {
-        menus: [...menus.values()].map(m => ({ handle: m.handle, isPopup: m.isPopup, items: m.items.map(i => ({ ...i })) })),
+        menus: [...menus.values()].map(m => ({ handle: m.handle, isPopup: m.isPopup, items: m.items.map(i => ({ id: i.id, flags: i.flags, text: i.text, hSubMenu: i.hSubMenu })) })),
         nextMenuHandle,
         systemMenus: [...systemMenus],
     };

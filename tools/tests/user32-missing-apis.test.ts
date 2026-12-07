@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { user32Module } from "../../src/worker/api/user32.api";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { createMenuExports, getMenuItems, resetMenuState } from "../../src/worker/modules/user32/menu";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
 
@@ -103,4 +104,20 @@ describe("InsertMenu", () => {
         expect(callMenu("CheckMenuItem", [popup, 9, 8])).toBe(0);
         expect(callMenu("GetMenuState", [popup, 9, 0])).toBe(8);
     });
+});
+
+test("InsertMenuA displays a CP950 label", () => {
+    resetMenuState();
+    const config = EmulatorConfig.getInstance();
+    const codePage = config.ansiCodePage;
+    try {
+        config.ansiCodePage = 950;
+        const root = callMenu("CreateMenu", []);
+        const address = 0x11200;
+        mem.set(Uint8Array.of(0xb9, 0x43, 0xc0, 0xb8, 0), address);
+        expect(callMenu("InsertMenuA", [root, -1, 0x0400, 1, address])).toBe(1);
+        expect(getMenuItems(root)[0]?.text).toBe("\u904a\u6232");
+    } finally {
+        config.ansiCodePage = codePage;
+    }
 });

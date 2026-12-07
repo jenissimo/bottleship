@@ -131,6 +131,18 @@ const DBCS_DECODER_LABELS: Readonly<Record<number, string>> = { 932: 'shift_jis'
 // @transient(pure host decoders, one per multi-byte code page)
 const dbcsDecoders = new Map<number, TextDecoder>();
 
+/** Decode host-owned bytes for display; the guest's ANSI round-trip policy is separate. */
+export function decodeDbcsText(bytes: Uint8Array<ArrayBuffer>, codePage: number): string | null {
+    const label = DBCS_DECODER_LABELS[codePage];
+    if (!label) return null;
+    let decoder = dbcsDecoders.get(codePage);
+    if (!decoder) {
+        decoder = new TextDecoder(label);
+        dbcsDecoders.set(codePage, decoder);
+    }
+    return decoder.decode(bytes);
+}
+
 /**
  * The character an ANSI entry point's character CODE names on `codePage`: one byte on a
  * single-byte page, or a packed two-byte character on a multi-byte one (lead byte in the
@@ -142,11 +154,8 @@ export function decodeAnsiCharCode(code: number, codePage: number): string | nul
     if (isSingleByteCodePage(codePage)) {
         return code > 0xFF ? null : getCodePageDecoder(codePage).decode(new Uint8Array([code]));
     }
-    const label = DBCS_DECODER_LABELS[codePage];
-    if (!label || code > 0xFFFF) return null;
-    let decoder = dbcsDecoders.get(codePage);
-    if (!decoder) { decoder = new TextDecoder(label); dbcsDecoders.set(codePage, decoder); }
-    return decoder.decode(code > 0xFF ? new Uint8Array([code >> 8, code & 0xFF]) : new Uint8Array([code]));
+    if (code > 0xFFFF) return null;
+    return decodeDbcsText(code > 0xFF ? Uint8Array.of(code >> 8, code & 0xFF) : Uint8Array.of(code), codePage);
 }
 
 /**

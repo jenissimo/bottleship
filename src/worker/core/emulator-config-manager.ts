@@ -111,7 +111,6 @@ const DEFAULT_DISPLAY_MODES: DisplayModeConfig[] = DEFAULT_DISPLAY_MODE_SPECS.ma
 const CP_TO_ENCODING: Record<number, string> = {
     866: 'ibm866',
     874: 'windows-874',
-    950: 'big5',
     1250: 'windows-1250', 1251: 'windows-1251', 1252: 'windows-1252',
     1253: 'windows-1253', 1254: 'windows-1254', 1255: 'windows-1255',
     1256: 'windows-1256', 1257: 'windows-1257', 1258: 'windows-1258',
