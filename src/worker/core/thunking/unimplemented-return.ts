@@ -38,6 +38,8 @@ const VALUES: Record<UnimplementedReturn, number> = {
     win32NotConnected: 2250,
     win32NoNetwork: 1222,
     win32InvalidHandle: 6,
+    sspiInvalidHandle: 0x80090301,
+    sspiPackageNotFound: 0x80090305,
     unresolvable: 0,
 };
 

@@ -68,9 +68,11 @@ export async function installWwtHypercall(
     const dispatch = (id: number) => {
         if (machine.refreshWallTimers && id > 0 && id < 0x10000) {
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if (handler >= 1 && handler <= 3) {
+            if (handler === 1 || handler === 3) {
                 const now = performance.now();
                 if (now - publishedAtMs >= CLOCK_REPUBLISH_MS) {
+                    // RDTSC reads the ticker cell, which can remain frozen in a background tab.
+                    machine.wallClock?.publish(now);
                     machine.refreshWallTimers();
                     publishedAtMs = now;
                 }
@@ -84,8 +86,10 @@ export async function installWwtHypercall(
     if (GPR !== undefined && RETIRED_INSNS !== undefined && SIZE !== undefined &&
         Number.isInteger(GPR) && GPR >= 0 && GPR % 4 === 0 && GPR + 32 <= SIZE &&
         Number.isInteger(RETIRED_INSNS) && RETIRED_INSNS >= 0 && RETIRED_INSNS % 4 === 0 && RETIRED_INSNS + 4 <= SIZE) {
-        const configAddress = machine.nativeAlloc(20, 4);
-        new Uint32Array(machine.memory.buffer, configAddress, 5).set([pageAddress, storeMap, cpuStateBase, GPR, RETIRED_INSNS]);
+        const configAddress = machine.nativeAlloc(24, 4);
+        new Uint32Array(machine.memory.buffer, configAddress, 6).set([
+            pageAddress, storeMap, cpuStateBase, GPR, RETIRED_INSNS, Number(!!machine.wallClock),
+        ]);
         directInteger = { configAddress, dispatch: wasm.dispatch_integer_native };
     }
 

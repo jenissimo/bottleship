@@ -209,6 +209,8 @@ import {
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
+// @transient(sampled views are derived from the live GPU textures that weakly key the cache)
+const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
 const ascending = (a: number, b: number): number => a - b;
@@ -1269,7 +1271,7 @@ export class D3D9Device {
         return formats ? formats.map(f => f ?? "-").join(",") : "invalid";
     }
 
-    private activeColorTargetStates(): Array<GPUColorTargetState | null> | null {
+    private activeColorTargetStates(writesColor?: readonly boolean[]): Array<GPUColorTargetState | null> | null {
         const formats = this.activeColorTargetFormats();
         if (!isD3D9BlendStateRepresentable(this.getRS)) {
             Logger.error(LogCategory.D3D9,
@@ -1277,7 +1279,7 @@ export class D3D9Device {
             return null;
         }
         return formats?.map((format, targetIndex) => format
-            ? buildColorTargetState(format, this.getRS, targetIndex)
+            ? buildColorTargetState(format, this.getRS, targetIndex, targetIndex === 0 || writesColor?.[targetIndex] === true)
             : null) ?? null;
     }
 
@@ -1585,17 +1587,23 @@ export class D3D9Device {
             if (existing.width === physW && existing.height === physH) return;
             existing.destroy();
         }
+        const format = this.depthTextureFormat(index);
         const texture = device.createTexture({
             size: {
                 width: physW,
                 height: physH,
                 depthOrArrayLayers: 1,
             },
-            format: this.depthTextureFormat(index),
+            format,
             mipLevelCount: 1,
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
         });
-        this.textures.setGpuTexture(index, texture, texture.createView());
+        const attachment = texture.createView();
+        this.textures.setGpuTexture(index, texture, attachment);
+        // Comparison samplers accept only the depth aspect of a combined attachment.
+        if (format === "depth24plus-stencil8") {
+            depthSampleViews.set(texture, texture.createView({ aspect: "depth-only" }));
+        }
         this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
         this.textures.setDirty(index, false);
     }
@@ -11145,7 +11153,7 @@ export class D3D9Device {
                 throw new Error("D3D9 shader link exceeds WebGPU inter-stage interpolant budget");
             }
             const gpuDevice = this.backend.getDevice()!;
-            const colorTargets = this.activeColorTargetStates();
+            const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             if (!colorTargets) {
                 throw new Error(`unrepresentable color target state: blend=${computeBlendKey(this.getRS)} targets=${this.activeColorTargetKey()}`);
             }
@@ -12256,7 +12264,12 @@ export class D3D9Device {
         // FFP/hybrid layouts expose ordinary float textures. A depth resource can only be
         // bound through the comparison-sampler layout used by a programmable PS; leave it
         // null here so the executor supplies the ordinary 2D fallback for the FFP layout.
-        if (ps === null && isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) return null;
+        if (isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) {
+            if (ps === null || ((cubeMask >> stage) & 1) !== 0) return null;
+            this.ensureTexture(ti);
+            const texture = this.textures.getGpuTexture(ti);
+            return texture ? depthSampleViews.get(texture) ?? this.textures.getView(ti) : null;
+        }
         this.ensureTexture(ti);
         // The bind-group layout slot for this stage is cube (cubeMask bit) or 2D, fixed by the
         // shader. A bound view of the OTHER dimension (e.g. a cube RT still bound on a stage a

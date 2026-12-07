@@ -1,3 +1,5 @@
+import { publishWwtWallTick } from "./wall-clock-tick";
+
 export const WWT_WALL_QUANTUM_MS = 20;
 
 // The upstream i386 preemption check compares unsigned millisecond values.
@@ -9,6 +11,7 @@ export class WwtWallClock {
     private error?: Error;
     private resetting = false;
     private running = false;
+    private origin = 0;
     private readonly cell: Uint32Array;
 
     constructor(memory: WebAssembly.Memory, readonly address: number) {
@@ -32,7 +35,9 @@ export class WwtWallClock {
                     this.error = new Error(event.message || "WWT clock worker failed");
                     reject(this.error);
                 };
-                worker.postMessage({ buffer: this.cell.buffer, address: this.address });
+                this.origin = performance.now();
+                worker.postMessage({ buffer: this.cell.buffer, address: this.address,
+                    origin: performance.timeOrigin + this.origin });
             });
         } catch (error) {
             this.dispose();
@@ -59,6 +64,10 @@ export class WwtWallClock {
 
     now(): number { return Atomics.load(this.cell, 0); }
 
+    publish(now: number): void {
+        if (this.worker && !this.resetting) publishWwtWallTick(this.cell, now - this.origin);
+    }
+
     reset(): void {
         if (this.resetting) return;
         if (!this.worker) {
@@ -66,7 +75,8 @@ export class WwtWallClock {
             return;
         }
         this.resetting = true;
-        this.worker.postMessage("reset");
+        this.origin = performance.now();
+        this.worker.postMessage({ origin: performance.timeOrigin + this.origin });
     }
 
     dispose(): void {

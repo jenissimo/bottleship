@@ -66,6 +66,8 @@ export type UnimplementedReturn =
     | "win32NotConnected"
     | "win32NoNetwork"
     | "win32InvalidHandle"
+    | "sspiInvalidHandle"
+    | "sspiPackageNotFound"
     /**
      * No value reads as failure — every bit pattern is a legal answer (GetTickCount64).
      * Returning anything at all is a lie, so the export does not resolve: GetProcAddress
