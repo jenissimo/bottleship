@@ -256,6 +256,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
 
     test("an oversized demand CFG retries with bounded input and preserves installed entries", async () => {
         const { compiler, machine } = await fastMachine();
+        machine.canWriteCode = () => false;
         try {
             const cpu = machine.newCpu();
             const { GPR, PREEMPT_AT } = machine.abi.cpu;
