@@ -33,7 +33,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Title | Status | GOG |
 |-------|--------|:---:|
 | Re-Volt | playable | ✓ |
-| Heroes of Might & Magic III | [WWT startup regression](#wwt-release-check) | ✓ |
+| Heroes of Might & Magic III | [WWT intro renders after the Bink fix](#wwt-release-check) | ✓ |
 | Heroes of Might and Magic II Gold (GOG) | playable | ✓ |
 | StarCraft / Brood War | playable | |
 | Warcraft III (demo) | playable | |
@@ -212,8 +212,14 @@ Fast WWT is the default in that develop build. Protected WWT can be selected wit
 |------------------|-----------------------|-------------------|------------------------|
 | `harry-potter.wgb` | Main menu | Access violation before the splash, with `VirtualAlloc` the last recorded Win32 call | Main menu |
 | `homm3_full.wgb` (Heroes III 4.0) | Main menu | Exits during startup with `0xC0000094` | Same startup exit |
-| `unreal-gold.wgb` | Startup rendered | Access violation during startup, after `IDirect3DDevice7_DrawPrimitiveVB` | Startup stopped progressing after four presents |
-| `ut99-goty.wgb` | Main menu | Reaches the main menu in some runs. In others it exits with an access violation after `IDirect3DDevice7_DrawPrimitiveVB` | Main menu |
+| `unreal-gold.wgb` | Startup rendered | Access violation in self-modifying `Fire.dll` code | Startup stopped progressing after four presents |
+| `ut99-goty.wgb` | Main menu | Reaches the main menu in some runs. In others it exits with an access violation in self-modifying `Fire.dll` code | Main menu |
+
+Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
+accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
+Heroes III rendered its first video and continued past its earlier startup exception
+on fast WWT. One longer headless run stalled reading the next video. Gameplay and
+audio are still unverified in this build.
 
 The table records the furthest checkpoint observed in each run, including
 reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
