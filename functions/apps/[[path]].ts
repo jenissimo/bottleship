@@ -13,7 +13,9 @@ export const onRequest: PagesFunction<Env> = async ({ params, request, env, wait
   headers.set("Accept-Ranges", "bytes");
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
   headers.set("ETag", meta.httpEtag);
-  headers.set("Cache-Control", /\.[a-f0-9]{64}\.wgb$/i.test(key)
+  const immutable = /\.[a-f0-9]{64}\.wgb$/i.test(key) ||
+    /^soundfonts\/[^/]+\.[a-f0-9]{64}\.sf2$/i.test(key);
+  headers.set("Cache-Control", immutable
     ? "public, max-age=31536000, immutable" : "public, max-age=0, must-revalidate");
   if (!headers.has("Content-Type")) headers.set("Content-Type", "application/octet-stream");
   headers.set("Content-Length", String(meta.size));
