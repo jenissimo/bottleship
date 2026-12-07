@@ -100,6 +100,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Deponia | playable | ✓ |
 | The Dark Eye: Chains of Satinav | playable | ✓ |
 | Worms World Party Remastered (Win32) | playable on v86; [fast WWT match and audio verified](#wwt-release-check) | ✓ |
+| Zombie Smashers X (freeware) | [protected WWT opening gameplay and audio verified](#wwt-release-check) | |
 | XIII (original, 2003) | playable | ✓ |
 | Serious Sam: The First Encounter (Classic) | playable | ✓ |
 | KKND2: Krossfire | playable | ✓ |
@@ -243,6 +244,14 @@ fast and protected WWT both reached the front end and produced nonzero audio
 output. Fast WWT then played a Quick Game against the computer. The match
 advanced through turns and showed a weapon impact. The audio worklet recorded
 a looping stream alongside individual sound-effect buffers during gameplay.
+
+Zombie Smashers X was tested in Chrome 158 on Windows with protected WWT. The test
+used a WGB installed under `C:\Zombie` with its six MP3-in-WAV music tracks
+converted to PCM at their original rate and duration. It opened the first save
+slot, started a new game and reached Andy Lane. Movement and attacks responded
+to keyboard input. The game looped `Dyen.wav` while playing separate sound effects.
+The run used the [COM marshaling fix](https://github.com/jenissimo/bottleship/pull/502)
+and the [DirectDraw offscreen DC fix](https://github.com/jenissimo/bottleship/pull/503).
 
 ## Added since 0.7
 
