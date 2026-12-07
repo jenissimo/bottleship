@@ -2,10 +2,10 @@
 import { describe, expect, test } from "bun:test";
 import { user32Module } from "../../src/worker/api/user32.api";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { createMenuExports, resetMenuState } from "../../src/worker/modules/user32/menu";
+import { createMenuExports, getMenuItems, resetMenuState } from "../../src/worker/modules/user32/menu";
 import { createSystemExports } from "../../src/worker/modules/user32/system";
 
-const mem = new Uint8Array(0x10000);
+const mem = new Uint8Array(0x20000);
 const system = createSystemExports();
 const menu = createMenuExports();
 const callSystem = (name: string, args: number[]): number => {
@@ -79,5 +79,28 @@ describe("IsMenu", () => {
 
         expect(callMenu("DestroyMenu", [hMenu])).toBe(1);
         expect(callMenu("IsMenu", [hMenu])).toBe(0);
+    });
+});
+
+describe("InsertMenu", () => {
+    test("builds a positioned popup and inserts a Unicode item by command", () => {
+        resetMenuState();
+        const root = callMenu("CreateMenu", []);
+        const popup = callMenu("CreatePopupMenu", []);
+        const ansi = 0x11000;
+        const unicode = 0x11100;
+        mem.set(new TextEncoder().encode("&Game\0"), ansi);
+        Mem.bind(() => mem);
+        Mem.writeUint16(unicode, 0x5C0D);
+        Mem.writeUint16(unicode + 2, 0);
+
+        expect(callMenu("InsertMenuA", [root, -1, 0x0410, popup, ansi])).toBe(1);
+        expect(callMenu("InsertMenuA", [popup, -1, 0x0400, 7, ansi])).toBe(1);
+        expect(callMenu("InsertMenuW", [root, 7, 0, 9, unicode])).toBe(1);
+        expect(callMenu("GetSubMenu", [root, 0])).toBe(popup);
+        expect(getMenuItems(root)[0]?.text).toBe("&Game");
+        expect(getMenuItems(popup).map(({ id, text }) => [id, text])).toEqual([[9, "對"], [7, "&Game"]]);
+        expect(callMenu("CheckMenuItem", [popup, 9, 8])).toBe(0);
+        expect(callMenu("GetMenuState", [popup, 9, 0])).toBe(8);
     });
 });

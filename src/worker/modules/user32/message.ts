@@ -42,6 +42,8 @@ import { encodeAnsi } from '../codepage-utils';
 import { paintTraceEnabled, logPaintMsgDelivered, logPaintPendingBlocked, logPaintTrace } from './paint-trace';
 import { isValidGuestEip } from '../../core/scheduler/scheduler-context';
 import { WAIT_FAILED, WAIT_BLOCKED_NO_SWITCH } from '../../core/scheduler/types';
+import { handleGdiMenuMessage } from './menu-bar';
+import { isValidUserAddress } from '../../core/memory/address-guard';
 import { deliverPendingApcs } from '../kernel32/sync';
 
 // Input message ranges (GetInputState).
@@ -1493,6 +1495,12 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             const BS_OWNERDRAW = 0x000B;
             const isControlMouseMsg = message === WM_LBUTTONDOWN || message === WM_LBUTTONUP
                 || message === 0x0200 /* WM_MOUSEMOVE: trackbar drag */;
+            if ((isControlMouseMsg || message === WM_KEYFIRST) && isValidUserAddress(mem, lpMsg, 28, 'r')
+                && handleGdiMenuMessage(
+                message, wParam, view.getInt32(lpMsg + 20, true), view.getInt32(lpMsg + 24, true),
+            )) {
+                return { value: 0, stackCleanup: 4 };
+            }
             if (isControlMouseMsg) {
                 const target = getWindowByHandle(hwnd);
                 // Faithful WindowFromPoint routing (input-manager) delivers mouse messages

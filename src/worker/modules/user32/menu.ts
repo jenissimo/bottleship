@@ -1,7 +1,7 @@
 /**
  * User32 Menu functions
  *
- * Data-only menu model (no rendering) for Win32 menu API compatibility.
+ * Win32 menu data shared by the API and the GDI menu bar.
  */
 
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
@@ -9,14 +9,19 @@ import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { windows } from './shared-state';
 import { findResourceInPE } from '../kernel32/resource';
-import { encodeAnsi } from '../codepage-utils';
+import { encodeAnsi, readAnsiFromGuest } from '../codepage-utils';
+import { isValidUserAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 
 // Resource types
 const RT_MENU = 4;
 
 // Menu flags
+export const MENU_BAR_HEIGHT = 19;
+
 const MF_STRING = 0x0000;
+const MF_BITMAP = 0x0004;
+const MF_OWNERDRAW = 0x0100;
 const MF_POPUP = 0x0010;
 const MF_END = 0x0080;
 const MF_SEPARATOR = 0x0800;
@@ -38,6 +43,7 @@ export interface MenuItem {
     flags: number;
     text: string;
     hSubMenu: number;
+    itemData?: number;
 }
 
 export interface MenuData {
@@ -48,6 +54,16 @@ export interface MenuData {
 
 // @participant(user32)
 const menus = new Map<number, MenuData>();
+// @transient(cache generation for the GDI menu view; restore advances it)
+let menuRevision = 0;
+
+export function getMenuRevision(): number {
+    return menuRevision;
+}
+
+export function getMenuItems(handle: number): readonly MenuItem[] {
+    return menus.get(handle)?.items ?? [];
+}
 // @participant(user32)
 let nextMenuHandle = 0x50000;
 
@@ -161,8 +177,52 @@ function findItemIndex(menu: MenuData, id: number, flags: number): number {
     return menu.items.findIndex(item => item.id === id);
 }
 
+function findMenuCommand(
+    menu: MenuData, command: number, visited: Set<number>,
+): { menu: MenuData; index: number } | undefined {
+    if (visited.has(menu.handle)) return undefined;
+    visited.add(menu.handle);
+    for (const [index, item] of menu.items.entries()) {
+        const child = menus.get(item.hSubMenu);
+        const nested = child && findMenuCommand(child, command, visited);
+        if (nested) return nested;
+        if (item.id === command) return { menu, index };
+    }
+}
+
+function insertMenu(mem: Uint8Array, args: number[], wide: boolean): number {
+    const handle = args[0] >>> 0;
+    const position = args[1] >>> 0;
+    const flags = args[2] >>> 0;
+    const id = args[3] >>> 0;
+    const data = args[4] >>> 0;
+    const menu = menus.get(handle);
+    if (!menu) return 0;
+
+    const hSubMenu = (flags & MF_POPUP) ? id : 0;
+    if ((flags & MF_POPUP) && (!menus.has(hSubMenu) || hSubMenu === handle)) return 0;
+    const stringItem = !(flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR));
+    if (stringItem && data && !isValidUserAddress(mem, data, wide ? 2 : 1, 'r')) return 0;
+    const text = stringItem && data
+        ? (wide ? Marshaler.readWideString(mem, data) : readAnsiFromGuest(mem, data))
+        : '';
+    const target = (flags & MF_BYPOSITION)
+        ? { menu, index: Math.min(position, menu.items.length) }
+        : findMenuCommand(menu, position, new Set()) ?? { menu, index: menu.items.length };
+    menuRevision++;
+    target.menu.items.splice(target.index, 0, {
+        id: hSubMenu ? 0 : id,
+        flags: flags & ~MF_BYPOSITION,
+        text,
+        hSubMenu,
+        itemData: (flags & (MF_BITMAP | MF_OWNERDRAW)) ? data : undefined,
+    });
+    return 1;
+}
+
 export function resetMenuState(): void {
     menus.clear();
+    menuRevision++;
     nextMenuHandle = 0x50000;
 }
 
@@ -192,6 +252,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         const hMenu = args[0] >>> 0;
         Logger.verbose(LogCategory.USER32, `DestroyMenu(0x${hMenu.toString(16)})`);
         menus.delete(hMenu);
+        menuRevision++;
         return 1;
     };
 
@@ -277,6 +338,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         };
 
         menu.items.push(item);
+        menuRevision++;
         Logger.verbose(LogCategory.USER32,
             `AppendMenuA(0x${hMenu.toString(16)}, flags=0x${uFlags.toString(16)}, id=${uIDNewItem}, "${text}")`);
         return 1;
@@ -307,6 +369,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         };
 
         menu.items.push(item);
+        menuRevision++;
         Logger.verbose(LogCategory.USER32,
             `AppendMenuW(0x${hMenu.toString(16)}, flags=0x${uFlags.toString(16)}, id=${uIDNewItem}, "${text}")`);
         return 1;
@@ -326,6 +389,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         const win = windows.get(hWnd);
         if (win) {
             win.hMenu = hMenu || undefined;
+            System.getInstance().refreshHostView();
         }
         Logger.verbose(LogCategory.USER32, `SetMenu(hWnd=0x${hWnd.toString(16)}, hMenu=0x${hMenu.toString(16)})`);
         return 1;
@@ -362,6 +426,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         } else {
             item.flags &= ~MF_CHECKED;
         }
+        if ((item.flags & MF_CHECKED) !== prev) menuRevision++;
         Logger.verbose(LogCategory.USER32,
             `CheckMenuItem(0x${hMenu.toString(16)}, ${uIDCheckItem}, 0x${uCheck.toString(16)}) prev=${prev}`);
         return prev;
@@ -415,6 +480,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         const prev = item.flags & (MF_GRAYED | MF_DISABLED);
         item.flags &= ~(MF_GRAYED | MF_DISABLED);
         item.flags |= (uEnable & (MF_GRAYED | MF_DISABLED));
+        menuRevision++;
 
         Logger.verbose(LogCategory.USER32,
             `EnableMenuItem(0x${hMenu.toString(16)}, ${uIDEnableItem}, 0x${uEnable.toString(16)}) prev=0x${prev.toString(16)}`);
@@ -457,6 +523,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
             return 0;
         }
         menu.items.splice(idx, 1);
+        menuRevision++;
         return 1;
     };
 
@@ -479,6 +546,7 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
             return 0;
         }
         menu.items.splice(idx, 1);
+        menuRevision++;
         return 1;
     };
 
@@ -597,15 +665,8 @@ export function createMenuExports(): Record<string, ThunkImplementation> {
         return 1;
     };
 
-    exports['InsertMenuA'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `InsertMenuA(...) -> stub`);
-        return 1;
-    };
-
-    exports['InsertMenuW'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `InsertMenuW(...) -> stub`);
-        return 1;
-    };
+    exports['InsertMenuA'] = (_ctx, mem, args) => insertMenu(mem, args, false);
+    exports['InsertMenuW'] = (_ctx, mem, args) => insertMenu(mem, args, true);
 
     exports['TrackPopupMenu'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.USER32, `TrackPopupMenu(...) -> stub`);
@@ -634,7 +695,7 @@ export interface MenuState { menus: MenuData[]; nextMenuHandle: number; systemMe
 
 export function captureMenus(): MenuState {
     return {
-        menus: [...menus.values()].map(m => ({ handle: m.handle, isPopup: m.isPopup, items: m.items.map(i => ({ id: i.id, flags: i.flags, text: i.text, hSubMenu: i.hSubMenu })) })),
+        menus: [...menus.values()].map(m => ({ handle: m.handle, isPopup: m.isPopup, items: m.items.map(i => ({ ...i })) })),
         nextMenuHandle,
         systemMenus: [...systemMenus],
     };
@@ -642,6 +703,7 @@ export function captureMenus(): MenuState {
 
 export function restoreMenus(s: MenuState): void {
     menus.clear();
+    menuRevision++;
     for (const m of s.menus) menus.set(m.handle, { handle: m.handle, isPopup: m.isPopup, items: m.items.map(i => ({ ...i })) });
     nextMenuHandle = s.nextMenuHandle;
     systemMenus.clear();

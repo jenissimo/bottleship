@@ -4,6 +4,7 @@
  * math (AdjustWindowRect/Ex, GetWindowInfo) and the WINDOWPLACEMENT store.
  * Z-order / focus / capture / SetWindowPos core stays in window.ts.
  */
+import { MENU_BAR_HEIGHT } from './menu';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
@@ -214,7 +215,7 @@ export function getWindowFrameMetrics(dwStyle: number, dwExStyle: number, hasMen
         : (dwStyle & WS_DLGFRAME_STYLE) ? 3
         : (dwStyle & WS_BORDER_STYLE) ? 1 : 0;
     const captionHeight = hasCaption ? 23 : borderWidth;
-    const menuHeight = hasMenu ? 19 : 0;
+    const menuHeight = hasMenu ? MENU_BAR_HEIGHT : 0;
     const exBorder =
         ((dwExStyle & WS_EX_CLIENTEDGE) ? 2 : 0) +
         ((dwExStyle & WS_EX_WINDOWEDGE) ? 1 : 0) +

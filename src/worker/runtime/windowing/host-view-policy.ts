@@ -20,6 +20,7 @@
 import { System, type HostView } from "../../core/system";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { getVirtualScreenRect, windows, type WindowInfo } from "../../modules/user32/shared-state";
+import { MENU_BAR_HEIGHT } from "../../modules/user32/menu";
 import type { WindowManager } from "./window-manager";
 import { presentingDeviceWindow, setPresentingDeviceWindowListener } from "./fullscreen-window";
 
@@ -76,7 +77,9 @@ export function selectHostView(out: HostView): void {
     if (!root || !root.visible || (root.style & WS_MINIMIZE) !== 0) return;
     if ((root.style & WS_POPUP) !== 0 && !presentsIntoRoot(root)) return;
 
-    const x0 = Math.max(screen.left, root.x), y0 = Math.max(screen.top, root.y);
+    // Include the GDI menu on the same screen plane used for rendering and input.
+    const menuHeight = root.hMenu && !presentingDeviceWindow() ? MENU_BAR_HEIGHT : 0;
+    const x0 = Math.max(screen.left, root.x), y0 = Math.max(screen.top, root.y - menuHeight);
     const x1 = Math.min(screen.right, root.x + root.width), y1 = Math.min(screen.bottom, root.y + root.height);
     if (x1 <= x0 || y1 <= y0) return;
     if (x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
