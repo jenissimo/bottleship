@@ -14,7 +14,7 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 The ratings below include gameplay reports from the v86 backend. During the WWT
 migration, record the backend, game edition and furthest verified checkpoint when
 retesting a title. The [WWT release check](#wwt-release-check) records the current
-results for four full games. The five-game smoke and the manual checklist use
+results for full games retested during the migration. The five-game smoke and the manual checklist use
 the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
 
 **How to read the table**
@@ -99,7 +99,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | The Bard's Tale ARPG (Remastered and Resnarkled, Win32) | playable | ✓ |
 | Deponia | playable | ✓ |
 | The Dark Eye: Chains of Satinav | playable | ✓ |
-| Worms World Party Remastered (Win32) | playable | ✓ |
+| Worms World Party Remastered (Win32) | playable on v86; [WWT menu and front-end audio verified](#wwt-release-check) | ✓ |
 | XIII (original, 2003) | playable | ✓ |
 | Serious Sam: The First Encounter (Classic) | playable | ✓ |
 | KKND2: Krossfire | playable | ✓ |
@@ -233,6 +233,14 @@ played a Deck16 deathmatch with a bot and recorded an in-game death. Harry Potte
 rendered the opening tutorial through the scripted input sequence. The audio
 worklet reported nonzero signal for all three runs.
 [WebWindows compiler change](https://github.com/jenissimo/WebWindows/pull/4)
+
+
+Worms World Party Remastered used the same GOG Win32 WGB on BottleShip 0.8.0
+and in Chrome 158 on Windows. Both WWT modes on develop at `69306ab` exited
+before the first frame after external activation-manifest decoding failed.
+With the [activation-context fix](https://github.com/jenissimo/bottleship/pull/497),
+fast and protected WWT both reached the front end and produced nonzero audio
+output. A playable WWT match and its in-game audio remain to be verified.
 
 ## Added since 0.7
 

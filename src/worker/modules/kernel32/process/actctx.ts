@@ -15,6 +15,7 @@ import { APIRegistry } from '../../../core/api-registry';
 import { hleImageBase } from '../../../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
 import { findResourceInPE, getFirstResourceId } from '../resource';
+import { asBufferSource } from '../../../../dom-buffer';
 
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_SXS_SECTION_NOT_FOUND = 14100;
@@ -197,7 +198,7 @@ function readManifestFromModule(mem: Uint8Array, moduleBase: number, resourceId?
         if (!entry) continue;
         const start = entry.moduleBase + entry.dataRVA;
         const bytes = mem.subarray(start, start + entry.size);
-        let text = new TextDecoder('utf-8').decode(bytes);
+        let text = new TextDecoder('utf-8').decode(asBufferSource(bytes));
         if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
         text = text.replace(/^\uFEFF/, '').trim();
         if (text.length > 0) return text;
