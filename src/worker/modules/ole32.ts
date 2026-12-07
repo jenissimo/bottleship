@@ -27,6 +27,7 @@ import { StructuredStorage } from "./ole32-storage";
 import { HGlobalStreams } from "./ole32-hglobal-stream";
 import { oleSaveToStream, oleLoadFromStream } from "./ole32-persist-stream";
 import { coCreateInstanceEx } from "./ole32-create-ex";
+import { errorInfoExports } from "./oleaut32-error-info";
 
 // COM error codes
 const REGDB_E_CLASSNOTREG = 0x80040154;
@@ -184,6 +185,7 @@ export class Ole32 implements IModule {
         this.process = process;
         const system = System.getInstance();
         const interfaceRegistry = InterfaceRegistry.getInstance();
+        Object.assign(this.exports, errorInfoExports(process));
 
         registerWindowDestroyObserver(hwnd => this.dragDropRegistrations.windowDestroyed(hwnd));
 
