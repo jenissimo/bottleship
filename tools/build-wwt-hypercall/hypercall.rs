@@ -324,6 +324,42 @@ unsafe fn interlocked(guest: Guest, handler: u8) -> Option<u32> {
     Some(result)
 }
 
+unsafe fn try_enter_critical_section(guest: Guest, page: u32) -> Option<u32> {
+    let ptr = guest.arg(0)?;
+    let thread = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
+    if thread == 0 || !guest.span(ptr, 20, true) {
+        return None;
+    }
+    let lock = u32_at(ptr + 4) as i32;
+    let recursion = u32_at(ptr + 8) as i32;
+    let owner = u32_at(ptr + 12);
+    if owner == thread {
+        // The JS path repairs a non-positive count before it counts the reentry.
+        if recursion <= 0 {
+            return None;
+        }
+        put_u32(ptr + 8, recursion.wrapping_add(1) as u32);
+        return Some(1);
+    }
+    if owner == 0 && lock == -1 && recursion == 0 {
+        put_u32(ptr + 4, 0);
+        put_u32(ptr + 8, 1);
+        put_u32(ptr + 12, thread);
+        return Some(1);
+    }
+    None
+}
+
+unsafe fn interlocked_exchange_add(guest: Guest) -> Option<u32> {
+    let addr = guest.arg(0)?;
+    if !guest.span(addr, 4, true) {
+        return None;
+    }
+    let value = u32_at(addr);
+    put_u32(addr, value.wrapping_add(guest.arg(1)?));
+    Some(value)
+}
+
 unsafe fn critical_section(guest: Guest, page: u32, enter: bool) -> Option<u32> {
     let ptr = guest.arg(0)?;
     let thread = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
@@ -349,8 +385,16 @@ unsafe fn critical_section(guest: Guest, page: u32, enter: bool) -> Option<u32> 
         if recursion > 1 {
             put_u32(ptr + 8, (recursion - 1) as u32);
         } else {
-            if u32_at(ptr + 16) != 0 {
-                return None;
+            let semaphore = u32_at(ptr + 16);
+            if semaphore != 0 {
+                let slot = semaphore.checked_sub(0x30000)? >> 2;
+                if semaphore & 3 != 0 || slot >= 2048 {
+                    return None;
+                }
+                let flags = *((page + OFF_HC_EVENT_TABLE + slot) as *const u8);
+                if flags & EVENT_VALID == 0 || flags & EVENT_HAS_WAITERS != 0 {
+                    return None;
+                }
             }
             put_u32(ptr + 4, u32::MAX);
             put_u32(ptr + 8, 0);
@@ -695,6 +739,8 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         7..=10 => interlocked(guest, id),
         11 | 12 => critical_section(guest, page, id == 11),
+        87 => try_enter_critical_section(guest, page),
+        88 => interlocked_exchange_add(guest),
         13 => Some(0),
         14 | 15 => {
             let ptr = guest.arg(if id == 14 { 1 } else { 0 })?;
@@ -911,7 +957,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=86 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=88 | 128..=132) as u32
 }
 
 #[no_mangle]
