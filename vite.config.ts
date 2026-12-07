@@ -266,6 +266,11 @@ export default defineConfig({
   define: {
     __BUILD_SHA__: JSON.stringify(BUILD_SHA),
     __APP_VERSION__: JSON.stringify(APP_VERSION),
+    ...(process.env.CF_PAGES_BRANCH === "lan-stand" ? {
+      "import.meta.env.VITE_LAN_SERVER": JSON.stringify(
+        process.env.VITE_LAN_SERVER ?? "https://bottleship-lan.happydog.games",
+      ),
+    } : {}),
   },
   plugins: [
     audioWorkletPlugin(),
