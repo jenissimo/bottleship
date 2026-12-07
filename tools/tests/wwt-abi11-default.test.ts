@@ -378,6 +378,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
                 { hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm") });
             const core = new WwtCpu(machine, GUEST_LIMIT, hypercall, cpuStateBase);
             const view = new DataView(machine.memory.buffer);
+            core.setCodePermissionReader(() => false);
             const pc = PARK, stub = 0x80000, exported = 0x300000, iat = 0x31000;
             core.mem8.set([0xb8, 1, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], stub);
             core.mem8[exported] = 0xe9;
