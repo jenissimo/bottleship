@@ -46,7 +46,6 @@ test("shadow sampling keeps the stencil plane on the attachment only", () => {
     const device = Object.create(D3D9Device.prototype) as any;
     for (const [name, value] of Object.entries({
         textures: new TextureStore(),
-        depthSampleViews: new WeakMap(),
         gpuResourceGeneration: 0,
         isVolumeIndex: () => false,
         isTextureConflictingWithActiveRt: () => false,

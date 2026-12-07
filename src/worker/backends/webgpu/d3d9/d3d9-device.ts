@@ -209,6 +209,8 @@ import {
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
+// The sampled view is derived from the native texture and dies with it.
+const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
 const ascending = (a: number, b: number): number => a - b;
@@ -913,7 +915,6 @@ export class D3D9Device {
     /** Per-GPU-texture sRGB views, keyed by dimension. WebGPU requires the
      *  compatible sRGB format in the texture's viewFormats at creation time. */
     private srgbTextureViews = new WeakMap<GPUTexture, Map<string, GPUTextureView>>();
-    private depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
     // Per-face 2D render views into cube RTs, cached by "index:face:level".
     private cubeFaceRenderViews: Map<string, GPUTextureView> = new Map();
     // Depth attachments for RT passes, cached by "WxH:format:samples" (most RTs share the screen size).
@@ -1601,7 +1602,7 @@ export class D3D9Device {
         this.textures.setGpuTexture(index, texture, attachment);
         // Comparison samplers accept only the depth aspect of a combined attachment.
         if (format === "depth24plus-stencil8") {
-            this.depthSampleViews.set(texture, texture.createView({ aspect: "depth-only" }));
+            depthSampleViews.set(texture, texture.createView({ aspect: "depth-only" }));
         }
         this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
         this.textures.setDirty(index, false);
@@ -12267,7 +12268,7 @@ export class D3D9Device {
             if (ps === null || ((cubeMask >> stage) & 1) !== 0) return null;
             this.ensureTexture(ti);
             const texture = this.textures.getGpuTexture(ti);
-            return texture ? this.depthSampleViews.get(texture) ?? this.textures.getView(ti) : null;
+            return texture ? depthSampleViews.get(texture) ?? this.textures.getView(ti) : null;
         }
         this.ensureTexture(ti);
         // The bind-group layout slot for this stage is cube (cubeMask bit) or 2D, fixed by the
