@@ -130,6 +130,8 @@ export class WindowManager {
 
     /** Optional point-based mouse routing override (user32 dialog-overlay registers it
      *  to prefer live native dialogs over a DDraw flip chain). Returns hwnd or 0. */
+    // Native menu tracking can target a window outside its client rectangle.
+    private nonClientMouseTargetResolver: ((screenX: number, screenY: number) => number) | null = null;
     private mouseTargetResolver: ((screenX: number, screenY: number) => number) | null = null;
     private overlayFormResolver: ((screenX: number, screenY: number) => number) | null = null;
     private overlayFormKeyResolver: (() => number) | null = null;
@@ -195,6 +197,10 @@ export class WindowManager {
 
     restoreQueueState(s: MessageQueueState): void {
         this.messageQueue.restoreState(s);
+    }
+
+    registerNonClientMouseTargetResolver(resolver: (screenX: number, screenY: number) => number): void {
+        this.nonClientMouseTargetResolver = resolver;
     }
 
     registerMouseTargetResolver(resolver: (screenX: number, screenY: number) => number): void {
@@ -288,6 +294,11 @@ export class WindowManager {
      * before this is consulted.
      */
     getMouseTargetWindow(screenX: number, screenY: number): WindowObject | undefined {
+        const nonClient = this.nonClientMouseTargetResolver?.(screenX, screenY) ?? 0;
+        if (nonClient) {
+            const target = this.windows.get(nonClient);
+            if (target?.visible && !this.isDisabled(target)) return target;
+        }
         const fromPoint = this.windowFromPoint(screenX, screenY);
         const form = this.overlayFormResolver?.(screenX, screenY) ?? 0;
         if (form && fromPoint !== form && !this.isDescendantOf(fromPoint, form)) {

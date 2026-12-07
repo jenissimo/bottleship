@@ -99,7 +99,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | The Bard's Tale ARPG (Remastered and Resnarkled, Win32) | playable | ✓ |
 | Deponia | playable | ✓ |
 | The Dark Eye: Chains of Satinav | playable | ✓ |
-| Worms World Party Remastered (Win32) | playable on v86; [WWT menu and front-end audio verified](#wwt-release-check) | ✓ |
+| Worms World Party Remastered (Win32) | playable on v86; [fast WWT match and audio verified](#wwt-release-check) | ✓ |
 | XIII (original, 2003) | playable | ✓ |
 | Serious Sam: The First Encounter (Classic) | playable | ✓ |
 | KKND2: Krossfire | playable | ✓ |
@@ -240,7 +240,9 @@ and in Chrome 158 on Windows. Both WWT modes on develop at `69306ab` exited
 before the first frame after external activation-manifest decoding failed.
 With the [activation-context fix](https://github.com/jenissimo/bottleship/pull/497),
 fast and protected WWT both reached the front end and produced nonzero audio
-output. A playable WWT match and its in-game audio remain to be verified.
+output. Fast WWT then played a Quick Game against the computer. The match
+advanced through turns and showed a weapon impact. The audio worklet recorded
+a looping stream alongside individual sound-effect buffers during gameplay.
 
 ## Added since 0.7
 
