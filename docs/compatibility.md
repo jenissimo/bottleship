@@ -246,10 +246,11 @@ advanced through turns and showed a weapon impact. The audio worklet recorded
 a looping stream alongside individual sound-effect buffers during gameplay.
 
 Zombie Smashers X was tested in Chrome 158 on Windows with protected WWT. The test
-used a WGB installed under `C:\Zombie` with its six MP3-in-WAV music tracks
-converted to PCM at their original rate and duration. It opened the first save
-slot, started a new game and reached Andy Lane. Movement and attacks responded
-to keyboard input. The game looped `Dyen.wav` while playing separate sound effects.
+used a WGB installed under `C:\Zombie` with its original MP3-in-WAV music tracks.
+It opened the first save slot, started a new game and reached Andy Lane. Movement
+and attacks responded to keyboard input. Windows ACM decoded `Dyen.wav` in the
+game to 24 kHz stereo PCM. DirectSound looped that buffer alongside separate
+sound effects.
 The run used the [COM marshaling fix](https://github.com/jenissimo/bottleship/pull/502)
 and the [DirectDraw offscreen DC fix](https://github.com/jenissimo/bottleship/pull/503).
 

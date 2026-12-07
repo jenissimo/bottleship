@@ -7,7 +7,8 @@
  * to find them; refusing would not read to the caller as "this machine lacks a codec"
  * but as "there is no sound", and titles take the no-audio branch over it.
  *
- * Encoding to ADPCM or GSM 6.10 and codecs such as MP3 and Voxware are unsupported.
+ * MPEG Layer III is decoded to PCM through the MP3 Wasm codec.
+ * Encoding to ADPCM, GSM 6.10, or MP3 and codecs such as Voxware are unsupported.
  * acmStreamOpen returns ACMERR_NOTPOSSIBLE and logs a WARN naming the format tag.
  *
  * Every documented export exists. Callers reach ACM through LoadLibrary +
@@ -15,7 +16,10 @@
  * NULL check; a name we omit is a call through NULL several frames from any evidence.
  */
 
+import { parseFrameHeader } from "@bottleship/formats/audio/mp3";
 import { IModule } from "../core/module";
+import { loadMp3Decoder, type Mp3Decoder } from "../core/audio/mp3-decoder";
+import { CaptureRefusal } from "../savestate/object-codecs";
 import { Process } from "../core/process";
 import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../core/logger";
@@ -45,6 +49,9 @@ const WAVE_FORMAT_ADPCM = 2;
 /** imaadp32.acm — IMA/DVI ADPCM. */
 const WAVE_FORMAT_IMA_ADPCM = 0x11;
 const WAVE_FORMAT_GSM610 = 0x31;
+const WAVE_FORMAT_MPEGLAYER3 = 0x55;
+const MPEGLAYER3_EXTRA_SIZE = 12;
+const MP3_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 const ACM_STREAMCONVERTF_START = 0x00000010;
 const GSM610_SAMPLE_RATE = 8000;
 
@@ -150,6 +157,7 @@ interface AcmStream {
     src: WaveFormat;
     dst: WaveFormat;
     gsm?: Gsm610Decoder;
+    mp3?: { decoder: Mp3Decoder; state: Uint8Array };
 }
 
 interface Gsm610State {
@@ -379,6 +387,7 @@ const FORMAT_TAGS: FormatTagInfo[] = [
     // IMA-ADPCM extra data: wSamplesPerBlock.
     { tag: WAVE_FORMAT_IMA_ADPCM, name: "IMA ADPCM", formatSize: WAVEFORMATEX_SIZE + 2, standardFormats: ADPCM_FORMAT_COUNT },
     { tag: WAVE_FORMAT_GSM610, name: "GSM 6.10", formatSize: WAVEFORMATEX_SIZE + 2, standardFormats: 1 },
+    { tag: WAVE_FORMAT_MPEGLAYER3, name: "MPEG Layer-3", formatSize: WAVEFORMATEX_SIZE + MPEGLAYER3_EXTRA_SIZE, standardFormats: 0 },
 ];
 const MAX_FORMAT_SIZE = Math.max(...FORMAT_TAGS.map(t => t.formatSize));
 
@@ -459,6 +468,7 @@ export class Msacm32 implements IModule {
             streams: [...this.streams].map(([handle, s]) => {
                 const row: Msacm32StreamState = { handle, src: copyFormat(s.src), dst: copyFormat(s.dst) };
                 if (s.gsm) row.gsm = captureGsmState(s.gsm);
+                if (s.mp3) throw new CaptureRefusal("msacm32: an MPEG Layer III conversion stream is open");
                 return row;
             }),
         };
@@ -529,6 +539,15 @@ export class Msacm32 implements IModule {
             samplesPerBlock: 0,
             coefs: null,
         };
+        if (formatTag === WAVE_FORMAT_MPEGLAYER3) {
+            const extra = ptr + WAVEFORMATEX_SIZE;
+            if (v.getUint16(ptr + WFX.cbSize, true) >= MPEGLAYER3_EXTRA_SIZE
+                && isValidAddress(mem, extra, MPEGLAYER3_EXTRA_SIZE, "r")) {
+                f.blockAlign = v.getUint16(extra + 6, true); // MPEGLAYER3WAVEFORMAT.nBlockSize
+                const framesPerBlock = v.getUint16(extra + 8, true);
+                f.samplesPerBlock = (f.samplesPerSec >= 32000 ? 1152 : 576) * framesPerBlock;
+            }
+        }
         // The ADPCM tags carry their block geometry in the WAVEFORMATEX extra bytes, and
         // MS-ADPCM its own coefficient table. Deriving them instead of reading them would
         // decode a stream that used a non-standard encoder into noise.
@@ -639,6 +658,18 @@ export class Msacm32 implements IModule {
             && (f.bitsPerSample === 8 || f.bitsPerSample === 16)
             && (f.channels === 1 || f.channels === 2)
             && f.samplesPerSec > 0;
+    }
+
+    private isMp3Format(f: WaveFormat): boolean {
+        return f.formatTag === WAVE_FORMAT_MPEGLAYER3
+            && (f.channels === 1 || f.channels === 2)
+            && MP3_RATES.includes(f.samplesPerSec)
+            && f.bitsPerSample === 0 && f.blockAlign >= 4 && f.samplesPerBlock > 0;
+    }
+
+    private canDecodeMp3(src: WaveFormat, dst: WaveFormat): boolean {
+        return this.isMp3Format(src) && this.isSupportedFormat(dst)
+            && [1, 2, 4].includes(src.samplesPerSec / dst.samplesPerSec);
     }
 
     /** ADPCM we can DECODE. Encoding is a different driver half we do not have. */
@@ -1024,7 +1055,8 @@ export class Msacm32 implements IModule {
                 samplesPerBlock: 0,
                 coefs: null,
             };
-            if (!this.isSupportedFormat(dst)) return ACMERR_NOTPOSSIBLE;
+            if (!this.isSupportedFormat(dst)
+                || (src.formatTag === WAVE_FORMAT_MPEGLAYER3 && !this.canDecodeMp3(src, dst))) return ACMERR_NOTPOSSIBLE;
             this.writePcmFormat(mem, pwfxDst, dst);
             return MMSYSERR_NOERROR;
         };
@@ -1096,6 +1128,27 @@ export class Msacm32 implements IModule {
                 return ACMERR_NOTPOSSIBLE;
             }
 
+            if (this.canDecodeMp3(src, dst)) {
+                if (query) return MMSYSERR_NOERROR;
+                this.view(mem).setUint32(phas, 0, true);
+                const generation = this.process.resetGeneration;
+                return loadMp3Decoder().then((decoder): ThunkResult => ({
+                    value: MMSYSERR_NOERROR,
+                    resumeOnOwner: ({ mem: current }) => {
+                        if (this.process.resetGeneration !== generation) return MMSYSERR_INVALHANDLE;
+                        if (!isValidAddress(current, phas, 4, "rw")) return MMSYSERR_INVALPARAM;
+                        const handle = this.nextStreamHandle++;
+                        const state = decoder.createState();
+                        this.streams.set(handle, { src, dst, mp3: { decoder, state } });
+                        this.view(current).setUint32(phas, handle, true);
+                        return MMSYSERR_NOERROR;
+                    },
+                }), (error): ThunkResult => {
+                    Logger.warn(LogCategory.SYSTEM, `msacm32: MP3 decoder unavailable: ${error}`);
+                    return { value: ACMERR_NOTPOSSIBLE };
+                });
+            }
+
             // PCM→PCM is the converter; ADPCM→PCM is a decode. Anything else (an ADPCM
             // *encode*, an ADPCM→ADPCM transcode, or a codec we do not ship) is refused
             // the way Windows refuses a driver it cannot find.
@@ -1106,7 +1159,7 @@ export class Msacm32 implements IModule {
                     LogCategory.SYSTEM,
                     `msacm32:acmStreamOpen ${src.formatTag}/${src.bitsPerSample}bit/${src.channels}ch/${src.samplesPerSec}Hz ` +
                     `-> ${dst.formatTag}/${dst.bitsPerSample}bit/${dst.channels}ch/${dst.samplesPerSec}Hz: ` +
-                    `ACMERR_NOTPOSSIBLE (installed: PCM converter, MS-ADPCM, IMA-ADPCM and GSM 6.10 decode)`
+                    `ACMERR_NOTPOSSIBLE (installed: PCM conversion and MS-ADPCM, IMA-ADPCM, GSM 6.10 and MPEG Layer III decode)`
                 );
                 if (!query && phas) this.view(mem).setUint32(phas, 0, true);
                 return ACMERR_NOTPOSSIBLE;
@@ -1138,6 +1191,7 @@ export class Msacm32 implements IModule {
             const stream = this.streams.get(args[0] >>> 0);
             if (!stream) return MMSYSERR_INVALHANDLE;
             if (stream.gsm) stream.gsm = new Gsm610Decoder();
+            stream.mp3?.state.fill(0);
             return MMSYSERR_NOERROR;
         };
 
@@ -1156,6 +1210,21 @@ export class Msacm32 implements IModule {
 
             const direction = fdwSize & ACM_STREAMSIZEF_QUERYMASK;
             let out: number;
+            if (stream.mp3) {
+                if (cbInput === 0) return MMSYSERR_INVALPARAM;
+                const srcBlockBytes = stream.src.blockAlign;
+                const dstBlockBytes = this.dstFramesForSrc(stream, stream.src.samplesPerBlock) * frameBytes(stream.dst);
+                if (direction === ACM_STREAMSIZEF_SOURCE) {
+                    out = Math.ceil(cbInput / srcBlockBytes) * dstBlockBytes;
+                } else if (direction === ACM_STREAMSIZEF_DESTINATION) {
+                    out = Math.floor(cbInput / dstBlockBytes) * srcBlockBytes;
+                } else {
+                    return MMSYSERR_INVALFLAG;
+                }
+                if (!out || out > 0xffffffff) return ACMERR_NOTPOSSIBLE;
+                this.view(mem).setUint32(pdwOutputBytes, out, true);
+                return MMSYSERR_NOERROR;
+            }
             if (direction === ACM_STREAMSIZEF_SOURCE) {
                 out = this.dstFramesForSrc(stream, this.srcFramesInBytes(stream, cbInput)) * frameBytes(stream.dst);
             } else if (direction === ACM_STREAMSIZEF_DESTINATION) {
@@ -1205,7 +1274,10 @@ export class Msacm32 implements IModule {
             if (v.getUint32(pash + ASH.cbStruct, true) < ACMSTREAMHEADER_SIZE) return MMSYSERR_INVALPARAM;
             const status = v.getUint32(pash + ASH.fdwStatus, true);
             if ((status & ACMSTREAMHEADER_STATUSF_PREPARED) === 0) return ACMERR_UNPREPARED;
-            if (((args[2] >>> 0) & ACM_STREAMCONVERTF_START) !== 0 && stream.gsm) stream.gsm = new Gsm610Decoder();
+            if (((args[2] >>> 0) & ACM_STREAMCONVERTF_START) !== 0) {
+                if (stream.gsm) stream.gsm = new Gsm610Decoder();
+                stream.mp3?.state.fill(0);
+            }
 
             const pbSrc = v.getUint32(pash + ASH.pbSrc, true);
             const cbSrcLength = v.getUint32(pash + ASH.cbSrcLength, true);
@@ -1213,6 +1285,14 @@ export class Msacm32 implements IModule {
             const cbDstLength = v.getUint32(pash + ASH.cbDstLength, true);
             if (!isValidAddress(mem, pbSrc, cbSrcLength, "r") || !isValidAddress(mem, pbDst, cbDstLength, "rw")) {
                 return MMSYSERR_INVALPARAM;
+            }
+
+            if (stream.mp3) {
+                const done = this.convertMp3(borrowGuestMemory(mem), stream, pbSrc, cbSrcLength, pbDst, cbDstLength);
+                v.setUint32(pash + ASH.cbSrcLengthUsed, done.srcBytes, true);
+                v.setUint32(pash + ASH.cbDstLengthUsed, done.dstBytes, true);
+                v.setUint32(pash + ASH.fdwStatus, status | ACMSTREAMHEADER_STATUSF_DONE, true);
+                return done.malformed ? ACMERR_NOTPOSSIBLE : MMSYSERR_NOERROR;
             }
 
             const dstFrameBytes = frameBytes(stream.dst);
@@ -1234,6 +1314,44 @@ export class Msacm32 implements IModule {
             v.setUint32(pash + ASH.fdwStatus, status | ACMSTREAMHEADER_STATUSF_DONE, true);
             return MMSYSERR_NOERROR;
         };
+    }
+
+    private convertMp3(
+        mem: Uint8Array, stream: AcmStream, src: number, srcLength: number, dst: number, dstLength: number,
+    ): { srcBytes: number; dstBytes: number; malformed: boolean } {
+        const { decoder, state } = stream.mp3!;
+        const input = mem.subarray(src, src + srcLength);
+        const dstStride = frameBytes(stream.dst);
+        let srcBytes = 0, dstBytes = 0;
+        let malformed = false;
+        decoder.loadState(state);
+        try {
+            while (srcBytes + 4 <= input.length) {
+                const header = parseFrameHeader(input, srcBytes);
+                if (!header || header.layer !== 3 || header.sampleRate !== stream.src.samplesPerSec
+                    || header.channels !== stream.src.channels) {
+                    malformed = true;
+                    break;
+                }
+                const next = srcBytes + header.frameSize;
+                const frames = this.dstFramesForSrc(stream, header.samplesPerFrame);
+                if (next > input.length || dstBytes + frames * dstStride > dstLength) break;
+                const decoded = decoder.decode(input.subarray(srcBytes, next), header.sampleRate, header.channels);
+                if (decoded < 0) {
+                    malformed = true;
+                    break;
+                }
+                srcBytes = next;
+                if (decoded === 0) continue;  // A new stream may need to fill its MP3 bit reservoir first.
+                const readSample = (frame: number, channel: number) =>
+                    decoder.samples[frame * header.channels + channel]!;
+                const converted = this.writeConverted(mem, stream, readSample, decoded, dst + dstBytes, frames);
+                dstBytes += converted.dstFrames * dstStride;
+            }
+        } finally {
+            decoder.saveState(state);
+        }
+        return { srcBytes, dstBytes, malformed };
     }
 
     /**

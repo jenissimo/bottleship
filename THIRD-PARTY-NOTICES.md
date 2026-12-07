@@ -54,6 +54,15 @@ License notices for both binaries ship in `public/wwt-compiler-NOTICES.txt`. Bot
   release pinned in `tools/build-ffmpeg-decoder/build.sh`, plus the build script
   and `decoder_api.c` in this repository.
 
+### minimp3 (`public/mp3-decoder.wasm`)
+
+- MPEG Layer III decoder compiled to WebAssembly by `tools/build-mp3-decoder/build.ts`.
+- **License:** CC0 1.0 Universal. Corresponding source and the license are in
+  `tools/build-mp3-decoder/vendor`, from upstream revision
+  [`48e3a085`](https://github.com/lieff/minimp3/tree/48e3a085f0e1a99446b34614e1e7f17f09dc2e82).
+- Build with `bun tools/build-mp3-decoder/build.ts` and Clang 21 with the WebAssembly linker.
+  Set `BS_MP3_CLANG` to an explicit compiler path when needed.
+
 ### stb_vorbis (`packages/formats/src/audio/vorbis-wasm.generated.ts`)
 - Ogg Vorbis decoder by Sean Barrett, compiled to WebAssembly together with
   `vorbis_api.c` by `tools/build-vorbis-decoder/build.sh` (source pinned by
