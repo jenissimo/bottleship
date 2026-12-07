@@ -13,8 +13,9 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 
 The ratings below include gameplay reports from the v86 backend. During the WWT
 migration, record the backend, game edition and furthest verified checkpoint when
-retesting a title. The five-game smoke and the manual checklist use the same local
-bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
+retesting a title. The [WWT release check](#wwt-release-check) records the current
+results for four full games. The five-game smoke and the manual checklist use
+the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
 
 **How to read the table**
 
@@ -32,13 +33,13 @@ bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-mi
 | Title | Status | GOG |
 |-------|--------|:---:|
 | Re-Volt | playable | ✓ |
-| Heroes of Might & Magic III | playable | ✓ |
+| Heroes of Might & Magic III | [WWT scenario and music verified after the Bink fix](#wwt-release-check) | ✓ |
 | Heroes of Might and Magic II Gold (GOG) | playable | ✓ |
 | StarCraft / Brood War | playable | |
 | Warcraft III (demo) | playable | |
 | Diablo II | playable | |
 | Max Payne | playable | |
-| Harry Potter and the Philosopher's Stone | playable | |
+| Harry Potter and the Philosopher's Stone | [WWT protected reaches the main menu](#wwt-release-check) | |
 | Harry Potter and the Chamber of Secrets | playable | |
 | Need for Speed: Porsche Unleashed | playable\* | |
 | Need for Speed: Underground | playable | |
@@ -48,9 +49,9 @@ bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-mi
 | Carmageddon 2: Carpocalypse Now | playable | ✓ |
 | Star Wars Episode I: Racer | playable | ✓ |
 | Star Wars Episode I: Battle for Naboo | playable | |
-| Unreal Gold | playable | |
+| Unreal Gold | [WWT startup regression](#wwt-release-check) | |
 | Unreal Tournament (demo) | playable | |
-| Unreal Tournament GOTY (full game, v432) | playable | |
+| Unreal Tournament GOTY (full game, v432) | [Intermittent startup crash on fast WWT](#wwt-release-check) | |
 | Quake II | playable | ✓ |
 | Half-Life: Uplink / Day One (demos) | playable | |
 | Half-Life 2 (20th Anniversary) | playable | |
@@ -145,8 +146,10 @@ BottleShip does not implement SafeDisc or ship the game, movies or Windows gm.dl
 Instruments that reference the default GM collection remain silent when that collection
 is absent. The trial's earlier gameplay verification does not validate the full game.
 
-The working collection also covers full builds alongside the production demos of Re-Volt,
-Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and NFS Underground.
+The v86 compatibility reports also include full builds alongside the production demos of
+Re-Volt, Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and
+NFS Underground. See the [WWT release check](#wwt-release-check) for the current results
+for Heroes III and Harry Potter 1.
 The Re-Volt beta is a separate working build, not a replacement for the released demo.
 
 On 2026-10-26 the maintainer confirmed Sid Meier's Pirates! (2004), Half-Life 2
@@ -197,6 +200,32 @@ location retains the same saves. The bundle uses DirectDraw, Bink and Miles HLE;
 the maintainer separately confirmed music. Later locations and a full playthrough
 have not been tested.
 
+## WWT release check
+
+On 2026-12-07, the same full-game WGB packages were retested in fresh Chrome
+158.0.8127.108 profiles on Windows with BottleShip [0.8.0](releases/0.8.md)
+(v86) and [develop at `e8eb6c61`](https://github.com/jenissimo/bottleship/commit/e8eb6c617bed5824ec6a30f2ca25846e3630c83e).
+Fast WWT is the default in that develop build. Protected WWT can be selected with
+`wwtMode=protected`.
+
+| Full-game bundle | BottleShip 0.8.0 (v86) | Develop, fast WWT | Develop, protected WWT |
+|------------------|-----------------------|-------------------|------------------------|
+| `harry-potter.wgb` | Main menu | Access violation before the splash, with `VirtualAlloc` the last recorded Win32 call | Main menu |
+| `homm3_full.wgb` (Heroes III 4.0) | Main menu | Exits during startup with `0xC0000094` | Same startup exit |
+| `unreal-gold.wgb` | Startup rendered | Access violation in self-modifying `Fire.dll` code | Startup stopped progressing after four presents |
+| `ut99-goty.wgb` | Main menu | Reaches the main menu in some runs. In others it exits with an access violation in self-modifying `Fire.dll` code | Main menu |
+
+Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
+accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
+Heroes III plays its opening videos on fast WWT, with nonzero intro audio output.
+A separate run with the package option `skipVideo: true` started the Arrogance
+scenario and advanced to day 2. Miles reported `mp3/Dirt.mp3` playing during
+the scenario and the audio worklet recorded nonzero output.
+
+The table records the furthest checkpoint observed in each run, including
+reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
+open for verification.
+
 ## Added since 0.7
 
 These titles were brought up in pull requests merged between 2026-10-26 and 2026-11-07. The
@@ -220,7 +249,8 @@ observed stage is what the PR reports; the maintainer has not retested every one
   GTA2 Manager with lobby chat for GTA2 (#67, #69, #75, #76, #78; audio and timing fixes in
   #51–#53, #57/#65, #58, #59).
 - **Unreal Tournament GOTY** (full game, CD v432): single player, and LAN multiplayer through
-  bottleship-lan with a listen server and a joining client (#79, #80).
+  bottleship-lan with a listen server and a joining client (v86, #79, #80). See the
+  [WWT release check](#wwt-release-check) for the current backend.
 - **Star Wars Episode I: Battle for Naboo** (retail, Direct3D 7): opening crawl, in-engine
   cutscene and the playable first level, Escape from Theed (#22).
 - **Shrek 2** (English PC): see § above (#34–#37).
