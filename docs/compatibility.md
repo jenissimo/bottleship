@@ -217,9 +217,9 @@ Fast WWT is the default in that develop build. Protected WWT can be selected wit
 
 Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
 accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
-Heroes III rendered its first video and continued past its earlier startup exception
-on fast WWT. One longer headless run stalled reading the next video. Gameplay and
-audio are still unverified in this build.
+Heroes III plays its opening videos on fast WWT. A clean retest produced nonzero
+audio output during the intro. Gameplay and in-game music are still unverified
+in this build.
 
 The table records the furthest checkpoint observed in each run, including
 reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
