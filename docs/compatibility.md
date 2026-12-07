@@ -33,7 +33,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Title | Status | GOG |
 |-------|--------|:---:|
 | Re-Volt | playable | ✓ |
-| Heroes of Might & Magic III | [WWT intro renders after the Bink fix](#wwt-release-check) | ✓ |
+| Heroes of Might & Magic III | [WWT scenario and music verified after the Bink fix](#wwt-release-check) | ✓ |
 | Heroes of Might and Magic II Gold (GOG) | playable | ✓ |
 | StarCraft / Brood War | playable | |
 | Warcraft III (demo) | playable | |
@@ -217,9 +217,10 @@ Fast WWT is the default in that develop build. Protected WWT can be selected wit
 
 Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
 accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
-Heroes III plays its opening videos on fast WWT. A clean retest produced nonzero
-audio output during the intro. Gameplay and in-game music are still unverified
-in this build.
+Heroes III plays its opening videos on fast WWT, with nonzero intro audio output.
+A separate run with the package option `skipVideo: true` started the Arrogance
+scenario and advanced to day 2. Miles reported `mp3/Dirt.mp3` playing during
+the scenario and the audio worklet recorded nonzero output.
 
 The table records the furthest checkpoint observed in each run, including
 reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
