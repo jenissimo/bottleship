@@ -4,7 +4,7 @@ import {installComVtable} from '../core/com/install-com-vtable';
 import {readGuidFromMem} from '../core/com/typelib/typelib-types';
 import {isValidUserAddress} from '../core/memory/address-guard';
 import {Mem} from '../core/memory/mem-accessor';
-import type {ThunkImplementation, X86Context} from '../core/thunking/thunk-dispatcher';
+import type {ThunkImplementation, ThunkResult, X86Context} from '../core/thunking/thunk-dispatcher';
 
 const S_OK = 0;
 const E_POINTER = 0x80004003;
@@ -26,21 +26,22 @@ const STREAM_INTERFACES = new Set([
     '0000000c-0000-0000-c000-000000000046', // IStream
 ]);
 
-interface GlobalBlock {
+interface GlobalBlock<T> {
+    marshaled?: { value: T; release: (ctx: X86Context, mem: Uint8Array) => number | ThunkResult };
     handle: number;
     size: number;
     streams: number;
     freeOnRelease: boolean;
 }
 
-interface Stream {
-    block: GlobalBlock;
+interface Stream<T> {
+    block: GlobalBlock<T>;
     cursor: bigint;
     refs: number;
 }
 
-export class HGlobalStreams {
-    private readonly streams = new Map<number, Stream>();
+export class HGlobalStreams<T = never> {
+    private readonly streams = new Map<number, Stream<T>>();
     private readonly vtable: number;
 
     constructor(private readonly process: Process) {
@@ -106,7 +107,7 @@ export class HGlobalStreams {
         return typeof result === 'number' ? result >>> 0 : 0;
     }
 
-    private open(block: GlobalBlock, cursor: bigint, out: number): number {
+    private open(block: GlobalBlock<T>, cursor: bigint, out: number): number {
         if (!this.vtable) return E_OUTOFMEMORY;
         let object: number;
         try {
@@ -132,18 +133,42 @@ export class HGlobalStreams {
         return S_OK;
     }
 
-    private release(ctx: X86Context, mem: Uint8Array, self: number): number {
+    owns(stream: number): boolean {
+        return this.streams.has(stream);
+    }
+
+    setMarshaledReference(stream: number, value: T, release: (ctx: X86Context, mem: Uint8Array) => number | ThunkResult): void {
+        const block = this.streams.get(stream)?.block;
+        if (!block) throw new Error("Cannot attach a reference to a closed stream");
+        block.marshaled = { value, release };
+    }
+
+    peekMarshaledReference(stream: number): T | undefined {
+        return this.streams.get(stream)?.block.marshaled?.value;
+    }
+
+    takeMarshaledReference(stream: number): T | undefined {
+        const block = this.streams.get(stream)?.block;
+        const value = block?.marshaled?.value;
+        if (block) delete block.marshaled;
+        return value;
+    }
+
+    release(ctx: X86Context, mem: Uint8Array, self: number): number | ThunkResult {
         const stream = this.streams.get(self);
         if (!stream) return 0;
         if (--stream.refs) return stream.refs;
         this.streams.delete(self);
         freeComObject(this.process.memory, self);
         const block = stream.block;
-        if (--block.streams === 0 && block.freeOnRelease) this.global(ctx, mem, 'GlobalFree', block.handle);
+        if (--block.streams === 0) {
+            if (block.freeOnRelease) this.global(ctx, mem, 'GlobalFree', block.handle);
+            return block.marshaled?.release(ctx, mem) ?? 0;
+        }
         return 0;
     }
 
-    private resize(ctx: X86Context, mem: Uint8Array, block: GlobalBlock, size: number): number {
+    private resize(ctx: X86Context, mem: Uint8Array, block: GlobalBlock<T>, size: number): number {
         if (block.size === size) return S_OK;
         const handle = this.global(ctx, mem, 'GlobalReAlloc', block.handle, size, GMEM_MOVEABLE | GMEM_ZEROINIT);
         if (!handle) return STG_E_MEDIUMFULL;

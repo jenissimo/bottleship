@@ -1,3 +1,4 @@
+import { disconnectApartment } from "./apartment-dispatch";
 import type { Process } from '../process';
 import type { HleComServer, HleComClass } from './hle-com-server';
 import { comApartments } from './apartment';
@@ -17,6 +18,7 @@ export function lookupHleComClass(process: Process, clsid: string) {
 export function leaveComApartment(process: Process, threadId: number, ole = false): void {
     const initialized = comApartments.hasApartments();
     if (ole) comApartments.leaveOle(threadId); else comApartments.leave(threadId);
+    if (!comApartments.model(threadId)) disconnectApartment(process, threadId);
     if (initialized && !comApartments.hasApartments()) releaseHleComServerLoads(process);
 }
 

@@ -110,6 +110,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoRegisterMallocSpy", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoRegisterMessageFilter", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoRegisterPSClsid", 2, { onUnimplemented: "hresult" }),
+        makeFunc("CoReleaseMarshalData", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoReleaseServerProcess", 0),
         makeFunc("CoRevokeInitializeSpy", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoRevokeMallocSpy", 0, { onUnimplemented: "hresult" }),

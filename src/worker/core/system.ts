@@ -1,3 +1,5 @@
+import { disconnectApartment, hasApartmentCalls } from "./com/apartment-dispatch";
+import { comApartments } from "./com/apartment";
 
 import { Process } from "./process";
 import { stopChildProcesses, hasChildSession } from "./child-process";
@@ -495,6 +497,7 @@ export class System {
 
     initialize(process: Process): void {
         this.process = process;
+        hypercallDataManager.setNonqueuedMessageProbe(() => hasApartmentCalls(this.process));
         this.scheduler.initialize(process);
         this.videoRouting.reset();
 
@@ -508,6 +511,10 @@ export class System {
         };
         this.scheduler.onHasPendingAsyncRestores = () => {
             return dispatcher.hasPendingAsyncRestores();
+        };
+        this.scheduler.onThreadTerminated = tid => {
+            disconnectApartment(this.process, tid);
+            comApartments.leaveThread(tid);
         };
         this.scheduler.onHasMessageWaiters = () => this.windowManager.hasWaiters() || hasWaitingModalPump();
         this.scheduler.onThreadOwnsSuspendedFrame = (threadId) => {
