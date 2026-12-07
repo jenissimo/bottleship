@@ -1,6 +1,8 @@
 import type { WwtAbi } from "./cpu-provider";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
+const ABI11_FLAG_SMC_DEOPT = 1 << 5;
+const ABI11_FLAG_SOURCE_RANGES = 1 << 6;
 const FLAG_FLAT_RAM = 1 << 6;
 const FLAG_PAGE_LOCAL_PE = 1 << 7;
 const FLAG_INLINE_PAGE_WALK = 1 << 8;
@@ -77,11 +79,12 @@ export class WwtCompiler {
         return new WwtCompiler(module, flatRam, inlinePageWalk, cacheId);
     }
 
-    flags(guestLimit: number, guestMmio = false): number {
+    flags(guestLimit: number, guestMmio = false, preciseSmc = false): number {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
-            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0);
+            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+                | (preciseSmc && this.abi.fault.SMC_RESUME !== undefined ? ABI11_FLAG_SMC_DEOPT : 0);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
@@ -92,7 +95,7 @@ export class WwtCompiler {
         return this.take(this.wasm.wwt_kernel());
     }
 
-    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1): Uint8Array<ArrayBuffer> {
+    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, preciseSmc = false): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
@@ -103,7 +106,8 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio);
+            const reportsRanges = this.abi.version === 11 && this.abi.fault.SMC_RESUME !== undefined;
+            const flags = this.flags(guestLimit, guestMmio, preciseSmc) | (reportsRanges ? ABI11_FLAG_SOURCE_RANGES : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
@@ -116,7 +120,7 @@ export class WwtCompiler {
         }
     }
 
-    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true): Uint8Array<ArrayBuffer> {
+    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true, preciseSmc = false): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const policy = ex.wwt_pe_aot_policy_version?.() ?? 0;
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
@@ -129,7 +133,7 @@ export class WwtCompiler {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
             const view = new DataView(ex.memory.buffer, seeds, profileBytes);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio) |
+            const flags = this.flags(guestLimit, guestMmio, preciseSmc) |
                 (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
             const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags));

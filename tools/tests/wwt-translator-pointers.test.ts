@@ -32,7 +32,7 @@ test("WWT compiler accepts wasm32 heap pointers above 2 GiB", () => {
         },
     };
     const compiler: WwtCompiler = Object.assign(Object.create(WwtCompiler.prototype), {
-        wasm, abi: { version: 11 },
+        wasm, abi: { version: 11, fault: {} },
     });
     const expected = Uint8Array.of(0x7f);
     expect(compiler.kernel()).toEqual(expected);
