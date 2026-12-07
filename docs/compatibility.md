@@ -39,7 +39,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Warcraft III (demo) | playable | |
 | Diablo II | playable | |
 | Max Payne | playable | |
-| Harry Potter and the Philosopher's Stone | [WWT protected reaches the main menu](#wwt-release-check) | |
+| Harry Potter and the Philosopher's Stone | [Fast WWT tutorial tested](#wwt-release-check) | |
 | Harry Potter and the Chamber of Secrets | playable | |
 | Need for Speed: Porsche Unleashed | playable\* | |
 | Need for Speed: Underground | playable | |
@@ -49,9 +49,9 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Carmageddon 2: Carpocalypse Now | playable | ✓ |
 | Star Wars Episode I: Racer | playable | ✓ |
 | Star Wars Episode I: Battle for Naboo | playable | |
-| Unreal Gold | [WWT startup regression](#wwt-release-check) | |
+| Unreal Gold | [Fast WWT Vortex2 gameplay tested](#wwt-release-check) | |
 | Unreal Tournament (demo) | playable | |
-| Unreal Tournament GOTY (full game, v432) | [Intermittent startup crash on fast WWT](#wwt-release-check) | |
+| Unreal Tournament GOTY (full game, v432) | [Fast WWT Deck16 match tested](#wwt-release-check) | |
 | Quake II | playable | ✓ |
 | Half-Life: Uplink / Day One (demos) | playable | |
 | Half-Life 2 (20th Anniversary) | playable | |
@@ -225,6 +225,14 @@ the scenario and the audio worklet recorded nonzero output.
 The table records the furthest checkpoint observed in each run, including
 reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
 open for verification.
+
+Fast WWT code-write handling was retested in Chrome 158 with the same full-game
+bundles. The harness launched the named maps directly with the game command line.
+Unreal Gold rendered Vortex2 and responded to input. Unreal Tournament GOTY
+played a Deck16 deathmatch with a bot and recorded an in-game death. Harry Potter
+rendered the opening tutorial through the scripted input sequence. The audio
+worklet reported nonzero signal for all three runs.
+[WebWindows compiler change](https://github.com/jenissimo/WebWindows/pull/4)
 
 ## Added since 0.7
 
