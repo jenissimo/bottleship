@@ -103,7 +103,7 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
 
         test(`${compilerFile}: ${name} leaves translations on a masked-off page intact`, async () => {
             const { machine, memory, data, faults, run } = await fixture();
-            const entry = dst + 0x100;
+            const entry = dst;
             const mask = data.map((_, k) => k < 2 ? 0x80 : 0x7f);
             memory[entry] = 0xc3;
             run(entry, 0, mask);
@@ -111,9 +111,11 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             expect(translation).not.toBe(0);
             run(pc, dst - 2, mask);
             expect(machine.lookup(entry)).toBe(translation);
+            expect(memory[entry]).toBe(0xc3);
             mask[2] = 0x80;
             run(pc, dst - 2, mask);
             expect(machine.lookup(entry)).toBe(0);
+            expect(memory[entry]).toBe(data[2]);
             expect(faults).toEqual([]);
         });
     }
