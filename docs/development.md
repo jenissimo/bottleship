@@ -100,7 +100,7 @@ only downloads a shared sound bank when MIDI playback needs one.
 The SF2 comes from `FluidR3_GM.sf2` inside the
 [FluidR3 3.1 source archive](https://deb.debian.org/debian/pool/main/f/fluid-soundfont/fluid-soundfont_3.1.orig.tar.gz).
 Before publishing a Pages build, verify the SHA-256 of the extracted file matches
-the digest in the filename and upload it under this R2 key:
+the digest in the filename, then upload it under the R2 key below.
 
 ```text
 soundfonts/fluidr3-gm-3.1.74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0.sf2
