@@ -121,7 +121,9 @@ export function buildColorTargetState(
     format: GPUTextureFormat,
     getRS: GetRenderState,
     targetIndex: number = 0,
+    hasFragmentOutput: boolean = true,
 ): GPUColorTargetState {
+    if (!hasFragmentOutput) return { format, writeMask: 0 };
     const writeMask = colorWriteMask(getRS, targetIndex);
     // A target whose format cannot be blended into rejects the whole PIPELINE if a blend
     // state is declared, which discards every draw in the pass. The capability query already
