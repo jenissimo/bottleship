@@ -12,6 +12,7 @@ import type { GDIContext } from './context';
 import { fontBaselineDrop } from './text-extent-cache';
 
 const NONANTIALIASED_QUALITY = 3;
+const PROOF_QUALITY = 2;
 
 // SetTextAlign flags (wingdi.h)
 const TA_UPDATECP = 0x01;
@@ -25,7 +26,17 @@ const TA_BASELINE = 0x18;
 function wantsAliasedText(state: { fontQuality: number }): boolean {
     // DEFAULT/DRAFT/PROOF quality guide font matching; they do not disable the
     // system font smoother. Only NONANTIALIASED_QUALITY requests a 1-bit glyph.
-    return state.fontQuality === NONANTIALIASED_QUALITY;
+    if (state.fontQuality === NONANTIALIASED_QUALITY) return true;
+    return state.fontQuality <= PROOF_QUALITY && systemFontSmoothingOff();
+}
+
+// @transient(reader bound to the persisted user32 SPI table at module init)
+let systemFontSmoothingOff: () => boolean = () => false;
+
+/** The guest turned system font smoothing off (SPI_SETFONTSMOOTHING FALSE): GDI then
+ *  draws DEFAULT/DRAFT/PROOF fonts without antialiasing, as Windows does. */
+export function setSystemFontSmoothingReader(read: () => boolean): void {
+    systemFontSmoothingOff = read;
 }
 
 // @transient(host scratch canvas)

@@ -18,6 +18,7 @@ import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
 import { findResourceInPE } from '../kernel32/resource';
+import { setSystemFontSmoothingReader } from '../gdi32/gdi-text';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
 import { savestateParticipants, savestatesEnabled, stateKeys } from '../../savestate/participant';
 import type { SaveValue } from '../../savestate/value-codec';
@@ -285,6 +286,7 @@ const SPI_GETHIGHCONTRAST = 66;
 const SPI_GETKEYBOARDPREF = 68, SPI_GETSCREENREADER = 70;
 const SPI_GETANIMATION = 72, SPI_SETANIMATION = 73;
 const SPI_GETFONTSMOOTHING = 74, SPI_SETFONTSMOOTHING = 75;
+const SPI_FONTSMOOTHING_SET_BY_GUEST = 0x7fff004b;
 const SPI_SETDRAGWIDTH = 76, SPI_SETDRAGHEIGHT = 77;
 const SPI_GETLOWPOWERTIMEOUT = 79, SPI_GETPOWEROFFTIMEOUT = 80;
 const SPI_SETLOWPOWERTIMEOUT = 81, SPI_SETPOWEROFFTIMEOUT = 82;
@@ -1944,6 +1946,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // Classic desktop: every visual effect is off, and off is the truth — we animate
     // nothing, fade nothing and draw no drop shadows.
     for (const action of SPI_UI_EFFECT_GETS) spiSettings.set(action, 0);
+    setSystemFontSmoothingReader(() =>
+        spiSettings.get(SPI_FONTSMOOTHING_SET_BY_GUEST) === 1 && spiSettings.get(SPI_GETFONTSMOOTHING) === 0);
 
     /** GET action → the SET action that writes the same slot. */
     // @transient(constant table)
@@ -2010,6 +2014,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             // the ones whose value does not fit a UINT range check (the wheel/hover family).
             const fromPv = SPI_SET_VALUE_IN_PVPARAM.has(uiAction);
             spiSettings.set(getSlot, fromPv ? pvParam : uiParam);
+            if (uiAction === SPI_SETFONTSMOOTHING) spiSettings.set(SPI_FONTSMOOTHING_SET_BY_GUEST, 1);
             return 1;
         }
 
