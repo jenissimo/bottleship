@@ -1,5 +1,5 @@
 import { parseSmfSong } from "../../core/audio/smf-events";
-import { MIDI_WAVE_RATE, renderMidiWave } from "./midi-wave";
+import { renderMidiWave } from "./midi-wave";
 /**
  * Quartz (DirectShow) Module — minimal FilterGraph for AVI cutscene playback.
  *
@@ -264,7 +264,8 @@ export class Quartz implements IModule {
             if (midi) {
                 const wave = await renderMidiWave(midi);
                 if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
-                fg.prepareAudio(wave, "audio/wav", MIDI_WAVE_RATE, midi.lengthMs / 1000);
+                fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000);
+                fg.midiSource = fileBytes;
                 Logger.log(LogCategory.COM, `[Quartz] RenderFile: prepared MIDI "${vfsPath}" (${midi.events.length} events, ${midi.lengthMs} ms)`);
                 return S_OK;
             }

@@ -60,6 +60,7 @@ export class FilterGraphObject extends BaseComObject {
     // Encoded audio session (MP3/Ogg/WAV) routed through the host AudioEngine.
     audioId: number = 0;
     audioBytes: Uint8Array | null = null;
+    midiSource: Uint8Array | null = null;
     private renderVersion = 0;
     audioMimeType: string = "";
     audioSampleRate: number = 44100;
@@ -251,6 +252,7 @@ export class FilterGraphObject extends BaseComObject {
         this.stopAudio(true);
         this.audioId = 0;
         this.audioBytes = null;
+        this.midiSource = null;
         this.audioMimeType = "";
         this.audioSampleRate = 44100;
         this.audioDuration = 0;

@@ -3,20 +3,25 @@ import { ensureGmBankSamples, loadGmBank } from "../../core/audio/gm-bank";
 import { MidiRouter } from "../../core/audio/midi-router";
 import type { SmfSong } from "../../core/audio/smf-events";
 
-export const MIDI_WAVE_RATE = 32000;
+const MIDI_WAVE_RATES = [32000, 24000, 16000, 8000];
 const FRAME_BYTES = 4;
 const MAX_PCM_BYTES = 64 * 1024 * 1024;
-const BATCH_FRAMES = MIDI_WAVE_RATE;
 
-export async function renderMidiWave(song: SmfSong): Promise<Uint8Array | null> {
-    const frames = Math.ceil(song.lengthMs * MIDI_WAVE_RATE / 1000);
+export async function renderMidiWave(
+    song: SmfSong,
+): Promise<{ bytes: Uint8Array; sampleRate: number } | null> {
+    if (!Number.isFinite(song.lengthMs) || song.lengthMs <= 0) return null;
+    // Keep resident PCM bounded while retaining the whole song on longer files.
+    const sampleRate = MIDI_WAVE_RATES.find(rate => Math.ceil(song.lengthMs * rate / 1000) * FRAME_BYTES <= MAX_PCM_BYTES);
+    if (!sampleRate) return null;
+    const frames = Math.ceil(song.lengthMs * sampleRate / 1000);
     const length = frames * FRAME_BYTES;
-    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_PCM_BYTES) return null;
+    const batchFrames = sampleRate;
     const bank = await loadGmBank();
     if (!bank) return null;
     if (hasCompressedWaves(bank)) await ensureGmBankSamples(bank);
 
-    const router = new MidiRouter(MIDI_WAVE_RATE, 64);
+    const router = new MidiRouter(sampleRate, 64);
     router.setBank(bank);
     const wave = new Uint8Array(44 + length);
     const view = new DataView(wave.buffer);
@@ -27,19 +32,19 @@ export async function renderMidiWave(song: SmfSong): Promise<Uint8Array | null> 
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, 2, true);
-    view.setUint32(24, MIDI_WAVE_RATE, true);
-    view.setUint32(28, MIDI_WAVE_RATE * FRAME_BYTES, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * FRAME_BYTES, true);
     view.setUint16(32, FRAME_BYTES, true);
     view.setUint16(34, 16, true);
     ascii.encodeInto("data", wave.subarray(36, 40));
     view.setUint32(40, length, true);
 
-    const left = new Float32Array(BATCH_FRAMES);
-    const right = new Float32Array(BATCH_FRAMES);
+    const left = new Float32Array(batchFrames);
+    const right = new Float32Array(batchFrames);
     let cursor = 0;
     const renderTo = (end: number): void => {
         while (cursor < end) {
-            const count = Math.min(BATCH_FRAMES, end - cursor);
+            const count = Math.min(batchFrames, end - cursor);
             left.fill(0, 0, count);
             right.fill(0, 0, count);
             router.synth.render(left, right, 0, count);
@@ -51,9 +56,9 @@ export async function renderMidiWave(song: SmfSong): Promise<Uint8Array | null> 
             cursor += count;
         }
     };
-    let nextYield = BATCH_FRAMES * 4;
+    let nextYield = batchFrames * 4;
     for (const event of song.events) {
-        const sample = Math.min(frames, Math.round(event.ms * MIDI_WAVE_RATE / 1000));
+        const sample = Math.min(frames, Math.round(event.ms * sampleRate / 1000));
         renderTo(sample);
         if (event.sysex) router.systemExclusive(event.sysex);
         else {
@@ -62,11 +67,11 @@ export async function renderMidiWave(song: SmfSong): Promise<Uint8Array | null> 
         }
         if (cursor >= nextYield) {
             await new Promise<void>(resolve => setTimeout(resolve, 0));
-            nextYield = cursor + BATCH_FRAMES * 4;
+            nextYield = cursor + batchFrames * 4;
         }
     }
     renderTo(frames);
-    return wave;
+    return { bytes: wave, sampleRate };
 }
 
 function toPcm(sample: number): number {
