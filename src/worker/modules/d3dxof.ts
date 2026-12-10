@@ -118,7 +118,7 @@ export class D3dxof implements IModule {
             try{const parsed=readXTemplates(readXBinary(this.process.getCurrentMemory().slice(ptr,ptr+size)));for(const [k,v] of parsed)state.templates!.set(k,v);return 0;}
             catch{return PARSEERROR;}
         }
-        if(kind==='file'&&method==='CreateEnumObject')return this.createEnum(state,a(1),a(2),a(3));
+        if(kind==='file'&&method==='CreateEnumObject')return this.createEnum(state,a(1),a(2),a(3)).catch(() => PARSEERROR);
         if(kind==='enum'&&method==='GetNextDataObject'){
             const out=a(1);if(!this.valid(out,4,true))return E_POINTER;this.put(out,0);
             const node=state.objects?.[state.cursor];if(!node)return NOMORE;
@@ -170,7 +170,7 @@ export class D3dxof implements IModule {
             if(member){const mem=this.process.getCurrentMemory();let end=member;
                 while(end<mem.length&&mem[end]&&end-member<32768)end++;
                 if(end===mem.length||end-member===32768||!this.valid(member,end-member+1))return BADVALUE;
-                const name=new TextDecoder('windows-1252').decode(mem.subarray(member,end));
+                const name=new TextDecoder('windows-1252').decode(Uint8Array.from(mem.subarray(member,end)));
                 const found=node.members.find(m=>m.name===name);if(!found)return BADREFERENCE;range=found;}
             let ptr=state.dataPtr;
             if(!ptr){ptr=this.alloc(node.data.length);if(!ptr)return BADALLOC;state.blocks.push(ptr);
@@ -190,7 +190,7 @@ export class D3dxof implements IModule {
             if(!source)return BADVALUE;const mem=this.process.getCurrentMemory();let end=source;
             while(end<mem.length&&mem[end]&&end-source<32768)end++;
             if(end===mem.length||end-source===32768||!this.valid(source,end-source+1))return BADVALUE;
-            const path=new TextDecoder('windows-1252').decode(mem.subarray(source,end));
+            const path=new TextDecoder('windows-1252').decode(Uint8Array.from(mem.subarray(source,end)));
             const fs=System.getInstance().fileSystem,h=fs.openSync(path,0x80000000,3);if(!h)return FILENOTFOUND;
             bytes=await fs.read(h,fs.getFileSize(h.path));
         } else if((option&15)===2){

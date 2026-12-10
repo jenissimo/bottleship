@@ -34,7 +34,7 @@ export function readXBinary(bytes: Uint8Array): XBinaryToken[] {
             const length = u32();
             requireBytes(length);
             // Avoid spreading a guest-controlled length into a JavaScript call.
-            const value = new TextDecoder('windows-1252').decode(bytes.subarray(at, at + length));
+            const value = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes.subarray(at, at + length)));
             at += length;
             out.push({ kind: code === 1 ? 'name' : 'string', value });
             // Some writers use a DWORD for the string terminator, others a WORD.

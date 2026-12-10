@@ -75,3 +75,26 @@ test('DirectXFileCreate is registered as a one-argument stdcall import', async (
     expect(registry.getArgCount('d3dxof','DirectXFileCreate')).toBe(1);
     expect(registry.getStackCleanupBytes('d3dxof','DirectXFileCreate')).toBe(4);
 });
+
+test('copies shared guest path bytes and maps failed asynchronous reads to an HRESULT', async () => {
+    const {System}=await import('../../src/worker/core/system');
+    const system=System.getInstance(), originalFs=system.fileSystem, OriginalDecoder=globalThis.TextDecoder;
+    const memory=new Uint8Array(new SharedArrayBuffer(4096));
+    const path=new TextEncoder().encode('model.x\0');memory.set(path,0x100);
+    class BrowserDecoder extends OriginalDecoder {
+        decode(input?: AllowSharedBufferSource, options?: TextDecodeOptions):string {
+            if(input && ArrayBuffer.isView(input) && input.buffer instanceof SharedArrayBuffer) throw new TypeError('shared bytes rejected');
+            return super.decode(input,options);
+        }
+    }
+    try {
+        globalThis.TextDecoder=BrowserDecoder;
+        let requested='';
+        system.fileSystem={openSync:(p:string)=>{requested=p;return {path:p}},getFileSize:()=>10,read:async()=>{throw new Error('I/O failed')}} as any;
+        const x:any=new D3dxof(); x.initialize({getCurrentMemory:()=>memory,addressSpace:{validateRange:(p:number,n:number)=>p>0&&p+n<=memory.length}} as any);
+        x.objects.set(0x20,{kind:'file',refs:1,cursor:0,blocks:[],templates:new Map()});
+        expect(await x.call('file','CreateEnumObject',[0x20,0x100,0,0x40])).toBe(0x88760362);
+        expect(requested).toBe('model.x');
+        expect(new DataView(memory.buffer).getUint32(0x40,true)).toBe(0);
+    } finally {system.fileSystem=originalFs;globalThis.TextDecoder=OriginalDecoder;}
+});

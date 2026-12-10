@@ -14,7 +14,7 @@ type Token = { kind: 'word' | 'number' | 'string' | 'punct'; value: string };
 
 /** Text lexer and template-directed value parser for uncompressed .x data objects. */
 export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>): XDataObject[] {
-    const source = new TextDecoder('windows-1252').decode(bytes);
+    const source = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes));
     if (!/^xof \d{4}txt (0032|0064)/.test(source.slice(0,16)))
         throw new XBinaryFormatError('not an uncompressed text x file');
     const tokens: Token[] = [];
