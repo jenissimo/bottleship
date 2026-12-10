@@ -1362,7 +1362,7 @@ export class InputManager {
 
     /** Buffer mouse events for DirectInput GetDeviceData. Called from poll(). */
     private _bufferDInputMouseEvents(buttons: number, mouseWheel: number): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputMouseBufferSize;
         const events = this.dinputMouseEvents;
         let produced = false;
@@ -1373,6 +1373,7 @@ export class InputManager {
             // is still queued, leaving the guest holding a key it never sees released.
             if (events.length >= maxBuf) { this.dinputMouseOverflowed = true; return; }
             const seq = ++this.dinputMouseSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("mouse", dwOfs, dwData, seq);
             produced = true;
@@ -1418,7 +1419,7 @@ export class InputManager {
 
     /** Buffer keyboard DIK press/release edges for DirectInput GetDeviceData. */
     private _bufferDInputKeyboardEvents(): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputKeyboardBufferSize;
         const events = this.dinputKeyboardEvents;
         let produced = false;
@@ -1426,6 +1427,7 @@ export class InputManager {
         const pushEvent = (dwOfs: number, dwData: number): void => {
             if (events.length >= maxBuf) { this.dinputKeyboardOverflowed = true; return; }
             const seq = ++this.dinputKeyboardSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("keyboard", dwOfs, dwData, seq);
             produced = true;
@@ -1447,7 +1449,7 @@ export class InputManager {
     private _bufferDInputGamepadEvents(
         buttons: number, axes: [number, number, number, number], connected: boolean
     ): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputGamepadBufferSize;
         const events = this.dinputGamepadEvents;
         const buttonsMask = connected ? buttons : 0;
@@ -1456,6 +1458,7 @@ export class InputManager {
         const pushEvent = (dwOfs: number, dwData: number): void => {
             if (events.length >= maxBuf) { this.dinputGamepadOverflowed = true; return; }
             const seq = ++this.dinputGamepadSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("gamepad", dwOfs, dwData, seq);
             produced = true;
