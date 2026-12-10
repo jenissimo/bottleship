@@ -636,7 +636,8 @@ export class FilterGraphObject extends BaseComObject {
         }
 
         const payloadData = this.audioBytes.slice();
-        this.audioPendingSeek = this.audioCurrentPosition > 0;
+        const byteLength = payloadData.byteLength;
+        this.audioPendingSeek = !this.midiSource && this.audioCurrentPosition > 0;
         this.audioHostActive = true;
         this.audioPlaying = true;
         this.audioStartMs = performance.now();
@@ -649,6 +650,9 @@ export class FilterGraphObject extends BaseComObject {
                 data: payloadData,
                 mimeType: this.audioMimeType || "application/octet-stream",
                 playbackRate: this.audioRate,
+                // Keep MIDI's synthesized PCM seekable via the same transport as encoded music.
+                stream: this.midiSource !== null,
+                startOffsetMs: this.midiSource ? this.audioCurrentPosition * 1000 : undefined,
                 // handleAudioPosition divides by audioSampleRate, so the host must count
                 // in that rate; undeclared it counts in the device's instead.
                 positionRateHz: this.audioSampleRate > 0 ? this.audioSampleRate : undefined,
@@ -660,7 +664,7 @@ export class FilterGraphObject extends BaseComObject {
 
         Logger.log(LogCategory.COM,
             `[Quartz] audio play id=${this.audioId} mime=${this.audioMimeType} ` +
-            `bytes=${payloadData.byteLength} rate=${this.audioRate}`);
+            `bytes=${byteLength} rate=${this.audioRate}`);
     }
 
     private stopAudio(resetPosition: boolean): void {
