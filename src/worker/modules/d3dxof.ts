@@ -1,4 +1,3 @@
-/** DirectX .x file COM interfaces. Objects and their storage belong to the process. */
 import type { IModule } from '../core/module';
 import type { Process } from '../core/process';
 import type { ThunkImplementation } from '../core/thunking/thunk-dispatcher';

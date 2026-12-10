@@ -8,7 +8,6 @@ const primitive: Record<number, string> = {
     46:'SWORD', 47:'SDWORD', 48:'VOID', 49:'LPSTR', 50:'UNICODE', 51:'CSTRING',
 };
 
-/** Parse template declarations from an already decoded binary token stream. */
 export function readXTemplates(tokens: XBinaryToken[]): Map<string, XTemplate> {
     let at = 0;
     const fail = (): never => { throw new XBinaryFormatError(`invalid template near token ${at}`); };

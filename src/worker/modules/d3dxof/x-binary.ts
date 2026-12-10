@@ -1,7 +1,3 @@
-/** Read the token stream of an uncompressed binary DirectX .x file.
- * Record layout: https://learn.microsoft.com/en-us/windows/win32/direct3d9/token-records
- * Parsing the template and data grammar is a separate step.
- */
 export type XBinaryToken =
     | { kind: 'punct'; code: number }
     | { kind: 'name' | 'string'; value: string }
@@ -11,7 +7,6 @@ export type XBinaryToken =
 
 export class XBinaryFormatError extends Error {}
 
-/** A bounded reader: malformed lengths never allocate ahead of the remaining input. */
 export function readXBinary(bytes: Uint8Array): XBinaryToken[] {
     if (bytes.length < 16) throw new XBinaryFormatError('truncated header');
     const ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
@@ -33,11 +28,9 @@ export function readXBinary(bytes: Uint8Array): XBinaryToken[] {
         if (code === 1 || code === 2) {
             const length = u32();
             requireBytes(length);
-            // Avoid spreading a guest-controlled length into a JavaScript call.
             const value = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes.subarray(at, at + length)));
             at += length;
             out.push({ kind: code === 1 ? 'name' : 'string', value });
-            // Some writers use a DWORD for the string terminator, others a WORD.
             if (code === 2 && bytes.length - at >= 4 && (view.getUint16(at, true) === 19 || view.getUint16(at, true) === 20) && view.getUint16(at + 2, true) === 0) {
                 out.push({ kind: 'punct', code: view.getUint16(at, true) });
                 at += 4;
