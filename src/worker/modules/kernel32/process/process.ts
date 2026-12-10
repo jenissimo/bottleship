@@ -1238,11 +1238,9 @@ export const exports: Record<string, ThunkImplementation> = {
     'IsProcessorFeaturePresent': (ctx, mem, args) => {
         const feature = args[0] >>> 0;
         // WinXP Pentium-III-class profile aligned with our CPUID/SSE advertisement.
-        // PF_FLOATING_POINT_PRECISION (0) must be TRUE — EAX.DLL / MSVC CRT abort without it.
         // PF_FLOATING_POINT_EMULATED (1) is FALSE (real x87, not emulated).
         let supported = 0;
         switch (feature) {
-            case 0:  // PF_FLOATING_POINT_PRECISION
             case 2:  // PF_COMPARE_EXCHANGE_DOUBLE
             case 3:  // PF_MMX_INSTRUCTIONS_AVAILABLE
             case 6:  // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
@@ -1253,6 +1251,7 @@ export const exports: Record<string, ThunkImplementation> = {
                      // and only the disagreement is observable.
                 supported = 1;
                 break;
+            case 0:
             case 1:  // PF_FLOATING_POINT_EMULATED
                 supported = 0;
                 break;
