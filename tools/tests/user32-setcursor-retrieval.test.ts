@@ -4,13 +4,19 @@ import { createMessageExports } from "../../src/worker/modules/user32/message";
 import { windows } from "../../src/worker/modules/user32/shared-state";
 import { installHook, uninstallHook, WH_GETMESSAGE } from "../../src/worker/modules/user32/hooks";
 
-for (const blocked of [false, true]) test(`mouse retrieval sends WM_SETCURSOR then WH_GETMESSAGE (${blocked ? "blocked" : "ready"})`, async () => {
+const cases = [
+    { blocked: false, hardwareMouse: false },
+    { blocked: true, hardwareMouse: false },
+    { blocked: false, hardwareMouse: true },
+    { blocked: true, hardwareMouse: true },
+];
+for (const { blocked, hardwareMouse } of cases) test(`mouse retrieval sends window messages then WH_GETMESSAGE (${blocked ? "blocked" : "ready"}, hardware=${hardwareMouse})`, async () => {
     const system = System.getInstance();
     const mem = new Uint8Array(0x5000), view = new DataView(mem.buffer);
     const esp = 0x1000, out = 0x2000, hwnd = 0x777;
     const wndProc = 0x4000, hookProc = 0x4100;
     view.setUint32(esp, 0x1234, true);
-    const msg = { hwnd, message: 0x200, wParam: 0, lParam: 0, time: 1,
+    const msg = { hwnd, message: 0x200, wParam: 0, lParam: 0, time: 1, ptX: -17, ptY: 28, hardwareMouse,
         sentSetCursor: { wParam: hwnd, lParam: 0x02000001 } };
     const pending: Array<{ proc: number; args: number[]; finish: (ret: number) => number | null }> = [];
     const callbackManager = {
@@ -40,12 +46,21 @@ for (const blocked of [false, true]) test(`mouse retrieval sends WM_SETCURSOR th
             expect(result.startCallbackChain({ esp, returnAddr: 0x1234, mem })).toBe(true);
         } else expect(result.suspendedForCallback).toBe(true);
         expect(view.getUint32(out + 4, true)).toBe(0x200);
-        expect(pending[0].proc).toBe(wndProc);
-        expect(pending[0].args[1]).toBe(0x20);
-        expect(pending[0].finish(1)).toBeNull();
-        expect(pending[1].proc).toBe(hookProc);
-        expect(pending[1].args[2]).toBe(out);
-        expect(pending[1].finish(0)).toBe(1);
+        let index = 0;
+        if (hardwareMouse) {
+            const hitTest = pending[index++];
+            expect(hitTest.proc).toBe(wndProc);
+            expect(hitTest.args).toEqual([hwnd, 0x84, 0, 0x001cffef]);
+            expect(hitTest.finish(1)).toBeNull();
+        }
+        const setCursor = pending[index++];
+        expect(setCursor.proc).toBe(wndProc);
+        expect(setCursor.args[1]).toBe(0x20);
+        expect(setCursor.finish(1)).toBeNull();
+        const getMessageHook = pending[index];
+        expect(getMessageHook.proc).toBe(hookProc);
+        expect(getMessageHook.args[2]).toBe(out);
+        expect(getMessageHook.finish(0)).toBe(1);
     } finally {
         uninstallHook(hook);
         windows.delete(hwnd);

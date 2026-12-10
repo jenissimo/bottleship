@@ -63,6 +63,7 @@ const WAIT_OBJECT_0 = 0;
 const ERROR_INVALID_PARAMETER = 87;
 
 const WM_TIMER = 0x0113;
+const WM_NCHITTEST = 0x0084;
 const WM_SETCURSOR_MSG = 0x0020;
 const WM_PAINT = 0x000F;
 const WM_SETTEXT_MSG = 0x000C;
@@ -288,6 +289,10 @@ export function invokeWindowMessageSync(
         ctx, mem, wndProc, hwnd, message, wParam, lParam,
         stackCleanup, tag, onReturn,
     );
+}
+
+function hardwareMouseWndProc(msg: Message): number {
+    return msg.hardwareMouse ? guestWndProcOf(msg.hwnd) : 0;
 }
 
 /**
@@ -855,9 +860,9 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         return { value: 0, suspendedForCallback: true, callbackId: r.callbackId, stackCleanup };
     }
 
-    function dispatchMoveSetCursor(
+    function dispatchMouseRetrieval(
         ctx: X86Context, mem: Uint8Array, msg: Message, threadId: number,
-        lpMsg: number, stackCleanup: number, value: number, label: string,
+        lpMsg: number, stackCleanup: number, value: number, label: string, remove = true,
     ): ThunkResult | null {
         const system = System.getInstance();
         const callbackManager = system.process?.dispatcher?.callbackManager;
@@ -865,12 +870,35 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             if (!callbackManager) return value;
             const frameId = callbackManager.getActiveSuspendedFrameId();
             const freshMem = (): Uint8Array | null => system.process?.getCurrentMemory() ?? null;
-            const result = applyGetMessageHook(frameId, msg, true, threadId, lpMsg,
+            const result = applyGetMessageHook(frameId, msg, remove, threadId, lpMsg,
                 delivered => delivered?.message === WM_QUIT ? 0 : value,
                 `${label}:WH_GETMESSAGE`, callbackManager, freshMem);
             return typeof result === 'number' ? result : null;
         };
-        return sendRetrievalSetCursor(ctx, mem, msg, stackCleanup, value, label, finish);
+        const wndProc = hardwareMouseWndProc(msg);
+        if (!wndProc || !callbackManager) {
+            return sendRetrievalSetCursor(ctx, mem, msg, stackCleanup, value, label, finish);
+        }
+
+        // USER sends the hit test with screen coordinates before a hardware
+        // mouse MSG is handed out. Keep it out of the posted-message queue.
+        const point = ((msg.ptY & 0xFFFF) << 16) | (msg.ptX & 0xFFFF);
+        return invokeGuestWndProcSync(
+            ctx, mem, wndProc, msg.hwnd, WM_NCHITTEST, 0, point >>> 0, stackCleanup, label,
+            () => {
+                const cursor = msg.sentSetCursor;
+                const currentProc = cursor ? guestWndProcOf(msg.hwnd) : 0;
+                if (cursor && currentProc) {
+                    const frameId = callbackManager.getActiveSuspendedFrameId();
+                    const sent = callbackManager.invokeCallback(
+                        currentProc, [msg.hwnd, WM_SETCURSOR_MSG, cursor.wParam, cursor.lParam],
+                        0, finish, false, `${label}:WM_SETCURSOR`, frameId,
+                    );
+                    if (sent.callbackId) return null;
+                }
+                return finish();
+            },
+        );
     }
 
     /**
@@ -1001,10 +1029,10 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             });
             Logger.verboseLazy(LogCategory.USER32, () =>
                 `GetMessageW(sync): msg=0x${msg.message.toString(16)} hwnd=0x${msg.hwnd.toString(16)} -> ${retVal} thread=${currentThreadId}`);
-            if (msg.sentSetCursor) {
+            if (msg.hardwareMouse || msg.sentSetCursor) {
                 noteRetrievedExtraInfo(currentThreadId, msg);
                 writeMsgToMemory(mem, lpMsg, msg);
-                const sent = dispatchMoveSetCursor(ctx, mem, msg, currentThreadId, lpMsg, 16, retVal, 'GetMessage:WM_SETCURSOR');
+                const sent = dispatchMouseRetrieval(ctx, mem, msg, currentThreadId, lpMsg, 16, retVal, 'GetMessage:mouse');
                 if (sent) return sent;
             }
             if (isKeyboardHookMessage(msg.message)) {
@@ -1112,7 +1140,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
             const keyHookPending = isKeyboardHookMessage(waitMsg.message) && keyboardHooksFor(currentThreadId).length > 0;
             const getMsgHookPending = getMessageHooksFor(currentThreadId).length > 0;
-            if ((keyHookPending || getMsgHookPending) && !(waitMsg as Message).sentSetCursor) {
+            if ((keyHookPending || getMsgHookPending) && !((waitMsg as Message).hardwareMouse || (waitMsg as Message).sentSetCursor)) {
                 // Async wake path can't suspend for a guest callback (thunk context
                 // already transformed). Rare for WH_KEYBOARD: MFC-style pumps only call
                 // GetMessage after PeekMessage(PM_NOREMOVE) said a message exists, which
@@ -1133,15 +1161,15 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                 `GetMessageW(async): msg=0x${waitMsg.message.toString(16)} hwnd=0x${waitMsg.hwnd.toString(16)} -> ${retVal} thread=${currentThreadId}`);
 
             writeMsgToMemory(freshMem, lpMsg, waitMsg);
-            const pendingMove = waitMsg as Message;
-            if (pendingMove.sentSetCursor) {
+            const pendingMouse = waitMsg as Message;
+            if (pendingMouse.hardwareMouse || pendingMouse.sentSetCursor) {
                 return {
                     value: retVal, stackCleanup: 16,
                     startCallbackChain: ({ esp, returnAddr, mem }: { esp: number; returnAddr: number; mem: Uint8Array }) => {
                         const callbackCtx = { ...ctx, esp, returnAddr };
-                        const sent = dispatchMoveSetCursor(callbackCtx, mem, pendingMove, currentThreadId, lpMsg, 16, retVal, 'GetMessage:WM_SETCURSOR');
+                        const sent = dispatchMouseRetrieval(callbackCtx, mem, pendingMouse, currentThreadId, lpMsg, 16, retVal, 'GetMessage:mouse');
                         if (sent?.suspendedForCallback) return true;
-                        return dispatchGetMessageHook(callbackCtx, pendingMove, true, currentThreadId, lpMsg, 16,
+                        return dispatchGetMessageHook(callbackCtx, pendingMouse, true, currentThreadId, lpMsg, 16,
                             delivered => delivered?.message === WM_QUIT ? 0 : retVal, 'GetMessage:WH_GETMESSAGE') !== null;
                     },
                 };
@@ -1400,10 +1428,10 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             () => `PeekMessageW: thread=${threadId} found msg=0x${msg.message.toString(16)} hwnd=0x${msg.hwnd.toString(16)} wParam=0x${msg.wParam.toString(16)} lParam=0x${msg.lParam.toString(16)}`
         );
 
-        if (msg.sentSetCursor) {
+        if (msg.hardwareMouse || msg.sentSetCursor) {
             noteRetrievedExtraInfo(callerThreadId, msg);
             writeMsgToMemory(mem, lpMsg, msg);
-            const sent = dispatchMoveSetCursor(ctx, mem, msg, callerThreadId, lpMsg, 20, 1, 'PeekMessage:WM_SETCURSOR');
+            const sent = dispatchMouseRetrieval(ctx, mem, msg, callerThreadId, lpMsg, 20, 1, 'PeekMessage:mouse', (wRemoveMsg & 1) !== 0);
             if (sent) return sent;
         }
 
@@ -2194,6 +2222,11 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         if (system.windowManager.hasPendingMoveSetCursor(wMsgFilterMin, wMsgFilterMax, callerThreadId)) {
             return null;
         }
+        // Check before dequeue: a guest WndProc needs the suspended-thunk path.
+        if (system.windowManager.hasMessages(0x0200, WM_MOUSELAST, callerThreadId)) {
+            const next = system.windowManager.peekMessage(false, wMsgFilterMin, wMsgFilterMax, callerThreadId);
+            if (next && hardwareMouseWndProc(next)) return null;
+        }
 
         const msg = system.windowManager.peekMessage((wRemoveMsg & 1) !== 0, wMsgFilterMin, wMsgFilterMax, callerThreadId);
 
@@ -2298,6 +2331,11 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
 
         if (system.windowManager.hasPendingMoveSetCursor(wMsgFilterMin, wMsgFilterMax, callerThreadId)) {
             return null;
+        }
+        // Check before dequeue: a guest WndProc needs the suspended-thunk path.
+        if (system.windowManager.hasMessages(0x0200, WM_MOUSELAST, callerThreadId)) {
+            const next = system.windowManager.peekMessage(false, wMsgFilterMin, wMsgFilterMax, callerThreadId);
+            if (next && hardwareMouseWndProc(next)) return null;
         }
         const msg = system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, callerThreadId);
         if (!msg) {

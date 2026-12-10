@@ -20,6 +20,8 @@ export interface Message {
     keyStatePacked?: Uint8Array;
     /** dwExtraInfo of the input that produced it; GetMessageExtraInfo reads it back. */
     extraInfo?: number;
+    /** Hardware mouse input requires a window hit test before retrieval completes. */
+    hardwareMouse?: boolean;
     /** On a removed WM_MOUSEMOVE: the WM_SETCURSOR the retrieving call must SEND first. */
     sentSetCursor?: { wParam: number; lParam: number };
     /** Internal provenance: only a generated timer message restarts a USER timer. */
@@ -41,6 +43,12 @@ export interface QuitSource {
 const WM_QUIT = 0x0012;
 const WM_SETCURSOR = 0x0020;
 const WM_MOUSEMOVE = 0x0200;
+const WM_MOUSELAST = 0x020e;
+
+function markHardwareMouse(msg: Message | null): Message | null {
+    if (msg && msg.hwnd && msg.message >= WM_MOUSEMOVE && msg.message <= WM_MOUSELAST) msg.hardwareMouse = true;
+    return msg;
+}
 const WM_PAINT = 0x000F;
 const WM_TIMER = 0x0113;
 let coalesceMouseMoveEnabled = true;
@@ -58,11 +66,12 @@ export type PendingMessage = {
     keyStatePacked?: Uint8Array;
     extraInfo?: number;
     timerEpoch?: number;
+    hardwareMouse?: boolean;
 };
 
 export const PENDING_MESSAGE_FIELDS = {
     wParam: 'save', lParam: 'save', time: 'save', ptX: 'save', ptY: 'save', targetThreadId: 'save',
-    keyStatePacked: 'save', extraInfo: 'save', timerEpoch: 'save',
+    keyStatePacked: 'save', extraInfo: 'save', timerEpoch: 'save', hardwareMouse: 'save',
 } as const satisfies Record<keyof PendingMessage, FieldPolicy>;
 
 export type QueuedMessageRow = [
@@ -661,6 +670,7 @@ export class MessageQueue {
                 targetThreadId,
                 keyStatePacked: keyStatePacked ? keyStatePacked.slice(0, KEY_STATE_BYTES) : undefined,
                 extraInfo,
+                hardwareMouse: hardware,
             });
             return false;
         } else if (msg === WM_PAINT) {
@@ -717,7 +727,8 @@ export class MessageQueue {
             }
             const pendingMouse = this.lastMouseMove.get(hwnd);
             if (pendingMouse) {
-                this.inputQueue.enqueue(
+                const queue = (pendingMouse.hardwareMouse || pendingSetCursor) ? this.inputQueue : this.postedQueue;
+                queue.enqueue(
                     hwnd,
                     WM_MOUSEMOVE,
                     pendingMouse.wParam,
@@ -725,7 +736,7 @@ export class MessageQueue {
                     pendingMouse.time,
                     pendingMouse.ptX,
                     pendingMouse.ptY,
-                    0,
+                    pendingMouse.targetThreadId,
                     pendingMouse.keyStatePacked,
                     pendingMouse.extraInfo ?? 0
                 );
@@ -814,7 +825,7 @@ export class MessageQueue {
         const queued = (noFilter
             ? this.postedQueue.dequeue(callerThreadId)
             : this.postedQueue.dequeueFiltered(msgMin, msgMax, callerThreadId))
-            ?? (noFilter
+            ?? markHardwareMouse(noFilter
                 ? this.inputQueue.dequeue(callerThreadId)
                 : this.inputQueue.dequeueFiltered(msgMin, msgMax, callerThreadId));
         if (queued) {
@@ -844,6 +855,7 @@ export class MessageQueue {
                     ptY: pending.ptY,
                     keyStatePacked: pending.keyStatePacked,
                     extraInfo: pending.extraInfo,
+                    hardwareMouse: pending.hardwareMouse ?? !!setCursor,
                     ...(setCursor ? { sentSetCursor: { wParam: setCursor.wParam, lParam: setCursor.lParam } } : {}),
                 };
                 this.trackDequeued(msg, callerThreadId);
@@ -910,7 +922,7 @@ export class MessageQueue {
         const queued = (noFilter
             ? this.postedQueue.peek(callerThreadId)
             : this.postedQueue.peekFiltered(msgMin, msgMax, callerThreadId))
-            ?? (noFilter
+            ?? markHardwareMouse(noFilter
                 ? this.inputQueue.peek(callerThreadId)
                 : this.inputQueue.peekFiltered(msgMin, msgMax, callerThreadId));
         if (queued) {
@@ -933,6 +945,7 @@ export class MessageQueue {
                     ptY: pending.ptY,
                     keyStatePacked: pending.keyStatePacked,
                     extraInfo: pending.extraInfo,
+                    hardwareMouse: pending.hardwareMouse ?? this.moveSetCursor.has(hwnd),
                 };
             }
         }
