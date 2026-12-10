@@ -27,6 +27,7 @@ export const PARTICIPANT_IDS = [
     'ddraw',
     'opengl32',
     'd3d9',
+    'd3dxof',
     'winmm',
     'dplayx',
     'dmusic',

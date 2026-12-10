@@ -1,0 +1,77 @@
+import { expect, test } from 'bun:test';
+import { D3dxof } from '../../src/worker/modules/d3dxof';
+
+test('COM file enumerates template-driven memory objects, references and stable data', async () => {
+    const memory=new Uint8Array(65536), view=new DataView(memory.buffer);
+    let next=0x2000, object=0x100;
+    const process={getCurrentMemory:()=>memory,addressSpace:{validateRange:(p:number,n:number)=>p>0&&p+n<=memory.length},
+        memory:{alloc:(n:number)=>{const p=next;next+=(n+3)&~3;return p;},free:()=>{}}};
+    const x:any=new D3dxof(); x.initialize(process as any);
+    x.install=()=>true;
+    x.make=(s:any)=>{const p=object;object+=4;x.objects.set(p,s);return p;};
+    x.free=(p:number)=>x.objects.delete(p);
+    expect(x.exports.DirectXFileCreate({},memory,[0x40])).toBe(0);
+    const file=view.getUint32(0x40,true);
+    const word=(v:number)=>[v&255,v>>8&255], dword=(v:number)=>[v&255,v>>8&255,v>>16&255,v>>24&255];
+    const name=(s:string)=>[...word(1),...dword(s.length),...new TextEncoder().encode(s)];
+    const raw=Uint8Array.from([...new TextEncoder().encode('xof 0302bin 0032'),...word(31),...name('Thing'),...word(10),...word(5),...new Uint8Array(16),...word(41),...name('value'),...word(20),...word(11)]);
+    memory.set(raw,0x500);
+    expect(x.call('file','RegisterTemplates',[file,0x500,raw.length])).toBe(0);
+    const text=new TextEncoder().encode('xof 0302txt 0032\nThing target { 42; } Thing other { 5; { target } }');
+    memory.set(text,0x800);view.setUint32(0x80,0x800,true);view.setUint32(0x84,text.length,true);
+    expect(await x.call('file','CreateEnumObject',[file,0x80,2,0x44])).toBe(0);
+    const en=view.getUint32(0x44,true);
+    expect(x.call('enum','GetNextDataObject',[en,0x48])).toBe(0);
+    const first=view.getUint32(0x48,true);
+    expect(x.call('data','GetName',[first,0,0x50])).toBe(0);expect(view.getUint32(0x50,true)).toBe(7);
+    expect(x.call('data','GetData',[first,0,0x54,0x58])).toBe(0);
+    const data=view.getUint32(0x58,true);expect(view.getUint32(data,true)).toBe(42);
+    expect(x.call('data','GetData',[first,0,0x54,0x58])).toBe(0);expect(view.getUint32(0x58,true)).toBe(data);
+    expect(x.call('enum','GetNextDataObject',[en,0x48])).toBe(0);
+    const second=view.getUint32(0x48,true);
+    expect(x.call('data','GetNextObject',[second,0x48])).toBe(0);
+    const ref=view.getUint32(0x48,true);
+    expect(x.call('reference','Resolve',[ref,0x48])).toBe(0);
+    const resolved=view.getUint32(0x48,true);
+    expect(x.call('data','GetData',[resolved,0,0x54,0x58])).toBe(0);
+    expect(view.getUint32(view.getUint32(0x58,true),true)).toBe(42);
+    const {encodeValue,decodeValue}=await import('../../src/worker/savestate/value-codec');
+    const saved=decodeValue(encodeValue(x.captureState()));
+    x.restoreState(saved);
+    expect(x.call('data','GetData',[resolved,0,0x54,0x58])).toBe(0);
+    expect(view.getUint32(view.getUint32(0x58,true),true)).toBe(42);
+    expect(x.call('enum','GetNextDataObject',[en,0x48])).toBe(0x88760367);expect(view.getUint32(0x48,true)).toBe(0);
+    expect(x.call('data','Release',[first])).toBe(0);
+});
+
+test('creates actual guest COM vtables with callable registered methods', async () => {
+    const { Mem } = await import('../../src/worker/core/memory/mem-accessor');
+    const { ThunkGenerator } = await import('../../src/worker/core/thunking/thunk-generator');
+    const memory=new Uint8Array(0x200000), view=new DataView(memory.buffer), handlers=new Map<string,any>();
+    let next=0x100000;
+    const alloc=(n:number)=>{const p=next;next+=(n+15)&~15;return p;};
+    const tg=new ThunkGenerator();tg.setBaseAddress(0x1000);
+    Mem.bind(()=>memory,(p,n)=>p>=0&&p+n<=memory.length);
+    const process={getCurrentMemory:()=>memory, thunkGenerator:tg,
+        addressSpace:{validateRange:(p:number,n:number)=>p>0&&p+n<=memory.length},
+        memory:{alloc,allocAt:()=>{},allocSystemBlock:alloc,freeSystemBlock:()=>{},free:()=>{}},
+        dispatcher:{registerModule:(name:string,functions:any)=>{for(const [k,v] of Object.entries(functions))handlers.set(`${name}:${k}`,v)},applyPendingRegistrations:()=>{}}};
+    const x=new D3dxof();x.initialize(process as any);
+    expect(x.exports.DirectXFileCreate({} as any,memory,[0x40])).toBe(0);
+    const obj=view.getUint32(0x40,true),table=view.getUint32(obj,true);
+    expect(obj).toBeGreaterThan(0);expect(table).toBeGreaterThan(0);
+    for(let i=0;i<6;i++)expect(view.getUint32(table+i*4,true)).toBeGreaterThan(0);
+    expect(handlers.get('d3dxof_file:file_AddRef')({},memory,[obj])).toBe(2);
+    const { encodeValue, decodeValue } = await import('../../src/worker/savestate/value-codec');
+    const encoded=encodeValue(x.captureState() as any);
+    x.restoreState(decodeValue(encoded) as any);
+    expect(handlers.get('d3dxof_file:file_Release')({},memory,[obj])).toBe(1);
+    expect(handlers.get('d3dxof_file:file_Release')({},memory,[obj])).toBe(0);
+});
+
+test('DirectXFileCreate is registered as a one-argument stdcall import', async () => {
+    const {APIRegistry}=await import('../../src/worker/core/api-registry');
+    const registry=APIRegistry.getInstance();
+    expect(registry.getArgCount('d3dxof','DirectXFileCreate')).toBe(1);
+    expect(registry.getStackCleanupBytes('d3dxof','DirectXFileCreate')).toBe(4);
+});
