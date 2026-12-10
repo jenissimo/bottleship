@@ -457,7 +457,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Depth
         glDepthFunc: (_c, _m, args) => { ctx.depthFunc = args[0] >>> 0; return 0; },
-        glDepthMask: (_c, _m, args) => { ctx.depthMask = args[0] !== 0; return 0; },
+        glDepthMask: (_c, _m, args) => { ctx.depthMask = (args[0] & 0xff) !== 0; return 0; },
         glDepthRange: (_c, _m, args) => {
             ctx.depthRangeNear = bitsToF64(args[0], args[1]);
             ctx.depthRangeFar = bitsToF64(args[2], args[3]);
@@ -554,10 +554,10 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
 
         // Color mask
         glColorMask: (_c, _m, args) => {
-            ctx.colorMaskR = args[0] !== 0;
-            ctx.colorMaskG = args[1] !== 0;
-            ctx.colorMaskB = args[2] !== 0;
-            ctx.colorMaskA = args[3] !== 0;
+            ctx.colorMaskR = (args[0] & 0xff) !== 0;
+            ctx.colorMaskG = (args[1] & 0xff) !== 0;
+            ctx.colorMaskB = (args[2] & 0xff) !== 0;
+            ctx.colorMaskA = (args[3] & 0xff) !== 0;
             return 0;
         },
 
