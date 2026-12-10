@@ -28,11 +28,7 @@ export class D3dxof implements IModule {
     private objects = new Map<number,RecordState>();
     initialize(process:Process):void {
         this.process=process;
-        if (savestatesEnabled()) savestateParticipants.add({
-            id:'d3dxof', version:1, order:80, covers:['d3dxof','d3dxof_file','d3dxof_enum','d3dxof_data','d3dxof_reference'], schema:{tables:'v1',objects:'v1'},
-            capture:()=>this.captureState() as unknown as SaveValue,
-            restore:value=>this.restoreState(value as unknown as ReturnType<D3dxof['captureState']>),
-        });
+        if (savestatesEnabled()) this.registerSavestate();
         this.exports.DirectXFileCreate=(_ctx,_mem,args)=>{
             const out=args[0]>>>0; if (!this.valid(out,4,true)) return BADVALUE;
             this.put(out,0);
@@ -40,6 +36,15 @@ export class D3dxof implements IModule {
             const p=this.make({kind:'file',refs:1,cursor:0,blocks:[],templates:new Map()});
             if (!p) return BADALLOC; this.put(out,p); return 0;
         };
+    }
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'd3dxof', version: 1, order: 80,
+            covers: ['d3dxof','d3dxof_file','d3dxof_enum','d3dxof_data','d3dxof_reference'],
+            schema: {tables:'v1',objects:'v1'},
+            capture:()=>this.captureState() as unknown as SaveValue,
+            restore:value=>this.restoreState(value as unknown as ReturnType<D3dxof['captureState']>),
+        });
     }
     private valid(p:number,n:number,write=false):boolean {return !!p && this.process.addressSpace.validateRange(p,n,write?'rw':'r');}
     private view():DataView {const m=this.process.getCurrentMemory();return new DataView(m.buffer,m.byteOffset,m.byteLength);}
