@@ -12,7 +12,7 @@ import type { GDIContext } from './context';
 import { fontBaselineDrop } from './text-extent-cache';
 
 const NONANTIALIASED_QUALITY = 3;
-const PROOF_QUALITY = 2;
+const ANTIALIASED_QUALITY = 4;
 
 // SetTextAlign flags (wingdi.h)
 const TA_UPDATECP = 0x01;
@@ -21,22 +21,10 @@ const TA_CENTER = 0x06;
 const TA_BOTTOM = 0x08;
 const TA_BASELINE = 0x18;
 
-/** Honor LOGFONT quality: DEFAULT/DRAFT/PROOF do not turn font smoothing off.
- *  Only NONANTIALIASED_QUALITY explicitly requests a hard-edged 1-bit glyph. */
-function wantsAliasedText(state: { fontQuality: number }): boolean {
-    // DEFAULT/DRAFT/PROOF quality guide font matching; they do not disable the
-    // system font smoother. Only NONANTIALIASED_QUALITY requests a 1-bit glyph.
-    if (state.fontQuality === NONANTIALIASED_QUALITY) return true;
-    return state.fontQuality <= PROOF_QUALITY && systemFontSmoothingOff();
-}
-
-// @transient(reader bound to the persisted user32 SPI table at module init)
-let systemFontSmoothingOff: () => boolean = () => false;
-
-/** The guest turned system font smoothing off (SPI_SETFONTSMOOTHING FALSE): GDI then
- *  draws DEFAULT/DRAFT/PROOF fonts without antialiasing, as Windows does. */
-export function setSystemFontSmoothingReader(read: () => boolean): void {
-    systemFontSmoothingOff = read;
+/** Implicit LOGFONT qualities follow the desktop setting. Explicit requests override it. */
+function wantsAliasedText(state: { fontQuality: number }, gdi: GDIContext): boolean {
+    return state.fontQuality === NONANTIALIASED_QUALITY ||
+        state.fontQuality < ANTIALIASED_QUALITY && gdi.fontSmoothingEnabled === false;
 }
 
 // @transient(host scratch canvas)
@@ -104,9 +92,10 @@ function fillTextGdi(
     state: { fontQuality: number; fontSize: number; textColorValue: number },
     text: string,
     x: number,
-    y: number
+    y: number,
+    aliased: boolean,
 ): void {
-    if (wantsAliasedText(state)) fillTextAliased(ctx, state, text, x, y);
+    if (aliased) fillTextAliased(ctx, state, text, x, y);
     else ctx.fillText(text, x, y);
 }
 
@@ -328,6 +317,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
         : gdi.clipCopyRect(hdc, x - 2, y - 2, metrics.width + 4, state.fontSize * 1.7 + 4);
     if (back) refreshCanvasFromDibSectionRect(gdi, hdc, state.hBitmap, ctx, back.x, back.y, back.w, back.h);
 
+    const aliased = wantsAliasedText(state, gdi);
     const clipped = gdi.beginClipOn(hdc, ctx);
 
     if (hasRotation) {
@@ -353,7 +343,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
         }
 
         // Draw text at origin (0, 0) after rotation
-        ctx.fillText(text, 0, 0);
+        fillTextGdi(ctx, state, text, 0, 0, aliased);
 
         // Restore transform manually (doesn't reset font/fillStyle)
         ctx.setTransform(savedTransform);
@@ -374,7 +364,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             state.appliedFillStyle = state.textColor;
         }
 
-        fillTextGdi(ctx, state, text, x, y);
+        fillTextGdi(ctx, state, text, x, y, aliased);
         if (clipped) ctx.restore();
         if (back) writeBackDibSectionRect(state.hBitmap, ctx, back.x, back.y, back.w, back.h);
     }
@@ -422,7 +412,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
                     bitmapCtx.fillRect(0, 0, metrics.width, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                bitmapCtx.fillText(text, 0, 0);
+                fillTextGdi(bitmapCtx, state, text, 0, 0, aliased);
                 bitmapCtx.restore();
             } else {
                 if (state.bkMode === 2) {
@@ -431,7 +421,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
                     bitmapCtx.fillRect(x, y, metrics.width, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                fillTextGdi(bitmapCtx, state, text, x, y);
+                fillTextGdi(bitmapCtx, state, text, x, y, aliased);
             }
             if (mirrorClipped) bitmapCtx.restore();
         }
@@ -592,11 +582,10 @@ function drawLaidOutLine(
     x: number,
     y: number,
     opts: ReturnType<typeof drawTextPrefixOptions>,
+    aliased: boolean,
 ): void {
-    // DrawText and TextOut share the selected LOGFONT quality: explicitly
-    // non-antialiased fonts use the binary mask, all other qualities use smoothing.
     if (opts.drawText !== false && line.text) {
-        fillTextGdi(ctx, state, line.text, x, y);
+        fillTextGdi(ctx, state, line.text, x, y, aliased);
     }
 
     if (line.underline < 0 || !opts.drawUnderline) return;
@@ -637,6 +626,7 @@ export function drawText(
     const calcOnly = (f & DT_CALCRECT) !== 0;
     const wordBreak = (f & DT_WORDBREAK) !== 0 && !singleLine;
     const prefixOptions = drawTextPrefixOptions(format);
+    const aliased = wantsAliasedText(state, gdi);
 
     // Font must be applied before anything is measured.
     if (state.appliedFont !== state.font) {
@@ -751,7 +741,7 @@ export function drawText(
             target.fillStyle = state.textColor;
         }
         for (let i = 0; i < lines.length; i++) {
-            drawLaidOutLine(target, state, lines[i], originX, originY + i * advance, prefixOptions);
+            drawLaidOutLine(target, state, lines[i], originX, originY + i * advance, prefixOptions, aliased);
         }
         if (clipped) target.restore();
         if (dcClipped) (target as OffscreenCanvasRenderingContext2D).restore();

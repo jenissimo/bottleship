@@ -311,6 +311,17 @@ export class GDIContext {
 
     hdcStates: Map<number, DcState> = new Map();
 
+    // @transient(reads the font-smoothing setting saved by user32-system)
+    private fontSmoothingPreference?: () => boolean;
+
+    setFontSmoothingPreference(readPreference: () => boolean): void {
+        this.fontSmoothingPreference = readPreference;
+    }
+
+    get fontSmoothingEnabled(): boolean {
+        return this.fontSmoothingPreference?.() ?? true;
+    }
+
     /** Current pen position per HDC (MoveToEx / LineTo). */
     private hdcCurrentPos = new Map<number, { x: number; y: number }>();
 

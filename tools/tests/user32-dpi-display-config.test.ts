@@ -78,6 +78,23 @@ beforeEach(() => {
     mem.fill(0);
 });
 
+test("SystemParametersInfo shares the desktop font-smoothing setting with GDI", () => {
+    const SPI_GETFONTSMOOTHING = 74;
+    const SPI_SETFONTSMOOTHING = 75;
+    const out = 0x100;
+    const gdi = System.getInstance().gdiContext;
+    expect(gdi.fontSmoothingEnabled).toBe(false);
+    try {
+        expect(call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 1, 0, 0])).toBe(1);
+        expect(call("SystemParametersInfoW", [SPI_GETFONTSMOOTHING, 0, out, 0])).toBe(1);
+        expect(gdi.fontSmoothingEnabled).toBe(true);
+        expect(view.getUint32(out, true)).toBe(1);
+    } finally {
+        call("SystemParametersInfoA", [SPI_SETFONTSMOOTHING, 0, 0, 0]);
+    }
+    expect(gdi.fontSmoothingEnabled).toBe(false);
+});
+
 describe("descriptors", () => {
     test("publish the native stdcall arities", () => {
         const arity = (name: string) => user32Module.functions.find(f => f.name === name)?.params.length;
