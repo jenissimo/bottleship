@@ -6,6 +6,7 @@ import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import { Glu32 } from "../../src/worker/modules/glu32";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
+import { gammaService } from "../../src/worker/core/gamma-service";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import { createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
@@ -526,9 +527,30 @@ describe("opengl32 savestate participant", () => {
         expect(capture(r).saved).toHaveProperty("immediateMaterials", null);
     });
 
-    test("the schema is version 4 with a pinned hash", () => {
+    test("the schema is version 5 with a pinned hash", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(4);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 4, schemaHash: "d6f14fb250731270" });
+        expect(r.participant.version).toBe(5);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 5, schemaHash: "2ca1f5508ce65350" });
     });
+});
+
+test("the active OpenGL display gamma ramp survives an image restore", () => {
+    const rig = makeRig();
+    const render = System.getInstance().services.render;
+    const previous = render.getActive();
+    const gammaBefore = gammaService.captureRamp();
+    cleanups.push(() => {
+        render.setActive(previous);
+        gammaService.restoreRamp(gammaBefore);
+    });
+    render.setActive(rig.ctx.presenter);
+    const ramp = {
+        red: new Float32Array(256).fill(0.25), green: new Float32Array(256).fill(0.5),
+        blue: new Float32Array(256).fill(0.75), isIdentity: false,
+    };
+    gammaService.restoreRamp(ramp);
+    const {saved, graph} = capture(rig);
+    gammaService.restoreRamp(null);
+    restoreInto(rig, saved, graph);
+    expect(gammaService.captureRamp()).toEqual(ramp);
 });
