@@ -1,3 +1,4 @@
+import type { GammaRampData } from "../../core/gamma-service";
 /**
  * The split engine's render worker (plan/d3d9-threaded/P2-PLAN.md, Stage B).
  *
@@ -28,7 +29,8 @@ interface QueueMessage {
 interface FlagsMessage { type: "flags"; flags: Record<string, unknown> }
 /** The emulator worker's present target and quality: the internal scale is resolved from them. */
 interface TargetMessage { type: "target"; width: number; height: number; quality: unknown }
-type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage;
+interface GammaMessage { type: "gamma"; ramp: GammaRampData | null }
+type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage;
 
 // Filled by init: the modules are imported only after the flags they read at load are set.
 let replayer: import("./replay").SplitReplayer | null = null;
@@ -351,6 +353,13 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
         switch (msg.type) {
             case "init": await init(msg); break;
             case "flags": applyFlags(msg.flags); break;
+            case "gamma": {
+                if (!renderBackend) throw new Error("render worker: gamma before init");
+                const ramp = msg.ramp;
+                if (ramp) renderBackend.updateGammaLUT(ramp.red, ramp.green, ramp.blue, ramp.isIdentity);
+                else renderBackend.updateGammaLUT(new Float32Array(0), new Float32Array(0), new Float32Array(0), true);
+                break;
+            }
             case "target": {
                 if (!presentCanvas) throw new Error("render worker: target before init");
                 const width = Math.max(1, msg.width | 0), height = Math.max(1, msg.height | 0);

@@ -30,6 +30,11 @@ export interface GammaRampData {
 
 class GammaService {
     private last: GammaRampData | null = null;
+    private generation = 0;
+
+    getGeneration(): number {
+        return this.generation;
+    }
 
     /**
      * Read a Windows GAMMARAMP from guest memory at `rampPtr`, normalize to
@@ -57,6 +62,7 @@ class GammaService {
         }
 
         this.last = { red, green, blue, isIdentity };
+        this.generation++;
         this.push();
         return true;
     }
@@ -97,6 +103,7 @@ class GammaService {
         this.last = ramp
             ? { red: ramp.red.slice(), green: ramp.green.slice(), blue: ramp.blue.slice(), isIdentity: ramp.isIdentity }
             : null;
+        this.generation++;
         this.push();
     }
 
