@@ -533,9 +533,79 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexImage1D'] = (): number => 0;
     exports['glTexSubImage1D'] = (): number => 0;
     exports['glCopyTexImage1D'] = (): number => 0;
-    exports['glCopyTexImage2D'] = (): number => 0;
     exports['glCopyTexSubImage1D'] = (): number => 0;
-    exports['glCopyTexSubImage2D'] = (): number => 0;
+
+    function copyFramebuffer(
+        target: number,
+        level: number,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        copyTo: { format: number; border: number } | { x: number; y: number },
+    ): number | Promise<number> {
+        if (ctx.immediateMode) {
+            ctx.error = GL_INVALID_OPERATION;
+            return 0;
+        }
+        if (target !== GL_TEXTURE_2D) {
+            ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        if (level !== 0 || width < 0 || height < 0 ||
+            width > GL_IMPL_MAX_TEXTURE_SIZE || height > GL_IMPL_MAX_TEXTURE_SIZE ||
+            ("border" in copyTo && copyTo.border !== 0)) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        const id = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const replacing = "format" in copyTo;
+        const texture = replacing ? ensureTexture(id) : ctx.textures.get(id);
+        if (!texture || (!replacing && !texture.data)) {
+            ctx.error = GL_INVALID_OPERATION;
+            return 0;
+        }
+        if (!replacing && (copyTo.x < 0 || copyTo.y < 0 ||
+            copyTo.x + width > texture.width || copyTo.y + height > texture.height)) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        const executor = ctx.executor;
+        if (!executor || width === 0 || height === 0) return 0;
+
+        ctx.presenter?.flushForReadback();
+        return executor.readPixels(x, y, width, height).then((rgba: Uint8Array | null) => {
+            if (!rgba) return 0;
+            const internalFormat = replacing ? copyTo.format : texture.internalFormat;
+            applyInternalFormatComponents(rgba, internalFormat);
+            if (replacing) {
+                texture.width = width;
+                texture.height = height;
+                texture.internalFormat = internalFormat;
+                texture.data = rgba;
+            } else {
+                const data = texture.data!;
+                const rowBytes = width * 4;
+                for (let row = 0; row < height; row++) {
+                    const start = row * rowBytes;
+                    const destination = ((row + copyTo.y) * texture.width + copyTo.x) * 4;
+                    data.set(rgba.subarray(start, start + rowBytes), destination);
+                }
+            }
+            texture.dirty = true;
+            texture.gpuVersion++;
+            return 0;
+        });
+    }
+
+    exports['glCopyTexImage2D'] = (_c, _m, args) => copyFramebuffer(
+        args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, args[6] | 0,
+        { format: args[2] >>> 0, border: args[7] | 0 },
+    );
+    exports['glCopyTexSubImage2D'] = (_c, _m, args) => copyFramebuffer(
+        args[0] >>> 0, args[1] | 0, args[4] | 0, args[5] | 0, args[6] | 0, args[7] | 0,
+        { x: args[2] | 0, y: args[3] | 0 },
+    );
 
     // GL 1.2
     exports['glTexImage3D'] = (): number => 0;

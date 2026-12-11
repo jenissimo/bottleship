@@ -118,3 +118,29 @@ test('invalid arguments and undefined mip levels leave destination unchanged', (
     call('glPixelStorei', GL_PACK_SKIP_ROWS, -1);
     expect(ctx.packSkipRows).toBe(0);
 });
+
+test('glCopyTexImage2D and glCopyTexSubImage2D copy the framebuffer through the readback path', async () => {
+    const {ctx, mem, call, upload, read} = fixture();
+    const order: string[] = [];
+    ctx.presenter = { flushForReadback: () => { order.push('flush'); } } as unknown as OpenGLContext['presenter'];
+    ctx.executor = {
+        readPixels: async (x: number, y: number, w: number, h: number) => {
+            order.push(`read ${x},${y} ${w}x${h}`);
+            return Uint8Array.from({length: w * h * 4}, (_, i) => 200 + i);
+        },
+    } as unknown as OpenGLContext['executor'];
+    call('glBindTexture', GL_TEXTURE_2D, 3);
+    await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 4, 5, 2, 1, 0);
+    expect(order).toEqual(['flush', 'read 4,5 2x1']);
+    read(GL_RGBA, 0x2000);
+    expect(Array.from(mem.subarray(0x2000, 0x2008))).toEqual([200, 201, 202, 203, 204, 205, 206, 207]);
+
+    upload(4, 2, 2, [1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16]);
+    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 1, 1, 0, 0, 1, 1);
+    read(GL_RGBA, 0x3000);
+    expect(Array.from(mem.subarray(0x3000, 0x3010))).toEqual([1,2,3,4, 5,6,7,8, 9,10,11,12, 200,201,202,203]);
+
+    ctx.error = 0;
+    await call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 2, 2, 0, 0, 1, 1);
+    expect(ctx.error).toBe(GL_INVALID_VALUE);
+});
