@@ -10,7 +10,7 @@ import { InterfaceRegistry } from "../../core/com/interface-registry";
 import { readGuidFromMem } from "../../core/com/typelib/typelib-types";
 import { BaseComObject, ComObjectFactory, type ComBaseState } from "../../core/com/base-com-object";
 import { objectCodecs, CaptureRefusal } from "../../savestate/object-codecs";
-import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import { savestateParticipants, savestatesEnabled, schemaHash, stateKeys, type FieldPolicy } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { DInputBufferLane, DInputBufferState, DInputBufferedEvent } from "../../runtime/input/input-manager";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
@@ -713,18 +713,23 @@ export class DInput implements IModule {
             capture: (o) => DirectInputDeviceObject.captureObject(o),
             restore: (d: SavedInputDevice) => DirectInputDeviceObject.restoreObject(d),
         });
+        const schema = {
+            module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
+            state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
+            input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
+            lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
+            event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
+            actionMapRow: ['registryKey', 'bindings'],
+        };
         return savestateParticipants.add({
-            id: 'dinput', version: 2, order: 62, covers: ['dinput', 'dinput8'],
-            // Ranges are in the device codec. V1 devices have no configured range.
-            migrations: { 1: { schemaHash: "d7eaf2cafce58a42", migrate: saved => saved } },
-            schema: {
-                module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
-                state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
-                input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
-                lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
-                event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
-                actionMapRow: ['registryKey', 'bindings'],
-            } as unknown as SaveValue,
+            id: 'dinput', version: 3, order: 62, covers: ['dinput', 'dinput8'],
+            schema: schema as unknown as SaveValue,
+            // Device records are restored by the resource codec, which supplies the
+            // default axis ranges and standard layout when the optional fields are absent.
+            migrations: {
+                1: { schemaHash: 'd7eaf2cafce58a42', migrate: saved => saved },
+                2: { schemaHash: '4a4c3705852d0d51', migrate: saved => saved },
+            },
             capture: () => ({
                 savedActionMaps: [...this.savedActionMaps].map(([k, v]) => [k, structuredClone(v)]),
                 input: System.getInstance().inputManager.captureDInputBuffers(),
