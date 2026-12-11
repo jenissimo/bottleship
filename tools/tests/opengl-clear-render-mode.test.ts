@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { createOpenGLContext, CI_CLEAR_MASK, CMD_I32 } from "../../src/worker/modules/opengl32/context";
+import {
+    createOpenGLContext, GLDrawCommandType, CMD_I32, CI_TYPE, CI_CLEAR_MASK, CI_FLAGS,
+    CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_STENCIL_FUNC,
+    CI_STENCIL_REF, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK, DF_SCISSOR, DF_STENCIL_TEST,
+} from "../../src/worker/modules/opengl32/context";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import * as GL from "../../src/worker/modules/opengl32/constants";
 
@@ -42,4 +46,32 @@ describe("glClear outside rendering", () => {
             });
         }
     }
+});
+
+test("a scissored stencil clear replaces only selected bits inside the rectangle", () => {
+    const mem = new Uint8Array(4096);
+    const ctx = createOpenGLContext({ getCurrentMemory: () => mem } as never);
+    const api = createStateExports(ctx);
+    const call = (name: string, ...args: number[]) => api[name]!(null as never, mem, args);
+
+    call("glScissor", 17, 29, 160, 90);
+    call("glEnable", GL.GL_SCISSOR_TEST);
+    call("glClearStencil", 0x185);
+    call("glStencilMask", 0xf3);
+    call("glClear", GL.GL_STENCIL_BUFFER_BIT);
+
+    const command = ctx.commands.i32;
+    expect(ctx.commands.count).toBe(1);
+    expect(command[CI_TYPE]).toBe(GLDrawCommandType.DRAW);
+    expect(command[CI_FLAGS]).toBe(DF_SCISSOR | DF_STENCIL_TEST);
+    expect([CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H].map(field => command[field])).toEqual([17, 29, 160, 90]);
+    expect(command[CI_STENCIL_FUNC]).toBe(GL.GL_ALWAYS);
+    expect(command[CI_STENCIL_REF]).toBe(0x85);
+    expect(command[CI_STENCIL_ZPASS]).toBe(GL.GL_REPLACE);
+    expect(command[CI_STENCIL_WRITE_MASK]).toBe(0xf3);
+    expect(ctx.enableFlags.has(GL.GL_STENCIL_TEST)).toBe(false);
+
+    call("glScissor", 0, 0, 0, 90);
+    call("glClear", GL.GL_STENCIL_BUFFER_BIT);
+    expect(ctx.commands.count).toBe(1);
 });
