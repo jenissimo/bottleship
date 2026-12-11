@@ -1643,6 +1643,12 @@ export class InputManager {
         return this.dinputMouseBufferSize;
     }
 
+    /** Non-destructive buffered read for custom-format count/PEEK requests. */
+    peekDInputEvents(kind: "mouse" | "keyboard" | "gamepad" | "joystick"): readonly DInputBufferedEvent[] {
+        return (kind === "mouse" ? this.dinputMouseEvents
+            : kind === "keyboard" ? this.dinputKeyboardEvents : this.dinputGamepadEvents).slice();
+    }
+
     /** Drain up to maxItems buffered mouse events for GetDeviceData. Returns consumed events. */
     drainDInputMouseEvents(maxItems: number): DInputBufferedEvent[] {
         if (maxItems <= 0 || this.dinputMouseEvents.length === 0) return [];

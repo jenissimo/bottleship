@@ -373,6 +373,7 @@ describe("dinput", () => {
             exclusive: true, lastMouseX: 11, lastMouseY: 12, notifyEvent: 0x4c, isActionMapped: true,
             actionMap: [{ dwSemantic: 1, dwObjID: 2, uAppData: 3, lastValue: 0 }], actionMapGuid: "{map}", seq: 99,
             mousePollPrevButtons: 3, axisRanges: [-10000, 10000, -500, 500, 0, 65535, 0, 255],
+            customFormat: [{ sourceOffset: 0, offset: 12, width: 4 }],
         };
         expect(Object.keys(values).sort()).toEqual(SAVED_INPUT_DEVICE_KEYS.filter(k => k !== "base").sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof SavedInputDevice, unknown]>) {
@@ -397,6 +398,17 @@ describe("dinput", () => {
         } finally {
             unregister();
         }
+    });
+
+    test("old input snapshots default to the standard layout; custom layouts survive restore", () => {
+        const d = device();
+        d.customFormat = [{ sourceOffset: 0x11, offset: 12, width: 1 }];
+        const saved = DirectInputDeviceObject.captureObject(d);
+        const back = DirectInputDeviceObject.restoreObject(saved);
+        expect(back.customFormat).toEqual(d.customFormat);
+        expect(back.customFormat).not.toBe(d.customFormat);
+        delete saved.customFormat;
+        expect(DirectInputDeviceObject.restoreObject(saved).customFormat).toBeNull();
     });
 
     test("a restored acquired keyboard signals its saved notification when input is buffered", () => {
