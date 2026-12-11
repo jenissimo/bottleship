@@ -18,7 +18,7 @@ import {
 import { decodeStreamFile } from "./audio-decode";
 import { GuestCallChain, hasAppFileCallbacks, readWholeFileViaApp, runGuestCallChain } from "./app-file-io";
 import {
-    closeStreamSource, closeVfsStreamSource, openStreamSource, openVfsStreamSource,
+    closeStreamSource, closeVfsStreamSource, openStreamSource, openVfsStreamSource, openVfsStreamFromHandle,
     seekIncrementalStream, serveIncrementalStreams, sniffVfsStream, startIncrementalStream,
 } from "./stream-engine";
 import { clampLevel, f32Arg, levelsToVolumePan, pan127ToPanLevel, panLevelToPan127, volumePanToLevels } from "./volume-levels";
@@ -144,6 +144,23 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                 }
             })();
             return runGuestCallChain(ctx, ctxThunk, 12, "mss32:AIL_open_stream", chain);
+        }
+
+        const handlePrefix = "\\".repeat(4);
+        if (filenameStr?.startsWith(handlePrefix)) {
+            const handleText = filenameStr.slice(handlePrefix.length);
+            const id = Number(handleText);
+            const valid = /^-?\d{1,10}$/.test(handleText) && id >= -0x80000000 && id <= 0xffffffff;
+            const finish = (opened: boolean): number => {
+                if (!opened) {
+                    discardStream(ctx, stream, "invalid open file handle or unsupported embedded WAV");
+                    return 0;
+                }
+                if (stream.pendingStart) startIncrementalStream(ctx, stream);
+                return handle;
+            };
+            const result = valid && openVfsStreamFromHandle(ctx, stream, id >>> 0);
+            return typeof result === "boolean" ? finish(result) : result.then(finish);
         }
 
         if (filenameStr) {

@@ -219,13 +219,15 @@ function adoptSource(
     backing: SourceBacking,
     fileSize: number,
     what: string,
+    origin = 0,
+    limit = fileSize,
 ): boolean {
     // The declared data chunk can outrun the file (a truncated or streamed WAV);
     // trust the file, which is what a player reading forward would hit anyway.
-    const dataStart = info.dataChunkOffset;
+    const dataStart = origin + info.dataChunkOffset;
     const declaredSize = declaredDataChunkSize(head, info);
-    const declaredEnd = declaredSize > 0 ? dataStart + declaredSize : fileSize;
-    const dataEnd = Math.min(declaredEnd, fileSize);
+    const declaredEnd = declaredSize > 0 ? dataStart + declaredSize : limit;
+    const dataEnd = Math.min(declaredEnd, limit);
     if (dataEnd <= dataStart) {
         Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": empty data chunk`);
         return false;
@@ -263,7 +265,7 @@ function adoptSource(
         dataEnd,
         totalFrames,
         readOffset: dataStart,
-        cursor: head.length,
+        cursor: origin + head.length,
         framesDecoded: 0,
         busy: false,
         exhausted: false,
@@ -276,10 +278,10 @@ function adoptSource(
 
     // The header read already delivered the first slab of data — decode it rather
     // than seeking backwards over bytes we are holding.
-    if (head.length > dataStart) {
-        const usable = Math.floor((Math.min(head.length, dataEnd) - dataStart) / blockBytes) * blockBytes;
+    if (head.length > info.dataChunkOffset) {
+        const usable = Math.floor((Math.min(origin + head.length, dataEnd) - dataStart) / blockBytes) * blockBytes;
         if (usable > 0) {
-            pushDecoded(stream, head.subarray(dataStart, dataStart + usable));
+            pushDecoded(stream, head.subarray(info.dataChunkOffset, info.dataChunkOffset + usable));
             source.readOffset = dataStart + usable;
         }
     }
@@ -520,6 +522,44 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
 
     return adoptSource(ctx, stream, info, head,
         { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
+}
+
+/**
+ * Older Miles versions accept four backslashes followed by an open Win32
+ * file handle. Its current position is the origin of the embedded WAV.
+ * Keep an independent read cursor so an asynchronous refill can't race a
+ * guest seek or close and so the stream can be reopened from a saved state.
+ */
+export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: number): boolean | Promise<boolean> {
+    const { fileSystem: fs, resourceProvider } = System.getInstance();
+    const file = resourceProvider.getFileHandle(id)?.vfsHandle as VfsFileHandle | undefined;
+    if (file?.kind !== "file") return false;
+
+    const origin = fs.tell(file);
+    const fileSize = fs.getFileSize(file.path);
+    if (!Number.isSafeInteger(origin) || origin < 0 || origin + 12 > fileSize) return false;
+
+    const handle = fs.duplicateHandle(file, origin);
+    const length = Math.min(HEADER_PROBE_BYTES, fileSize - origin);
+    const open = (head: Uint8Array | null): boolean => {
+        if (ctx.streams.get(stream.handle) !== stream || !head || head.length < 12) return false;
+        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+        if (view.getUint32(0, true) !== 0x46464952 || view.getUint32(8, true) !== 0x45564157) return false;
+        const riffBytes = view.getUint32(4, true) + 8;
+        const info = scanWavChunks(head);
+        if (!info || !isIncrementalWavFormat(info)) return false;
+        const adopted = adoptSource(ctx, stream, info, head,
+            { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle },
+            fileSize, file.path, origin, Math.min(origin + riffBytes, fileSize));
+        if (adopted) stream.filename = file.path;
+        return adopted;
+    };
+    try {
+        const head = fs.readSync(handle, length);
+        return head ? open(head) : fs.read(handle, length).then(open, () => false);
+    } catch {
+        return false;
+    }
 }
 
 /** What a stream file turned out to be, decided from its first bytes. */
