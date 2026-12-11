@@ -156,11 +156,14 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                     discardStream(ctx, stream, "invalid open file handle or unsupported embedded WAV");
                     return 0;
                 }
-                if (stream.pendingStart) startIncrementalStream(ctx, stream);
+                if (stream.pendingStart && !stream.isPlaying) {
+                    if (stream.source) startIncrementalStream(ctx, stream);
+                    else playStream(ctx, stream);
+                }
                 return handle;
             };
             const result = valid && openVfsStreamFromHandle(ctx, stream, id >>> 0);
-            return typeof result === "boolean" ? finish(result) : result.then(finish);
+            return typeof result === "boolean" ? finish(result) : result.then<number>(finish);
         }
 
         if (filenameStr) {

@@ -40,7 +40,7 @@ import {
     GuestCall, GuestCallChain, hasAppFileCallbacks, runGuestCallChain,
 } from "./app-file-io";
 import {
-    convertToFloat, countWavSampleFrames, scanWavChunks, WavChunkInfo,
+    convertToFloat, countWavSampleFrames, decodeStreamFile, scanWavChunks, WavChunkInfo,
 } from "./audio-decode";
 import {
     appendStreamingRing, ensureStreamingRing, hasStreamingRing, resetStreamingRing,
@@ -541,13 +541,29 @@ export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: 
 
     const handle = fs.duplicateHandle(file, origin);
     const length = Math.min(HEADER_PROBE_BYTES, fileSize - origin);
-    const open = (head: Uint8Array | null): boolean => {
+    const open = (head: Uint8Array | null): boolean | Promise<boolean> => {
         if (ctx.streams.get(stream.handle) !== stream || !head || head.length < 12) return false;
         const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
         if (view.getUint32(0, true) !== 0x46464952 || view.getUint32(8, true) !== 0x45564157) return false;
         const riffBytes = view.getUint32(4, true) + 8;
         const info = scanWavChunks(head);
-        if (!info || !isIncrementalWavFormat(info)) return false;
+        if (!info) return false;
+        if (!isIncrementalWavFormat(info)) {
+            // Same bounded whole-image path as other encoded Miles streams. A
+            // borrowed archive handle must never read the remainder of the archive.
+            const bytes = Math.min(riffBytes, fileSize - origin);
+            if (info.formatTag !== 0x55 || bytes > 96 * 1024 * 1024) return false;
+            const decode = (image: Uint8Array): boolean => {
+                if (ctx.streams.get(stream.handle) !== stream || image.length < bytes) return false;
+                stream.fileData = image;
+                stream.filename = file.path;
+                return decodeStreamFile(ctx, stream);
+            };
+            if (head.length >= bytes) return decode(head.subarray(0, bytes));
+            fs.setPosition(handle, origin, 0);
+            const image = fs.readSync(handle, bytes);
+            return image ? decode(image) : fs.read(handle, bytes).then(decode, () => false);
+        }
         const adopted = adoptSource(ctx, stream, info, head,
             { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle },
             fileSize, file.path, origin, Math.min(origin + riffBytes, fileSize));

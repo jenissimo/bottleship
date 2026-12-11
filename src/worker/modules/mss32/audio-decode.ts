@@ -50,6 +50,18 @@ function addToCache(key: string, data: Float32Array, sampleRate: number, channel
     cacheBytes += dataBytes;
 }
 
+/** RIFF is a container: WAVE_FORMAT_MPEGLAYER3 carries MPEG frames, not PCM.
+ * Hand only its bounded data chunk to the existing host MP3 decoder. The source
+ * image remains unchanged; the returned view is host-side decoder input. */
+function mpegWavePayload(data: Uint8Array): { data: Uint8Array; durationMs?: number } | null {
+    const wave = probeAudio(new BufferSource(data));
+    if (wave?.format !== "wav" || wave.formatTag !== 0x55 ||
+        wave.dataStart <= 0 || wave.dataEnd <= wave.dataStart) return null;
+    const payload = data.subarray(wave.dataStart, wave.dataEnd);
+    if (!isMp3(payload)) return null;
+    return { data: payload, durationMs: wave.durationMs > 0 ? wave.durationMs : undefined };
+}
+
 /**
  * Decode audio file from memory (WAV or MP3).
  * @param formatHint Optional filename/extension hint (e.g. ".mp3", "frontend.mp3") from file_suffix arg.
@@ -65,6 +77,9 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     sample.pcmBytes = undefined;
     sample.encodedDurationMs = undefined;
 
+    const embeddedMpeg = mpegWavePayload(sample.fileData);
+    if (embeddedMpeg) sample.fileData = embeddedMpeg.data;
+
     const hintLower = formatHint?.toLowerCase() ?? '';
     const forceMp3 = hintLower.endsWith('.mp3') || hintLower === 'mp3';
     const forceOgg = hintLower.endsWith('.ogg') || hintLower === 'ogg';
@@ -77,7 +92,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         sample.channels = info.channels ?? 2;
         sample.bitsPerSample = 16;
         sample.blockAlign = sample.channels * 2;
-        sample.encodedDurationMs = info.durationMs;
+        sample.encodedDurationMs = embeddedMpeg?.durationMs ?? info.durationMs;
         applyEncodedPcmLength(ctx, sample);
 
         Logger.verbose(LogCategory.SYSTEM, "MSS32: Detected MP3 file, deferring decode to main thread");
@@ -159,6 +174,8 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
 
     stream.pcmBytes = undefined;
     stream.encodedDurationMs = undefined;
+    const embeddedMpeg = mpegWavePayload(stream.fileData);
+    if (embeddedMpeg) stream.fileData = embeddedMpeg.data;
 
     if (isMp3(stream.fileData)) {
         const info = inspectEncodedAudio(stream.fileData, "mp3");
@@ -168,7 +185,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         stream.channels = info.channels ?? 2;
         stream.bitsPerSample = 16;
         stream.blockAlign = stream.channels * 2;
-        stream.encodedDurationMs = info.durationMs;
+        stream.encodedDurationMs = embeddedMpeg?.durationMs ?? info.durationMs;
         applyEncodedPcmLength(ctx, stream);
         Logger.log(LogCategory.SYSTEM, `MSS32: Stream loaded as MP3: "${stream.filename}"`);
         if (stream.pendingStart) {
