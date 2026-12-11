@@ -357,7 +357,7 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
                 if (!renderBackend) throw new Error("render worker: gamma before init");
                 const ramp = msg.ramp;
                 if (ramp) renderBackend.updateGammaLUT(ramp.red, ramp.green, ramp.blue, ramp.isIdentity);
-                else renderBackend.updateGammaLUT(new Float32Array(0), new Float32Array(0), new Float32Array(0), true);
+                else renderBackend.clearGammaLUT();
                 break;
             }
             case "target": {
