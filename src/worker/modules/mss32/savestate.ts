@@ -10,7 +10,7 @@ import type { MSSContext, MSSQuickAudio } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
-import { getBytesPerSecond, isEncodedFormat } from "./helpers";
+import { getBytesPerSecond, isEncodedFormat, MSS_SAMPLE_USER_DATA_OFFSET } from "./helpers";
 import {
     armStreamingRing, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
     resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
@@ -119,6 +119,8 @@ export interface MssStreamState {
 }
 
 export interface MssState {
+    /** Absent in older images whose logical slots need migration. */
+    sampleUserDataOffset?: number;
     scalars: ContextScalars;
     startupAgeMs: number;
     heartbeat: number | null;
@@ -147,7 +149,7 @@ export const MSS_SCHEMA = {
     context: MSS_CONTEXT_FIELDS, sample: MSS_SAMPLE_FIELDS, stream: MSS_STREAM_FIELDS, source: MSS_STREAM_SOURCE_FIELDS,
     timer: MSS_TIMER_FIELDS, sequence: MSS_SEQUENCE_FIELDS, redbook: MSS_REDBOOK_FIELDS, waveOut: MSS_WAVEOUT_FIELDS,
     state: stateKeys<MssState>({
-        scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
+        sampleUserDataOffset: true, scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
         samples: true, quickAudio: true, streams: true, timers: true, sequences: true, redbook: true, waveOuts: true, ribProviders: true,
         memAllocatedByMss: true, wavFormatByDataPtr: true, fileCallbacks: true, memCallbacks: true, streamUserData: true,
         streamCallbacks: true, sequenceUserData: true, sequenceCallbacks: true,
@@ -237,8 +239,20 @@ function captureSample(s: MSSSample, mem: Uint8Array): MssSampleState {
     return { fields: pickDefined(s, MSS_SAMPLE_FIELDS), image, decode, decoded, playFrame: s.isPlaying && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
 }
 
-function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array): MSSSample {
+function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array, migrateUserData: boolean): MSSSample {
     const s: MSSSample = { ...st.fields, fileData: null, decodedData: null };
+    // Older images stored API slots in a region also used by playback/EOS fields.
+    // Migrate only explicit logical values, never guess from those old memory fields.
+    if (migrateUserData && s.userData) {
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        s.userData.forEach((value, index) => {
+            const at = s.handle + MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
+            if (typeof value === "number" && MemoryGuard.isValidRange(mem, at, 4)) {
+                view.setUint32(at, value >>> 0, true);
+            }
+        });
+    }
+
     if (st.image) s.fileData = 'bytes' in st.image ? st.image.bytes : mem.slice(st.image.at, st.image.at + st.image.length);
     if (st.decode === 'saved') s.decodedData = st.decoded;
     else if (st.decode !== 'none' && s.fileData) {
@@ -346,6 +360,7 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
     const scalars = {} as Record<string, unknown>;
     for (const key of CONTEXT_SCALARS) scalars[key] = ctx[key];
     return {
+        sampleUserDataOffset: MSS_SAMPLE_USER_DATA_OFFSET,
         scalars: scalars as unknown as ContextScalars,
         startupAgeMs: ctx.startupTime ? performance.now() - ctx.startupTime : -1,
         heartbeat: ctx.updateInterval ?? null,
@@ -419,7 +434,7 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
     ctx.samples = new Map();
     ctx.samplesById = new Map();
     for (const st of s.samples) {
-        const sample = restoreSample(ctx, st, mem);
+        const sample = restoreSample(ctx, st, mem, s.sampleUserDataOffset !== MSS_SAMPLE_USER_DATA_OFFSET);
         ctx.samples.set(sample.handle, sample);
         ctx.samplesById.set(sample.id, sample);
     }

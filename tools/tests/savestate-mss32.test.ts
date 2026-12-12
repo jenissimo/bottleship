@@ -181,6 +181,43 @@ describe("mss32 participant", () => {
         expect(Object.keys(createMSSContext({} as never)).sort()).toEqual(Object.keys(MSS_CONTEXT_FIELDS).sort());
     });
 
+    test("restores explicit application slots without treating legacy EOS as user data", async () => {
+        const ctx = context();
+        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444] });
+        const saved = throughCodec(captureMssSavestate(ctx));
+        delete saved.sampleUserDataOffset;
+        const fresh = context();
+        const view = new DataView(fresh.memory.buffer);
+        view.setUint32(s.handle + 0x4c, 0x123456, true);
+        await restoreMssSavestate(fresh, saved);
+        expect([0, 1, 2, 3].map(i => view.getUint32(s.handle + 0x7c + i * 4, true)))
+            .toEqual([0x111, 0x222, 0x333, 0x444]);
+        expect(view.getUint32(s.handle + 0x4c, true)).toBe(0x123456);
+        // Without a saved logical slot, no callback-field migration is invented.
+        const unsaved = context();
+        sample(unsaved, 1);
+        const noSlots = throughCodec(captureMssSavestate(unsaved));
+        delete noSlots.sampleUserDataOffset;
+        const fresh2 = context();
+        const view2 = new DataView(fresh2.memory.buffer);
+        view2.setUint32(s.handle + 0x4c, 0xabcdef, true);
+        await restoreMssSavestate(fresh2, noSlots);
+        expect(view2.getUint32(s.handle + 0x88, true)).toBe(0);
+        expect(view2.getUint32(s.handle + 0x4c, true)).toBe(0xabcdef);
+    });
+
+    test("new images keep guest-written application slots authoritative", async () => {
+        const ctx = context();
+        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444] });
+        const snapshot = throughCodec(captureMssSavestate(ctx));
+        const fresh = context();
+        const view = new DataView(fresh.memory.buffer);
+        // The memory participant restores the real guest slot, which can be newer than the mirror.
+        view.setUint32(s.handle + 0x84, 0xfeed, true);
+        await restoreMssSavestate(fresh, snapshot);
+        expect(view.getUint32(s.handle + 0x84, true)).toBe(0xfeed);
+    });
+
     test("a populated context comes back byte for byte in a fresh context", async () => {
         const first = captureMssSavestate(populated());
         const fresh = context(populated().memory);
@@ -475,7 +512,7 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 3, schemaHash: "1ed07c699b5ae2a7" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 3, schemaHash: "e14dc5add5c06465" });
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {

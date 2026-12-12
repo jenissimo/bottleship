@@ -20,6 +20,7 @@ function context(memory: Uint8Array): MSSContext {
         },
         memory,
         samples: new Map(),
+        pendingEOBCallbacks: [],
         streams: new Map(),
         streamCallbacks: new Map(),
         pendingStreamCallbacks: [],
@@ -125,4 +126,29 @@ describe("MSS32 volume ABI", () => {
         // A slot the app never set reads zero, not the neighbouring one.
         expect(exports["_AIL_sample_user_data@8"]!({} as never, memory, [SAMPLE, 2])).toBe(0);
     });
+    test("sample application slots survive init and do not alias EOS", () => {
+        const memory = new Uint8Array(0x2000);
+        Mem.bind(() => memory);
+        const ctx = context(memory);
+        ctx.samples.set(SAMPLE, { id: 1, handle: SAMPLE, volume: 127, pan: 64 } as never);
+        const api = createSampleExports(ctx);
+        const call = (name: string, args: number[]) => api[name]!({} as never, memory, args);
+        const view = new DataView(memory.buffer);
+        call("_AIL_set_sample_user_data@12", [SAMPLE, 2, 0x12345678]);
+        call("_AIL_set_sample_user_data@12", [SAMPLE, 3, 0xcafefeed]);
+        call("_AIL_init_sample@4", [SAMPLE]);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 2])).toBe(0x12345678);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 3])).toBe(0xcafefeed);
+        call("_AIL_register_EOS_callback@8", [SAMPLE, 0x314159]);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 3])).toBe(0xcafefeed);
+        call("_AIL_set_sample_user_data@12", [SAMPLE, 3, 0x76543210]);
+        expect(view.getUint32(SAMPLE + 0x4c, true)).toBe(0x314159);
+        // A stopped voice can be returned to an ordinary application pool and reinitialized.
+        call("_AIL_stop_sample@4", [SAMPLE]);
+        call("_AIL_init_sample@4", [SAMPLE]);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 2])).toBe(0x12345678);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 3])).toBe(0x76543210);
+        expect(view.getUint32(SAMPLE + 0x4c, true)).toBe(0xffffffff);
+    });
+
 });

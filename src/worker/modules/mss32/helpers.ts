@@ -70,6 +70,8 @@ export function readFilenameArg(mem: Uint8Array, address: number): string | null
  */
 /** Size of one MSS SAMPLE struct — verified from Ghidra: loop stride = 0x284 */
 export const MSS_SAMPLE_STRUCT_SIZE = 0x284;
+/** Application slots are separate from SAMPLE playback/EOS fields and survive init. */
+export const MSS_SAMPLE_USER_DATA_OFFSET = 0x7c;
 
 export function reinitDriverFields(
     ctx: MSSContext,
