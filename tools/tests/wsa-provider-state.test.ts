@@ -3,7 +3,7 @@ import { Wsock32 } from "../../src/worker/modules/wsock32";
 import { Ws2_32 } from "../../src/worker/modules/ws2_32";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { lanNetwork } from "../../src/worker/net/lan-network";
+import { LanNetwork, lanNetwork } from "../../src/worker/net/lan-network";
 import { getWsaProcessState, parseInetAddr } from "../../src/worker/modules/wsa-stub-shared";
 import type { Process } from "../../src/worker/core/process";
 
@@ -74,6 +74,29 @@ describe("Winsock provider ownership and thread semantics", () => {
         expect(state2.counter.started).toBe(false); h.thread(2); expect(state2.getError()).toBe(0); h.thread(1);
         const s = h.call(h.v1, "socket", [2, 2, 0]) as number;
         expect(state2.table.isValid(s)).toBe(false);
+    });
+    test("resolver distinguishes an offline namespace from an unavailable transport", async () => {
+        const network = new LanNetwork();
+        const abort = new AbortController();
+        abort.abort();
+        await expect(network.resolve("test.invalid", 4, abort.signal)).rejects.toMatchObject({ code: "CANCELLED" });
+        await expect(network.resolve("test.invalid")).rejects.toMatchObject({ code: "HOST_NOT_FOUND" });
+        network.attach({ connected: true, connectionState: () => false, send: () => false, close() {} });
+        await expect(network.resolve("test.invalid")).rejects.toMatchObject({ code: "NETWORK_DOWN" });
+        network.setConnected(false);
+        await expect(network.resolve("test.invalid")).rejects.toMatchObject({ code: "HOST_NOT_FOUND" });
+    });
+    test("offline Winsock reports unknown names without losing local name service", async () => {
+        const h = fixture();
+        expect(lanNetwork.connected).toBe(false);
+        h.call(h.v2, "WSAStartup", [0x202, 128]);
+        h.string(512, "unknown.invalid");
+        expect((await h.call(h.v2, "gethostbyname", [512]) as any).value).toBe(0);
+        expect(h.call(h.v1, "WSAGetLastError")).toBe(11001);
+        h.string(512, "localhost");
+        const host = h.call(h.v1, "gethostbyname", [512]) as number;
+        const ip = Mem.readUint32(Mem.readUint32(host + 12)!)!;
+        expect([...h.memory.slice(ip, ip + 4)]).toEqual([127, 0, 0, 1]);
     });
     test("active LAN hostname resolves to its virtual IPv4 and numeric peers retain their address", async () => {
         const h = fixture(); lanNetwork.setConnected(true); cleanup.push(() => lanNetwork.setConnected(false));

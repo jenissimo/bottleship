@@ -219,7 +219,11 @@ export class LanNetwork {
     }
     async resolve(host: string, family: 0 | 4 | 6 = 0, signal?: AbortSignal): Promise<ResolveResult> {
         if (signal?.aborted) throw new NetResolveError("CANCELLED");
-        if (!this.connected || !this.transport?.resolve) throw new NetResolveError("NETWORK_DOWN");
+        // Winsock has already checked its local namespace. With no LAN the
+        // name is absent. If the process is still online but the transport
+        // has lost readiness, preserve the transient network failure instead.
+        if (!this.connected) throw new NetResolveError(this.online ? "NETWORK_DOWN" : "HOST_NOT_FOUND");
+        if (!this.transport?.resolve) throw new NetResolveError("NETWORK_DOWN");
         return this.transport.resolve({ host, family }, signal);
     }
 
