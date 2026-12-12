@@ -183,16 +183,19 @@ describe("mss32 participant", () => {
 
     test("restores explicit application slots without treating legacy EOS as user data", async () => {
         const ctx = context();
-        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444] });
+        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444, 0, 0, 0, 0x777, 0xbad] });
         const saved = throughCodec(captureMssSavestate(ctx));
         delete saved.sampleUserDataOffset;
         const fresh = context();
         const view = new DataView(fresh.memory.buffer);
         view.setUint32(s.handle + 0x4c, 0x123456, true);
+        view.setUint32(s.handle + 0x9c, 0x998877, true);
         await restoreMssSavestate(fresh, saved);
         expect([0, 1, 2, 3].map(i => view.getUint32(s.handle + 0x7c + i * 4, true)))
             .toEqual([0x111, 0x222, 0x333, 0x444]);
         expect(view.getUint32(s.handle + 0x4c, true)).toBe(0x123456);
+        expect(view.getUint32(s.handle + 0x98, true)).toBe(0x777);
+        expect(view.getUint32(s.handle + 0x9c, true)).toBe(0x998877);
         // Without a saved logical slot, no callback-field migration is invented.
         const unsaved = context();
         sample(unsaved, 1);

@@ -10,7 +10,7 @@ import type { MSSContext, MSSQuickAudio } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
-import { getBytesPerSecond, isEncodedFormat, MSS_SAMPLE_USER_DATA_OFFSET } from "./helpers";
+import { getBytesPerSecond, isEncodedFormat, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS } from "./helpers";
 import {
     armStreamingRing, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
     resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
@@ -247,7 +247,7 @@ function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array, mig
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         s.userData.forEach((value, index) => {
             const at = s.handle + MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
-            if (typeof value === "number" && MemoryGuard.isValidRange(mem, at, 4)) {
+            if (index < MSS_SAMPLE_USER_DATA_SLOTS && typeof value === "number" && MemoryGuard.isValidRange(mem, at, 4)) {
                 view.setUint32(at, value >>> 0, true);
             }
         });
