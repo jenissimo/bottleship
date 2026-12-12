@@ -232,8 +232,9 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumePreempt(cpu: number, eip: number): number {
         const wroteCode = this.flushSmc(cpu);
+        const precise = this.preciseFast;
         if (this.onPreempt?.(cpu, eip) ?? true) return 1;
-        if (!wroteCode) return 0;
+        if (!wroteCode && this.preciseFast === precise) return 0;
         this.restartAfterSmc = eip;
         return 1;
     }
@@ -258,9 +259,12 @@ export class BottleShipMachine implements WwtMachine {
             this.restartAfterSmc = eip >>> 0;
             return this.yieldAddress;
         }
+        const precise = this.preciseFast;
         const next = this.onFault?.(cpu, fault, eip >>> 0, info >>> 0);
         if (next === undefined) throw new Error(`Unhandled WWT exception 0x${(code >>> 0).toString(16)} at 0x${(eip >>> 0).toString(16)}`);
-        if (wroteCode && next !== this.yieldAddress && next !== this.stopAddress) {
+        // A caller resumed by an inline return would go on in code compiled for the old
+        // mode, without the code-write checks the new one needs.
+        if ((wroteCode || this.preciseFast !== precise) && next !== this.yieldAddress && next !== this.stopAddress) {
             this.restartAfterSmc = next;
             return this.yieldAddress;
         }

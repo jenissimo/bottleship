@@ -153,3 +153,111 @@ test("making a jump alias writable drops it and tracks its instruction bytes", a
         expect(run(START)).toBe(target - START - 5);
     } finally { machine.dispose(); }
 });
+
+test("code-write checks are compiled in only once precise tracking is on", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const NO_SMC_CHECKS = 2;
+    expect(compiler.abi.fault.SMC_RESUME).toBeDefined();
+    expect(compiler.flags(LIMIT, false, false) & NO_SMC_CHECKS).toBe(NO_SMC_CHECKS);
+    expect(compiler.flags(LIMIT, false, true) & NO_SMC_CHECKS).toBe(0);
+});
+
+test("a host call that makes its caller's code writable resumes the caller in checked code", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const bytes = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(bytes.buffer);
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const host = START + PAGE + 0x800;
+        const caller = Uint8Array.of(
+            0xe8, 0, 0, 0, 0,                    // call host
+            0xc6, 0x05, 0, 0, 0, 0, 5,           // mov byte [mov's immediate],5
+            0xb8, 1, 0, 0, 0,                    // mov eax,1 (rewritten to 5)
+            0xc3,
+        );
+        dword(caller, 1, host - START - 5);
+        dword(caller, 7, START + 13);
+        bytes.set(caller, START);
+        bytes.set(Uint8Array.of(0x0f, 0x0b, 0xc3), host); // ud2 (the host call); ret
+        machine.codeEnd = address => address < host ? START + caller.length : host + 3;
+        let writable = false;
+        machine.canWriteCode = address => writable && address === START;
+        machine.onFault = (_cpu, _code, pc) => {
+            expect(pc).toBe(host);
+            // A VirtualProtect that makes the caller's page writable, completed by an inline return.
+            writable = true;
+            expect(machine.updateCodePermissions(START >>> 12, (START >>> 12) + 1)).toBe(true);
+            const esp = view.getUint32(cpu + GPR + 16, true);
+            view.setUint32(cpu + GPR + 16, esp + 4, true);
+            return view.getUint32(esp, true);
+        };
+        view.setUint32(STACK, machine.stopAddress, true);
+        view.setUint32(cpu + GPR + 16, STACK, true);
+        view.setUint32(cpu + PREEMPT_AT, 1000, true);
+        expect(machine.run(cpu, START)).toBe(machine.stopAddress);
+        expect(view.getUint32(cpu + GPR, true)).toBe(5);
+        expect(view.getUint32(cpu + GPR + 16, true)).toBe(STACK + 4);
+    } finally { machine.dispose(); }
+});
+
+for (let top = 0; top < 8; ++top) {
+    test("live exact qword and tag survive writable-code transition at TOP " + top, async () => {
+        const input = 0x30000, out = 0x31000;
+        const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+        const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
+        await machine.init();
+        try {
+            const cpu = machine.newCpu();
+            const mem = new Uint8Array(machine.memory.buffer);
+            const view = new DataView(mem.buffer);
+            const A = machine.abi.cpu;
+            const reg = (off: number, x: number) => view.setUint32(cpu + A.GPR + off, x, true);
+            const val = top % 2 === 0 ? 9007199254740993n : -1152921504606846979n;
+            const code = Uint8Array.of(
+                0xdf, 0x2e,                              // fild qword [esi]
+                0xb9, 112, 0, 0, 0, 0x49, 0x75, 0xfd,  // mov ecx,112; dec ecx; jnz back
+                0xc6, 0x05, 0, 0, 0, 0, 5,             // rewrite immediate below
+                0xb8, 1, 0, 0, 0,                       // mov eax,1
+                0xd9, 0x37,                             // fnstenv [edi]
+                0xdf, 0x7f, 0x20,                       // fistp qword [edi+32]
+                0xd9, 0x77, 0x30, 0xc3,                 // fnstenv [edi+48]; ret
+            );
+            dword(code, 12, START + 18);
+            mem.set(code, START);
+            machine.codeEnd = () => START + code.length;
+            let polls = 0;
+            machine.canWriteCode = address => polls > 0 && address === START;
+            reg(16, STACK);
+            reg(24, input);
+            reg(28, out);
+            view.setUint32(STACK, machine.stopAddress, true);
+            view.setBigInt64(input, val, true);
+            view.setUint8(cpu + A.FPU_TOP, top);
+            view.setUint8(cpu + A.FPU_TAG, 0);
+            view.setUint8(cpu + A.FPU_I64_VALID, 0);
+            view.setUint32(machine.tickAddr, 100, true);
+            view.setUint32(cpu + A.PREEMPT_AT, 99, true);
+            machine.onPreempt = (_cpu, pc) => {
+                expect(pc).toBe(START + 7);
+                ++polls;
+                expect(machine.updateCodePermissions(START >>> 12, (START >>> 12) + 1)).toBe(true);
+                view.setUint32(cpu + A.PREEMPT_AT, 1000, true);
+                return false; // Continue this timeslice, including after the mode switch.
+            };
+            expect(machine.run(cpu, START)).toBe(machine.stopAddress);
+            expect(polls).toBe(1);
+            expect(view.getUint32(cpu + A.GPR, true)).toBe(5);
+            expect(view.getUint32(cpu + A.GPR + 4, true)).toBe(0);
+            expect(view.getBigInt64(out + 32, true)).toBe(val);
+            const slot = (top + 7) & 7;
+            expect((view.getUint16(out + 4, true) >>> 11) & 7).toBe(slot);
+            expect(view.getUint16(out + 8, true)).toBe(0xffff ^ (3 << (slot * 2)));
+            expect((view.getUint16(out + 52, true) >>> 11) & 7).toBe(top);
+            expect(view.getUint16(out + 56, true)).toBe(0xffff);
+            expect(view.getUint32(cpu + A.GPR + 16, true)).toBe(STACK + 4);
+        } finally { machine.dispose(); }
+    });
+}

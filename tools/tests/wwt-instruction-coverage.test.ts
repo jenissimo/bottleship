@@ -234,6 +234,27 @@ cases.push({
     expect: () => f64(round24(1 / 3) / 3),
 });
 
+// fld a; fadd b; fmul a; fdiv b; fsqrt; fsub a; fstp: every result of a straight-line run is rounded.
+for (const [pc, cw, round] of [["24", 0x07f, round24], ["53", 0x27f, (x: number) => x]] as const) {
+    const [a, b] = [1.1, 2.3];
+    cases.push({
+        name: `PC=${pc} run of six operations`, output: 8,
+        body: [...FNINIT, 0xd9, 0x6e, 0x10, 0xdd, 0x06, 0xdc, 0x46, 0x08, 0xdc, 0x0e, 0xdc, 0x76, 0x08, 0xd9, 0xfa, 0xdc, 0x26,
+            0xdd, 0x1f],
+        input: [...f64(a), ...f64(b), ...u16(cw)],
+        expect: () => f64(round(round(Math.sqrt(round(round(round(a + b) * a) / b))) - a)),
+    });
+}
+
+// fldcw PC=24; fld a; fadd b; fmul a; fldcw PC=53; fdiv b; fadd a; fstp: the run splits where the control word changes.
+cases.push({
+    name: "precision control changes inside a run", output: 8,
+    body: [...FNINIT, 0xd9, 0x6e, 0x10, 0xdd, 0x06, 0xdc, 0x46, 0x08, 0xdc, 0x0e, 0xd9, 0x6e, 0x12, 0xdc, 0x76, 0x08, 0xdc, 0x06,
+        0xdd, 0x1f],
+    input: [...f64(1.1), ...f64(2.3), ...u16(0x07f), ...u16(0x27f)],
+    expect: () => f64(round24(round24(1.1 + 2.3) * 1.1) / 2.3 + 1.1),
+});
+
 // fbld; fbstp: an 18-digit value survives where the register is exact.
 for (const v of [TEN18 - 1n, -123456789012345678n, 42n, -(2n ** 53n)]) {
     cases.push({
@@ -422,6 +443,38 @@ cases.push({
     ],
     input: [...f64(3), ...f64(5), ...f64(7)], output: 18,
     expect: () => [...u16(7 << 11), 0, 0, 0, 0, 0, 0, ...f64(5), ...u16(0)],
+});
+
+// The tag word as each reader sees it (FNSTENV's full word, FXSAVE's abridged byte, FXAM's
+// class) after pushes, FFREE, EMMS and a push in a callee, with block edges between them.
+cases.push({
+    name: "x87 tag word through ffree, emms and a call",
+    body: [
+        ...FNINIT, 0x55, 0x89, 0xe5,                    // push ebp; mov ebp, esp
+        0x81, 0xec, ...le32(0x220), 0x83, 0xe4, 0xf0,   // sub esp, 0x220; and esp, -16
+        0xdd, 0x06, 0xdd, 0x46, 0x08, 0xeb, 0x00,       // fld [esi]; fld [esi+8]; jmp $+2
+        0xd9, 0x34, 0x24, 0x66, 0x8b, 0x44, 0x24, 0x08, // fnstenv [esp]; mov ax, [esp+8]
+        0x66, 0x89, 0x07,                               // mov [edi], ax
+        0xdd, 0xc1, 0xeb, 0x00,                         // ffree st(1); jmp $+2
+        0xd9, 0x34, 0x24, 0x66, 0x8b, 0x44, 0x24, 0x08, // fnstenv [esp]; mov ax, [esp+8]
+        0x66, 0x89, 0x47, 0x02,                         // mov [edi+2], ax
+        0x0f, 0x77, 0xeb, 0x00,                         // emms; jmp $+2
+        0xd9, 0x34, 0x24, 0x66, 0x8b, 0x44, 0x24, 0x08, // fnstenv [esp]; mov ax, [esp+8]
+        0x66, 0x89, 0x47, 0x04,                         // mov [edi+4], ax
+        0xeb, 0x04, 0xdd, 0x46, 0x10, 0xc3,             // jmp over; inner: fld [esi+16]; ret
+        0xe8, ...le32(-9 >>> 0),                        // over: call inner
+        0x0f, 0xae, 0x04, 0x24,                         // fxsave [esp]
+        0x0f, 0xb6, 0x44, 0x24, 0x04, 0x66, 0x89, 0x47, 0x06, // movzx eax, byte [esp+4]; mov [edi+6], ax
+        0xd9, 0x34, 0x24, 0x66, 0x8b, 0x44, 0x24, 0x08, // fnstenv [esp]; mov ax, [esp+8]
+        0x66, 0x89, 0x47, 0x08,                         // mov [edi+8], ax
+        0xd9, 0xe5, 0xdf, 0xe0, 0x66, 0x89, 0x47, 0x0a, // fxam; fnstsw ax; mov [edi+10], ax
+        0xdd, 0x5f, 0x0c,                               // fstp qword [edi+12]
+        0x89, 0xec, 0x5d,                               // mov esp, ebp; pop ebp
+    ],
+    input: [...f64(3), ...f64(5), ...f64(7)], output: 20,
+    // Physical registers 7 and 6, then 6 alone, then none; the callee's push lands in 5.
+    expect: () => [...u16(0x0fff), ...u16(0xcfff), ...u16(0xffff), ...u16(0x20), ...u16(0xf3ff),
+        ...u16(5 << 11 | 0x400), ...f64(7)],
 });
 
 /** The image every engine runs: a v86 entry, a driver calling each case, and the cases. */
