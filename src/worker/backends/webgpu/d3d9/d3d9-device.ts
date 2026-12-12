@@ -6010,7 +6010,7 @@ export class D3D9Device {
             this.recordStateBlock({ op: "samplerState", sampler, type, value: v });
             // Resync the optimistic guest-side shadow write (see setRenderState).
             if (sampler >= 0 && sampler < 16 && type >= 0 && type < 16) {
-                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.samplerStates.get(key) ?? 0);
+                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.getSamplerState(sampler, type));
             }
             return 0;
         }
