@@ -1,6 +1,7 @@
 import type { WwtAbi } from "./cpu-provider";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
+const ABI11_FLAG_NO_SMC_CHECKS = 1 << 1;
 const ABI11_FLAG_SMC_DEOPT = 1 << 5;
 const ABI11_FLAG_SOURCE_RANGES = 1 << 6;
 const FLAG_FLAT_RAM = 1 << 6;
@@ -83,8 +84,12 @@ export class WwtCompiler {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
+            // Until the machine turns precise tracking on, no page holding a translation is
+            // writable (turning it on drops every translation and unwinds first), so
+            // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
+            const precise = this.abi.fault.SMC_RESUME !== undefined;
             return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
-                | (preciseSmc && this.abi.fault.SMC_RESUME !== undefined ? ABI11_FLAG_SMC_DEOPT : 0);
+                | (!precise ? 0 : preciseSmc ? ABI11_FLAG_SMC_DEOPT : ABI11_FLAG_NO_SMC_CHECKS);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
