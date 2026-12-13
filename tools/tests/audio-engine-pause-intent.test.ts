@@ -162,46 +162,61 @@ test("late browser resume completion cannot undo a later pause", async () => {
     assert.equal(calls.ready, 0);
 });
 
+function streamingEngine() {
+    const mock = mockedEngine("interrupted");
+    const { engine, context } = mock;
+    const statuses: string[] = [];
+    engine.onStatusChange = (_, status) => statuses.push(status);
+    const node = { gain: { value: 0 }, pan: { value: 0 }, connect() { return this; }, disconnect() {} };
+    Object.assign(context, {
+        createMediaElementSource: () => node, createGain: () => node, createStereoPanner: () => node,
+    });
+    const element = Object.assign(new EventTarget(), {
+        paused: true,
+        pause() { this.paused = true; },
+        async play() { this.paused = false; },
+    });
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "Audio");
+    Object.defineProperty(globalThis, "Audio", { value: function () { return element; }, configurable: true });
+    return {
+        ...mock, element, statuses,
+        start: () => engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true }),
+        dispose() {
+            if (saved) Object.defineProperty(globalThis, "Audio", saved);
+            else Reflect.deleteProperty(globalThis, "Audio");
+            engine.stop(42);
+        },
+    };
+}
+
 for (const stage of ["resume", "play", "abort"] as const) {
     test(`stream startup preserves a manual pause during ${stage} until explicit resume`, async () => {
-        const { engine, context, calls, paused } = mockedEngine("interrupted");
+        const { engine, context, calls, paused, element, statuses, start, dispose } = streamingEngine();
         const entered = deferred(), release = deferred();
-        const statuses: string[] = [];
-        engine.onStatusChange = (_, status) => statuses.push(status);
-        const node = { gain: { value: 0 }, pan: { value: 0 }, connect() { return this; }, disconnect() {} };
-        Object.assign(context, {
-            createMediaElementSource: () => node, createGain: () => node, createStereoPanner: () => node,
-            async resume() {
-                if (++calls.resume === 1 && stage === "resume") {
-                    entered.resolve();
-                    await release.promise;
-                }
-                context.state = "running";
-            },
-        });
+        context.resume = async () => {
+            if (++calls.resume === 1 && stage === "resume") {
+                entered.resolve();
+                await release.promise;
+            }
+            context.state = "running";
+        };
         let plays = 0;
-        const element = Object.assign(new EventTarget(), {
-            paused: true,
-            pause() { this.paused = true; },
-            async play() {
-                if (++plays === 1 && stage !== "resume") {
-                    // A browser may mark the element active before play() settles.
-                    if (stage === "abort") this.paused = false;
-                    entered.resolve();
-                    await release.promise;
-                    if (stage === "abort" && this.paused) throw new DOMException("Paused", "AbortError");
-                }
-                this.paused = false;
-            },
-        });
-        const saved = Object.getOwnPropertyDescriptor(globalThis, "Audio");
-        Object.defineProperty(globalThis, "Audio", { value: function () { return element; }, configurable: true });
+        element.play = async () => {
+            if (++plays === 1 && stage !== "resume") {
+                // A browser may mark the element active before play() settles.
+                if (stage === "abort") element.paused = false;
+                entered.resolve();
+                await release.promise;
+                if (stage === "abort" && element.paused) throw new DOMException("Paused", "AbortError");
+            }
+            element.paused = false;
+        };
         try {
-            const start = engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true });
+            const starting = start();
             await entered.promise;
             await engine.pause();
             release.resolve();
-            await start;
+            await starting;
             await engine.resumeIfNotPaused();
             assert.equal(paused(), true);
             assert.equal(context.state, "suspended");
@@ -218,12 +233,66 @@ for (const stage of ["resume", "play", "abort"] as const) {
             assert.deepEqual(statuses, ["started"]);
         } finally {
             release.resolve();
-            engine.stop(42);
-            if (saved) Object.defineProperty(globalThis, "Audio", saved);
-            else Reflect.deleteProperty(globalThis, "Audio");
+            dispose();
         }
     });
 }
+
+for (const pending of ["context resume", "next play"] as const) {
+    test(`a late pause AbortError cannot discard the stream during ${pending}`, async () => {
+        const { engine, context, element, statuses, start, dispose } = streamingEngine();
+        const first = deferred(), abort = deferred(), retry = deferred(), ready = deferred();
+        let plays = 0;
+        element.play = async () => {
+            element.paused = false;
+            if (++plays === 1) {
+                first.resolve();
+                await abort.promise;
+                throw new DOMException("Paused", "AbortError");
+            }
+            retry.resolve();
+            await ready.promise;
+        };
+        try {
+            const starting = start();
+            await first.promise;
+            await engine.pause();
+            assert.equal(element.paused, true);
+            if (pending === "context resume") {
+                context.resume = async () => {
+                    retry.resolve();
+                    await ready.promise;
+                    context.state = "running";
+                };
+            }
+            const resuming = engine.resume();
+            await retry.promise;
+            abort.resolve();
+            await starting;
+            assert.deepEqual(statuses, []);
+            ready.resolve();
+            await resuming;
+            assert.equal(plays, 2);
+            assert.equal(element.paused, false);
+            assert.deepEqual(statuses, ["started"]);
+        } finally {
+            abort.resolve();
+            ready.resolve();
+            dispose();
+        }
+    });
+}
+
+test("a startup AbortError without a pause still reports a media failure", async () => {
+    const { element, statuses, start, dispose } = streamingEngine();
+    element.play = async () => { throw new DOMException("Load interrupted", "AbortError"); };
+    try {
+        await start();
+        assert.deepEqual(statuses, ["error"]);
+    } finally {
+        dispose();
+    }
+});
 
 test("pending buffer registration completes without clearing a later pause", async () => {
     const { engine, context, calls, paused } = mockedEngine("running");
