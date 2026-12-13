@@ -125,6 +125,12 @@ class LruCache<K, V> {
   }
 }
 
+// WebKit reports an OS interruption separately from a suspension. Both
+// stop the audio clock, which can also stall a guest waiting for a play cursor.
+function needsAudioResume(state: string): boolean {
+  return state === "suspended" || state === "interrupted";
+}
+
 export class AudioEngine {
   private context: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
@@ -173,7 +179,8 @@ export class AudioEngine {
       // listeners in armAutoResume() handle the initial unlock).
       this.context.addEventListener("statechange", () => {
         const ctx = this.context;
-        if (!ctx || ctx.state !== "suspended" || this.userPaused) return;
+        if (!ctx || !needsAudioResume(ctx.state) || this.userPaused) return;
+        if (typeof document !== "undefined" && document.hidden) return;
         const ua = (navigator as unknown as { userActivation?: { hasBeenActive: boolean } }).userActivation;
         if (!ua || ua.hasBeenActive) void this.resumeIfNotPaused();
       });
@@ -202,6 +209,14 @@ export class AudioEngine {
       if (this.context && this.context.state === "running") return;
       void this.resumeIfNotPaused();
     };
+    // A backgrounded WebKit page can miss the state transition. On return
+    // retry an existing context only, respecting an intentional UI pause.
+    const onReturn = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (this.context && needsAudioResume(this.context.state)) onGesture();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener("pageshow", onReturn);
     // Capture phase + passive: fire before app handlers, never block the gesture.
     // A touch pointerdown/touchstart is not activation-triggering (HTML user activation);
     // pointerup/touchend are, so the first unlock on a touch screen does not depend on
@@ -662,7 +677,7 @@ export class AudioEngine {
     if (this.userPaused) return;
     const context = this.ensureContext();
     // A pre-gesture resume may stay pending; a later gesture needs a fresh request.
-    if (context.state === "suspended") {
+    if (needsAudioResume(context.state)) {
       try {
         await context.resume();
         console.log("BottleShip: AudioContext resumed", { state: context.state });
@@ -904,7 +919,7 @@ export class AudioEngine {
     // Resume AudioContext if suspended (user likely already clicked to start the game).
     // Without this the browser logs "AudioContext was not allowed to start" and element.play()
     // may also throw NotAllowedError while the context is still suspended.
-    if (this.context.state === "suspended") {
+    if (!this.userPaused && needsAudioResume(this.context.state)) {
       try {
         await this.context.resume();
       } catch {

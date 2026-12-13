@@ -25,6 +25,53 @@ function mockedEngine(initialState = "suspended") {
     return { engine, context, calls, paused: () => (engine as unknown as { userPaused: boolean }).userPaused };
 }
 
+test("an interrupted WebKit audio context can resume without clearing manual pause", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    await engine.resumeIfNotPaused();
+    assert.equal(context.state, "running");
+    assert.equal(calls.resume, 1);
+    await engine.pause();
+    context.state = "interrupted";
+    await engine.resumeIfNotPaused();
+    assert.equal(calls.resume, 1);
+    await engine.resume();
+    assert.equal(calls.resume, 2);
+    assert.equal(context.state, "running");
+});
+
+test("returning to a visible page recovers an interrupted clock without starting new audio", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    const doc = Object.assign(new EventTarget(), { hidden: true });
+    const page = new EventTarget();
+    const descriptors = ["window", "document"].map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+    try {
+        Object.defineProperty(globalThis, "window", { value: page, configurable: true });
+        Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+        engine.armAutoResume();
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 0);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+        assert.equal(context.state, "running");
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        await engine.pause();
+        context.state = "interrupted";
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        Object.assign(engine, { context: null, userPaused: false });
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+    } finally {
+        ["window", "document"].forEach((key, index) => {
+            const saved = descriptors[index];
+            if (saved) Object.defineProperty(globalThis, key, saved);
+            else Reflect.deleteProperty(globalThis, key);
+        });
+    }
+});
+
 test("a gesture retries resume while a pre-gesture request is pending", async () => {
     const engine = new AudioEngine();
     let finishFirst!: () => void;
