@@ -22,7 +22,6 @@ const MAX_INSTALL_BYTES = 128 * 1024 * 1024;
 
 const szddMagic = [0x53, 0x5a, 0x44, 0x44, 0x88, 0xf0, 0x27, 0x33];
 
-/** The LZExpand single-file format used by Windows setup media. */
 export function expandInstallFile(input: Uint8Array): Uint8Array | null {
     if (!szddMagic.every((byte, i) => byte === input[i])) return input;
     if (input.length < 14 || input[8] !== 0x41) return null;
