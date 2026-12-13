@@ -10,9 +10,11 @@
  *
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
-import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_ROOT_FILES } from "./worker/runtime/filesystem/container-store";
-import { buildZip } from "@bottleship/formats/wgb/zip-build";
-import { readSaveArchive, restorePersistentFiles } from "./worker/runtime/filesystem/save-export";
+import { BOTTLESHIP_ROOT, GAMES_DIR } from "./worker/runtime/filesystem/container-store";
+import {
+    SAVE_LIMITS, buildSaveArchive, collectPersistentFiles, readSaveArchive, restorePersistentFiles,
+    type SaveLimits,
+} from "./worker/runtime/filesystem/save-export";
 
 const WGB_CACHE_DIR = "wgb-cache";
 const TEMP_DIRS = ["_imports", "_wizard", "_ingest"];
@@ -166,28 +168,13 @@ export async function evictCachedBundle(key: string): Promise<void> {
     } catch (e: any) { if (e?.name !== "NotFoundError") throw e; }
 }
 
-/** Recursively collect every file under a dir into `out`, keyed by posix relpath (locked files skipped). */
-async function collectDir(dir: FileSystemDirectoryHandle, prefix: string, out: Map<string, Uint8Array>): Promise<void> {
-    for await (const [name, handle] of (dir as any).entries()) {
-        const rel = prefix ? `${prefix}/${name}` : name;
-        if (handle.kind === "file") {
-            try {
-                const file = await (handle as FileSystemFileHandle).getFile();
-                out.set(rel, new Uint8Array(await file.arrayBuffer()));
-            } catch { /* locked by a running game — skip */ }
-        } else {
-            await collectDir(handle as FileSystemDirectoryHandle, rel, out);
-        }
-    }
-}
-
 /**
  * Export a game's persistent save layer (overlay/** + registry.json + meta.json + CoW tombstones) as a store-only ZIP.
  * Returns null if the container is empty / missing. The ROM (.wgb) is deliberately excluded — saves
  * travel, game files don't. Mirrors the worker-side save-export.ts but works against the OPFS handle
  * directly so the library page can export without a running worker.
  */
-export async function exportGameContainer(containerDir: string): Promise<Uint8Array | null> {
+export async function exportGameContainer(containerDir: string, limits: SaveLimits = SAVE_LIMITS): Promise<Uint8Array | null> {
     const bs = await opfsBottleship(false);
     if (!bs) return null;
     let container: FileSystemDirectoryHandle;
@@ -196,21 +183,17 @@ export async function exportGameContainer(containerDir: string): Promise<Uint8Ar
         container = await games.getDirectoryHandle(containerDir);
     } catch { return null; }
 
-    const files = new Map<string, Uint8Array>();
-    for (const name of PERSISTENT_ROOT_FILES) {
-        try {
-            const f = await (await container.getFileHandle(name)).getFile();
-            files.set(name, new Uint8Array(await f.arrayBuffer()));
-        } catch { /* absent — skip */ }
-    }
-    try { await collectDir(await container.getDirectoryHandle("overlay"), "overlay", files); } catch { /* none */ }
-
+    const files = await collectPersistentFiles(container, { limits, skipLocked: true });
     if (files.size === 0) return null;
-    return buildZip(files);
+    return buildSaveArchive(files, limits);
 }
 
-export async function importGameContainer(containerDir: string, save: Uint8Array | Blob): Promise<number> {
-    const files = await readSaveArchive(save);
+export async function importGameContainer(
+    containerDir: string,
+    save: Uint8Array | Blob,
+    limits: SaveLimits = SAVE_LIMITS,
+): Promise<number> {
+    const files = await readSaveArchive(save, limits);
     const bs = await opfsBottleship(true);
     if (!bs) throw new Error("OPFS unavailable: cannot open container for import");
     const games = await bs.getDirectoryHandle(GAMES_DIR, { create: true });
