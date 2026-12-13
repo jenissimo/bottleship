@@ -154,6 +154,7 @@ export class AudioEngine {
   private ready: Promise<void> | null = null;
   private pausePromise: Promise<void> | null = null;
   private resumePromise: Promise<void> | null = null;
+  private restoreGeneration = 0;
   /** True while intentionally paused (UI or harness). Auto-resume
    *  (gesture / statechange) is suppressed while set, so a stray click during a
    *  manual pause never un-mutes the game. */
@@ -626,6 +627,10 @@ export class AudioEngine {
       return;
     }
 
+    // A gesture can still be restoring a stream when the UI pauses. The
+    // next resume must be able to start before that media task settles.
+    ++this.restoreGeneration;
+    this.resumePromise = null;
     this.pausePromise = (async () => {
       if (this.context && this.context.state === "running") {
         await this.context.suspend();
@@ -702,16 +707,17 @@ export class AudioEngine {
       return;
     }
 
+    const generation = this.restoreGeneration;
     this.resumePromise = (async () => {
       await this.ensureReady();
-      if (this.userPaused) return;
+      if (this.userPaused || generation !== this.restoreGeneration) return;
 
       // Resume encoded sources that were playing before pause
       const pausedIds = Array.from(this.pausedEncodedSources);
       if (pausedIds.length === 0) return; // Nothing to resume
 
       for (const id of pausedIds) {
-        if (this.userPaused) break;
+        if (this.userPaused || generation !== this.restoreGeneration) break;
         const source = this.encodedSources.get(id);
         if (!source) {
           // Source was removed while paused, skip it
@@ -726,7 +732,7 @@ export class AudioEngine {
     try {
       await this.resumePromise;
     } finally {
-      this.resumePromise = null;
+      if (generation === this.restoreGeneration) this.resumePromise = null;
     }
   }
 
@@ -927,7 +933,9 @@ export class AudioEngine {
       source.playAttempt = attempt;
       try {
         await source.element.play();
-        if (source.playAttempt !== attempt) return;
+        // A playing task queued before pause can resolve successfully
+        // while the following context.resume() is still pending.
+        if (source.playAttempt !== attempt || (attempt.cancelledByPause && !this.userPaused)) return;
       } catch (err) {
         if (this.encodedSources.get(id) !== source || source.playAttempt !== attempt) return;
         const aborted = err instanceof DOMException && err.name === "AbortError";

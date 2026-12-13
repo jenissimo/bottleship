@@ -238,17 +238,18 @@ for (const stage of ["resume", "play", "abort"] as const) {
     });
 }
 
-for (const pending of ["context resume", "next play"] as const) {
-    test(`a late pause AbortError cannot discard the stream during ${pending}`, async () => {
+for (const pending of ["context resume", "next play", "late success"] as const) {
+    test(`a stale play completion cannot discard the stream during ${pending}`, async () => {
         const { engine, context, element, statuses, start, dispose } = streamingEngine();
-        const first = deferred(), abort = deferred(), retry = deferred(), ready = deferred();
+        const first = deferred(), settle = deferred(), retry = deferred(), ready = deferred();
         let plays = 0;
         element.play = async () => {
             element.paused = false;
             if (++plays === 1) {
                 first.resolve();
-                await abort.promise;
-                throw new DOMException("Paused", "AbortError");
+                await settle.promise;
+                if (pending !== "late success") throw new DOMException("Paused", "AbortError");
+                return;
             }
             retry.resolve();
             await ready.promise;
@@ -258,7 +259,7 @@ for (const pending of ["context resume", "next play"] as const) {
             await first.promise;
             await engine.pause();
             assert.equal(element.paused, true);
-            if (pending === "context resume") {
+            if (pending !== "next play") {
                 context.resume = async () => {
                     retry.resolve();
                     await ready.promise;
@@ -267,7 +268,7 @@ for (const pending of ["context resume", "next play"] as const) {
             }
             const resuming = engine.resume();
             await retry.promise;
-            abort.resolve();
+            settle.resolve();
             await starting;
             assert.deepEqual(statuses, []);
             ready.resolve();
@@ -276,12 +277,48 @@ for (const pending of ["context resume", "next play"] as const) {
             assert.equal(element.paused, false);
             assert.deepEqual(statuses, ["started"]);
         } finally {
-            abort.resolve();
+            settle.resolve();
             ready.resolve();
             dispose();
         }
     });
 }
+
+test("a new unpause retries the stream while gesture restoration is pending", async () => {
+    const { engine, context, element, statuses, start, dispose } = streamingEngine();
+    const playing = deferred(), settle = deferred();
+    let plays = 0;
+    element.play = async () => {
+        element.paused = false;
+        if (++plays === 2) {
+            playing.resolve();
+            await settle.promise;
+            throw new DOMException("Paused", "AbortError");
+        }
+    };
+    try {
+        await start();
+        await engine.pause();
+        // The context stayed suspended on the UI request. A later gesture
+        // starts its own restore outside the serialized pause/resume calls.
+        context.resume = async () => {};
+        await engine.resume();
+        assert.equal(context.state, "suspended");
+        context.resume = async () => { context.state = "running"; };
+        const gesture = engine.resumeIfNotPaused();
+        await playing.promise;
+        await engine.pause();
+        const resumed = engine.resume();
+        settle.resolve();
+        await Promise.all([gesture, resumed]);
+        assert.equal(plays, 3);
+        assert.equal(element.paused, false);
+        assert.deepEqual(statuses, ["started"]);
+    } finally {
+        settle.resolve();
+        dispose();
+    }
+});
 
 test("a startup AbortError without a pause still reports a media failure", async () => {
     const { element, statuses, start, dispose } = streamingEngine();
