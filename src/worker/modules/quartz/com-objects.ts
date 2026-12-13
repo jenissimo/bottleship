@@ -652,7 +652,6 @@ export class FilterGraphObject extends BaseComObject {
                 data: payloadData,
                 mimeType: this.audioMimeType || "application/octet-stream",
                 playbackRate: this.audioRate,
-                // Keep MIDI's synthesized PCM seekable via the same transport as encoded music.
                 stream: this.midiSource !== null,
                 startOffsetMs: this.midiSource ? this.audioCurrentPosition * 1000 : undefined,
                 // handleAudioPosition divides by audioSampleRate, so the host must count

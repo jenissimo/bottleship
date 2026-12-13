@@ -11,7 +11,6 @@ export async function renderMidiWave(
     song: SmfSong,
 ): Promise<{ bytes: Uint8Array; sampleRate: number } | null> {
     if (!Number.isFinite(song.lengthMs) || song.lengthMs <= 0) return null;
-    // Keep resident PCM bounded while retaining the whole song on longer files.
     const sampleRate = MIDI_WAVE_RATES.find(rate => Math.ceil(song.lengthMs * rate / 1000) * FRAME_BYTES <= MAX_PCM_BYTES);
     if (!sampleRate) return null;
     const frames = Math.ceil(song.lengthMs * sampleRate / 1000);
