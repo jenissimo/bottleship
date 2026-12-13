@@ -25,6 +25,53 @@ function mockedEngine(initialState = "suspended") {
     return { engine, context, calls, paused: () => (engine as unknown as { userPaused: boolean }).userPaused };
 }
 
+test("an interrupted WebKit audio context can resume without clearing manual pause", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    await engine.resumeIfNotPaused();
+    assert.equal(context.state, "running");
+    assert.equal(calls.resume, 1);
+    await engine.pause();
+    context.state = "interrupted";
+    await engine.resumeIfNotPaused();
+    assert.equal(calls.resume, 1);
+    await engine.resume();
+    assert.equal(calls.resume, 2);
+    assert.equal(context.state, "running");
+});
+
+test("returning to a visible page recovers an interrupted clock without starting new audio", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    const doc = Object.assign(new EventTarget(), { hidden: true });
+    const page = new EventTarget();
+    const descriptors = ["window", "document"].map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+    try {
+        Object.defineProperty(globalThis, "window", { value: page, configurable: true });
+        Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+        engine.armAutoResume();
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 0);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+        assert.equal(context.state, "running");
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        await engine.pause();
+        context.state = "interrupted";
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        Object.assign(engine, { context: null, userPaused: false });
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+    } finally {
+        ["window", "document"].forEach((key, index) => {
+            const saved = descriptors[index];
+            if (saved) Object.defineProperty(globalThis, key, saved);
+            else Reflect.deleteProperty(globalThis, key);
+        });
+    }
+});
+
 test("a gesture retries resume while a pre-gesture request is pending", async () => {
     const engine = new AudioEngine();
     let finishFirst!: () => void;
@@ -114,6 +161,69 @@ test("late browser resume completion cannot undo a later pause", async () => {
     assert.equal(calls.suspend, 1);
     assert.equal(calls.ready, 0);
 });
+
+for (const stage of ["resume", "play", "abort"] as const) {
+    test(`stream startup preserves a manual pause during ${stage} until explicit resume`, async () => {
+        const { engine, context, calls, paused } = mockedEngine("interrupted");
+        const entered = deferred(), release = deferred();
+        const statuses: string[] = [];
+        engine.onStatusChange = (_, status) => statuses.push(status);
+        const node = { gain: { value: 0 }, pan: { value: 0 }, connect() { return this; }, disconnect() {} };
+        Object.assign(context, {
+            createMediaElementSource: () => node, createGain: () => node, createStereoPanner: () => node,
+            async resume() {
+                if (++calls.resume === 1 && stage === "resume") {
+                    entered.resolve();
+                    await release.promise;
+                }
+                context.state = "running";
+            },
+        });
+        let plays = 0;
+        const element = Object.assign(new EventTarget(), {
+            paused: true,
+            pause() { this.paused = true; },
+            async play() {
+                if (++plays === 1 && stage !== "resume") {
+                    // A browser may mark the element active before play() settles.
+                    if (stage === "abort") this.paused = false;
+                    entered.resolve();
+                    await release.promise;
+                    if (stage === "abort" && this.paused) throw new DOMException("Paused", "AbortError");
+                }
+                this.paused = false;
+            },
+        });
+        const saved = Object.getOwnPropertyDescriptor(globalThis, "Audio");
+        Object.defineProperty(globalThis, "Audio", { value: function () { return element; }, configurable: true });
+        try {
+            const start = engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true });
+            await entered.promise;
+            await engine.pause();
+            release.resolve();
+            await start;
+            await engine.resumeIfNotPaused();
+            assert.equal(paused(), true);
+            assert.equal(context.state, "suspended");
+            assert.equal(element.paused, true);
+            assert.equal(plays, stage === "resume" ? 0 : 1);
+            assert.deepEqual(statuses, []);
+            await engine.resume();
+            assert.equal(context.state, "running");
+            assert.equal(element.paused, false);
+            assert.equal(plays, stage === "resume" ? 1 : 2);
+            assert.deepEqual(statuses, ["started"]);
+            await engine.pause();
+            await engine.resume();
+            assert.deepEqual(statuses, ["started"]);
+        } finally {
+            release.resolve();
+            engine.stop(42);
+            if (saved) Object.defineProperty(globalThis, "Audio", saved);
+            else Reflect.deleteProperty(globalThis, "Audio");
+        }
+    });
+}
 
 test("pending buffer registration completes without clearing a later pause", async () => {
     const { engine, context, calls, paused } = mockedEngine("running");
