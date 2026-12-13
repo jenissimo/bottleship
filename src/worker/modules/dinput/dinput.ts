@@ -541,6 +541,14 @@ export class DirectInputDeviceObject extends BaseComObject {
     public acquired = false;
     /** Set when the pad was unplugged while acquired; cleared by Acquire. */
     public inputLost = false;
+
+    // A client may only call Acquire after Poll fails. Reporting success before
+    // acquisition leaves it reading an uninitialised state (zero POV means up).
+    poll(): number {
+        if (this.inputLost) return DIERR_INPUTLOST;
+        return this.acquired ? DI_OK : DIERR_NOTACQUIRED;
+    }
+
     public exclusive = false;  // DISCL_EXCLUSIVE requested via SetCooperativeLevel
     public lastMouseX = 0;
     public lastMouseY = 0;
@@ -1857,12 +1865,8 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice2A_Escape"] = () => DIERR_UNSUPPORTED;
         this.exports["IDirectInputDevice2A_SendDeviceData"] = () => DIERR_UNSUPPORTED;
 
-        // IDirectInputDevice2A_Poll - specifically log this as it's a hot path
-        this.exports["IDirectInputDevice2A_Poll"] = (ctx, mem, args) => {
-            const device = this.getDevice(args[0]);
-            if (device?.inputLost) return DIERR_INPUTLOST;
-            return DI_OK;
-        };
+        this.exports["IDirectInputDevice2A_Poll"] = (_ctx, _mem, args) =>
+            this.getDevice(args[0])?.poll() ?? DIERR_INVALIDPARAM;
 
         // IDirectInput8A (returned by DirectInput8Create). Its first 8 vtable slots are
         // identical to IDirectInputA — reuse those handlers — then add the three DX8-only
