@@ -13,9 +13,7 @@ export function extract_7z(bytes: Uint8Array): Array<any>;
 /**
  * Inflate a raw DEFLATE stream (no zlib/gzip header).
  *
- * `expected_size`, when provided, pre-sizes the output buffer for speed and is
- * used as the bound for the fixed-output path. When omitted, output grows
- * dynamically.
+ * Output grows up to `expected_size` when provided, with an absolute upper bound.
  */
 export function inflate_raw(bytes: Uint8Array, expected_size?: number | null): Uint8Array;
 
