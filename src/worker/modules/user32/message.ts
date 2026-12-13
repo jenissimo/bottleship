@@ -291,6 +291,16 @@ export function invokeWindowMessageSync(
     );
 }
 
+const HTCLIENT = 1;
+const HTTRANSPARENT = -1;
+
+function ntMouseMessageFor(message: number): number {
+    if ((message >= 0x0200 && message <= 0x0209) || (message >= 0x020B && message <= 0x020D)) {
+        return message - 0x0200 + 0x00A0;
+    }
+    return 0;
+}
+
 function hardwareMouseWndProc(msg: Message): number {
     return msg.hardwareMouse ? guestWndProcOf(msg.hwnd) : 0;
 }
@@ -883,8 +893,19 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         const point = ((msg.ptY & 0xFFFF) << 16) | (msg.ptX & 0xFFFF);
         return invokeGuestWndProcSync(
             ctx, mem, wndProc, msg.hwnd, WM_NCHITTEST, 0, point >>> 0, stackCleanup, label,
-            () => {
-                const cursor = msg.sentSetCursor;
+            (hitResult) => {
+                const hit = hitResult | 0;
+                let cursor = msg.sentSetCursor;
+                if (hit !== HTCLIENT && hit !== HTTRANSPARENT) {
+                    const nonClient = ntMouseMessageFor(msg.message);
+                    if (nonClient) {
+                        const liveMem = system.process?.getCurrentMemory() ?? mem;
+                        writeMsgToMemory(liveMem, lpMsg, {
+                            ...msg, message: nonClient, wParam: hit >>> 0, lParam: point >>> 0,
+                        });
+                    }
+                    if (cursor) cursor = { wParam: cursor.wParam, lParam: ((cursor.lParam & 0xFFFF0000) | (hit & 0xFFFF)) >>> 0 };
+                }
                 const currentProc = cursor ? guestWndProcOf(msg.hwnd) : 0;
                 if (cursor && currentProc) {
                     const frameId = callbackManager.getActiveSuspendedFrameId();
