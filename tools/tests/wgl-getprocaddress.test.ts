@@ -86,6 +86,12 @@ function makeHarness(stubs: Record<string, number>, unimplemented: readonly stri
 }
 
 describe("wglGetProcAddress", () => {
+    test("uses the core implementation for EXT indexed range draws", () => {
+        const h = makeHarness({ "opengl32:gldrawrangeelements": 0x21000070 });
+        h.makeCurrent();
+        expect(h.gpa("glDrawRangeElementsEXT")).toBe(0x21000070);
+    });
+
     test("returns NULL when there is no current context", () => {
         const h = makeHarness({ "opengl32:gllockarraysext": 0x21000010 });
         expect(h.gpa("glLockArraysEXT")).toBe(0);

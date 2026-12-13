@@ -126,6 +126,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 str = [
                     "GL_ARB_multitexture",
                     "GL_EXT_compiled_vertex_array",
+                    "GL_EXT_draw_range_elements",
                     "GL_ARB_texture_env_add",
                     "GL_EXT_texture_env_add",
                     "GL_ARB_texture_env_combine",
