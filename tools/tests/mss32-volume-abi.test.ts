@@ -151,4 +151,26 @@ describe("MSS32 volume ABI", () => {
         expect(view.getUint32(SAMPLE + 0x4c, true)).toBe(0xffffffff);
     });
 
+    test("application slot indices outside the eight guest slots touch neither the mirror nor memory", () => {
+        const memory = new Uint8Array(0x2000);
+        Mem.bind(() => memory);
+        const ctx = context(memory);
+        const sample = { id: 1, handle: SAMPLE, volume: 127, pan: 64 } as { userData?: number[] };
+        ctx.samples.set(SAMPLE, sample as never);
+        const api = createSampleExports(ctx);
+        const call = (name: string, args: number[]) => api[name]!({} as never, memory, args);
+        const view = new DataView(memory.buffer);
+        view.setUint32(SAMPLE + 0x9c, 0x5a5a5a5a, true);
+        call("_AIL_set_sample_user_data@12", [SAMPLE, 7, 0x77]);
+        expect(view.getUint32(SAMPLE + 0x98, true)).toBe(0x77);
+        for (const index of [8, 9, 100, -1]) {
+            call("_AIL_set_sample_user_data@12", [SAMPLE, index, 0xdead]);
+            expect(call("_AIL_sample_user_data@8", [SAMPLE, index])).toBe(0);
+        }
+        expect(view.getUint32(SAMPLE + 0x9c, true)).toBe(0x5a5a5a5a);
+        expect(view.getUint32(SAMPLE + 0x78, true)).toBe(0);
+        expect(Object.keys(sample.userData!)).toEqual(["7"]);
+        expect(call("_AIL_sample_user_data@8", [SAMPLE, 7])).toBe(0x77);
+    });
+
 });

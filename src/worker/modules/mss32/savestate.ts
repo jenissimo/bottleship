@@ -53,7 +53,7 @@ export const MSS_SAMPLE_FIELDS = {
 } as const satisfies Record<keyof MSSSample, FieldPolicy>;
 
 export const MSS_STREAM_FIELDS = {
-    id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', filename: 'save', fileFormat: 'save', sampleRate: 'save',
+    id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', filename: 'save', embedded: 'save', fileFormat: 'save', sampleRate: 'save',
     channels: 'save', bitsPerSample: 'save', formatTag: 'save', blockAlign: 'save', streamMemory: 'save', volume: 'save', pan: 'save',
     playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', streamDummyBuffer: 'save', isPlaying: 'save',
     isPaused: 'save', position: 'save', pendingStart: 'save', startTime: 'derive', lastAudioPositionTime: 'transient',
@@ -325,9 +325,21 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSSt
         const fs = System.getInstance().fileSystem;
         const handle = await openStreamFile(s);
         const size = fs.getFileSize(handle.path);
-        fs.setPosition(handle, 0, 0);
-        const data = fs.readSync(handle, size, "park-preferred") ?? await fs.read(handle, size);
+        const span = st.fields.embedded;
+        if (span && !(Number.isSafeInteger(span.at) && Number.isSafeInteger(span.length) && span.at >= 0 && span.length >= 12 && span.at + span.length <= size)) {
+            throw new Error(`mss32: stream file "${s.filename}" is ${size} bytes, the embedded audio at ${span.at}+${span.length} no longer fits`);
+        }
+        const from = span ? span.at : 0;
+        const length = span ? span.length : size;
+        fs.setPosition(handle, from, 0);
+        const data = fs.readSync(handle, length, "park-preferred") ?? await fs.read(handle, length);
         if (!data || data.length === 0) throw new Error(`mss32: stream file "${s.filename}" cannot be read again`);
+        if (span) {
+            const head = new DataView(data.buffer, data.byteOffset, data.byteLength);
+            if (data.length !== span.length || head.getUint32(0, true) !== 0x46464952 || head.getUint32(8, true) !== 0x45564157) {
+                throw new Error(`mss32: stream file "${s.filename}" no longer holds the embedded WAVE at ${span.at}`);
+            }
+        }
         s.fileData = data;
         s.pendingStart = false;
         if (!decodeStreamFile(ctx, s)) throw new Error(`mss32: stream file "${s.filename}" no longer decodes`);
@@ -446,7 +458,8 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 3, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        id: 'mss32', version: 4, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        migrations: { 3: { schemaHash: '1ed07c699b5ae2a7', migrate: state => state } },
         capture: () => {
             try {
                 return captureMssSavestate(ctx) as unknown as SaveValue;

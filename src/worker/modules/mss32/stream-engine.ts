@@ -549,6 +549,7 @@ export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: 
                 if (ctx.streams.get(stream.handle) !== stream || image.length < bytes) return false;
                 stream.fileData = image;
                 stream.filename = file.path;
+                stream.embedded = { at: origin, length: bytes };
                 return decodeStreamFile(ctx, stream);
             };
             if (head.length >= bytes) return decode(head.subarray(0, bytes));
