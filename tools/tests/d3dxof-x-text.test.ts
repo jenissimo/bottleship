@@ -22,3 +22,12 @@ test('rejects unknown templates, malformed counts and truncated data', () => {
     for (const s of ['Unknown { }', 'Mesh { 2; 1;2;; }', 'Mesh { -1; }', 'Mesh { 999999999; }'])
         expect(() => readXText(input(s),templates)).toThrow();
 });
+
+test('keeps instance GUIDs separate from template GUIDs and resolves GUID references', () => {
+    const [mesh] = readXText(input('Mesh box { <3D82AB43-62DA-11CF-AB39-0020AF71E433> 0; { <00000001-0002-0003-0405-060708090a0b> } { original <00000001-0002-0003-0405-060708090a0b> } }'),templates);
+    expect(Array.from(mesh.id!)).toEqual([0x43,0xab,0x82,0x3d,0xda,0x62,0xcf,0x11,0xab,0x39,0x00,0x20,0xaf,0x71,0xe4,0x33]);
+    expect(Array.from(templates.get('mesh')!.guid)).toEqual(new Array(16).fill(0));
+    expect(mesh.children[0]).toEqual({reference:'',id:Uint8Array.from([1,0,0,0,2,0,3,0,4,5,6,7,8,9,10,11])});
+    expect(mesh.children[1]).toMatchObject({reference:'original'});
+    expect(() => readXText(input('Mesh box { <bad> 0; }'),templates)).toThrow();
+});

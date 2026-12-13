@@ -98,3 +98,75 @@ test('copies shared guest path bytes and maps failed asynchronous reads to an HR
         expect(new DataView(memory.buffer).getUint32(0x40,true)).toBe(0);
     } finally {system.fileSystem=originalFs;globalThis.TextDecoder=OriginalDecoder;}
 });
+
+function lookupFixture() {
+    const memory=new Uint8Array(65536), view=new DataView(memory.buffer);
+    let next=0x4000, object=0x100;
+    const process={getCurrentMemory:()=>memory,addressSpace:{validateRange:(p:number,n:number)=>p>0&&p+n<=memory.length},
+        memory:{alloc:(n:number)=>{const p=next;next+=(n+3)&~3;return p;},free:()=>{}}};
+    const x:any=new D3dxof(); x.initialize(process as any);
+    x.install=()=>true;
+    x.make=(s:any)=>{const p=object;object+=4;x.objects.set(p,s);return p;};
+    x.free=(p:number)=>x.objects.delete(p);
+    x.exports.DirectXFileCreate({},memory,[0x40]);
+    const file=view.getUint32(0x40,true);
+    const word=(v:number)=>[v&255,v>>8&255], dword=(v:number)=>[v&255,v>>8&255,v>>16&255,v>>24&255];
+    const name=(s:string)=>[...word(1),...dword(s.length),...new TextEncoder().encode(s)];
+    const raw=Uint8Array.from([...new TextEncoder().encode('xof 0302bin 0032'),...word(31),...name('Thing'),...word(10),...word(5),...new Uint8Array(16),
+        ...word(41),...name('value'),...word(20),...word(49),...name('path'),...word(20),...word(11)]);
+    memory.set(raw,0x500);
+    expect(x.call('file','RegisterTemplates',[file,0x500,raw.length])).toBe(0);
+    const head=new TextEncoder().encode('xof 0302txt 0032\nThing target { <11111111-2222-3333-4444-555555555555> 42; "caf');
+    const tail=new TextEncoder().encode('"; } Thing other { <aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee> 7; "x"; }');
+    const text=Uint8Array.from([...head,0xe9,...tail]);
+    memory.set(text,0x800);view.setUint32(0x80,0x800,true);view.setUint32(0x84,text.length,true);
+    return {x,memory,view,file,text};
+}
+
+test('enumerator lookups by name and id return the object without advancing enumeration', async () => {
+    const {x,memory,view,file}=lookupFixture();
+    expect(await x.call('file','CreateEnumObject',[file,0x80,2,0x44])).toBe(0);
+    const en=view.getUint32(0x44,true);
+    memory.set(new TextEncoder().encode('other\0'),0x900);
+    expect(x.call('enum','GetDataObjectByName',[en,0x900,0x48])).toBe(0);
+    const byName=view.getUint32(0x48,true);
+    expect(x.call('data','GetData',[byName,0,0x54,0x58])).toBe(0);
+    expect(view.getUint32(view.getUint32(0x58,true),true)).toBe(7);
+    memory.set([0x11,0x11,0x11,0x11,0x22,0x22,0x33,0x33,0x44,0x44,0x55,0x55,0x55,0x55,0x55,0x55],0x940);
+    expect(x.call('enum','GetDataObjectById',[en,0x940,0x4c])).toBe(0);
+    const byId=view.getUint32(0x4c,true);
+    expect(x.call('data','GetData',[byId,0,0x54,0x58])).toBe(0);
+    expect(view.getUint32(view.getUint32(0x58,true),true)).toBe(42);
+    expect(x.call('data','GetId',[byId,0x960])).toBe(0);
+    expect(Array.from(memory.slice(0x960,0x970))).toEqual(Array.from(memory.slice(0x940,0x950)));
+    expect(x.call('enum','GetNextDataObject',[en,0x50])).toBe(0);
+    expect(x.call('data','GetData',[view.getUint32(0x50,true),0,0x54,0x58])).toBe(0);
+    expect(view.getUint32(view.getUint32(0x58,true),true)).toBe(42);
+});
+
+test('enumerator lookups report missing names and ids and clear the output', async () => {
+    const {x,memory,view,file}=lookupFixture();
+    expect(await x.call('file','CreateEnumObject',[file,0x80,2,0x44])).toBe(0);
+    const en=view.getUint32(0x44,true);
+    memory.set(new TextEncoder().encode('missing\0'),0x900);
+    view.setUint32(0x48,0xdead,true);
+    expect(x.call('enum','GetDataObjectByName',[en,0x900,0x48])).toBe(0x88760357);
+    expect(view.getUint32(0x48,true)).toBe(0);
+    memory.fill(0x77,0x940,0x950);
+    view.setUint32(0x4c,0xdead,true);
+    expect(x.call('enum','GetDataObjectById',[en,0x940,0x4c])).toBe(0x88760357);
+    expect(view.getUint32(0x4c,true)).toBe(0);
+    expect(x.call('enum','GetDataObjectByName',[en,0,0x48])).toBe(0x88760353);
+    expect(x.call('enum','GetNextDataObject',[en,0x50])).toBe(0);
+});
+
+test('GetData returns LPSTR members as the original ANSI bytes with a NUL terminator', async () => {
+    const {x,memory,view,file}=lookupFixture();
+    expect(await x.call('file','CreateEnumObject',[file,0x80,2,0x44])).toBe(0);
+    const en=view.getUint32(0x44,true);
+    expect(x.call('enum','GetNextDataObject',[en,0x48])).toBe(0);
+    const first=view.getUint32(0x48,true);
+    expect(x.call('data','GetData',[first,0,0x54,0x58])).toBe(0);
+    const data=view.getUint32(0x58,true), pointer=view.getUint32(data+4,true);
+    expect(Array.from(memory.slice(pointer,pointer+6))).toEqual([0x63,0x61,0x66,0xe9,0,0]);
+});

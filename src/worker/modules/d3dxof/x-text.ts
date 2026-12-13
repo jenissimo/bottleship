@@ -5,12 +5,26 @@ export interface XDataObject {
     type: string;
     name: string | null;
     data: Uint8Array;
-    strings: { offset: number; value: string }[];
+    id: Uint8Array | null;
+    strings: { offset: number; value: string; bytes?: Uint8Array }[];
     members: { name: string; offset: number; size: number }[];
-    children: (XDataObject | { reference: string })[];
+    children: (XDataObject | { reference: string; id?: Uint8Array })[];
 }
 
-type Token = { kind: 'word' | 'number' | 'string' | 'punct'; value: string };
+export function xGuidKey(id: Uint8Array): string {
+    return Array.from(id, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function guidBytes(text: string): Uint8Array {
+    const hex = text.replace(/-/g, '');
+    const raw = Uint8Array.from(hex.match(/../g)!, h => parseInt(h, 16));
+    const out = new Uint8Array(16);
+    out.set([raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6]], 0);
+    out.set(raw.subarray(8), 8);
+    return out;
+}
+
+type Token = { kind: 'word' | 'number' | 'string' | 'punct' | 'guid'; value: string; bytes?: Uint8Array };
 
 export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>): XDataObject[] {
     const source = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes));
@@ -24,11 +38,16 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         if (skip) { at += skip[0].length; continue; }
         const c = source[at];
         if ('{}[],;'.includes(c)) { tokens.push({kind:'punct',value:c}); at++; continue; }
+        if (c === '<') {
+            const guid = /^<([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})>/.exec(tail);
+            if (!guid) throw new XBinaryFormatError(`invalid GUID at ${at}`);
+            tokens.push({kind:'guid',value:guid[1]}); at += guid[0].length; continue;
+        }
         if (c === '"') {
             let end = at + 1;
             while (end < source.length && source[end] !== '"') end++;
             if (end === source.length) throw new XBinaryFormatError('unterminated string');
-            tokens.push({kind:'string',value:source.slice(at+1,end)}); at = end+1; continue;
+            tokens.push({kind:'string',value:source.slice(at+1,end),bytes:Uint8Array.from(bytes.subarray(at+1,end))}); at = end+1; continue;
         }
         const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(tail);
         if (number) { tokens.push({kind:'number',value:number[0]}); at += number[0].length; continue; }
@@ -49,8 +68,10 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         if (!schema) return fail();
         const name = tokens[pos]?.kind === 'word' ? word() : null;
         take('{');
+        let id: Uint8Array | null = null;
+        if (tokens[pos]?.kind === 'guid') id = guidBytes(tokens[pos++].value);
         const values: number[] = [];
-        const strings: {offset:number;value:string}[] = [];
+        const strings: {offset:number;value:string;bytes?:Uint8Array}[] = [];
         const memberRanges: XDataObject['members'] = [];
         const write = (value: number, size: number, float = false) => {
             const b = new Uint8Array(size); const v = new DataView(b.buffer);
@@ -75,7 +96,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
                     const type = member.type.toUpperCase();
                     if (type === 'LPSTR' || type === 'CSTRING') {
                         const t=tokens[pos++]; if (!t || t.kind !== 'string') fail();
-                        strings.push({offset:values.length,value:t.value}); write(0,4);
+                        strings.push({offset:values.length,value:t.value,bytes:t.bytes}); write(0,4);
                     } else if (['WORD','DWORD','SWORD','SDWORD','CHAR','UCHAR','FLOAT','DOUBLE'].includes(type)) {
                         const t=tokens[pos++]; if (!t || t.kind !== 'number') fail();
                         const value=Number(t.value); if (!Number.isFinite(value)) fail();
@@ -98,12 +119,17 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         while (tokens[pos]?.value !== '}') {
             if (pos >= tokens.length) fail();
             if (tokens[pos].value === '{') {
-                pos++; const reference=word(); take('}'); children.push({reference});
+                pos++;
+                const reference = tokens[pos]?.kind === 'word' ? word() : '';
+                const refId = tokens[pos]?.kind === 'guid' ? guidBytes(tokens[pos++].value) : undefined;
+                if (!reference && !refId) fail();
+                take('}');
+                children.push(refId ? {reference, id: refId} : {reference});
             } else children.push(object(depth+1));
             separators();
         }
         take('}');
-        return {type,name,data:Uint8Array.from(values),strings,members:memberRanges,children};
+        return {type,name,id,data:Uint8Array.from(values),strings,members:memberRanges,children};
     };
     while (pos < tokens.length) { separators(); if (pos < tokens.length) objects.push(object(0)); }
     return objects;

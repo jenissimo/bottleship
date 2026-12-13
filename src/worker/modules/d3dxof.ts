@@ -7,18 +7,18 @@ import { readGuidFromMem } from '../core/com/typelib/typelib-types';
 import { System } from '../core/system';
 import { readXBinary } from './d3dxof/x-binary';
 import { readXTemplates, type XTemplate } from './d3dxof/x-templates';
-import { readXText, type XDataObject } from './d3dxof/x-text';
+import { readXText, xGuidKey, type XDataObject } from './d3dxof/x-text';
 import { savestateParticipants, savestatesEnabled } from '../savestate/participant';
 import type { SaveValue } from '../savestate/value-codec';
 
 const BADVALUE=0x88760353, BADALLOC=0x88760356, FILENOTFOUND=0x88760359;
-const PARSEERROR=0x88760362, BADREFERENCE=0x88760365, NOMORE=0x88760367;
+const NOTFOUND=0x88760357, PARSEERROR=0x88760362, BADREFERENCE=0x88760365, NOMORE=0x88760367;
 const E_POINTER=0x80004003, E_NOINTERFACE=0x80004002;
 const UNKNOWN='00000000-0000-0000-c000-000000000046';
 const iid = (n:number) => `3d82ab${n.toString(16)}-62da-11cf-ab39-0020af71e433`;
 type Kind='file'|'enum'|'data'|'reference';
 type RecordState = { kind:Kind; refs:number; cursor:number; blocks:number[]; templates?:Map<string,XTemplate>;
-    objects?:XDataObject[]; node?:XDataObject; names?:Map<string,XDataObject>; dataPtr?:number; guidPtr?:number };
+    objects?:XDataObject[]; node?:XDataObject; names?:Map<string,XDataObject>; ids?:Map<string,XDataObject>; dataPtr?:number; guidPtr?:number };
 
 export class D3dxof implements IModule {
     name='d3dxof'; exports:Record<string,ThunkImplementation>={};
@@ -64,6 +64,7 @@ export class D3dxof implements IModule {
                 ...state,
                 ...(state.templates ? {templates:[...state.templates]} : {}),
                 ...(state.names ? {names:[...state.names]} : {}),
+                ...(state.ids ? {ids:[...state.ids]} : {}),
             }] as const),
         };
     }
@@ -73,11 +74,12 @@ export class D3dxof implements IModule {
         if(existing.size && existing.size!==4)throw new Error('d3dxof: incomplete COM vtables');
         if(existing.size && !this.install(existing))throw new Error('d3dxof: could not restore COM vtables');
         for(const [address,state] of snapshot.objects) {
-            const {templates,names,...plain}=state;
+            const {templates,names,ids,...plain}=state;
             this.objects.set(address,{
                 ...plain,
                 ...(templates ? {templates:new Map(templates)} : {}),
                 ...(names ? {names:new Map(names)} : {}),
+                ...(ids ? {ids:new Map(ids)} : {}),
             });
         }
     }
@@ -121,25 +123,41 @@ export class D3dxof implements IModule {
         if(kind==='enum'&&method==='GetNextDataObject'){
             const out=a(1);if(!this.valid(out,4,true))return E_POINTER;this.put(out,0);
             const node=state.objects?.[state.cursor];if(!node)return NOMORE;
-            const child=this.make({kind:'data',refs:1,cursor:0,blocks:[],node,names:state.names,templates:state.templates});
+            const child=this.make({kind:'data',refs:1,cursor:0,blocks:[],node,names:state.names,ids:state.ids,templates:state.templates});
             if(!child)return BADALLOC;state.cursor++;this.put(out,child);return 0;
+        }
+        if(kind==='enum'&&(method==='GetDataObjectByName'||method==='GetDataObjectById')){
+            const out=a(2);if(!this.valid(out,4,true))return E_POINTER;this.put(out,0);
+            let node:XDataObject|undefined;
+            if(method==='GetDataObjectByName'){
+                const name=this.readAnsi(a(1));if(name===null)return BADVALUE;
+                node=state.names?.get(name);
+            } else {
+                const at=a(1);if(!this.valid(at,16))return BADVALUE;
+                node=state.ids?.get(xGuidKey(this.process.getCurrentMemory().slice(at,at+16)));
+            }
+            if(!node)return NOTFOUND;
+            const child=this.make({kind:'data',refs:1,cursor:0,blocks:[],node,names:state.names,ids:state.ids,templates:state.templates});
+            if(!child)return BADALLOC;this.put(out,child);return 0;
         }
         if(kind==='data'&&method==='GetNextObject'){
             const out=a(1);if(!this.valid(out,4,true))return BADVALUE;this.put(out,0);
             const node=state.node!.children[state.cursor];if(!node)return NOMORE;
             const child='reference' in node
-                ? this.make({kind:'reference',refs:1,cursor:0,blocks:[],node:state.names?.get(node.reference),names:state.names,templates:state.templates})
-                : this.make({kind:'data',refs:1,cursor:0,blocks:[],node,names:state.names,templates:state.templates});
+                ? this.make({kind:'reference',refs:1,cursor:0,blocks:[],node:(node.reference?state.names?.get(node.reference):undefined)??(node.id?state.ids?.get(xGuidKey(node.id)):undefined),names:state.names,ids:state.ids,templates:state.templates})
+                : this.make({kind:'data',refs:1,cursor:0,blocks:[],node,names:state.names,ids:state.ids,templates:state.templates});
             if(!child)return BADALLOC;state.cursor++;this.put(out,child);return 0;
         }
         if(kind==='reference'&&method==='Resolve'){
             const out=a(1);if(!this.valid(out,4,true))return BADVALUE;this.put(out,0);if(!state.node)return BADREFERENCE;
-            const child=this.make({kind:'data',refs:1,cursor:0,blocks:[],node:state.node,names:state.names,templates:state.templates});
+            const child=this.make({kind:'data',refs:1,cursor:0,blocks:[],node:state.node,names:state.names,ids:state.ids,templates:state.templates});
             if(!child)return BADALLOC;this.put(out,child);return 0;
         }
         if((kind==='data'||kind==='reference')&&method==='GetId'){
             const out=a(1);if(!this.valid(out,16,true))return BADVALUE;
-            this.process.getCurrentMemory().fill(0,out,out+16);return 0;
+            const id=state.node?.id;
+            if(id)this.process.getCurrentMemory().set(id,out);else this.process.getCurrentMemory().fill(0,out,out+16);
+            return 0;
         }
         if(kind==='data'&&method==='GetType'){
             const out=a(1);if(!this.valid(out,4,true))return BADVALUE;
@@ -174,13 +192,20 @@ export class D3dxof implements IModule {
             let ptr=state.dataPtr;
             if(!ptr){ptr=this.alloc(node.data.length);if(!ptr)return BADALLOC;state.blocks.push(ptr);
                 this.process.getCurrentMemory().set(node.data,ptr);
-                for(const s of node.strings){const bytes=new TextEncoder().encode(s.value+'\0'), str=this.alloc(bytes.length);if(!str)return BADALLOC;
+                for(const s of node.strings){const bytes=s.bytes?Uint8Array.from([...s.bytes,0]):new TextEncoder().encode(s.value+'\0'), str=this.alloc(bytes.length);if(!str)return BADALLOC;
                     state.blocks.push(str);this.process.getCurrentMemory().set(bytes,str);this.put(ptr+s.offset,str);}
                 state.dataPtr=ptr;
             }
             this.put(sizep,range.size);this.put(out,ptr+range.offset);return 0;
         }
         return BADVALUE;
+    }
+    private readAnsi(source:number):string|null{
+        if(!source)return null;
+        const mem=this.process.getCurrentMemory();let end=source;
+        while(end<mem.length&&mem[end]&&end-source<32768)end++;
+        if(end===mem.length||end-source===32768||!this.valid(source,end-source+1))return null;
+        return new TextDecoder('windows-1252').decode(Uint8Array.from(mem.subarray(source,end)));
     }
     private async createEnum(state:RecordState,source:number,option:number,out:number):Promise<number>{
         if(!this.valid(out,4,true))return BADVALUE;this.put(out,0);
@@ -199,9 +224,10 @@ export class D3dxof implements IModule {
         if(!bytes)return FILENOTFOUND;
         try {
             const templates=new Map(state.templates), objects=readXText(bytes,templates), names=new Map<string,XDataObject>();
-            const collect=(items:XDataObject[])=>{for(const node of items){if(node.name)names.set(node.name,node);
+            const ids=new Map<string,XDataObject>();
+            const collect=(items:XDataObject[])=>{for(const node of items){if(node.name)names.set(node.name,node);if(node.id)ids.set(xGuidKey(node.id),node);
                 collect(node.children.filter((c):c is XDataObject=>!('reference' in c)));}};collect(objects);
-            const p=this.make({kind:'enum',refs:1,cursor:0,blocks:[],objects,names,templates});if(!p)return BADALLOC;this.put(out,p);return 0;
+            const p=this.make({kind:'enum',refs:1,cursor:0,blocks:[],objects,names,ids,templates});if(!p)return BADALLOC;this.put(out,p);return 0;
         }catch{return PARSEERROR;}
     }
 }
