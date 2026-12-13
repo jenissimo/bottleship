@@ -80,6 +80,7 @@ type EncodedSource = {
   element: HTMLAudioElement;
   /** A paused first play still owes the guest its single audio_started event. */
   startPending: boolean;
+  playAttempt?: { cancelledByPause: boolean };
   url: string;
   sourceNode: MediaElementAudioSourceNode;
   gainNode: GainNode;
@@ -639,6 +640,8 @@ export class AudioEngine {
       for (const [id, source] of this.encodedSources.entries()) {
         if (!source.element.paused) {
           this.pausedEncodedSources.add(id);
+          // The media task rejecting play() may run after the next explicit resume.
+          if (source.playAttempt) source.playAttempt.cancelledByPause = true;
           source.element.pause();
           pausedCount++;
         }
@@ -920,12 +923,15 @@ export class AudioEngine {
   private async playStreamElement(id: number, source: EncodedSource): Promise<void> {
     // Both context.resume() and play() can settle after a pause or a source swap.
     if (!this.userPaused && this.encodedSources.get(id) === source) {
+      const attempt = { cancelledByPause: false };
+      source.playAttempt = attempt;
       try {
         await source.element.play();
+        if (source.playAttempt !== attempt) return;
       } catch (err) {
-        if (this.encodedSources.get(id) !== source) return;
-        // Pausing an element with a pending play() can reject it with AbortError.
+        if (this.encodedSources.get(id) !== source || source.playAttempt !== attempt) return;
         const aborted = err instanceof DOMException && err.name === "AbortError";
+        if (aborted && attempt.cancelledByPause) return;
         if (!aborted || !this.userPaused) {
           const error = err instanceof Error ? err.message : String(err);
           if (source.startPending) return this.failEncodedSource(id, error);
@@ -933,6 +939,8 @@ export class AudioEngine {
           console.error("BottleShip: Failed to resume encoded source", { id, error });
           return;
         }
+      } finally {
+        if (source.playAttempt === attempt) source.playAttempt = undefined;
       }
     }
 
