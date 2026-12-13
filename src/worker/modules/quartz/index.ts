@@ -254,6 +254,7 @@ export class Quartz implements IModule {
 
             // Read file from VFS
             const fileBytes = await this.readVfsFile(vfsPath);
+            if (!fg.stillRendering(version)) return E_FAIL;
             if (!fileBytes) {
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: could not read "${vfsPath}" — skipping video`);
                 fg.markCompleted();
@@ -262,7 +263,7 @@ export class Quartz implements IModule {
 
             const midi = parseSmfSong(fileBytes);
             if (midi) {
-                const wave = await renderMidiWave(midi);
+                const wave = await renderMidiWave(midi, { cancelled: () => !fg.stillRendering(version) });
                 if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
                 fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000);
                 fg.midiSource = fileBytes;
@@ -283,6 +284,10 @@ export class Quartz implements IModule {
             try {
                 await videoEngine.ensureLoaded();
                 const handle = await videoEngine.open(fileBytes);
+                if (!fg.stillRendering(version)) {
+                    videoEngine.close(handle);
+                    return E_FAIL;
+                }
                 const info = videoEngine.getInfo(handle);
                 if (!info) {
                     videoEngine.close(handle);

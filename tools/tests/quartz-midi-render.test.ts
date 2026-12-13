@@ -1,0 +1,121 @@
+import { describe, expect, test } from "bun:test";
+import "../../src/worker/core/system";
+import { F_INSTRUMENT_DRUMS, type DlsCollection, type DlsInstrument } from "../../packages/formats/src/dmusic/dls";
+import type { SmfSong } from "../../src/worker/core/audio/smf-events";
+import { FilterGraphObject } from "../../src/worker/modules/quartz/com-objects";
+import { renderMidiWave } from "../../src/worker/modules/quartz/midi-wave";
+import { Quartz } from "../../src/worker/modules/quartz";
+
+function sine(): Uint8Array {
+    const pcm = new Int16Array(2000);
+    for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(Math.sin((2 * Math.PI * i) / 50) * 20000);
+    return new Uint8Array(pcm.buffer);
+}
+
+function instrument(program: number, bank: number, name: string): DlsInstrument {
+    return {
+        bank, program, name, articulation: [],
+        regions: [{ keyLow: 0, keyHigh: 127, velocityLow: 0, velocityHigh: 127, options: 0, keyGroup: 0, sample: null, waveIndex: 0, articulation: [] }],
+    };
+}
+
+function gmBank(): DlsCollection {
+    return {
+        identity: { objectId: "", name: "GM", versionMS: 0, versionLS: 0, hasVersion: false },
+        instruments: [instrument(0, 0, "Piano"), instrument(0, F_INSTRUMENT_DRUMS, "Kit")],
+        waves: [{ formatTag: 1, channels: 1, sampleRate: 22050, bitsPerSample: 16, data: sine(),
+            sample: { unityNote: 60, fineTune: 0, attenuation: 0, options: 0, loop: { type: 0, start: 0, length: 2000 } } }],
+    };
+}
+
+function sparseSong(lengthMs: number): SmfSong {
+    return { events: [{ ms: 0, message: 0x90 | (60 << 8) | (100 << 16), sysex: null }], lengthMs, tracks: 1 };
+}
+
+describe("rendering a MIDI file to WAVE for the DirectShow graph", () => {
+    test("a sparse track renders to the expected frame count with audible samples", async () => {
+        const song = sparseSong(600);
+        const wave = await renderMidiWave(song, { bank: gmBank() });
+        expect(wave).not.toBeNull();
+        const { bytes, sampleRate } = wave!;
+        const frames = Math.ceil(song.lengthMs * sampleRate / 1000);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        expect(view.getUint32(40, true)).toBe(frames * 4);
+        expect(bytes.length).toBe(44 + frames * 4);
+        let peak = 0;
+        for (let o = 44; o < bytes.length; o += 2) peak = Math.max(peak, Math.abs(view.getInt16(o, true)));
+        expect(peak).toBeGreaterThan(0);
+    });
+
+    test("cancelling during the long tail stops rendering instead of finishing the track", async () => {
+        const song = sparseSong(5000);
+        let checks = 0;
+        const fullTurns = Math.ceil(5000 * 32000 / 1000 / 32768);
+        const result = await renderMidiWave(song, { bank: gmBank(), cancelled: () => ++checks > 3 });
+        expect(result).toBeNull();
+        expect(checks).toBeLessThan(fullTurns);
+    });
+
+    test("a request cancelled before the bank is used renders nothing", async () => {
+        expect(await renderMidiWave(sparseSong(600), { bank: gmBank(), cancelled: () => true })).toBeNull();
+    });
+
+    test("the final tail yields to the scheduler between chunks", async () => {
+        let turns = 0;
+        const timer = setInterval(() => { turns++; }, 0);
+        try {
+            expect(await renderMidiWave(sparseSong(3000), { bank: gmBank() })).not.toBeNull();
+        } finally {
+            clearInterval(timer);
+        }
+        expect(turns).toBeGreaterThan(0);
+    });
+});
+
+describe("IGraphBuilder::RenderFile completions", () => {
+    function setup() {
+        const quartz = new Quartz();
+        (quartz as unknown as { registerGraphBuilderExports(): void }).registerGraphBuilderExports();
+        const fg = new FilterGraphObject(0);
+        const internals = quartz as unknown as Record<string, unknown>;
+        let release: (bytes: Uint8Array | null) => void = () => undefined;
+        internals.getFilterGraph = () => fg;
+        internals.readWideString = () => "slow.wav";
+        internals.readVfsFile = () => new Promise<Uint8Array | null>(resolve => { release = resolve; });
+        return { quartz, fg, release: (bytes: Uint8Array | null) => release(bytes) };
+    }
+
+    function wav(): Uint8Array {
+        const bytes = new Uint8Array(44 + 8);
+        const view = new DataView(bytes.buffer);
+        new TextEncoder().encodeInto("RIFF", bytes.subarray(0, 4));
+        view.setUint32(4, bytes.length - 8, true);
+        new TextEncoder().encodeInto("WAVEfmt ", bytes.subarray(8, 16));
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, 22050, true);
+        view.setUint32(28, 44100, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        new TextEncoder().encodeInto("data", bytes.subarray(36, 40));
+        view.setUint32(40, 8, true);
+        return bytes;
+    }
+
+    test("a slow read finishing after a newer render does not replace the newer audio or its MIDI flag", async () => {
+        const { quartz, fg, release } = setup();
+        const pending = quartz.exports["IGraphBuilder_RenderFile"]({} as never, new Uint8Array(64), [0x10, 0x20, 0]) as Promise<number>;
+        const newer = fg.resetForRender();
+        const midiWave = new Uint8Array(64).fill(7);
+        fg.prepareAudio(midiWave, "audio/wav", 32000, 1);
+        const source = new Uint8Array([1, 2, 3]);
+        fg.midiSource = source;
+        expect(fg.stillRendering(newer)).toBe(true);
+        release(wav());
+        await pending;
+        expect(fg.audioBytes).toBe(midiWave);
+        expect(fg.midiSource).toBe(source);
+        expect(fg.audioSampleRate).toBe(32000);
+    });
+});
