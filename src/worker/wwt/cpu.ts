@@ -108,6 +108,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
 }
 
 export class WwtCpu {
+    readonly guestLayoutTailGuard = PAGE;
     readonly io = new WwtIo(() => {
         if (this.machine.enableMmio()) this.requestYield();
     });
