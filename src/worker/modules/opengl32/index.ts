@@ -72,7 +72,8 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 4, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 5, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            migrations: { 4: { schemaHash: 'd6f14fb250731270', migrate: saved => saved } },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
