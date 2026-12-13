@@ -129,3 +129,42 @@ for (const flow of flows) {
         expect(await (await (await container.getFileHandle(SHADOW_INDEX_FILE)).getFile()).text()).toBe('{"stale":true}');
     });
 }
+
+for (const flow of flows) {
+    test(`${flow.name} rejects extra archive paths before overwriting an existing save`, async () => {
+        const id = "app:invalid-save-path";
+        await seed(id);
+        const zip = buildZip(new Map([
+            ["registry.json", new TextEncoder().encode('{"v":3}')],
+            ["notes.txt", new Uint8Array([0])],
+        ]));
+        await expect(flow.import(id, zip)).rejects.toThrow("Invalid save archive path");
+        const container = (await getContainerDir(id, false))!;
+        expect(await (await (await container.getFileHandle("registry.json")).getFile()).text()).toBe('{"v":2}');
+    });
+
+    test(`${flow.name} rejects a damaged member before overwriting an existing save`, async () => {
+        const id = "app:damaged-save";
+        await seed(id);
+        const zip = buildZip(new Map([
+            ["registry.json", new TextEncoder().encode('{"v":3}')],
+            ["overlay/example.sav", new Uint8Array([1, 2, 3])],
+        ]));
+        const archive = new ZipArchive(new BufferSource(zip));
+        await archive.init();
+        const entry = archive.getEntry("overlay/example.sav")!;
+        const localHeaderBytes = 30 + new TextEncoder().encode(entry.name).byteLength;
+        zip[entry.localHeaderOffset + localHeaderBytes] = 4;
+        await expect(flow.import(id, zip)).rejects.toThrow("incomplete or damaged");
+        const container = (await getContainerDir(id, false))!;
+        expect(await (await (await container.getFileHandle("registry.json")).getFile()).text()).toBe('{"v":2}');
+    });
+}
+
+test("library restores a save ZIP directly from the selected file", async () => {
+    const id = "app:local-save-file";
+    const zip = buildZip(new Map([["overlay/slots/slot.sav", new Uint8Array([42])]]));
+    const file = new File([zip], "local-save.zip");
+    expect(await importGameContainer(gameIdToContainerDir(id), file)).toBe(1);
+    expect(await exportContainer(id)).toEqual(zip);
+});

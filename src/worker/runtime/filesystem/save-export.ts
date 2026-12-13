@@ -10,8 +10,8 @@
  * The ROM (the .wgb) is deliberately NOT included — saves travel, game files don't.
  */
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
-import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
-import { getContainerDir, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
+import { BlobSource, BufferSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
+import { getContainerDir, MAX_SAVE_CONTENT_BYTES, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
 
@@ -54,45 +54,88 @@ export async function exportContainer(gameId: string): Promise<Uint8Array | null
     return buildZip(files);
 }
 
-/** Write one file (posix relpath) into the container, creating parent dirs. */
-async function writeContainerFile(container: FileSystemDirectoryHandle, rel: string, data: Uint8Array): Promise<void> {
-    const parts = rel.split("/").filter(Boolean);
-    let dir = container;
-    for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i], { create: true });
+const MAX_SAVE_INDEX_BYTES = 16 * 1024 * 1024;
+const MAX_SAVE_ARCHIVE_BYTES = MAX_SAVE_CONTENT_BYTES + 2 * MAX_SAVE_INDEX_BYTES;
+
+export async function readSaveArchive(data: Uint8Array | Blob): Promise<Map<string, Uint8Array>> {
+    const source = data instanceof Blob ? new BlobSource(data) : new BufferSource(data);
+    if (source.size > MAX_SAVE_ARCHIVE_BYTES) throw new Error("Save archive exceeds the download size limit");
+    const archive = new ZipArchive(source, { maxIndexBytes: MAX_SAVE_INDEX_BYTES });
+    await archive.init();
+
+    const paths = new Map<string, ZipEntry>();
+    const directories = new Set<string>();
+    let totalBytes = 0;
+    for (const entry of archive.listEntries()) {
+        if (archive.hasDuplicateEntry(entry.name)) throw new Error(`Duplicate save archive path: ${entry.name}`);
+        const normalized = entry.name.replace(/\\/g, "/");
+        const directory = entry.isDirectory || normalized.endsWith("/");
+        const path = directory ? normalized.slice(0, -1) : normalized;
+        const parts = path.split("/");
+        const validPath = parts.every(part => part && part !== "." && part !== ".." && !/[\x00-\x1f\x7f]/.test(part));
+        const persistentRoot = !directory && PERSISTENT_ROOT_FILES.includes(path);
+        const withinOverlay = parts[0] === "overlay" && (directory || parts.length > 1);
+        if (!validPath || !(persistentRoot || withinOverlay)) throw new Error(`Invalid save archive path: ${entry.name}`);
+        if (directory) directories.add(path);
+        else {
+            if (paths.has(path)) throw new Error(`Duplicate save archive path: ${path}`);
+            paths.set(path, entry);
+            if (entry.uncompressedSize > MAX_SAVE_CONTENT_BYTES - totalBytes) {
+                throw new Error("Save archive exceeds the unpacked size limit");
+            }
+            totalBytes += entry.uncompressedSize;
+        }
+        for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+            directories.add(path.slice(0, i));
+        }
     }
-    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-    const w = await fh.createWritable();
-    await w.write(asWriteChunk(data));
-    await w.close();
+    for (const path of directories) {
+        if (paths.has(path)) throw new Error(`Conflicting file and directory in save archive: ${path}`);
+    }
+
+    const files = new Map<string, Uint8Array>();
+    for (const [path, entry] of paths) {
+        const bytes = await archive.readEntry(entry, entry.uncompressedSize);
+        if (bytes.byteLength !== entry.uncompressedSize || (entry.crc32 !== undefined && crc32(bytes) !== entry.crc32)) {
+            throw new Error(`Save archive member is incomplete or damaged: ${path}`);
+        }
+        files.set(path, bytes);
+    }
+    return files;
 }
 
-/**
- * Import a previously-exported ZIP into a game's container, overwriting the persistent layer.
- * Returns the number of files written.
- */
+export async function restorePersistentFiles(
+    container: FileSystemDirectoryHandle,
+    files: ReadonlyMap<string, Uint8Array>,
+): Promise<number> {
+    for (const [path, data] of files) {
+        const parts = path.split("/");
+        let dir = container;
+        for (const part of parts.slice(0, -1)) {
+            dir = await dir.getDirectoryHandle(part, { create: true });
+        }
+        const file = await dir.getFileHandle(parts[parts.length - 1]!, { create: true });
+        const writer = await file.createWritable();
+        try {
+            await writer.write(asWriteChunk(data));
+            await writer.close();
+        } catch (error) {
+            await writer.abort().catch(() => undefined);
+            throw error;
+        }
+    }
+    if (!files.has(SHADOW_INDEX_FILE)) {
+        try { await container.removeEntry(SHADOW_INDEX_FILE); }
+        catch (error) { if ((error as DOMException).name !== "NotFoundError") throw error; }
+    }
+    return files.size;
+}
+
 export async function importContainer(gameId: string, zipBytes: Uint8Array): Promise<number> {
+    const files = await readSaveArchive(zipBytes);
     const container = await getContainerDir(gameId, true);
     if (!container) throw new Error("OPFS unavailable: cannot open container for import");
-
-    const archive = new ZipArchive(new BufferSource(zipBytes));
-    await archive.init();
-    let written = 0;
-    let hasShadowIndex = false;
-    for (const entry of archive.listEntries()) {
-        if (entry.isDirectory) continue;
-        const data = await archive.readEntry(entry);
-        const rel = entry.name.replace(/\\/g, "/").split("/").filter(Boolean).join("/");
-        await writeContainerFile(container, rel, data);
-        if (rel === SHADOW_INDEX_FILE) hasShadowIndex = true;
-        written++;
-    }
-    // Older exports carry no shadow index: do not retain tombstones from the previous save.
-    // Remove it only after all archive entries have been restored successfully.
-    if (!hasShadowIndex) {
-        try { await container.removeEntry(SHADOW_INDEX_FILE); }
-        catch (err) { if ((err as DOMException).name !== "NotFoundError") throw err; }
-    }
+    const written = await restorePersistentFiles(container, files);
     Logger.log(LogCategory.SYSTEM, `save-import: "${gameId}" ← ${written} files`);
     return written;
 }

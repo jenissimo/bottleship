@@ -10,10 +10,9 @@
  *
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
-import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./worker/runtime/filesystem/container-store";
+import { BOTTLESHIP_ROOT, GAMES_DIR, PERSISTENT_ROOT_FILES } from "./worker/runtime/filesystem/container-store";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
-import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
-import { asWriteChunk } from "./dom-buffer";
+import { readSaveArchive, restorePersistentFiles } from "./worker/runtime/filesystem/save-export";
 
 const WGB_CACHE_DIR = "wgb-cache";
 const TEMP_DIRS = ["_imports", "_wizard", "_ingest"];
@@ -210,48 +209,13 @@ export async function exportGameContainer(containerDir: string): Promise<Uint8Ar
     return buildZip(files);
 }
 
-/** Write one file (posix relpath) into a container dir, creating parent dirs. */
-async function writeContainerFile(container: FileSystemDirectoryHandle, rel: string, data: Uint8Array): Promise<void> {
-    const parts = rel.split("/").filter(Boolean);
-    let dir = container;
-    for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i], { create: true });
-    }
-    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-    const w = await fh.createWritable();
-    await w.write(asWriteChunk(data));
-    await w.close();
-}
-
-/**
- * Import a previously-exported save ZIP into a container, overwriting its persistent layer.
- * Returns the number of files written.
- */
-export async function importGameContainer(containerDir: string, zipBytes: Uint8Array): Promise<number> {
+export async function importGameContainer(containerDir: string, save: Uint8Array | Blob): Promise<number> {
+    const files = await readSaveArchive(save);
     const bs = await opfsBottleship(true);
     if (!bs) throw new Error("OPFS unavailable: cannot open container for import");
     const games = await bs.getDirectoryHandle(GAMES_DIR, { create: true });
     const container = await games.getDirectoryHandle(containerDir, { create: true });
-
-    const archive = new ZipArchive(new BufferSource(zipBytes));
-    await archive.init();
-    let written = 0;
-    let hasShadowIndex = false;
-    for (const entry of archive.listEntries()) {
-        if (entry.isDirectory) continue;
-        const data = await archive.readEntry(entry);
-        const rel = entry.name.replace(/\\/g, "/").split("/").filter(Boolean).join("/");
-        await writeContainerFile(container, rel, data);
-        if (rel === SHADOW_INDEX_FILE) hasShadowIndex = true;
-        written++;
-    }
-    // Older exports carry no shadow index: do not retain tombstones from the previous save.
-    // Remove it only after all archive entries have been restored successfully.
-    if (!hasShadowIndex) {
-        try { await container.removeEntry(SHADOW_INDEX_FILE); }
-        catch (err) { if ((err as DOMException).name !== "NotFoundError") throw err; }
-    }
-    return written;
+    return restorePersistentFiles(container, files);
 }
 
 /** Fetch a cached ROM bundle (the stored .wgb) as a File for download, or null if absent. */

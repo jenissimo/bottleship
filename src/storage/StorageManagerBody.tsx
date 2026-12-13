@@ -130,7 +130,7 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
                     if (!confirm(`Import saves into "${g.containerDir}"? Existing files with the same names are overwritten.`)) return;
                     setBusy(true);
                     try {
-                      const n = await importGameContainer(g.containerDir, new Uint8Array(await file.arrayBuffer()));
+                      const n = await importGameContainer(g.containerDir, file);
                       alert(`Imported ${n} file${n === 1 ? "" : "s"}.`);
                       await refresh();
                     } catch (err) {
