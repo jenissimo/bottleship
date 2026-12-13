@@ -98,7 +98,12 @@ test("DrawText keeps font smoothing for DEFAULT_QUALITY", () => {
     }
 });
 
-test("DrawText thresholds only explicitly NONANTIALIASED_QUALITY fonts", () => {
+test.each([
+    { fontQuality: 3, fontSmoothingEnabled: true, aliased: true },
+    { fontQuality: 0, fontSmoothingEnabled: false, aliased: true },
+    { fontQuality: 2, fontSmoothingEnabled: false, aliased: true },
+    { fontQuality: 4, fontSmoothingEnabled: false, aliased: false },
+])("DrawText uses LOGFONT quality and desktop font smoothing %o", ({ fontQuality, fontSmoothingEnabled, aliased }) => {
     const previous = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
     class FakeOffscreenCanvas {
         width: number;
@@ -116,11 +121,12 @@ test("DrawText thresholds only explicitly NONANTIALIASED_QUALITY fonts", () => {
     try {
         const target = new FakeContext();
         const state = {
-            font: "12px sans-serif", appliedFont: "", fontQuality: 3, fontSize: 12,
+            font: "12px sans-serif", appliedFont: "", fontQuality, fontSize: 12,
             textColorValue: 0x00332211, textColor: "#112233", appliedFillStyle: "",
             bkMode: 1, bkColor: "#ff00ff", hBitmap: 0,
         };
         const gdi = {
+            fontSmoothingEnabled,
             contexts: new Map([[1, target]]), hdcStates: new Map([[1, state]]),
             overlayCtx: null, setOverlayDirty() {}, markDirty() {}, invalidateImageDataCache() {},
             beginClipOn() { return false; },
@@ -130,11 +136,12 @@ test("DrawText thresholds only explicitly NONANTIALIASED_QUALITY fonts", () => {
         expect(drawText(gdi as any, 1, "Begin the Journey", {
             left: 0, top: 0, right: 200, bottom: 30,
         }, 0x21)).not.toBeNull(); // DT_SINGLELINE | DT_CENTER
-        expect(target.directFillTextCalls).toBe(0);
+        expect(target.directFillTextCalls).toBe(aliased ? 0 : 1);
         // The thresholded mask is COMPOSITED (drawImage), not written past the clip
         // (putImageData), and with filtering off so the hard edges survive a transform.
         expect(target.putImageDataCalls).toBe(0);
-        expect(target.drawImageCalls).toBe(1);
+        expect(target.drawImageCalls).toBe(aliased ? 1 : 0);
+        if (!aliased) return;
         expect(target.lastDrawImageSmoothing).toBe(false);
         expect(target.imageSmoothingEnabled).toBe(true); // restored
         expect(target.lastDrawImageDest?.x).toBe(47);

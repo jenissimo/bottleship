@@ -1944,6 +1944,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // Classic desktop: every visual effect is off, and off is the truth — we animate
     // nothing, fade nothing and draw no drop shadows.
     for (const action of SPI_UI_EFFECT_GETS) spiSettings.set(action, 0);
+    System.getInstance().gdiContext?.setFontSmoothingPreference(
+        () => Boolean(spiSettings.get(SPI_GETFONTSMOOTHING)),
+    );
 
     /** GET action → the SET action that writes the same slot. */
     // @transient(constant table)
