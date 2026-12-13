@@ -724,8 +724,6 @@ export class DInput implements IModule {
         return savestateParticipants.add({
             id: 'dinput', version: 3, order: 62, covers: ['dinput', 'dinput8'],
             schema: schema as unknown as SaveValue,
-            // Device records are restored by the resource codec, which supplies the
-            // default axis ranges and standard layout when the optional fields are absent.
             migrations: {
                 1: { schemaHash: 'd7eaf2cafce58a42', migrate: saved => saved },
                 2: { schemaHash: '4a4c3705852d0d51', migrate: saved => saved },
@@ -2616,7 +2614,6 @@ export class DInput implements IModule {
         let overflow = false;
         if (peek) traffic.peekCalls++;
         else {
-            // Discard unselected objects, but leave selected events beyond the caller's capacity queued.
             let consumed = 0, delivered = 0;
             for (const e of queued) {
                 consumed++;

@@ -1,6 +1,3 @@
-/** DirectInput's chosen layout applies to both state bytes and buffered dwOfs.
- * Microsoft: DIDATAFORMAT, DIOBJECTDATAFORMAT and DIDEVICEOBJECTDATA.
- * These are application offsets, not the physical device's canonical offsets. */
 export interface DeviceDataFormatBinding { sourceOffset: number; offset: number; width: 1 | 4; }
 export interface FormatObjectSpec { dwOfs: number; dwType: number; guid: readonly number[]; }
 export interface ParsedDeviceDataFormat { dataSize: number; bindings: DeviceDataFormatBinding[]; standard: boolean; }
