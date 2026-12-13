@@ -262,6 +262,27 @@ function findDeviceObject(
     return undefined;
 }
 
+function formatObjectSpecs(device: { deviceType: string; customFormat: DeviceDataFormatBinding[] | null } | null): DeviceObjectSpec[] {
+    const physical = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
+    if (!device?.customFormat) return physical;
+    const bound: DeviceObjectSpec[] = [];
+    for (const binding of device.customFormat) {
+        const spec = physical.find(o => o.dwOfs === binding.sourceOffset);
+        if (spec) bound.push({ ...spec, dwOfs: binding.offset });
+    }
+    return bound;
+}
+
+function remappedObjectSpecs(device: { deviceType: string; customFormat: DeviceDataFormatBinding[] | null } | null): DeviceObjectSpec[] {
+    const physical = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
+    const format = device?.customFormat;
+    if (!format) return physical;
+    return physical.map(o => {
+        const binding = format.find(b => b.sourceOffset === o.dwOfs);
+        return binding ? { ...o, dwOfs: binding.offset } : o;
+    });
+}
+
 // DIDEVCAPS.dwFlags bits (dinput.h). Games gate device presence on DIDC_ATTACHED —
 // a mouse/keyboard reported without it reads as "not attached" and engines abort init.
 const DIDC_ATTACHED = 0x00000001;
@@ -1369,7 +1390,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDeviceA_SetDataFormat"] = (ctx, mem, args) => {
             const thisPtr = args[0];
             const lpdf = args[1];
-            if (!lpdf || lpdf + 24 > this.getMemory().length) return DIERR_INVALIDPARAM;
+            if (!lpdf || !this.guestRange(lpdf, 24, "r")) return DIERR_INVALIDPARAM;
 
             const freshMem = this.getMemory();
             const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
@@ -1383,7 +1404,8 @@ export class DInput implements IModule {
             if (device) {
                 const sizes = device.deviceType === "keyboard" ? [DIKEYBOARDSTATE_SIZE]
                     : device.deviceType === "mouse" ? [DIMOUSESTATE_SIZE, DIMOUSESTATE2_SIZE] : [DIJOYSTATE_SIZE, 272];
-                const format = parseDeviceDataFormat(freshMem, lpdf, getDeviceObjectSpecs(device.deviceType), sizes);
+                const format = parseDeviceDataFormat(freshMem, lpdf, getDeviceObjectSpecs(device.deviceType), sizes,
+                    (address, size) => this.guestRange(address, size, "r"));
                 if (!format) return DIERR_INVALIDPARAM;
                 device.dataSize = format.dataSize;
                 device.customFormat = format.standard ? null : format.bindings;
@@ -1646,7 +1668,9 @@ export class DInput implements IModule {
                 const dwObj = view.getUint32(pdiph + 8, true);
                 const dwHow = view.getUint32(pdiph + 12, true);
                 if (dwHow === DIPH_DEVICE) return DIERR_INVALIDPARAM;
-                const match = findDeviceObject(getDeviceObjectSpecs("keyboard"), dwObj, dwHow);
+                const match = dwHow === DIPH_BYOFFSET
+                    ? findDeviceObject(formatObjectSpecs(device), dwObj, dwHow)
+                    : findDeviceObject(remappedObjectSpecs(device), dwObj, dwHow);
                 if (!match) {
                     Logger.log(LogCategory.SYSTEM,
                         `IDirectInputDeviceA_GetProperty: KEYNAME dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
@@ -1693,7 +1717,7 @@ export class DInput implements IModule {
 
             const device = this.getDevice(thisPtr);
             const typeFilter = dwFlags & 0xFF | (dwFlags & DIDFT_POV);
-            const objects = getDeviceObjectSpecs(device?.deviceType ?? "unknown").filter(o =>
+            const objects = remappedObjectSpecs(device).filter(o =>
                 dwFlags === 0 || (o.dwType & typeFilter) !== 0
             );
             Logger.log(LogCategory.SYSTEM,
@@ -1784,11 +1808,11 @@ export class DInput implements IModule {
             if (cbSize < 24) return DIERR_INVALIDPARAM; // must hold at least the DX3 head
 
             const device = this.getDevice(thisPtr);
-            const objects = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
             if (dwHow !== DIPH_BYOFFSET && dwHow !== DIPH_BYID) {
                 return DIERR_INVALIDPARAM; // DIPH_DEVICE is not valid for GetObjectInfo
             }
-            const match = findDeviceObject(objects, dwObj, dwHow);
+            const match = findDeviceObject(
+                dwHow === DIPH_BYOFFSET ? formatObjectSpecs(device) : remappedObjectSpecs(device), dwObj, dwHow);
             if (!match) {
                 Logger.log(LogCategory.SYSTEM,
                     `IDirectInputDeviceA_GetObjectInfo: type=${device?.deviceType} dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
@@ -2591,12 +2615,18 @@ export class DInput implements IModule {
      * thunks a title issues and therefore also has a fast path; both tiers call this so
      * they cannot answer differently.
      */
+    private guestRange(address: number, size: number, perms: "r" | "rw"): boolean {
+        return Number.isSafeInteger(address) && Number.isSafeInteger(size) && address >= 0 && size >= 0
+            && address + size <= this.getMemory().length && isValidAddress(this.getMemory(), address, size, perms);
+    }
+
     private getCustomFormatDeviceData(
         device: DirectInputDeviceObject, cbObjectData: number, output: number, countPtr: number, flags: number,
         view: DataView, traffic: DInputTrafficRow, ctx: { esp: number },
         drain: (n: number) => DInputBufferedEvent[], takeOverflow: () => boolean,
     ): number {
         const format = device.customFormat!;
+        if (countPtr && !this.guestRange(countPtr, 4, "rw")) return DIERR_INVALIDPARAM;
         const queued = System.getInstance().inputManager.peekDInputEvents(device.deviceType as "mouse" | "keyboard" | "gamepad" | "joystick");
         const binding = (offset: number) => format.find(b => b.sourceOffset === offset);
         const selected = queued.filter(e => binding(e.dwOfs));
@@ -2610,7 +2640,7 @@ export class DInput implements IModule {
         if (cbObjectData !== 16 && cbObjectData !== 20) return DIERR_INVALIDPARAM;
         const peek = (flags & DIGDD_PEEK) !== 0;
         const events = selected.slice(0, maximum);
-        if (output + events.length * cbObjectData > view.byteLength) return DIERR_INVALIDPARAM;
+        if (events.length && !this.guestRange(output, events.length * cbObjectData, "rw")) return DIERR_INVALIDPARAM;
         let overflow = false;
         if (peek) traffic.peekCalls++;
         else {
@@ -2642,7 +2672,7 @@ export class DInput implements IModule {
     private getCustomFormatDeviceState(device: DirectInputDeviceObject, bytes: number, output: number): number {
         if (bytes !== device.dataSize) return DIERR_INVALIDPARAM;
         const mem = this.getMemory();
-        if (output + bytes > mem.length) return DIERR_INVALIDPARAM;
+        if (!this.guestRange(output, bytes, "rw")) return DIERR_INVALIDPARAM;
         const im = System.getInstance().inputManager, format = device.customFormat!;
         let value: (source: number) => number;
         if (device.deviceType === "keyboard") {

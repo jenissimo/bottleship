@@ -152,3 +152,82 @@ for (const kind of ['mouse', 'keyboard'] as const) test(`custom ${kind}: GetDevi
     f.mem.fill(0xcc, 0x2200, 0x2220);
     expect(f.stateFast(32, 0x2200)).toBe(0); expect(f.mem.slice(0x2200, 0x2220)).toEqual(slow);
 });
+
+function withSpace<T>(validate: (address: number, size: number, perms: string) => boolean, fn: () => T): T {
+    const sys = System.getInstance() as any, previous = sys.process;
+    sys.process = { addressSpace: { validateRange: validate } };
+    try { return fn(); } finally { sys.process = previous; }
+}
+function withReadOnly<T>(ranges: Array<[number, number]>, fn: () => T): T {
+    const overlaps = (a: number, n: number) => ranges.some(([b, m]) => a < b + m && a + n > b);
+    return withSpace((a, n, perms) => !(perms.includes('w') && overlaps(a, n)) && a + n <= 0x200000, fn);
+}
+
+function objectInfo(f: ReturnType<typeof fixture>, obj: number, how: number) {
+    f.mem.fill(0, 0x2400, 0x2600); f.view.setUint32(0x2400, 316, true);
+    const hr = f.invoke('GetObjectInfo', [0x2400, obj, how]) >>> 0;
+    return { hr, ofs: f.view.getUint32(0x2414, true), type: f.view.getUint32(0x2418, true) };
+}
+
+test('GetObjectInfo resolves offsets and ids through the selected format', () => {
+    const f = fixture('mouse');
+    expect(objectInfo(f, 8, 1)).toEqual({ hr: 0, ofs: 8, type: 1 });
+    expect(objectInfo(f, 1, 2)).toEqual({ hr: 0, ofs: 8, type: 1 });
+});
+
+test('GetObjectInfo reports the format offset of an object moved to a new offset', () => {
+    const f = fixture('mouse');
+    expect(f.setFormat([{ offset: 20, type: 0x201 }], 32)).toBe(0);
+    expect(objectInfo(f, 20, 1)).toEqual({ hr: 0, ofs: 20, type: 0x201 });
+    expect(objectInfo(f, 0x201, 2)).toEqual({ hr: 0, ofs: 20, type: 0x201 });
+    expect(objectInfo(f, 8, 1).hr).not.toBe(0);
+    expect(objectInfo(f, 12, 1).hr).not.toBe(0);
+});
+
+test('SetDataFormat checks the header, object table and GUIDs against the region map', () => {
+    const f = fixture('mouse');
+    const before = structuredClone(f.device.customFormat);
+    const unreadable = (from: number, length: number) =>
+        withSpace((a, n) => !(a < from + length && a + n > from), () => f.invoke('SetDataFormat', [0x1000]) >>> 0);
+    expect(unreadable(0x1000, 0x18)).toBe(0x80070057);
+    expect(unreadable(0x1100, 0x10)).toBe(0x80070057);
+    f.mem.set([0xe0, 0x02, 0x6d, 0xa3, 0xf3, 0xc9, 0xcf, 0x11, 0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0, 0], 0x1800);
+    f.view.setUint32(0x1100, 0x1800, true);
+    expect(unreadable(0x1800, 0x10)).toBe(0x80070057);
+    expect(f.device.customFormat).toEqual(before);
+    expect(unreadable(0x3000, 0x10)).toBe(0);
+});
+
+test('state reads into a read-only destination fail untouched on the thunk and fast paths', () => {
+    const f = fixture('mouse'), sys = System.getInstance() as any, calls: string[] = [];
+    const base = sys.inputManager;
+    f.mem.fill(0xcc, 0x2200, 0x2220);
+    const probe = new Proxy(base, { get: (t, k) => k === 'consumeDInputWheel' ? () => { calls.push('wheel'); return 0; }
+        : k === 'consumeMouseButtonLatch' ? () => { calls.push('latch'); return 0; }
+        : k === 'noteGuestRelativeMouseRead' ? () => { calls.push('relative'); } : t[k] });
+    sys.inputManager = probe;
+    try {
+        const thunk = withReadOnly([[0x2200, 0x20]], () => f.withInput(() => (f.di as any).getDeviceStateImpl(f.mem, 0x777, 32, 0x2200)));
+        expect(thunk >>> 0).toBe(0x80070057);
+        expect(withReadOnly([[0x2200, 0x20]], () => f.stateFast(32, 0x2200))).toBeNull();
+        expect(withReadOnly([[0x2210, 4]], () => f.withInput(() => (f.di as any).getDeviceStateImpl(f.mem, 0x777, 32, 0x2200))) >>> 0).toBe(0x80070057);
+    } finally { sys.inputManager = base; }
+    expect(f.mem.slice(0x2200, 0x2220).every(b => b === 0xcc)).toBe(true);
+    expect(calls).toEqual([]);
+});
+
+test('buffered reads with a read-only destination or invalid count pointer keep the queue and buffer', () => {
+    const f = fixture('keyboard'); f.queue(0x11, 128); f.queue(0x11, 0);
+    f.mem.fill(0xcc, 0x2200, 0x2240);
+    f.view.setUint32(0x2100, 2, true); f.view.setUint32(0x2000, 0x1234, true);
+    const call = (output: number, count: number, flags = 0) => f.withInput(() => f.invoke('GetDeviceData', [16, output, count, flags]) >>> 0);
+    expect(withReadOnly([[0x2200, 0x40]], () => call(0x2200, 0x2100))).toBe(0x80070057);
+    expect(withReadOnly([[0x2200, 0x40]], () => call(0x2200, 0x2100, 1))).toBe(0x80070057);
+    expect(withReadOnly([[0x2100, 4]], () => call(0x2200, 0x2100))).toBe(0x80070057);
+    expect(withReadOnly([[0x2100, 4]], () => call(0, 0x2100))).toBe(0x80070057);
+    expect(f.events).toHaveLength(2);
+    expect(f.mem.slice(0x2200, 0x2240).every(b => b === 0xcc)).toBe(true);
+    expect(f.view.getUint32(0x2100, true)).toBe(2);
+    expect(withReadOnly([], () => call(0x2200, 0x2100))).toBe(0);
+    expect(f.events).toHaveLength(0);
+});
