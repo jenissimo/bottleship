@@ -15,6 +15,8 @@ import {
     GL_LUMINANCE_ALPHA, GL_LUMINANCE4_ALPHA4, GL_LUMINANCE6_ALPHA2, GL_LUMINANCE8_ALPHA8,
     GL_LUMINANCE12_ALPHA4, GL_LUMINANCE12_ALPHA12, GL_LUMINANCE16_ALPHA16,
     GL_INTENSITY, GL_INTENSITY4, GL_INTENSITY8, GL_INTENSITY12, GL_INTENSITY16,
+    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
+    GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
 } from "./constants";
 import { Logger, LogCategory } from "../../core/logger";
 import {
@@ -85,10 +87,20 @@ export function baseInternalFormat(internalFormat: number): BaseFormat {
         case GL_INTENSITY12: case GL_INTENSITY16:
             return BaseFormat.INTENSITY;
         case 3: case GL_RGB: case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5:
-        case GL_RGB8: case GL_RGB10: case GL_RGB12: case GL_RGB16:
+        case GL_RGB8: case GL_RGB10: case GL_RGB12: case GL_RGB16: case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
             return BaseFormat.RGB;
         default:
             return BaseFormat.RGBA;
+    }
+}
+
+export function resolveTexImage2DInternalFormat(requestedFormat: number): number {
+    switch (requestedFormat) {
+        case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: return GL_RGB;
+        case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
+        case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
+        case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return GL_RGBA;
+        default: return requestedFormat;
     }
 }
 
@@ -299,7 +311,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexImage2D'] = (_c, _m, args): number => {
         const target = args[0] >>> 0;
         const level = args[1] | 0;
-        const internalformat = args[2] | 0;
+        const internalformat = resolveTexImage2DInternalFormat(args[2] | 0);
         const width = args[3] | 0;
         const height = args[4] | 0;
         const _border = args[5] | 0;
