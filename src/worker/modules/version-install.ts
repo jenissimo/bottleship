@@ -128,7 +128,9 @@ export function verInstallFile(wide: boolean, onInstalled: () => void): ThunkImp
         const source = await getData(join(srcDir, srcName)).catch(() => null) ??
             await getData(join(srcDir, compressedName)).catch(() => null);
         if (!source || !stillCurrent()) return VIF_CANNOTREADSRC;
-        const installedExists = vfs.fileExists(destPath);
+        const currentPath = currentDir && dstName ? vfs.resolvePath(join(currentDir, dstName)) : "";
+        const existingPaths = [destPath, ...(currentPath && currentPath.toLowerCase() !== destPath.toLowerCase() ? [currentPath] : [])]
+            .filter(path => vfs.fileExists(path));
 
         const priorTemp = flags & VIFF_FORCEINSTALL ? read(tempPtr, Math.min(capacity, 260)) : "";
         const priorTempPath = priorTemp && !/[\\/:]/.test(priorTemp) ? join(dstDir, priorTemp) : "";
@@ -136,10 +138,13 @@ export function verInstallFile(wide: boolean, onInstalled: () => void): ThunkImp
             ? await getData(priorTempPath).catch(() => null) : null;
         const update = priorBytes ?? expandInstallFile(source);
         if (!update) return VIF_CANNOTREADSRC;
-        if (installedExists && !(flags & VIFF_FORCEINSTALL)) {
-            const installed = await getData(destPath).catch(() => null);
-            if (!installed) return VIF_CANNOTREADDST;
-            const mismatch = mismatchFlags(installed, update);
+        if (existingPaths.length && !(flags & VIFF_FORCEINSTALL)) {
+            let mismatch = 0;
+            for (const path of existingPaths) {
+                const installed = await getData(path).catch(() => null);
+                if (!installed) return VIF_CANNOTREADDST;
+                mismatch |= mismatchFlags(installed, update);
+            }
             if (mismatch) {
                 const serial = crypto.getRandomValues(new Uint32Array(1))[0].toString(16);
                 const tempName = "ver" + serial + ".tmp";
