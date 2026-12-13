@@ -195,7 +195,6 @@ export function registerUser32Participants(): void {
         migrations: {
             1: {
                 schemaHash: '58fb335bdd9764ed',
-                // Old coalesced moves reconstruct their provenance from the saved WM_SETCURSOR pair.
                 migrate: saved => saved,
             },
         },

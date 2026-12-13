@@ -880,8 +880,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             return sendRetrievalSetCursor(ctx, mem, msg, stackCleanup, value, label, finish);
         }
 
-        // USER sends the hit test with screen coordinates before a hardware
-        // mouse MSG is handed out. Keep it out of the posted-message queue.
         const point = ((msg.ptY & 0xFFFF) << 16) | (msg.ptX & 0xFFFF);
         return invokeGuestWndProcSync(
             ctx, mem, wndProc, msg.hwnd, WM_NCHITTEST, 0, point >>> 0, stackCleanup, label,
@@ -2222,7 +2220,6 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         if (system.windowManager.hasPendingMoveSetCursor(wMsgFilterMin, wMsgFilterMax, callerThreadId)) {
             return null;
         }
-        // Check before dequeue: a guest WndProc needs the suspended-thunk path.
         if (system.windowManager.hasMessages(0x0200, WM_MOUSELAST, callerThreadId)) {
             const next = system.windowManager.peekMessage(false, wMsgFilterMin, wMsgFilterMax, callerThreadId);
             if (next && hardwareMouseWndProc(next)) return null;
@@ -2332,7 +2329,6 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         if (system.windowManager.hasPendingMoveSetCursor(wMsgFilterMin, wMsgFilterMax, callerThreadId)) {
             return null;
         }
-        // Check before dequeue: a guest WndProc needs the suspended-thunk path.
         if (system.windowManager.hasMessages(0x0200, WM_MOUSELAST, callerThreadId)) {
             const next = system.windowManager.peekMessage(false, wMsgFilterMin, wMsgFilterMax, callerThreadId);
             if (next && hardwareMouseWndProc(next)) return null;

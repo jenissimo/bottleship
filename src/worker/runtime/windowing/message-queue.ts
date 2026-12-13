@@ -20,7 +20,6 @@ export interface Message {
     keyStatePacked?: Uint8Array;
     /** dwExtraInfo of the input that produced it; GetMessageExtraInfo reads it back. */
     extraInfo?: number;
-    /** Hardware mouse input requires a window hit test before retrieval completes. */
     hardwareMouse?: boolean;
     /** On a removed WM_MOUSEMOVE: the WM_SETCURSOR the retrieving call must SEND first. */
     sentSetCursor?: { wParam: number; lParam: number };
