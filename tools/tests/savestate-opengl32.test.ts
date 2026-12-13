@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph, type ObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
@@ -553,4 +553,70 @@ test("the active OpenGL display gamma ramp survives an image restore", () => {
     gammaService.restoreRamp(null);
     restoreInto(rig, saved, graph);
     expect(gammaService.captureRamp()).toEqual(ramp);
+});
+
+describe("the OpenGL display gamma ramp across a restore to default", () => {
+    function setup() {
+        const rig = makeRig();
+        const render = System.getInstance().services.render;
+        const previous = render.getActive();
+        const gammaBefore = gammaService.captureRamp();
+        const calls: string[] = [];
+        const backend = {
+            updateGammaLUT: (_r: Float32Array, _g: Float32Array, _b: Float32Array, identity: boolean) => { calls.push(identity ? "identity" : "ramp"); },
+            clearGammaLUT: () => { calls.push("clear"); },
+        };
+        const backendSpy = spyOn(render, "getBackend").mockReturnValue(backend as never);
+        cleanups.push(() => {
+            backendSpy.mockRestore();
+            render.setActive(previous);
+            gammaService.restoreRamp(gammaBefore);
+        });
+        render.setActive(rig.ctx.presenter);
+        return { rig, calls };
+    }
+
+    const tinted = () => ({
+        red: new Float32Array(256).fill(0.25), green: new Float32Array(256).fill(0.5),
+        blue: new Float32Array(256).fill(0.75), isIdentity: false,
+    });
+
+    function guestRamp(): Uint16Array {
+        const mem = new Uint8Array(16 + 1536);
+        expect(gammaService.writeToGuest(mem, 16)).toBe(true);
+        return new Uint16Array(mem.buffer, 16, 768);
+    }
+
+    test("a save taken before any ramp was set restores to identity over a later ramp", () => {
+        const { rig, calls } = setup();
+        gammaService.restoreRamp(null);
+        const { saved, graph } = capture(rig);
+        expect(saved).toHaveProperty("gamma", null);
+        const generation = gammaService.getGeneration();
+        gammaService.restoreRamp(tinted());
+        expect(guestRamp()[0]).not.toBe(0);
+        calls.length = 0;
+        restoreInto(rig, saved, graph);
+        expect(gammaService.captureRamp()).toBeNull();
+        expect(gammaService.getGeneration()).toBeGreaterThan(generation);
+        const ramp = guestRamp();
+        for (let i = 0; i < 256; i++) {
+            expect(ramp[i]).toBe(i * 257);
+            expect(ramp[256 + i]).toBe(i * 257);
+            expect(ramp[512 + i]).toBe(i * 257);
+        }
+        expect(calls).toEqual(["clear"]);
+    });
+
+    test("a pre-gamma version 4 save leaves the current ramp alone", () => {
+        const { rig } = setup();
+        gammaService.restoreRamp(null);
+        const { saved, graph } = capture(rig);
+        const legacy = { ...(saved as Record<string, SaveValue>) };
+        delete legacy.gamma;
+        const ramp = tinted();
+        gammaService.restoreRamp(ramp);
+        restoreInto(rig, legacy, graph);
+        expect(gammaService.captureRamp()).toEqual(ramp);
+    });
 });

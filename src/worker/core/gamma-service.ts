@@ -108,8 +108,11 @@ class GammaService {
     }
 
     private push(): void {
-        if (!this.last) return;
         const backend = System.getInstance().services.render.getBackend() as RenderBackend | null;
+        if (!this.last) {
+            backend?.clearGammaLUT?.();
+            return;
+        }
         // Non-WebGPU backend (or none created yet): nothing to apply to.
         backend?.updateGammaLUT?.(this.last.red, this.last.green, this.last.blue, this.last.isIdentity);
     }

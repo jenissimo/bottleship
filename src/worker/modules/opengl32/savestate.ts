@@ -671,12 +671,16 @@ export function restoreOpenGL(
     restoreImmediateMaterials(ctx, state.immediateMaterials);
 
     const render = System.getInstance().services.render;
-    if (state.gamma && state.presenterActive) {
-        const channels = new Float32Array(copyBytes(blob, state.gamma.channels, 768 * 4, "display gamma ramp").buffer);
-        gammaService.restoreRamp({
-            red: channels.subarray(0, 256), green: channels.subarray(256, 512),
-            blue: channels.subarray(512), isIdentity: state.gamma.isIdentity,
-        });
+    if (state.presenterActive && state.gamma !== undefined) {
+        if (state.gamma === null) {
+            gammaService.restoreRamp(null);
+        } else {
+            const channels = new Float32Array(copyBytes(blob, state.gamma.channels, 768 * 4, "display gamma ramp").buffer);
+            gammaService.restoreRamp({
+                red: channels.subarray(0, 256), green: channels.subarray(256, 512),
+                blue: channels.subarray(512), isIdentity: state.gamma.isIdentity,
+            });
+        }
     }
     if (state.presenterActive && ctx.presenter) render.setActive(ctx.presenter);
     else if (ctx.presenter && render.getActive() === ctx.presenter) render.setActive(null);
