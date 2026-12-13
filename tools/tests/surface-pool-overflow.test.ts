@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { MemoryManager } from "../../src/worker/core/process";
+import { System } from "../../src/worker/core/system";
+import { ModuleRegistry } from "../../src/worker/core/module-registry";
+import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
+import { MEM_HEAP_HIGH_BASE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
 
 test("the CPU tail guard is reserved outside the high heap", () => {
     const ramEnd = 0x40100000;
@@ -38,4 +42,53 @@ test("surface backing can use upper RAM while retaining its own lifetime", () =>
     expect(space.getRegion(spilled)?.kind).toBe("HEAP_HIGH");
     expect(memory.allocSurface(0x1000)).toBe(spilled);
     expect(ram[spilled]).toBe(0);
+});
+
+test("VirtualQuery reports spilled surface pages as committed and bounds free runs at them", () => {
+    const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_FREE = 0x10000, OUT = 0x10000;
+    const ram = new Uint8Array(MEM_HEAP_HIGH_BASE + 0x400000);
+    const view = new DataView(ram.buffer);
+    const space = new AddressSpace(() => ram);
+    space.initializeLayout(ram.length);
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    const system = System.getInstance() as any;
+    const savedProcess = system.process, savedScheduler = system.scheduler;
+    system.process = { addressSpace: space, memory, moduleRegistry: new ModuleRegistry(), getCurrentMemory: () => ram };
+    system.scheduler = { setLastError: () => {}, findStackReservation: () => null };
+    resetHeapSlab();
+    const query = (address: number) => {
+        expect((kernel32.VirtualQuery as any)({}, ram, [address, OUT, 28])).toBe(28);
+        const [base, allocationBase, , regionSize, state, , type] =
+            Array.from({ length: 7 }, (_, i) => view.getUint32(OUT + i * 4, true));
+        return { base, allocationBase, regionSize, state, type };
+    };
+    try {
+        expect(memory.allocSurface(MEM_SURFACE_SIZE)).not.toBe(0);
+        const first = memory.allocSurface(3 * PAGE);
+        const second = memory.allocSurface(PAGE);
+        expect(first).toBeGreaterThanOrEqual(MEM_HEAP_HIGH_BASE);
+        expect(second).toBe(first + 3 * PAGE);
+        expect(query(first)).toMatchObject({ base: first, allocationBase: first, regionSize: 3 * PAGE, state: MEM_COMMIT });
+        expect(query(first + PAGE)).toMatchObject({ base: first + PAGE, allocationBase: first, regionSize: 2 * PAGE, state: MEM_COMMIT });
+        expect(query(first + 3 * PAGE - 1)).toMatchObject({ allocationBase: first, regionSize: PAGE, state: MEM_COMMIT });
+        expect(query(second)).toMatchObject({ allocationBase: second, regionSize: PAGE, state: MEM_COMMIT });
+
+        memory.free(first);
+        const gap = query(first + PAGE);
+        expect(gap.state).toBe(MEM_FREE);
+        expect(gap.base + gap.regionSize).toBe(second);
+        expect(query(second).state).toBe(MEM_COMMIT);
+
+        memory.free(second);
+        for (const address of [first, first + PAGE, second]) {
+            const freed = query(address);
+            expect(freed.state).toBe(MEM_FREE);
+            expect(freed.regionSize).toBeGreaterThan(3 * PAGE);
+        }
+    } finally {
+        resetHeapSlab();
+        system.process = savedProcess;
+        system.scheduler = savedScheduler;
+    }
 });
