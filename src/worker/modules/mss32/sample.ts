@@ -958,7 +958,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
     };
 
     // _AIL_sample_user_data@8(sample, index) -> value. The slot lives in the GUEST
-    // sample struct at +0x7C + index*4, which an app may write directly, so read it
+    // sample struct at +0x40 + index*4, which an app may write directly, so read it
     // back from there rather than from our own copy.
     exports["_AIL_sample_user_data@8"] = (ctxThunk, mem, args) => {
         const sample = args[0] >>> 0;

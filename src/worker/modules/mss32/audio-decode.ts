@@ -50,9 +50,6 @@ function addToCache(key: string, data: Float32Array, sampleRate: number, channel
     cacheBytes += dataBytes;
 }
 
-/** RIFF is a container: WAVE_FORMAT_MPEGLAYER3 carries MPEG frames, not PCM.
- * Hand only its bounded data chunk to the existing host MP3 decoder. The source
- * image remains unchanged; the returned view is host-side decoder input. */
 function mpegWavePayload(data: Uint8Array): { data: Uint8Array; durationMs?: number } | null {
     const wave = probeAudio(new BufferSource(data));
     if (wave?.format !== "wav" || wave.formatTag !== 0x55 ||

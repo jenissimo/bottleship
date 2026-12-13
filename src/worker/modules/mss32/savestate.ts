@@ -119,7 +119,6 @@ export interface MssStreamState {
 }
 
 export interface MssState {
-    /** Absent in older images whose logical slots need migration. */
     sampleUserDataOffset?: number;
     scalars: ContextScalars;
     startupAgeMs: number;
@@ -241,8 +240,6 @@ function captureSample(s: MSSSample, mem: Uint8Array): MssSampleState {
 
 function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array, migrateUserData: boolean): MSSSample {
     const s: MSSSample = { ...st.fields, fileData: null, decodedData: null };
-    // Older images stored API slots in a region also used by playback/EOS fields.
-    // Migrate only explicit logical values, never guess from those old memory fields.
     if (migrateUserData && s.userData) {
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         s.userData.forEach((value, index) => {

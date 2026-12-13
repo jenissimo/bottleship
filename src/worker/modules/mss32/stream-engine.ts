@@ -524,12 +524,6 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
         { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
 }
 
-/**
- * Older Miles versions accept four backslashes followed by an open Win32
- * file handle. Its current position is the origin of the embedded WAV.
- * Keep an independent read cursor so an asynchronous refill can't race a
- * guest seek or close and so the stream can be reopened from a saved state.
- */
 export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: number): boolean | Promise<boolean> {
     const { fileSystem: fs, resourceProvider } = System.getInstance();
     const file = resourceProvider.getFileHandle(id)?.vfsHandle as VfsFileHandle | undefined;
@@ -549,8 +543,6 @@ export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: 
         const info = scanWavChunks(head);
         if (!info) return false;
         if (!isIncrementalWavFormat(info)) {
-            // Same bounded whole-image path as other encoded Miles streams. A
-            // borrowed archive handle must never read the remainder of the archive.
             const bytes = Math.min(riffBytes, fileSize - origin);
             if (info.formatTag !== 0x55 || bytes > 96 * 1024 * 1024) return false;
             const decode = (image: Uint8Array): boolean => {
