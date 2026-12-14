@@ -28,6 +28,7 @@ function canMapWasmTrap(): boolean {
 const HEAP_LIMIT = 3.75 * 1024 ** 3;
 const HEAP_STEP = 64 << 20;
 const HEAP_MIN_STEP = 16 << 20;
+const HEAP_RESERVE_HEADROOM = 16 << 20;
 
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
@@ -56,14 +57,16 @@ export class WwtCompiler {
     private heapMark = Infinity;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
-        private readonly inlinePageWalk: boolean, readonly cacheId: string, private readonly peProgress?: PeProgressSink) {
+        private readonly inlinePageWalk: boolean, readonly cacheId: string,
+        private readonly peProgress?: PeProgressSink, private readonly heapLimit = HEAP_LIMIT) {
         this.wasm = this.instantiate();
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
     }
 
-    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink): WwtCompiler {
-        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress);
+    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
+        heapLimit = HEAP_LIMIT): WwtCompiler {
+        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress, heapLimit);
         if (compiler.abi.version !== 11) throw new Error("Expected WWT ABI 11 compiler");
         return compiler;
     }
@@ -138,7 +141,7 @@ export class WwtCompiler {
             const flags = this.flags(guestLimit, guestMmio) |
                 (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
-            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags));
+            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
             if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
             return wasm;
         } finally {
@@ -156,25 +159,30 @@ export class WwtCompiler {
     private reserveHeap(bytes: number): void {
         const ex = this.wasm;
         const size = ex.memory.buffer.byteLength;
-        const length = Math.min(bytes, HEAP_LIMIT - size);
+        const length = Math.min(bytes, this.heapLimit - size - HEAP_RESERVE_HEADROOM);
         if (length >= HEAP_MIN_STEP) {
             try {
                 const at = ex.wwt_alloc(length) >>> 0;
                 if (at) ex.wwt_free(at, length);
             } catch {
-                this.heapMark = HEAP_LIMIT;
+                this.heapMark = this.heapLimit;
                 return;
             }
         }
-        this.heapMark = Math.min(ex.memory.buffer.byteLength, HEAP_LIMIT);
+        this.checkHeapLimit();
+        this.heapMark = Math.min(ex.memory.buffer.byteLength, this.heapLimit);
+    }
+
+    private checkHeapLimit(): void {
+        if (this.wasm.memory.buffer.byteLength > this.heapLimit) {
+            throw new Error(`PE translation exceeded ${this.heapLimit / 2 ** 20} MiB`);
+        }
     }
 
     private growHeap(): void {
         const size = this.wasm.memory.buffer.byteLength;
         if (size <= this.heapMark) return;
-        // A whole-PE translation that outgrows this cannot finish below 4 GiB and only
-        // competes with the guest until it fails; leave the image to demand translation.
-        if (size > HEAP_LIMIT) throw new Error(`PE translation exceeded ${HEAP_LIMIT / 2 ** 20} MiB`);
+        this.checkHeapLimit();
         this.reserveHeap(Math.max(HEAP_STEP, size >>> 1));
     }
 
@@ -186,7 +194,7 @@ export class WwtCompiler {
         return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
     }
 
-    private invokeTranslation(translate: () => number): Uint8Array<ArrayBuffer> {
+    private invokeTranslation(translate: () => number, checkHeapLimit = false): Uint8Array<ArrayBuffer> {
         let result: number;
         try {
             result = translate();
@@ -199,6 +207,7 @@ export class WwtCompiler {
             this.wasm = this.instantiate();
             throw new WwtTranslationStackOverflow(error.message, { cause: error });
         }
+        if (checkHeapLimit) this.checkHeapLimit();
         return this.take(result);
     }
 
