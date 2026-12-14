@@ -9,6 +9,7 @@ import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/fi
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { getCPU } from "../core/thunking/thunk-utils";
 import { formatAsctime } from "./crt-time";
+import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
 
 export interface Vc9IoHost {
     process: { v86: unknown };
@@ -155,6 +156,34 @@ function fillFindData32(structPtr: number, entry: VfsEntry, host: Vc9IoHost): vo
     writeTimeT(structPtr, FINDDATA32_OFFSETS.time_create, false, time);
     writeTimeT(structPtr, FINDDATA32_OFFSETS.time_access, false, time);
     writeTimeT(structPtr, FINDDATA32_OFFSETS.time_write, false, time);
+}
+
+interface FindLayout { times: readonly [number, number, number]; time64: boolean; size: number; size64: boolean; name: number; wide: boolean; bytes: number }
+
+export const FIND_LAYOUTS = {
+    finddata64: { times: [8, 16, 24], time64: true, size: 32, size64: true, name: 40, wide: false, bytes: 300 },
+    finddatai64: { times: [4, 8, 12], time64: false, size: 16, size64: true, name: 24, wide: false, bytes: 284 },
+    wfinddata32: { times: [4, 8, 12], time64: false, size: 16, size64: false, name: 20, wide: true, bytes: 540 },
+    wfinddatai64: { times: [4, 8, 12], time64: false, size: 16, size64: true, name: 24, wide: true, bytes: 544 },
+    wfinddata64i32: { times: [8, 16, 24], time64: true, size: 32, size64: false, name: 36, wide: true, bytes: 556 },
+    wfinddata64: { times: [8, 16, 24], time64: true, size: 32, size64: true, name: 40, wide: true, bytes: 560 },
+} as const satisfies Record<string, FindLayout>;
+
+function fillFindLayout(layout: FindLayout): (structPtr: number, entry: VfsEntry, host: Vc9IoHost) => void {
+    return (structPtr, entry, host) => {
+        host.memset(structPtr, 0, layout.bytes);
+        if (layout.wide) {
+            const n = Math.min(entry.name.length, 259);
+            for (let i = 0; i < n; i++) Mem.writeUint16(structPtr + layout.name + i * 2, entry.name.charCodeAt(i));
+        } else {
+            writeFindName(structPtr, layout.name, 260, entry.name);
+        }
+        Mem.writeUint32(structPtr + layout.size, entry.size >>> 0);
+        if (layout.size64) Mem.writeUint32(structPtr + layout.size + 4, Math.floor(entry.size / 0x100000000) >>> 0);
+        Mem.writeUint32(structPtr, findAttrib(entry));
+        const time = unixTimeOf(entry);
+        for (const at of layout.times) writeTimeT(structPtr, at, layout.time64, time);
+    };
 }
 
 /*
@@ -325,12 +354,13 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         filespecPtr: number,
         dataPtr: number,
         fill: (structPtr: number, entry: VfsEntry, h: Vc9IoHost) => void,
+        wide = false,
     ): number => {
         if (!filespecPtr || !dataPtr) {
             host.setErrno(22);
             return -1;
         }
-        const { dir, pattern } = parseFilespec(host.readCString(filespecPtr, 512));
+        const { dir, pattern } = parseFilespec(wide ? readCrtWString(filespecPtr, 512) : host.readCString(filespecPtr, 512));
         const vfs = System.getInstance().fileSystem;
         // Relative dirs stay relative — vfs.resolvePath owns the current directory,
         // and it is the same one openSync resolves against.
@@ -395,6 +425,32 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         fillFindData32(dataPtr, state.entries[state.index]!, host);
         return 0;
     };
+
+    const findNextImpl = (handle: number, dataPtr: number, fill: (structPtr: number, entry: VfsEntry, h: Vc9IoHost) => void): number => {
+        const state = findHandles.get(handle);
+        if (!state || !dataPtr) {
+            host.setErrno(18);
+            return -1;
+        }
+        state.index++;
+        if (state.index >= state.entries.length) {
+            host.setErrno(18);
+            return -1;
+        }
+        fill(dataPtr, state.entries[state.index]!, host);
+        return 0;
+    };
+
+    for (const [suffix, layout, wide] of [
+        ["64", FIND_LAYOUTS.finddata64, false], ["i64", FIND_LAYOUTS.finddatai64, false],
+        ["", FIND_LAYOUTS.wfinddata32, true], ["i64", FIND_LAYOUTS.wfinddatai64, true],
+        ["64i32", FIND_LAYOUTS.wfinddata64i32, true], ["64", FIND_LAYOUTS.wfinddata64, true],
+    ] as const) {
+        const fill = fillFindLayout(layout);
+        const prefix = wide ? "_w" : "_";
+        exports[`${prefix}findfirst${suffix}`] = withCrtReadFault((_ctx, _mem, args) => findFirstImpl(args[0] ?? 0, args[1] ?? 0, fill, wide));
+        exports[`${prefix}findnext${suffix}`] = (_ctx, _mem, args) => findNextImpl(args[0] ?? 0, args[1] ?? 0, fill);
+    }
 
     exports["_findclose"] = (_ctx, _mem, args) => {
         const handle = args[0] ?? 0;
