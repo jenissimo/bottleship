@@ -50,6 +50,8 @@ import {
     i32ToFloat,
 } from "../../../audio/audio-ring-buffer";
 import { Mem } from "../../core/memory/mem-accessor";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import type { SaveValue } from "../../savestate/value-codec";
 import {
     ALContextSpatial, ALListenerState, ALSourceSpatial,
     createALListenerSab, createContextSpatial, createListenerState, createSourceSpatial,
@@ -273,6 +275,54 @@ function listenerParamFloats(param: number): number {
 
 let audioIdCounter = 0x0A000001;
 
+export const OPENAL_FIELDS = {
+    name: 'transient', exports: 'host', process: 'host', nextDeviceId: 'save', nextContextId: 'save', nextSourceId: 'save',
+    nextBufferId: 'save', currentContext: 'save', currentDevice: 'save', buffers: 'save', sources: 'save', stringPtrs: 'save',
+    lastPumpAllMs: 'transient', alcError: 'save', listener: 'save', global: 'save', listenerSab: 'host', fv: 'transient',
+} as const satisfies Record<string, FieldPolicy>;
+
+export const OPENAL_SOURCE_FIELDS = {
+    id: 'save', state: 'save', bufferId: 'save', gain: 'save', pitch: 'save', looping: 'save', spatial: 'save', queue: 'save',
+    processedBuffers: 'save', stream: 'derive', audioId: 'host', sab: 'host', streamAudioId: 'host',
+} as const satisfies Record<keyof ALSource, FieldPolicy>;
+
+export interface OpenALSourceState {
+    id: number;
+    state: number;
+    bufferId: number;
+    gain: number;
+    pitch: number;
+    looping: boolean;
+    spatial: ALSourceSpatial;
+    queue: number[];
+    processedBuffers: number[];
+}
+
+export interface OpenALState {
+    counters: [number, number, number, number];
+    currentContext: number;
+    currentDevice: number;
+    alcError: number;
+    buffers: ALBuffer[];
+    sources: OpenALSourceState[];
+    strings: Array<[string, number]>;
+    listener: ALListenerState;
+    global: ALContextSpatial;
+}
+
+export const OPENAL_SCHEMA = {
+    module: OPENAL_FIELDS,
+    source: OPENAL_SOURCE_FIELDS,
+    buffer: ['bitsPerSample', 'channels', 'data', 'format', 'id', 'sampleRate'],
+    sourceState: stateKeys<OpenALSourceState>({
+        id: true, state: true, bufferId: true, gain: true, pitch: true, looping: true, spatial: true, queue: true, processedBuffers: true,
+    }),
+    state: stateKeys<OpenALState>({
+        counters: true, currentContext: true, currentDevice: true, alcError: true, buffers: true, sources: true, strings: true,
+        listener: true, global: true,
+    }),
+};
+
 // ── OpenAL Module (wrap_oal.dll) ─────────────────────────────────────────────
 
 export class OpenAL implements IModule {
@@ -305,7 +355,59 @@ export class OpenAL implements IModule {
     /** Scratch for every *fv marshal — six floats covers AL_ORIENTATION, the widest. */
     private readonly fv = new Float32Array(6);
 
+    captureSavestate(): OpenALState {
+        return {
+            counters: [this.nextDeviceId, this.nextContextId, this.nextSourceId, this.nextBufferId],
+            currentContext: this.currentContext,
+            currentDevice: this.currentDevice,
+            alcError: this.alcError,
+            buffers: [...this.buffers.values()].map(b => ({ ...b })),
+            sources: [...this.sources.values()].map(src => ({
+                id: src.id, state: src.state, bufferId: src.bufferId, gain: src.gain, pitch: src.pitch, looping: src.looping,
+                spatial: { ...src.spatial }, queue: src.queue.map(e => e.bufId), processedBuffers: [...src.processedBuffers],
+            })),
+            strings: [...this.stringPtrs],
+            listener: { ...this.listener },
+            global: { ...this.global },
+        };
+    }
+
+    restoreSavestate(s: OpenALState): void {
+        for (const src of this.sources.values()) {
+            this.unregisterAudio(src);
+            this.releaseStream(src);
+        }
+        [this.nextDeviceId, this.nextContextId, this.nextSourceId, this.nextBufferId] = s.counters;
+        this.currentContext = s.currentContext;
+        this.currentDevice = s.currentDevice;
+        this.alcError = s.alcError;
+        this.buffers = new Map(s.buffers.map(b => [b.id, { ...b }]));
+        this.stringPtrs = new Map(s.strings);
+        this.listener = { ...s.listener };
+        this.global = { ...s.global };
+        this.listenerSab = null;
+        this.sources = new Map(s.sources.map(saved => [saved.id, {
+            id: saved.id, state: saved.state, bufferId: saved.bufferId, gain: saved.gain, pitch: saved.pitch, looping: saved.looping,
+            spatial: { ...saved.spatial },
+            queue: saved.queue.map(bufId => ({ bufId, bytes: this.buffers.get(bufId)?.data.byteLength ?? 0, appended: 0, end: -1 })),
+            processedBuffers: [...saved.processedBuffers], stream: null, audioId: 0, sab: null, streamAudioId: 0,
+        } satisfies ALSource]));
+        if (this.currentContext) this.publishListener();
+        for (const src of this.sources.values()) {
+            if (src.state === AL_PLAYING) this.playSource(src.id);
+        }
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'openal', version: 1, order: 80, covers: ['wrap_oal', 'openal32'], schema: OPENAL_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as OpenALState),
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         // ── ALC (context management) ─────────────────────────────────────
@@ -1371,11 +1473,21 @@ export class OpenAL implements IModule {
 
 export class ALUT implements IModule {
     name = "alut";
+
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
     private errorStringPtr = 0;
 
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'alut', version: 1, order: 80, covers: ['alut'], schema: { state: ['errorStringPtr'] } as unknown as SaveValue,
+            capture: () => ({ errorStringPtr: this.errorStringPtr }),
+            restore: (saved) => { this.errorStringPtr = (saved as { errorStringPtr: number }).errorStringPtr; },
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         this.exports["alutInit"] = () => {
