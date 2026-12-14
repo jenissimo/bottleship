@@ -8,6 +8,7 @@ import type { WindowObject } from '../windowing/window-manager';
 import { Logger, LogCategory } from '../../core/logger';
 import { getAbsoluteWindowPosition, clampToCursorClip, getVirtualScreenRect, getWindowByHandle, getDoubleClickTimeMs } from '../../modules/user32/shared-state';
 import { vkToDik } from '../../modules/dinput/dinput-vk-dik';
+import { gamepadPovAngle } from '../../modules/dinput/emulated-gamepad';
 import { TimeService } from '../time';
 import { markJoystickInputLost } from '../../modules/dinput/device-presence';
 import { broadcastGamepadDeviceChange } from '../../modules/user32/device-notify';
@@ -98,6 +99,7 @@ const DIJOFS_X = 0;
 const DIJOFS_Y = 4;
 const DIJOFS_RX = 12;
 const DIJOFS_RY = 16;
+const DIJOFS_POV0 = 32;
 const DIJOFS_BUTTON0 = 48;
 
 const KEY_STATE_BYTES = 256;
@@ -1471,6 +1473,9 @@ export class InputManager {
                 pushEvent(axisOfs[i], val | 0);
             }
         }
+
+        const pov = gamepadPovAngle(buttonsMask);
+        if (pov !== gamepadPovAngle(this.dinputGamepadPrevButtons)) pushEvent(DIJOFS_POV0, pov | 0);
 
         const changed = buttonsMask ^ this.dinputGamepadPrevButtons;
         for (let i = 0; i < 32; i++) {

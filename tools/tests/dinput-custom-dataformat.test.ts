@@ -5,6 +5,7 @@ import { expect, test } from 'bun:test';
 import { DInput } from '../../src/worker/modules/dinput/dinput';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
+import { InputManager } from '../../src/worker/runtime/input/input-manager';
 
 type Kind = 'mouse' | 'keyboard' | 'joystick';
 function fixture(kind: Kind) {
@@ -231,4 +232,33 @@ test('buffered reads with a read-only destination or invalid count pointer keep 
     expect(f.view.getUint32(0x2100, true)).toBe(2);
     expect(withReadOnly([], () => call(0x2200, 0x2100))).toBe(0);
     expect(f.events).toHaveLength(0);
+});
+
+test('a POV-only joystick format receives hat changes from the real InputManager through PEEK and drain', () => {
+    const f = fixture('joystick');
+    expect(f.setFormat([{ offset: 0, type: 0x10 | (4 << 8) }], 4)).toBe(0);
+    const im = new InputManager({ getKeyboardTargetWindow: () => undefined } as any);
+    im.setDInputGamepadBufferSize(16);
+    const feed = im as unknown as { _bufferDInputGamepadEvents(buttons: number, axes: [number, number, number, number], connected: boolean): void };
+    const sys = System.getInstance() as any, previous = sys.inputManager; sys.inputManager = im;
+    const read = (flags = 0) => {
+        f.view.setUint32(0x2100, 4, true); f.view.setUint32(0x2000, 0x1234, true);
+        const hr = f.invoke('GetDeviceData', [16, 0x2200, 0x2100, flags]);
+        const count = f.view.getUint32(0x2100, true);
+        return { hr, data: Array.from({ length: count }, (_, i) => [f.view.getUint32(0x2200 + i * 16, true), f.view.getUint32(0x2204 + i * 16, true)]) };
+    };
+    try {
+        const up = 1 << 12, right = 1 << 15;
+        feed._bufferDInputGamepadEvents(up, [0, 0, 0, 0], true);
+        feed._bufferDInputGamepadEvents(up | right, [0, 0, 0, 0], true);
+        feed._bufferDInputGamepadEvents(0, [0, 0, 0, 0], true);
+        const expected = [[0, 0], [0, 4500], [0, 0xffffffff]];
+        expect(read(1)).toEqual({ hr: 0, data: expected });
+        expect(im.getDInputGamepadEventCount()).toBeGreaterThan(3);
+        expect(read(1)).toEqual({ hr: 0, data: expected });
+        f.view.setUint32(0x2100, 3, true);
+        expect(read()).toEqual({ hr: 0, data: expected });
+        expect(read()).toEqual({ hr: 0, data: [] });
+        expect(im.getDInputGamepadEventCount()).toBe(0);
+    } finally { sys.inputManager = previous; }
 });
