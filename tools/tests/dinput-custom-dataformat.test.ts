@@ -27,7 +27,8 @@ function fixture(kind: Kind) {
     };
     const di = new DInput(); di.initialize(process);
     const device: any = { deviceType: kind, dataFormat: kind, acquired: false, isActionMapped: false,
-        mouseInitialized: true, lastDInputAccumX: 0, lastDInputAccumY: 0 };
+        mouseInitialized: true, lastDInputAccumX: 0, lastDInputAccumY: 0,
+        bufferedValue: (_offset: number, raw: number) => raw };
     (di as any).getDevice = () => device;
     const invoke = (name: string, args: number[]) => di.exports[`IDirectInputDeviceA_${name}`]!({ esp: 0x2000 } as any, mem, [0x777, ...args]);
     function setFormat(objects = [{ offset: 8, type: kind === 'mouse' ? 1 : (0x11 << 8) | 4 }], bytes = 32) {
