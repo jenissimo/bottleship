@@ -375,7 +375,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
     exports['glTexSubImage2D'] = (_c, _m, args): number => {
         const target = args[0] >>> 0;
-        const _level = args[1] | 0;
+        const level = args[1] | 0;
         const xoffset = args[2] | 0;
         const yoffset = args[3] | 0;
         const width = args[4] | 0;
@@ -384,7 +384,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const type = args[7] >>> 0;
         const pixels = args[8] >>> 0;
 
-        if (target !== GL_TEXTURE_2D) return 0;
+        if (target !== GL_TEXTURE_2D || level !== 0) return 0;
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
         const tex = ctx.textures.get(texId);
         if (!tex || !tex.data || pixels === 0) return 0;
