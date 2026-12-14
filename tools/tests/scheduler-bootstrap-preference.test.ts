@@ -1,0 +1,64 @@
+import { describe, expect, test } from "bun:test";
+import { Scheduler, BOOTSTRAP_PREFERENCE_QUANTA } from "../../src/worker/core/scheduler/scheduler";
+import { ThreadState, DEFAULT_SCHEDULER_CONFIG, type Thread, type V86Cpu } from "../../src/worker/core/scheduler/types";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { createInitialContext } from "../../src/worker/core/scheduler/scheduler-context";
+import { TARGET_INSN_PER_MS } from "../../src/worker/core/scheduler/timing";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+
+const QUANTUM = DEFAULT_SCHEDULER_CONFIG.minQuantumMs * TARGET_INSN_PER_MS;
+
+function fakeCpu(wallClockQuantumMs?: number): V86Cpu {
+    const instruction_counter = new Int32Array(1);
+    const instruction_pointer = new Int32Array(1);
+    instruction_pointer[0] = 0x00401000;
+    return {
+        reg32: new Int32Array(8), instruction_pointer, flags: new Int32Array(1), sreg: new Int16Array(8),
+        segment_offsets: new Int32Array(8), instruction_counter, is_jumping: false,
+        ...(wallClockQuantumMs === undefined ? {} : { wallClockQuantumMs }),
+    } as unknown as V86Cpu;
+}
+
+function mkThread(id: number, priority: number): Thread {
+    return {
+        id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }),
+        state: ThreadState.READY, context: createInitialContext(0x00402000 + id * 0x10, 0x00290000 - id * 0x1000),
+        stackBase: 0x00200000, stackSize: 0x00100000, stackTop: 0x00300000, startAddress: 0x00401000, parameter: 0,
+        waitInfo: null, exitCode: null, tlsValues: new Map(), lastError: 0, suspendCount: 0, priority,
+        lastSwitchTime: 0, lastSwitchInsn: 0, tebAddress: 0x00050000 + id * 0x1000, kernelPinCount: 0,
+        apcQueue: [], quitPosted: false, quitExitCode: 0, asyncParkGeneration: 0,
+    };
+}
+
+function scene() {
+    Mem.bind(() => new Uint8Array(0x100000));
+    const s = new Scheduler();
+    const any = s as any;
+    const main = mkThread(1, 2);
+    const worker = mkThread(3, 0);
+    for (const t of [main, worker]) any.threads.set(t.id, t);
+    any.runQueue.push(main.id, worker.id);
+    any.bootstrapUntilFirstWait.add(worker.id);
+    return { any, main, worker };
+}
+
+describe("scheduler/new-thread preference", () => {
+    test("a new thread is preferred over a higher-priority ready thread until it has run its budget", () => {
+        const { any, worker } = scene();
+        const cpu = fakeCpu();
+        any.threadRetiredInsns.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(3);
+        any.threadRetiredInsns.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
+        expect(any.bootstrapUntilFirstWait.has(worker.id)).toBe(false);
+    });
+
+    test("on a wall-clock quantum the budget is the new thread's own running time", () => {
+        const { any, worker } = scene();
+        const cpu = fakeCpu(20);
+        any.threadCpuMs.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * 20 - 1);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(3);
+        any.threadCpuMs.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * 20);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
+    });
+});
