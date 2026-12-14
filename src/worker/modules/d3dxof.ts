@@ -8,7 +8,8 @@ import { System } from '../core/system';
 import { readXBinary } from './d3dxof/x-binary';
 import { readXTemplates, type XTemplate } from './d3dxof/x-templates';
 import { isXText, readXTemplateText } from './d3dxof/x-template-text';
-import { readXText, xGuidKey, type XDataObject } from './d3dxof/x-text';
+import { readXFile } from './d3dxof/x-file';
+import { xGuidKey, type XDataObject } from './d3dxof/x-text';
 import { savestateParticipants, savestatesEnabled } from '../savestate/participant';
 import type { SaveValue } from '../savestate/value-codec';
 
@@ -230,7 +231,7 @@ export class D3dxof implements IModule {
         if(!bytes)return FILENOTFOUND;
         if(!this.valid(out,4,true))return BADVALUE;
         try {
-            const templates=new Map(state.templates), objects=readXText(bytes,templates), names=new Map<string,XDataObject>();
+            const templates=new Map(state.templates), objects=readXFile(bytes,templates), names=new Map<string,XDataObject>();
             const ids=new Map<string,XDataObject>();
             const collect=(items:XDataObject[])=>{for(const node of items){if(node.name)names.set(node.name,node);if(node.id)ids.set(xGuidKey(node.id),node);
                 collect(node.children.filter((c):c is XDataObject=>!('reference' in c)));}};collect(objects);

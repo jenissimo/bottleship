@@ -25,8 +25,8 @@ describe('binary DirectX .x records', () => {
         const number = new Uint8Array(8); new DataView(number.buffer).setFloat64(0, -0.25, true);
         const bytes = join(header('0064'), record(2,0,1,0,0,0,65,20,0,0,0),
             record(2,0,1,0,0,0,66,19,0), record(7,0,1,0,0,0), number);
-        expect(readXBinary(bytes)).toEqual([{kind:'string',value:'A'}, {kind:'punct',code:20},
-            {kind:'string',value:'B'}, {kind:'punct',code:19}, {kind:'floats',value:[-0.25]}]);
+        expect(readXBinary(bytes)).toEqual([{kind:'string',value:'A',bytes:Uint8Array.of(65)}, {kind:'punct',code:20},
+            {kind:'string',value:'B',bytes:Uint8Array.of(66)}, {kind:'punct',code:19}, {kind:'floats',value:[-0.25]}]);
     });
     test('rejects invalid headers and truncated or oversized records', () => {
         for (const bytes of [record(1), join(header(),record(1,0,255,255,255,255)),
