@@ -746,7 +746,7 @@ export class DInput implements IModule {
             id: 'dinput', version: 3, order: 62, covers: ['dinput', 'dinput8'],
             schema: schema as unknown as SaveValue,
             migrations: {
-                1: { schemaHash: 'd7eaf2cafce58a42', migrate: saved => saved },
+                1: { schemaHash: ['d7eaf2cafce58a42', '444accd3b36d124d'], migrate: saved => saved },
                 2: { schemaHash: '4a4c3705852d0d51', migrate: saved => saved },
             },
             capture: () => ({
