@@ -11,7 +11,7 @@ import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
-import { createWglExports, createWglState, resetWglState, type WglState } from "./wgl";
+import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
@@ -93,7 +93,7 @@ export class OpenGL32 implements IModule {
         this.wgl = createWglState();
         this.restoreDebt = createRestoreDebt();
         this.context = createOpenGLContext(process);
-        this.context.presenter = new OpenGLPresenter(this.context);
+        this.context.presenter = new OpenGLPresenter(this.context, () => wglSwapInterval(this.wgl));
 
         Object.assign(this.exports, createStateExports(this.context));
         Object.assign(this.exports, createMatrixExports(this.context));
