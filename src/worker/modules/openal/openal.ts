@@ -296,6 +296,7 @@ export interface OpenALSourceState {
     spatial: ALSourceSpatial;
     queue: number[];
     processedBuffers: number[];
+    playOffset: number;
 }
 
 export interface OpenALState {
@@ -316,6 +317,7 @@ export const OPENAL_SCHEMA = {
     buffer: ['bitsPerSample', 'channels', 'data', 'format', 'id', 'sampleRate'],
     sourceState: stateKeys<OpenALSourceState>({
         id: true, state: true, bufferId: true, gain: true, pitch: true, looping: true, spatial: true, queue: true, processedBuffers: true,
+        playOffset: true,
     }),
     state: stateKeys<OpenALState>({
         counters: true, currentContext: true, currentDevice: true, alcError: true, buffers: true, sources: true, strings: true,
@@ -365,11 +367,27 @@ export class OpenAL implements IModule {
             sources: [...this.sources.values()].map(src => ({
                 id: src.id, state: src.state, bufferId: src.bufferId, gain: src.gain, pitch: src.pitch, looping: src.looping,
                 spatial: { ...src.spatial }, queue: src.queue.map(e => e.bufId), processedBuffers: [...src.processedBuffers],
+                playOffset: this.playOffsetOf(src),
             })),
             strings: [...this.stringPtrs],
             listener: { ...this.listener },
             global: { ...this.global },
         };
+    }
+
+    private playOffsetOf(src: ALSource): number {
+        if (src.state !== AL_PLAYING && src.state !== AL_PAUSED) return 0;
+        if (src.sab) {
+            return getCtrl(src.sab, CTRL_STATE) === STATE_STOPPED ? 0 : getCtrl(src.sab, CTRL_PLAY_CURSOR);
+        }
+        if (!src.stream) return 0;
+        this.pumpStream(src);
+        const st = src.stream;
+        const head = src.queue.find(e => e.bytes > 0);
+        if (!st || !head) return 0;
+        const start = head.end >= 0 ? head.end - head.bytes : st.written - head.appended;
+        const into = Math.min(Math.max(0, this.streamPlayed(st) - start), head.bytes);
+        return into - into % st.frameBytes;
     }
 
     restoreSavestate(s: OpenALState): void {
@@ -393,8 +411,13 @@ export class OpenAL implements IModule {
             processedBuffers: [...saved.processedBuffers], stream: null, audioId: 0, sab: null, streamAudioId: 0,
         } satisfies ALSource]));
         if (this.currentContext) this.publishListener();
-        for (const src of this.sources.values()) {
-            if (src.state === AL_PLAYING) this.playSource(src.id);
+        for (const saved of s.sources) {
+            if (saved.state !== AL_PLAYING && saved.state !== AL_PAUSED) continue;
+            const src = this.sources.get(saved.id)!;
+            const head = src.queue.find(e => e.bytes > 0);
+            if (head) head.appended = saved.playOffset;
+            this.playSource(src.id, head ? 0 : saved.playOffset);
+            if (saved.state === AL_PAUSED) this.pauseSource(src.id);
         }
     }
 
@@ -1105,7 +1128,7 @@ export class OpenAL implements IModule {
 
     // ── Playback engine ──────────────────────────────────────────────────
 
-    private playSource(sourceId: number): void {
+    private playSource(sourceId: number, startByte = 0): void {
         const src = this.sources.get(sourceId);
         if (!src) return;
 
@@ -1162,6 +1185,11 @@ export class OpenAL implements IModule {
         // Register with AudioWorklet
         const audioId = audioIdCounter++;
         (self as any).postMessage({ type: "audio_register", payload: { id: audioId, sab } });
+
+        if (startByte > 0) {
+            setCtrl(sab, CTRL_PLAY_CURSOR, startByte);
+            setCtrl(sab, CTRL_RESERVED, 1);
+        }
 
         // Start playing
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
