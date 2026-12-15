@@ -10,7 +10,7 @@ import { System, type HostView } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { getVirtualScreenRect, windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { installHostViewPolicy, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
+import { growScreenForPresentedRoot, installHostViewPolicy, refreshHostView, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
 import { EmulatorConfig } from '../../src/worker/core/emulator-config-manager';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { publishPresentedClient, setPresentingDeviceWindowListener } from '../../src/worker/runtime/windowing/fullscreen-window';
@@ -329,4 +329,33 @@ test('the GDI menu occupies the strip above the foreground window client view', 
     makeWindow(HWND, FRAMED, 40, 40, 560, 400, { hMenu: 0x50001 });
     System.getInstance().refreshHostView();
     expect(view()).toEqual({ x: 40, y: 21, width: 560, height: 419 });
+});
+
+test('a presented window larger than the screen grows the screen to hold it; an unpresented one stays clipped', () => {
+    installHostViewPolicy({ registerForegroundWindowObserver: () => {} } as never);
+    try {
+        makeWindow(HWND, POPUP, 0, 0, 640, 480);
+        publishPresentedClient(HWND);
+        published.length = 0;
+        windows.get(HWND)!.width = 1280; windows.get(HWND)!.height = 960;
+        makeWindow(OTHER, FRAMED, 0, 0, 900, 700);
+        foreground = OTHER;
+        growScreenForPresentedRoot();
+        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 640, bottom: 480 });
+        windows.delete(OTHER);
+        foreground = HWND;
+        refreshHostView();
+        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 1280, bottom: 960 });
+        expect(System.getInstance().emulatedDisplayMode).toMatchObject({ width: 1280, height: 960 });
+        expect(view()).toEqual({ x: 0, y: 0, width: 1280, height: 960 });
+        windows.get(HWND)!.width = 1024; windows.get(HWND)!.height = 768;
+        refreshHostView();
+        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 1280, bottom: 960 });
+        expect(view()).toEqual({ x: 0, y: 0, width: 1024, height: 768 });
+        expect(published).toEqual([{ x: 0, y: 0, width: 1280, height: 960 }, { x: 0, y: 0, width: 1024, height: 768 }]);
+    } finally {
+        publishPresentedClient(0);
+        clearPresentedClientRect();
+        setPresentingDeviceWindowListener(null);
+    }
 });

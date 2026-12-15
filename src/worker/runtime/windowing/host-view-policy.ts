@@ -97,8 +97,20 @@ export function selectHostView(out: HostView): void {
     out.height = y1 - y0;
 }
 
-/** Re-derive V after anything it depends on changed; publishes only a change. */
+export function growScreenForPresentedRoot(): void {
+    const system = System.getInstance();
+    if (EmulatorConfig.getInstance().showWholeDesktop || system.ddrawContext?.cooperative?.exclusive) return;
+    const root = foregroundRoot(system.windowManager?.getForegroundHwnd?.() ?? 0);
+    if (!root || !root.visible || (root.style & WS_MINIMIZE) !== 0 || !presentsIntoRoot(root)) return;
+    const screen = getVirtualScreenRect();
+    if (root.x < screen.left || root.y < screen.top || root.width <= 0 || root.height <= 0) return;
+    const right = root.x + root.width, bottom = root.y + root.height;
+    if (right <= screen.right && bottom <= screen.bottom) return;
+    system.requestHostResize(Math.max(right, screen.right) - screen.left, Math.max(bottom, screen.bottom) - screen.top, { modeSet: true });
+}
+
 export function refreshHostView(): void {
+    growScreenForPresentedRoot();
     System.getInstance().refreshHostView();
 }
 
