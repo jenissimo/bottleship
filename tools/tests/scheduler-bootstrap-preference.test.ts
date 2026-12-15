@@ -46,9 +46,9 @@ describe("scheduler/new-thread preference", () => {
     test("a new thread is preferred over a higher-priority ready thread until it has run its budget", () => {
         const { any, worker } = scene();
         const cpu = fakeCpu();
-        any.threadRetiredInsns.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1);
+        any.bootstrapRan.set(worker.id, [0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1]);
         expect(any.pickNextRunnable(2, cpu)?.id).toBe(3);
-        any.threadRetiredInsns.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM);
+        any.bootstrapRan.set(worker.id, [0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM]);
         expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
         expect(any.bootstrapUntilFirstWait.has(worker.id)).toBe(false);
     });
@@ -56,9 +56,40 @@ describe("scheduler/new-thread preference", () => {
     test("on a wall-clock quantum the budget is the new thread's own running time", () => {
         const { any, worker } = scene();
         const cpu = fakeCpu(20);
-        any.threadCpuMs.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * 20 - 1);
+        any.bootstrapRan.set(worker.id, [BOOTSTRAP_PREFERENCE_QUANTA * 20 - 1, 0]);
         expect(any.pickNextRunnable(2, cpu)?.id).toBe(3);
-        any.threadCpuMs.set(worker.id, BOOTSTRAP_PREFERENCE_QUANTA * 20);
+        any.bootstrapRan.set(worker.id, [BOOTSTRAP_PREFERENCE_QUANTA * 20, 0]);
         expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
+    });
+
+    test("the budget already spent survives a savestate, in the same scheduler and in a new one", () => {
+        const { any, worker } = scene();
+        const cpu = fakeCpu();
+        any.bootstrapRan.set(worker.id, [0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM]);
+        const saved = any.captureState(() => 0);
+        expect(saved.bootstrapRan).toEqual([[worker.id, 0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM]]);
+
+        any.restoreState(structuredClone(saved), () => undefined);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
+
+        const fresh = scene();
+        fresh.any.restoreState(structuredClone(saved), () => undefined);
+        expect(fresh.any.pickNextRunnable(2, cpu)?.id).toBe(1);
+    });
+
+    test("a partly spent budget is kept across a restore and a restart begins at zero", () => {
+        const { any, worker } = scene();
+        const cpu = fakeCpu();
+        any.bootstrapRan.set(worker.id, [0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1]);
+        const saved = structuredClone(any.captureState(() => 0));
+        const fresh = scene();
+        fresh.any.restoreState(saved, () => undefined);
+        expect(fresh.any.bootstrapRan.get(worker.id)).toEqual([0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1]);
+        expect(fresh.any.pickNextRunnable(2, cpu)?.id).toBe(3);
+
+        fresh.any.bootstrapUntilFirstWait.delete(worker.id);
+        fresh.any.bootstrapRan.delete(worker.id);
+        fresh.any.enqueueBootstrapToFirstWait(worker.id);
+        expect(fresh.any.bootstrapRan.get(worker.id)).toEqual([0, 0]);
     });
 });
