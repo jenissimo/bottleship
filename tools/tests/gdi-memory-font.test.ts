@@ -171,3 +171,30 @@ test('MapFont allocates only for a writable output and rolls back failed publica
     expect(mapFont()).toBe(0);
     expect(gdi.objects.has(Mem.readUint32(128)!)).toBe(true);
 });
+
+test('GetGlyphIndicesW returns virtual glyphs for present characters and marks missing glyphs', async () => {
+    await install();
+    const src = 0x10000, dst = 0x10010;
+    const input = [0x41, 0xe4, 0x378, 0xffff];
+    input.forEach((unit, i) => view().setUint16(src + i * 2, unit, true));
+    memory.fill(0x55, dst - 1, dst + 9);
+    expect(call('GetGlyphIndicesW', [1, src, 4, dst, 1])).toBe(4);
+    expect(Array.from(new Uint16Array(memory.buffer, dst, 4))).toEqual([0x41, 0xe4, 0xffff, 0xffff]);
+    expect(memory[dst - 1]).toBe(0x55);
+    expect(memory[dst + 8]).toBe(0x55);
+    expect(call('GetGlyphIndicesW', [1, src, 4, src, 0])).toBe(4);
+    expect(Array.from(new Uint16Array(memory.buffer, src, 4))).toEqual([0x41, 0xe4, 0, 0]);
+});
+
+test('GetGlyphIndicesW checks the entire range before writing, including unaligned input', () => {
+    const src = 0x10001, dst = 0x10011;
+    view().setUint16(src, 0x49, true);
+    view().setUint16(dst, 0x5555, true);
+    for (const args of [[0, src, 1, dst, 1], [1, 0, 1, dst, 1], [1, src, -1, dst, 1],
+        [1, memory.length - 1, 1, dst, 1], [1, src, 1, memory.length - 1, 1], [1, src, 1, 0, 1]]) {
+        expect(call('GetGlyphIndicesW', args)).toBe(0xffffffff);
+        expect(view().getUint16(dst, true)).toBe(0x5555);
+    }
+    expect(call('GetGlyphIndicesW', [1, src, 1, dst, 1])).toBe(1);
+    expect(view().getUint16(dst, true)).toBe(0x49);
+});
