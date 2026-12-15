@@ -243,12 +243,16 @@ export function createFolderPathExports(): Record<string, ThunkImplementation> {
 
 export function shellFileTarget(file: string): string {
     const trimmed = file.trim().replace(/^"+|"+$/g, "");
-    const url = /^file:(?:\/\/localhost\/|\/\/\/?)?(.*)$/i.exec(trimmed);
+    const url = /^file:(?:\/\/([^/]*))?(.*)$/i.exec(trimmed);
     if (!url) return trimmed;
-    let path = url[1]!;
-    try { path = decodeURIComponent(path); } catch { path = url[1]!; }
+    const host = url[1] ?? "";
+    if (host !== "" && !/^localhost$/i.test(host) && !/^[a-z][:|]$/i.test(host)) return "";
+    const raw = (/^[a-z][:|]$/i.test(host) ? "/" + host : "") + url[2]!;
+    let path = raw;
+    try { path = decodeURIComponent(raw); } catch { path = raw; }
     if (/^\/[a-z][:|]/i.test(path)) path = path.slice(1);
-    return path.replace(/^([a-z])\|/i, "$1:").replace(/\//g, "\\");
+    path = path.replace(/^([a-z])\|/i, "$1:").replace(/\//g, "\\");
+    return path.startsWith("\\\\") ? "" : path;
 }
 
 export class Shell32 implements IModule {
@@ -281,7 +285,8 @@ export class Shell32 implements IModule {
             directory: string, nShowCmd: number, retainProcess = false,
         ): Promise<ShellLaunch> => {
             const system = System.getInstance();
-            const imagePath = system.resolveImagePath(shellFileTarget(file), directory);
+            const target = shellFileTarget(file);
+            const imagePath = target ? system.resolveImagePath(target, directory) : "";
             if (!imagePath || !system.fileSystem.fileExists(imagePath)) {
                 system.scheduler.setLastError(2);
                 return { value: 2 };
