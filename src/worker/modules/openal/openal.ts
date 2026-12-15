@@ -358,6 +358,7 @@ export class OpenAL implements IModule {
     private readonly fv = new Float32Array(6);
 
     captureSavestate(): OpenALState {
+        for (const src of this.sources.values()) syncSourceState(src);
         return {
             counters: [this.nextDeviceId, this.nextContextId, this.nextSourceId, this.nextBufferId],
             currentContext: this.currentContext,
