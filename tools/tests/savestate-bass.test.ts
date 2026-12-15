@@ -3,7 +3,7 @@ import { buildPcmWavImage } from "@bottleship/formats/audio";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
 import { System } from "../../src/worker/core/system";
-import { Bass, BASS_FIELDS, type BassState } from "../../src/worker/modules/bass";
+import { Bass, BASS_FIELDS, detectAudioPayload, type BassState } from "../../src/worker/modules/bass";
 import { Tapi32, TAPI32_FIELDS } from "../../src/worker/modules/tapi32";
 import { Wtsapi32, WTSAPI32_FIELDS } from "../../src/worker/modules/wtsapi32";
 import { Netapi32, NETAPI32_FIELDS } from "../../src/worker/modules/netapi32";
@@ -50,6 +50,8 @@ function wav(seconds: number, rate: number, seed: number): Uint8Array {
 
 function fileSystem(files: Record<string, Uint8Array>) {
     const fs = {
+        cwd: "",
+        resolvePath: (path: string) => (fs.cwd ? `${fs.cwd}/${path}` : path),
         openSync: (path: string) => (path in files ? { kind: "file", path, position: 0, access: 0, source: "rom" } : null),
         open: async (path: string) => fs.openSync(path),
         getFileSize: (path: string) => files[path]?.length ?? 0,
@@ -195,6 +197,33 @@ describe("bass participant", () => {
         await expect(new Guest(guest.mem).bass.restoreSavestate(saved)).rejects.toThrow(/stream 0x[0-9a-f]+ decodes to 1000 bytes/);
         fileSystem({ "data/click.wav": CLICK });
         await expect(new Guest(guest.mem).bass.restoreSavestate(saved)).rejects.toThrow('"data/music.wav" cannot be read again');
+    });
+
+    test("a sound opened by a relative name survives a change of the current directory", async () => {
+        const first = wav(1, 22050, 3);
+        const second = wav(1, 22050, 4);
+        expect(second.length).toBe(first.length);
+        expect(second).not.toEqual(first);
+        const fs = fileSystem({ "a/music.wav": first, "b/music.wav": second });
+        fs.cwd = "a";
+        const guest = new Guest();
+        expect(await guest.call("BASS_Init", 1, 44100, 0, 0, 0)).toBe(1);
+        const handle = await guest.call("BASS_StreamCreateFile", 0, guest.name("music.wav"), 0, 0, 0);
+        expect(handle).not.toBe(0);
+        fs.cwd = "b";
+        const other = await guest.call("BASS_StreamCreateFile", 0, guest.name("music.wav"), 0, 0, 0);
+        const saved = throughCodec(guest.bass.captureSavestate());
+        expect(saved.streams.map(x => x.fields.source)).toEqual([{ kind: "file", path: "a/music.wav" }, { kind: "file", path: "b/music.wav" }]);
+
+        const fresh = new Guest(guest.mem);
+        await fresh.bass.restoreSavestate(saved);
+        const restored = fresh.bass.captureSavestate();
+        const byHandle = new Map(restored.streams.map(x => [x.fields.handle, x.fields]));
+        expect(byHandle.get(handle)!.source).toEqual({ kind: "file", path: "a/music.wav" });
+        expect(byHandle.get(other)!.source).toEqual({ kind: "file", path: "b/music.wav" });
+        const stored = (fresh.bass as unknown as { streams: Map<number, { fileData: Uint8Array }> }).streams;
+        expect(stored.get(handle)!.fileData).toEqual(detectAudioPayload(first, undefined, 44100).payload);
+        expect(stored.get(other)!.fileData).toEqual(detectAudioPayload(second, undefined, 44100).payload);
     });
 
     test("registers as the participant that covers bass", () => {

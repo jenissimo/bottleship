@@ -353,7 +353,7 @@ export class Bass implements IModule {
             // File-based stream
             const filename = Marshaler.readString(mem, fileArg);
             Logger.log(LogCategory.SYSTEM, `BASS_StreamCreateFile("${filename}", offset=${offset}, len=${length}, flags=0x${flags.toString(16)})`);
-            const normalized = filename.replace(/\\/g, "/");
+            const normalized = self.resolveVfsPath(filename);
             const cacheKey = normalized.toLowerCase();
             const cachedPayload = self.samplePayloadCache.get(cacheKey);
             if (cachedPayload) {
@@ -658,7 +658,7 @@ export class Bass implements IModule {
                 return handle;
             } else {
                 const filename = Marshaler.readString(mem, fileArg);
-                sourceHint = filename.replace(/\\/g, "/");
+                sourceHint = self.resolveVfsPath(filename);
                 const cacheKey = sourceHint.toLowerCase();
                 const cachedPayload = self.samplePayloadCache.get(cacheKey);
                 if (cachedPayload) {
@@ -776,6 +776,10 @@ export class Bass implements IModule {
             sample.maxPlaybacks = view.getUint32(pInfo + BSI_MAX, true);
             return 1;
         };
+    }
+
+    private resolveVfsPath(path: string): string {
+        return System.getInstance().fileSystem.resolvePath(path.replace(/\\/g, "/"));
     }
 
     private async readFileFromVfs(path: string): Promise<Uint8Array | null> {
