@@ -38,3 +38,15 @@ test('CVTT scalar and packed lanes produce the x86 integer-indefinite bit patter
         }
     } finally { machine.dispose(); }
 });
+
+test('packed CVTT converts without the separate truncation step', async () => {
+    const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
+    const provider = await WwtCompiler.fromBytes(wasm, true);
+    const uses = (code: number[], opcode: number) => {
+        const module = provider.translate(Uint8Array.from(code), 0x20000, [], 4 << 20);
+        for (let i = 0; i + 1 < module.length; i++) if (module[i] === 0xfd && module[i + 1] === opcode) return true;
+        return false;
+    };
+    expect(uses([0xf3, 0x0f, 0x5b, 0xc0, 0xc3], 0x69)).toBe(false);
+    expect(uses([0x66, 0x0f, 0xe6, 0xc0, 0xc3], 0x7a)).toBe(false);
+});
