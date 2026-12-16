@@ -134,6 +134,7 @@ import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
 import { Msimg32 } from "./modules/msimg32";
 import { Wing32 } from "./modules/wing32";
+import { D3dxof } from "./modules/d3dxof";
 import { Uxtheme } from "./modules/uxtheme";
 import { Wintrust } from "./modules/wintrust";
 import { Crypt32 } from "./modules/crypt32";
@@ -2902,6 +2903,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const imm32 = new Imm32();
       const msimg32 = new Msimg32();
       const wing32 = new Wing32();
+      const d3dxof = new D3dxof();
       const uxtheme = new Uxtheme();
       const wintrust = new Wintrust();
       const crypt32 = new Crypt32();
@@ -2986,6 +2988,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       imm32.initialize(process);
       msimg32.initialize(process);
       wing32.initialize(process);
+      d3dxof.initialize(process);
       uxtheme.initialize(process);
       wintrust.initialize(process);
       crypt32.initialize(process);
@@ -3067,6 +3070,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(imm32.name, imm32);
       process.registerModule(msimg32.name, msimg32);
       process.registerModule(wing32.name, wing32);
+      process.registerModule(d3dxof.name, d3dxof);
       process.registerModule(uxtheme.name, uxtheme);
       process.registerModule(wintrust.name, wintrust);
       process.registerModule(crypt32.name, crypt32);
@@ -3151,6 +3155,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(imm32.name, imm32.exports);
       process.dispatcher.registerModule(msimg32.name, msimg32.exports);
       process.dispatcher.registerModule(wing32.name, wing32.exports);
+      process.dispatcher.registerModule(d3dxof.name, d3dxof.exports);
       process.dispatcher.registerModule(uxtheme.name, uxtheme.exports);
       process.dispatcher.registerModule(wintrust.name, wintrust.exports);
       process.dispatcher.registerModule(crypt32.name, crypt32.exports);

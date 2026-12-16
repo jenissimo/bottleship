@@ -49,6 +49,7 @@ import { createPaintingExports } from "../../src/worker/modules/gdi32/painting";
 import { registerDDrawParticipant } from "../../src/worker/modules/ddraw/savestate";
 import { WinMM } from "../../src/worker/modules/winmm";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
+import { D3dxof } from "../../src/worker/modules/d3dxof";
 import { D3D9 } from "../../src/worker/modules/d3d9";
 import { Imm32 } from "../../src/worker/modules/imm32";
 import { XInput1_3 } from "../../src/worker/modules/xinput1_3";
@@ -409,7 +410,7 @@ test("imagehlp restores image mappings and clears them for an empty state", asyn
 describe("schema pin and mutation", () => {
     test("participant versions and schema hashes are pinned; a change here needs a version bump", () => {
         registerAllParticipants();
-        const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32(), new D3D9(), new Imm32(), new XInput1_3()]
+        const undo = [new WinMM(), new DSound(), new DInput(), new DMusic(), new OpenGL32(), new D3D9(), new D3dxof(), new Imm32(), new XInput1_3()]
             .map(m => m.registerSavestate());
         const schemas = savestateParticipants.schemas();
         for (const u of undo) u();
@@ -443,6 +444,7 @@ describe("schema pin and mutation", () => {
             "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
             "opengl32": { version: 5, schemaHash: "2ca1f5508ce65350" },
             "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
+            "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 3, schemaHash: "f296a7d6f3e0cd3a" },
             "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },
