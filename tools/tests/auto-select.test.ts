@@ -152,3 +152,12 @@ describe("pad polling is sustained, not incidental", () => {
         expect(padIsSteering(t)).toBe(false);
     });
 });
+
+test("a startup probe followed by idle windows is not pad steering", () => {
+    let t = newPadPollTracker();
+    for (const seq of [1, 1, 1, 2, 2, 0, 3]) {
+        t = notePadPoll(t, seq);
+        expect(padIsSteering(t)).toBe(false);
+    }
+    expect(padIsSteering(notePadPoll(t, 6))).toBe(true);
+});

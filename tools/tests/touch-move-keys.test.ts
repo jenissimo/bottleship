@@ -115,7 +115,13 @@ describe("withMoveKeys retargets the movement control, and only that", () => {
                 for (const k of ["wasd", "arrows", "numpad"] as const) {
                     const l = withMoveKeys(base, k);
                     for (const w of l.widgets) {
-                        if (w.kind === "dpad" || (w.kind === "stick" && w.out === "keys")) {
+                        if (id === "pad" && w.kind === "dpad") {
+                            expect(w.binds).toEqual({
+                                up: { t: "pad", button: 12 }, down: { t: "pad", button: 13 },
+                                left: { t: "pad", button: 14 }, right: { t: "pad", button: 15 },
+                            });
+                            expect(l).toBe(base);
+                        } else if (w.kind === "dpad" || (w.kind === "stick" && w.out === "keys")) {
                             expect(moveKeysOf(w.binds)).toBe(k);
                         }
                     }

@@ -8,6 +8,8 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
+import { offerDesktopMode } from "../../src/worker/core/desktop-mode";
+import { getDisplayModes } from "../../src/worker/modules/user32/system";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { createFactoryExports as createD3D9FactoryExports } from "../../src/worker/modules/d3d9/factory";
@@ -69,6 +71,40 @@ describe("adapter display mode follows the current display mode", () => {
         system.requestHostResize(640, 480);
         expect(adapterMode9().slice(0, 2)).toEqual([1024, 768]);
         expect(adapterMode8().slice(0, 2)).toEqual([1024, 768]);
+    });
+
+    test("absent or invalid host modes leave the manifest and display list intact", () => {
+        const cfg = EmulatorConfig.getInstance();
+        const original = cfg.supportedResolutions;
+        const screen = cfg.screenResolution;
+        for (const request of [undefined, { width: 390, height: 844 }, { width: 1689, height: 780 },
+            { width: NaN, height: 720 }, { width: 4096, height: 2160 }, { width: 1024, height: 0 }]) {
+            offerDesktopMode(cfg, request);
+            expect(cfg.supportedResolutions).toBe(original);
+            expect(cfg.screenResolution).toBe(screen);
+        }
+    });
+
+    test("a host-proportioned desktop is enumerated and superseded by a game mode switch", () => {
+        const cfg = EmulatorConfig.getInstance();
+        const original = cfg.supportedResolutions;
+        const screen = cfg.screenResolution;
+        try {
+            offerDesktopMode(cfg, { width: 1688, height: 780 });
+            const count = cfg.supportedResolutions.length;
+            offerDesktopMode(cfg, { width: 1688, height: 780 });
+            expect(cfg.supportedResolutions.length).toBe(count);
+            expect(cfg.supportedResolutions.slice(0, original.length)).toEqual(original);
+            expect(getDisplayModes().some(m => m.width === 1688 && m.height === 780)).toBeTrue();
+            expect(adapterMode8().slice(0, 2)).toEqual([1688, 780]);
+            expect(adapterMode9().slice(0, 2)).toEqual([1688, 780]);
+            system.requestHostResize(640, 480, { modeSet: true, bpp: 16 });
+            expect(adapterMode9().slice(0, 2)).toEqual([640, 480]);
+            expect(screenCaps()).toEqual([640, 480]);
+        } finally {
+            cfg.supportedResolutions = original;
+            cfg.screenResolution = screen;
+        }
     });
 
     test("only the default adapter answers", () => {

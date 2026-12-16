@@ -121,6 +121,24 @@ const DIPROP_BUFFERSIZE = 1;
 const DIPROP_AXISMODE = 2;
 const DIPROP_GRANULARITY = 3;
 const DIPROP_RANGE = 4;
+
+// DIJOYSTATE offsets for the four absolute axes advertised by EnumObjects.
+const PAD_AXIS_OFFSETS = [0, 4, 12, 16];
+const DEFAULT_PAD_RANGES = [0, 65535, 0, 65535, 0, 65535, 0, 65535];
+
+// Both physical and virtual pads publish signed values. Apply the guest's
+// requested range only at the DirectInput boundary, including buffered reads.
+function padAxis(ranges: readonly number[] | null | undefined, axis: number, raw: number): number {
+    if (!ranges) return raw + 32768;
+    const min = ranges[2 * axis];
+    const max = ranges[2 * axis + 1];
+    if (min === 0 && max === 65535) return raw + 32768;
+    const center = Math.round((min + max) / 2);
+    if (raw <= -32767) return min;
+    if (raw >= 32767) return max;
+    return center + Math.round(raw * (raw < 0 ? center - min : max - center) / 32767);
+}
+
 const DIPROP_KEYNAME = 20;
 /** sizeof(DIPROPSTRING) — DIPROPHEADER(16) + WCHAR wsz[MAX_PATH]. Always WIDE, even
  *  through the ANSI interface; DirectInput rejects any other dwSize. */
@@ -494,6 +512,7 @@ export interface SavedInputDevice {
     actionMapGuid: string;
     seq: number;
     mousePollPrevButtons: number;
+    axisRanges?: number[] | null;
 }
 
 export interface DInputSavestate {
@@ -504,14 +523,14 @@ export interface DInputSavestate {
 export const SAVED_INPUT_DEVICE_KEYS = stateKeys<SavedInputDevice>({
     base: true, deviceType: true, dataFormat: true, isDI8: true, dataSize: true, acquired: true, inputLost: true,
     exclusive: true, lastMouseX: true, lastMouseY: true, notifyEvent: true, isActionMapped: true, actionMap: true,
-    actionMapGuid: true, seq: true, mousePollPrevButtons: true,
+    actionMapGuid: true, seq: true, mousePollPrevButtons: true, axisRanges: true,
 });
 
 export const DINPUT_DEVICE_FIELDS = {
     _deviceType: 'save', dataFormat: 'save', isDI8: 'save', dataSize: 'save', acquired: 'save', inputLost: 'save', exclusive: 'save',
     lastMouseX: 'save', lastMouseY: 'save', lastDInputAccumX: 'derive', lastDInputAccumY: 'derive', mouseInitialized: 'derive',
     notifyEvent: 'save', isActionMapped: 'save', actionMap: 'save', actionMapGuid: 'save', seq: 'save', mousePollPrevButtons: 'save',
-    actionDataPending: 'transient', actionDataOverflowed: 'transient', mouseLatchEpoch: 'derive',
+    actionDataPending: 'transient', actionDataOverflowed: 'transient', mouseLatchEpoch: 'derive', axisRanges: 'save',
 } as const satisfies Record<string, FieldPolicy>;
 
 export const DINPUT_FIELDS = {
@@ -541,6 +560,14 @@ export class DirectInputDeviceObject extends BaseComObject {
     public acquired = false;
     /** Set when the pad was unplugged while acquired; cleared by Acquire. */
     public inputLost = false;
+
+    // A client may only call Acquire after Poll fails. Reporting success before
+    // acquisition leaves it reading an uninitialised state (zero POV means up).
+    poll(): number {
+        if (this.inputLost) return DIERR_INPUTLOST;
+        return this.acquired ? DI_OK : DIERR_NOTACQUIRED;
+    }
+
     public exclusive = false;  // DISCL_EXCLUSIVE requested via SetCooperativeLevel
     public lastMouseX = 0;
     public lastMouseY = 0;
@@ -557,6 +584,48 @@ export class DirectInputDeviceObject extends BaseComObject {
     public actionMapGuid = "";           // guidActionMap string for registry round-trip
     public seq = 0;                      // DIDEVICEOBJECTDATA dwSequence counter
     public mousePollPrevButtons = 0;     // for action-mapped mouse button edges
+    // Adjacent signed min/max pairs in X, Y, Rx, Ry order.
+    public axisRanges: number[] | null = null;
+
+    rangeProperty(view: DataView, ptr: number, write: boolean): number {
+        if (ptr <= 0 || ptr > view.byteLength - 24 ||
+            view.getUint32(ptr, true) !== 24 || view.getUint32(ptr + 4, true) !== 16)
+            return DIERR_INVALIDPARAM;
+        const obj = view.getUint32(ptr + 8, true);
+        const how = view.getUint32(ptr + 12, true);
+        let first = 0, end = 4;
+        if (how === DIPH_DEVICE) {
+            if (obj !== 0) return DIERR_INVALIDPARAM;
+        } else {
+            if (how !== DIPH_BYOFFSET && how !== DIPH_BYID) return DIERR_INVALIDPARAM;
+            const spec = findDeviceObject(getDeviceObjectSpecs(this.deviceType), obj, how);
+            if (!spec) return DIERR_OBJECTNOTFOUND;
+            first = PAD_AXIS_OFFSETS.indexOf(spec.dwOfs);
+            if (first < 0) return DIERR_UNSUPPORTED;
+            end = first + 1;
+        }
+        if (write) {
+            const min = view.getInt32(ptr + 16, true), max = view.getInt32(ptr + 20, true);
+            if (min >= max) return DIERR_INVALIDPARAM;
+            const ranges = this.axisRanges ??= DEFAULT_PAD_RANGES.slice();
+            for (let i = first; i < end; i++) {
+                ranges[2 * i] = min;
+                ranges[2 * i + 1] = max;
+            }
+        } else {
+            const ranges = this.axisRanges ?? DEFAULT_PAD_RANGES;
+            view.setInt32(ptr + 16, ranges[2 * first], true);
+            view.setInt32(ptr + 20, ranges[2 * first + 1], true);
+        }
+        return DI_OK;
+    }
+
+    bufferedValue(offset: number, raw: number): number {
+        if (this.deviceType !== "gamepad" && this.deviceType !== "joystick") return raw;
+        const axis = PAD_AXIS_OFFSETS.indexOf(offset);
+        return axis < 0 ? raw : padAxis(this.axisRanges, axis, raw);
+    }
+
     /** Action-map edges polled but not yet handed to the guest. The poll is destructive
      *  (it advances every entry's lastValue), so anything the caller's array had no room
      *  for — or a count-only/PEEK call — must be carried, not recomputed. */
@@ -573,7 +642,7 @@ export class DirectInputDeviceObject extends BaseComObject {
             dataSize: o.dataSize, acquired: o.acquired, inputLost: o.inputLost, exclusive: o.exclusive,
             lastMouseX: o.lastMouseX, lastMouseY: o.lastMouseY, notifyEvent: o.notifyEvent,
             isActionMapped: o.isActionMapped, actionMap: structuredClone(o.actionMap), actionMapGuid: o.actionMapGuid,
-            seq: o.seq, mousePollPrevButtons: o.mousePollPrevButtons,
+            seq: o.seq, mousePollPrevButtons: o.mousePollPrevButtons, axisRanges: o.axisRanges?.slice() ?? null,
         };
     }
 
@@ -594,6 +663,7 @@ export class DirectInputDeviceObject extends BaseComObject {
         o.actionMapGuid = d.actionMapGuid;
         o.seq = d.seq;
         o.mousePollPrevButtons = d.mousePollPrevButtons;
+        o.axisRanges = d.axisRanges?.slice() ?? null;
         notifyRegistry.restoreEventNotification(o);
         if (o.acquired && o.exclusive && o.deviceType === "mouse") setExclusiveMouseOwner(o, true);
         return o;
@@ -640,7 +710,9 @@ export class DInput implements IModule {
             restore: (d: SavedInputDevice) => DirectInputDeviceObject.restoreObject(d),
         });
         return savestateParticipants.add({
-            id: 'dinput', version: 1, order: 62, covers: ['dinput', 'dinput8'],
+            id: 'dinput', version: 2, order: 62, covers: ['dinput', 'dinput8'],
+            // Ranges are in the device codec. V1 devices have no configured range.
+            migrations: { 1: { schemaHash: "d7eaf2cafce58a42", migrate: saved => saved } },
             schema: {
                 module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
                 state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
@@ -1441,6 +1513,12 @@ export class DInput implements IModule {
             const rguidProp = args[1];
             const pdiph = args[2];
 
+            if (rguidProp === DIPROP_RANGE) {
+                const device = this.getDevice(thisPtr);
+                if (device?.deviceType === "joystick" || device?.deviceType === "gamepad")
+                    return device.rangeProperty(this.freshView(), pdiph, true);
+            }
+
             // DIPROP_BUFFERSIZE is passed as ordinal (low word of rguidProp pointer)
             if ((rguidProp & 0xFFFF0000) === 0 && rguidProp === DIPROP_BUFFERSIZE) {
                 const freshMem = this.getMemory();
@@ -1523,9 +1601,10 @@ export class DInput implements IModule {
                 const freshMem = this.getMemory();
                 const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
                 const device = this.getDevice(thisPtr);
-                const absolute = device?.deviceType === "joystick" || device?.deviceType === "gamepad";
-                view.setUint32(pdiph + 16, absolute ? 0 : DIPROPRANGE_NOMIN, true);
-                view.setUint32(pdiph + 20, absolute ? 65535 : DIPROPRANGE_NOMAX, true);
+                if (device?.deviceType === "joystick" || device?.deviceType === "gamepad")
+                    return device.rangeProperty(view, pdiph, false);
+                view.setUint32(pdiph + 16, DIPROPRANGE_NOMIN, true);
+                view.setUint32(pdiph + 20, DIPROPRANGE_NOMAX, true);
                 return DI_OK;
             }
 
@@ -1805,7 +1884,7 @@ export class DInput implements IModule {
                 const e = events[i];
                 const addr = rgdod + i * stride;
                 view.setUint32(addr, e.dwOfs, true);
-                view.setUint32(addr + 4, e.dwData, true);
+                view.setUint32(addr + 4, device.bufferedValue(e.dwOfs, e.dwData), true);
                 view.setUint32(addr + 8, e.dwTimeStamp, true);
                 view.setUint32(addr + 12, e.dwSequence, true);
             }
@@ -1857,12 +1936,8 @@ export class DInput implements IModule {
         this.exports["IDirectInputDevice2A_Escape"] = () => DIERR_UNSUPPORTED;
         this.exports["IDirectInputDevice2A_SendDeviceData"] = () => DIERR_UNSUPPORTED;
 
-        // IDirectInputDevice2A_Poll - specifically log this as it's a hot path
-        this.exports["IDirectInputDevice2A_Poll"] = (ctx, mem, args) => {
-            const device = this.getDevice(args[0]);
-            if (device?.inputLost) return DIERR_INPUTLOST;
-            return DI_OK;
-        };
+        this.exports["IDirectInputDevice2A_Poll"] = (_ctx, _mem, args) =>
+            this.getDevice(args[0])?.poll() ?? DIERR_INVALIDPARAM;
 
         // IDirectInput8A (returned by DirectInput8Create). Its first 8 vtable slots are
         // identical to IDirectInputA — reuse those handlers — then add the three DX8-only
@@ -2587,11 +2662,10 @@ export class DInput implements IModule {
             inputManager.noteGuestGamepadRead();
             const gamepad = inputManager.getGamepadState();
             const axes = gamepad.axes;
-            view.setInt32(lpvData, axes[0], true);
-            view.setInt32(lpvData + 4, axes[1], true);
-            view.setInt32(lpvData + 8, 0, true);
-            view.setInt32(lpvData + 12, axes[2], true);
-            view.setInt32(lpvData + 16, axes[3], true);
+            const ranges = device?.axisRanges;
+            for (let i = 0; i < PAD_AXIS_OFFSETS.length; i++) {
+                view.setInt32(lpvData + PAD_AXIS_OFFSETS[i], padAxis(ranges, i, axes[i]), true);
+            }
             view.setInt32(lpvData + 20, 0, true);
             view.setUint32(lpvData + 24, 0, true);
             view.setUint32(lpvData + 28, 0, true);
