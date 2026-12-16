@@ -30,6 +30,7 @@ export type GuestRoutine = Generator<GuestCall, number, number>;
  */
 export function runGuestRoutine(
     ctx: X86Context, mem: Uint8Array, routine: GuestRoutine, stackCleanup: number, tag: string,
+    reenterAt?: number,
 ): number | ThunkResult {
     const E_FAIL = 0x80004005;
     const system = System.getInstance();
@@ -45,8 +46,9 @@ export function runGuestRoutine(
         return E_FAIL;
     }
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const returnAddr = view.getUint32(entryEsp, true) >>> 0;
-    const postEsp = entryEsp + extent;
+    const returnAddr = reenterAt ?? view.getUint32(entryEsp, true);
+    // A pump that interrupted message retrieval repeats the pending API with the original stack.
+    const postEsp = reenterAt === undefined ? entryEsp + extent : entryEsp;
     if (!returnAddr || returnAddr >= mem.length || !isValidAddress(mem, returnAddr, 1, "rx")) {
         routine.return(E_FAIL);
         return E_FAIL;

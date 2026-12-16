@@ -6,6 +6,8 @@ import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import type { SaveValue } from "../savestate/value-codec";
 
 const LINEERR_INVALAPPHANDLE = 0x80000004;
 const LINEERR_NODEVICE = 0x8000000b;
@@ -25,6 +27,14 @@ function zeroGuest(ptr: number, size: number): boolean {
     return Mem.writeBytes(ptr, new Uint8Array(size)) === size;
 }
 
+export const TAPI32_FIELDS = {
+    name: 'transient', exports: 'host', lineApp: 'save', nextCall: 'save',
+} as const satisfies Record<string, FieldPolicy>;
+
+export interface Tapi32State { lineApp: number; nextCall: number }
+
+export const TAPI32_SCHEMA = { module: TAPI32_FIELDS, state: stateKeys<Tapi32State>({ lineApp: true, nextCall: true }) };
+
 export class Tapi32 implements IModule {
     name = "tapi32";
     exports: Record<string, ThunkImplementation> = {};
@@ -32,7 +42,25 @@ export class Tapi32 implements IModule {
     private lineApp = 0;
     private nextCall = 0x30000;
 
+    captureSavestate(): Tapi32State {
+        return { lineApp: this.lineApp, nextCall: this.nextCall };
+    }
+
+    restoreSavestate(s: Tapi32State): void {
+        this.lineApp = s.lineApp;
+        this.nextCall = s.nextCall;
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'tapi32', version: 1, order: 80, covers: ['tapi32'], schema: TAPI32_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as Tapi32State),
+        });
+    }
+
     initialize(_process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         const ok = () => 0;
 
         this.exports["lineInitialize"] = (_ctx, _mem, args) => {

@@ -57,6 +57,11 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("ord_34", 2, { ordinal: 34 }),   // RevokeActiveObject
         makeFunc("RevokeActiveObject", 2, { onUnimplemented: "hresult" }),
 
+        makeFunc("ord_37", 1, { ordinal: 37, onUnimplemented: "hresult" }), // SafeArrayAllocData
+        makeFunc("SafeArrayAllocData", 1, { onUnimplemented: "hresult" }),
+        makeFunc("ord_38", 1, { ordinal: 38, onUnimplemented: "hresult" }), // SafeArrayDestroyDescriptor
+        makeFunc("SafeArrayDestroyDescriptor", 1, { onUnimplemented: "hresult" }),
+
         // SafeArray. Ordinals 15-26 are contiguous in the export table and are all declared,
         // because one unbindable ordinal import fails the whole PE load. Each is aliased to the
         // named implementation in oleaut32-safearray.ts.
@@ -159,6 +164,8 @@ export const oleaut32Module: ModuleDescriptor = {
         makeFunc("QueryPathOfRegTypeLib", 5, { onUnimplemented: "hresult" }),
 
         // Misc
+        makeFunc("ord_170", 0, { ordinal: 170 }), // OaBuildVersion
+        makeFunc("OaBuildVersion", 0),
         makeFunc("DosDateTimeToVariantTime", 3),
         makeFunc("VariantTimeToDosDateTime", 4),
         makeFunc("SystemTimeToVariantTime", 2),

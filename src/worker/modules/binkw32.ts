@@ -59,6 +59,8 @@ const BINK_SET_VOLUME_EXPORT = "_BinkSetVolume@8";
 const BINK_HANDLE_SIZE = 2048;
 /** Bink container header: 'BIK'+version, size, frames, …, width@20, height@24, fps@28/32. */
 const BINK_HEADER_BYTES = 44;
+const BINK_FILE_HANDLE = 0x00800000;
+const BINK_LEGACY_FILE_HANDLE = 0x08000000;
 /** Copy→upload has to be one frame apart to be evidence the upload took those pixels. */
 const SAME_FRAME_MS = 34;
 /** Consecutive same-frame uploads before an app is believed to publish the movie itself.
@@ -1012,6 +1014,14 @@ export class BinkW32 implements IModule {
      * Read the first `count` bytes of a VFS file — enough for a container header, without
      * pulling a 100 MB clip into memory to learn its dimensions.
      */
+    private usesFileHandle(nameOrHandle: number, flags: number): boolean {
+        // Older SDKs used a different bit for BINKFILEHANDLE. The bit was reused by
+        // later SDKs, so require a live file handle before treating it as the old ABI.
+        return (flags & BINK_FILE_HANDLE) !== 0 ||
+            ((flags & BINK_LEGACY_FILE_HANDLE) !== 0 &&
+                !!System.getInstance().resourceProvider.getFileHandle(nameOrHandle)?.vfsHandle);
+    }
+
     private async readVfsHeader(path: string, count: number): Promise<Uint8Array | null> {
         try {
             const vfs = System.getInstance().fileSystem;
@@ -1042,7 +1052,7 @@ export class BinkW32 implements IModule {
      */
     private async openSkippedBink(mem: Uint8Array, namePtr: number, flags: number): Promise<number> {
         await this.ensureLayout();
-        const isFileHandle = !!(flags & 0x00800000);
+        const isFileHandle = this.usesFileHandle(namePtr, flags);
 
         let header: Uint8Array | null = null;
         let label: string;
@@ -1419,9 +1429,7 @@ export class BinkW32 implements IModule {
 
             await this.ensureLayout();
 
-            // BINKFILEHANDLE is the only flag that changes arg0 from a filename pointer to a
-            // Win32 HANDLE; the neighbouring I/O flags do not change its argument type.
-            const isFileHandle = !!(flags & 0x00800000);
+            const isFileHandle = this.usesFileHandle(namePtr, flags);
 
             let bytes: Uint8Array | null = null;
             let label: string;

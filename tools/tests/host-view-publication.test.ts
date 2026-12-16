@@ -324,3 +324,9 @@ test('a move combined with SHOW or HIDE is judged on the final state, without an
     expect(view()).toEqual({ x: 40, y: 40, width: 560, height: 400 });
     expect(published).toEqual([]);
 });
+
+test('the GDI menu occupies the strip above the foreground window client view', () => {
+    makeWindow(HWND, FRAMED, 40, 40, 560, 400, { hMenu: 0x50001 });
+    System.getInstance().refreshHostView();
+    expect(view()).toEqual({ x: 40, y: 21, width: 560, height: 419 });
+});

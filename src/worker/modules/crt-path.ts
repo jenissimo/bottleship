@@ -17,6 +17,7 @@ import { Mem } from "../core/memory/mem-accessor";
 import { Logger, LogCategory } from "../core/logger";
 import { legacyDiskGeometry } from "./kernel32/file-io-volume";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
+import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
 
 export interface CrtPathHost {
     readCString(ptr: number, maxLen: number): string;
@@ -28,7 +29,7 @@ export interface CrtPathHost {
 }
 
 export interface CrtPathFns {
-    getcwd(buffer: number, maxLen: number): number;
+    getcwd(buffer: number, maxLen: number, wide?: boolean): number;
 }
 
 /** _MAX_PATH — the block size _fullpath(NULL, …) grants (it ignores maxLength there). */
@@ -48,8 +49,16 @@ function currentDirectory(): string {
 }
 
 export function registerCrtPathExports(exports: Record<string, ThunkImplementation>, host: CrtPathHost): CrtPathFns {
+    const narrow = (ptr: number): string => ptr ? host.readCString(ptr, 512) : "";
+    const wide = (ptr: number): string => ptr ? readCrtWString(ptr, 512) : "";
 
-    function getcwd(buffer: number, maxLen: number): number {
+    function writeWString(ptr: number, value: string): void {
+        for (let i = 0; i < value.length; i++) Mem.writeUint16(ptr + i * 2, value.charCodeAt(i));
+        Mem.writeUint16(ptr + value.length * 2, 0);
+    }
+
+    function getcwd(buffer: number, maxLen: number, wide = false): number {
+        const write = wide ? writeWString : (ptr: number, value: string) => host.writeCString(ptr, value);
         // Both _getcwd and _getdcwd return a DRIVE-QUALIFIED absolute path on Windows, so
         // qualify here — once, before the size is chosen. Doing it in the _getdcwd wrapper
         // instead only covered the caller-supplied-buffer form, so a cwd without a drive
@@ -69,8 +78,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
             // adopts it with capacity=maxLen and appends in place), so sizing it to the cwd
             // is a silent heap overrun into whatever we allocated next.
             const len = Math.max(maxLen >>> 0, cwd.length + 1);
-            const ptr = host.malloc(len);
-            if (ptr) host.writeCString(ptr, cwd);
+            const ptr = host.malloc(wide ? len * 2 : len);
+            if (ptr) write(ptr, cwd);
             return ptr;
         }
         const max = maxLen >>> 0;
@@ -78,7 +87,7 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
             host.setErrno(34); // ERANGE
             return 0;
         }
-        host.writeCString(buffer, cwd);
+        write(buffer, cwd);
         return buffer >>> 0;
     }
 
@@ -154,9 +163,9 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return 0;
     }
 
-    function chdir(pathPtr: number): number {
+    function chdir(pathPtr: number, read = narrow): number {
         if (!pathPtr) { host.setErrno(22); return -1; }
-        const path = host.readCString(pathPtr, 512);
+        const path = read(pathPtr);
         if (!System.getInstance().fileSystem.setCurrentDirectory(path)) {
             host.setErrno(2); // ENOENT
             return -1;
@@ -199,8 +208,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
         return 0;
     }
 
-    function mkdir(pathPtr: number): number {
-        const path = host.readCString(pathPtr, 512).trim();
+    function mkdir(pathPtr: number, read = narrow): number {
+        const path = read(pathPtr).trim();
         if (!path) {
             host.setErrno(22);
             return -1;
@@ -258,8 +267,11 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     // this on their own save/temp files — e.g. Max Payne's R_File::save() del()s the
     // existing slot, then checks GetFileAttributesA and REFUSES to write while the
     // old file is still there ("Unable to write save game" with an always-EACCES stub).
-    async function unlinkImpl(pathPtr: number): Promise<number> {
-        const path = pathPtr ? host.readCString(pathPtr, 512) : "";
+    function unlinkImpl(pathPtr: number, read = narrow): Promise<number> {
+        return unlinkPath(read(pathPtr));
+    }
+
+    async function unlinkPath(path: string): Promise<number> {
         if (!path) {
             host.setErrno(22); // EINVAL
             return -1;
@@ -292,9 +304,11 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     // rename(): MSVCRT semantics — fails with EACCES if newname already exists
     // (unlike POSIX overwrite), ENOENT if oldname is missing. Copy+delete through
     // the VFS (same shape as kernel32 MoveFileA).
-    async function renameImpl(oldPtr: number, newPtr: number): Promise<number> {
-        const oldPath = oldPtr ? host.readCString(oldPtr, 512) : "";
-        const newPath = newPtr ? host.readCString(newPtr, 512) : "";
+    function renameImpl(oldPtr: number, newPtr: number, read = narrow): Promise<number> {
+        return renamePath(read(oldPtr), read(newPtr));
+    }
+
+    async function renamePath(oldPath: string, newPath: string): Promise<number> {
         if (!oldPath || !newPath) {
             host.setErrno(22); // EINVAL
             return -1;
@@ -335,8 +349,11 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     }
 
     // _rmdir(): faithful RemoveDirectory (must exist, be empty, not ROM-backed).
-    async function rmdirImpl(pathPtr: number): Promise<number> {
-        const path = pathPtr ? host.readCString(pathPtr, 512) : "";
+    function rmdirImpl(pathPtr: number, read = narrow): Promise<number> {
+        return rmdirPath(read(pathPtr));
+    }
+
+    async function rmdirPath(path: string): Promise<number> {
         if (!path) {
             host.setErrno(22); // EINVAL
             return -1;
@@ -354,8 +371,8 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     // _chmod(): the VFS has no read-only attribute to flip — succeeding on an
     // existing path (and ENOENT otherwise) matches what every game observes on
     // a writable install dir.
-    function chmodImpl(pathPtr: number): number {
-        const path = pathPtr ? host.readCString(pathPtr, 512) : "";
+    function chmodImpl(pathPtr: number, read = narrow): number {
+        const path = read(pathPtr);
         if (!path) {
             host.setErrno(22);
             return -1;
@@ -382,6 +399,23 @@ export function registerCrtPathExports(exports: Record<string, ThunkImplementati
     exports["_chdir"] = (ctx, mem, args) => chdir(args[0] ?? 0);
     exports["remove"] = (ctx, mem, args) => unlinkImpl(args[0] ?? 0);
     exports["rename"] = (ctx, mem, args) => renameImpl(args[0] ?? 0, args[1] ?? 0);
+
+    exports["_wchmod"] = withCrtReadFault((ctx, mem, args) => chmodImpl(args[0] ?? 0, wide));
+    exports["_wmkdir"] = withCrtReadFault((ctx, mem, args) => mkdir(args[0] ?? 0, wide));
+    exports["_wrmdir"] = withCrtReadFault((ctx, mem, args) => rmdirImpl(args[0] ?? 0, wide));
+    exports["_wunlink"] = withCrtReadFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
+    exports["_wremove"] = withCrtReadFault((ctx, mem, args) => unlinkImpl(args[0] ?? 0, wide));
+    exports["_wrename"] = withCrtReadFault((ctx, mem, args) => renameImpl(args[0] ?? 0, args[1] ?? 0, wide));
+    exports["_wchdir"] = withCrtReadFault((ctx, mem, args) => chdir(args[0] ?? 0, wide));
+    exports["_wgetcwd"] = (ctx, mem, args) => getcwd(args[0] ?? 0, args[1] ?? 0, true);
+    exports["_wgetdcwd"] = (ctx, mem, args) => {
+        const drive = args[0] ?? 0;
+        if (drive !== 0 && drive !== 3) {
+            host.setErrno(2);
+            return 0;
+        }
+        return getcwd(args[1] ?? 0, args[2] ?? 0, true);
+    };
 
     exports["_tempnam"] = (ctx, mem, args) => tempnam(args[0] ?? 0, args[1] ?? 0);
 

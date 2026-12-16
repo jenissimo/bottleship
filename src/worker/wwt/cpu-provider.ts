@@ -1,10 +1,11 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "f2066bb54bc8666576b0981feafd9d0a8c99d171eddbc812e529c95c3393b064";
+export const WWT_ABI11_SHA256 = "043ffc56f5426370ee55d3187ff1b1ca3aeb85288f284a5609f794c741435fc8";
 
 export interface WwtAbi {
     version: number;
@@ -66,7 +67,7 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void): Promise<void>;
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

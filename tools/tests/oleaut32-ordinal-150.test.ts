@@ -61,3 +61,12 @@ describe("OLEAUT32 ordinal 150", () => {
         expect(view.getUint16(bstr + 3, true)).toBe(0);
     });
 });
+
+test("OLEAUT32 exposes OaBuildVersion by name and by ordinal 170", () => {
+    const ordinal = oleaut32Module.functions.find(fn => fn.ordinal === 170);
+    expect(ordinal?.name).toBe("ord_170");
+    expect(ordinal?.params).toHaveLength(0);
+    const oleaut = createOleaut32ForBstrTests();
+    expect(oleaut.exports["ord_170"]).toBe(oleaut.exports["OaBuildVersion"]);
+    expect(oleaut.exports["OaBuildVersion"]!({} as any, mem, [])).toBe(0x00321396);
+});

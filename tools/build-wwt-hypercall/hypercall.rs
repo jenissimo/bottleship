@@ -948,7 +948,10 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
         return 0;
     }
     let handler = lookup_handler(page, u32_at(regs));
-    if matches!(handler, 0 | 17..=45) {
+    // ABI11 calibrates RDTSC against the Win32 clocks. The host refreshes both
+    // clocks on these reads, including when Chromium throttles the ticker.
+    let refresh_wall_clock = u32_at(config + 20) != 0 && matches!(handler, 1 | 3);
+    if refresh_wall_clock || matches!(handler, 0 | 17..=45) {
         return 0;
     }
     let store_map = u32_at(config + 4);

@@ -18,6 +18,7 @@ import {
     DDSCAPS_BACKBUFFER,
     DDSCAPS_FLIP,
     DDSCAPS_FRONTBUFFER,
+    DDSCAPS_OFFSCREENPLAIN,
     DDSCAPS_OVERLAY,
     DDSCAPS_PRIMARYSURFACE,
     DDSCAPS_SYSTEMMEMORY,
@@ -2285,7 +2286,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             Mem.writeUint32(lphDC, existingHdc);
             return DD_OK;
         }
-        if (!(state.caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_BACKBUFFER))) {
+        if (!(state.caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_BACKBUFFER | DDSCAPS_OFFSCREENPLAIN))) {
             // Preserve the existing primary-surface overlay path.
             const hdc = gdiContext.createOverlayDC();
             if (!hdc) return E_FAIL;

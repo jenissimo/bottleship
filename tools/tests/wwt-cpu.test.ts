@@ -14,6 +14,7 @@ import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 
 preserveSavestateParticipants();
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
+import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 let compilerBytes: ArrayBuffer;
@@ -299,6 +300,13 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         const before = core.getTranslationStats().peAotCache;
         for (let run = 0; run < 3; run++) {
             core.reset();
+            if (off) {
+                core.bundlePeAot = {
+                    hasLayer: true,
+                    read: async () => { throw new Error("Disabled AOT must skip the baked layer"); },
+                    record: async () => { throw new Error("Disabled AOT must skip the layer catalog"); },
+                };
+            }
             core.mem8.set(file.subarray(0x200), entry);
             core.registerCodeRange(entry, base + 0x3000, !fast);
             await core.registerPeImage("demo.exe", base, 0x3000, file);
@@ -324,6 +332,48 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         if (previous) Object.defineProperty(globalThis, "navigator", previous);
         else Reflect.deleteProperty(globalThis, "navigator");
     }
+});
+
+test("a trusted baked entry installs real PE code, skips new cache records, and misses on a different profile", async () => {
+    const ramSize = 4 << 20;
+    const compiler = await WwtCompiler.fromBytes(compilerBytes);
+    const host = new BottleShipMachine(compiler, ramSize);
+    await host.init();
+    const base = 0xa0000, entry = base + 0x1000;
+    const image = new Uint8Array(host.memory.buffer);
+    image.set([0xb8, 42, 0, 0, 0, 0xc3], entry);
+    const packed = packMappedPe(image.subarray(base, base + 0x3000), minimalPe(0x1000), base);
+    const compiled = compiler.translatePe(packed, [entry], ramSize, false, false);
+    const mode = `${compiler.cacheId}/${ramSize}/${compiler.flags(ramSize, false)}/linked-smc-v2-opt1`;
+    const key = await peAotCacheKey(packed, mode);
+    const reads: string[] = [];
+    let records = 0;
+    const trustedBundle = {
+        hasLayer: true,
+        async read(requested: string) {
+            reads.push(requested);
+            if (requested === key) return { bytes: compiled, seeds: [entry] };
+        },
+        async record() { records++; },
+    };
+    const executable = (pc: number) => pc >= entry && pc < base + 0x3000;
+    const bounds = { base, end: base + 0x3000 };
+    await host.loadPeAot(packed, "baked.exe", executable, () => true, [entry + 1], bounds, undefined, trustedBundle, false);
+    expect(host.lookup(entry)).toBe(0);
+    await host.loadPeAot(packed, "baked.exe", executable, () => true, [entry], bounds, undefined, trustedBundle, false);
+    expect(host.lookup(entry)).toBeGreaterThan(0);
+    expect(reads).toEqual([key, key]);
+    expect(records).toBe(0);
+    const cpu = host.newCpu();
+    const A = host.abi.cpu;
+    const words = new Int32Array(host.memory.buffer);
+    words[(cpu + A.PREEMPT_AT) >>> 2] = 100;
+    words[(cpu + A.GPR + 16) >>> 2] = stack;
+    words[stack >>> 2] = host.stopAddress;
+    expect(host.run(cpu, entry)).toBe(host.stopAddress);
+    expect(words[(cpu + A.GPR) >>> 2]).toBe(42);
+    expect(host.translationStats.compiled).toBe(0);
+    host.dispose();
 });
 
 test("linked PE AOT observes a guest code write before calling the old entry", async () => {

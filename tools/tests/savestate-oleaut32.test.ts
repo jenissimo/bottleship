@@ -3,6 +3,7 @@ import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-co
 import { Oleaut32, OLEAUT32_FIELDS, type Oleaut32State } from "../../src/worker/modules/oleaut32";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { readGuidFromMem, writeGuidToMem } from "../../src/worker/core/com/typelib/typelib-types";
 import { System } from "../../src/worker/core/system";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
@@ -14,7 +15,7 @@ const bytes = (v: unknown) => {
 
 type Handler = (ctx: unknown, mem: Uint8Array, args: number[]) => number;
 type Internals = Record<string, unknown> & { exports: Record<string, Handler> };
-interface Booted { ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[] }
+interface Booted { ole: Oleaut32 & Internals; handlers: Record<string, Handler>; freed: number[]; nextAllocation: () => number }
 
 const system = System.getInstance();
 const savedProcess = system.process;
@@ -37,7 +38,7 @@ function boot(heapStart = 0x100000): Booted {
     system.process = process as never;
     const ole = new Oleaut32() as Oleaut32 & Internals;
     ole.initialize(process as never);
-    return { ole, handlers, freed };
+    return { ole, handlers, freed, nextAllocation: () => next };
 }
 
 function createArray(b: Booted, elements: number): number {
@@ -156,4 +157,103 @@ describe("oleaut32 participant", () => {
         }
         expect(savestateParticipants.coveredModules().has("oleaut32")).toBe(false);
     });
+});
+
+describe("SAFEARRAY split allocation", () => {
+    test("allocates zeroed data for a caller-supplied descriptor by ordinal", () => {
+        const b = boot();
+        const psa = 0x3000;
+        Mem.writeUint16(psa, 2);
+        Mem.writeUint32(psa + 4, 4);
+        Mem.writeUint32(psa + 16, 2);
+        Mem.writeUint32(psa + 24, 3);
+        const next = b.nextAllocation();
+        memory.fill(0xff, next, next + 24);
+
+        expect(b.ole.exports.ord_37!({}, memory, [psa])).toBe(0);
+        const data = Mem.readUint32(psa + 12)!;
+        expect(data).toBe(next);
+        expect(memory.subarray(data, data + 24)).toEqual(new Uint8Array(24));
+        expect([...b.ole.captureSavestate().safeArrays]).toEqual([psa, data]);
+    });
+
+    test("keeps locked descriptors intact and frees only the descriptor on ordinal 38", () => {
+        const b = boot();
+        const psa = createArray(b, 2);
+        Mem.writeUint32(psa + 8, 1);
+        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0x8002000d);
+        expect(b.ole.exports.SafeArrayDestroy!({}, memory, [psa])).toBe(0x8002000d);
+        expect(b.freed).toEqual([]);
+
+        Mem.writeUint32(psa + 8, 0);
+        expect(b.ole.exports.ord_38!({}, memory, [psa])).toBe(0);
+        expect(b.freed).toEqual([psa]);
+        expect(b.ole.captureSavestate().safeArrays).toEqual(new Uint32Array(0));
+    });
+});
+
+test("Automation error info survives interface changes and is retrieved once on the originating thread", () => {
+    const { ole, handlers } = boot();
+    const getThreadId = system.scheduler.getCurrentThreadId;
+    let threadId = 1;
+    system.scheduler.getCurrentThreadId = () => threadId;
+    try {
+        const out = 0x10100;
+        const iid = 0x10200;
+        const text = 0x10300;
+        const call = (handler: Handler, ...args: number[]) => handler({}, memory, args);
+        const infoGuid = "1cf2b120-547d-101b-8e65-08002b2bd119";
+        const unknownGuid = "00000000-0000-0000-c000-000000000046";
+
+        expect(ole.exports.ord_202).toBe(ole.exports.CreateErrorInfo);
+        expect(ole.exports.ord_201).toBe(ole.exports.SetErrorInfo);
+        expect(ole.exports.ord_200).toBe(ole.exports.GetErrorInfo);
+        expect(call(ole.exports.CreateErrorInfo!, 0)).toBe(0x80070057);
+        expect(call(ole.exports.GetErrorInfo!, 0, 0)).toBe(0x80070057);
+        expect(call(ole.exports.CreateErrorInfo!, out)).toBe(0);
+        const create = Mem.readUint32(out)!;
+        expect(create).toBeGreaterThan(0);
+        expect(() => ole.captureSavestate()).toThrow("live Automation error info");
+        writeGuidToMem(memory, iid, infoGuid);
+        expect(call(handlers.SetGUID, create, iid)).toBe(0);
+        expect(call(handlers.QueryInterface, create, iid, out)).toBe(0);
+        const info = Mem.readUint32(out)!;
+        expect(info).not.toBe(create);
+
+        const description = "Missing 路";
+        for (let i = 0; i < description.length; i++) Mem.writeUint16(text + i * 2, description.charCodeAt(i));
+        expect(call(handlers.SetDescription, create, text)).toBe(0);
+        expect(call(handlers.SetHelpContext, create, 98)).toBe(0);
+        expect(call(handlers.GetDescription, info, out)).toBe(0);
+        const bstr = Mem.readUint32(out)!;
+        expect(Mem.readUint32(bstr - 4)).toBe(description.length * 2);
+        expect(new TextDecoder("utf-16le").decode(memory.subarray(bstr, bstr + description.length * 2))).toBe(description);
+        call(ole.exports.SysFreeString!, bstr);
+        expect(call(handlers.GetGUID, info, iid)).toBe(0);
+        expect(readGuidFromMem(memory, iid)).toBe(infoGuid);
+        expect(call(handlers.GetHelpContext, info, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(98);
+
+        writeGuidToMem(memory, iid, unknownGuid);
+        expect(call(handlers.QueryInterface, info, iid, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(create);
+        expect(call(handlers.Release, create)).toBe(2);
+
+        expect(call(ole.exports.SetErrorInfo!, 1, info)).toBe(0x80070057);
+        expect(call(ole.exports.SetErrorInfo!, 0, info)).toBe(0);
+        expect(call(handlers.Release, create)).toBe(2);
+        expect(call(handlers.Release, info)).toBe(1);
+        threadId = 2;
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(1);
+        expect(Mem.readUint32(out)).toBe(0);
+        threadId = 1;
+        expect(call(ole.exports.GetErrorInfo!, 1, out)).toBe(0x80070057);
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(0);
+        expect(Mem.readUint32(out)).toBe(info);
+        expect(call(ole.exports.GetErrorInfo!, 0, out)).toBe(1);
+        expect(call(handlers.Release, info)).toBe(0);
+        expect(ole.captureSavestate().safeArrays.length).toBe(0);
+    } finally {
+        system.scheduler.getCurrentThreadId = getThreadId;
+    }
 });

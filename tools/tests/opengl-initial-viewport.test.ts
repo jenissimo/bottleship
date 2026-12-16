@@ -29,6 +29,16 @@ function makeHarness(sizes: Record<number, { width: number; height: number }>) {
 }
 
 describe("initial GL viewport and scissor box", () => {
+    test("a wide drawable sizes the initial viewport, explicit game viewports still win", () => {
+        const h = makeHarness({ [WINDOW_DC]: { width: 1688, height: 780 } });
+        const rc = h.call("wglCreateContext", WINDOW_DC);
+        h.call("wglMakeCurrent", WINDOW_DC, rc);
+        expect(h.viewport()).toEqual([0, 0, 1688, 780]);
+        expect(h.scissor()).toEqual([0, 0, 1688, 780]);
+        h.call("glViewport", 20, 10, 640, 480);
+        expect(h.viewport()).toEqual([20, 10, 640, 480]);
+    });
+
     test("the first wglMakeCurrent adopts the window's client size", () => {
         const h = makeHarness({ [WINDOW_DC]: { width: 800, height: 600 } });
         const rc = h.call("wglCreateContext", WINDOW_DC);

@@ -1,9 +1,13 @@
+import { isWgbLayerMember, normalizeWgbZipPath as normalizeZipPath } from "@bottleship/formats/wgb/layers";
 import {
     BlobSource, BufferSource, SyncHttpRangeSource, WGB_AUDIO_INDEX_ENTRY, WGB_AUDIO_INDEX_VERSION, WGB_AUDIO_METHOD,
-    WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive, ZipEntry,
+    WGB_BLOCK_INDEX_ENTRY, WGB_BLOCK_INDEX_VERSION, ZipArchive, ZipEntry, ZipReadLimitError,
 } from "@bottleship/formats/zip";
 import type { WgbAudioIndexRef, WgbBlockIndexRef } from "@bottleship/formats/zip";
 import type { ZipSource } from "@bottleship/formats/zip";
+import {
+    MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, MAX_WGB_REGISTRY_BYTES, WGB_ZIP_OPTIONS,
+} from "@bottleship/formats/wgb/limits";
 import type { ExeRegistryRedirect } from "@bottleship/formats/sdb";
 import { CachedSource, computeAdaptiveMaxBytes } from "./cached-source";
 import { SabIoSource } from "./sab-io-source";
@@ -325,7 +329,7 @@ export class WgbLoader {
     /** Build a bundle from any ZipSource (sync OPFS handle, in-memory buffer, blob, or HTTP range). */
     static async fromSource(source: ZipSource, onStage?: (label: string) => void): Promise<WgbBundle> {
         onStage?.("Reading index");
-        const archive = new ZipArchive(withBlockCache(source));
+        const archive = new ZipArchive(withBlockCache(source), WGB_ZIP_OPTIONS);
         await archive.init();
         return this.loadFromArchive(archive, onStage);
     }
@@ -371,7 +375,8 @@ export class WgbLoader {
                 (globalThis as { __wgbBlockCache?: unknown }).__wgbBlockCache = undefined;
                 throw error;
             }
-        } catch {
+        } catch (error) {
+            if (error instanceof ZipReadLimitError) throw error;
             const staged = await WgbCache.downloadToSyncSource(url, () => {});
             return staged ? this.fromSource(staged) : this.fromBuffer(await WgbCache.downloadWithProgress(url, () => {}));
         }
@@ -396,6 +401,10 @@ export class WgbLoader {
             const syncSource = await WgbCache.mountBlobSync(blob, onCacheProgress);
             if (syncSource) return await this.fromSource(syncSource);
         } catch (err) {
+            if (err instanceof ZipReadLimitError) {
+                WgbCache.releaseMountedSource();
+                throw err;
+            }
             Logger.warn(LogCategory.SYSTEM, `WGB: OPFS staging failed (${(err as Error).message}) — falling back to no-copy blob`);
         }
 
@@ -414,7 +423,7 @@ export class WgbLoader {
         if (!manifestEntry) {
             throw new Error("manifest.json not found");
         }
-        const manifestBytes = await archive.readEntry(manifestEntry);
+        const manifestBytes = await archive.readEntry(manifestEntry, MAX_WGB_MANIFEST_BYTES);
         const manifestText = new TextDecoder("utf-8").decode(manifestBytes);
         let manifest: WgbManifest;
         try {
@@ -443,7 +452,7 @@ export class WgbLoader {
             const regPath = normalizeZipPath(manifest.registry);
             const regEntry = findEntry(archive, regPath);
             if (regEntry) {
-                const regBytes = await archive.readEntry(regEntry);
+                const regBytes = await archive.readEntry(regEntry, MAX_WGB_REGISTRY_BYTES);
                 const regText = new TextDecoder("utf-8").decode(regBytes);
                 try {
                     registry = JSON.parse(regText) as RegistrySeed | RegistrySeed[];
@@ -475,12 +484,12 @@ export class WgbLoader {
  */
 export async function readEntrypointBytes(archive: ZipArchive, entrypoint: string): Promise<Uint8Array> {
     const entrypointPath = normalizeZipPath(entrypoint);
-    const entry = findEntry(archive, entrypointPath);
+    const entry = isWgbLayerMember(entrypointPath) ? undefined : findEntry(archive, entrypointPath);
     if (!entry) {
         const available = archive.listEntries().map((e) => e.name).join(", ");
         throw new Error(`entrypoint missing: ${entrypointPath}. entries: ${available}`);
     }
-    return archive.readEntry(entry);
+    return archive.readEntry(entry, MAX_WGB_ENTRYPOINT_BYTES);
 }
 
 export function checkBlockIndex(manifest: Pick<WgbManifest, "blockIndex">, archive: ZipArchive): void {
@@ -526,7 +535,7 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
 
     for (const entry of archive.listEntries()) {
         const entryName = normalizeZipPath(entry.name);
-        if (!entryName.startsWith(prefix) || entry.isDirectory || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
+        if (!entryName.startsWith(prefix) || entry.isDirectory || isWgbLayerMember(entry.name) || entryName === WGB_BLOCK_INDEX_ENTRY || entryName === WGB_AUDIO_INDEX_ENTRY) continue;
         const rel = entryName.slice(prefix.length);
         index.set(rel, entry);
     }
@@ -541,10 +550,6 @@ export function buildRomIndex(archive: ZipArchive, romRoot: string): Map<string,
         Logger.log(LogCategory.SYSTEM, `VFS: ROM index sample (${sample.length}/${index.size}): ${sample.join(", ")}`);
     }
     return index;
-}
-
-function normalizeZipPath(path: string): string {
-    return path.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^\.\/+/, "");
 }
 
 function findEntry(archive: ZipArchive, path: string): ZipEntry | undefined {

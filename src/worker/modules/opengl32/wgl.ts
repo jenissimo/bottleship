@@ -79,6 +79,17 @@ function resolveImplementedEntryPoint(dispatcher: any, name: string): number {
     return addr;
 }
 
+function wglWindowKey(state: WglState): string {
+    const hdc = state.currentHdc >>> 0;
+    let hwnd = 0;
+    try { hwnd = System.getInstance().gdiContext?.getDCWindow?.(hdc) >>> 0; } catch { hwnd = 0; }
+    return hwnd ? `w${hwnd}` : `d${hdc}`;
+}
+
+export function wglSwapInterval(state: WglState): number {
+    return state.swapIntervals[wglWindowKey(state)] ?? 1;
+}
+
 export function createWglExports(
     ctx: OpenGLContext,
     drawableSize: (hdc: number) => { width: number; height: number } = guestDrawableSize,
@@ -207,6 +218,7 @@ export function createWglExports(
             'glCompressedTexSubImage2DARB': 'glCompressedTexSubImage2D',
             'glCompressedTexSubImage3DARB': 'glCompressedTexSubImage3D',
             'glGetCompressedTexImageARB': 'glGetCompressedTexImage',
+            'glDrawRangeElementsEXT': 'glDrawRangeElements',
         };
 
         const mapped = aliasMap[name];
@@ -297,17 +309,12 @@ export function createWglExports(
     exports['wglGetExtensionsStringEXT'] = (): number => extensionsString();
     // WGL_EXT_swap_control entry points. Engines (Unity's GL renderer) resolve and call
     // wglSwapIntervalEXT whether or not the extension is listed, so a NULL here is a jump
-    // to address 0. Presentation does not pace by the interval yet, which is why
-    // WGL_EXT_swap_control stays out of the extensions string; the calls still keep the
+    // to address 0. Presentation paces by the interval (default 1, the driver's vsync);
+    // WGL_EXT_swap_control stays out of the extensions string, and the calls keep the
     // extension's contract: the interval belongs to the window of the current context, not
     // to the context, a call with no current context fails with ERROR_DC_NOT_FOUND, and a
     // negative interval (WGL_EXT_swap_control_tear, not offered) with ERROR_INVALID_DATA.
-    const currentWindowKey = (): string => {
-        const hdc = state.currentHdc >>> 0;
-        let hwnd = 0;
-        try { hwnd = System.getInstance().gdiContext?.getDCWindow?.(hdc) >>> 0; } catch { hwnd = 0; }
-        return hwnd ? `w${hwnd}` : `d${hdc}`;
-    };
+    const currentWindowKey = (): string => wglWindowKey(state);
     const setLastError = (code: number): void => {
         try { System.getInstance().scheduler?.setLastError?.(code); } catch { /* no thread */ }
     };

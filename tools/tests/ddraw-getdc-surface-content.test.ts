@@ -5,7 +5,7 @@ import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { createSurfaceExports } from '../../src/worker/modules/ddraw/surface';
 import { convertSurfaceToRGBA } from '../../src/worker/modules/ddraw/gpu-texture-utils';
 import { markCpuSyncedFromGpu, setAuthorityGpu } from '../../src/worker/modules/ddraw/surface-sync';
-import { DD_OK, DDSCAPS_BACKBUFFER, DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE, E_FAIL, E_POINTER, DDERR_DCALREADYCREATED } from '../../src/worker/modules/ddraw/constants';
+import { DD_OK, DDSCAPS_BACKBUFFER, DDSCAPS_OFFSCREENPLAIN, DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE, E_FAIL, E_POINTER, DDERR_DCALREADYCREATED } from '../../src/worker/modules/ddraw/constants';
 
 const SURFACE = 0x1000, OUT = 0x2000, BITS = 0x4000, HDC = 0x99;
 const rgba = new Uint8Array([200, 30, 10, 255, 10, 180, 40, 255, 70, 60, 210, 255, 55, 66, 77, 255]);
@@ -111,6 +111,19 @@ test('CPU-current backbuffer remains synchronous and seeds its own pixels', () =
     expect(h.get()).toBe(DD_OK);
     expect(h.pixels()).toEqual(rgba);
     expect(h.calls).not.toContain('readback');
+});
+
+test('offscreen plain surfaces use a surface-sized DC and write back each row', async () => {
+    const h = harness(false);
+    h.state.caps = DDSCAPS_OFFSCREENPLAIN;
+    h.gdi.createOverlayDC = () => { throw new Error('an offscreen surface has no desktop overlay'); };
+    expect(h.get()).toBe(DD_OK);
+    expect(h.pixels()).toEqual(rgba);
+    h.paintOnePixel();
+    expect(await h.release()).toBe(DD_OK);
+    const expected = rgba.slice();
+    expected.set([255, 255, 255, 255], 4);
+    expect(convertSurfaceToRGBA(h.memory(), BITS, 2, 2, 8, h.state.format)).toEqual(expected);
 });
 
 test('GPU-authored SYSMEM also rejects stale scratch and uses current readback', async () => {
