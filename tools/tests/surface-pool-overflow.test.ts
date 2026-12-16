@@ -44,8 +44,9 @@ test("surface backing can use upper RAM while retaining its own lifetime", () =>
     expect(ram[spilled]).toBe(0);
 });
 
-test("VirtualQuery reports spilled surface pages as committed and bounds free runs at them", () => {
-    const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_FREE = 0x10000, OUT = 0x10000;
+const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_FREE = 0x10000, OUT = 0x10000;
+
+function withHighHeap(body: (memory: MemoryManager, query: (address: number) => { base: number; allocationBase: number; regionSize: number; state: number; type: number }) => void) {
     const ram = new Uint8Array(MEM_HEAP_HIGH_BASE + 0x400000);
     const view = new DataView(ram.buffer);
     const space = new AddressSpace(() => ram);
@@ -65,6 +66,16 @@ test("VirtualQuery reports spilled surface pages as committed and bounds free ru
     };
     try {
         expect(memory.allocSurface(MEM_SURFACE_SIZE)).not.toBe(0);
+        body(memory, query);
+    } finally {
+        resetHeapSlab();
+        system.process = savedProcess;
+        system.scheduler = savedScheduler;
+    }
+}
+
+test("VirtualQuery reports spilled surface pages as committed and bounds free runs at them", () => {
+    withHighHeap((memory, query) => {
         const first = memory.allocSurface(3 * PAGE);
         const second = memory.allocSurface(PAGE);
         expect(first).toBeGreaterThanOrEqual(MEM_HEAP_HIGH_BASE);
@@ -86,9 +97,49 @@ test("VirtualQuery reports spilled surface pages as committed and bounds free ru
             expect(freed.state).toBe(MEM_FREE);
             expect(freed.regionSize).toBeGreaterThan(3 * PAGE);
         }
-    } finally {
-        resetHeapSlab();
-        system.process = savedProcess;
-        system.scheduler = savedScheduler;
-    }
+    });
+});
+
+test("VirtualQuery keeps a spill that starts inside a page committed after the surface before it is freed", () => {
+    withHighHeap((memory, query) => {
+        const first = memory.allocSurface(0x20);
+        const second = memory.allocSurface(PAGE);
+        expect(first).toBeGreaterThanOrEqual(MEM_HEAP_HIGH_BASE);
+        expect(first & 0xFFF).toBe(0);
+        expect(second).toBe(first + 0x20);
+        const secondEnd = second + PAGE;
+        const lastPage = (secondEnd - 1) & ~0xFFF;
+        const checkLive = () => {
+            for (const address of [second, secondEnd - 1]) {
+                const q = query(address);
+                expect(q.state).toBe(MEM_COMMIT);
+                expect(q.regionSize).toBeGreaterThanOrEqual(PAGE);
+                expect(q.base & 0xFFF).toBe(0);
+                expect(q.base + q.regionSize).toBeGreaterThan(address);
+            }
+            expect(query(lastPage).state).toBe(MEM_COMMIT);
+        };
+        checkLive();
+
+        memory.free(first);
+        checkLive();
+        expect(query(first).state).toBe(MEM_COMMIT);
+
+        const walked: number[] = [];
+        for (let address = first - 2 * PAGE; address < secondEnd + PAGE; ) {
+            const q = query(address);
+            expect(q.regionSize).toBeGreaterThanOrEqual(PAGE);
+            expect(q.regionSize % PAGE).toBe(0);
+            walked.push(q.state);
+            address = q.base + q.regionSize;
+        }
+        expect(walked).toContain(MEM_COMMIT);
+
+        memory.free(second);
+        for (const address of [first, second, secondEnd - 1]) {
+            const freed = query(address);
+            expect(freed.state).toBe(MEM_FREE);
+            expect(freed.regionSize).toBeGreaterThanOrEqual(PAGE);
+        }
+    });
 });
