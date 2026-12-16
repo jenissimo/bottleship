@@ -8,6 +8,7 @@ import { captureGLFrameIfArmed } from "./frame-capture";
 import { guestDrawableSize } from "./drawable";
 import { beginGLWorkPresent, finishGLWorkPresent, failGLWorkPresent } from "./work-digest";
 import { PresentPipeline } from "../../render/split/present-pipeline";
+import { framePacer } from "../../core/frame-pacer";
 
 export class OpenGLPresenter implements RenderActive {
     readonly suppressGdiOverlay = true;
@@ -15,7 +16,7 @@ export class OpenGLPresenter implements RenderActive {
     private prevPresentTime = 0;
     private readonly pipeline = new PresentPipeline();
 
-    constructor(ctx: OpenGLContext) {
+    constructor(ctx: OpenGLContext, private readonly swapInterval: () => number = () => 1) {
         this.ctx = ctx;
     }
 
@@ -42,6 +43,12 @@ export class OpenGLPresenter implements RenderActive {
     }
 
     present(): void | Promise<void> {
+        const interval = this.swapInterval();
+        if (framePacer.tryReleasePresent(interval)) return this.presentAfterPrevious();
+        return framePacer.waitForPresentInterval(interval).then(() => this.presentAfterPrevious());
+    }
+
+    private presentAfterPrevious(): void | Promise<void> {
         const previous = this.pipeline.previous();
         return previous ? previous.then(() => this.presentNow()) : this.presentNow();
     }

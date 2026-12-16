@@ -117,7 +117,8 @@ export function newPadPollTracker(): PadPollTracker {
 
 /** Fold one observation of `guestGamepadSeq` into the tracker. */
 export function notePadPoll(t: PadPollTracker, seq: number): PadPollTracker {
-    if (seq <= t.last) return t;
+    // A boot probe and a later reacquisition are not sustained input.
+    if (seq <= t.last) return { last: seq, windows: 0 };
     return { last: seq, windows: t.windows + 1 };
 }
 

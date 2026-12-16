@@ -7,7 +7,7 @@ import { MSSSample } from "./types";
 import {
     ensureDriverHandle, getBytesPerSecond, getMemory, makeView,
     setSampleStatus, updateSampleMemory, refreshSampleLenDone,
-    readFilenameArg, isEncodedFormat, MSS_SAMPLE_STRUCT_SIZE, isMp3,
+    readFilenameArg, isEncodedFormat, MSS_SAMPLE_STRUCT_SIZE, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS, isMp3,
     computeSampleVolumes, getPlaybackLengthBytes, writeSamplePosition,
 } from "./helpers";
 import {
@@ -957,14 +957,11 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         return previous === 0xFFFFFFFF ? 0 : previous;
     };
 
-    // _AIL_sample_user_data@8(sample, index) -> value. The slot lives in the GUEST
-    // sample struct at +0x40 + index*4, which an app may write directly, so read it
-    // back from there rather than from our own copy.
     exports["_AIL_sample_user_data@8"] = (ctxThunk, mem, args) => {
         const sample = args[0] >>> 0;
         const index = args[1] | 0;
-        if (index < 0 || !ctx.samples.has(sample)) return 0;
-        const offset = sample + 0x40 + index * 4;
+        if (index < 0 || index >= MSS_SAMPLE_USER_DATA_SLOTS || !ctx.samples.has(sample)) return 0;
+        const offset = sample + MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
         if (!MemoryGuard.isValidRange(mem, offset, 4)) return 0;
         return new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint32(offset, true);
     };
@@ -974,12 +971,13 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         const sample = args[0];
         const index = args[1] | 0;
         const value = args[2] >>> 0;
+        if (index < 0 || index >= MSS_SAMPLE_USER_DATA_SLOTS) return 0;
         const sampleObj = ctx.samples.get(sample);
         if (!sampleObj) return 0;
         if (!sampleObj.userData) sampleObj.userData = [];
         sampleObj.userData[index] = value;
 
-        const offset = 0x40 + index * 4;
+        const offset = MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
         if (MemoryGuard.isValidRange(mem, sample + offset, 4)) {
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             view.setUint32(sample + offset, value, true);
@@ -1291,9 +1289,9 @@ function initSampleStruct(view: DataView, handle: number, driverHandle: number):
     view.setUint32(handle + 0x08, SMP_DONE, true);       // status = SMP_DONE
     view.setUint32(handle + 0x28, 1, true);               // loopCount = 1
     view.setInt32(handle + 0x3C, -2, true);                // sentinel 0xFFFFFFFE
-    view.setUint32(handle + 0x40, 1, true);               // userData[0]
-    view.setUint32(handle + 0x44, 1, true);               // userData[1]
-    view.setUint32(handle + 0x48, 0, true);               // userData[2]
+    view.setUint32(handle + 0x40, 1, true);               // playback reset field
+    view.setUint32(handle + 0x44, 1, true);               // playback reset field
+    view.setUint32(handle + 0x48, 0, true);               // playback reset field
     view.setInt32(handle + 0x4C, -1, true);                // EOS callback = none
     view.setUint32(handle + 0x58, 22050, true);           // playbackRate = 22050 Hz
     view.setUint32(handle + 0x5C, 127, true);             // volume = max

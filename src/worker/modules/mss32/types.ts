@@ -140,6 +140,7 @@ export interface MSSStream {
     fileData: Uint8Array | null;
     decodedData: Float32Array | null;
     filename: string | null;
+    embedded?: { at: number; length: number };
     fileFormat?: "wav" | "mp3" | "ogg" | "raw" | "unknown";
     sampleRate: number;
     channels: number;

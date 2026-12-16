@@ -15,6 +15,10 @@ import { fpuPush } from "../core/fpu-helper";
 import { getCPU } from "../core/thunking/thunk-utils";
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
+import { toPlainGuestMemory } from "../core/memory/guest-memory";
+import { MemoryGuard } from "../core/memory/mem-guard";
+import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import type { SaveValue } from "../savestate/value-codec";
 
 // BASS_ACTIVE constants
 const BASS_ACTIVE_STOPPED  = 0;
@@ -30,9 +34,12 @@ const BASS_OK = 0;
 // ---------------------------------------------------------------------------
 // Internal state types
 // ---------------------------------------------------------------------------
+type BASSSource = { kind: "file"; path: string } | { kind: "memory"; at: number; length: number };
+
 interface BASSStream {
     id: number;
     handle: number;
+    source: BASSSource;
     fileData: Uint8Array;
     mimeType: string;
     flags: number;
@@ -51,6 +58,7 @@ interface BASSStream {
 interface BASSSample {
     id: number;
     handle: number;
+    source: BASSSource;
     fileData: Uint8Array;
     mimeType: string;
     flags: number;
@@ -60,6 +68,17 @@ interface BASSSample {
     pan: number;        // -100..100
     maxPlaybacks: number;
     length: number;     // file size in bytes
+}
+
+interface BASSSampleChannel {
+    audioId: number;
+    sample: number;
+    isPlaying: boolean;
+    loop: boolean;
+    frequency: number;
+    volume: number;
+    pan: number;
+    startTime: number;
 }
 
 interface DetectedAudioPayload {
@@ -131,6 +150,70 @@ const BCI_CHANS   = 4;   // DWORD chans
 const BCI_FLAGS   = 8;   // DWORD flags
 const BCI_CTYPE   = 12;  // DWORD ctype (0x10002 = OGG)
 
+export const BASS_FIELDS = {
+    name: 'transient', exports: 'host', process: 'host', nextId: 'save', streams: 'save', samples: 'save',
+    sampleChannels: 'save', samplePayloadCache: 'derive', defaultFreq: 'save', globalPaused: 'save',
+} as const satisfies Record<string, FieldPolicy>;
+
+export const BASS_STREAM_FIELDS = {
+    id: 'save', handle: 'save', source: 'save', fileData: 'derive', mimeType: 'save', flags: 'save', isPlaying: 'save',
+    isPaused: 'save', volume: 'save', pan: 'save', frequency: 'save', nativeFrequency: 'save', loop: 'save',
+    startTime: 'derive', length: 'save', decodeCursor: 'save',
+} as const satisfies Record<keyof BASSStream, FieldPolicy>;
+
+export const BASS_SAMPLE_FIELDS = {
+    id: 'save', handle: 'save', source: 'save', fileData: 'derive', mimeType: 'save', flags: 'save', frequency: 'save',
+    nativeFrequency: 'save', volume: 'save', pan: 'save', maxPlaybacks: 'save', length: 'save',
+} as const satisfies Record<keyof BASSSample, FieldPolicy>;
+
+export const BASS_CHANNEL_FIELDS = {
+    audioId: 'save', sample: 'save', isPlaying: 'save', loop: 'save', frequency: 'save', volume: 'save', pan: 'save',
+    startTime: 'derive',
+} as const satisfies Record<keyof BASSSampleChannel, FieldPolicy>;
+
+type SavedKeys<P> = { [K in keyof P]: P[K] extends 'save' ? K : never }[keyof P];
+
+export interface BassStreamState {
+    fields: Pick<BASSStream, SavedKeys<typeof BASS_STREAM_FIELDS>>;
+    image: Uint8Array | null;
+    playedMs: number;
+}
+
+export interface BassSampleState {
+    fields: Pick<BASSSample, SavedKeys<typeof BASS_SAMPLE_FIELDS>>;
+    image: Uint8Array | null;
+}
+
+export interface BassChannelState {
+    fields: Pick<BASSSampleChannel, SavedKeys<typeof BASS_CHANNEL_FIELDS>>;
+    playedMs: number;
+}
+
+export interface BassState {
+    nextId: number;
+    defaultFreq: number;
+    globalPaused: boolean;
+    streams: BassStreamState[];
+    samples: BassSampleState[];
+    channels: BassChannelState[];
+}
+
+export const BASS_SCHEMA = {
+    module: BASS_FIELDS, stream: BASS_STREAM_FIELDS, sample: BASS_SAMPLE_FIELDS, channel: BASS_CHANNEL_FIELDS,
+    source: ['at', 'kind', 'length', 'path'],
+    streamState: stateKeys<BassStreamState>({ fields: true, image: true, playedMs: true }),
+    sampleState: stateKeys<BassSampleState>({ fields: true, image: true }),
+    channelState: stateKeys<BassChannelState>({ fields: true, playedMs: true }),
+    state: stateKeys<BassState>({ nextId: true, defaultFreq: true, globalPaused: true, streams: true, samples: true, channels: true }),
+};
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+}
+
 // ===========================================================================
 export class Bass implements IModule {
     name = "bass";
@@ -141,7 +224,7 @@ export class Bass implements IModule {
     private streams = new Map<number, BASSStream>();
     private samples = new Map<number, BASSSample>();
     /** Active sample-play channels (channelId → audioId + state for stop/query) */
-    private sampleChannels = new Map<number, { audioId: number; isPlaying: boolean; loop: boolean }>();
+    private sampleChannels = new Map<number, BASSSampleChannel>();
     private samplePayloadCache = new Map<string, DetectedAudioPayload>();
     private defaultFreq = 44100;
     private globalPaused = false;
@@ -149,6 +232,7 @@ export class Bass implements IModule {
     private allocId(): number { return this.nextId++; }
 
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
         const self = this;
 
@@ -166,12 +250,13 @@ export class Bass implements IModule {
             return Math.max(1, (stream.frequency | 0) * 2 * 2); // stereo 16-bit
         };
 
-        const createStreamFromPayload = (detected: DetectedAudioPayload, flags: number): number => {
+        const createStreamFromPayload = (detected: DetectedAudioPayload, flags: number, source: BASSSource): number => {
             const id = self.allocId();
             const handle = id;
             self.streams.set(handle, {
                 id,
                 handle,
+                source,
                 fileData: detected.payload,
                 mimeType: detected.mimeType,
                 flags: flags >>> 0,
@@ -189,12 +274,13 @@ export class Bass implements IModule {
             return handle;
         };
 
-        const createSampleFromPayload = (detected: DetectedAudioPayload, maxPlaybacks: number, flags: number): number => {
+        const createSampleFromPayload = (detected: DetectedAudioPayload, maxPlaybacks: number, flags: number, source: BASSSource): number => {
             const id = self.allocId();
             const handle = id;
             self.samples.set(handle, {
                 id,
                 handle,
+                source,
                 fileData: detected.payload,
                 mimeType: detected.mimeType,
                 flags: flags >>> 0,
@@ -259,7 +345,7 @@ export class Bass implements IModule {
                 if (!fileArg || dataLen <= 0) return 0;
                 const rawData = new Uint8Array(mem.buffer, mem.byteOffset + fileArg + offset, dataLen).slice();
                 const detected = self.detectAudioPayload(rawData);
-                const handle = createStreamFromPayload(detected, flags);
+                const handle = createStreamFromPayload(detected, flags, { kind: "memory", at: (fileArg + offset) >>> 0, length: dataLen });
                 Logger.log(LogCategory.SYSTEM, `BASS_StreamCreateFile(mem, ${dataLen}b) -> 0x${handle.toString(16)}`);
                 return handle;
             }
@@ -267,11 +353,11 @@ export class Bass implements IModule {
             // File-based stream
             const filename = Marshaler.readString(mem, fileArg);
             Logger.log(LogCategory.SYSTEM, `BASS_StreamCreateFile("${filename}", offset=${offset}, len=${length}, flags=0x${flags.toString(16)})`);
-            const normalized = filename.replace(/\\/g, "/");
+            const normalized = self.resolveVfsPath(filename);
             const cacheKey = normalized.toLowerCase();
             const cachedPayload = self.samplePayloadCache.get(cacheKey);
             if (cachedPayload) {
-                const handle = createStreamFromPayload(cachedPayload, flags);
+                const handle = createStreamFromPayload(cachedPayload, flags, { kind: "file", path: normalized });
                 Logger.log(
                     LogCategory.SYSTEM,
                     `BASS_StreamCreateFile -> 0x${handle.toString(16)} (${cachedPayload.payload.byteLength}b, mime=${cachedPayload.mimeType}, freq=${cachedPayload.sampleRate || self.defaultFreq}) [cache]`
@@ -288,7 +374,7 @@ export class Bass implements IModule {
                     }
                     const detected = self.detectAudioPayload(fileData, normalized);
                     self.samplePayloadCache.set(cacheKey, detected);
-                    const handle = createStreamFromPayload(detected, flags);
+                    const handle = createStreamFromPayload(detected, flags, { kind: "file", path: normalized });
 
                     Logger.log(
                         LogCategory.SYSTEM,
@@ -564,7 +650,7 @@ export class Bass implements IModule {
                 if (!fileArg || dataLen <= 0) return 0;
                 const fileData = new Uint8Array(mem.buffer, mem.byteOffset + fileArg + offset, dataLen).slice();
                 detected = self.detectAudioPayload(fileData);
-                const handle = createSampleFromPayload(detected, max, flags);
+                const handle = createSampleFromPayload(detected, max, flags, { kind: "memory", at: (fileArg + offset) >>> 0, length: dataLen });
                 Logger.log(
                     LogCategory.SYSTEM,
                     `BASS_SampleLoad -> 0x${handle.toString(16)} (${detected.payload.byteLength}b, mime=${detected.mimeType}, freq=${detected.sampleRate || self.defaultFreq}, flags=0x${(flags >>> 0).toString(16)})`
@@ -572,12 +658,12 @@ export class Bass implements IModule {
                 return handle;
             } else {
                 const filename = Marshaler.readString(mem, fileArg);
-                sourceHint = filename.replace(/\\/g, "/");
+                sourceHint = self.resolveVfsPath(filename);
                 const cacheKey = sourceHint.toLowerCase();
                 const cachedPayload = self.samplePayloadCache.get(cacheKey);
                 if (cachedPayload) {
                     detected = cachedPayload;
-                    const handle = createSampleFromPayload(detected, max, flags);
+                    const handle = createSampleFromPayload(detected, max, flags, { kind: "file", path: sourceHint });
                     Logger.log(
                         LogCategory.SYSTEM,
                         `BASS_SampleLoad -> 0x${handle.toString(16)} (${detected.payload.byteLength}b, mime=${detected.mimeType}, freq=${detected.sampleRate || self.defaultFreq}, flags=0x${(flags >>> 0).toString(16)}) [cache]`
@@ -595,7 +681,7 @@ export class Bass implements IModule {
                         }
                         const loaded = self.detectAudioPayload(fileData, sourceHint);
                         self.samplePayloadCache.set(cacheKey, loaded);
-                        const handle = createSampleFromPayload(loaded, max, flags);
+                        const handle = createSampleFromPayload(loaded, max, flags, { kind: "file", path: sourceHint });
                         Logger.log(
                             LogCategory.SYSTEM,
                             `BASS_SampleLoad -> 0x${handle.toString(16)} (${loaded.payload.byteLength}b, mime=${loaded.mimeType}, freq=${loaded.sampleRate || self.defaultFreq}, flags=0x${(flags >>> 0).toString(16)})`
@@ -617,7 +703,10 @@ export class Bass implements IModule {
             // Create a tracked channel to play the sample using its default flags
             const channelId = self.allocId();
             const loop = (sample.flags & BASS_SAMPLE_LOOP) !== 0;
-            self.sampleChannels.set(channelId, { audioId: channelId, isPlaying: true, loop });
+            self.sampleChannels.set(channelId, {
+                audioId: channelId, sample: handle, isPlaying: true, loop,
+                frequency: sample.frequency, volume: sample.volume, pan: sample.pan, startTime: performance.now(),
+            });
             self.playSampleEncoded(sample, channelId, sample.frequency, sample.volume, sample.pan, loop);
             return channelId;
         };
@@ -645,7 +734,10 @@ export class Bass implements IModule {
                 : loopArg !== 0;
 
             const channelId = self.allocId();
-            self.sampleChannels.set(channelId, { audioId: channelId, isPlaying: true, loop: useLoop });
+            self.sampleChannels.set(channelId, {
+                audioId: channelId, sample: handle, isPlaying: true, loop: useLoop,
+                frequency: useFreq, volume: useVol, pan: usePan, startTime: performance.now(),
+            });
             self.playSampleEncoded(sample, channelId, useFreq, useVol, usePan, useLoop);
             return channelId;
         };
@@ -684,6 +776,10 @@ export class Bass implements IModule {
             sample.maxPlaybacks = view.getUint32(pInfo + BSI_MAX, true);
             return 1;
         };
+    }
+
+    private resolveVfsPath(path: string): string {
+        return System.getInstance().fileSystem.resolvePath(path.replace(/\\/g, "/"));
     }
 
     private async readFileFromVfs(path: string): Promise<Uint8Array | null> {
@@ -726,41 +822,157 @@ export class Bass implements IModule {
     // Helper: play audio payload via main thread AudioEngine
     // -----------------------------------------------------------------------
     private playEncoded(stream: BASSStream): void {
-        const payloadData = stream.fileData.slice();
-        self.postMessage({
-            type: "audio_play_encoded",
-            payload: {
-                id: stream.id,
-                data: payloadData,
-                mimeType: stream.mimeType,
-                playbackRate: this.computePlaybackRate(stream.frequency, stream.nativeFrequency),
-                playbackRateHz: stream.frequency,
-                volume: stream.volume / 100,
-                pan: stream.pan / 100,
-                loopCount: stream.loop ? 0 : 1, // 0 = loop forever in MSS convention
-            }
-        } as any, [payloadData.buffer] as any);
-
+        this.postEncoded(stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, null);
         stream.isPlaying = true;
         stream.isPaused = false;
         stream.startTime = performance.now();
     }
 
     private playSampleEncoded(sample: BASSSample, channelId: number, freq: number, vol: number, pan: number, loop: boolean): void {
-        const payloadData = sample.fileData.slice();
+        this.postEncoded(channelId, sample.fileData, sample.mimeType, freq, sample.nativeFrequency, vol, pan, loop, null);
+    }
+
+    private postEncoded(
+        id: number, data: Uint8Array, mimeType: string, freq: number, nativeFreq: number, vol: number, pan: number, loop: boolean,
+        startOffsetMs: number | null,
+    ): void {
+        const payloadData = data.slice();
         self.postMessage({
             type: "audio_play_encoded",
             payload: {
-                id: channelId,
+                id,
                 data: payloadData,
-                mimeType: sample.mimeType,
-                playbackRate: this.computePlaybackRate(freq, sample.nativeFrequency),
+                mimeType,
+                playbackRate: this.computePlaybackRate(freq, nativeFreq),
                 playbackRateHz: freq,
                 volume: vol / 100,
                 pan: pan / 100,
-                loopCount: loop ? 0 : 1,
+                loopCount: loop ? 0 : 1, // 0 = loop forever in MSS convention
+                ...(startOffsetMs !== null && { startOffsetMs, loopRestartMs: 0, ...(loop && { stream: true }) }),
             }
         } as any, [payloadData.buffer] as any);
+    }
+
+    private resumeOffsetMs(data: Uint8Array, freq: number, nativeFreq: number, loop: boolean, playedMs: number): number | null {
+        const mediaMs = playedMs * this.computePlaybackRate(freq, nativeFreq);
+        const durationMs = probeAudio(new BufferSource(data))?.durationMs ?? 0;
+        if (durationMs <= 0) return mediaMs;
+        if (loop) return mediaMs % durationMs;
+        return mediaMs < durationMs ? mediaMs : null;
+    }
+
+    captureSavestate(): BassState {
+        const mem = toPlainGuestMemory(this.process.getCurrentMemory());
+        const now = performance.now();
+        const image = (source: BASSSource, data: Uint8Array): Uint8Array | null => {
+            if (source.kind === "file") return null;
+            if (!MemoryGuard.isValidRange(mem, source.at, source.length)) return data;
+            const again = detectAudioPayload(mem.subarray(source.at, source.at + source.length), undefined, this.defaultFreq);
+            return sameBytes(again.payload, data) ? null : data;
+        };
+        return {
+            nextId: this.nextId,
+            defaultFreq: this.defaultFreq,
+            globalPaused: this.globalPaused,
+            streams: [...this.streams.values()].map(s => ({
+                fields: pickDefined(s, BASS_STREAM_FIELDS),
+                image: image(s.source, s.fileData),
+                playedMs: s.isPlaying ? Math.max(0, now - s.startTime) : 0,
+            })),
+            samples: [...this.samples.values()].map(s => ({ fields: pickDefined(s, BASS_SAMPLE_FIELDS), image: image(s.source, s.fileData) })),
+            channels: [...this.sampleChannels.values()].map(c => ({
+                fields: pickDefined(c, BASS_CHANNEL_FIELDS),
+                playedMs: c.isPlaying ? Math.max(0, now - c.startTime) : 0,
+            })),
+        };
+    }
+
+    async restoreSavestate(s: BassState): Promise<void> {
+        for (const stream of this.streams.values()) {
+            if (stream.isPlaying) this.postMessage({ type: "audio_stop", payload: { id: stream.id } });
+        }
+        for (const sch of this.sampleChannels.values()) {
+            if (sch.isPlaying) this.postMessage({ type: "audio_stop", payload: { id: sch.audioId } });
+        }
+        const mem = toPlainGuestMemory(this.process.getCurrentMemory());
+        const files = new Map<string, DetectedAudioPayload>();
+        const load = async (what: string, source: BASSSource, image: Uint8Array | null, mimeType: string, length: number): Promise<Uint8Array> => {
+            let detected: DetectedAudioPayload | null = null;
+            if (image) {
+                detected = { payload: image, mimeType, sampleRate: 0 };
+            } else if (source.kind === "file") {
+                const key = source.path.toLowerCase();
+                detected = files.get(key) ?? null;
+                if (!detected) {
+                    const data = await this.readFileFromVfs(source.path);
+                    if (!data) throw new Error(`bass: ${what} file "${source.path}" cannot be read again`);
+                    detected = this.detectAudioPayload(data, source.path);
+                    files.set(key, detected);
+                }
+            } else {
+                if (!MemoryGuard.isValidRange(mem, source.at, source.length)) {
+                    throw new Error(`bass: ${what} memory image at 0x${source.at.toString(16)} is outside guest memory`);
+                }
+                detected = this.detectAudioPayload(mem.slice(source.at, source.at + source.length));
+            }
+            if (detected.payload.byteLength !== length || detected.mimeType !== mimeType) {
+                throw new Error(`bass: ${what} decodes to ${detected.payload.byteLength} bytes of ${detected.mimeType}, the snapshot expects ${length} bytes of ${mimeType}`);
+            }
+            return detected.payload;
+        };
+
+        const streams = new Map<number, BASSStream>();
+        for (const st of s.streams) {
+            const f = st.fields;
+            const fileData = await load(`stream 0x${f.handle.toString(16)}`, f.source, st.image, f.mimeType, f.length);
+            streams.set(f.handle, { ...f, source: { ...f.source }, fileData, startTime: performance.now() - st.playedMs });
+        }
+        const samples = new Map<number, BASSSample>();
+        for (const st of s.samples) {
+            const f = st.fields;
+            const fileData = await load(`sample 0x${f.handle.toString(16)}`, f.source, st.image, f.mimeType, f.length);
+            samples.set(f.handle, { ...f, source: { ...f.source }, fileData });
+        }
+        const channels = new Map<number, BASSSampleChannel>();
+        for (const st of s.channels) channels.set(st.fields.audioId, { ...st.fields, startTime: performance.now() - st.playedMs });
+
+        this.streams = streams;
+        this.samples = samples;
+        this.sampleChannels = channels;
+        this.samplePayloadCache = files;
+        this.nextId = s.nextId;
+        this.defaultFreq = s.defaultFreq;
+        this.globalPaused = s.globalPaused;
+
+        for (const st of s.streams) {
+            const stream = streams.get(st.fields.handle)!;
+            if (!stream.isPlaying) continue;
+            const at = this.resumeOffsetMs(stream.fileData, stream.frequency, stream.nativeFrequency, stream.loop, st.playedMs);
+            if (at === null) {
+                stream.isPlaying = false;
+                continue;
+            }
+            this.postEncoded(stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, at);
+        }
+        for (const st of s.channels) {
+            const ch = channels.get(st.fields.audioId)!;
+            if (!ch.isPlaying) continue;
+            const sample = samples.get(ch.sample);
+            const at = sample ? this.resumeOffsetMs(sample.fileData, ch.frequency, sample.nativeFrequency, ch.loop, st.playedMs) : null;
+            if (!sample || at === null) {
+                ch.isPlaying = false;
+                continue;
+            }
+            this.postEncoded(ch.audioId, sample.fileData, sample.mimeType, ch.frequency, sample.nativeFrequency, ch.volume, ch.pan, ch.loop, at);
+        }
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'bass', version: 1, order: 79, covers: ['bass'], schema: BASS_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as BassState),
+        });
     }
 
     handleAudioEnded(id: number): void {

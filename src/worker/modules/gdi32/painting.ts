@@ -182,10 +182,8 @@ export function chooseWglPixelFormat(mem: Uint8Array, ppfd: number): number {
     const wantType = view.getUint8(ppfd + 8);
     const wantColor = view.getUint8(ppfd + 9);
     const wantAlpha = view.getUint8(ppfd + 16);
-    const wantAccum = view.getUint8(ppfd + 18);
     const wantDepth = view.getUint8(ppfd + 23);
     const wantStencil = view.getUint8(ppfd + 24);
-    const wantAux = view.getUint8(ppfd + 25);
 
     // Capabilities we do not have. Answering with a format anyway would hand the app a
     // DC it can never use as it intends — the honest answer is the documented failure.
@@ -193,8 +191,6 @@ export function chooseWglPixelFormat(mem: Uint8Array, ppfd: number): number {
     if ((wantFlags & PFD_STEREO) && !(wantFlags & PFD_STEREO_DONTCARE)) return 0;
     if (wantFlags & PFD_DRAW_TO_BITMAP) return 0;                                    // GL renders to the window only
     if (wantFlags & PFD_SUPPORT_GDI) return 0;                                       // no GDI drawing into a GL surface
-    if (wantAccum > 0) return 0;                                                     // no accumulation buffer
-    if (wantAux > 0) return 0;                                                       // no aux buffers
 
     const distance = (have: number, want: number, shortfallWeight: number): number =>
         have >= want ? (have - want) : (want - have) * shortfallWeight;
