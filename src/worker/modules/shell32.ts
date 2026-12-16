@@ -255,6 +255,17 @@ export function shellFileTarget(file: string): string {
     return path.startsWith("\\\\") ? "" : path;
 }
 
+export function shellImagePath(system: Pick<System, "resolveImagePath" | "executablePath">, file: string, directory: string): string {
+    const target = shellFileTarget(file);
+    if (!target) return "";
+    if (/^\\(?!\\)/.test(target)) {
+        const drive = /^[a-z]:/i.exec((directory.trim() || system.executablePath.trim()).replace(/^"+/, ""))?.[0];
+        if (!drive) return "";
+        return system.resolveImagePath(drive + target, directory);
+    }
+    return system.resolveImagePath(target, directory);
+}
+
 export class Shell32 implements IModule {
     name = "shell32";
     exports: Record<string, ThunkImplementation> = {};
@@ -285,8 +296,7 @@ export class Shell32 implements IModule {
             directory: string, nShowCmd: number, retainProcess = false,
         ): Promise<ShellLaunch> => {
             const system = System.getInstance();
-            const target = shellFileTarget(file);
-            const imagePath = target ? system.resolveImagePath(target, directory) : "";
+            const imagePath = shellImagePath(system, file, directory);
             if (!imagePath || !system.fileSystem.fileExists(imagePath)) {
                 system.scheduler.setLastError(2);
                 return { value: 2 };
