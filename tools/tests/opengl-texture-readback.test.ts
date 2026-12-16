@@ -118,3 +118,17 @@ test('invalid arguments and undefined mip levels leave destination unchanged', (
     call('glPixelStorei', GL_PACK_SKIP_ROWS, -1);
     expect(ctx.packSkipRows).toBe(0);
 });
+test('glTexSubImage2D into a smaller mip level leaves the base image untouched', () => {
+    const {mem, call, upload, read} = fixture();
+    const base = Array.from({length: 16 * 4}, (_, i) => (i * 7) & 0xff);
+    upload(3, 4, 4, base);
+    mem.set([255, 255, 255, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 0x1800);
+    call('glTexImage2D', GL_TEXTURE_2D, 1, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    call('glTexSubImage2D', GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    call('glTexSubImage2D', GL_TEXTURE_2D, 2, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    read();
+    expect(Array.from(mem.subarray(0x2000, 0x2040))).toEqual(base);
+    call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    read();
+    expect(Array.from(mem.subarray(0x2014, 0x2018))).toEqual([255, 255, 255, 255]);
+});
