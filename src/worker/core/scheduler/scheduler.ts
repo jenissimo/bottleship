@@ -880,6 +880,7 @@ export class Scheduler {
 
     captureState(ref: (obj: unknown, where: string) => number): SchedulerState {
         this.syncObjects.syncFromMirrors();
+        this.accumThreadCpu();
         const threads: SavedThread[] = [];
         for (const t of this.threads.values()) {
             if (this.activeOwnedApcs.get(t.id)?.size) throw new Error(`thread ${t.id}: an APC callback is running`);

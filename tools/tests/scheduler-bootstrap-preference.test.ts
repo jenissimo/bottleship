@@ -92,4 +92,20 @@ describe("scheduler/new-thread preference", () => {
         fresh.any.enqueueBootstrapToFirstWait(worker.id);
         expect(fresh.any.bootstrapRan.get(worker.id)).toEqual([0, 0]);
     });
+
+    test("the slice still running at capture counts toward the saved budget", () => {
+        const { any, worker } = scene();
+        const cpu = fakeCpu();
+        any.process = { v86: { cpu } };
+        any.currentThreadId = worker.id;
+        any.threadInsnMark = 100;
+        any.bootstrapRan.set(worker.id, [0, BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM - 1]);
+        cpu.instruction_counter[0] = 102;
+        const saved = structuredClone(any.captureState(() => 0));
+        expect(saved.bootstrapRan[0][2]).toBe(BOOTSTRAP_PREFERENCE_QUANTA * QUANTUM + 1);
+        expect(any.pickNextRunnable(2, cpu)?.id).toBe(1);
+        const fresh = scene();
+        fresh.any.restoreState(saved, () => undefined);
+        expect(fresh.any.pickNextRunnable(2, cpu)?.id).toBe(1);
+    });
 });
