@@ -140,3 +140,30 @@ test("both modules register as participants covering their DLLs", () => {
         removeAlut();
     }
 });
+
+test("a cursor inside the second buffer is captured as one observation: first buffer processed, offset inside the second", () => {
+    const { al, call, gen } = module();
+    call("alcMakeContextCurrent", call("alcCreateContext", call("alcOpenDevice", 0), 0));
+    const stream = gen("alGenSources");
+    const a = gen("alGenBuffers"), b = gen("alGenBuffers");
+    for (let i = 0; i < 4096; i += 2) dv.setInt16(PCM + i, 1000 + (i >> 1), true);
+    for (let i = 0; i < 2048; i += 2) dv.setInt16(PCM + 0x10000 + i, 20000 + (i >> 1), true);
+    call("alBufferData", a, AL_FORMAT_MONO16, PCM, 4096, 22050);
+    call("alBufferData", b, AL_FORMAT_MONO16, PCM + 0x10000, 2048, 22050);
+    dv.setUint32(SCRATCH, a, true);
+    dv.setUint32(SCRATCH + 4, b, true);
+    call("alSourceQueueBuffers", stream, 2, SCRATCH);
+    call("alSourcePlay", stream);
+    setCtrl(posted.find(m => m.type === "audio_register")!.payload!.sab!, CTRL_PLAY_CURSOR, 4196);
+
+    const saved = al.captureSavestate();
+    expect(saved.sources[0]!.queue).toEqual([b]);
+    expect(saved.sources[0]!.processedBuffers).toEqual([a]);
+    expect(saved.sources[0]!.playOffset).toBe(100);
+
+    const { al: fresh } = module();
+    posted = [];
+    fresh.restoreSavestate(throughCodec(saved));
+    const ring = posted.find(m => m.type === "audio_register")!.payload!.sab!;
+    expect(new DataView(ring, CTRL_BLOCK_BYTES).getInt16(0, true)).toBe(20000 + 50);
+});

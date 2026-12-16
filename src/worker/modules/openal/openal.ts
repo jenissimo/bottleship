@@ -365,11 +365,14 @@ export class OpenAL implements IModule {
             currentDevice: this.currentDevice,
             alcError: this.alcError,
             buffers: [...this.buffers.values()].map(b => ({ ...b })),
-            sources: [...this.sources.values()].map(src => ({
-                id: src.id, state: src.state, bufferId: src.bufferId, gain: src.gain, pitch: src.pitch, looping: src.looping,
-                spatial: { ...src.spatial }, queue: src.queue.map(e => e.bufId), processedBuffers: [...src.processedBuffers],
-                playOffset: this.playOffsetOf(src),
-            })),
+            sources: [...this.sources.values()].map(src => {
+                const playOffset = this.playOffsetOf(src);
+                return {
+                    id: src.id, state: src.state, bufferId: src.bufferId, gain: src.gain, pitch: src.pitch, looping: src.looping,
+                    spatial: { ...src.spatial }, queue: src.queue.map(e => e.bufId), processedBuffers: [...src.processedBuffers],
+                    playOffset,
+                };
+            }),
             strings: [...this.stringPtrs],
             listener: { ...this.listener },
             global: { ...this.global },
