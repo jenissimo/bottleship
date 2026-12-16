@@ -11,6 +11,8 @@ import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { encodeAnsi } from "./codepage-utils";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import type { SaveValue } from "../savestate/value-codec";
 
 const TRUE = 1;
 const FALSE = 0;
@@ -46,13 +48,38 @@ const WTSClientNameValue = "";
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_CALL_NOT_IMPLEMENTED = 120;
 
+export const WTSAPI32_FIELDS = {
+    name: 'transient', exports: 'host', process: 'host', wtsAllocations: 'save',
+} as const satisfies Record<string, FieldPolicy>;
+
+export interface Wtsapi32State { allocations: number[] }
+
+export const WTSAPI32_SCHEMA = { module: WTSAPI32_FIELDS, state: stateKeys<Wtsapi32State>({ allocations: true }) };
+
 export class Wtsapi32 implements IModule {
     name = "wtsapi32";
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
     private wtsAllocations = new Set<number>();
 
+    captureSavestate(): Wtsapi32State {
+        return { allocations: [...this.wtsAllocations] };
+    }
+
+    restoreSavestate(s: Wtsapi32State): void {
+        this.wtsAllocations = new Set(s.allocations);
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'wtsapi32', version: 1, order: 80, covers: ['wtsapi32'], schema: WTSAPI32_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as Wtsapi32State),
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         this.exports["WTSFreeMemory"] = (ctx, mem, args) => {

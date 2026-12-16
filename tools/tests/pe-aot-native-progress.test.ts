@@ -1,5 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
+import type { PeAotCompileMessage, PeAotCompileRequest } from "../../src/worker/wwt/pe-aot-compiler";
+import type { PeAotStatus } from "../../src/worker/wwt/pe-aot-progress";
 
 /** A PE32 whose entry calls a fixed number of tiny functions. */
 function peWithCalls(calls: number): Uint8Array<ArrayBuffer> {
@@ -65,4 +70,135 @@ test("ABI11 PE compiler reports work while preserving the translated Wasm", asyn
     expect(progress).toContainEqual([2, 141, 141]);
     expect(progress).toContainEqual([3, 64, 141]);
     expect(progress.at(-1)).toEqual([3, 141, 141]);
+});
+
+function lateGrowCompilerModule(): Uint8Array<ArrayBuffer> {
+    const str = (s: string) => {
+        const b = Array.from(new TextEncoder().encode(s));
+        return [b.length, ...b];
+    };
+    const sec = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
+    const leb = (n: number) => {
+        const out: number[] = [];
+        do {
+            let b = n & 0x7f;
+            n >>>= 7;
+            if (n) b |= 0x80;
+            out.push(b);
+        } while (n);
+        return out;
+    };
+    const abiJson = Array.from(new TextEncoder().encode('{"version":11,"fault":{}}'));
+    const types = [
+        5,
+        0x60, 3, 0x7f, 0x7f, 0x7f, 0,
+        0x60, 0, 1, 0x7f,
+        0x60, 1, 0x7f, 1, 0x7f,
+        0x60, 2, 0x7f, 0x7f, 0,
+        0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    ];
+    const imports = [1, ...str("bottleship"), ...str("pe_progress"), 0x00, 0];
+    const funcs = [6, 1, 2, 3, 1, 4, 4];
+    const memory = [1, 0x01, 2, 16];
+    const globals = [1, 0x7f, 0x01, 0x41, ...leb(256), 0x0b];
+    const exports = [
+        7,
+        ...str("memory"), 0x02, 0,
+        ...str("wwt_abi"), 0x00, 1,
+        ...str("wwt_alloc"), 0x00, 2,
+        ...str("wwt_free"), 0x00, 3,
+        ...str("wwt_kernel"), 0x00, 4,
+        ...str("wwt_translate_pe"), 0x00, 5,
+        ...str("wwt_translate_pe_with_progress"), 0x00, 6,
+    ];
+    const fn = (body: number[]) => [...leb(body.length + 2), 0, ...body, 0x0b];
+    const code = [
+        6,
+        ...fn([0x41, 0]),
+        ...fn([0x23, 0, 0x20, 0, 0x23, 0, 0x6a, 0x24, 0]),
+        ...fn([]),
+        ...fn([0x41, 0]),
+        ...fn([0x41, 0]),
+        ...fn([
+            0x41, 0, 0x41, 1, 0x41, 1, 0x10, 0,
+            0x41, 3, 0x40, 0x00, 0x1a,
+            0x41, 0x80, 0x01, 0x41, 0x80, 0x80, 0x80, 0x80, 0x01, 0x36, 0x02, 0x00,
+            0x41, 0x80, 0x01,
+        ]),
+    ];
+    const data = [1, 0, 0x41, 0, 0x0b, ...leb(4 + abiJson.length), abiJson.length, 0, 0, 0, ...abiJson];
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...sec(1, types),
+        ...sec(2, imports),
+        ...sec(3, funcs),
+        ...sec(5, memory),
+        ...sec(6, globals),
+        ...sec(7, exports),
+        ...sec(10, code),
+        ...sec(11, data),
+    ]);
+}
+
+test("falls back to demand translation when the PE AOT worker crosses the heap limit after the last progress callback", async () => {
+    const abi11Bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(abi11Bytes, true), 4 << 20, 0x40000, 0);
+    await machine.init();
+    const cpuStateBase = machine.nativeAlloc(4096, 4096);
+    const asset = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();
+    const hypercall = await installWwtHypercall(machine, 4 << 20, cpuStateBase, {
+        hypercall: await asset("wwt-hypercall.wasm"),
+        d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+    });
+    const core = new WwtCpu(machine, 4 << 20, hypercall, cpuStateBase);
+    const lateGrowModule = await WebAssembly.compile(lateGrowCompilerModule());
+    const originalFromAbi11 = WwtCompiler.fromAbi11Module.bind(WwtCompiler);
+    const fromAbi11Spy = spyOn(WwtCompiler, "fromAbi11Module").mockImplementation(
+        (_mod, cacheId, peProgress) => originalFromAbi11(lateGrowModule, cacheId, peProgress, 256 << 10),
+    );
+    const originalWorker = globalThis.Worker;
+    const originalOnMessage = (self as unknown as { onmessage: unknown }).onmessage;
+    const originalPostMessage = (self as unknown as { postMessage: unknown }).postMessage;
+    const workerMessages: PeAotCompileMessage[] = [];
+    await import("../../src/worker/wwt/pe-aot-compiler.worker");
+    const workerOnMessage = (self as unknown as { onmessage: ((event: MessageEvent<PeAotCompileRequest>) => void) | null }).onmessage!;
+    class InlineWorker {
+        onmessage: ((event: MessageEvent<PeAotCompileMessage>) => void) | null = null;
+        postMessage(request: PeAotCompileRequest): void {
+            (self as unknown as { postMessage: (msg: PeAotCompileMessage) => void }).postMessage = msg => {
+                workerMessages.push(msg);
+                this.onmessage?.({ data: msg } as MessageEvent<PeAotCompileMessage>);
+            };
+            queueMicrotask(() => workerOnMessage({ data: request } as MessageEvent<PeAotCompileRequest>));
+        }
+        terminate(): void {}
+    }
+    globalThis.Worker = InlineWorker as unknown as typeof Worker;
+    const statuses: PeAotStatus[] = [];
+    core.beginPeAot = () => status => statuses.push(status);
+    try {
+        const base = 0x100000;
+        const entry = base + 0x1000;
+        const pe = peWithCalls(1);
+        core.mem8.set(pe, base);
+        core.mem8.set([0xb8, 42, 0, 0, 0, 0xf4], entry);
+        core.setCodePermissionReader(() => false);
+        core.registerCodeRange(base, base + 0x2000, false);
+        await core.registerPeImage("late-grow.exe", base, 0x2000, pe);
+
+        expect(workerMessages.some(msg => msg.type === "error" && msg.error.includes("PE translation exceeded"))).toBe(true);
+        expect(statuses.at(-1)).toEqual({ phase: "fallback", reason: "error" });
+        expect(machine.translationStats.compiled).toBe(0);
+
+        core.instruction_pointer[0] = entry;
+        core.cycle();
+        expect(core.reg32[0]).toBe(42);
+        expect(machine.translationStats.compiled).toBe(1);
+    } finally {
+        globalThis.Worker = originalWorker;
+        (self as unknown as { onmessage: unknown }).onmessage = originalOnMessage;
+        (self as unknown as { postMessage: unknown }).postMessage = originalPostMessage;
+        fromAbi11Spy.mockRestore();
+        machine.dispose();
+    }
 });
