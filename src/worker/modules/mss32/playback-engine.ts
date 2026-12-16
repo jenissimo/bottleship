@@ -6,7 +6,7 @@ import {
     finishSamplePlayback, setSampleStatus, writeSamplePosition,
     setStreamStatus, writeStreamPosition,
     isEncodedFormat, encodedMimeType,
-    getDigitalMasterVolume,
+    getDigitalMasterVolume, getMemory,
 } from "./helpers";
 import { invokeEOSCallback } from "./callbacks";
 import { updateSampleBufferPlayback } from "./sample-buffer-playback";
@@ -859,6 +859,38 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
 
 // ==================== Position Tracking (Heartbeat) ====================
 
+export function refreshLiveSampleImage(ctx: MSSContext, sample: MSSSample): number {
+    const image = sample.fileData;
+    const decoded = sample.decodedData;
+    const at = sample.fileDataAddress ?? 0;
+    if (!image || !decoded || !at || sample.fileDataAllocated || sample.fileFormat !== "wav" || sample.formatTag !== 1) return 0;
+    if (image.length >= 4 && image[0] === 0x52 && image[1] === 0x49 && image[2] === 0x46 && image[3] === 0x46) return 0;
+    const width = sample.bitsPerSample >> 3;
+    if ((width !== 1 && width !== 2) || sample.blockAlign !== width * Math.max(1, sample.channels)) return 0;
+    const entry = ringBuffers.get(sample.id);
+    if (!entry || entry.streaming || entry.copied !== decoded) return 0;
+    const bytes = decoded.length * width;
+    if (bytes > image.length || CTRL_BLOCK_BYTES + decoded.byteLength > entry.sab.byteLength) return 0;
+    const mem = getMemory(ctx);
+    if (!mem || at + bytes > mem.length) return 0;
+    let lo = -1, hi = -1;
+    for (let i = 0; i < bytes; i++) {
+        if (mem[at + i] !== image[i]) { if (lo < 0) lo = i; hi = i; }
+    }
+    if (lo < 0) return 0;
+    lo -= lo % width;
+    hi = Math.min(bytes, hi - (hi % width) + width);
+    image.set(mem.subarray(at + lo, at + hi), lo);
+    for (let b = lo; b < hi; b += width) {
+        decoded[b / width] = width === 2
+            ? (((image[b] | (image[b + 1] << 8)) << 16) >> 16) / 32768
+            : (image[b] - 128) / 128;
+    }
+    const first = lo / width, last = hi / width;
+    new Float32Array(entry.sab, CTRL_BLOCK_BYTES + first * 4, last - first).set(decoded.subarray(first, last));
+    return hi - lo;
+}
+
 /**
  * Update emulator memory state to reflect current playback positions.
  * Called periodically (20Hz) to keep guest memory synchronized.
@@ -881,6 +913,7 @@ export function updateEmulatorState(ctx: MSSContext): void {
         // Try reading position from ring buffer first
         const rbEntry = ringBuffers.get(sample.id);
         if (rbEntry && !isEncodedFormat(sample.fileFormat)) {
+            refreshLiveSampleImage(ctx, sample);
             const playCursor = getCtrl(rbEntry.sab, CTRL_PLAY_CURSOR);
             const blockAlign = getCtrl(rbEntry.sab, CTRL_BLOCK_ALIGN);
             const newPos = blockAlign > 0 ? Math.floor(playCursor / blockAlign) * (sample.bitsPerSample >> 3 || 2) * sample.channels : playCursor;
