@@ -25,6 +25,53 @@ function mockedEngine(initialState = "suspended") {
     return { engine, context, calls, paused: () => (engine as unknown as { userPaused: boolean }).userPaused };
 }
 
+test("an interrupted WebKit audio context can resume without clearing manual pause", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    await engine.resumeIfNotPaused();
+    assert.equal(context.state, "running");
+    assert.equal(calls.resume, 1);
+    await engine.pause();
+    context.state = "interrupted";
+    await engine.resumeIfNotPaused();
+    assert.equal(calls.resume, 1);
+    await engine.resume();
+    assert.equal(calls.resume, 2);
+    assert.equal(context.state, "running");
+});
+
+test("returning to a visible page recovers an interrupted clock without starting new audio", async () => {
+    const { engine, calls, context } = mockedEngine("interrupted");
+    const doc = Object.assign(new EventTarget(), { hidden: true });
+    const page = new EventTarget();
+    const descriptors = ["window", "document"].map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+    try {
+        Object.defineProperty(globalThis, "window", { value: page, configurable: true });
+        Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+        engine.armAutoResume();
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 0);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+        assert.equal(context.state, "running");
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        await engine.pause();
+        context.state = "interrupted";
+        page.dispatchEvent(new Event("pageshow"));
+        assert.equal(calls.resume, 1);
+        Object.assign(engine, { context: null, userPaused: false });
+        doc.dispatchEvent(new Event("visibilitychange"));
+        assert.equal(calls.resume, 1);
+    } finally {
+        ["window", "document"].forEach((key, index) => {
+            const saved = descriptors[index];
+            if (saved) Object.defineProperty(globalThis, key, saved);
+            else Reflect.deleteProperty(globalThis, key);
+        });
+    }
+});
+
 test("a gesture retries resume while a pre-gesture request is pending", async () => {
     const engine = new AudioEngine();
     let finishFirst!: () => void;
@@ -113,6 +160,175 @@ test("late browser resume completion cannot undo a later pause", async () => {
     assert.equal(context.state, "suspended");
     assert.equal(calls.suspend, 1);
     assert.equal(calls.ready, 0);
+});
+
+function streamingEngine() {
+    const mock = mockedEngine("interrupted");
+    const { engine, context } = mock;
+    const statuses: string[] = [];
+    engine.onStatusChange = (_, status) => statuses.push(status);
+    const node = { gain: { value: 0 }, pan: { value: 0 }, connect() { return this; }, disconnect() {} };
+    Object.assign(context, {
+        createMediaElementSource: () => node, createGain: () => node, createStereoPanner: () => node,
+    });
+    const element = Object.assign(new EventTarget(), {
+        paused: true,
+        pause() { this.paused = true; },
+        async play() { this.paused = false; },
+    });
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "Audio");
+    Object.defineProperty(globalThis, "Audio", { value: function () { return element; }, configurable: true });
+    return {
+        ...mock, element, statuses,
+        start: () => engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true }),
+        dispose() {
+            if (saved) Object.defineProperty(globalThis, "Audio", saved);
+            else Reflect.deleteProperty(globalThis, "Audio");
+            engine.stop(42);
+        },
+    };
+}
+
+for (const stage of ["resume", "play", "abort"] as const) {
+    test(`stream startup preserves a manual pause during ${stage} until explicit resume`, async () => {
+        const { engine, context, calls, paused, element, statuses, start, dispose } = streamingEngine();
+        const entered = deferred(), release = deferred();
+        context.resume = async () => {
+            if (++calls.resume === 1 && stage === "resume") {
+                entered.resolve();
+                await release.promise;
+            }
+            context.state = "running";
+        };
+        let plays = 0;
+        element.play = async () => {
+            if (++plays === 1 && stage !== "resume") {
+                // A browser may mark the element active before play() settles.
+                if (stage === "abort") element.paused = false;
+                entered.resolve();
+                await release.promise;
+                if (stage === "abort" && element.paused) throw new DOMException("Paused", "AbortError");
+            }
+            element.paused = false;
+        };
+        try {
+            const starting = start();
+            await entered.promise;
+            await engine.pause();
+            release.resolve();
+            await starting;
+            await engine.resumeIfNotPaused();
+            assert.equal(paused(), true);
+            assert.equal(context.state, "suspended");
+            assert.equal(element.paused, true);
+            assert.equal(plays, stage === "resume" ? 0 : 1);
+            assert.deepEqual(statuses, []);
+            await engine.resume();
+            assert.equal(context.state, "running");
+            assert.equal(element.paused, false);
+            assert.equal(plays, stage === "resume" ? 1 : 2);
+            assert.deepEqual(statuses, ["started"]);
+            await engine.pause();
+            await engine.resume();
+            assert.deepEqual(statuses, ["started"]);
+        } finally {
+            release.resolve();
+            dispose();
+        }
+    });
+}
+
+for (const pending of ["context resume", "next play", "late success"] as const) {
+    test(`a stale play completion cannot discard the stream during ${pending}`, async () => {
+        const { engine, context, element, statuses, start, dispose } = streamingEngine();
+        const first = deferred(), settle = deferred(), retry = deferred(), ready = deferred();
+        let plays = 0;
+        element.play = async () => {
+            element.paused = false;
+            if (++plays === 1) {
+                first.resolve();
+                await settle.promise;
+                if (pending !== "late success") throw new DOMException("Paused", "AbortError");
+                return;
+            }
+            retry.resolve();
+            await ready.promise;
+        };
+        try {
+            const starting = start();
+            await first.promise;
+            await engine.pause();
+            assert.equal(element.paused, true);
+            if (pending !== "next play") {
+                context.resume = async () => {
+                    retry.resolve();
+                    await ready.promise;
+                    context.state = "running";
+                };
+            }
+            const resuming = engine.resume();
+            await retry.promise;
+            settle.resolve();
+            await starting;
+            assert.deepEqual(statuses, []);
+            ready.resolve();
+            await resuming;
+            assert.equal(plays, 2);
+            assert.equal(element.paused, false);
+            assert.deepEqual(statuses, ["started"]);
+        } finally {
+            settle.resolve();
+            ready.resolve();
+            dispose();
+        }
+    });
+}
+
+test("a new unpause retries the stream while gesture restoration is pending", async () => {
+    const { engine, context, element, statuses, start, dispose } = streamingEngine();
+    const playing = deferred(), settle = deferred();
+    let plays = 0;
+    element.play = async () => {
+        element.paused = false;
+        if (++plays === 2) {
+            playing.resolve();
+            await settle.promise;
+            throw new DOMException("Paused", "AbortError");
+        }
+    };
+    try {
+        await start();
+        await engine.pause();
+        // The context stayed suspended on the UI request. A later gesture
+        // starts its own restore outside the serialized pause/resume calls.
+        context.resume = async () => {};
+        await engine.resume();
+        assert.equal(context.state, "suspended");
+        context.resume = async () => { context.state = "running"; };
+        const gesture = engine.resumeIfNotPaused();
+        await playing.promise;
+        await engine.pause();
+        const resumed = engine.resume();
+        settle.resolve();
+        await Promise.all([gesture, resumed]);
+        assert.equal(plays, 3);
+        assert.equal(element.paused, false);
+        assert.deepEqual(statuses, ["started"]);
+    } finally {
+        settle.resolve();
+        dispose();
+    }
+});
+
+test("a startup AbortError without a pause still reports a media failure", async () => {
+    const { element, statuses, start, dispose } = streamingEngine();
+    element.play = async () => { throw new DOMException("Load interrupted", "AbortError"); };
+    try {
+        await start();
+        assert.deepEqual(statuses, ["error"]);
+    } finally {
+        dispose();
+    }
 });
 
 test("pending buffer registration completes without clearing a later pause", async () => {

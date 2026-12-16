@@ -22,6 +22,7 @@ import { detectInstallShield, detectLegacyInstaller, extractInstallerFromFiles }
 import { IsoImage, detectSectorLayout, extractIsoToMap } from "@bottleship/formats/iso";
 import { extract7z } from "../archive/unpack-buffered";
 import { ZipArchive, BlobSource, BufferSource as ZipBufferSource, unzipToMap, type ZipEntry } from "@bottleship/formats/zip";
+import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { resolveGameId, gameIdToContainerDir, manifestToWgbFilename } from "@bottleship/formats/wgb/container-id";
 import { getBottleshipRoot } from "./container-store";
 import { WgbCache } from "./wgb-cache";
@@ -644,11 +645,11 @@ export async function buildStagedBundle(source: BuildSource, onProgress?: Progre
     if (detections.kind === "wgb") {
         onProgress?.("reading", 10, "Reading bundle");
         const blob = await readSourceBlob(source);
-        const archive = new ZipArchive(new BlobSource(blob));
+        const archive = new ZipArchive(new BlobSource(blob), WGB_ZIP_OPTIONS);
         await archive.init();
         const manEntry = archive.getEntry("manifest.json");
         if (!manEntry) throw new Error("not a WGB bundle (no manifest.json)");
-        manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(manEntry)));
+        manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(manEntry, MAX_WGB_MANIFEST_BYTES)));
         gameId = resolveGameId(manifest as { gameId?: string; name?: string; entrypoint?: string });
         const bs = await getBottleshipRoot(true);
         if (!bs) throw new Error("Browser storage unavailable");
@@ -750,11 +751,11 @@ export async function buildStagedBundle(source: BuildSource, onProgress?: Progre
 
 /** Inspect an existing `.wgb` (list entries + read manifest.json) WITHOUT a full extraction. */
 export async function inspectBundle(source: BuildSource): Promise<InspectResult> {
-    const archive = new ZipArchive(new BlobSource(await readSourceBlob(source)));
+    const archive = new ZipArchive(new BlobSource(await readSourceBlob(source)), WGB_ZIP_OPTIONS);
     await archive.init();
     const manEntry = archive.getEntry("manifest.json");
     if (!manEntry) throw new Error("not a WGB bundle (no manifest.json)");
-    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(manEntry)));
+    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(manEntry, MAX_WGB_MANIFEST_BYTES)));
     return { manifest, entries: entriesFromZip(archive.listEntries()) };
 }
 
@@ -764,12 +765,13 @@ export async function inspectBundle(source: BuildSource): Promise<InspectResult>
  * staged bundle or the entry is missing.
  */
 export async function readStagedEntry(stagedPath: string, name: string): Promise<Uint8Array> {
-    const archive = new ZipArchive(new BlobSource(await stagedFile(stagedPath)));
+    const archive = new ZipArchive(new BlobSource(await stagedFile(stagedPath)), WGB_ZIP_OPTIONS);
     await archive.init();
     const entry = archive.getEntry(name);
     if (!entry || isWgbLayerMember(name)) throw new Error(`entry "${name}" not found in staged bundle`);
-    if (entry.uncompressedSize > 16 * 1024 * 1024) throw new Error("Text editor supports files up to 16 MB");
-    return archive.readEntry(entry);
+    const maxBytes = 16 * 1024 * 1024;
+    if (entry.uncompressedSize > maxBytes) throw new Error("Text editor supports files up to 16 MB");
+    return archive.readEntry(entry, maxBytes);
 }
 
 /**
@@ -868,9 +870,9 @@ export async function removeStagedBundle(path: string): Promise<void> {
 }
 
 async function inspectStaged(path: string): Promise<InspectResult> {
-    const archive = new ZipArchive(new BlobSource(await stagedFile(path)));
+    const archive = new ZipArchive(new BlobSource(await stagedFile(path)), WGB_ZIP_OPTIONS);
     await archive.init();
-    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(archive.getEntry("manifest.json")!)));
+    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(archive.getEntry("manifest.json")!, MAX_WGB_MANIFEST_BYTES)));
     return { manifest, entries: entriesFromZip(archive.listEntries()) };
 }
 
