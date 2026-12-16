@@ -25,6 +25,7 @@ export class D3dxof implements IModule {
     private process!:Process;
     private tables = new Map<Kind,number>();
     private objects = new Map<number,RecordState>();
+    private epoch = 0;
     initialize(process:Process):void {
         this.process=process;
         if (savestatesEnabled()) this.registerSavestate();
@@ -36,6 +37,7 @@ export class D3dxof implements IModule {
             if (!p) return BADALLOC; this.put(out,p); return 0;
         };
     }
+    reset():void {this.epoch++;this.tables.clear();this.objects.clear();}
     registerSavestate(): () => void {
         return savestateParticipants.add({
             id: 'd3dxof', version: 1, order: 80,
@@ -69,6 +71,7 @@ export class D3dxof implements IModule {
         };
     }
     restoreState(snapshot:ReturnType<D3dxof['captureState']>):void {
+        this.epoch++;
         this.objects.clear();this.tables.clear();
         const existing=new Map(snapshot.tables);
         if(existing.size && existing.size!==4)throw new Error('d3dxof: incomplete COM vtables');
@@ -209,6 +212,7 @@ export class D3dxof implements IModule {
     }
     private async createEnum(state:RecordState,source:number,option:number,out:number):Promise<number>{
         if(!this.valid(out,4,true))return BADVALUE;this.put(out,0);
+        const epoch=this.epoch;
         let bytes:Uint8Array|null=null;
         if((option&15)===0){
             if(!source)return BADVALUE;const mem=this.process.getCurrentMemory();let end=source;
@@ -221,7 +225,9 @@ export class D3dxof implements IModule {
             if(!this.valid(source,8))return BADVALUE;const v=this.view(),ptr=v.getUint32(source,true),len=v.getUint32(source+4,true);
             if(!this.valid(ptr,len))return BADVALUE;bytes=this.process.getCurrentMemory().slice(ptr,ptr+len);
         } else return BADVALUE;
+        if(epoch!==this.epoch)return FILENOTFOUND;
         if(!bytes)return FILENOTFOUND;
+        if(!this.valid(out,4,true))return BADVALUE;
         try {
             const templates=new Map(state.templates), objects=readXText(bytes,templates), names=new Map<string,XDataObject>();
             const ids=new Map<string,XDataObject>();

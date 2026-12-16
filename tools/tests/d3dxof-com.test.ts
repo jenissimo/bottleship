@@ -170,3 +170,60 @@ test('GetData returns LPSTR members as the original ANSI bytes with a NUL termin
     const data=view.getUint32(0x58,true), pointer=view.getUint32(data+4,true);
     expect(Array.from(memory.slice(pointer,pointer+6))).toEqual([0x63,0x61,0x66,0xe9,0,0]);
 });
+
+async function realVtableFixture() {
+    const { Mem } = await import('../../src/worker/core/memory/mem-accessor');
+    const { ThunkGenerator } = await import('../../src/worker/core/thunking/thunk-generator');
+    const memory=new Uint8Array(0x200000), view=new DataView(memory.buffer), handlers=new Map<string,any>();
+    let next=0x100000;
+    const alloc=(n:number)=>{const p=next;next+=(n+15)&~15;return p;};
+    const tg=new ThunkGenerator();tg.setBaseAddress(0x1000);
+    Mem.bind(()=>memory,(p,n)=>p>=0&&p+n<=memory.length);
+    const process={getCurrentMemory:()=>memory, thunkGenerator:tg,
+        addressSpace:{validateRange:(p:number,n:number)=>p>0&&p+n<=memory.length},
+        memory:{alloc,allocAt:()=>{},allocSystemBlock:alloc,freeSystemBlock:()=>{},free:()=>{}},
+        dispatcher:{registerModule:(name:string,functions:any)=>{for(const [k,v] of Object.entries(functions))handlers.set(`${name}:${k}`,v)},applyPendingRegistrations:()=>{}}};
+    const x=new D3dxof();x.initialize(process as any);
+    const resetGuest=()=>{x.reset();tg.reset();tg.setBaseAddress(0x1000);handlers.clear();};
+    return {x,memory,view,handlers,resetGuest};
+}
+
+test('a second game load installs fresh vtables after reset and stale objects are gone', async () => {
+    const {x,memory,view,handlers,resetGuest}=await realVtableFixture();
+    expect(x.exports.DirectXFileCreate({} as any,memory,[0x40])).toBe(0);
+    const first=view.getUint32(0x40,true), firstTable=view.getUint32(first,true);
+    expect(handlers.get('d3dxof_file:file_AddRef')({},memory,[first])).toBe(2);
+    resetGuest();
+    expect(handlers.size).toBe(0);
+    expect(x.exports.DirectXFileCreate({} as any,memory,[0x44])).toBe(0);
+    expect(handlers.size).toBeGreaterThan(0);
+    const second=view.getUint32(0x44,true), secondTable=view.getUint32(second,true);
+    expect(secondTable).not.toBe(firstTable);
+    for(let i=0;i<6;i++)expect(view.getUint32(secondTable+i*4,true)).toBeGreaterThan(0);
+    expect(handlers.get('d3dxof_file:file_AddRef')({},memory,[second])).toBe(2);
+    expect(handlers.get('d3dxof_file:file_AddRef')({},memory,[first])).toBe(0x88760353);
+});
+
+test('a file read finishing after a reset leaves the next game output untouched', async () => {
+    const {System}=await import('../../src/worker/core/system');
+    const system=System.getInstance(), originalFs=system.fileSystem;
+    try {
+        const {x,memory,view,handlers,resetGuest}=await realVtableFixture();
+        memory.set(new TextEncoder().encode('model.x\0'),0x100);
+        let finish:(bytes:Uint8Array)=>void=()=>undefined;
+        system.fileSystem={openSync:(p:string)=>({path:p}),getFileSize:()=>10,read:()=>new Promise<Uint8Array>(resolve=>{finish=resolve;})} as any;
+        expect(x.exports.DirectXFileCreate({} as any,memory,[0x40])).toBe(0);
+        const oldFile=view.getUint32(0x40,true);
+        view.setUint32(0x60,0,true);
+        const pending=handlers.get('d3dxof_file:file_CreateEnumObject')({},memory,[oldFile,0x100,0,0x60]) as Promise<number>;
+        resetGuest();
+        expect(x.exports.DirectXFileCreate({} as any,memory,[0x44])).toBe(0);
+        const newer=view.getUint32(0x44,true);
+        view.setUint32(0x60,0xabcdef01,true);
+        finish(new TextEncoder().encode('xof 0302txt 0032\n'));
+        expect(await pending).not.toBe(0);
+        expect(view.getUint32(0x60,true)).toBe(0xabcdef01);
+        expect(handlers.get('d3dxof_file:file_AddRef')({},memory,[newer])).toBe(2);
+        expect(x.captureState().objects.length).toBe(1);
+    } finally {system.fileSystem=originalFs;}
+});
