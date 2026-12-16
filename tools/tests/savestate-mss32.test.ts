@@ -1,6 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, decodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
+import { incompatibilities } from "../../src/worker/savestate/container";
+import { readFileSync } from "node:fs";
+import { decodeStreamFile } from "../../src/worker/modules/mss32/audio-decode";
+import { openVfsStreamFromHandle } from "../../src/worker/modules/mss32/stream-engine";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { System } from "../../src/worker/core/system";
 import { createMSSContext, type MSSContext } from "../../src/worker/modules/mss32/context";
@@ -181,6 +185,46 @@ describe("mss32 participant", () => {
         expect(Object.keys(createMSSContext({} as never)).sort()).toEqual(Object.keys(MSS_CONTEXT_FIELDS).sort());
     });
 
+    test("restores explicit application slots without treating legacy EOS as user data", async () => {
+        const ctx = context();
+        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444, 0, 0, 0, 0x777, 0xbad] });
+        const saved = throughCodec(captureMssSavestate(ctx));
+        delete saved.sampleUserDataOffset;
+        const fresh = context();
+        const view = new DataView(fresh.memory.buffer);
+        view.setUint32(s.handle + 0x4c, 0x123456, true);
+        view.setUint32(s.handle + 0x9c, 0x998877, true);
+        await restoreMssSavestate(fresh, saved);
+        expect([0, 1, 2, 3].map(i => view.getUint32(s.handle + 0x7c + i * 4, true)))
+            .toEqual([0x111, 0x222, 0x333, 0x444]);
+        expect(view.getUint32(s.handle + 0x4c, true)).toBe(0x123456);
+        expect(view.getUint32(s.handle + 0x98, true)).toBe(0x777);
+        expect(view.getUint32(s.handle + 0x9c, true)).toBe(0x998877);
+        // Without a saved logical slot, no callback-field migration is invented.
+        const unsaved = context();
+        sample(unsaved, 1);
+        const noSlots = throughCodec(captureMssSavestate(unsaved));
+        delete noSlots.sampleUserDataOffset;
+        const fresh2 = context();
+        const view2 = new DataView(fresh2.memory.buffer);
+        view2.setUint32(s.handle + 0x4c, 0xabcdef, true);
+        await restoreMssSavestate(fresh2, noSlots);
+        expect(view2.getUint32(s.handle + 0x88, true)).toBe(0);
+        expect(view2.getUint32(s.handle + 0x4c, true)).toBe(0xabcdef);
+    });
+
+    test("new images keep guest-written application slots authoritative", async () => {
+        const ctx = context();
+        const s = sample(ctx, 1, { userData: [0x111, 0x222, 0x333, 0x444] });
+        const snapshot = throughCodec(captureMssSavestate(ctx));
+        const fresh = context();
+        const view = new DataView(fresh.memory.buffer);
+        // The memory participant restores the real guest slot, which can be newer than the mirror.
+        view.setUint32(s.handle + 0x84, 0xfeed, true);
+        await restoreMssSavestate(fresh, snapshot);
+        expect(view.getUint32(s.handle + 0x84, true)).toBe(0xfeed);
+    });
+
     test("a populated context comes back byte for byte in a fresh context", async () => {
         const first = captureMssSavestate(populated());
         const fresh = context(populated().memory);
@@ -234,6 +278,7 @@ describe("mss32 participant", () => {
             id: 0x10009, handle: 0x6a00, filename: "intro.wav", fileFormat: "wav", sampleRate: 44100, channels: 1, bitsPerSample: 8,
             formatTag: 2, blockAlign: 2, streamMemory: 0x5000, volume: 50, pan: 10, playbackRate: 0.5, playbackRateHz: 11025, loopCount: 0,
             pcmBytes: 8000, streamDummyBuffer: 0x5200, isPlaying: true, isPaused: true, position: 512, pendingStart: true, encodedDurationMs: 900,
+            embedded: { at: 40, length: 200 },
         };
         expect(Object.keys(streamValues).sort()).toEqual(saved(MSS_STREAM_FIELDS));
         for (const [field, value] of Object.entries(streamValues)) {
@@ -413,6 +458,56 @@ describe("mss32 participant", () => {
         expect(getCtrl(ring, CTRL_STATE)).toBe(STATE_PLAYING);
     });
 
+    test("a stopped stream opened on an embedded WAVE restores from its saved span, not the whole archive", async () => {
+        const ownWave = new Uint8Array(readFileSync(new URL("../fixtures/mss-wave-mp3/own-tone.wav", import.meta.url)));
+        const origin = 123;
+        const archive = new Uint8Array(origin + ownWave.length + 307).fill(0x71);
+        archive.set(ownWave, origin);
+        const owner = { kind: "file", path: "C:\\own-container.rez", position: origin };
+        const files: Record<string, Uint8Array> = { [owner.path]: archive };
+        const read = (f: { position: number; path: string }, n: number) => {
+            const at = f.position, data = files[f.path]!;
+            f.position = Math.min(data.length, at + n);
+            return data.slice(at, f.position);
+        };
+        const host = system as unknown as { fileSystem: unknown; resourceProvider: unknown };
+        const resourceBefore = host.resourceProvider;
+        host.fileSystem = {
+            tell: (f: { position: number }) => f.position, getFileSize: (p: string) => files[p]?.length ?? 0,
+            duplicateHandle: (f: object, position: number) => ({ ...f, position }),
+            openSync: (path: string) => (path in files ? { kind: "file", path, position: 0, access: 0, source: "rom" } : null),
+            open: async (path: string) => (path in files ? { kind: "file", path, position: 0, access: 0, source: "rom" } : null),
+            setPosition: (f: { position: number }, at: number) => { f.position = at; },
+            readSync: () => null, read: async (f: { position: number; path: string }, n: number) => read(f, n),
+        };
+        host.resourceProvider = { getFileHandle: (id: number) => (id === 77 ? { vfsHandle: owner } : undefined) };
+        try {
+            const ctx = context();
+            const s = stream(ctx, 0x10007, { pendingStart: false });
+            expect(await openVfsStreamFromHandle(ctx, s, 77)).toBe(true);
+            expect(s.embedded).toEqual({ at: origin, length: ownWave.length });
+            expect(s.fileFormat).toBe("mp3");
+            const payloadLength = s.fileData!.length;
+            const state = throughCodec(captureMssSavestate(ctx));
+            expect(state.streams[0].loaded).toBe(true);
+            expect(state.streams[0].fields.embedded).toEqual({ at: origin, length: ownWave.length });
+
+            const fresh = context();
+            await restoreMssSavestate(fresh, state);
+            const back = fresh.streamsById.get(s.id)!;
+            expect(back.fileData!.length).toBe(payloadLength);
+            expect(back.fileFormat).toBe("mp3");
+            expect(back.embedded).toEqual({ at: origin, length: ownWave.length });
+
+            const shrunk = { ...state, streams: [{ ...state.streams[0], fields: { ...state.streams[0].fields, embedded: { at: archive.length - 4, length: ownWave.length } } }] };
+            await expect(restoreMssSavestate(context(), shrunk as MssState)).rejects.toThrow(/no longer fits/);
+            files[owner.path] = new Uint8Array(archive.length).fill(0x71);
+            await expect(restoreMssSavestate(context(), state)).rejects.toThrow(/no longer holds the embedded WAVE/);
+        } finally {
+            host.resourceProvider = resourceBefore;
+        }
+    });
+
     test("a restored timer coalesces through a pump callback of its own; an idle one has none", async () => {
         const state = captureMssSavestate(populated());
         const fresh = context(populated().memory);
@@ -475,7 +570,18 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 3, schemaHash: "1ed07c699b5ae2a7" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 4, schemaHash: "e800b1f2fcaa2fb0" });
+            const current = savestateParticipants.schemas();
+            const withMss32 = (saved: { version: number; schemaHash: string }) => ({
+                buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: saved },
+            }) as never;
+            const only = { buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: current.mss32! } } as never;
+            const canMigrate = (id: string, schema: { version: number; schemaHash: string }) => !!savestateParticipants.migrationFor(id, schema);
+            expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only, canMigrate)).toEqual([]);
+            expect(incompatibilities(withMss32({ version: 3, schemaHash: "e14dc5add5c06465" }), only, canMigrate))
+                .toEqual(["participant mss32 is v4, snapshot has v3"]);
+            expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only))
+                .toEqual(["participant mss32 is v4, snapshot has v3"]);
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {

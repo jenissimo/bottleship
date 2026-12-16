@@ -442,11 +442,11 @@ describe("schema pin and mutation", () => {
             "gdi32": { version: 2, schemaHash: "ac40fa0b81963b47" },
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
-            "opengl32": { version: 4, schemaHash: "d6f14fb250731270" },
+            "opengl32": { version: 5, schemaHash: "2ca1f5508ce65350" },
             "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
-            "dinput": { version: 1, schemaHash: "d7eaf2cafce58a42" },
+            "dinput": { version: 2, schemaHash: "4a4c3705852d0d51" },
             "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },
             "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
         });

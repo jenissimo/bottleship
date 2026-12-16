@@ -3,7 +3,9 @@
  * Uses an in-memory OPFS fake (no OPFS under bun) + the real store-only zip writer/reader.
  */
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { exportContainer, importContainer } from "../../src/worker/runtime/filesystem/save-export";
+import {
+    exportContainer, importContainer, readSaveArchive, setSyncProvider, syncPush, type SaveLimits,
+} from "../../src/worker/runtime/filesystem/save-export";
 import { exportGameContainer, importGameContainer } from "../../src/storage-manager";
 import { gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { getContainerDir, SHADOW_INDEX_FILE } from "../../src/worker/runtime/filesystem/container-store";
@@ -129,3 +131,118 @@ for (const flow of flows) {
         expect(await (await (await container.getFileHandle(SHADOW_INDEX_FILE)).getFile()).text()).toBe('{"stale":true}');
     });
 }
+
+for (const flow of flows) {
+    test(`${flow.name} rejects extra archive paths before overwriting an existing save`, async () => {
+        const id = "app:invalid-save-path";
+        await seed(id);
+        const zip = buildZip(new Map([
+            ["registry.json", new TextEncoder().encode('{"v":3}')],
+            ["notes.txt", new Uint8Array([0])],
+        ]));
+        await expect(flow.import(id, zip)).rejects.toThrow("Invalid save archive path");
+        const container = (await getContainerDir(id, false))!;
+        expect(await (await (await container.getFileHandle("registry.json")).getFile()).text()).toBe('{"v":2}');
+    });
+
+    test(`${flow.name} rejects a damaged member before overwriting an existing save`, async () => {
+        const id = "app:damaged-save";
+        await seed(id);
+        const zip = buildZip(new Map([
+            ["registry.json", new TextEncoder().encode('{"v":3}')],
+            ["overlay/example.sav", new Uint8Array([1, 2, 3])],
+        ]));
+        const archive = new ZipArchive(new BufferSource(zip));
+        await archive.init();
+        const entry = archive.getEntry("overlay/example.sav")!;
+        const localHeaderBytes = 30 + new TextEncoder().encode(entry.name).byteLength;
+        zip[entry.localHeaderOffset + localHeaderBytes] = 4;
+        await expect(flow.import(id, zip)).rejects.toThrow("incomplete or damaged");
+        const container = (await getContainerDir(id, false))!;
+        expect(await (await (await container.getFileHandle("registry.json")).getFile()).text()).toBe('{"v":2}');
+    });
+}
+
+test("library restores a save ZIP directly from the selected file", async () => {
+    const id = "app:local-save-file";
+    const zip = buildZip(new Map([["overlay/slots/slot.sav", new Uint8Array([42])]]));
+    const file = new File([zip], "local-save.zip");
+    expect(await importGameContainer(gameIdToContainerDir(id), file)).toBe(1);
+    expect(await exportContainer(id)).toEqual(zip);
+});
+
+async function seedSized(gameId: string, overlayBytes: number) {
+    const c = await getContainerDir(gameId, true);
+    const reg = await c!.getFileHandle("registry.json", { create: true });
+    const regWriter = await reg.createWritable();
+    await regWriter.write(new TextEncoder().encode('{"v":2}'));
+    await regWriter.close();
+    const overlay = await c!.getDirectoryHandle("overlay", { create: true });
+    const slot = await overlay.getFileHandle("big.sav", { create: true });
+    const writer = await slot.createWritable();
+    await writer.write(new Uint8Array(overlayBytes).fill(7));
+    await writer.close();
+}
+
+describe("save limits are shared by export and import", () => {
+    const registryBytes = 7;
+    const limits: SaveLimits = { contentBytes: 64, indexBytes: 4096 };
+    for (const flow of flows) {
+        test(`${flow.name} export accepts content exactly at the limit and round-trips under the same limit`, async () => {
+            await seedSized("app:at-limit", limits.contentBytes - registryBytes);
+            const zip = await (flow.name === "worker"
+                ? exportContainer("app:at-limit", limits)
+                : exportGameContainer(gameIdToContainerDir("app:at-limit"), limits));
+            expect(zip).not.toBeNull();
+            const files = await readSaveArchive(zip!, limits);
+            expect(files.get("overlay/big.sav")!.byteLength).toBe(limits.contentBytes - registryBytes);
+            const imported = flow.name === "worker"
+                ? await importContainer("app:at-limit-copy", zip!, limits)
+                : await importGameContainer(gameIdToContainerDir("app:at-limit-copy"), zip!, limits);
+            expect(imported).toBe(2);
+        });
+
+        test(`${flow.name} export refuses content one byte over the limit`, async () => {
+            await seedSized("app:over-limit", limits.contentBytes - registryBytes + 1);
+            const run = () => flow.name === "worker"
+                ? exportContainer("app:over-limit", limits)
+                : exportGameContainer(gameIdToContainerDir("app:over-limit"), limits);
+            await expect(run()).rejects.toThrow("unpacked size limit");
+        });
+    }
+
+    test("import refuses an archive whose members exceed the limit by one byte and accepts the exact total", async () => {
+        const exact = buildZip(new Map([["overlay/a.sav", new Uint8Array(limits.contentBytes)]]));
+        expect((await readSaveArchive(exact, limits)).size).toBe(1);
+        const over = buildZip(new Map([["overlay/a.sav", new Uint8Array(limits.contentBytes + 1)]]));
+        await expect(readSaveArchive(over, limits)).rejects.toThrow("unpacked size limit");
+    });
+
+    test("export and import agree on the index size boundary", async () => {
+        await seedSized("app:index-limit", 0);
+        const names = ["registry.json", "overlay/big.sav"];
+        const index = names.reduce((sum, name) => sum + 46 + name.length, 0);
+        const roomy: SaveLimits = { contentBytes: 1024, indexBytes: index };
+        const zip = await exportContainer("app:index-limit", roomy);
+        expect(zip).not.toBeNull();
+        expect((await readSaveArchive(zip!, roomy)).size).toBe(2);
+        const tight: SaveLimits = { contentBytes: 1024, indexBytes: index - 1 };
+        await expect(exportContainer("app:index-limit", tight)).rejects.toThrow("index size limit");
+        await expect(readSaveArchive(zip!, tight)).rejects.toThrow();
+    });
+
+    test("syncPush reports an oversized save without calling the provider", async () => {
+        await seedSized("app:sync-over", limits.contentBytes - registryBytes + 1);
+        const pushed: string[] = [];
+        setSyncProvider({ name: "test", pull: async () => null, push: async id => { pushed.push(id); } });
+        try {
+            await expect(syncPush("app:sync-over", limits)).rejects.toThrow("unpacked size limit");
+            expect(pushed).toEqual([]);
+            await seedSized("app:sync-fit", limits.contentBytes - registryBytes);
+            expect(await syncPush("app:sync-fit", limits)).toBe(true);
+            expect(pushed).toEqual(["app:sync-fit"]);
+        } finally {
+            setSyncProvider(null);
+        }
+    });
+});
