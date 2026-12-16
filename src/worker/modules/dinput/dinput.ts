@@ -622,7 +622,13 @@ export class DirectInputDeviceObject extends BaseComObject {
             if (obj !== 0) return DIERR_INVALIDPARAM;
         } else {
             if (how !== DIPH_BYOFFSET && how !== DIPH_BYID) return DIERR_INVALIDPARAM;
-            const spec = findDeviceObject(getDeviceObjectSpecs(this.deviceType), obj, how);
+            let target = obj;
+            if (how === DIPH_BYOFFSET && this.customFormat) {
+                const binding = this.customFormat.find(f => f.offset === obj);
+                if (!binding) return DIERR_OBJECTNOTFOUND;
+                target = binding.sourceOffset;
+            }
+            const spec = findDeviceObject(getDeviceObjectSpecs(this.deviceType), target, how);
             if (!spec) return DIERR_OBJECTNOTFOUND;
             first = PAD_AXIS_OFFSETS.indexOf(spec.dwOfs);
             if (first < 0) return DIERR_UNSUPPORTED;
@@ -2660,7 +2666,7 @@ export class DInput implements IModule {
         for (let i = 0; i < events.length; i++) {
             const e = events[i], at = output + i * cbObjectData;
             view.setUint32(at, binding(e.dwOfs)!.offset, true);
-            view.setUint32(at + 4, e.dwData, true);
+            view.setUint32(at + 4, device.bufferedValue(e.dwOfs, e.dwData), true);
             view.setUint32(at + 8, e.dwTimeStamp, true);
             view.setUint32(at + 12, e.dwSequence, true);
             if (cbObjectData === 20) view.setUint32(at + 16, 0, true);
@@ -2696,8 +2702,8 @@ export class DInput implements IModule {
         } else {
             im.noteGuestGamepadRead();
             const gamepad = im.getGamepadState(), buttons = gamepad.connected ? gamepad.buttons : 0;
-            value = source => source === 0 ? gamepad.axes[0] : source === 4 ? gamepad.axes[1]
-                : source === 12 ? gamepad.axes[2] : source === 16 ? gamepad.axes[3]
+            const axis = (source: number) => padAxis(device.axisRanges, PAD_AXIS_OFFSETS.indexOf(source), gamepad.axes[PAD_AXIS_OFFSETS.indexOf(source)]);
+            value = source => source === 0 || source === 4 || source === 12 || source === 16 ? axis(source)
                 : source === 32 ? gamepadPovAngle(buttons) : source >= 36 && source <= 44 ? POV_CENTERED
                 : source >= 48 && source < 48 + GAMEPAD_BUTTONS && (buttons & (1 << (source - 48))) ? 0x80 : 0;
         }

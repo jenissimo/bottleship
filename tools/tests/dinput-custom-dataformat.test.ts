@@ -2,7 +2,7 @@
  * application's current DIDATAFORMAT, for both buffered and immediate input.
  * https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ee416611(v=vs.85) */
 import { expect, test } from 'bun:test';
-import { DInput } from '../../src/worker/modules/dinput/dinput';
+import { DInput, DirectInputDeviceObject } from '../../src/worker/modules/dinput/dinput';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { InputManager } from '../../src/worker/runtime/input/input-manager';
@@ -261,4 +261,47 @@ test('a POV-only joystick format receives hat changes from the real InputManager
         expect(read()).toEqual({ hr: 0, data: [] });
         expect(im.getDInputGamepadEventCount()).toBe(0);
     } finally { sys.inputManager = previous; }
+});
+
+test('a custom joystick format applies DIPROP_RANGE to the physical axis in buffered and immediate reads', () => {
+    const f = fixture('joystick');
+    expect(f.setFormat([{ offset: 8, type: 2 }], 16)).toBe(0);
+    f.device.axisRanges = [-1000, 1000, -1000, 1000, -1000, 1000, -1000, 1000];
+    f.device.bufferedValue = (offset: number, raw: number) => DirectInputDeviceObject.prototype.bufferedValue.call(f.device, offset, raw);
+    const im = new InputManager({ getKeyboardTargetWindow: () => undefined } as any);
+    im.setDInputGamepadBufferSize(16);
+    const feed = im as unknown as { _bufferDInputGamepadEvents(buttons: number, axes: [number, number, number, number], connected: boolean): void };
+    const sys = System.getInstance() as any, previous = sys.inputManager; sys.inputManager = im;
+    try {
+        feed._bufferDInputGamepadEvents(0, [32767, 0, 0, 0], true);
+        f.view.setUint32(0x2100, 4, true); f.view.setUint32(0x2000, 0x1234, true);
+        expect(f.invoke('GetDeviceData', [16, 0x2200, 0x2100, 0])).toBe(0);
+        expect(f.view.getUint32(0x2100, true)).toBe(1);
+        expect(f.view.getUint32(0x2200, true)).toBe(8);
+        expect(f.view.getInt32(0x2204, true)).toBe(1000);
+        const axes: [number, number, number, number] = [32767, 0, 0, 0];
+        im.getGamepadState = () => ({ connected: true, buttons: 0, axes });
+        expect(f.invoke('GetDeviceState', [16, 0x2300])).toBe(0);
+        expect(f.view.getInt32(0x2308, true)).toBe(1000);
+        axes[0] = -32767;
+        expect(f.invoke('GetDeviceState', [16, 0x2300])).toBe(0);
+        expect(f.view.getInt32(0x2308, true)).toBe(-1000);
+    } finally { sys.inputManager = previous; }
+});
+
+test('DIPROP_RANGE by offset resolves through the custom format', () => {
+    const f = fixture('joystick');
+    expect(f.setFormat([{ offset: 8, type: 2 }], 16)).toBe(0);
+    const device = Object.assign(Object.create(DirectInputDeviceObject.prototype), { deviceType: 'joystick', customFormat: f.device.customFormat, axisRanges: null });
+    const header = (obj: number, min = 0, max = 0) => {
+        f.view.setUint32(0x3000, 24, true); f.view.setUint32(0x3004, 16, true); f.view.setUint32(0x3008, obj, true); f.view.setUint32(0x300c, 1, true);
+        f.view.setInt32(0x3010, min, true); f.view.setInt32(0x3014, max, true);
+        return 0x3000;
+    };
+    expect(device.rangeProperty(f.view, header(8, -1000, 1000), true)).toBe(0);
+    expect(device.axisRanges.slice(0, 2)).toEqual([-1000, 1000]);
+    expect(device.rangeProperty(f.view, header(0, -5, 5), true)).toBe(0x80070002);
+    expect(device.rangeProperty(f.view, header(8), false)).toBe(0);
+    expect(f.view.getInt32(0x3010, true)).toBe(-1000);
+    expect(f.view.getInt32(0x3014, true)).toBe(1000);
 });
