@@ -102,6 +102,75 @@ describe("MSS32 Miles ABI fixes", () => {
         }
     });
 
+    test("Miles WAV handle names stream from the current offset and stop at the embedded RIFF bound", async () => {
+        const memory = new Uint8Array(0x10000);
+        Mem.bind(() => memory);
+        const pcmOffset = 168;
+        const handle = { kind: "file", path: "C:\\samples.rez", position: 124 };
+        const archive = new Uint8Array(320);
+        const wav = new DataView(archive.buffer, handle.position);
+        wav.setUint32(0, 0x46464952, true); // RIFF
+        wav.setUint32(4, 44, true);
+        wav.setUint32(8, 0x45564157, true); // WAVE
+        wav.setUint32(12, 0x20746d66, true); // fmt
+        wav.setUint32(16, 16, true);
+        wav.setUint16(20, 1, true);
+        wav.setUint16(22, 1, true);
+        wav.setUint32(24, 22050, true);
+        wav.setUint32(28, 44100, true);
+        wav.setUint16(32, 2, true);
+        wav.setUint16(34, 16, true);
+        wav.setUint32(36, 0x61746164, true); // data
+        wav.setUint32(40, 100, true); // intentionally beyond the embedded RIFF
+        wav.setInt16(44, 12000, true);
+
+        let next = 0x400;
+        const ctx = {
+            process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            streamUserData: new Map(), nextStreamId: 1,
+        } as unknown as MSSContext;
+        const system = System.getInstance() as unknown as { fileSystem: unknown; resourceProvider: unknown };
+        const saved = { fileSystem: system.fileSystem, resourceProvider: system.resourceProvider };
+        const selfBefore = globalThis.self;
+        const postBefore = globalThis.postMessage;
+        Object.assign(globalThis, { self: globalThis, postMessage: () => {} });
+        const read = (file: typeof handle, len: number) => {
+            const start = file.position;
+            file.position = Math.min(archive.length, start + len);
+            return archive.subarray(start, file.position);
+        };
+        system.fileSystem = {
+            tell: (file: typeof handle) => file.position,
+            getFileSize: () => archive.length,
+            duplicateHandle: (file: typeof handle, position: number) => ({ ...file, position }),
+            readSync: () => null,
+            read: async (file: typeof handle, len: number) => read(file, len),
+        };
+        system.resourceProvider = { getFileHandle: (id: number) => id === 327764 ? { vfsHandle: handle } : null };
+        try {
+            const exports = createStreamExports(ctx);
+            const open = exports["_AIL_open_stream@12"]!;
+            const name = (id: number) => {
+                memory.set(new TextEncoder().encode("\\".repeat(4) + id + "\0"), 0x100);
+                return 0x100;
+            };
+            expect(await open({} as never, memory, [0x10, name(1), 0])).toBe(0);
+            const id = await open({} as never, memory, [0x10, name(327764), 0]) as number;
+            const stream = ctx.streams.get(id);
+            expect(stream?.source?.dataStart).toBe(pcmOffset);
+            expect(stream?.source?.dataEnd).toBe(176);
+            expect(stream?.source?.readOffset).toBe(176);
+            expect(stream?.filename).toBe(handle.path);
+            expect(handle.position).toBe(124);
+            exports["_AIL_close_stream@4"]!({} as never, memory, [id]);
+            expect(ctx.streams.size).toBe(0);
+        } finally {
+            Object.assign(system, saved);
+            Object.assign(globalThis, { self: selfBefore, postMessage: postBefore });
+        }
+    });
+
     test("RIB provider handles retain registered interface tokens", () => {
         const memory = new Uint8Array(0x1000);
         Mem.bind(() => memory);

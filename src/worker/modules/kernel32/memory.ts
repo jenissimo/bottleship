@@ -1551,8 +1551,9 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
             const addressSpace = system.process?.addressSpace;
             const high = addressSpace?.getLayoutBucket('HEAP_HIGH') ?? null;
-            const pageRegion = high && pageBase >= high.base ? addressSpace!.getRegion(pageBase) : null;
-            const spill = pageRegion?.kind === 'SURFACE' && pageRegion.owner !== 'Layout' ? pageRegion : null;
+            const spills = addressSpace && high && pageBase + 0x1000 > high.base
+                ? addressSpace.findRegionsIntersecting(pageBase, 0x1000).filter(r => r.kind === 'SURFACE')
+                : [];
             const boundBySpill = (end: number): number => {
                 if (!addressSpace || !high || end <= high.base) return end;
                 const from = Math.max(pageBase + 1, high.base);
@@ -1634,9 +1635,15 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 const va = virtualAllocRegions.find(pageBase);
                 const free = freeVirtualPages.find(pageBase);
 
-                if (spill) {
-                    allocationBase = spill.base & ~0xFFF;
-                    regionSize = Math.ceil((spill.base + spill.size) / 0x1000) * 0x1000 - pageBase;
+                if (spills.length > 0) {
+                    let lowest = spills[0].base;
+                    let end = 0;
+                    for (const r of spills) {
+                        if (r.base < lowest) lowest = r.base;
+                        end = Math.max(end, r.base + r.size);
+                    }
+                    allocationBase = Math.min(lowest & ~0xFFF, pageBase);
+                    regionSize = Math.max(0x1000, Math.ceil(end / 0x1000) * 0x1000 - pageBase);
                     memType = MEM_PRIVATE;
                     protect = PAGE_READWRITE;
                     state = MEM_COMMIT;

@@ -24,6 +24,7 @@ import { readPeVersionResourceBytes } from "../core/pe-version";
 import { buildHleDllVersionBlock } from "../core/hle-dll-versions";
 import { queryVersionBlock } from "../core/version-block";
 import { encodeAnsi } from "./codepage-utils";
+import { verInstallFile } from "./version-install";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
@@ -368,6 +369,8 @@ export class Version implements IModule {
             return this.writeInfo(fileName, args[3], args[4]);
         };
 
+        this.exports["VerInstallFileA"] = verInstallFile(false, () => this.blockCache.clear());
+        this.exports["VerInstallFileW"] = verInstallFile(true, () => this.blockCache.clear());
         this.exports["VerQueryValueA"] = (_ctx, mem, args) => {
             const [pBlock, lpSubBlock, lplpBuffer, puLen] = args;
             if (!pBlock || !lpSubBlock || !lplpBuffer || !puLen) { setLastError(ERROR_INVALID_PARAMETER); return FALSE; }

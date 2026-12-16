@@ -2,6 +2,7 @@ import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { bundlePeAot } from "./wwt/pe-aot-layer";
+import { offerDesktopMode } from "./core/desktop-mode";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -390,6 +391,7 @@ const resetHleReady = (): void => {
 };
 
 type BundleLoadPayload = {
+  desktop?: { width: number; height: number };
   data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number;
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
@@ -2192,6 +2194,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
+    offerDesktopMode(emulatorConfig, payload.desktop);
     system.process?.applyOsEnvironment();
     // The AOT cache key includes manifest-controlled CPU flags such as relaxed FPU,
     // so prepare only after the current bundle config has been applied.
@@ -2727,8 +2730,9 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
 
       // Static Library HLE manager — wire before PE load so on-load hooks work.
       libHleManager.initialize({
-        // Fast WWT translates the EAGL routines in guest code and avoids their JS hook overhead.
-        disabledLibId: wwt && wwtMode === "fast" ? "eagl" : undefined,
+        // Both WWT providers can translate EAGL directly. Its token hook can lose
+        // pixel shader and sampler bindings, leaving only the vertex colour.
+        disabledLibId: wwt ? "eagl" : undefined,
         dispatcher: process.dispatcher,
         thunkGenerator,
         getCpu: () => v86?.cpu || v86?.v86?.cpu,
@@ -4084,7 +4088,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     // this only replaces the manifest's boot args, and only for this load.
     bootArgsOverride = typeof message.args === "string" ? message.args : null;
     loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs,
-      preload: message.preload, io: message.io, launchId: message.launchId });
+      desktop: message.desktop, preload: message.preload, io: message.io, launchId: message.launchId });
   }
 
   // --- WGB wizard build service (Stage 1) — additive, separate from the boot path above. -----

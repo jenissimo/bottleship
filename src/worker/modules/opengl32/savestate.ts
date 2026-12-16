@@ -3,6 +3,7 @@ import { stateKeys } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
+import { gammaService } from "../../core/gamma-service";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, VERT_FLOATS, resetOpenGLContext,
@@ -277,6 +278,11 @@ export interface OpenGLColorTarget {
     pixels: string;
 }
 
+interface OpenGLSavedGammaRamp {
+    channels: string;
+    isIdentity: boolean;
+}
+
 export interface OpenGLSavedState {
     context: Record<string, SaveValue>;
     wgl: Record<string, SaveValue>;
@@ -284,6 +290,7 @@ export interface OpenGLSavedState {
     presenterActive: boolean;
     color: OpenGLColorTarget | null;
     immediateMaterials: ImmediateMaterialSnapshot | null;
+    gamma?: OpenGLSavedGammaRamp | null;
 }
 
 export const OPENGL32_SCHEMA = {
@@ -304,7 +311,8 @@ export const OPENGL32_SCHEMA = {
     glu: stateKeys<GluState>({ nextQuadricId: true, quadrics: true }),
     color: stateKeys<OpenGLColorTarget>({ width: true, height: true, pixels: true }),
     immediateMaterials: stateKeys<ImmediateMaterialSnapshot>({ index: true, materials: true }),
-    state: stateKeys<OpenGLSavedState>({ context: true, wgl: true, glu: true, presenterActive: true, color: true, immediateMaterials: true }),
+    gamma: stateKeys<OpenGLSavedGammaRamp>({ channels: true, isIdentity: true }),
+    state: stateKeys<OpenGLSavedState>({ context: true, wgl: true, glu: true, presenterActive: true, color: true, immediateMaterials: true, gamma: true }),
 };
 
 export interface OpenGLRestoreDebt {
@@ -517,7 +525,17 @@ export function captureOpenGL(ctx: OpenGLContext, wgl: WglState, io: Io): OpenGL
     }
     const readback = colorReadback;
     colorReadback = null;
+    const ramp = presenterActive ? gammaService.captureRamp() : null;
+    let gamma: OpenGLSavedGammaRamp | null = null;
+    if (ramp) {
+        const channels = new Float32Array(768);
+        channels.set(ramp.red);
+        channels.set(ramp.green, 256);
+        channels.set(ramp.blue, 512);
+        gamma = { channels: io.blob(new Uint8Array(channels.buffer)), isIdentity: ramp.isIdentity };
+    }
     return {
+        gamma,
         context,
         wgl: wglSaved,
         glu: captureGluState(),
@@ -653,6 +671,17 @@ export function restoreOpenGL(
     restoreImmediateMaterials(ctx, state.immediateMaterials);
 
     const render = System.getInstance().services.render;
+    if (state.presenterActive && state.gamma !== undefined) {
+        if (state.gamma === null) {
+            gammaService.restoreRamp(null);
+        } else {
+            const channels = new Float32Array(copyBytes(blob, state.gamma.channels, 768 * 4, "display gamma ramp").buffer);
+            gammaService.restoreRamp({
+                red: channels.subarray(0, 256), green: channels.subarray(256, 512),
+                blue: channels.subarray(512), isIdentity: state.gamma.isIdentity,
+            });
+        }
+    }
     if (state.presenterActive && ctx.presenter) render.setActive(ctx.presenter);
     else if (ctx.presenter && render.getActive() === ctx.presenter) render.setActive(null);
 
