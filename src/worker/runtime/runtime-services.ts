@@ -26,6 +26,7 @@ export interface RenderBackend {
         blue: Float32Array,
         isIdentity: boolean,
     ): void;
+    clearGammaLUT?(): void;
     /** The canvas that IS the screen (the one the host transferred). Source of truth for screenshots. */
     getScreenCanvas?(): OffscreenCanvas | null;
     /** Copy the frame just submitted to the canvas into a readable mirror (screenshots).
