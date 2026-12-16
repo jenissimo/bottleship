@@ -300,6 +300,7 @@ export class Quartz implements IModule {
                     `[Quartz] RenderFile: opened ${info.width}x${info.height} ` +
                     `fps=${info.fps.toFixed(1)} frames=${info.frameCount}`);
             } catch (e) {
+                if (!fg.stillRendering(version)) return E_FAIL;
                 // Video format not supported (e.g., AVI) — gracefully skip
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: video engine failed for "${vfsPath}": ${e} — skipping`);
                 fg.markCompleted();

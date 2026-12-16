@@ -5,6 +5,8 @@ import type { SmfSong } from "../../src/worker/core/audio/smf-events";
 import { FilterGraphObject } from "../../src/worker/modules/quartz/com-objects";
 import { renderMidiWave } from "../../src/worker/modules/quartz/midi-wave";
 import { Quartz } from "../../src/worker/modules/quartz";
+import { videoEngine } from "../../src/video/video-engine";
+import { FilterState } from "../../src/worker/modules/quartz/constants";
 
 function sine(): Uint8Array {
     const pcm = new Int16Array(2000);
@@ -117,5 +119,45 @@ describe("IGraphBuilder::RenderFile completions", () => {
         expect(fg.audioBytes).toBe(midiWave);
         expect(fg.midiSource).toBe(source);
         expect(fg.audioSampleRate).toBe(32000);
+    });
+    test("an older video open rejecting after a newer render succeeded leaves the newer graph untouched", async () => {
+        const quartz = new Quartz();
+        (quartz as unknown as { registerGraphBuilderExports(): void }).registerGraphBuilderExports();
+        const fg = new FilterGraphObject(0);
+        const internals = quartz as unknown as Record<string, unknown>;
+        const paths = new Map<number, string>([[0x10, "old.webm"], [0x20, "new.wav"]]);
+        internals.getFilterGraph = () => fg;
+        internals.readWideString = (_mem: Uint8Array, ptr: number) => paths.get(ptr) ?? "";
+        internals.readVfsFile = async (path: string) => (path.endsWith(".wav") ? wav() : new Uint8Array(32).fill(0x5a));
+        let rejectOpen: (reason: Error) => void = () => undefined;
+        const engine = videoEngine as unknown as Record<string, unknown>;
+        const savedLoaded = engine.ensureLoaded;
+        const savedOpen = engine.open;
+        engine.ensureLoaded = async () => undefined;
+        engine.open = () => new Promise<number>((_resolve, reject) => { rejectOpen = reject; });
+        try {
+            const renderFile = quartz.exports["IGraphBuilder_RenderFile"];
+            const older = renderFile({} as never, new Uint8Array(64), [0x10, 0x10, 0]) as Promise<number>;
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const newer = await (renderFile({} as never, new Uint8Array(64), [0x10, 0x20, 0]) as Promise<number>);
+            expect(newer).toBe(0);
+            const audio = fg.audioBytes;
+            expect(audio).not.toBeNull();
+            let waiterDone = false;
+            const waiter = fg.waitForCompletion(null).then(done => { waiterDone = done; });
+            rejectOpen(new Error("webm open failed"));
+            expect(await older).toBe(0x80004005);
+            await new Promise(resolve => setTimeout(resolve, 0));
+            expect(fg.state).not.toBe(FilterState.COMPLETED);
+            expect(fg.dequeueEvent()).toBeNull();
+            expect(waiterDone).toBe(false);
+            expect(fg.audioBytes).toBe(audio);
+            fg.markCompleted();
+            await waiter;
+            expect(waiterDone).toBe(true);
+        } finally {
+            engine.ensureLoaded = savedLoaded;
+            engine.open = savedOpen;
+        }
     });
 });
