@@ -43,3 +43,16 @@ for (const writable of [false, true]) {
         });
     }
 }
+
+test("REP STOSW and REP STOSD translate to 16-byte vector stores, REP STOSB does not", async () => {
+    const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const hasVectorStore = (code: number[]) => {
+        const module = provider.translate(Uint8Array.from(code), 0x20000, [], 4 << 20);
+        for (let i = 0; i + 1 < module.length; i++) if (module[i] === 0xfd && module[i + 1] === 0x0b) return true;
+        return false;
+    };
+    expect(hasVectorStore([0xf3, 0xab, 0xc3])).toBe(true);
+    expect(hasVectorStore([0x66, 0xf3, 0xab, 0xc3])).toBe(true);
+    expect(hasVectorStore([0xf3, 0xaa, 0xc3])).toBe(false);
+});
