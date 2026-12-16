@@ -10,7 +10,7 @@ import { InterfaceRegistry } from "../../core/com/interface-registry";
 import { readGuidFromMem } from "../../core/com/typelib/typelib-types";
 import { BaseComObject, ComObjectFactory, type ComBaseState } from "../../core/com/base-com-object";
 import { objectCodecs, CaptureRefusal } from "../../savestate/object-codecs";
-import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import { savestateParticipants, savestatesEnabled, schemaHash, stateKeys, type FieldPolicy } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { DInputBufferLane, DInputBufferState, DInputBufferedEvent } from "../../runtime/input/input-manager";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
@@ -34,6 +34,7 @@ import { GUEST_INPUT_FLAG } from "../../../input/sab-layout";
 import { DInputNotifyRegistry, DI_OK, DIERR_INVALIDPARAM, DI_NOEFFECT } from "./dinput-notify";
 import { GAMEPAD_BUTTONS, POV_CENTERED, gamepadPovAngle } from "./emulated-gamepad";
 import { directInputInitialize } from "./dinput-initialize";
+import { parseDeviceDataFormat, type DeviceDataFormatBinding } from "./dinput-data-format";
 
 // DirectInput error codes (HRESULT = MAKE_HRESULT(ERROR, FACILITY_WIN32, win32err))
 const DIERR_OUTOFMEMORY = 0x8007000E;
@@ -259,6 +260,27 @@ function findDeviceObject(
             ((dwObj & 0xFF & o.dwType) !== 0 || (dwObj & 0xFF) === 0));
     }
     return undefined;
+}
+
+function formatObjectSpecs(device: { deviceType: string; customFormat: DeviceDataFormatBinding[] | null } | null): DeviceObjectSpec[] {
+    const physical = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
+    if (!device?.customFormat) return physical;
+    const bound: DeviceObjectSpec[] = [];
+    for (const binding of device.customFormat) {
+        const spec = physical.find(o => o.dwOfs === binding.sourceOffset);
+        if (spec) bound.push({ ...spec, dwOfs: binding.offset });
+    }
+    return bound;
+}
+
+function remappedObjectSpecs(device: { deviceType: string; customFormat: DeviceDataFormatBinding[] | null } | null): DeviceObjectSpec[] {
+    const physical = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
+    const format = device?.customFormat;
+    if (!format) return physical;
+    return physical.map(o => {
+        const binding = format.find(b => b.sourceOffset === o.dwOfs);
+        return binding ? { ...o, dwOfs: binding.offset } : o;
+    });
 }
 
 // DIDEVCAPS.dwFlags bits (dinput.h). Games gate device presence on DIDC_ATTACHED —
@@ -501,6 +523,7 @@ export interface SavedInputDevice {
     dataFormat: DeviceKind;
     isDI8: boolean;
     dataSize: number;
+    customFormat?: DeviceDataFormatBinding[] | null;
     acquired: boolean;
     inputLost: boolean;
     exclusive: boolean;
@@ -521,13 +544,13 @@ export interface DInputSavestate {
 }
 
 export const SAVED_INPUT_DEVICE_KEYS = stateKeys<SavedInputDevice>({
-    base: true, deviceType: true, dataFormat: true, isDI8: true, dataSize: true, acquired: true, inputLost: true,
+    base: true, deviceType: true, dataFormat: true, isDI8: true, dataSize: true, customFormat: true, acquired: true, inputLost: true,
     exclusive: true, lastMouseX: true, lastMouseY: true, notifyEvent: true, isActionMapped: true, actionMap: true,
     actionMapGuid: true, seq: true, mousePollPrevButtons: true, axisRanges: true,
 });
 
 export const DINPUT_DEVICE_FIELDS = {
-    _deviceType: 'save', dataFormat: 'save', isDI8: 'save', dataSize: 'save', acquired: 'save', inputLost: 'save', exclusive: 'save',
+    _deviceType: 'save', dataFormat: 'save', isDI8: 'save', dataSize: 'save', customFormat: 'save', acquired: 'save', inputLost: 'save', exclusive: 'save',
     lastMouseX: 'save', lastMouseY: 'save', lastDInputAccumX: 'derive', lastDInputAccumY: 'derive', mouseInitialized: 'derive',
     notifyEvent: 'save', isActionMapped: 'save', actionMap: 'save', actionMapGuid: 'save', seq: 'save', mousePollPrevButtons: 'save',
     actionDataPending: 'transient', actionDataOverflowed: 'transient', mouseLatchEpoch: 'derive', axisRanges: 'save',
@@ -557,6 +580,7 @@ export class DirectInputDeviceObject extends BaseComObject {
      */
     public isDI8 = false;
     public dataSize = 0;
+    public customFormat: DeviceDataFormatBinding[] | null = null;
     public acquired = false;
     /** Set when the pad was unplugged while acquired; cleared by Acquire. */
     public inputLost = false;
@@ -598,7 +622,13 @@ export class DirectInputDeviceObject extends BaseComObject {
             if (obj !== 0) return DIERR_INVALIDPARAM;
         } else {
             if (how !== DIPH_BYOFFSET && how !== DIPH_BYID) return DIERR_INVALIDPARAM;
-            const spec = findDeviceObject(getDeviceObjectSpecs(this.deviceType), obj, how);
+            let target = obj;
+            if (how === DIPH_BYOFFSET && this.customFormat) {
+                const binding = this.customFormat.find(f => f.offset === obj);
+                if (!binding) return DIERR_OBJECTNOTFOUND;
+                target = binding.sourceOffset;
+            }
+            const spec = findDeviceObject(getDeviceObjectSpecs(this.deviceType), target, how);
             if (!spec) return DIERR_OBJECTNOTFOUND;
             first = PAD_AXIS_OFFSETS.indexOf(spec.dwOfs);
             if (first < 0) return DIERR_UNSUPPORTED;
@@ -639,7 +669,7 @@ export class DirectInputDeviceObject extends BaseComObject {
         if (o.actionDataPending.length > 0 || o.actionDataOverflowed) throw new CaptureRefusal('dinput: action-mapped input is waiting to be read');
         return {
             base: BaseComObject.captureComBase(o), deviceType: o._deviceType, dataFormat: o.dataFormat, isDI8: o.isDI8,
-            dataSize: o.dataSize, acquired: o.acquired, inputLost: o.inputLost, exclusive: o.exclusive,
+            dataSize: o.dataSize, customFormat: o.customFormat ? structuredClone(o.customFormat) : null, acquired: o.acquired, inputLost: o.inputLost, exclusive: o.exclusive,
             lastMouseX: o.lastMouseX, lastMouseY: o.lastMouseY, notifyEvent: o.notifyEvent,
             isActionMapped: o.isActionMapped, actionMap: structuredClone(o.actionMap), actionMapGuid: o.actionMapGuid,
             seq: o.seq, mousePollPrevButtons: o.mousePollPrevButtons, axisRanges: o.axisRanges?.slice() ?? null,
@@ -652,6 +682,7 @@ export class DirectInputDeviceObject extends BaseComObject {
         o.dataFormat = d.dataFormat;
         o.isDI8 = d.isDI8;
         o.dataSize = d.dataSize;
+        o.customFormat = d.customFormat ? structuredClone(d.customFormat) : null;
         o.acquired = d.acquired;
         o.inputLost = d.inputLost;
         o.exclusive = d.exclusive;
@@ -709,18 +740,21 @@ export class DInput implements IModule {
             capture: (o) => DirectInputDeviceObject.captureObject(o),
             restore: (d: SavedInputDevice) => DirectInputDeviceObject.restoreObject(d),
         });
+        const schema = {
+            module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
+            state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
+            input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
+            lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
+            event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
+            actionMapRow: ['registryKey', 'bindings'],
+        };
         return savestateParticipants.add({
-            id: 'dinput', version: 2, order: 62, covers: ['dinput', 'dinput8'],
-            // Ranges are in the device codec. V1 devices have no configured range.
-            migrations: { 1: { schemaHash: "d7eaf2cafce58a42", migrate: saved => saved } },
-            schema: {
-                module: DINPUT_FIELDS, deviceFields: DINPUT_DEVICE_FIELDS, device: SAVED_INPUT_DEVICE_KEYS,
-                state: stateKeys<DInputSavestate>({ savedActionMaps: true, input: true }),
-                input: stateKeys<DInputBufferState>({ mouse: true, keyboard: true, gamepad: true }),
-                lane: stateKeys<DInputBufferLane>({ size: true, seq: true, events: true, overflowed: true }),
-                event: stateKeys<DInputBufferedEvent>({ dwOfs: true, dwData: true, dwTimeStamp: true, dwSequence: true }),
-                actionMapRow: ['registryKey', 'bindings'],
-            } as unknown as SaveValue,
+            id: 'dinput', version: 3, order: 62, covers: ['dinput', 'dinput8'],
+            schema: schema as unknown as SaveValue,
+            migrations: {
+                1: { schemaHash: ['d7eaf2cafce58a42', '444accd3b36d124d'], migrate: saved => saved },
+                2: { schemaHash: '4a4c3705852d0d51', migrate: saved => saved },
+            },
             capture: () => ({
                 savedActionMaps: [...this.savedActionMaps].map(([k, v]) => [k, structuredClone(v)]),
                 input: System.getInstance().inputManager.captureDInputBuffers(),
@@ -1362,7 +1396,7 @@ export class DInput implements IModule {
         this.exports["IDirectInputDeviceA_SetDataFormat"] = (ctx, mem, args) => {
             const thisPtr = args[0];
             const lpdf = args[1];
-            if (!lpdf) return DIERR_INVALIDPARAM;
+            if (!lpdf || !this.guestRange(lpdf, 24, "r")) return DIERR_INVALIDPARAM;
 
             const freshMem = this.getMemory();
             const view = new DataView(freshMem.buffer, freshMem.byteOffset, freshMem.byteLength);
@@ -1374,8 +1408,17 @@ export class DInput implements IModule {
 
             const device = this.getDevice(thisPtr);
             if (device) {
-                device.dataSize = dwDataSize;
-                device.dataFormat = this.resolveDataFormat(device.deviceType, dwDataSize);
+                const sizes = device.deviceType === "keyboard" ? [DIKEYBOARDSTATE_SIZE]
+                    : device.deviceType === "mouse" ? [DIMOUSESTATE_SIZE, DIMOUSESTATE2_SIZE] : [DIJOYSTATE_SIZE, 272];
+                const format = parseDeviceDataFormat(freshMem, lpdf, getDeviceObjectSpecs(device.deviceType), sizes,
+                    (address, size) => this.guestRange(address, size, "r"));
+                if (!format) return DIERR_INVALIDPARAM;
+                device.dataSize = format.dataSize;
+                device.customFormat = format.standard ? null : format.bindings;
+                device.dataFormat = device.deviceType;
+                device.isActionMapped = false;
+                device.actionDataPending = [];
+                device.actionDataOverflowed = false;
             }
 
             Logger.log(LogCategory.SYSTEM, `IDirectInputDeviceA_SetDataFormat: this=0x${thisPtr.toString(16)}, size=${dwSize}, objSize=${dwObjSize}, flags=0x${dwFlags.toString(16)}, dataSize=${dwDataSize}, objs=${dwNumObjs}`);
@@ -1631,7 +1674,9 @@ export class DInput implements IModule {
                 const dwObj = view.getUint32(pdiph + 8, true);
                 const dwHow = view.getUint32(pdiph + 12, true);
                 if (dwHow === DIPH_DEVICE) return DIERR_INVALIDPARAM;
-                const match = findDeviceObject(getDeviceObjectSpecs("keyboard"), dwObj, dwHow);
+                const match = dwHow === DIPH_BYOFFSET
+                    ? findDeviceObject(formatObjectSpecs(device), dwObj, dwHow)
+                    : findDeviceObject(remappedObjectSpecs(device), dwObj, dwHow);
                 if (!match) {
                     Logger.log(LogCategory.SYSTEM,
                         `IDirectInputDeviceA_GetProperty: KEYNAME dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
@@ -1678,7 +1723,7 @@ export class DInput implements IModule {
 
             const device = this.getDevice(thisPtr);
             const typeFilter = dwFlags & 0xFF | (dwFlags & DIDFT_POV);
-            const objects = getDeviceObjectSpecs(device?.deviceType ?? "unknown").filter(o =>
+            const objects = remappedObjectSpecs(device).filter(o =>
                 dwFlags === 0 || (o.dwType & typeFilter) !== 0
             );
             Logger.log(LogCategory.SYSTEM,
@@ -1769,11 +1814,11 @@ export class DInput implements IModule {
             if (cbSize < 24) return DIERR_INVALIDPARAM; // must hold at least the DX3 head
 
             const device = this.getDevice(thisPtr);
-            const objects = getDeviceObjectSpecs(device?.deviceType ?? "unknown");
             if (dwHow !== DIPH_BYOFFSET && dwHow !== DIPH_BYID) {
                 return DIERR_INVALIDPARAM; // DIPH_DEVICE is not valid for GetObjectInfo
             }
-            const match = findDeviceObject(objects, dwObj, dwHow);
+            const match = findDeviceObject(
+                dwHow === DIPH_BYOFFSET ? formatObjectSpecs(device) : remappedObjectSpecs(device), dwObj, dwHow);
             if (!match) {
                 Logger.log(LogCategory.SYSTEM,
                     `IDirectInputDeviceA_GetObjectInfo: type=${device?.deviceType} dwObj=0x${dwObj.toString(16)} how=${dwHow} -> NOT FOUND`);
@@ -1841,6 +1886,10 @@ export class DInput implements IModule {
                 default:
                     if (pdwInOut) view.setUint32(pdwInOut, 0, true);
                     return DI_OK;
+            }
+
+            if (device.customFormat != null) {
+                return this.getCustomFormatDeviceData(device, cbObjectData, rgdod, pdwInOut, dwFlags, view, traffic, ctx, drainFn, takeOverflow);
             }
 
             // NULL rgdod = query how many events are pending
@@ -2400,6 +2449,7 @@ export class DInput implements IModule {
         }
         device.actionMap = map;
         device.isActionMapped = true;
+        device.customFormat = null;
         device.seq = 0;
         this.noteActionMapKeys(map);
 
@@ -2571,6 +2621,102 @@ export class DInput implements IModule {
      * thunks a title issues and therefore also has a fast path; both tiers call this so
      * they cannot answer differently.
      */
+    private guestRange(address: number, size: number, perms: "r" | "rw"): boolean {
+        return Number.isSafeInteger(address) && Number.isSafeInteger(size) && address >= 0 && size >= 0
+            && address + size <= this.getMemory().length && isValidAddress(this.getMemory(), address, size, perms);
+    }
+
+    private getCustomFormatDeviceData(
+        device: DirectInputDeviceObject, cbObjectData: number, output: number, countPtr: number, flags: number,
+        view: DataView, traffic: DInputTrafficRow, ctx: { esp: number },
+        drain: (n: number) => DInputBufferedEvent[], takeOverflow: () => boolean,
+    ): number {
+        const format = device.customFormat!;
+        if (countPtr && !this.guestRange(countPtr, 4, "rw")) return DIERR_INVALIDPARAM;
+        const queued = System.getInstance().inputManager.peekDInputEvents(device.deviceType as "mouse" | "keyboard" | "gamepad" | "joystick");
+        const binding = (offset: number) => format.find(b => b.sourceOffset === offset);
+        const selected = queued.filter(e => binding(e.dwOfs));
+        if (!output) {
+            traffic.queryCountCalls++;
+            if (countPtr) view.setUint32(countPtr, selected.length, true);
+            return DI_OK;
+        }
+        const maximum = countPtr ? view.getUint32(countPtr, true) : 0;
+        if (!maximum) { if (countPtr) view.setUint32(countPtr, 0, true); return DI_OK; }
+        if (cbObjectData !== 16 && cbObjectData !== 20) return DIERR_INVALIDPARAM;
+        const peek = (flags & DIGDD_PEEK) !== 0;
+        const events = selected.slice(0, maximum);
+        if (events.length && !this.guestRange(output, events.length * cbObjectData, "rw")) return DIERR_INVALIDPARAM;
+        let overflow = false;
+        if (peek) traffic.peekCalls++;
+        else {
+            let consumed = 0, delivered = 0;
+            for (const e of queued) {
+                consumed++;
+                if (binding(e.dwOfs) && ++delivered >= maximum) break;
+            }
+            drain(consumed);
+            overflow = takeOverflow();
+            traffic.drains++;
+            traffic.eventsDelivered += events.length;
+            if (!events.length) traffic.emptyDrains++;
+            else traffic.lastDeliveringCaller = view.getUint32(ctx.esp >>> 0, true) >>> 0;
+            if (overflow) traffic.overflows++;
+        }
+        for (let i = 0; i < events.length; i++) {
+            const e = events[i], at = output + i * cbObjectData;
+            view.setUint32(at, binding(e.dwOfs)!.offset, true);
+            view.setUint32(at + 4, device.bufferedValue(e.dwOfs, e.dwData), true);
+            view.setUint32(at + 8, e.dwTimeStamp, true);
+            view.setUint32(at + 12, e.dwSequence, true);
+            if (cbObjectData === 20) view.setUint32(at + 16, 0, true);
+        }
+        if (countPtr) view.setUint32(countPtr, events.length, true);
+        return overflow ? DI_BUFFEROVERFLOW : DI_OK;
+    }
+
+    private getCustomFormatDeviceState(device: DirectInputDeviceObject, bytes: number, output: number): number {
+        if (bytes !== device.dataSize) return DIERR_INVALIDPARAM;
+        const mem = this.getMemory();
+        if (!this.guestRange(output, bytes, "rw")) return DIERR_INVALIDPARAM;
+        const im = System.getInstance().inputManager, format = device.customFormat!;
+        let value: (source: number) => number;
+        if (device.deviceType === "keyboard") {
+            im.noteGuestInputFlag(GUEST_INPUT_FLAG.dinputKeyboard);
+            const keys = im.getKeyboardStateVk();
+            value = source => keys[DIK_TO_VK[source] ?? 0] ?? 0;
+        } else if (device.deviceType === "mouse") {
+            const mouse = im.getMouseState(), accum = im.getDInputAccum();
+            const dx = device.mouseInitialized ? (accum.x - device.lastDInputAccumX) | 0 : 0;
+            const dy = device.mouseInitialized ? (accum.y - device.lastDInputAccumY) | 0 : 0;
+            im.noteGuestRelativeMouseRead(dx, dy);
+            device.lastDInputAccumX = accum.x;
+            device.lastDInputAccumY = accum.y;
+            device.lastMouseX = mouse.x;
+            device.lastMouseY = mouse.y;
+            device.mouseInitialized = true;
+            const wheel = format.some(b => b.sourceOffset === 8) ? im.consumeDInputWheel() : 0;
+            const buttons = format.some(b => b.sourceOffset >= 12) ? this.readMouseButtons(device) : 0;
+            value = source => source === 0 ? dx : source === 4 ? dy : source === 8 ? wheel
+                : source >= 12 && source < 17 && (buttons & (1 << (source - 12))) ? 0x80 : 0;
+        } else {
+            im.noteGuestGamepadRead();
+            const gamepad = im.getGamepadState(), buttons = gamepad.connected ? gamepad.buttons : 0;
+            const axis = (source: number) => padAxis(device.axisRanges, PAD_AXIS_OFFSETS.indexOf(source), gamepad.axes[PAD_AXIS_OFFSETS.indexOf(source)]);
+            value = source => source === 0 || source === 4 || source === 12 || source === 16 ? axis(source)
+                : source === 32 ? gamepadPovAngle(buttons) : source >= 36 && source <= 44 ? POV_CENTERED
+                : source >= 48 && source < 48 + GAMEPAD_BUTTONS && (buttons & (1 << (source - 48))) ? 0x80 : 0;
+        }
+        mem.fill(0, output, output + bytes);
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        for (const binding of format) {
+            const at = output + binding.offset, data = value(binding.sourceOffset);
+            if (binding.width === 1) mem[at] = data;
+            else view.setInt32(at, data, true);
+        }
+        return DI_OK;
+    }
+
     private getDeviceStateImpl(mem: Uint8Array, thisPtr: number, cbData: number, lpvData: number): number {
         if (!lpvData || cbData === 0) return DIERR_INVALIDPARAM;
 
@@ -2580,6 +2726,8 @@ export class DInput implements IModule {
             return DIERR_NOTACQUIRED;
         }
         if (device?.inputLost) return DIERR_INPUTLOST;
+
+        if (device?.customFormat != null) return this.getCustomFormatDeviceState(device, cbData, lpvData);
 
         const inputManager = System.getInstance().inputManager;
         const format = device?.dataFormat ?? device?.deviceType ?? "unknown";
