@@ -843,10 +843,56 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         return ((((msg.ptY ?? 0) & 0xFFFF) << 16) | ((msg.ptX ?? 0) & 0xFFFF)) >>> 0;
     }
 
+    function runKeyboardHookChain(
+        frameId: number,
+        firstMsg: any,
+        remove: boolean,
+        threadId: number,
+        lpMsg: number,
+        label: string,
+        callbackManager: any,
+        onApprove: (msg: any) => number | null,
+        nextAfterDiscard: () => any | undefined,
+        onNonKeyAfterDiscard: (msg: any | null) => number | null,
+    ): { callbackId: number } | null {
+        const hooks = keyboardHooksFor(threadId);
+        if (hooks.length === 0) return null;
+        const hook = hooks[0];
+        const nCode = remove ? HC_ACTION : HC_NOREMOVE;
+        let current = firstMsg;
+
+        const completeThunk = (hookRet: number): number | null => {
+            if (hookRet === 0) {
+                return onApprove(current);
+            }
+            Logger.log(LogCategory.USER32,
+                `${label}: WH_KEYBOARD hook discarded msg=0x${current.message.toString(16)} vk=0x${current.wParam.toString(16)}`);
+            const next = nextAfterDiscard();
+            if (next && isKeyboardHookMessage(next.message)) {
+                current = next;
+                invokeHookProc(
+                    callbackManager, hook.handle, hook.lpfn, [nCode, next.wParam, next.lParam],
+                    completeThunk, frameId, label,
+                );
+                return null;
+            }
+            return onNonKeyAfterDiscard(next ?? null);
+        };
+
+        const first = invokeHookProc(
+            callbackManager, hook.handle, hook.lpfn, [nCode, firstMsg.wParam, firstMsg.lParam],
+            completeThunk, frameId, label,
+        );
+        if (!first.callbackId) return null;
+        Logger.verbose(LogCategory.USER32,
+            `${label}: WH_KEYBOARD hook 0x${hook.lpfn.toString(16)} nCode=${nCode} vk=0x${firstMsg.wParam.toString(16)}`);
+        return first;
+    }
+
     function resolvePendingHit(
         ctx: X86Context, mem: Uint8Array, first: Message, threadId: number, lpMsg: number,
         stackCleanup: number, value: number, label: string, remove: boolean,
-        peek: () => Message | undefined, onNone: (freshMem: Uint8Array | null) => number,
+        peek: (removeOverride?: boolean) => Message | undefined, onNone: (freshMem: Uint8Array | null) => number | null,
     ): ThunkResult | number {
         const system = System.getInstance();
         const callbackManager = system.process?.dispatcher?.callbackManager;
@@ -865,23 +911,49 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             noteRetrievedExtraInfo(threadId, next);
             const live = freshMem() ?? mem;
             writeMsgToMemory(live, lpMsg, next);
-            const finish = (): number | null => {
+            const finishFor = (m: Message): number | null => {
                 if (!callbackManager) return value;
-                const result = applyGetMessageHook(callbackManager.getActiveSuspendedFrameId(), next, remove, threadId, lpMsg,
+                const result = applyGetMessageHook(callbackManager.getActiveSuspendedFrameId(), m, remove, threadId, lpMsg,
                     delivered => delivered?.message === WM_QUIT ? 0 : value,
                     `${label}:WH_GETMESSAGE`, callbackManager, freshMem);
                 return typeof result === 'number' ? result : null;
             };
+            if (isKeyboardHookMessage(next.message) && callbackManager) {
+                const kb = runKeyboardHookChain(
+                    callbackManager.getActiveSuspendedFrameId(),
+                    next,
+                    remove,
+                    threadId,
+                    lpMsg,
+                    `${label}:WH_KEYBOARD`,
+                    callbackManager,
+                    (approved) => {
+                        noteRetrievedExtraInfo(threadId, approved);
+                        const currentMem = freshMem() ?? mem;
+                        writeMsgToMemory(currentMem, lpMsg, approved);
+                        return finishFor(approved);
+                    },
+                    () => {
+                        if (!remove) peek(true);
+                        return peek();
+                    },
+                    (after) => {
+                        if (!after) return onNone(freshMem());
+                        return after.hitPending ? step() : deliver(after);
+                    },
+                );
+                if (kb) return null;
+            }
             const cursor = next.sentSetCursor ? withHitCursor(next, next.hitTest ?? HTCLIENT).sentSetCursor : undefined;
             const proc = cursor ? guestWndProcOf(next.hwnd) : 0;
             if (cursor && proc && callbackManager) {
                 const sent = callbackManager.invokeCallback(
                     proc, [next.hwnd, WM_SETCURSOR_MSG, cursor.wParam, cursor.lParam],
-                    0, finish, false, `${label}:WM_SETCURSOR`, callbackManager.getActiveSuspendedFrameId(),
+                    0, () => finishFor(next), false, `${label}:WM_SETCURSOR`, callbackManager.getActiveSuspendedFrameId(),
                 );
                 if (sent.callbackId) return null;
             }
-            return finish();
+            return finishFor(next);
         };
         const step = (): number | null => {
             const { next, proc } = nextPending();
@@ -1040,8 +1112,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             const v86 = system.process?.v86;
             return v86?.mem8 || (v86?.v86 && v86.v86.cpu?.mem8) || null;
         };
-        const nCode = remove ? HC_ACTION : HC_NOREMOVE;
-        let current = firstMsg;
 
         // A keyboard-hook-approved message is the one Get/PeekMessage will return, so
         // it must ALSO pass through any WH_GETMESSAGE hook before delivery (real USER32
@@ -1056,33 +1126,16 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             return typeof r === 'number' ? r : null;
         };
 
-        const completeThunk = (hookRet: number): number | null => {
-            if (hookRet === 0) {
-                return deliver(current);
-            }
-            // Nonzero -> discard. PM_NOREMOVE left it queued; consume it now.
-            Logger.log(LogCategory.USER32,
-                `${label}: WH_KEYBOARD hook discarded msg=0x${current.message.toString(16)} vk=0x${current.wParam.toString(16)}`);
-            if (!remove) system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, threadId);
-            const next = system.windowManager.peekMessage(remove, wMsgFilterMin, wMsgFilterMax, threadId);
-            if (next && isKeyboardHookMessage(next.message)) {
-                current = next;
-                invokeHookProc(
-                    callbackManager, hook.handle, hook.lpfn, [nCode, next.wParam, next.lParam],
-                    completeThunk, frameId, label,
-                );
-                return null;
-            }
-            return deliver(next ?? null);
-        };
-
-        const first = invokeHookProc(
-            callbackManager, hook.handle, hook.lpfn, [nCode, firstMsg.wParam, firstMsg.lParam],
-            completeThunk, frameId, label,
+        const first = runKeyboardHookChain(
+            frameId, firstMsg, remove, threadId, lpMsg, label, callbackManager,
+            deliver,
+            () => {
+                if (!remove) system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, threadId);
+                return system.windowManager.peekMessage(remove, wMsgFilterMin, wMsgFilterMax, threadId);
+            },
+            deliver,
         );
-        if (!first.callbackId) return null;
-        Logger.verbose(LogCategory.USER32,
-            `${label}: WH_KEYBOARD hook 0x${hook.lpfn.toString(16)} nCode=${nCode} vk=0x${firstMsg.wParam.toString(16)}`);
+        if (!first) return null;
         // value is ignored for suspended thunks (EAX is set from completeThunk's
         // return when the callback unwinds); the real return flows through finishValue.
         return { value: 0, suspendedForCallback: true, callbackId: first.callbackId, stackCleanup };
@@ -1108,12 +1161,27 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         const wMsgFilterMax = args[3];
 
         const system = System.getInstance();
+        const stubAddress = system.process?.dispatcher?.getCurrentThunkStubAddress?.() ?? 0;
 
         // Flush any pending SAB input into the queue before waiting.
         system.inputManager.poll(true);
 
         // Sync fast path: try to dequeue a message without going async.
         const currentThreadId = system.scheduler.getCurrentThreadId();
+        const onHitNone = (live: Uint8Array | null): number | null => {
+            const quitState = system.scheduler.getQuitState?.(currentThreadId);
+            if (quitState && quitState.posted) {
+                system.scheduler.clearQuitFlag(currentThreadId);
+                if (live) writeQuitMsg(live, lpMsg, quitState.exitCode);
+                return 0;
+            }
+            const callbackManager = system.process?.dispatcher?.callbackManager;
+            if (stubAddress && callbackManager?.reissueSuspendedFrame?.(callbackManager.getActiveSuspendedFrameId(), stubAddress)) {
+                return null;
+            }
+            if (live) writeMsgToMemory(live, lpMsg, { hwnd: 0, message: WM_NULL, wParam: 0, lParam: 0, time: 0, ptX: 0, ptY: 0 });
+            return 1;
+        };
         const dispatched = pumpApartmentCalls(system.process, currentThreadId, ctx, mem, "GetMessageW", 16);
         if (dispatched) return dispatched;
         const msg = system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, currentThreadId);
@@ -1121,7 +1189,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             return resolvePendingHit(
                 ctx, mem, msg, currentThreadId, lpMsg, 16, 1, 'GetMessage:mouse', true,
                 () => system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, currentThreadId),
-                (live) => { if (live) writeMsgToMemory(live, lpMsg, { hwnd: 0, message: WM_NULL, wParam: 0, lParam: 0, time: 0, ptX: 0, ptY: 0 }); return 1; },
+                onHitNone,
             );
         }
         if (msg) {
@@ -1241,7 +1309,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                         const r = resolvePendingHit(
                             hitCtx, mem, pendingHit, currentThreadId, lpMsg, 16, 1, 'GetMessage:mouse', true,
                             () => system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, currentThreadId),
-                            (live) => { if (live) writeMsgToMemory(live, lpMsg, { hwnd: 0, message: WM_NULL, wParam: 0, lParam: 0, time: 0, ptX: 0, ptY: 0 }); return 1; },
+                            onHitNone,
                         );
                         return typeof r === 'object' && r.suspendedForCallback === true;
                     },
@@ -1552,7 +1620,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         if (msg.hitPending) {
             return resolvePendingHit(
                 ctx, mem, msg, callerThreadId, lpMsg, 20, 1, 'PeekMessage:mouse', (wRemoveMsg & 1) !== 0,
-                () => system.windowManager.peekMessage((wRemoveMsg & 1) !== 0, wMsgFilterMin, wMsgFilterMax, callerThreadId),
+                (removeOverride) => system.windowManager.peekMessage(removeOverride ?? ((wRemoveMsg & 1) !== 0), wMsgFilterMin, wMsgFilterMax, callerThreadId),
                 () => 0,
             );
         }

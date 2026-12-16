@@ -139,6 +139,7 @@ interface DeferredFrameCompletion {
     finalValue: number;
     isCdecl: boolean;
     source: string;
+    reissueStubAddress?: number;
 }
 
 /** A suspended-frame dispatch waiting for its owner thread to become current. */
@@ -971,6 +972,23 @@ export class CallbackManager {
             return false;
         }
 
+        if (deferred.reissueStubAddress) {
+            const esp = this.frameEspEntry[frameIndex] >>> 0;
+            if (esp + 4 > mem.length) {
+                this.deferredCompletions.delete(tid);
+                this.releaseFrame(frameIndex);
+                return false;
+            }
+            new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(esp, returnAddr, true);
+            this.restoreCalleeSavedAcrossCallback(frameIndex, deferred.frameId, deferred.source ?? '');
+            cpu.reg32[4] = esp;
+            if (cpu.is_jumping !== undefined) cpu.is_jumping = true;
+            cpu.instruction_pointer[0] = deferred.reissueStubAddress >>> 0;
+            this.deferredCompletions.delete(tid);
+            this.releaseFrame(frameIndex);
+            return true;
+        }
+
         const targetEsp = deferred.isCdecl
             ? ((this.frameEspEntry[frameIndex] + 4) >>> 0)
             : (this.frameExpectedPostEsp[frameIndex] >>> 0);
@@ -1782,6 +1800,43 @@ export class CallbackManager {
         Logger.warn(LogCategory.CALLBACK,
             `Abandoned suspended frame ${target} (${source}): ` +
             `no callback was dispatched — thunk completes synchronously`);
+        return true;
+    }
+
+    reissueSuspendedFrame(frameId: number, stubAddress: number): boolean {
+        if (!stubAddress) return false;
+        const target = frameId >>> 0;
+        const frameIndex = this.findFrameIndexById(target);
+        if (frameIndex < 0) return false;
+
+        const ownerThreadId = this.frameThreadId[frameIndex] >>> 0;
+        const threadId = System.getInstance().scheduler.getCurrentThreadId() >>> 0;
+        const source = this.frameSource[frameIndex] || '';
+        if (ownerThreadId !== threadId) {
+            this.deferredCompletions.set(ownerThreadId, {
+                frameId: target,
+                functionId: 0,
+                finalValue: 0,
+                isCdecl: false,
+                source,
+                reissueStubAddress: stubAddress >>> 0,
+            });
+            System.getInstance().scheduler.wakeThreadForAsyncCompletion(ownerThreadId);
+            return true;
+        }
+
+        const mem = this.getMemory();
+        const cpu = this.v86?.cpu;
+        if (!cpu) return false;
+        const esp = this.frameEspEntry[frameIndex] >>> 0;
+        const returnAddr = this.frameReturnAddr[frameIndex] >>> 0;
+        if (esp + 4 > mem.length) return false;
+        new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(esp, returnAddr, true);
+        this.restoreCalleeSavedAcrossCallback(frameIndex, target, source);
+        cpu.reg32[4] = esp;
+        if (cpu.is_jumping !== undefined) cpu.is_jumping = true;
+        cpu.instruction_pointer[0] = stubAddress >>> 0;
+        this.releaseFrame(frameIndex);
         return true;
     }
 
