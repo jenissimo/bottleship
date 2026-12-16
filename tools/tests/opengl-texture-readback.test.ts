@@ -225,8 +225,9 @@ test('glCopyTexImage2D rejects an unknown internal format before touching the te
     expect(ctx.textures.get(8)!.width).toBe(2);
     read(GL_RGBA, 0x2000);
     expect(Array.from(mem.subarray(0x2000, 0x2010))).toEqual(new Array(16).fill(9));
+    ctx.error = 0;
     await call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_LUMINANCE, 0, 0, 1, 1, 0);
-    expect(ctx.error).toBe(GL_INVALID_ENUM);
+    expect(ctx.error).toBe(0);
     expect(ctx.textures.get(8)!.internalFormat).toBe(GL_LUMINANCE);
 });
 
