@@ -11,6 +11,8 @@
  *   bun tools/wgb.ts add-dir  <archive.wgb> <prefix> <local-dir>   — add/overwrite a tree in one rewrite
  *   bun tools/wgb.ts manifest <archive.wgb>                        — pretty-print manifest.json
  *   bun tools/wgb.ts set-manifest <archive.wgb> <manifest.json>    — replace manifest from file
+ *   bun tools/wgb.ts export-aot <archive.wgb> <layer.zip>         — export a signed AOT layer
+ *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
@@ -529,6 +531,8 @@ Usage:
   bun tools/wgb.ts extract-dir   <archive.wgb> <prefix> <out-dir>          — extract a whole tree in one pass
   bun tools/wgb.ts add-dir       <archive.wgb> <entry-prefix> <local-dir>  — add/overwrite a whole tree in one rewrite
   bun tools/wgb.ts repack        <archive.wgb>                    — rewrite as Store-only (decompress Deflate entries)
+  bun tools/wgb.ts export-aot    <archive.wgb> <layer.zip>
+  bun tools/wgb.ts bake-aot      <archive.wgb> <layer.zip> <out.wgb>
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>`;
@@ -539,6 +543,19 @@ const args = process.argv.slice(3);
 if (!cmd) { console.log(USAGE); process.exit(0); }
 
 switch (cmd) {
+    case "export-aot":
+    case "bake-aot": {
+        const { exportWgbAot, bakeWgbAot } = await import("./internal/wgb-aot-layer");
+        try {
+            if (cmd === "export-aot" && args.length === 2) await exportWgbAot(args[0]!, args[1]!);
+            else if (cmd === "bake-aot" && args.length === 3) await bakeWgbAot(args[0]!, args[1]!, args[2]!);
+            else throw new Error("Usage: wgb.ts export-aot <archive.wgb> <layer.zip> | bake-aot <archive.wgb> <layer.zip> <out.wgb>");
+        } catch (error) {
+            console.error(error instanceof Error ? error.message : String(error));
+            process.exitCode = 1;
+        }
+        break;
+    }
     case "list":
     case "ls":
         if (!args[0]) { console.error("Usage: wgb.ts list <archive>"); process.exit(1); }

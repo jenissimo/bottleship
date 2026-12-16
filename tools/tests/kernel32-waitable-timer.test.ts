@@ -3,7 +3,7 @@
  * units), positive an absolute FILETIME. Read unsigned, every relative due time becomes
  * ~1.8e15 ms and the waiter (a frame limiter's WaitForSingleObject(INFINITE)) never wakes.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type Thread } from "../../src/worker/core/scheduler/types";
 import { System } from "../../src/worker/core/system";
@@ -14,6 +14,7 @@ import { exports as sync } from "../../src/worker/modules/kernel32/sync";
 const ESP = 0x1000;
 const DUE = 0x2000;
 const FILETIME_UNIX_EPOCH_MS = 11644473600000n;
+const UNIX_MS = 1_700_000_000_000;
 
 let mem: Uint8Array;
 let view: DataView;
@@ -63,7 +64,16 @@ afterAll(() => {
     system.process = saved.process;
 });
 
+let clockSpy: { mockRestore(): void };
+afterEach(() => clockSpy.mockRestore());
+
 beforeEach(() => {
+    // A shared clock catching up after a long gap can advance 16.666 ms in one
+    // read, enough to expire the 15 ms timer between arming and inspecting it.
+    const clock = new TimeService();
+    clock.setManualTime(1_000, UNIX_MS);
+    clockSpy = spyOn(TimeService, "getInstance").mockReturnValue(clock);
+
     mem = new Uint8Array(0x10000);
     view = new DataView(mem.buffer);
     Mem.bind(() => mem);
@@ -81,17 +91,15 @@ describe("SetWaitableTimer due time", () => {
         const timer = call("CreateWaitableTimerW", 0, 1, 0);
         setDue(-150000n);   // 15 ms
         expect(call("SetWaitableTimer", timer, DUE, 0, 0, 0, 0)).toBe(1);
-        expect(firesIn()).toBeGreaterThan(5);
-        expect(firesIn()).toBeLessThanOrEqual(15);
+        expect(firesIn()).toBe(15);
     });
 
     test("a positive due time is an absolute FILETIME on the system clock", () => {
         const timer = call("CreateWaitableTimerW", 0, 1, 0);
-        const nowFileTimeMs = BigInt(Math.floor(TimeService.getInstance().nowUnixMs())) + FILETIME_UNIX_EPOCH_MS;
+        const nowFileTimeMs = BigInt(UNIX_MS) + FILETIME_UNIX_EPOCH_MS;
         setDue((nowFileTimeMs + 40n) * 10000n);
         expect(call("SetWaitableTimer", timer, DUE, 0, 0, 0, 0)).toBe(1);
-        expect(firesIn()).toBeGreaterThan(20);
-        expect(firesIn()).toBeLessThanOrEqual(41);
+        expect(firesIn()).toBe(40);
     });
 
     test("arming a signalled manual-reset timer clears it", () => {

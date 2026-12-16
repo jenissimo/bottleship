@@ -6,6 +6,7 @@ export interface PeAotCompileRequest {
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
     guestLimit: number;
+    preciseSmc?: boolean;
 }
 
 export interface PeAotCompileUpdate {

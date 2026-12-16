@@ -17,6 +17,7 @@ import { gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 
 export const BOTTLESHIP_ROOT = "bottleship";
 export const GAMES_DIR = "games";
+export const MAX_SAVE_CONTENT_BYTES = 256 * 1024 * 1024;
 /** CoW tombstones live beside overlay/ and travel with the persistent save layer. */
 export const SHADOW_INDEX_FILE = "overlay-shadow.json";
 /** Container-root files that belong to the persistent (exportable) layer, besides overlay/**. */

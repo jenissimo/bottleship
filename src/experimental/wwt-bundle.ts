@@ -1,4 +1,5 @@
-import { BlobSource, ZipArchive } from "@bottleship/formats/zip";
+import { BlobSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
+import { MAX_WGB_ENTRYPOINT_BYTES, MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import type { WgbManifest } from "../worker/runtime/filesystem/wgb-loader";
 
 export function splitGuestArgs(line: string): string[] {
@@ -29,37 +30,53 @@ export function splitGuestArgs(line: string): string[] {
 
 function relativePath(path: string): string {
     const value = path.replaceAll("\\", "/");
-    if (value.split("/").some(s => !s || s === ".." || s === "." || s.includes(":"))) {
+    if (value.split("/").some(s => !s || s === ".." || s === "." || /[:\x00-\x1f\x7f]/.test(s))) {
         throw Error("Invalid bundle path: " + path);
     }
     return value;
 }
 
+const MAX_BUFFERED_ROM_BYTES = 512 * 1024 * 1024;
+
 export async function readWwtBundle(blob: Blob) {
-    const archive = new ZipArchive(new BlobSource(blob));
+    const archive = new ZipArchive(new BlobSource(blob), WGB_ZIP_OPTIONS);
     await archive.init();
     const descriptor = archive.getEntry("manifest.json");
     if (!descriptor) throw Error("WGB manifest is missing");
-    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(descriptor))) as WgbManifest;
+    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(descriptor, MAX_WGB_MANIFEST_BYTES))) as WgbManifest;
     if (![1, 2].includes(manifest.formatVersion)) throw Error("Unsupported WGB format version");
     const rom = relativePath((manifest.rom || "rom").replace(/[\\/]+$/, "")) + "/";
     const entrypoint = relativePath(manifest.entrypoint);
     const files: Record<string, ArrayBuffer> = Object.create(null);
     const times: Record<string, number> = Object.create(null);
     const names = new Set<string>();
-    let exeBytes: ArrayBuffer | undefined, exePath = "";
+    const entries: { entry: ZipEntry; path: string; executable: boolean }[] = [];
+    const normalizedEntrypoint = entrypoint.toLowerCase();
+    const normalizedRom = rom.toLowerCase();
+    let totalBytes = 0;
     for (const entry of archive.listEntries()) {
         const name = entry.name.replaceAll("\\", "/");
-        if (entry.isDirectory || name.endsWith("/") || !name.toLowerCase().startsWith(rom.toLowerCase())) continue;
+        if (entry.isDirectory || name.endsWith("/") || !name.toLowerCase().startsWith(normalizedRom)) continue;
+        if (archive.hasDuplicateEntry(entry.name)) throw Error("Duplicate WGB entry: " + entry.name);
         const path = relativePath(name.slice(rom.length));
         const key = path.toLowerCase();
         if (names.has(key)) throw Error("Duplicate Windows path: " + path);
         names.add(key);
-        const bytes = await archive.readEntry(entry);
+        const executable = name.toLowerCase() === normalizedEntrypoint;
+        if (executable && entry.uncompressedSize > MAX_WGB_ENTRYPOINT_BYTES) throw Error("WGB entrypoint exceeds the read limit");
+        totalBytes += entry.uncompressedSize;
+        if (totalBytes > MAX_BUFFERED_ROM_BYTES) throw Error("WGB ROM exceeds the buffered player limit; open it in the main player");
+        entries.push({ entry, path, executable });
+    }
+
+    let exeBytes: ArrayBuffer | undefined, exePath = "";
+    for (const { entry, path, executable } of entries) {
+        const bytes = await archive.readEntry(entry, entry.uncompressedSize);
+        if (bytes.byteLength !== entry.uncompressedSize) throw Error("Incomplete WGB ROM entry: " + path);
         const buffer = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
             ? bytes.buffer : Uint8Array.from(bytes).buffer;
         if (entry.modified !== undefined) times[path] = entry.modified * 1000;
-        if (name.toLowerCase() === entrypoint.toLowerCase()) { exePath = path; exeBytes = buffer; }
+        if (executable) { exePath = path; exeBytes = buffer; }
         else files[path] = buffer;
     }
     if (!exeBytes) throw Error("Missing WGB entrypoint: " + entrypoint);

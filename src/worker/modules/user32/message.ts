@@ -1,3 +1,4 @@
+import { hasApartmentCalls, pumpApartmentCalls } from "../../core/com/apartment-dispatch";
 /**
  * User32 Message functions
  *
@@ -42,6 +43,8 @@ import { encodeAnsi } from '../codepage-utils';
 import { paintTraceEnabled, logPaintMsgDelivered, logPaintPendingBlocked, logPaintTrace } from './paint-trace';
 import { isValidGuestEip } from '../../core/scheduler/scheduler-context';
 import { WAIT_FAILED, WAIT_BLOCKED_NO_SWITCH } from '../../core/scheduler/types';
+import { handleGdiMenuMessage } from './menu-bar';
+import { isValidUserAddress } from '../../core/memory/address-guard';
 import { deliverPendingApcs } from '../kernel32/sync';
 
 // Input message ranges (GetInputState).
@@ -985,6 +988,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
 
         // Sync fast path: try to dequeue a message without going async.
         const currentThreadId = system.scheduler.getCurrentThreadId();
+        const dispatched = pumpApartmentCalls(system.process, currentThreadId, ctx, mem, "GetMessageW", 16);
+        if (dispatched) return dispatched;
         const msg = system.windowManager.peekMessage(true, wMsgFilterMin, wMsgFilterMax, currentThreadId);
         if (msg) {
             restartRemovedTimer(msg);
@@ -1051,6 +1056,14 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             // causes crashes when null messages are processed (e.g. some galaxy.dll builds).
             let waitMsg: { hwnd: number; message: number; wParam: number; lParam: number; time: number; ptX?: number; ptY?: number; extraInfo?: number };
             for (;;) {
+                if (hasApartmentCalls(system.process, currentThreadId)) {
+                    holdsMessage = true;
+                    return {
+                        value: -1, stackCleanup: 16,
+                        startCallbackChain: ({ esp, returnAddr, mem }: { esp: number; returnAddr: number; mem: Uint8Array }) =>
+                            pumpApartmentCalls(system.process, currentThreadId, { ...ctx, esp }, mem, "GetMessageW", 16, returnAddr) !== null,
+                    };
+                }
                 waitMsg = await system.windowManager.waitForMessage(currentThreadId, wMsgFilterMin, wMsgFilterMax);
                 holdsMessage = !(waitMsg.message === WM_NULL && waitMsg.hwnd === 0);
 
@@ -1181,7 +1194,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         // Flush SAB input before checking — same as GetMessage.
         system.inputManager.poll(true);
 
-        if (system.windowManager.hasMessages(0, 0, currentThreadId)) {
+        if (hasApartmentCalls(system.process, currentThreadId) || system.windowManager.hasMessages(0, 0, currentThreadId)) {
             return 1; // TRUE — queue already has a message
         }
         // PostQuitMessage marks the queue as holding a posted message (Wine: post_quit_message
@@ -1263,6 +1276,7 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         // Flush SAB input into the queue first — same as GetMessage/WaitMessage, so
         // "is there input" is asked of a queue that is up to date.
         system.inputManager.poll(true);
+        if (!(waitAll && nCount > 0) && hasApartmentCalls(system.process, currentThreadId)) return inputResult;
         if ((dwFlags & MWMO_INPUTAVAILABLE) !== 0
             && system.windowManager.hasMessages(0, 0, currentThreadId)) {
             return inputResult;
@@ -1332,6 +1346,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
         maybeLogTimerDiag();
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
+        const dispatched = pumpApartmentCalls(system.process, callerThreadId, ctx, mem, "PeekMessageW", 20);
+        if (dispatched) return dispatched;
         const msg = system.windowManager.peekMessage((wRemoveMsg & 1) !== 0, wMsgFilterMin, wMsgFilterMax, callerThreadId);
         const now = performance.now();
         peekCalls++;
@@ -1493,6 +1509,12 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             const BS_OWNERDRAW = 0x000B;
             const isControlMouseMsg = message === WM_LBUTTONDOWN || message === WM_LBUTTONUP
                 || message === 0x0200 /* WM_MOUSEMOVE: trackbar drag */;
+            if ((isControlMouseMsg || message === WM_KEYFIRST) && isValidUserAddress(mem, lpMsg, 28, 'r')
+                && handleGdiMenuMessage(
+                message, wParam, view.getInt32(lpMsg + 20, true), view.getInt32(lpMsg + 24, true),
+            )) {
+                return { value: 0, stackCleanup: 4 };
+            }
             if (isControlMouseMsg) {
                 const target = getWindowByHandle(hwnd);
                 // Faithful WindowFromPoint routing (input-manager) delivers mouse messages
@@ -2156,6 +2178,7 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         system.inputManager.poll();
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
+        if (hasApartmentCalls(system.process, callerThreadId)) return null;
 
         // WH_KEYBOARD / WH_GETMESSAGE dispatch needs the thunk machinery — bail to the
         // slow path BEFORE removing the message. One non-removing peek covers both:
@@ -2262,6 +2285,7 @@ export function registerFastPathMessageFunctions(dispatcher: HleDispatcher): voi
         system.inputManager.poll(true);
 
         const callerThreadId = system.scheduler.getCurrentThreadId();
+        if (hasApartmentCalls(system.process, callerThreadId)) return null;
 
         // Same WH_KEYBOARD / WH_GETMESSAGE bail as the PeekMessage fast path (see above).
         if (hasHooksOfType(WH_KEYBOARD) || hasHooksOfType(WH_GETMESSAGE)) {

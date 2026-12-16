@@ -13,8 +13,9 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 
 The ratings below include gameplay reports from the v86 backend. During the WWT
 migration, record the backend, game edition and furthest verified checkpoint when
-retesting a title. The five-game smoke and the manual checklist use the same local
-bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
+retesting a title. The [WWT release check](#wwt-release-check) records the current
+results for full games retested during the migration. The five-game smoke and the manual checklist use
+the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
 
 **How to read the table**
 
@@ -32,13 +33,13 @@ bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-mi
 | Title | Status | GOG |
 |-------|--------|:---:|
 | Re-Volt | playable | ✓ |
-| Heroes of Might & Magic III | playable | ✓ |
+| Heroes of Might & Magic III | [WWT scenario and music verified after the Bink fix](#wwt-release-check) | ✓ |
 | Heroes of Might and Magic II Gold (GOG) | playable | ✓ |
 | StarCraft / Brood War | playable | |
 | Warcraft III (demo) | playable | |
 | Diablo II | playable | |
 | Max Payne | playable | |
-| Harry Potter and the Philosopher's Stone | playable | |
+| Harry Potter and the Philosopher's Stone | [Fast WWT tutorial tested](#wwt-release-check) | |
 | Harry Potter and the Chamber of Secrets | playable | |
 | Need for Speed: Porsche Unleashed | playable\* | |
 | Need for Speed: Underground | playable | |
@@ -48,9 +49,9 @@ bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-mi
 | Carmageddon 2: Carpocalypse Now | playable | ✓ |
 | Star Wars Episode I: Racer | playable | ✓ |
 | Star Wars Episode I: Battle for Naboo | playable | |
-| Unreal Gold | playable | |
+| Unreal Gold | [Fast WWT Vortex2 gameplay tested](#wwt-release-check) | |
 | Unreal Tournament (demo) | playable | |
-| Unreal Tournament GOTY (full game, v432) | playable | |
+| Unreal Tournament GOTY (full game, v432) | [Fast WWT Deck16 match tested](#wwt-release-check) | |
 | Quake II | playable | ✓ |
 | Half-Life: Uplink / Day One (demos) | playable | |
 | Half-Life 2 (20th Anniversary) | playable | |
@@ -98,7 +99,8 @@ bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-mi
 | The Bard's Tale ARPG (Remastered and Resnarkled, Win32) | playable | ✓ |
 | Deponia | playable | ✓ |
 | The Dark Eye: Chains of Satinav | playable | ✓ |
-| Worms World Party Remastered (Win32) | playable | ✓ |
+| Worms World Party Remastered (Win32) | playable on v86; [fast WWT match and audio verified](#wwt-release-check) | ✓ |
+| Zombie Smashers X (freeware) | [protected WWT opening gameplay and audio verified](#wwt-release-check) | |
 | XIII (original, 2003) | playable | ✓ |
 | Serious Sam: The First Encounter (Classic) | playable | ✓ |
 | KKND2: Krossfire | playable | ✓ |
@@ -145,8 +147,10 @@ BottleShip does not implement SafeDisc or ship the game, movies or Windows gm.dl
 Instruments that reference the default GM collection remain silent when that collection
 is absent. The trial's earlier gameplay verification does not validate the full game.
 
-The working collection also covers full builds alongside the production demos of Re-Volt,
-Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and NFS Underground.
+The v86 compatibility reports also include full builds alongside the production demos of
+Re-Volt, Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and
+NFS Underground. See the [WWT release check](#wwt-release-check) for the current results
+for Heroes III and Harry Potter 1.
 The Re-Volt beta is a separate working build, not a replacement for the released demo.
 
 On 2026-10-26 the maintainer confirmed Sid Meier's Pirates! (2004), Half-Life 2
@@ -197,6 +201,59 @@ location retains the same saves. The bundle uses DirectDraw, Bink and Miles HLE;
 the maintainer separately confirmed music. Later locations and a full playthrough
 have not been tested.
 
+## WWT release check
+
+On 2026-12-07, the same full-game WGB packages were retested in fresh Chrome
+158.0.8127.108 profiles on Windows with BottleShip [0.8.0](releases/0.8.md)
+(v86) and [develop at `e8eb6c61`](https://github.com/jenissimo/bottleship/commit/e8eb6c617bed5824ec6a30f2ca25846e3630c83e).
+Fast WWT is the default in that develop build. Protected WWT can be selected with
+`wwtMode=protected`.
+
+| Full-game bundle | BottleShip 0.8.0 (v86) | Develop, fast WWT | Develop, protected WWT |
+|------------------|-----------------------|-------------------|------------------------|
+| `harry-potter.wgb` | Main menu | Access violation before the splash, with `VirtualAlloc` the last recorded Win32 call | Main menu |
+| `homm3_full.wgb` (Heroes III 4.0) | Main menu | Exits during startup with `0xC0000094` | Same startup exit |
+| `unreal-gold.wgb` | Startup rendered | Access violation in self-modifying `Fire.dll` code | Startup stopped progressing after four presents |
+| `ut99-goty.wgb` | Main menu | Reaches the main menu in some runs. In others it exits with an access violation in self-modifying `Fire.dll` code | Main menu |
+
+Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
+accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
+Heroes III plays its opening videos on fast WWT, with nonzero intro audio output.
+A separate run with the package option `skipVideo: true` started the Arrogance
+scenario and advanced to day 2. Miles reported `mp3/Dirt.mp3` playing during
+the scenario and the audio worklet recorded nonzero output.
+
+The table records the furthest checkpoint observed in each run, including
+reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
+open for verification.
+
+Fast WWT code-write handling was retested in Chrome 158 with the same full-game
+bundles. The harness launched the named maps directly with the game command line.
+Unreal Gold rendered Vortex2 and responded to input. Unreal Tournament GOTY
+played a Deck16 deathmatch with a bot and recorded an in-game death. Harry Potter
+rendered the opening tutorial through the scripted input sequence. The audio
+worklet reported nonzero signal for all three runs.
+[WebWindows compiler change](https://github.com/jenissimo/WebWindows/pull/4)
+
+
+Worms World Party Remastered used the same GOG Win32 WGB on BottleShip 0.8.0
+and in Chrome 158 on Windows. Both WWT modes on develop at `69306ab` exited
+before the first frame after external activation-manifest decoding failed.
+With the [activation-context fix](https://github.com/jenissimo/bottleship/pull/497),
+fast and protected WWT both reached the front end and produced nonzero audio
+output. Fast WWT then played a Quick Game against the computer. The match
+advanced through turns and showed a weapon impact. The audio worklet recorded
+a looping stream alongside individual sound-effect buffers during gameplay.
+
+Zombie Smashers X was tested in Chrome 158 on Windows with protected WWT. The test
+used a WGB installed under `C:\Zombie` with its original MP3-in-WAV music tracks.
+It opened the first save slot, started a new game and reached Andy Lane. Movement
+and attacks responded to keyboard input. Windows ACM decoded `Dyen.wav` in the
+game to 24 kHz stereo PCM. DirectSound looped that buffer alongside separate
+sound effects.
+The run used the [COM marshaling fix](https://github.com/jenissimo/bottleship/pull/502)
+and the [DirectDraw offscreen DC fix](https://github.com/jenissimo/bottleship/pull/503).
+
 ## Added since 0.7
 
 These titles were brought up in pull requests merged between 2026-10-26 and 2026-11-07. The
@@ -220,7 +277,8 @@ observed stage is what the PR reports; the maintainer has not retested every one
   GTA2 Manager with lobby chat for GTA2 (#67, #69, #75, #76, #78; audio and timing fixes in
   #51–#53, #57/#65, #58, #59).
 - **Unreal Tournament GOTY** (full game, CD v432): single player, and LAN multiplayer through
-  bottleship-lan with a listen server and a joining client (#79, #80).
+  bottleship-lan with a listen server and a joining client (v86, #79, #80). See the
+  [WWT release check](#wwt-release-check) for the current backend.
 - **Star Wars Episode I: Battle for Naboo** (retail, Direct3D 7): opening crawl, in-engine
   cutscene and the playable first level, Escape from Theed (#22).
 - **Shrek 2** (English PC): see § above (#34–#37).

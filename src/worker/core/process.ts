@@ -291,6 +291,7 @@ export class MemoryManager {
         if (size <= 0 || start === 0 || (start % DLL_IMAGE_GRANULARITY) !== 0) return false;
         if (end <= start || end > this.addressSpace.getMemorySize()) return false;
         if (this.addressSpace.findBlockingRegion(start, span)) return false;
+        if (this.allocs.firstOverlapping(start, end, () => false)) return false;
 
         // EXE window — everything between low memory and the heap.
         if (start >= MEM_LOWMEM_SIZE && end <= MEM_HEAP_BASE) return true;

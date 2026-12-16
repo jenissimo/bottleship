@@ -93,7 +93,8 @@ function findFrame(window: Uint8Array, windowBase: number, requireFollower = fal
     return null;
 }
 
-function parseFrameHeader(b: Uint8Array, o: number, windowBase: number): FrameHeader | null {
+/** Geometry of the MPEG frame that begins at offset, without scanning or estimating length. */
+export function parseFrameHeader(b: Uint8Array, o: number, windowBase = 0): FrameHeader | null {
     if (o + 4 > b.length || b[o] !== 0xff || (b[o + 1]! & 0xe0) !== 0xe0) return null;
 
     const versionBits = (b[o + 1]! >> 3) & 0x03;

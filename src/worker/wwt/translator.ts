@@ -1,6 +1,9 @@
 import type { WwtAbi } from "./cpu-provider";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
+const ABI11_FLAG_NO_SMC_CHECKS = 1 << 1;
+const ABI11_FLAG_SMC_DEOPT = 1 << 5;
+const ABI11_FLAG_SOURCE_RANGES = 1 << 6;
 const FLAG_FLAT_RAM = 1 << 6;
 const FLAG_PAGE_LOCAL_PE = 1 << 7;
 const FLAG_INLINE_PAGE_WALK = 1 << 8;
@@ -24,6 +27,11 @@ function canMapWasmTrap(): boolean {
     }
     return supportsTrapOffsets = false;
 }
+
+const HEAP_LIMIT = 3.75 * 1024 ** 3;
+const HEAP_STEP = 64 << 20;
+const HEAP_MIN_STEP = 16 << 20;
+const HEAP_RESERVE_HEADROOM = 16 << 20;
 
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
@@ -49,16 +57,19 @@ export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
     private wasm: TranslatorExports;
+    private heapMark = Infinity;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
-        private readonly inlinePageWalk: boolean, readonly cacheId: string, private readonly peProgress?: PeProgressSink) {
+        private readonly inlinePageWalk: boolean, readonly cacheId: string,
+        private readonly peProgress?: PeProgressSink, private readonly heapLimit = HEAP_LIMIT) {
         this.wasm = this.instantiate();
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
     }
 
-    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink): WwtCompiler {
-        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress);
+    static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
+        heapLimit = HEAP_LIMIT): WwtCompiler {
+        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress, heapLimit);
         if (compiler.abi.version !== 11) throw new Error("Expected WWT ABI 11 compiler");
         return compiler;
     }
@@ -77,11 +88,16 @@ export class WwtCompiler {
         return new WwtCompiler(module, flatRam, inlinePageWalk, cacheId);
     }
 
-    flags(guestLimit: number, guestMmio = false): number {
+    flags(guestLimit: number, guestMmio = false, preciseSmc = false): number {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
         if (this.abi.version === 11) {
             if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
-            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0);
+            // Until the machine turns precise tracking on, no page holding a translation is
+            // writable (turning it on drops every translation and unwinds first), so
+            // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
+            const precise = this.abi.fault.SMC_RESUME !== undefined;
+            return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+                | (!precise ? 0 : preciseSmc ? ABI11_FLAG_SMC_DEOPT : ABI11_FLAG_NO_SMC_CHECKS);
         }
         return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
             | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
@@ -92,7 +108,7 @@ export class WwtCompiler {
         return this.take(this.wasm.wwt_kernel());
     }
 
-    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1): Uint8Array<ArrayBuffer> {
+    translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, preciseSmc = false): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
@@ -103,7 +119,8 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio);
+            const reportsRanges = this.abi.version === 11 && this.abi.fault.SMC_RESUME !== undefined;
+            const flags = this.flags(guestLimit, guestMmio, preciseSmc) | (reportsRanges ? ABI11_FLAG_SOURCE_RANGES : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
@@ -116,12 +133,13 @@ export class WwtCompiler {
         }
     }
 
-    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true): Uint8Array<ArrayBuffer> {
+    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true, preciseSmc = false): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const policy = ex.wwt_pe_aot_policy_version?.() ?? 0;
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
             throw new Error("WWT compiler lacks the requested PE AOT policy");
         }
+        if (this.peProgress) this.reserveHeap(Math.max(HEAP_STEP, file.length * 4));
         const input = ex.wwt_alloc(file.length) >>> 0;
         const profileBytes = Math.max(profile.length, 1) * 8;
         const seeds = ex.wwt_alloc(profileBytes) >>> 0;
@@ -129,10 +147,10 @@ export class WwtCompiler {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
             const view = new DataView(ex.memory.buffer, seeds, profileBytes);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio) |
+            const flags = this.flags(guestLimit, guestMmio, preciseSmc) |
                 (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
-            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags));
+            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
             if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
             return wasm;
         } finally {
@@ -143,12 +161,49 @@ export class WwtCompiler {
         }
     }
 
+    // Rust's allocator grows linear memory by the bytes it needs right now. A whole-PE
+    // translation then calls memory.grow thousands of times, which in Chrome costs
+    // milliseconds each and stalls Wasm compilation in other workers. Keep a
+    // geometric reserve instead, taken as one allocation and released to the allocator.
+    private reserveHeap(bytes: number): void {
+        const ex = this.wasm;
+        const size = ex.memory.buffer.byteLength;
+        const length = Math.min(bytes, this.heapLimit - size - HEAP_RESERVE_HEADROOM);
+        if (length >= HEAP_MIN_STEP) {
+            try {
+                const at = ex.wwt_alloc(length) >>> 0;
+                if (at) ex.wwt_free(at, length);
+            } catch {
+                this.heapMark = this.heapLimit;
+                return;
+            }
+        }
+        this.checkHeapLimit();
+        this.heapMark = Math.min(ex.memory.buffer.byteLength, this.heapLimit);
+    }
+
+    private checkHeapLimit(): void {
+        if (this.wasm.memory.buffer.byteLength > this.heapLimit) {
+            throw new Error(`PE translation exceeded ${this.heapLimit / 2 ** 20} MiB`);
+        }
+    }
+
+    private growHeap(): void {
+        const size = this.wasm.memory.buffer.byteLength;
+        if (size <= this.heapMark) return;
+        this.checkHeapLimit();
+        this.reserveHeap(Math.max(HEAP_STEP, size >>> 1));
+    }
+
     private instantiate(): TranslatorExports {
-        const imports = { bottleship: { pe_progress: this.peProgress ?? (() => {}) } };
+        const progress = this.peProgress;
+        const imports = { bottleship: { pe_progress: progress
+            ? (phase: number, completed: number, total: number) => { this.growHeap(); progress(phase, completed, total); }
+            : () => {} } };
         return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
     }
 
-    private invokeTranslation(translate: () => number): Uint8Array<ArrayBuffer> {
+    private invokeTranslation(translate: () => number, checkHeapLimit = false): Uint8Array<ArrayBuffer> {
         let result: number;
         try {
             result = translate();
@@ -161,6 +216,7 @@ export class WwtCompiler {
             this.wasm = this.instantiate();
             throw new WwtTranslationStackOverflow(error.message, { cause: error });
         }
+        if (checkHeapLimit) this.checkHeapLimit();
         return this.take(result);
     }
 

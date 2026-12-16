@@ -11,7 +11,7 @@ import { createMatrixExports } from "./matrix";
 import { createQueryExports } from "./query";
 import { createImmediateExports, registerWriteBufferGLFunctions } from "./immediate";
 import { createTextureExports } from "./texture";
-import { createWglExports, createWglState, resetWglState, type WglState } from "./wgl";
+import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
@@ -72,7 +72,8 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 4, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 5, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            migrations: { 4: { schemaHash: 'd6f14fb250731270', migrate: saved => saved } },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
                 if (!this.context) throw new Error("opengl32: the module is not initialized");
@@ -92,7 +93,7 @@ export class OpenGL32 implements IModule {
         this.wgl = createWglState();
         this.restoreDebt = createRestoreDebt();
         this.context = createOpenGLContext(process);
-        this.context.presenter = new OpenGLPresenter(this.context);
+        this.context.presenter = new OpenGLPresenter(this.context, () => wglSwapInterval(this.wgl));
 
         Object.assign(this.exports, createStateExports(this.context));
         Object.assign(this.exports, createMatrixExports(this.context));
