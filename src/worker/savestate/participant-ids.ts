@@ -32,6 +32,8 @@ export const PARTICIPANT_IDS = [
     'dplayx',
     'dmusic',
     'binkw32',
+    'openal',
+    'alut',
     'bass',
     'tapi32',
     'wtsapi32',
