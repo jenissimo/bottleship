@@ -9,6 +9,7 @@ export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array;
         changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
+    | { type: "texture-read"; id: number }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
@@ -48,8 +49,8 @@ export async function replayOpenGLPacket(
         executor.seedColor(packet.rgba, packet.width, packet.height);
         return { value: true, transfer: [] };
     }
-    if (packet.type === "read") {
-        const rgba = await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
+    if (packet.type === "read" || packet.type === "texture-read") {
+        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
         return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
 

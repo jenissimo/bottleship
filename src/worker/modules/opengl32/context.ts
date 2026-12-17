@@ -39,6 +39,7 @@ export const enum GLDrawCommandType {
     DRAW = 1,
     VIEWPORT = 2,
     SCISSOR = 3,
+    COPY_TEX_IMAGE = 4,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -102,6 +103,18 @@ export const CI_COMBINE1_ALPHA = 36;
 // CLEAR — aliases over the same slots (a record is only ever one command type)
 export const CI_CLEAR_MASK = 1;
 export const CI_CLEAR_STENCIL = 2;
+
+export const CI_COPY_TEX_ID = 1;
+export const CI_COPY_TEX_REPLACING = 2;
+export const CI_COPY_TEX_FORMAT = 3;
+export const CI_COPY_TEX_X = 4;
+export const CI_COPY_TEX_Y = 5;
+export const CI_COPY_TEX_W = 6;
+export const CI_COPY_TEX_H = 7;
+export const CI_COPY_TEX_DST_X = 8;
+export const CI_COPY_TEX_DST_Y = 9;
+export const CI_COPY_TEX_TEX_W = 10;
+export const CI_COPY_TEX_TEX_H = 11;
 
 // DRAW — float state
 export const CF_ALPHA_REF = 0;

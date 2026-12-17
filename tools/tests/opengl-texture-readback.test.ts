@@ -2,7 +2,13 @@ import {expect, test} from 'bun:test';
 import {Mem} from '../../src/worker/core/memory/mem-accessor';
 import {createTextureExports} from '../../src/worker/modules/opengl32/texture';
 import {createStateExports} from '../../src/worker/modules/opengl32/state';
-import {createTextureUnit, type OpenGLContext} from '../../src/worker/modules/opengl32/context';
+import {
+    createTextureUnit, GLCommandStream, GLDrawCommandType, CMD_I32,
+    CI_TYPE, CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT,
+    CI_COPY_TEX_X, CI_COPY_TEX_Y, CI_COPY_TEX_W, CI_COPY_TEX_H,
+    CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
+    type OpenGLContext,
+} from '../../src/worker/modules/opengl32/context';
 import {
     GL_TEXTURE_2D, GL_RGBA, GL_RGB, GL_BGRA, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_UNSIGNED_BYTE,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_LUMINANCE, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
@@ -260,4 +266,126 @@ test('glTexSubImage2D into a smaller mip level leaves the base image untouched',
     call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
     read();
     expect(Array.from(mem.subarray(0x2014, 0x2018))).toEqual([255, 255, 255, 255]);
+});
+
+test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without CPU readback when supported', () => {
+    const {ctx, call} = fixture();
+    let flushes = 0;
+    let reads = 0;
+    ctx.commands = new GLCommandStream();
+    ctx.presenter = { flushForReadback: () => { flushes++; } } as unknown as OpenGLContext['presenter'];
+    ctx.executor = {
+        supportsGpuCopyTexImage: true,
+        getDrawableSize: () => [640, 480],
+        readPixels: async () => { reads++; return null; },
+    } as unknown as OpenGLContext['executor'] & { supportsGpuCopyTexImage: boolean };
+
+    call('glBindTexture', GL_TEXTURE_2D, 11);
+    const r1 = call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGB, 10, 20, 128, 64, 0);
+    const r2 = call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 4, 8, 30, 40, 32, 16);
+    expect(r1).toBe(0);
+    expect(r2).toBe(0);
+    expect(flushes).toBe(0);
+    expect(reads).toBe(0);
+    expect(ctx.commands.count).toBe(2);
+    const I = ctx.commands.i32;
+    expect(I[CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
+    expect(I[CI_COPY_TEX_ID]).toBe(11);
+    expect(I[CI_COPY_TEX_REPLACING]).toBe(1);
+    expect(I[CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
+    expect([I[CI_COPY_TEX_X], I[CI_COPY_TEX_Y], I[CI_COPY_TEX_W], I[CI_COPY_TEX_H]]).toEqual([10, 20, 128, 64]);
+    expect([I[CI_COPY_TEX_TEX_W], I[CI_COPY_TEX_TEX_H]]).toEqual([128, 64]);
+
+    const o = CMD_I32;
+    expect(I[o + CI_TYPE]).toBe(GLDrawCommandType.COPY_TEX_IMAGE);
+    expect(I[o + CI_COPY_TEX_ID]).toBe(11);
+    expect(I[o + CI_COPY_TEX_REPLACING]).toBe(0);
+    expect(I[o + CI_COPY_TEX_FORMAT]).toBe(GL_RGB);
+    expect([I[o + CI_COPY_TEX_X], I[o + CI_COPY_TEX_Y], I[o + CI_COPY_TEX_W], I[o + CI_COPY_TEX_H]]).toEqual([30, 40, 32, 16]);
+    expect([I[o + CI_COPY_TEX_DST_X], I[o + CI_COPY_TEX_DST_Y]]).toEqual([4, 8]);
+    expect([I[o + CI_COPY_TEX_TEX_W], I[o + CI_COPY_TEX_TEX_H]]).toEqual([128, 64]);
+});
+
+test('GPU copies validate mip levels and empty extents before recording commands', () => {
+    const {ctx, call, upload} = fixture();
+    ctx.commands = new GLCommandStream();
+    ctx.executor = {supportsGpuCopyTexImage: true};
+    upload(12, 2, 2, new Array(16).fill(17));
+    const tex = ctx.textures.get(12)!;
+    const base = tex.data;
+    const version = tex.gpuVersion;
+    for (const level of [-1, 1, 3]) {
+        ctx.error = 0;
+        call('glCopyTexImage2D', GL_TEXTURE_2D, level, GL_RGB, 0, 0, 1, 1, 0);
+        expect(ctx.error).toBe(GL_INVALID_VALUE);
+        ctx.error = 0;
+        call('glCopyTexSubImage2D', GL_TEXTURE_2D, level, 0, 0, 0, 0, 1, 1);
+        expect(ctx.error).toBe(GL_INVALID_VALUE);
+    }
+    ctx.error = 0;
+    call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 1, 0, 0, 0, 0, 2);
+    expect(tex.data).toBe(base);
+    expect(tex.gpuVersion).toBe(version);
+    call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 2, 0, 0);
+    expect([tex.width, tex.height, tex.data?.byteLength]).toEqual([2, 0, 0]);
+    expect(ctx.commands.count).toBe(0);
+    expect(ctx.error).toBe(0);
+});
+
+test('CPU access after a GPU sub-copy refreshes the shadow once and keeps untouched pixels', async () => {
+    const {ctx, call, upload, read, mem} = fixture();
+    ctx.commands = new GLCommandStream();
+    const events: string[] = [];
+    ctx.presenter = {flushForReadback: () => events.push('flush')} as unknown as OpenGLContext['presenter'];
+    ctx.executor = {
+        supportsGpuCopyTexImage: true,
+        readTexture: async (id: number) => {
+            events.push('texture ' + id);
+            return Uint8Array.of(9, 8, 7, 6, 5, 6, 7, 8);
+        },
+    };
+    upload(13, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8]);
+    call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+    expect(events).toEqual([]);
+    mem.set([11, 12, 13, 14], 0x1800);
+    await call('glTexSubImage2D', GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0x1800);
+    await read();
+    expect(events).toEqual(['flush', 'texture 13']);
+    expect(Array.from(mem.subarray(0x2000, 0x2008))).toEqual([9, 8, 7, 6, 11, 12, 13, 14]);
+});
+
+test('GPU encoder clips the source before offsetting the destination and preserves sub-copy borders', async () => {
+    const {OpenGLBackendExecutor} = await import('../../src/worker/backends/webgpu/opengl/opengl-backend-executor');
+    const {ctx, call} = fixture();
+    ctx.commands = new GLCommandStream();
+    ctx.executor = {supportsGpuCopyTexImage: true};
+    call('glBindTexture', GL_TEXTURE_2D, 14);
+    call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, -2, -1, 8, 8, 0);
+    call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 3, 2, -1, 3, 4, 4);
+    call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 0, 0, 9, 9, 2, 2);
+    const ops: string[] = [], scissors: number[][] = [];
+    const encoder = {
+        beginRenderPass({colorAttachments}: {colorAttachments: {loadOp: string}[]}) {
+            ops.push(colorAttachments[0].loadOp);
+            return {
+                setPipeline() {}, setBindGroup() {}, setViewport() {}, draw() {}, end() {},
+                setScissorRect(...rect: number[]) { scissors.push(rect); },
+            };
+        },
+    };
+    const executor = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
+        textureCache: new Map([[14, {width: 8, height: 8, view: {}}]]),
+        offscreenGuestW: 4, offscreenGuestH: 4, offscreenView: {}, renderScale: 1,
+        copyTexUniformCursor: 0, copyTexUniformStaging: new Uint8Array(512),
+        ensureCopyTexResources() {},
+    });
+    for (let i = 0; i < ctx.commands.count; i++) {
+        executor.encodeCopyTexImage({createBindGroup: () => ({})}, {}, encoder,
+            ctx.textures, ctx.commands.i32, i * CMD_I32, true);
+    }
+    expect(ops).toEqual(['clear', 'load']);
+    expect(scissors).toEqual([[2, 1, 4, 4], [4, 2, 3, 1]]);
+    const uv = new Float32Array(executor.copyTexUniformStaging.buffer);
+    expect(Array.from(uv.slice(0, 4))).toEqual([0, 1, 1, 0]);
+    expect(Array.from(uv.slice(64, 68))).toEqual([0, 0.25, 0.75, 0]);
 });
