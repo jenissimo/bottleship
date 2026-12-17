@@ -22,11 +22,17 @@ export type PeAotCompileMessage =
 
 // A cold linked translation is optional. Keep a pathological PE from delaying
 // guest entry indefinitely; demand translation remains available on ABI 11.
-const COLD_COMPILE_BUDGET_MS = 30_000;
+const COLD_COMPILE_BUDGET_MS = 120_000;
 
 export class PeAotCompileTimeoutError extends Error {
     constructor(readonly budgetMs: number) {
         super(`Cold PE translation exceeded ${budgetMs} ms; using demand translation`);
+    }
+}
+
+export class PeAotCompileSkippedError extends Error {
+    constructor() {
+        super("Starting without foreground PE translation");
     }
 }
 
@@ -36,6 +42,7 @@ interface CompileOptions {
     key?: string;
     publish?: (wasm: Uint8Array<ArrayBuffer>) => Promise<void>;
     budgetMs?: number;
+    skipSignal?: AbortSignal;
     backgroundBudgetMs?: number;
     trackBackground?: (task: Promise<void>) => void;
 }
@@ -95,12 +102,18 @@ export class PeAotCompiler {
 
     compile(request: PeAotCompileRequest, onProgress?: (update: PeAotCompileUpdate) => void,
         options: CompileOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
-        const { key, publish, budgetMs = (globalThis as { __wwtPeAotBudgetMs?: number }).__wwtPeAotBudgetMs ?? COLD_COMPILE_BUDGET_MS, backgroundBudgetMs = BACKGROUND_COMPILE_BUDGET_MS } = options;
+        const { key, publish, skipSignal, budgetMs = (globalThis as { __wwtPeAotBudgetMs?: number }).__wwtPeAotBudgetMs ?? COLD_COMPILE_BUDGET_MS, backgroundBudgetMs = BACKGROUND_COMPILE_BUDGET_MS } = options;
+        if (skipSignal?.aborted) return Promise.reject(new PeAotCompileSkippedError());
         const existing = key === undefined ? undefined : this.active.get(key);
         if (existing) return existing;
         const job = startCompile(request, onProgress);
         const foreground = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
-            const timer = setTimeout(() => {
+            const finishWaiting = () => {
+                clearTimeout(timer);
+                skipSignal?.removeEventListener("abort", skip);
+            };
+            const defer = (reason: Error) => {
+                finishWaiting();
                 job.stopProgress();
                 if (key !== undefined && publish && this.backgroundKey === undefined) {
                     const task = this.keepInBackground(job, key, publish, backgroundBudgetMs);
@@ -110,10 +123,13 @@ export class PeAotCompiler {
                     if (key !== undefined) this.active.delete(key);
                     job.stop();
                 }
-                reject(new PeAotCompileTimeoutError(budgetMs));
-            }, budgetMs);
+                reject(reason);
+            };
+            const skip = () => defer(new PeAotCompileSkippedError());
+            const timer = setTimeout(() => defer(new PeAotCompileTimeoutError(budgetMs)), budgetMs);
+            skipSignal?.addEventListener("abort", skip, { once: true });
             void job.result.then(async wasm => {
-                clearTimeout(timer);
+                finishWaiting();
                 if (key !== undefined && this.backgroundKey === key) return;
                 resolve(wasm);
                 try {
@@ -122,7 +138,7 @@ export class PeAotCompiler {
                     if (key !== undefined) this.active.delete(key);
                 }
             }, error => {
-                clearTimeout(timer);
+                finishWaiting();
                 reject(error);
                 if (key !== undefined && this.active.get(key) === foreground && this.backgroundKey !== key) this.active.delete(key);
             }).catch(() => undefined);
