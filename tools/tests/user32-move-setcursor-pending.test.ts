@@ -27,3 +27,15 @@ describe("a mouse move that carries WM_SETCURSOR is visible before retrieval", (
         expect(q.hasPendingMoveSetCursor()).toBe(false);
     });
 });
+
+test("posted clicks and hardware clicks retain distinct retrieval semantics", () => {
+    const queue = new MessageQueue();
+    const click = 0x0201;
+    queue.enqueue(HWND, click, 1, 0x00020001, 11, 12, 5);
+    queue.enqueue(HWND, click, 1, 0x00040003, 13, 14, 5, undefined, 0, true, 0, true);
+    expect(queue.peek(click, click, 5)?.hardwareMouse).toBeUndefined();
+    expect(queue.dequeue(click, click, 5)?.hardwareMouse).toBeUndefined();
+    expect(queue.peek(click, click, 6)).toBeNull();
+    expect(queue.peek(click, click, 5)).toMatchObject({ hardwareMouse: true, ptX: 13, ptY: 14 });
+    expect(queue.dequeue(click, click, 5)).toMatchObject({ hardwareMouse: true, ptX: 13, ptY: 14 });
+});

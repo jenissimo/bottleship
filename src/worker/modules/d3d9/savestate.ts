@@ -39,7 +39,7 @@ import {
 } from "./resource-registry";
 import { registerComFinalizer } from "./com-refs";
 import {
-    captureBaseTextureState, openResourceLocks, registerBufferFinalizer, registerStandaloneSurfaceFinalizer,
+    captureBaseTextureState, openNonTextureResourceLocks, serializeTextureLockPromises, restoreTextureLockPromises, registerBufferFinalizer, registerStandaloneSurfaceFinalizer,
     registerTextureFinalizer, restoreBaseTextureState, clearResourceLockPromises,
 } from "./resources";
 import {
@@ -154,6 +154,7 @@ export interface D3D9SavedState {
     volumes: SavedVolume[];
     vertexBuffers: SavedBufferObject[];
     indexBuffers: SavedBufferObject[];
+    textureLockPromises: Array<[string, { readOnly: boolean; noDirtyUpdate: boolean }]>;
     vertexShaders: SavedShaderObject[];
     pixelShaders: SavedShaderObject[];
     declarations: SavedDeclaration[];
@@ -222,7 +223,7 @@ export const D3D9_SCHEMA = {
     presentationParameters: PRESENTATION_PARAMETER_FIELDS,
     state: stateKeys<D3D9SavedState>({
         vtables: true, refs: true, factories: true, devices: true, swapChains: true, surfaces: true, textures: true,
-        volumes: true, vertexBuffers: true, indexBuffers: true, vertexShaders: true, pixelShaders: true,
+        volumes: true, vertexBuffers: true, indexBuffers: true, textureLockPromises: true, vertexShaders: true, pixelShaders: true,
         declarations: true, stateBlocks: true, queries: true, contract: true, textureBase: true, volumeBase: true,
         recordingDevices: true, openWindows: true, validators: true, ex: true, gamma: true, cursors: true,
         renderActive: true,
@@ -250,7 +251,7 @@ export const D3D9_SCHEMA = {
         textureStore: stateKeys<SavedTexture>({
             guestPtr: true, width: true, height: true, levels: true, format: true, pool: true, cube: true,
             renderTarget: true, borrowedPtr: true, borrowedBytes: true, data: true, guestStale: true, mips: true,
-            faces: true,
+            faces: true, locked: true,
         }),
         buffer: stateKeys<SavedBufferObject>({ ptr: true, devicePtr: true, meta: true, store: true }),
         bufferStore: stateKeys<SavedBuffer>({ size: true, pool: true, kind: true, guestPtr: true, data: true }),
@@ -332,7 +333,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         return owner;
     };
 
-    if (openResourceLocks() > 0) throw new CaptureRefusal("d3d9: a texture or buffer lock is still open");
+    if (openNonTextureResourceLocks() > 0) throw new CaptureRefusal("d3d9: a cube or buffer lock is still open");
     if (volumeLocksOpen() > 0) throw new CaptureRefusal("d3d9: a volume texture lock is still open");
 
     const savedDevices: SavedDevice[] = [];
@@ -489,6 +490,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
         volumes,
         vertexBuffers,
         indexBuffers,
+        textureLockPromises: serializeTextureLockPromises(),
         vertexShaders,
         pixelShaders,
         declarations,
@@ -734,6 +736,7 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
         if (t.levelSurfaces.length > 0) textureLevelSurfaces.set(t.ptr, new Map(t.levelSurfaces));
         if (t.faceSurfaces.length > 0) cubeFaceSurfaces.set(t.ptr, new Map(t.faceSurfaces));
     }
+    restoreTextureLockPromises(state.textureLockPromises);
     for (const v of state.volumes) {
         const device = deviceFor(v.devicePtr, `volume texture ${name32(v.ptr)}`);
         adoptComObject(v.ptr);
@@ -826,10 +829,16 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 2, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 3, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
-        migrations: { 1: { schemaHash: "94431a8e8fb7ec7a", migrate: (saved) => saved } },
+        migrations: {
+            1: { schemaHash: "94431a8e8fb7ec7a", migrate: (saved) => saved },
+            2: {
+                schemaHash: "251e64ca71ddcf7e",
+                migrate: s => ({ textureLockPromises: [], ...(s as Record<string, SaveValue>) }),
+            },
+        },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),
         capture: (io) => captureD3D9(io) as unknown as SaveValue,
