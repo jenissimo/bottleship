@@ -1559,7 +1559,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 const from = Math.max(pageBase + 1, high.base);
                 let bound = end;
                 for (const r of addressSpace.findRegionsIntersecting(from, end - from)) {
-                    if (r.kind === 'SURFACE' && r.base > pageBase && r.base < bound) bound = r.base & ~0xFFF;
+                    if (r.kind === 'SURFACE' && r.base > pageBase && r.base < bound) bound = (r.base & ~0xFFF) >>> 0;
                 }
                 return bound;
             };
@@ -1642,7 +1642,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                         if (r.base < lowest) lowest = r.base;
                         end = Math.max(end, r.base + r.size);
                     }
-                    allocationBase = Math.min(lowest & ~0xFFF, pageBase);
+                    allocationBase = Math.min((lowest & ~0xFFF) >>> 0, pageBase);
                     regionSize = Math.max(0x1000, Math.ceil(end / 0x1000) * 0x1000 - pageBase);
                     memType = MEM_PRIVATE;
                     protect = PAGE_READWRITE;

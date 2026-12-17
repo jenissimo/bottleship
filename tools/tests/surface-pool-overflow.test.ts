@@ -46,8 +46,8 @@ test("surface backing can use upper RAM while retaining its own lifetime", () =>
 
 const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_FREE = 0x10000, OUT = 0x10000;
 
-function withHighHeap(body: (memory: MemoryManager, query: (address: number) => { base: number; allocationBase: number; regionSize: number; state: number; type: number }) => void) {
-    const ram = new Uint8Array(MEM_HEAP_HIGH_BASE + 0x400000);
+function withHighHeap(body: (memory: MemoryManager, query: (address: number) => { base: number; allocationBase: number; regionSize: number; state: number; type: number }, space: AddressSpace) => void, size = MEM_HEAP_HIGH_BASE + 0x400000) {
+    const ram = new Uint8Array(size);
     const view = new DataView(ram.buffer);
     const space = new AddressSpace(() => ram);
     space.initializeLayout(ram.length);
@@ -66,7 +66,7 @@ function withHighHeap(body: (memory: MemoryManager, query: (address: number) => 
     };
     try {
         expect(memory.allocSurface(MEM_SURFACE_SIZE)).not.toBe(0);
-        body(memory, query);
+        body(memory, query, space);
     } finally {
         resetHeapSlab();
         system.process = savedProcess;
@@ -142,4 +142,13 @@ test("VirtualQuery keeps a spill that starts inside a page committed after the s
             expect(freed.regionSize).toBeGreaterThanOrEqual(PAGE);
         }
     });
+});
+
+test("VirtualQuery stops the free gap at the unsigned high spill page", () => {
+    const base = 0x80000000;
+    withHighHeap((_memory, query, space) => {
+        space.registerRegion({ base: base + 32, size: PAGE, kind: "SURFACE", perms: "rw", owner: "spill" });
+        expect(query(base - 3 * PAGE)).toMatchObject({ state: MEM_FREE, regionSize: 3 * PAGE });
+        expect(query(base + 32)).toMatchObject({ state: MEM_COMMIT, allocationBase: base, regionSize: 2 * PAGE });
+    }, base + 4 * PAGE);
 });
