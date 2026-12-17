@@ -191,7 +191,13 @@ export function registerUser32Participants(): void {
         restore: (s) => System.getInstance().windowManager.restoreState(s as unknown as WindowManagerState),
     });
     savestateParticipants.add({
-        id: 'message-queue', version: 1, order: 31, schema: MESSAGE_QUEUE_SCHEMA as unknown as SaveValue,
+        id: 'message-queue', version: 2, order: 31, schema: MESSAGE_QUEUE_SCHEMA as unknown as SaveValue,
+        migrations: {
+            1: {
+                schemaHash: '58fb335bdd9764ed',
+                migrate: saved => saved,
+            },
+        },
         capture: () => refusing(() => System.getInstance().windowManager.captureQueueState()) as unknown as SaveValue,
         restore: (s) => System.getInstance().windowManager.restoreQueueState(s as unknown as MessageQueueState),
     });

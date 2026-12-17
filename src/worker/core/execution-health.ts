@@ -220,7 +220,10 @@ export interface ExecHealthSnapshot {
 }
 
 export interface ExecHealthSources {
-    readInsns(): number;
+    /** Fast WWT has no retired instruction counter. Its loop exits are not instructions. */
+    readInsns?: () => number;
+    /** The slow-execution thresholds and recommendations are calibrated for v86. */
+    wwt?: boolean;
     readInTickMs(): number;
     readSabWaitMs(): number;
     /** Existing monotonic HLE-call counter (dispatcher). Optional: absent = density unknown. */
@@ -259,9 +262,15 @@ export class ExecutionHealth {
         this.onUpdate = onUpdate;
     }
 
-    /** Bind to a freshly initialised v86. A new session starts a new history. */
     attach(src: ExecHealthSources): void {
         this.src = src;
+        this.reset();
+    }
+
+    /** Reset on game switch even when the CPU instance is reused. */
+    reset(): void {
+        this.jit = "unknown";
+        this.reason = this.policyReason;
         this.prev = null;
         this.nextAtMs = 0;
         this.mips = null;
@@ -282,7 +291,7 @@ export class ExecutionHealth {
         this.nextAtMs = nowMs + SAMPLE_INTERVAL_MS;
         const src = this.src;
         const cur: ExecCounters = {
-            atMs: nowMs, insns: src.readInsns() >>> 0,
+            atMs: nowMs, insns: (src.readInsns?.() ?? 0) >>> 0,
             inTickMs: src.readInTickMs(), sabWaitMs: src.readSabWaitMs(),
             hleCalls: src.readHleCalls?.(), presents: src.readPresents?.(),
         };
@@ -294,12 +303,12 @@ export class ExecutionHealth {
         const w = measureWindow(prev, cur);
         // A window spanning a pause or a backgrounded tab is not one period of execution.
         if (!w || w.ms > SAMPLE_INTERVAL_MS * 4) return;
-        this.mips = smoothMips(this.mips, w);
+        this.mips = src.readInsns ? smoothMips(this.mips, w) : null;
         this.busyShare = w.busyShare;
         this.hlePerMInsn = w.hlePerMInsn;
         this.presentsPerSec = w.presentsPerSec;
         const since = this.firstPresentAtMs < 0 ? null : nowMs - this.firstPresentAtMs;
-        if (this.detector.feed(w, since, this.jit) && this.onHint) {
+        if (!src.wwt && src.readInsns && this.detector.feed(w, since, this.jit) && this.onHint) {
             this.onHint({ type: "perf_hint", jit: this.jit, reason: this.reason, mips: Math.round(this.mips ?? w.busyMips ?? 0) });
         }
         this.onUpdate?.(this.snapshot());

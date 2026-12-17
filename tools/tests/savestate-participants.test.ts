@@ -1,3 +1,6 @@
+import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
+import { RAM_CHUNK_SIZE } from "../../src/worker/savestate/ram";
+import { encodeSavestate } from "../../src/worker/savestate/container";
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +26,7 @@ import { captureAtoms } from "../../src/worker/modules/kernel32/atom";
 import { consoleScreenBuffers } from "../../src/worker/modules/kernel32/console-screen-buffer";
 import { System } from "../../src/worker/core/system";
 import { ThunkDispatcher } from "../../src/worker/core/thunking/thunk-dispatcher";
-import { newCaptureRun } from "../../src/worker/savestate/session";
+import { checkSavestate, newCaptureRun, restoreSession, type SavestateTarget } from "../../src/worker/savestate/session";
 import { markRestartable } from "../../src/worker/core/thunking/restartable";
 import { resetAtomTable } from "../../src/worker/modules/kernel32/atom";
 import { resetFlsState } from "../../src/worker/modules/kernel32/fls";
@@ -372,10 +375,45 @@ describe("kernel records", () => {
 });
 
 describe("participant schemas", () => {
+    test("the session loader restores a scheduler v6 section with a fresh bootstrap budget", async () => {
+        registerCoreParticipants();
+        const participants = new ParticipantRegistry();
+        participants.add(savestateParticipants.all().find(p => p.id === "scheduler")!);
+        const memory = new Uint8Array(RAM_CHUNK_SIZE);
+        const graph = newObjectGraph();
+        const { bootstrapRan, ...legacy } = new Scheduler().captureState((o, w) => graph.ref(o, w));
+        legacy.bootstrapUntilFirstWait = [7];
+        const key = { buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: participants.schemas() };
+        const target: SavestateTarget = {
+            guestMemory: () => memory, compatibilityKey: () => key,
+            overlayState: () => "", gameId: () => "game", touchedModules: () => [],
+        };
+        const container = (schemaHash: string) => encodeSavestate({
+            header: {
+                key: { ...key, participants: { scheduler: { version: 6, schemaHash } } },
+                gameId: "game", overlay: "", createdAt: 0,
+                ram: { length: memory.length, chunkSize: RAM_CHUNK_SIZE, chunks: [] },
+            },
+            sections: new Map([["scheduler", legacy as unknown as SaveValue]]),
+        });
+        expect(checkSavestate(target, container("0000000000000000"), participants).ok).toBe(false);
+        const check = checkSavestate(target, container("b9dd925ec6c3f638"), participants);
+        expect(check.reasons).toEqual([]);
+        const system = System.getInstance();
+        const previous = system.scheduler;
+        try {
+            system.scheduler = new Scheduler();
+            await restoreSession(target, check.state, new MemoryChunkStore(), participants);
+            expect(system.scheduler.captureState((o, w) => graph.ref(o, w)).bootstrapRan).toEqual([[7, 0, 0]]);
+        } finally {
+            system.scheduler = previous;
+        }
+    });
+
     test("each participant reports its version and a hash of its field policy", () => {
         registerCoreParticipants();
         const schemas = savestateParticipants.schemas();
-        expect(schemas.scheduler!.version).toBe(6);
+        expect(schemas.scheduler!.version).toBe(7);
         expect(schemas.scheduler!.schemaHash).toMatch(/^[0-9a-f]{16}$/);
         expect(schemas.scheduler!.schemaHash).not.toBe(schemas.cpu!.schemaHash);
         expect(schemaHash({ a: "save", b: "host" })).toBe(schemaHash({ b: "host", a: "save" }));
@@ -427,13 +465,13 @@ describe("schema pin and mutation", () => {
             "mscoree": { version: 1, schemaHash: "77074ba4e0edcef4" },
             "xinput1_3": { version: 1, schemaHash: "78d4d081771bd1ad" },
             "hypercall-page": { version: 2, schemaHash: "89ee00cc9204cc00" },
-            "scheduler": { version: 6, schemaHash: "b9dd925ec6c3f638" },
+            "scheduler": { version: 7, schemaHash: "b4af1095845cf4d3" },
             "timer-wheel": { version: 1, schemaHash: "3e2f3b81b4d37775" },
             "dispatcher": { version: 1, schemaHash: "88687a30dd0036f2" },
             "loaded-modules": { version: 1, schemaHash: "1294dbb9b5a4d85f" },
             "cpu": { version: 1, schemaHash: "4aad346ee75f6054" },
             "window-manager": { version: 1, schemaHash: "0a7d493b700e7f53" },
-            "message-queue": { version: 1, schemaHash: "58fb335bdd9764ed" },
+            "message-queue": { version: 2, schemaHash: "1751784f458bae6d" },
             "user32": { version: 3, schemaHash: "27613b887125a206" },
             "user32-timers": { version: 2, schemaHash: "ba3ad8089d775350" },
             "user32-input": { version: 5, schemaHash: "f6f9a5ba9190e0b0" },
@@ -443,7 +481,7 @@ describe("schema pin and mutation", () => {
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
             "opengl32": { version: 5, schemaHash: "2ca1f5508ce65350" },
-            "d3d9": { version: 2, schemaHash: "251e64ca71ddcf7e" },
+            "d3d9": { version: 3, schemaHash: "95f01c61004a4763" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 3, schemaHash: "f296a7d6f3e0cd3a" },

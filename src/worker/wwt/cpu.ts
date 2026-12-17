@@ -5,7 +5,7 @@ import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe } from "./pe-aot";
-import { PeAotCompileTimeoutError } from "./pe-aot-compiler";
+import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
@@ -77,6 +77,7 @@ interface WwtCpuOptions {
     mode?: WwtMode;
     flatRam?: boolean;
     beginPeAot?: (name: string) => (status: PeAotStatus) => void;
+    peAotSkipSignal?: () => AbortSignal;
 }
 
 interface ProtectedModeRegisters {
@@ -100,7 +101,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
         const portable = directHypercall ? hypercall.directInteger : undefined;
         machine.natives.hle_out32 = portable?.dispatch ?? (() => 0);
         machine.natives.hle_out32_config = portable?.configAddress ?? 0;
-        return new WwtCpu(machine, memorySize, hypercall, cpuStateBase, options.beginPeAot);
+        return new WwtCpu(machine, memorySize, hypercall, cpuStateBase, options.beginPeAot, options.peAotSkipSignal);
     } catch (error) {
         machine.dispose?.();
         throw error;
@@ -205,6 +206,7 @@ export class WwtCpu {
         readonly wwtHypercall: WwtHypercall,
         readonly cpuStateBase: number,
         private readonly beginPeAot?: WwtCpuOptions["beginPeAot"],
+        private readonly peAotSkipSignal?: WwtCpuOptions["peAotSkipSignal"],
     ) {
         this.wasm_memory = machine.memory;
         const buffer = this.wasm_memory.buffer;
@@ -579,6 +581,7 @@ export class WwtCpu {
                 this.profileRecorder.watch(digest, base, ranges);
             }
             if (learnOnly && (selector === "learn" || !bundle?.hasLayer)) return;
+            const skipSignal = this.peAotSkipSignal?.();
             const publish = this.beginPeAot?.(name);
             if (publish) {
                 onStatus = status => {
@@ -593,8 +596,12 @@ export class WwtCpu {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, bundle, !learnOnly);
+            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal);
         } catch (error) {
+            if (error instanceof PeAotCompileSkippedError) {
+                onStatus?.({ phase: "fallback", reason: "skipped" });
+                return;
+            }
             reportFailure(error);
             onStatus?.(error instanceof PeAotCompileTimeoutError
                 ? { phase: "fallback", reason: "timeout", budgetMs: error.budgetMs }
@@ -718,7 +725,7 @@ export class WwtCpu {
         for (let i = 0; i < 8; i++) {
             const at = FPU_ST_OFFSET + i * F80_SIZE;
             h.setFloat64(at, g.getFloat64(A.FPU_ST + i * 8, true), true);
-            h.setUint16(at + 8, RELAXED_TAG, true);
+            h.setUint32(at + 8, RELAXED_TAG, true);
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);

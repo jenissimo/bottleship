@@ -50,6 +50,8 @@ import {
     i32ToFloat,
 } from "../../../audio/audio-ring-buffer";
 import { Mem } from "../../core/memory/mem-accessor";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
+import type { SaveValue } from "../../savestate/value-codec";
 import {
     ALContextSpatial, ALListenerState, ALSourceSpatial,
     createALListenerSab, createContextSpatial, createListenerState, createSourceSpatial,
@@ -273,6 +275,56 @@ function listenerParamFloats(param: number): number {
 
 let audioIdCounter = 0x0A000001;
 
+export const OPENAL_FIELDS = {
+    name: 'transient', exports: 'host', process: 'host', nextDeviceId: 'save', nextContextId: 'save', nextSourceId: 'save',
+    nextBufferId: 'save', currentContext: 'save', currentDevice: 'save', buffers: 'save', sources: 'save', stringPtrs: 'save',
+    lastPumpAllMs: 'transient', alcError: 'save', listener: 'save', global: 'save', listenerSab: 'host', fv: 'transient',
+} as const satisfies Record<string, FieldPolicy>;
+
+export const OPENAL_SOURCE_FIELDS = {
+    id: 'save', state: 'save', bufferId: 'save', gain: 'save', pitch: 'save', looping: 'save', spatial: 'save', queue: 'save',
+    processedBuffers: 'save', stream: 'derive', audioId: 'host', sab: 'host', streamAudioId: 'host',
+} as const satisfies Record<keyof ALSource, FieldPolicy>;
+
+export interface OpenALSourceState {
+    id: number;
+    state: number;
+    bufferId: number;
+    gain: number;
+    pitch: number;
+    looping: boolean;
+    spatial: ALSourceSpatial;
+    queue: number[];
+    processedBuffers: number[];
+    playOffset: number;
+}
+
+export interface OpenALState {
+    counters: [number, number, number, number];
+    currentContext: number;
+    currentDevice: number;
+    alcError: number;
+    buffers: ALBuffer[];
+    sources: OpenALSourceState[];
+    strings: Array<[string, number]>;
+    listener: ALListenerState;
+    global: ALContextSpatial;
+}
+
+export const OPENAL_SCHEMA = {
+    module: OPENAL_FIELDS,
+    source: OPENAL_SOURCE_FIELDS,
+    buffer: ['bitsPerSample', 'channels', 'data', 'format', 'id', 'sampleRate'],
+    sourceState: stateKeys<OpenALSourceState>({
+        id: true, state: true, bufferId: true, gain: true, pitch: true, looping: true, spatial: true, queue: true, processedBuffers: true,
+        playOffset: true,
+    }),
+    state: stateKeys<OpenALState>({
+        counters: true, currentContext: true, currentDevice: true, alcError: true, buffers: true, sources: true, strings: true,
+        listener: true, global: true,
+    }),
+};
+
 // ── OpenAL Module (wrap_oal.dll) ─────────────────────────────────────────────
 
 export class OpenAL implements IModule {
@@ -305,7 +357,85 @@ export class OpenAL implements IModule {
     /** Scratch for every *fv marshal — six floats covers AL_ORIENTATION, the widest. */
     private readonly fv = new Float32Array(6);
 
+    captureSavestate(): OpenALState {
+        for (const src of this.sources.values()) syncSourceState(src);
+        return {
+            counters: [this.nextDeviceId, this.nextContextId, this.nextSourceId, this.nextBufferId],
+            currentContext: this.currentContext,
+            currentDevice: this.currentDevice,
+            alcError: this.alcError,
+            buffers: [...this.buffers.values()].map(b => ({ ...b })),
+            sources: [...this.sources.values()].map(src => {
+                const playOffset = this.playOffsetOf(src);
+                return {
+                    id: src.id, state: src.state, bufferId: src.bufferId, gain: src.gain, pitch: src.pitch, looping: src.looping,
+                    spatial: { ...src.spatial }, queue: src.queue.map(e => e.bufId), processedBuffers: [...src.processedBuffers],
+                    playOffset,
+                };
+            }),
+            strings: [...this.stringPtrs],
+            listener: { ...this.listener },
+            global: { ...this.global },
+        };
+    }
+
+    private playOffsetOf(src: ALSource): number {
+        if (src.state !== AL_PLAYING && src.state !== AL_PAUSED) return 0;
+        if (src.sab) {
+            return getCtrl(src.sab, CTRL_STATE) === STATE_STOPPED ? 0 : getCtrl(src.sab, CTRL_PLAY_CURSOR);
+        }
+        if (!src.stream) return 0;
+        const st = src.stream;
+        const played = this.streamPlayed(st);
+        this.retirePlayed(src, played);
+        const head = src.queue.find(e => e.bytes > 0);
+        if (!head) return 0;
+        const start = head.end >= 0 ? head.end - head.bytes : st.written - head.appended;
+        const into = Math.min(Math.max(0, played - start), head.bytes);
+        return into - into % st.frameBytes;
+    }
+
+    restoreSavestate(s: OpenALState): void {
+        for (const src of this.sources.values()) {
+            this.unregisterAudio(src);
+            this.releaseStream(src);
+        }
+        [this.nextDeviceId, this.nextContextId, this.nextSourceId, this.nextBufferId] = s.counters;
+        this.currentContext = s.currentContext;
+        this.currentDevice = s.currentDevice;
+        this.alcError = s.alcError;
+        this.buffers = new Map(s.buffers.map(b => [b.id, { ...b }]));
+        this.stringPtrs = new Map(s.strings);
+        this.listener = { ...s.listener };
+        this.global = { ...s.global };
+        this.listenerSab = null;
+        this.sources = new Map(s.sources.map(saved => [saved.id, {
+            id: saved.id, state: saved.state, bufferId: saved.bufferId, gain: saved.gain, pitch: saved.pitch, looping: saved.looping,
+            spatial: { ...saved.spatial },
+            queue: saved.queue.map(bufId => ({ bufId, bytes: this.buffers.get(bufId)?.data.byteLength ?? 0, appended: 0, end: -1 })),
+            processedBuffers: [...saved.processedBuffers], stream: null, audioId: 0, sab: null, streamAudioId: 0,
+        } satisfies ALSource]));
+        if (this.currentContext) this.publishListener();
+        for (const saved of s.sources) {
+            if (saved.state !== AL_PLAYING && saved.state !== AL_PAUSED) continue;
+            const src = this.sources.get(saved.id)!;
+            const head = src.queue.find(e => e.bytes > 0);
+            if (head) head.appended = saved.playOffset;
+            this.playSource(src.id, head ? 0 : saved.playOffset);
+            if (saved.state === AL_PAUSED) this.pauseSource(src.id);
+        }
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'openal', version: 1, order: 80, covers: ['wrap_oal', 'openal32'], schema: OPENAL_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as OpenALState),
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         // ── ALC (context management) ─────────────────────────────────────
@@ -1003,7 +1133,7 @@ export class OpenAL implements IModule {
 
     // ── Playback engine ──────────────────────────────────────────────────
 
-    private playSource(sourceId: number): void {
+    private playSource(sourceId: number, startByte = 0): void {
         const src = this.sources.get(sourceId);
         if (!src) return;
 
@@ -1060,6 +1190,11 @@ export class OpenAL implements IModule {
         // Register with AudioWorklet
         const audioId = audioIdCounter++;
         (self as any).postMessage({ type: "audio_register", payload: { id: audioId, sab } });
+
+        if (startByte > 0) {
+            setCtrl(sab, CTRL_PLAY_CURSOR, startByte);
+            setCtrl(sab, CTRL_RESERVED, 1);
+        }
 
         // Start playing
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
@@ -1208,6 +1343,16 @@ export class OpenAL implements IModule {
         };
     }
 
+    private retirePlayed(src: ALSource, played: number): void {
+        while (src.queue.length > 0 && src.queue[0]!.end >= 0 && src.queue[0]!.end <= played) {
+            src.processedBuffers.push(src.queue.shift()!.bufId);
+        }
+        if (src.state === AL_PLAYING && src.stream && src.queue.length === 0 && played >= src.stream.written) {
+            this.releaseStream(src);
+            src.state = AL_STOPPED;
+        }
+    }
+
     /**
      * Advance a streaming source: top the ring up from the queue, retire what the
      * worklet has played, and stop the source when the queue runs out.
@@ -1264,16 +1409,7 @@ export class OpenAL implements IModule {
         }
 
         // Retire everything the worklet has played through.
-        const played = this.streamPlayed(st);
-        while (src.queue.length > 0 && src.queue[0]!.end >= 0 && src.queue[0]!.end <= played) {
-            src.processedBuffers.push(src.queue.shift()!.bufId);
-        }
-
-        // Underrun with an empty queue is the end of the stream, exactly as in real AL.
-        if (src.queue.length === 0 && played >= st.written) {
-            this.releaseStream(src);
-            src.state = AL_STOPPED;
-        }
+        this.retirePlayed(src, this.streamPlayed(st));
     }
 
     reset(): void {
@@ -1371,11 +1507,21 @@ export class OpenAL implements IModule {
 
 export class ALUT implements IModule {
     name = "alut";
+
     exports: Record<string, ThunkImplementation> = {};
     private process!: Process;
     private errorStringPtr = 0;
 
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'alut', version: 1, order: 80, covers: ['alut'], schema: { state: ['errorStringPtr'] } as unknown as SaveValue,
+            capture: () => ({ errorStringPtr: this.errorStringPtr }),
+            restore: (saved) => { this.errorStringPtr = (saved as { errorStringPtr: number }).errorStringPtr; },
+        });
+    }
+
     initialize(process: Process): void {
+        if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
 
         this.exports["alutInit"] = () => {

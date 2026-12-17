@@ -22,6 +22,8 @@ import { indexBufferMeta, surfaceMeta, textureMeta, vertexBufferMeta } from "../
 import { getDeviceSwapChain, resetSwapChainRegistry } from "../../../src/worker/modules/d3d9/swapchain";
 import { runRigsSplit, FakeGpu, bytes, capture, freshWorker, makeRig, restoreInto, snapshotRam, writePresentParams, type Rig } from "./d3d9-savestate-rig";
 import { buildExtras, buildScene, ok, type Scene } from "./d3d9-savestate-scene";
+import { savestateParticipants } from "../../../src/worker/savestate/participant";
+import type { SaveValue } from "../../../src/worker/savestate/value-codec";
 
 export function defineD3D9MainSuite(split = false): void {
     beforeAll(() => runRigsSplit(split));
@@ -196,6 +198,54 @@ export function defineD3D9MainSuite(split = false): void {
             r.device = devices.get(r.devicePtr)!;
             const after = await answers(r, scene);
             expect(after).toEqual(before);
+        });
+    });
+
+    describe("a texture locked at capture time survives save and restore", () => {
+        test("the previous schema restores unlocked textures and accepts new locks", async () => {
+            const { r, scene } = await sceneRig();
+            const first = await capture(r);
+            const { textureLockPromises, ...legacy } = first.saved as Record<string, SaveValue>;
+            expect(textureLockPromises).toEqual([]);
+            expect(savestateParticipants.migrationFor("d3d9", { version: 2, schemaHash: "251e64ca71ddcf7e" })).toBeDefined();
+            expect(savestateParticipants.migrationFor("d3d9", { version: 2, schemaHash: "unknown" })).toBeUndefined();
+            const migrated = savestateParticipants.migrationFor("d3d9", { version: 2, schemaHash: "251e64ca71ddcf7e" })!.migrate(legacy);
+            expect(migrated).toEqual(first.saved);
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, migrated, first.graph);
+            await ok(r, "IDirect3DTexture9_LockRect", scene.tex, 0, ANS, 0, 0);
+            await ok(r, "IDirect3DTexture9_UnlockRect", scene.tex, 0);
+        });
+
+        test("writes on both sides of a save reach the texture on UnlockRect", async () => {
+            const { r, scene } = await sceneRig();
+            await ok(r, "IDirect3DTexture9_LockRect", scene.tex, 0, ANS, 0, 0);
+            const address = r.u32(ANS + 4);
+            r.mem[address] = 0x47;
+            const first = await capture(r);
+            freshWorker(r, snapshotRam(r));
+            await restoreInto(r, first.saved, first.graph);
+            r.mem[address + 1] = 0x59;
+            await ok(r, "IDirect3DTexture9_UnlockRect", scene.tex, 0);
+            const textures = (r.device as unknown as { textures: TextureStore }).textures;
+            const index = textures.getIndex(scene.tex);
+            expect(textures.isLocked(index)).toBe(false);
+            expect(Array.from(textures.getData(index)!.subarray(0, 2))).toEqual([0x47, 0x59]);
+        });
+
+        test("capturing while level 0 is locked does not refuse, and the texture is locked again after a load", async () => {
+            const { r, scene } = await sceneRig();
+            await ok(r, "IDirect3DTexture9_LockRect", scene.tex, 0, ANS, 0, 0x10);
+            const store0 = (r.device as unknown as Record<string, any>).textures;
+            expect(store0.isLocked(store0.getIndex(scene.tex))).toBe(true);
+            const first = await capture(r);
+            const ram = snapshotRam(r);
+            freshWorker(r, ram);
+            await restoreInto(r, first.saved, first.graph);
+            r.device = devices.get(r.devicePtr)!;
+            const store1 = (r.device as unknown as Record<string, any>).textures;
+            expect(store1.isLocked(store1.getIndex(scene.tex))).toBe(true);
+            await ok(r, "IDirect3DTexture9_UnlockRect", scene.tex, 0);
         });
     });
 

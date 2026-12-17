@@ -47,7 +47,7 @@ export function defineD3D9FailureSuite(split = false): void {
         test("locks the guest holds, at the module and at the device", async () => {
             const { r, scene } = await sceneRig();
             await ok(r, "IDirect3DVertexBuffer9_Lock", scene.vb, 0, 0, 0x6000, 0);
-            expect(await refusal(r)).toBe("d3d9: a texture or buffer lock is still open");
+            expect(await refusal(r)).toBe("d3d9: a cube or buffer lock is still open");
             await ok(r, "IDirect3DVertexBuffer9_Unlock", scene.vb);
 
             expect(r.device.lockVertexBuffer(scene.vb, 0, 16)).toBeGreaterThan(0);
@@ -59,7 +59,7 @@ export function defineD3D9FailureSuite(split = false): void {
             r.device.unlockIndexBuffer(scene.ib, r.mem);
 
             expect(r.device.lockTexture(scene.tex, 0)).not.toBeNull();
-            expect(await refusal(r)).toBe(`d3d9: texture ${hex(scene.tex)} level 0 is locked`);
+            await capture(r);
             r.device.unlockTexture(scene.tex, 0, r.mem);
 
             expect(r.device.lockTexture(scene.tex, 2)).not.toBeNull();

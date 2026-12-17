@@ -501,6 +501,9 @@ export function parseWav(data: Uint8Array): { data: Uint8Array; channels: number
  * Convert audio data to Float32Array
  */
 export function convertToFloat(data: Uint8Array, channels: number, bitsPerSample: number, formatTag: number, blockAlign: number): Float32Array {
+    if (formatTag === 2) {
+        return Float32Array.from(decodeMsAdpcmToS16(data, channels, Math.min(blockAlign, data.length)), value => value / 32768);
+    }
     // Format tag 17 = IMA ADPCM - decode to PCM first
     if (formatTag === 17) {
         return decodeImaAdpcm(data, channels, blockAlign);
