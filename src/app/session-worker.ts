@@ -33,7 +33,7 @@ export class SessionWorker extends EventTarget implements Worker {
             else if (data?.type === 'audio_unregister') this.rootPresentation.delete(`audio:${data.payload.id}`);
             else if (['audio_listener_sab', 'audio_stats_sab', 'audio_master_stats_sab',
                 'window_title', 'cursor_visibility', 'cursor_image',
-                'app_resize', 'present_rect'].includes(data?.type)) {
+                'app_resize', 'present_rect', 'cpu_backend_ready'].includes(data?.type)) {
                 this.rootPresentation.set(data.type, data);
             }
         }
@@ -110,18 +110,25 @@ export class SessionWorker extends EventTarget implements Worker {
     }
 
     postMessage(message: any, options: Transferable[] | StructuredSerializeOptions = []): void {
+        if (message?.type === 'skip_pe_aot') {
+            if (this.launchId) this.root.postMessage({ type: 'skip_pe_aot', launchId: this.launchId });
+            return;
+        }
         if (message?.type === 'load_bundle' || message?.type === 'load_pe') {
             for (const port of this.ports) port.close();
             this.ports.clear();
             this.requests.clear();
             this.foreground = null;
             this.rootExited = false;
+            // A game switch can reuse the same CPU without a new backend-ready message.
+            const backend = this.rootPresentation.get("cpu_backend_ready");
             this.rootPresentation.clear();
+            if (backend) this.rootPresentation.set("cpu_backend_ready", backend);
             message = { ...message, launchId: ++this.launchId };
             const reset = new MessageEvent('message', { data: { type: 'child_session_reset', freshLaunch: true } });
             this.dispatchEvent(reset);
         }
-        if (['set_session', 'set_quality', 'set_network', 'set_network_consent', 'set_debug_flag', 'logging_global_enable'].includes(message?.type)) {
+        if (['set_session', 'set_quality', 'set_network', 'set_network_consent', 'set_debug_flag', 'logging_global_enable', 'toggle_stats_overlay'].includes(message?.type)) {
             this.settings.set(`${message.type}:${message.key ?? ''}`, message);
         }
         // `target:'root'` addresses the ROOT worker even while a child holds the
@@ -137,7 +144,7 @@ export class SessionWorker extends EventTarget implements Worker {
         }
         // The original canvas remains the input/layout anchor. Its backing dimensions
         // still follow host resize even while another canvas supplies the visible image.
-        if (this.foreground && (message?.type === 'resize' || message?.type === 'set_network' || message?.type === 'set_network_consent')) this.root.postMessage(message);
+        if (this.foreground && (message?.type === 'toggle_stats_overlay' || message?.type === 'resize' || message?.type === 'set_network' || message?.type === 'set_network_consent')) this.root.postMessage(message);
         (this.foreground ?? this.root).postMessage(message, options as Transferable[]);
     }
 

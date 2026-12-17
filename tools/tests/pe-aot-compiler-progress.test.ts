@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import {
-    PeAotCompiler, PeAotCompileTimeoutError, type PeAotCompileMessage, type PeAotCompileRequest, type PeAotCompileUpdate,
+    PeAotCompiler, PeAotCompileSkippedError, PeAotCompileTimeoutError,
+    type PeAotCompileMessage, type PeAotCompileRequest, type PeAotCompileUpdate,
 } from "../../src/worker/wwt/pe-aot-compiler";
 
 class CompileWorker {
@@ -47,7 +48,7 @@ test("compiler progress reaches the parent without resolving the worker result",
     expect(CompileWorker.current.terminated).toBe(true);
 });
 
-test("a cold compile is bounded at 30 seconds even after progress", async () => {
+test("a cold compile is bounded at two minutes even after progress", async () => {
     let expire: (() => void) | undefined;
     let delay: number | undefined;
     const timer = spyOn(globalThis, "setTimeout").mockImplementation((callback, ms) => {
@@ -58,13 +59,47 @@ test("a cold compile is bounded at 30 seconds even after progress", async () => 
     try {
         const pending = new PeAotCompiler().compile(request);
         CompileWorker.current.emit({ type: "compiling", startedAt: 1234, work: { stage: "lift", completed: 128 } });
-        expect(delay).toBe(30_000);
+        expect(delay).toBe(120_000);
         expect(CompileWorker.current.terminated).toBe(false);
         expire!();
         await expect(pending).rejects.toBeInstanceOf(PeAotCompileTimeoutError);
-        await expect(pending).rejects.toMatchObject({ budgetMs: 30_000 });
+        await expect(pending).rejects.toMatchObject({ budgetMs: 120_000 });
         expect(CompileWorker.current.terminated).toBe(true);
     } finally {
         timer.mockRestore();
     }
+});
+
+test("Start now ends foreground waits for this launch and lets the active compilation publish", async () => {
+    const compiler = new PeAotCompiler();
+    const skip = new AbortController();
+    const background: Promise<void>[] = [];
+    const published: Uint8Array<ArrayBuffer>[] = [];
+    const pending = compiler.compile(request, undefined, {
+        key: "first",
+        skipSignal: skip.signal,
+        publish: async wasm => { published.push(wasm); },
+        trackBackground: task => background.push(task),
+    });
+    const first = CompileWorker.current;
+
+    skip.abort();
+    await expect(pending).rejects.toBeInstanceOf(PeAotCompileSkippedError);
+    expect(first.terminated).toBe(false);
+    expect(background).toHaveLength(1);
+    await expect(compiler.compile(request, undefined, { key: "second", skipSignal: skip.signal }))
+        .rejects.toBeInstanceOf(PeAotCompileSkippedError);
+    expect(CompileWorker.current).toBe(first);
+
+    const wasm = Uint8Array.of(1, 2, 3);
+    first.emit({ type: "done", wasm });
+    await background[0];
+    expect(first.terminated).toBe(true);
+    expect(published).toEqual([wasm]);
+
+    const next = new AbortController();
+    const nextLaunch = compiler.compile(request, undefined, { key: "first", skipSignal: next.signal });
+    expect(CompileWorker.current).not.toBe(first);
+    CompileWorker.current.emit({ type: "done", wasm });
+    expect(await nextLaunch).toBe(wasm);
 });

@@ -311,8 +311,9 @@ export class AddressSpace {
         return true;
     }
 
-    initializeLayout(totalLinearSize: number): void {
-        const linearSize = Math.min(totalLinearSize, this.getMemorySize());
+    initializeLayout(totalLinearSize: number, tailGuardSize = 0): void {
+        const ramEnd = Math.min(totalLinearSize, this.getMemorySize());
+        const linearSize = ramEnd - tailGuardSize;
         if (linearSize <= 0) {
             Logger.warn(LogCategory.SYSTEM, "AddressSpace: initializeLayout called with zero memory size");
             return;
@@ -424,6 +425,17 @@ export class AddressSpace {
             if (bucket.size > 0) {
                 this.registerRegion(bucket);
             }
+        }
+
+        if (tailGuardSize) {
+            this.registerRegion({
+                base: linearSize,
+                size: tailGuardSize,
+                perms: "noaccess",
+                kind: "RESERVED",
+                owner: "CPU",
+                tag: "cpu-ram-tail",
+            });
         }
     }
 

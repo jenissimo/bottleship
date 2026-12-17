@@ -88,6 +88,8 @@ describe("VirtualQuery fast path == full body", () => {
         const addressSpace = {
             fill: (addr: number, size: number, value: number) => { mem.fill(value, addr, addr + size); },
             getRegion: () => undefined,
+            getLayoutBucket: () => null,
+            findRegionsIntersecting: () => [],
         };
 
         const system = System.getInstance() as any;

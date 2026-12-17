@@ -72,6 +72,8 @@ export type OverlayStats = {
 
 export class StatsOverlay {
     private enabled = false;
+    private host = false;
+    private lastGuestPresent: number | undefined;
     private canvas: OffscreenCanvas | null = null;
     private ctx: OffscreenCanvasRenderingContext2D | null = null;
     private dirty = false;
@@ -94,12 +96,13 @@ export class StatsOverlay {
     private axisLo = 0;
     private axisHi = 0;
 
-    setEnabled(on: boolean): void {
-        if (on === this.enabled) return;
+    setEnabled(on: boolean, host = false): void {
+        if (on === this.enabled && this.host === host) return;
         this.enabled = on;
+        this.host = host;
         // A window must describe one continuous period: never stitch across a disable.
         this.reset();
-        if (on) this.ensureCanvas();
+        if (on && !host) this.ensureCanvas();
         else this.dirty = false;
     }
 
@@ -113,7 +116,14 @@ export class StatsOverlay {
         this.execJit = s.jit;
     }
 
+    /** The page composites the WWT panel, including for renderers in a different worker. */
+    hostSnapshot(health: ExecHealthSnapshot) {
+        if (!this.enabled || !this.host) return;
+        return { type: "wwt_stats" as const, health, capacity: STATS_WINDOW_FRAMES, frames: this.samples(), stats: this.stats() };
+    }
+
     getCanvas(): OffscreenCanvas | null {
+        if (this.host) return null;
         if (this.enabled) this.ensureCanvas();
         return this.canvas;
     }
@@ -127,6 +137,7 @@ export class StatsOverlay {
     }
 
     reset(): void {
+        this.lastGuestPresent = undefined;
         this.frameIdx = 0;
         this.frameCount = 0;
         this.rejected = 0;
@@ -142,10 +153,20 @@ export class StatsOverlay {
         this.dirty = true;
     }
 
-    /** Called once per present with the interval since the previous present, in ms. */
-    updateMetrics(frameMs: number): void {
-        if (!this.enabled) return;
+    /** The shared guest edge also covers GDI and threaded renderers. Only one
+     * source may feed the ring: never double-count the backend-specific call. */
+    noteGuestPresent(atMs?: number): void {
+        if (!this.enabled || !this.host) return;
+        const now = atMs ?? performance.now();
+        if (this.lastGuestPresent !== undefined) this.recordFrame(now - this.lastGuestPresent);
+        this.lastGuestPresent = now;
+    }
 
+    updateMetrics(frameMs: number): void {
+        if (this.enabled && !this.host) this.recordFrame(frameMs);
+    }
+
+    private recordFrame(frameMs: number): void {
         if (!(frameMs > 0) || !Number.isFinite(frameMs)) {
             // 0 would be an infinite fps and a negative/NaN interval is a caller bug; either
             // way it is not a frame, so it is counted and shown, never averaged in.
@@ -157,6 +178,7 @@ export class StatsOverlay {
         this.frameIdx = (this.frameIdx + 1) % STATS_WINDOW_FRAMES;
         if (this.frameCount < STATS_WINDOW_FRAMES) this.frameCount++;
 
+        if (this.host) return;
         const now = performance.now();
         if (now - this.lastRedrawTime >= REDRAW_MIN_INTERVAL_MS) {
             this.lastRedrawTime = now;

@@ -39,6 +39,27 @@ function rig() {
     return { root, rootMessages, childMessages, output, endpoint, channel, fromRoot, promote };
 }
 
+test('performance settings follow the foreground and restore the parent CPU mode', async () => {
+    const r = rig();
+    try {
+        const backend = { type: 'cpu_backend_ready', backend: 'wwt', wwtMode: 'fast' };
+        const toggle = { type: 'toggle_stats_overlay', enabled: true, host: true };
+        r.fromRoot(backend);
+        r.endpoint.postMessage(toggle);
+        r.promote();
+        await until(() => r.childMessages.some(m => m.type === toggle.type));
+        expect(r.childMessages).toContainEqual(toggle);
+        const disable = { ...toggle, enabled: false };
+        r.endpoint.postMessage(disable);
+        await until(() => r.childMessages.some(m => m.enabled === false));
+        expect(r.rootMessages).toContainEqual(disable);
+        const before = r.output.length;
+        r.channel.port2.postMessage({ type: 'process_exit', exitCode: 0 });
+        await until(() => r.output.some(m => m.type === 'child_session_reset'));
+        expect(r.output.slice(before)).toContainEqual(backend);
+    } finally { r.endpoint.terminate(); r.channel.port2.close(); }
+});
+
 test('returning to a live parent restores current shared audio buffers and its title', async () => {
     const r = rig();
     try {
