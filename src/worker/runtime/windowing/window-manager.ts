@@ -1012,7 +1012,7 @@ export class WindowManager {
         this.messageQueue.restorePendingMouseMove(msg);
     }
 
-    setHitTest(msg: { hwnd: number; ptX?: number; ptY?: number; time: number }, hit: number): void {
+    setHitTest(msg: Message, hit: number): void {
         this.messageQueue.setHitTest(msg, hit);
     }
 

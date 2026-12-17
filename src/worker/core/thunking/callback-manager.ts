@@ -12,6 +12,7 @@
 //
 // The return stub handles the stack cleanup that the original WinAPI thunk would have done.
 
+import { cpuViews } from '../cpu/cpu-views';
 import { ThunkGenerator } from './thunk-generator';
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
@@ -981,9 +982,10 @@ export class CallbackManager {
             }
             new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(esp, returnAddr, true);
             this.restoreCalleeSavedAcrossCallback(frameIndex, deferred.frameId, deferred.source ?? '');
-            cpu.reg32[4] = esp;
+            const views = cpuViews(cpu);
+            views.reg32[4] = esp;
             if (cpu.is_jumping !== undefined) cpu.is_jumping = true;
-            cpu.instruction_pointer[0] = deferred.reissueStubAddress >>> 0;
+            views.instructionPointer[0] = deferred.reissueStubAddress >>> 0;
             this.deferredCompletions.delete(tid);
             this.releaseFrame(frameIndex);
             return true;
@@ -1833,9 +1835,10 @@ export class CallbackManager {
         if (esp + 4 > mem.length) return false;
         new DataView(mem.buffer, mem.byteOffset, mem.byteLength).setUint32(esp, returnAddr, true);
         this.restoreCalleeSavedAcrossCallback(frameIndex, target, source);
-        cpu.reg32[4] = esp;
+        const views = cpuViews(cpu);
+        views.reg32[4] = esp;
         if (cpu.is_jumping !== undefined) cpu.is_jumping = true;
-        cpu.instruction_pointer[0] = stubAddress >>> 0;
+        views.instructionPointer[0] = stubAddress >>> 0;
         this.releaseFrame(frameIndex);
         return true;
     }

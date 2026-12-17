@@ -1,3 +1,4 @@
+import { TimeService } from "../../src/worker/runtime/time";
 import { expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { createMessageExports } from "../../src/worker/modules/user32/message";
@@ -30,7 +31,6 @@ function setup() {
     const saved = { process: system.process, poll: system.inputManager.poll };
     const queue = (system.windowManager as any).messageQueue;
     queue.clear();
-    queue.hitResults?.clear();
     windows.set(hwnd, { wndProc, isSystemControl: false } as any);
     system.process = {
         dispatcher: {
@@ -49,7 +49,6 @@ function setup() {
         await exports.GetMessageW({ esp } as any, mem, [out, 0, min, max]) as any;
     const restore = () => {
         queue.clear();
-        queue.hitResults?.clear();
         windows.delete(hwnd);
         system.process = saved.process;
         system.inputManager.poll = saved.poll;
@@ -167,4 +166,52 @@ test("WH_KEYBOARD hook chain runs in the hit-test continuation path", async () =
         uninstallHook(hook);
         t.restore();
     }
+});
+
+test("posted and hardware moves at the same time and point keep separate identities", async () => {
+    const clock = TimeService.getInstance();
+    const tick = clock.guestTickMs;
+    clock.guestTickMs = () => 77;
+    const t = setup();
+    try {
+        expect((await t.peek(WM_MOUSEMOVE, WM_MOUSEMOVE, 0)).suspendedForCallback).toBe(true);
+        t.system.windowManager.postMessage(hwnd, WM_MOUSEMOVE, 42, 0, -17, 28);
+        expect(t.pending[0].finish(2)).toBe(1);
+        expect(t.view.getUint32(out + 4, true)).toBe(WM_MOUSEMOVE);
+        expect(t.view.getUint32(out + 8, true)).toBe(42);
+        expect(await t.peek(WM_MOUSEMOVE, WM_MOUSEMOVE, 1)).toBe(1);
+        expect(await t.peek(WM_NCMOUSEMOVE, WM_NCMOUSEMOVE, 0)).toBe(1);
+        t.system.windowManager.postMessage(hwnd, WM_KEYDOWN, 0, 0, 0, 0, 0, undefined, 0, true, 0, true);
+        expect(await t.peek(WM_NCMOUSEMOVE, WM_NCMOUSEMOVE, 1)).toBe(1);
+        expect(await t.peek(WM_NCMOUSEMOVE, WM_NCMOUSEMOVE, 1)).toBe(0);
+        expect(t.pending).toHaveLength(1);
+    } finally {
+        clock.guestTickMs = tick;
+        t.restore();
+    }
+});
+
+test("a replacement hardware move at identical coordinates needs its own hit", async () => {
+    const t = setup();
+    try {
+        expect((await t.peek(WM_MOUSEMOVE, WM_MOUSEMOVE, 0)).suspendedForCallback).toBe(true);
+        t.system.windowManager.postMessage(hwnd, WM_MOUSEMOVE, 37, 0, -17, 28, 0, undefined, 0, true, 0, true);
+        expect(t.pending[0].finish(2)).toBeNull();
+        expect(t.pending[1].finish(1)).toBe(1);
+        expect(t.view.getUint32(out + 8, true)).toBe(37);
+    } finally { t.restore(); }
+});
+
+test("a hardware move arriving after a posted move does not replace it", async () => {
+    const t = setup();
+    try {
+        (t.system.windowManager as any).messageQueue.clear();
+        t.system.windowManager.postMessage(hwnd, WM_MOUSEMOVE, 17, 0, -17, 28);
+        t.system.windowManager.postMessage(hwnd, WM_MOUSEMOVE, 18, 0, -17, 28, 0, undefined, 0, true, 0, true);
+        expect(await t.peek(WM_MOUSEMOVE, WM_MOUSEMOVE, 1)).toBe(1);
+        expect(t.view.getUint32(out + 8, true)).toBe(17);
+        expect((await t.peek(WM_MOUSEMOVE, WM_MOUSEMOVE, 1)).suspendedForCallback).toBe(true);
+        expect(t.pending[0].finish(1)).toBe(1);
+        expect(t.view.getUint32(out + 8, true)).toBe(18);
+    } finally { t.restore(); }
 });

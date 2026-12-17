@@ -21,6 +21,7 @@ export interface Message {
     /** dwExtraInfo of the input that produced it; GetMessageExtraInfo reads it back. */
     extraInfo?: number;
     hardwareMouse?: boolean;
+    mouseEntry?: object;
     hitPending?: boolean;
     hitTest?: number;
     /** On a removed WM_MOUSEMOVE: the WM_SETCURSOR the retrieving call must SEND first. */
@@ -61,9 +62,6 @@ function nonClientMouseId(message: number): number {
     return 0;
 }
 
-function hitKey(hwnd: number, ptX: number, ptY: number, time: number): string {
-    return `${hwnd >>> 0}:${ptX | 0}:${ptY | 0}:${time >>> 0}`;
-}
 const WM_PAINT = 0x000F;
 const WM_TIMER = 0x0113;
 let coalesceMouseMoveEnabled = true;
@@ -122,7 +120,7 @@ function copyPending(p: PendingMessage): PendingMessage {
     return coalesceMouseMoveEnabled;
 };
 
-type RingClassifier = (hwnd: number, message: number, time: number, ptX: number, ptY: number) => 0 | 1 | 2;
+type RingClassifier = (hwnd: number, message: number, entry: object | undefined) => 0 | 1 | 2;
 
 class RingBuffer {
     private capacity: number;
@@ -140,6 +138,7 @@ class RingBuffer {
     private targetThreadIds: Uint32Array;
     private keyStatePresent: Uint8Array;
     private keyStatesPacked: Uint8Array;
+    private mouseEntries: (object | undefined)[] = [];
     private extraInfos: Uint32Array;
 
     constructor(capacity: number) {
@@ -196,7 +195,8 @@ class RingBuffer {
         ptY = 0,
         targetThreadId = 0,
         keyStatePacked?: Uint8Array,
-        extraInfo = 0
+        extraInfo = 0,
+        mouseEntry?: object
     ): void {
         if (this.count === this.capacity) {
             this.head = (this.head + 1) & this.mask;
@@ -212,6 +212,7 @@ class RingBuffer {
         this.ptYs[idx] = ptY | 0;
         this.targetThreadIds[idx] = targetThreadId >>> 0;
         this.setKeyStateSnapshot(idx, keyStatePacked);
+        this.mouseEntries[idx] = mouseEntry ?? (nonClientMouseId(message) ? {} : undefined);
         this.extraInfos[idx] = extraInfo >>> 0;
         this.tail = (this.tail + 1) & this.mask;
         this.count++;
@@ -270,6 +271,7 @@ class RingBuffer {
                         lParam: this.lParams[idx],
                         time: this.times[idx],
                         ptX: this.ptXs[idx],
+                        mouseEntry: this.mouseEntries[idx],
                         ptY: this.ptYs[idx],
                         targetThreadId: target,
                         keyStatePacked: this.getKeyStateSnapshot(idx),
@@ -287,6 +289,7 @@ class RingBuffer {
                         this.ptXs[dst] = this.ptXs[src];
                         this.ptYs[dst] = this.ptYs[src];
                         this.targetThreadIds[dst] = this.targetThreadIds[src];
+                        this.mouseEntries[dst] = this.mouseEntries[src];
                         this.extraInfos[dst] = this.extraInfos[src];
                         this.keyStatePresent[dst] = this.keyStatePresent[src];
                         if (this.keyStatePresent[src]) {
@@ -317,6 +320,7 @@ class RingBuffer {
             lParam: this.lParams[idx],
             time: this.times[idx],
             ptX: this.ptXs[idx],
+            mouseEntry: this.mouseEntries[idx],
             ptY: this.ptYs[idx],
             targetThreadId: this.targetThreadIds[idx],
             keyStatePacked: this.getKeyStateSnapshot(idx),
@@ -337,6 +341,7 @@ class RingBuffer {
                     lParam: this.lParams[idx],
                     time: this.times[idx],
                     ptX: this.ptXs[idx],
+                    mouseEntry: this.mouseEntries[idx],
                     ptY: this.ptYs[idx],
                 };
             }
@@ -350,6 +355,7 @@ class RingBuffer {
             lParam: this.lParams[idx],
             time: this.times[idx],
             ptX: this.ptXs[idx],
+            mouseEntry: this.mouseEntries[idx],
             ptY: this.ptYs[idx],
         };
     }
@@ -366,12 +372,12 @@ class RingBuffer {
         for (let i = 0; i < this.count; i++) {
             const idx = (this.head + i) & this.mask;
             const msg = this.messages[idx];
-            const verdict = classify ? classify(this.hwnds[idx], msg, this.times[idx], this.ptXs[idx], this.ptYs[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
+            const verdict = classify ? classify(this.hwnds[idx], msg, this.mouseEntries[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
             if (verdict !== 0 && this.matchesTargetThread(idx, callerThreadId)) {
                 if (verdict === 2) {
                     return {
                         hwnd: this.hwnds[idx], message: msg, wParam: this.wParams[idx], lParam: this.lParams[idx],
-                        time: this.times[idx], ptX: this.ptXs[idx], ptY: this.ptYs[idx],
+                        time: this.times[idx], ptX: this.ptXs[idx], ptY: this.ptYs[idx], mouseEntry: this.mouseEntries[idx],
                         targetThreadId: this.targetThreadIds[idx], keyStatePacked: this.getKeyStateSnapshot(idx),
                         extraInfo: this.extraInfos[idx], hitPending: true,
                     };
@@ -383,6 +389,7 @@ class RingBuffer {
                     lParam: this.lParams[idx],
                     time: this.times[idx],
                     ptX: this.ptXs[idx],
+                    mouseEntry: this.mouseEntries[idx],
                     ptY: this.ptYs[idx],
                     targetThreadId: this.targetThreadIds[idx],
                     keyStatePacked: this.getKeyStateSnapshot(idx),
@@ -400,6 +407,7 @@ class RingBuffer {
                     this.ptXs[dst] = this.ptXs[src];
                     this.ptYs[dst] = this.ptYs[src];
                     this.targetThreadIds[dst] = this.targetThreadIds[src];
+                    this.mouseEntries[dst] = this.mouseEntries[src];
                     this.extraInfos[dst] = this.extraInfos[src];
                     this.keyStatePresent[dst] = this.keyStatePresent[src];
                     if (this.keyStatePresent[src]) {
@@ -429,7 +437,7 @@ class RingBuffer {
         for (let i = 0; i < this.count; i++) {
             const idx = (this.head + i) & this.mask;
             const msg = this.messages[idx];
-            const verdict = classify ? classify(this.hwnds[idx], msg, this.times[idx], this.ptXs[idx], this.ptYs[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
+            const verdict = classify ? classify(this.hwnds[idx], msg, this.mouseEntries[idx]) : (msg >= msgMin && msg <= msgMax ? 1 : 0);
             if (verdict !== 0 && this.matchesTargetThread(idx, callerThreadId)) {
                 return {
                     ...(verdict === 2 ? { hitPending: true } : {}),
@@ -439,6 +447,7 @@ class RingBuffer {
                     lParam: this.lParams[idx],
                     time: this.times[idx],
                     ptX: this.ptXs[idx],
+                    mouseEntry: this.mouseEntries[idx],
                     ptY: this.ptYs[idx],
                 };
             }
@@ -456,7 +465,7 @@ class RingBuffer {
             const idx = (this.head + i) & this.mask;
             const msg = this.messages[idx];
             const matchesFilter = (msgMin === 0 && msgMax === 0) ||
-                (classify ? classify(this.hwnds[idx], msg, this.times[idx], this.ptXs[idx], this.ptYs[idx]) !== 0 : (msg >= msgMin && msg <= msgMax));
+                (classify ? classify(this.hwnds[idx], msg, this.mouseEntries[idx]) !== 0 : (msg >= msgMin && msg <= msgMax));
             if (matchesFilter && this.matchesTargetThread(idx, callerThreadId)) return true;
         }
         return false;
@@ -476,7 +485,7 @@ function nextPowerOfTwo(value: number): number {
 }
 
 export class MessageQueue {
-    private hitResults = new Map<string, number>();
+    private hitResults = new WeakMap<object, number>();
 
     // USER retrieves posted messages before hardware input (GetMessage docs: sent,
     // posted, input, WM_PAINT, WM_TIMER). TranslateMessage POSTS its WM_CHAR, so a
@@ -612,27 +621,26 @@ export class MessageQueue {
 
     /** Track coordinates/time from the last dequeued message. */
 
-    setHitTest(msg: { hwnd: number; ptX?: number; ptY?: number; time: number }, hit: number): void {
-        if (this.hitResults.size >= 256) this.hitResults.clear();
-        this.hitResults.set(hitKey(msg.hwnd, msg.ptX ?? 0, msg.ptY ?? 0, msg.time), hit | 0);
+    setHitTest(msg: Message, hit: number): void {
+        if (msg.hardwareMouse && msg.mouseEntry) this.hitResults.set(msg.mouseEntry, hit | 0);
     }
 
     private classifyMouse(msgMin: number, msgMax: number, hardware: boolean) {
-        return (hwnd: number, message: number, time: number, ptX: number, ptY: number): 0 | 1 | 2 => {
+        return (hwnd: number, message: number, entry: object | undefined): 0 | 1 | 2 => {
             const inRange = (id: number) => id >= msgMin && id <= msgMax;
             const nonClient = hardware && hwnd ? nonClientMouseId(message) : 0;
             if (!nonClient) return inRange(message) ? 1 : 0;
-            const hit = this.hitResults.get(hitKey(hwnd, ptX, ptY, time));
+            const hit = entry && this.hitResults.get(entry);
             if (hit === undefined) return inRange(message) || inRange(nonClient) ? 2 : 0;
             return inRange(hit === HT_CLIENT || hit === HT_TRANSPARENT ? message : nonClient) ? 1 : 0;
         };
     }
 
     private applyHit(msg: Message, consume: boolean): Message {
-        if (!msg.hwnd) return msg;
+        if (!msg.hwnd || !msg.hardwareMouse || !msg.mouseEntry) return msg;
         const nonClient = nonClientMouseId(msg.message);
         if (!nonClient) return msg;
-        const key = hitKey(msg.hwnd, msg.ptX ?? 0, msg.ptY ?? 0, msg.time);
+        const key = msg.mouseEntry;
         const hit = this.hitResults.get(key);
         if (hit === undefined) return msg;
         if (consume) this.hitResults.delete(key);
@@ -725,12 +733,17 @@ export class MessageQueue {
                 extraInfo,
             });
             return false;
-        } else if (msg === WM_MOUSEMOVE && coalesceMouseMoveEnabled) {
+        } else if (msg === WM_MOUSEMOVE && coalesceMouseMoveEnabled && (hardware || !this.lastMouseMove.get(hwnd)?.hardwareMouse)) {
             // Coalesce mouse moves - replace previous.
             // Do NOT wake waiters here: coalesced mouse moves are low-priority
             // and will be delivered when the next discrete event flushes them,
             // or when the waiter's 16ms timeout fires.  Waking on every coalesce
             // caused ~125fps spin in games using GetMessage/WaitMessage loops.
+            const prior = this.lastMouseMove.get(hwnd);
+            if (hardware && prior && !prior.hardwareMouse) {
+                this.postedQueue.enqueue(hwnd, msg, prior.wParam, prior.lParam, prior.time, prior.ptX, prior.ptY,
+                    prior.targetThreadId, prior.keyStatePacked, prior.extraInfo);
+            }
             this.noteMoveQueued(hwnd);
             this.lastMouseMove.set(hwnd, {
                 wParam,
@@ -809,7 +822,7 @@ export class MessageQueue {
                     pendingMouse.ptY,
                     pendingMouse.targetThreadId,
                     pendingMouse.keyStatePacked,
-                    pendingMouse.extraInfo ?? 0
+                    pendingMouse.extraInfo ?? 0, pendingMouse
                 );
                 this.lastMouseMove.delete(hwnd);
             }
@@ -915,14 +928,14 @@ export class MessageQueue {
                     && pending.targetThreadId !== callerThreadId) {
                     continue; // belongs to another thread
                 }
-                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, !!(pending.hardwareMouse ?? this.moveSetCursor.has(hwnd)))(hwnd, WM_MOUSEMOVE, pending.time, pending.ptX, pending.ptY);
+                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, !!(pending.hardwareMouse ?? this.moveSetCursor.has(hwnd)))(hwnd, WM_MOUSEMOVE, pending);
                 if (verdict === 0) continue;
                 if (verdict === 2) {
                     return {
                         hwnd, message: WM_MOUSEMOVE, wParam: pending.wParam, lParam: pending.lParam,
                         time: pending.time, ptX: pending.ptX, ptY: pending.ptY,
                         keyStatePacked: pending.keyStatePacked, extraInfo: pending.extraInfo,
-                        hardwareMouse: true, hitPending: true,
+                        hardwareMouse: true, mouseEntry: pending, hitPending: true,
                     };
                 }
                 this.lastMouseMove.delete(hwnd);
@@ -938,6 +951,7 @@ export class MessageQueue {
                     ptY: pending.ptY,
                     keyStatePacked: pending.keyStatePacked,
                     extraInfo: pending.extraInfo,
+                    mouseEntry: pending,
                     hardwareMouse: pending.hardwareMouse ?? !!setCursor,
                     ...(setCursor ? { sentSetCursor: { wParam: setCursor.wParam, lParam: setCursor.lParam } } : {}),
                 };
@@ -1020,7 +1034,7 @@ export class MessageQueue {
                     continue;
                 }
                 const hardware = !!(pending.hardwareMouse ?? this.moveSetCursor.has(hwnd));
-                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, hardware)(hwnd, WM_MOUSEMOVE, pending.time, pending.ptX, pending.ptY);
+                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, hardware)(hwnd, WM_MOUSEMOVE, pending);
                 if (verdict === 0) continue;
                 return this.applyHit({
                     hwnd,
@@ -1032,6 +1046,7 @@ export class MessageQueue {
                     ptY: pending.ptY,
                     keyStatePacked: pending.keyStatePacked,
                     extraInfo: pending.extraInfo,
+                    mouseEntry: pending,
                     hardwareMouse: pending.hardwareMouse ?? this.moveSetCursor.has(hwnd),
                     ...(verdict === 2 ? { hitPending: true } : {}),
                 }, false);
@@ -1085,7 +1100,7 @@ export class MessageQueue {
         if (this.inputQueue.hasFiltered(msgMin, msgMax, callerThreadId, this.classifyMouse(msgMin, msgMax, true))) return true;
         if (this.lastMouseMove.size > 0 && (noFilter || WM_MOUSEMOVE >= msgMin && WM_MOUSEMOVE <= msgMax || this.moveMayMatch(msgMin, msgMax))) {
             for (const [hwnd, pending] of this.lastMouseMove) {
-                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, !!(pending.hardwareMouse ?? this.moveSetCursor.has(hwnd)))(hwnd, WM_MOUSEMOVE, pending.time, pending.ptX, pending.ptY);
+                const verdict = noFilter ? 1 : this.classifyMouse(msgMin, msgMax, !!(pending.hardwareMouse ?? this.moveSetCursor.has(hwnd)))(hwnd, WM_MOUSEMOVE, pending);
                 if (verdict === 0) continue;
                 if (callerThreadId === 0 || pending.targetThreadId === 0 || pending.targetThreadId === callerThreadId) {
                     return true;
@@ -1238,7 +1253,7 @@ export class MessageQueue {
                 }
             }
             for (const m of kept) {
-                queue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0);
+                queue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry);
             }
         }
     }
@@ -1252,7 +1267,7 @@ export class MessageQueue {
             else kept.push(msg);
         }
         for (const m of kept) {
-            this.postedQueue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0);
+            this.postedQueue.enqueue(m.hwnd, m.message, m.wParam, m.lParam, m.time, m.ptX, m.ptY, m.targetThreadId ?? 0, m.keyStatePacked, m.extraInfo ?? 0, m.mouseEntry);
         }
         return removed;
     }
