@@ -863,8 +863,7 @@ export function refreshLiveSampleImage(ctx: MSSContext, sample: MSSSample): numb
     const image = sample.fileData;
     const decoded = sample.decodedData;
     const at = sample.fileDataAddress ?? 0;
-    if (!image || !decoded || !at || sample.fileDataAllocated || sample.fileFormat !== "wav" || sample.formatTag !== 1) return 0;
-    if (image.length >= 4 && image[0] === 0x52 && image[1] === 0x49 && image[2] === 0x46 && image[3] === 0x46) return 0;
+    if (!image || !decoded || !at || sample.fileDataAllocated || sample.fileFormat !== "sample-info" || sample.formatTag !== 1) return 0;
     const width = sample.bitsPerSample >> 3;
     if ((width !== 1 && width !== 2) || sample.blockAlign !== width * Math.max(1, sample.channels)) return 0;
     const entry = ringBuffers.get(sample.id);

@@ -710,7 +710,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         sampleObj.fileData = mem.slice(info.dataPtr, info.dataPtr + info.dataLen);
         sampleObj.fileDataAllocated = false;
         sampleObj.fileDataAddress = info.dataPtr;
-        sampleObj.fileFormat = "wav";
+        sampleObj.fileFormat = "sample-info";
         sampleObj.sampleRate = info.rate > 0 ? info.rate : 22050;
         sampleObj.channels = channels;
         sampleObj.bitsPerSample = bits;

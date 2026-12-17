@@ -65,13 +65,29 @@ describe("AIL_set_sample_info voices read the application's buffer", () => {
         expect(sample.decodedData![10]).toBeCloseTo(-2000 / 32768, 6);
     });
 
-    test("a RIFF file image is not treated as a live PCM buffer", () => {
-        sample.fileData = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]);
-        sample.decodedData = new Float32Array(2);
-        sample.fileFormat = "wav";
-        sample.fileDataAddress = DATA;
-        expect(memory[DATA]).not.toBe(0x52);
+    test("a raw PCM voice can begin with RIFF bytes", () => {
+        memory.set([82, 73, 70, 70], DATA);
+        expect(call("_AIL_set_sample_info@8", [HANDLE, INFO])).toBe(1);
+        call("_AIL_set_sample_loop_count@8", [HANDLE, 0]);
+        call("_AIL_start_sample@4", [HANDLE]);
+        expect(ringFloats()[10]).toBeCloseTo(1000 / 32768, 6);
+        new DataView(memory.buffer).setInt16(DATA + 20, -2000, true);
         updateEmulatorState(ctx);
-        expect(sample.fileData[0]).toBe(0x52);
+        expect(ringFloats()[10]).toBeCloseTo(-2000 / 32768, 6);
+    });
+
+    test("a playing WAV file retains the decoded data when its source changes", () => {
+        const v = new DataView(memory.buffer);
+        memory.copyWithin(DATA + 44, DATA, DATA + FRAMES * 2);
+        [0x46464952, 36 + FRAMES * 2, 0x45564157, 0x20746d66, 16, 0x10001, 22050,
+            44100, 0x100002, 0x61746164, FRAMES * 2].forEach((word, i) => v.setUint32(DATA + i * 4, word, true));
+        expect(call("_AIL_set_sample_file@12", [HANDLE, DATA, 0])).toBe(1);
+        call("_AIL_set_sample_loop_count@8", [HANDLE, 0]);
+        call("_AIL_start_sample@4", [HANDLE]);
+        expect(ringFloats()[10]).toBeCloseTo(1000 / 32768, 6);
+        memory.fill(0, DATA, DATA + 44 + FRAMES * 2);
+        updateEmulatorState(ctx);
+        expect(ringFloats()[10]).toBeCloseTo(1000 / 32768, 6);
+        expect(sample.fileData![0]).toBe(82);
     });
 });
