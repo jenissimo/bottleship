@@ -22,9 +22,9 @@ export function registerFontExtraExports(exports: Record<string, ThunkImplementa
         for (let i = 0; i < count; i++) {
             const offset = (reverse ? count - 1 - i : i) * 2;
             const unit = view.getUint16(src + offset, true);
-            const present = coverage ? !!coverage.glyphs[unit]
-                : unit !== 0 && unit < 0xfffe && (unit < 0xd800 || unit > 0xdfff);
-            if (!Mem.writeUint16(dst + offset, present ? unit : missing)) return 0xffffffff;
+            const glyph = coverage ? coverage.glyphs[unit]
+                : unit !== 0 && unit < 0xfffe && (unit < 0xd800 || unit > 0xdfff) ? unit : 0;
+            if (!Mem.writeUint16(dst + offset, glyph || missing)) return 0xffffffff;
         }
         return count;
     };

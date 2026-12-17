@@ -172,18 +172,19 @@ test('MapFont allocates only for a writable output and rolls back failed publica
     expect(gdi.objects.has(Mem.readUint32(128)!)).toBe(true);
 });
 
-test('GetGlyphIndicesW returns virtual glyphs for present characters and marks missing glyphs', async () => {
+test('GetGlyphIndicesW returns installed cmap indices for present characters and marks missing glyphs', async () => {
     await install();
     const src = 0x10000, dst = 0x10010;
+    expect(coverage.glyphs[0x41]).not.toBe(0x41);
     const input = [0x41, 0xe4, 0x378, 0xffff];
     input.forEach((unit, i) => view().setUint16(src + i * 2, unit, true));
     memory.fill(0x55, dst - 1, dst + 9);
     expect(call('GetGlyphIndicesW', [1, src, 4, dst, 1])).toBe(4);
-    expect(Array.from(new Uint16Array(memory.buffer, dst, 4))).toEqual([0x41, 0xe4, 0xffff, 0xffff]);
+    expect(Array.from(new Uint16Array(memory.buffer, dst, 4))).toEqual([coverage.glyphs[0x41], coverage.glyphs[0xe4], 0xffff, 0xffff]);
     expect(memory[dst - 1]).toBe(0x55);
     expect(memory[dst + 8]).toBe(0x55);
     expect(call('GetGlyphIndicesW', [1, src, 4, src, 0])).toBe(4);
-    expect(Array.from(new Uint16Array(memory.buffer, src, 4))).toEqual([0x41, 0xe4, 0, 0]);
+    expect(Array.from(new Uint16Array(memory.buffer, src, 4))).toEqual([coverage.glyphs[0x41], coverage.glyphs[0xe4], 0, 0]);
 });
 
 test('GetGlyphIndicesW checks the entire range before writing, including unaligned input', () => {
