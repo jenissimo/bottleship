@@ -718,6 +718,7 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     protected destroy(): void {
+        this.renderVersion++;
         this.stopPlayback();
         this.resolveWaiters();
         this.stopAudio(false);

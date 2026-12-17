@@ -120,6 +120,36 @@ describe("IGraphBuilder::RenderFile completions", () => {
         expect(fg.midiSource).toBe(source);
         expect(fg.audioSampleRate).toBe(32000);
     });
+    test("final release closes a video handle returned after graph destruction", async () => {
+        const quartz = new Quartz();
+        const api = quartz as any;
+        api.registerGraphBuilderExports();
+        const fg = new FilterGraphObject(0);
+        api.getFilterGraph = () => fg;
+        api.readWideString = () => "pending.webm";
+        api.readVfsFile = async () => new Uint8Array(32).fill(0x5a);
+        const engine = videoEngine as any;
+        const { ensureLoaded, open, close, getInfo } = engine;
+        const pending = Promise.withResolvers<number>();
+        const started = Promise.withResolvers<void>();
+        const closed: number[] = [];
+        engine.ensureLoaded = async () => {};
+        engine.open = () => { started.resolve(); return pending.promise; };
+        engine.close = (handle: number) => closed.push(handle);
+        engine.getInfo = () => ({ width: 16, height: 16, fps: 30, frameCount: 1 });
+        try {
+            const render = quartz.exports["IGraphBuilder_RenderFile"]({} as never, new Uint8Array(64), [16, 16, 0]);
+            await started.promise;
+            expect(fg.release()).toBe(0);
+            pending.resolve(42);
+            expect(await render).toBe(0x80004005);
+            expect(closed).toEqual([42]);
+            expect(fg.engineHandle).toBe(0);
+        } finally {
+            Object.assign(engine, { ensureLoaded, open, close, getInfo });
+        }
+    });
+
     test("an older video open rejecting after a newer render succeeded leaves the newer graph untouched", async () => {
         const quartz = new Quartz();
         (quartz as unknown as { registerGraphBuilderExports(): void }).registerGraphBuilderExports();
