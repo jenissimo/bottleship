@@ -103,3 +103,13 @@ test('a face the guest did not install keeps the browser layout', () => {
     expect(extTextOut([1, 2, 7, 0, 0, 0x100, 3, 0], true)).toBe(1);
     expect(draws).toEqual([{ text: 'aäb', x: 2, y: 7 }]);
 });
+
+test('corrected advances preserve grapheme clusters and adjacent shaped text', async () => {
+    await install();
+    selectFace('Liberation Sans');
+    const text = 'ä\u0301😀e\u0301office';
+    writeWide(0x100, text);
+    expect(extTextOut([1, 2, 7, 0, 0, 0x100, text.length, 0], true)).toBe(1);
+    expect(draws.map(d => d.text)).toEqual(['ä\u0301', '😀e\u0301office']);
+    expect(draws[1]!.x).toBeCloseTo(2 + gdiWidth('ä\u0301'));
+});
