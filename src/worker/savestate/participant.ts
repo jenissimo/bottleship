@@ -30,7 +30,7 @@ export interface RestoreContext {
 export type FieldPolicy = 'save' | 'derive' | 'host' | 'transient';
 
 interface ParticipantMigration {
-    readonly schemaHash: string;
+    readonly schemaHash: string | readonly string[];
     migrate(state: SaveValue): SaveValue;
 }
 
@@ -137,7 +137,9 @@ export class ParticipantRegistry {
     migrationFor(id: string, saved: ParticipantSchema): ParticipantMigration | undefined {
         const p = this.list.find(p => p.id === id);
         const migration = p && saved.version < p.version ? p.migrations?.[saved.version] : undefined;
-        return migration?.schemaHash === saved.schemaHash ? migration : undefined;
+        if (!migration) return undefined;
+        const accepted = typeof migration.schemaHash === 'string' ? migration.schemaHash === saved.schemaHash : migration.schemaHash.includes(saved.schemaHash);
+        return accepted ? migration : undefined;
     }
 
     schemas(): Record<string, ParticipantSchema> {

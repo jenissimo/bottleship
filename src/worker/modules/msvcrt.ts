@@ -100,10 +100,10 @@ export const MSVCRT_FIELDS = {
     envpVectorAddr: 'save', environVarAddr: 'derive', crtEnvironment: 'save', iobAddr: 'derive', tmpnamBuf: 'save', pioinfoAddr: 'derive',
     badioinfoAddr: 'derive', lcCodepageAddr: 'derive', osVerVarsAddr: 'derive', appType: 'save', userMathErrHandler: 'save',
     newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
-    controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'transient',
+    controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
     encodedNullAddr: 'derive', hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
-    localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'transient', nextFilePtr: 'save', useRealFileStructs: 'save',
+    localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
     stringState: 'host', vc9AbiState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
 
@@ -134,6 +134,16 @@ export interface MsvcrtState {
     cvtBuffers: Array<[number, number]>;
     vc9Io: Vc9IoStatics;
     bootAddresses: Array<[string, number]>;
+    files: Array<[number, SavedCrtFile]>;
+    streams: Array<[number, SavedCrtStream]>;
+}
+
+export interface SavedCrtFile { path: string; position: number; access: number; source: 'rom' | 'overlay'; sequential: boolean }
+
+export interface SavedCrtStream {
+    fd: number; ungetChar: number; ungetWide: number | null; wideRead: boolean; text: boolean; eof: boolean; err: boolean;
+    structPtr: number | null; bufPtr: number | null;
+    own: SavedCrtFile | null;
 }
 
 export const MSVCRT_SCHEMA = {
@@ -150,8 +160,10 @@ export const MSVCRT_SCHEMA = {
         newMode: true, strerrorBuf: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
         fdNext: true, crtAllocations: true, localeAddr: true, currentLocale: true, lconvAddr: true, nextFilePtr: true,
         useRealFileStructs: true, environment: true, strtok: true, umask: true, time: true, cvtBuffers: true, vc9Io: true,
-        bootAddresses: true,
+        bootAddresses: true, files: true, streams: true,
     }),
+    file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
+    stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true, own: true }),
 };
 
 export class Msvcrt implements IModule {
@@ -296,10 +308,16 @@ export class Msvcrt implements IModule {
     private vc9AbiState: Vc9AbiState | null = null;
 
     captureSavestate(): MsvcrtState {
-        if (this.fds.size > 0 || this.fileStreams.size > 0) {
-            const open = [...this.fds.values()].map(h => h.path).filter(Boolean);
-            throw new Error(`msvcrt: ${Math.max(this.fds.size, this.fileStreams.size)} open file(s) are not part of a v1 savestate${open.length ? ` (${open.slice(0, 3).join(', ')})` : ''}`);
-        }
+        const saveFile = (h: VfsFileHandle, what: string): SavedCrtFile => {
+            if (h.kind !== 'file') throw new Error(`msvcrt: ${what} is not a file`);
+            return { path: h.path, position: h.position, access: h.access, source: h.source, sequential: h.sequentialFlag ?? false };
+        };
+        const files: Array<[number, SavedCrtFile]> = [...this.fds].map(([fd, h]) => [fd, saveFile(h, `descriptor ${fd}`)]);
+        const streams: Array<[number, SavedCrtStream]> = [...this.fileStreams].map(([token, st]) => [token, {
+            fd: st.fd, ungetChar: st.ungetChar, ungetWide: st.ungetWide ?? null, wideRead: st.wideRead ?? false, text: st.text,
+            eof: st.eof, err: st.err, structPtr: st.structPtr ?? null, bufPtr: st.bufPtr ?? null,
+            own: this.fds.get(st.fd) === st.handle ? null : saveFile(st.handle, `FILE 0x${token.toString(16)}`),
+        }]);
         if (this.temporaryFiles.size > 0) throw new Error('msvcrt: a tmpfile() stream is open');
         if (this.fdHandles.size > 0 || this.handleFds.size > 0) throw new Error('msvcrt: a file descriptor is bound to a Win32 handle');
         if (openFindHandleCount() > 0) throw new Error('msvcrt: a _findfirst search is open');
@@ -334,7 +352,15 @@ export class Msvcrt implements IModule {
             cvtBuffers: captureCrtConvStatics(),
             vc9Io: captureVc9IoStatics(),
             bootAddresses: this.bootAddresses(),
+            files,
+            streams,
         };
+    }
+
+    private restoreFileHandle(f: SavedCrtFile): VfsFileHandle {
+        const handle: VfsFileHandle = { kind: 'file', path: f.path, position: f.position, access: f.access, source: f.source };
+        if (f.sequential) handle.sequentialFlag = true;
+        return handle;
     }
 
     restoreSavestate(s: MsvcrtState): void {
@@ -377,6 +403,17 @@ export class Msvcrt implements IModule {
         restoreCrtTimeStatics(s.time);
         restoreCrtConvStatics(s.cvtBuffers);
         restoreVc9IoStatics(s.vc9Io);
+        for (const [fd, f] of s.files) this.fds.set(fd, this.restoreFileHandle(f));
+        for (const [token, st] of s.streams) {
+            const handle = st.own ? this.restoreFileHandle(st.own) : this.fds.get(st.fd);
+            if (!handle) throw new Error(`msvcrt: FILE 0x${token.toString(16)} names descriptor ${st.fd}, which the snapshot does not hold`);
+            const stream: MsvcrtFileStream = { fd: st.fd, handle, ungetChar: st.ungetChar, text: st.text, eof: st.eof, err: st.err };
+            if (st.ungetWide !== null) stream.ungetWide = st.ungetWide;
+            if (st.wideRead) stream.wideRead = true;
+            if (st.structPtr !== null) stream.structPtr = st.structPtr;
+            if (st.bufPtr !== null) stream.bufPtr = st.bufPtr;
+            this.fileStreams.set(token, stream);
+        }
     }
 
     private bootAddresses(): Array<[string, number]> {
@@ -388,7 +425,8 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 1, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 2, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            migrations: { 1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [] }) } },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
