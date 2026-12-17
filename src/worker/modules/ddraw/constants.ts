@@ -133,15 +133,15 @@ export const DDBLT_DEPTHFILL = 0x02000000;
 export const DDBLT_WAIT = 0x01000000;
 
 // DDBLTFX structure (ddraw.h) - used for Blt override fields
+export const DDBLTFX_SIZE = 100;
 export const DDBLTFX_MIRRORLEFTRIGHT = 0x00000002;
 export const DDBLTFX_MIRRORUPDOWN = 0x00000004;
-export const DDBLTFX_SIZE = 104;
 export const DDBLTFX_OFFSETS = {
     effects: 4,              // dwDDFX
     rop: 8,                  // dwROP
     fillColor: 80,            // dwFillColor
-    ddckDestColorkey: 88,     // DDCOLORKEY (8 bytes)
-    ddckSrcColorkey: 96,      // DDCOLORKEY (8 bytes)
+    ddckDestColorkey: 84,     // DDCOLORKEY (8 bytes)
+    ddckSrcColorkey: 92,      // DDCOLORKEY (8 bytes)
 };
 
 // DDBLTFAST flags for BltFast
