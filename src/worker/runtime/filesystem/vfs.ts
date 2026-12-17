@@ -3964,19 +3964,32 @@ class OpfsOverlay {
         // Use type assertion to access the async iterator
         const dirEntries = (dir as any as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> }).entries();
         const names = new Map<string, string | null>();
+        const files: { path: string; handle: FileSystemFileHandle }[] = [];
+        const indexFiles = async () => {
+            if (files.length === 0) return;
+            const snapshots = await Promise.all(files.map(({ handle }) => handle.getFile()));
+            for (const [i, { path }] of files.entries()) {
+                this.entries.set(toKey(path), { size: snapshots[i].size, kind: "file", path: normalizePath(path) });
+            }
+            files.length = 0;
+        };
         for await (const [name, handle] of dirEntries) {
             const folded = name.toLowerCase();
             names.set(folded, names.has(folded) ? null : name);
             const nextPrefix = prefix.concat(name);
             const vfsPath = fromOpfsSegments(nextPrefix);
             if (handle.kind === "file") {
-                const file = await (handle as FileSystemFileHandle).getFile();
-                this.entries.set(toKey(vfsPath), { size: file.size, kind: "file", path: normalizePath(vfsPath) });
+                // Metadata requests cross into the browser's OPFS service. Read a bounded
+                // batch together, then index it in enumeration order for case-folded names.
+                files.push({ path: vfsPath, handle: handle as FileSystemFileHandle });
+                if (files.length >= 16) await indexFiles();
             } else {
+                await indexFiles();
                 this.entries.set(toKey(vfsPath), { size: 0, kind: "dir", path: normalizePath(vfsPath) });
                 await this.scanDirectory(handle as FileSystemDirectoryHandle, nextPrefix);
             }
         }
+        await indexFiles();
         this.directoryNameIndexes.set(prefix.map(part => part.toLowerCase()).join("/"), names);
     }
 }

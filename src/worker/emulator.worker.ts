@@ -1713,6 +1713,14 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
   bootsInThisWorker++;
 
   bootMark("load-bundle-start");
+  // Manifest overrides are keyed by URL and can be read while the previous game
+  // shuts down and the next archive opens. Wait for them before applying any config.
+  const overrideKey = payload.url ? WgbCache.keyForUrl(payload.url) : null;
+  const overridePromise = overrideKey !== null ? WgbCache.getManifestOverride(overrideKey).then(override => {
+    bootMark("manifest-override-read");
+    return override;
+  }) : null;
+
   // Scope the GPU-error census to this run, so report().gpuErrors answers "this game",
   // not "everything since the worker started".
   resetGpuErrors();
@@ -1936,12 +1944,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
     // Apply a UI-authored manifest override (manifest editor) for cached bundles — a
     // non-destructive layer merged onto the bundle's manifest, so the .wgb is never rewritten.
-    if (payload.url) {
-      const override = await WgbCache.getManifestOverride(WgbCache.keyForUrl(payload.url));
+    if (overridePromise) {
+      const override = await overridePromise;
       if (override) {
         const prevEntrypoint = bundle.manifest.entrypoint;
         deepMergeInto(bundle.manifest as unknown as Record<string, unknown>, override);
-        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${WgbCache.keyForUrl(payload.url)}"`);
+        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${overrideKey}"`);
         // The entrypoint EXE bytes were resolved from the ORIGINAL manifest before the
         // override merged — if the override changed the entrypoint, re-read the new EXE
         // from the archive so the override actually takes effect (else we silently boot
@@ -1959,6 +1967,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
     })) return;
+    bootMark("bundle-runtime-ready");
 
     // Resolve the per-game container key (WGB v2 gameId, namespaced) and open this game's writable
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
@@ -1970,6 +1979,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
+    bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
