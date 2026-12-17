@@ -267,6 +267,12 @@ export function registerCoreParticipants(): void {
     // v5/v6: transient anti-starvation and wait-boost fields on Thread; the saved record is unchanged.
     savestateParticipants.add({
         id: 'scheduler', version: 7, order: 20, schema: schema(SCHEMAS.scheduler),
+        migrations: {
+            6: {
+                schemaHash: 'b9dd925ec6c3f638',
+                migrate: s => save({ ...as<SchedulerState>(s), bootstrapRan: [] }),
+            },
+        },
         capture: (ctx) => {
             const state = refusing('scheduler', () => System.getInstance().scheduler.captureState((o, w) => ctx.ref(o, w)));
             refusing('scheduler', () => rewindRestartableParks(state, ctx));
