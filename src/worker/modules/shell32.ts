@@ -241,6 +241,31 @@ export function createFolderPathExports(): Record<string, ThunkImplementation> {
     return exports;
 }
 
+export function shellFileTarget(file: string): string {
+    const trimmed = file.trim().replace(/^"+|"+$/g, "");
+    const url = /^file:(?:\/\/([^/]*))?(.*)$/i.exec(trimmed);
+    if (!url) return trimmed;
+    const host = url[1] ?? "";
+    if (host !== "" && !/^localhost$/i.test(host) && !/^[a-z][:|]$/i.test(host)) return "";
+    const raw = (/^[a-z][:|]$/i.test(host) ? "/" + host : "") + url[2]!;
+    let path = raw;
+    try { path = decodeURIComponent(raw); } catch { path = raw; }
+    if (/^\/[a-z][:|]/i.test(path)) path = path.slice(1);
+    path = path.replace(/^([a-z])\|/i, "$1:").replace(/\//g, "\\");
+    return path.startsWith("\\\\") ? "" : path;
+}
+
+export function shellImagePath(system: Pick<System, "resolveImagePath" | "executablePath">, file: string, directory: string): string {
+    const target = shellFileTarget(file);
+    if (!target) return "";
+    if (/^\\(?!\\)/.test(target)) {
+        const drive = /^[a-z]:/i.exec((directory.trim() || system.executablePath.trim()).replace(/^"+/, ""))?.[0];
+        if (!drive) return "";
+        return system.resolveImagePath(drive + target, directory);
+    }
+    return system.resolveImagePath(target, directory);
+}
+
 export class Shell32 implements IModule {
     name = "shell32";
     exports: Record<string, ThunkImplementation> = {};
@@ -271,7 +296,7 @@ export class Shell32 implements IModule {
             directory: string, nShowCmd: number, retainProcess = false,
         ): Promise<ShellLaunch> => {
             const system = System.getInstance();
-            const imagePath = system.resolveImagePath(file, directory);
+            const imagePath = shellImagePath(system, file, directory);
             if (!imagePath || !system.fileSystem.fileExists(imagePath)) {
                 system.scheduler.setLastError(2);
                 return { value: 2 };
@@ -280,6 +305,7 @@ export class Shell32 implements IModule {
                 system.scheduler.setLastError(ERROR_ACCESS_DENIED);
                 return { value: SE_ERR_ACCESSDENIED };
             }
+
             const manager = getVirtualProcessManager();
             const currentDirectory = directory || system.fileSystem.currentDir;
             const proc = manager.createProcess({ applicationName: imagePath,

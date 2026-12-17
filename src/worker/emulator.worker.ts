@@ -58,7 +58,11 @@ let requestedWwtLinkage: unknown;
 let activeWwtMode: WwtMode = "fast";
 const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
-execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => statsOverlay.setExecHealth(snapshot));
+execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
+  statsOverlay.setExecHealth(snapshot);
+  const update = statsOverlay.hostSnapshot(snapshot);
+  if (update) self.postMessage(update);
+});
 setChildBootContext(() => ({
   jitMode: hostJitMode,
   jitReason: execHealth.getPolicyReason(),
@@ -134,6 +138,7 @@ import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
 import { Msimg32 } from "./modules/msimg32";
 import { Wing32 } from "./modules/wing32";
+import { D3dxof } from "./modules/d3dxof";
 import { Uxtheme } from "./modules/uxtheme";
 import { Wintrust } from "./modules/wintrust";
 import { Crypt32 } from "./modules/crypt32";
@@ -396,8 +401,11 @@ type BundleLoadPayload = {
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
 let pendingBundle: BundleLoadPayload | null = null;
-/** @transient(host launch token replaced whenever a different load starts) */
-let peAotLaunchId = 0;
+/** @transient(host launch token and foreground-compile signal scoped to the current load) */
+let peAotLaunch = { id: 0, skip: new AbortController() };
+const beginPeAotLaunch = (id: number) => {
+  if (peAotLaunch.id !== id) peAotLaunch = { id, skip: new AbortController() };
+};
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
 let preparedPendingBundle: { payload: BundleLoadPayload; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
@@ -1233,7 +1241,7 @@ const drawPlaceholder = () => {
  *  or the host is told the load succeeded and keeps its launch overlay up over the crash. */
 type PeLoadResult = "ok" | "queued" | "failed";
 
-const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunchId): Promise<PeLoadResult> => {
+const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunch.id): Promise<PeLoadResult> => {
   const system = System.getInstance();
   if (!system.process) {
     Logger.log(LogCategory.SYSTEM, "System not ready, queuing PE data");
@@ -1246,7 +1254,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   // Reset system state before loading new application
   if (!skipReset) {
     await prepareFullGameSwitch();
-    peAotLaunchId = launchId;
+    beginPeAotLaunch(launchId);
     if (await switchWwtRuntime(wwtModeFor(), () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
@@ -1624,6 +1632,8 @@ async function importInstallerBundle(source: BuildSource) {
 
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
+  execHealth.reset();
+  statsOverlay.reset();
   stopChildProcesses();
   if (gameSessionActive) {
     Logger.log(LogCategory.SYSTEM, "[GameSwitch] full reset before loading new game");
@@ -1712,6 +1722,14 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
   bootsInThisWorker++;
 
   bootMark("load-bundle-start");
+  // Manifest overrides are keyed by URL and can be read while the previous game
+  // shuts down and the next archive opens. Wait for them before applying any config.
+  const overrideKey = payload.url ? WgbCache.keyForUrl(payload.url) : null;
+  const overridePromise = overrideKey !== null ? WgbCache.getManifestOverride(overrideKey).then(override => {
+    bootMark("manifest-override-read");
+    return override;
+  }) : null;
+
   // Scope the GPU-error census to this run, so report().gpuErrors answers "this game",
   // not "everything since the worker started".
   resetGpuErrors();
@@ -1721,7 +1739,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
   const prepared = preparedPendingBundle && preparedPendingBundle.payload === payload ? preparedPendingBundle.bundle : null;
   preparedPendingBundle = null;
   await prepareFullGameSwitch(prepared !== null);
-  peAotLaunchId = payload.launchId ?? 0;
+  beginPeAotLaunch(payload.launchId ?? 0);
 
   // Restart placeholder drawing
   placeholderActive = true;
@@ -1813,12 +1831,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
       if (!bundle) {
       const downloadToRam = async (): Promise<Uint8Array> => {
-        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, label: "0 MB" });
+        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, indeterminate: true, label: "0 MB" });
         const buf = await WgbCache.downloadWithProgress(url, (loaded, total) => {
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         });
         self.postMessage({ type: "loading_progress", phase: "starting", percent: 100, label: "" });
         return buf;
@@ -1839,7 +1857,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         }).catch((e) => {
           Logger.warn(LogCategory.SYSTEM, `WGB: streaming download failed (${e}) — falling back to in-RAM`);
           return null;
@@ -1935,12 +1953,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
     // Apply a UI-authored manifest override (manifest editor) for cached bundles — a
     // non-destructive layer merged onto the bundle's manifest, so the .wgb is never rewritten.
-    if (payload.url) {
-      const override = await WgbCache.getManifestOverride(WgbCache.keyForUrl(payload.url));
+    if (overridePromise) {
+      const override = await overridePromise;
       if (override) {
         const prevEntrypoint = bundle.manifest.entrypoint;
         deepMergeInto(bundle.manifest as unknown as Record<string, unknown>, override);
-        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${WgbCache.keyForUrl(payload.url)}"`);
+        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${overrideKey}"`);
         // The entrypoint EXE bytes were resolved from the ORIGINAL manifest before the
         // override merged — if the override changed the entrypoint, re-read the new EXE
         // from the archive so the override actually takes effect (else we silently boot
@@ -1958,6 +1976,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
     })) return;
+    bootMark("bundle-runtime-ready");
 
     // Resolve the per-game container key (WGB v2 gameId, namespaced) and open this game's writable
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
@@ -1969,6 +1988,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
+    bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
@@ -2081,6 +2101,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         self.postMessage({
             type: "loading_progress",
             phase: "prefetch",
+            indeterminate: criticalRels.length === 0,
             percent: 0,
             label: `0 / ${criticalRels.length} files`,
         });
@@ -2666,15 +2687,19 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
     const wwt = cpuBackend === "wwt";
     const createWwtRuntime = async () => {
       const { createWwtCpu } = await import("./wwt/cpu");
+      const canSkipPeAot = wwtMode === "fast" && typeof Worker !== "undefined";
       const cpu = await createWwtCpu({
         memorySize: ramSize,
         mode: wwtMode,
+        peAotSkipSignal: canSkipPeAot ? () => peAotLaunch.skip.signal : undefined,
         beginPeAot: module => {
-          const launchId = peAotLaunchId;
+          const { id: launchId, skip } = peAotLaunch;
           const attempt = ++peAotAttempt;
           return status => {
-            if (!launchId || peAotLaunchId !== launchId) return;
-            const message: PeAotProgress = { type: "pe_aot_progress", launchId, attempt, module, ...status };
+            if (!launchId || peAotLaunch.id !== launchId) return;
+            const message: PeAotProgress = {
+              type: "pe_aot_progress", launchId, attempt, module, canSkip: canSkipPeAot && !skip.signal.aborted, ...status,
+            };
             self.postMessage(message);
           };
         },
@@ -2902,6 +2927,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const imm32 = new Imm32();
       const msimg32 = new Msimg32();
       const wing32 = new Wing32();
+      const d3dxof = new D3dxof();
       const uxtheme = new Uxtheme();
       const wintrust = new Wintrust();
       const crypt32 = new Crypt32();
@@ -2986,6 +3012,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       imm32.initialize(process);
       msimg32.initialize(process);
       wing32.initialize(process);
+      d3dxof.initialize(process);
       uxtheme.initialize(process);
       wintrust.initialize(process);
       crypt32.initialize(process);
@@ -3067,6 +3094,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(imm32.name, imm32);
       process.registerModule(msimg32.name, msimg32);
       process.registerModule(wing32.name, wing32);
+      process.registerModule(d3dxof.name, d3dxof);
       process.registerModule(uxtheme.name, uxtheme);
       process.registerModule(wintrust.name, wintrust);
       process.registerModule(crypt32.name, crypt32);
@@ -3151,6 +3179,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(imm32.name, imm32.exports);
       process.dispatcher.registerModule(msimg32.name, msimg32.exports);
       process.dispatcher.registerModule(wing32.name, wing32.exports);
+      process.dispatcher.registerModule(d3dxof.name, d3dxof.exports);
       process.dispatcher.registerModule(uxtheme.name, uxtheme.exports);
       process.dispatcher.registerModule(wintrust.name, wintrust.exports);
       process.dispatcher.registerModule(crypt32.name, crypt32.exports);
@@ -3187,7 +3216,21 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       // NOTE: dispatch is NOT enabled yet (hc_enabled=0) — all thunks still go through JS.
       {
         const cpu = v86?.cpu || v86?.v86?.cpu;
-        if (cpu) preemptionManager.initialize(cpu);
+        if (cpu) {
+          preemptionManager.initialize(cpu);
+          const jitExports = cpu.wm?.exports;
+          execHealth.attach({
+            wwt,
+            // ABI 11 only counts preemption checks and emulated exits. ABI 12
+            // publishes RETIRED_INSNS into the shared CPU view at every yield.
+            readInsns: wwt && activeWwtMode === "fast" ? undefined : () => readRetiredInsns(cpu),
+            readInTickMs: () => workerTime.inTickTotalMs,
+            readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
+            readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
+            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
+            getJitConfig: typeof jitExports?.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
+          });
+        }
         if (cpu?.wm?.exports?.get_hypercall_page_ptr) {
           // DEV-only experiment knob (VITE_BS_JIT_OFF): boot with the JIT disabled so a device
           // that dies inside JIT codegen can be bisected without racing dbg.jitOff() against
@@ -3201,17 +3244,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
           const appliedJit = typeof cpu.wm.exports.get_jit_config === "function"
             ? [0, 4, 12].map(i => `${i}=${cpu.wm.exports.get_jit_config(i) >>> 0}`).join(",") : "unknown";
           Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}" (${execHealth.getPolicyReason()}): wrote ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",") || "nothing"}; applied ${appliedJit}`);
-          const jitExports = cpu.wm.exports;
-          execHealth.attach({
-            readInsns: () => readRetiredInsns(cpu),
-            readInTickMs: () => workerTime.inTickTotalMs,
-            readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
-            // Existing counters, read once per sample: HLE density and present rate are the
-            // two symptoms the slow hint needs besides low busy MIPS (issue #354).
-            readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
-            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
-            getJitConfig: typeof jitExports.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
-          });
           hypercallDataManager.initialize(cpu, preemptionManager.getHypercallPageBase());
           // Report the effective FPU mode this bundle booted with (manifest fpuStrict OR a
           // persisted dbg.relaxedFpu(false)) so the dev toolbar "FPU: Strict/Relaxed" button
@@ -4061,6 +4093,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     return;
   }
 
+  if (message?.type === "skip_pe_aot") {
+    if (peAotLaunch.id !== 0 && message.launchId === peAotLaunch.id) peAotLaunch.skip.abort();
+    return;
+  }
+
   if (message?.type === "load_bundle") {
     if (Object.hasOwn(message, "network")) applySessionNetwork(message.network);
     const cfg = EmulatorConfig.getInstance().hleLibs as {
@@ -4199,7 +4236,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   }
 
   if (message?.type === "toggle_stats_overlay") {
-    statsOverlay.setEnabled(!!message.enabled);
+    statsOverlay.setEnabled(!!message.enabled, cpuBackend === "wwt" && message.host === true);
   }
 
   // Dev-mode strict-FPU toggle: strict=true → relaxed-FPU OFF (full 80-bit x87), strict=false → relaxed ON.

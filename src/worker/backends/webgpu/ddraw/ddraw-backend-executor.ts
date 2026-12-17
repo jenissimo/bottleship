@@ -8,7 +8,6 @@
 import { WebGPUBackend } from "../webgpu-backend";
 import { pixelCenterOffsetPx } from '../pixel-center';
 import { DirectDrawSurfaceState, DirectDrawSurfaceObject, RenderSurface, isBitmapTexture, isRenderSurface } from "../../../modules/ddraw/com-objects";
-import { MEM_SURFACE_BASE, MEM_SURFACE_SIZE } from "../../../core/cpu/emulator-config";
 import { Logger, LogCategory, LogLevel } from "../../../core/logger";
 import { profiler } from "../../../core/profiler";
 import { System } from "../../../core/system";
@@ -2324,20 +2323,17 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         srcRect: { left: number; top: number; right: number; bottom: number },
         dstRect: { left: number; top: number; right: number; bottom: number }
     ): void {
-        // DIAGNOSTIC: Detect potentially invalid surface pointers
-        // Valid surfaces have surfacePtr in the SURFACE region
-        const SURFACE_REGION_START = MEM_SURFACE_BASE;
-        const SURFACE_REGION_END = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
-        // ... and a GPU-only render surface has no guest memory at all, by design.
-        const srcInRange = srcState.surfaceType === "render_surface" ||
-            (srcState.surfacePtr >= SURFACE_REGION_START && srcState.surfacePtr < SURFACE_REGION_END);
-        const dstInRange = dstState.surfaceType === "render_surface" ||
-            (dstState.surfacePtr >= SURFACE_REGION_START && dstState.surfacePtr < SURFACE_REGION_END);
-
-        if (!srcInRange || !dstInRange) {
+        const memory = this.bytes?.view();
+        const hasBacking = (surface: DirectDrawSurfaceState): boolean =>
+            surface.surfaceType === "render_surface" ||
+            (!!memory && surface.surfacePtr > 0 &&
+                this.rangeReadable(memory, surface.surfacePtr, surface.pitch * surface.height));
+        const srcReadable = hasBacking(srcState);
+        const dstReadable = hasBacking(dstState);
+        if (!srcReadable || !dstReadable) {
             Logger.warn(LogCategory.DDRAW,
-                `blitWithShaderCopy: Suspicious surface pointer(s) - src=0x${srcState.surfacePtr.toString(16)} (valid=${srcInRange}) ` +
-                `dst=0x${dstState.surfacePtr.toString(16)} (valid=${dstInRange})`);
+                `blitWithShaderCopy: Suspicious surface pointer(s) - src=0x${srcState.surfacePtr.toString(16)} (valid=${srcReadable}) ` +
+                `dst=0x${dstState.surfacePtr.toString(16)} (valid=${dstReadable})`);
         }
 
         // Check if source texture was just created (no data uploaded yet)
