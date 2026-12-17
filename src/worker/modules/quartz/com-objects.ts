@@ -60,6 +60,8 @@ export class FilterGraphObject extends BaseComObject {
     // Encoded audio session (MP3/Ogg/WAV) routed through the host AudioEngine.
     audioId: number = 0;
     audioBytes: Uint8Array | null = null;
+    midiSource: Uint8Array | null = null;
+    private renderVersion = 0;
     audioMimeType: string = "";
     audioSampleRate: number = 44100;
     audioDuration: number = 0;
@@ -233,7 +235,7 @@ export class FilterGraphObject extends BaseComObject {
         this.openVideoRouting();
     }
 
-    resetForRender(): void {
+    resetForRender(): number {
         this.stopPlayback();
         this.closeVideoRouting();
         if (this.engineHandle > 0) {
@@ -250,6 +252,7 @@ export class FilterGraphObject extends BaseComObject {
         this.stopAudio(true);
         this.audioId = 0;
         this.audioBytes = null;
+        this.midiSource = null;
         this.audioMimeType = "";
         this.audioSampleRate = 44100;
         this.audioDuration = 0;
@@ -262,6 +265,7 @@ export class FilterGraphObject extends BaseComObject {
         this.eventQueue.length = 0;
         this.videoOwnerHwnd = 0;
         this.state = FilterState.STOPPED;
+        return ++this.renderVersion;
     }
 
     /** Post WM_PAINT to the video owner so WaitMessage/GetMessage loops repaint. */
@@ -269,6 +273,10 @@ export class FilterGraphObject extends BaseComObject {
         const hwnd = this.videoOwnerHwnd || this.notifyHwnd;
         if (!hwnd) return;
         System.getInstance().windowManager.postMessage(hwnd, 0x000F /* WM_PAINT */, 0, 0);
+    }
+
+    stillRendering(version: number): boolean {
+        return version === this.renderVersion;
     }
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
@@ -630,7 +638,8 @@ export class FilterGraphObject extends BaseComObject {
         }
 
         const payloadData = this.audioBytes.slice();
-        this.audioPendingSeek = this.audioCurrentPosition > 0;
+        const byteLength = payloadData.byteLength;
+        this.audioPendingSeek = !this.midiSource && this.audioCurrentPosition > 0;
         this.audioHostActive = true;
         this.audioPlaying = true;
         this.audioStartMs = performance.now();
@@ -643,6 +652,8 @@ export class FilterGraphObject extends BaseComObject {
                 data: payloadData,
                 mimeType: this.audioMimeType || "application/octet-stream",
                 playbackRate: this.audioRate,
+                stream: this.midiSource !== null,
+                startOffsetMs: this.midiSource ? this.audioCurrentPosition * 1000 : undefined,
                 // handleAudioPosition divides by audioSampleRate, so the host must count
                 // in that rate; undeclared it counts in the device's instead.
                 positionRateHz: this.audioSampleRate > 0 ? this.audioSampleRate : undefined,
@@ -654,7 +665,7 @@ export class FilterGraphObject extends BaseComObject {
 
         Logger.log(LogCategory.COM,
             `[Quartz] audio play id=${this.audioId} mime=${this.audioMimeType} ` +
-            `bytes=${payloadData.byteLength} rate=${this.audioRate}`);
+            `bytes=${byteLength} rate=${this.audioRate}`);
     }
 
     private stopAudio(resetPosition: boolean): void {
@@ -707,6 +718,7 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     protected destroy(): void {
+        this.renderVersion++;
         this.stopPlayback();
         this.resolveWaiters();
         this.stopAudio(false);
