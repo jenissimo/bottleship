@@ -23,7 +23,7 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 }
 
 export class OpenGLRemoteExecutor {
-    readonly supportsGpuCopyTexImage = true;
+    readonly gpuCopies = new WeakSet<GLTextureObject>();
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     private readonly textures = new Map<number, GLTextureObject>();

@@ -275,10 +275,10 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
     ctx.commands = new GLCommandStream();
     ctx.presenter = { flushForReadback: () => { flushes++; } } as unknown as OpenGLContext['presenter'];
     ctx.executor = {
-        supportsGpuCopyTexImage: true,
+        gpuCopies: new WeakSet(),
         getDrawableSize: () => [640, 480],
         readPixels: async () => { reads++; return null; },
-    } as unknown as OpenGLContext['executor'] & { supportsGpuCopyTexImage: boolean };
+    } as unknown as OpenGLContext['executor'];
 
     call('glBindTexture', GL_TEXTURE_2D, 11);
     const r1 = call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGB, 10, 20, 128, 64, 0);
@@ -309,7 +309,7 @@ test('glCopyTexImage2D and glCopyTexSubImage2D enqueue GPU copy commands without
 test('GPU copies validate mip levels and empty extents before recording commands', () => {
     const {ctx, call, upload} = fixture();
     ctx.commands = new GLCommandStream();
-    ctx.executor = {supportsGpuCopyTexImage: true};
+    ctx.executor = {gpuCopies: new WeakSet()};
     upload(12, 2, 2, new Array(16).fill(17));
     const tex = ctx.textures.get(12)!;
     const base = tex.data;
@@ -338,7 +338,7 @@ test('CPU access after a GPU sub-copy refreshes the shadow once and keeps untouc
     const events: string[] = [];
     ctx.presenter = {flushForReadback: () => events.push('flush')} as unknown as OpenGLContext['presenter'];
     ctx.executor = {
-        supportsGpuCopyTexImage: true,
+        gpuCopies: new WeakSet(),
         readTexture: async (id: number) => {
             events.push('texture ' + id);
             return Uint8Array.of(9, 8, 7, 6, 5, 6, 7, 8);
@@ -358,7 +358,7 @@ test('GPU encoder clips the source before offsetting the destination and preserv
     const {OpenGLBackendExecutor} = await import('../../src/worker/backends/webgpu/opengl/opengl-backend-executor');
     const {ctx, call} = fixture();
     ctx.commands = new GLCommandStream();
-    ctx.executor = {supportsGpuCopyTexImage: true};
+    ctx.executor = {gpuCopies: new WeakSet()};
     call('glBindTexture', GL_TEXTURE_2D, 14);
     call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, -2, -1, 8, 8, 0);
     call('glCopyTexSubImage2D', GL_TEXTURE_2D, 0, 3, 2, -1, 3, 4, 4);

@@ -710,8 +710,16 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     colorReadback = null;
     colorReadbackError = null;
     const executor = ctx?.executor as ReturnType<typeof createOpenGLExecutor> | null | undefined;
-    if (!executor) return;
+    if (!executor || !ctx) return;
     try {
+        for (const tex of ctx.textures.values()) {
+            if (!executor.gpuCopies?.has(tex)) continue;
+            ctx.presenter?.flushForReadback();
+            const data = await executor.readTexture(tex.id);
+            if (!data || data.length !== tex.width * tex.height * 4) throw new Error("OpenGL texture readback failed");
+            tex.data = data;
+            executor.gpuCopies.delete(tex);
+        }
         const [width, height] = executor.getDrawableSize();
         if (width <= 0 || height <= 0) return;
         const rgba = await executor.readPixels(0, 0, width, height);

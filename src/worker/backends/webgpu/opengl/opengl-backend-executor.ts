@@ -136,7 +136,7 @@ const VERTEX_BYTE_STRIDE = VERTEX_FLOAT_STRIDE * 4;
 const UNIFORM_BLOCK_SIZE = 144;
 
 export class OpenGLBackendExecutor {
-    readonly supportsGpuCopyTexImage = true;
+    readonly gpuCopies = new WeakSet<GLTextureObject>();
     private readonly backend: WebGPUBackend;
 
     private offscreenTexture: GPUTexture | null = null;
