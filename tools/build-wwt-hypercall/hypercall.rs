@@ -25,7 +25,7 @@ const FPU_DIRTY: u32 = 632;
 const FPU_EMPTY: u32 = 816;
 const FPU_TOP: u32 = 1032;
 const FPU_REGISTERS: u32 = 1152;
-const RELAXED_F80: u16 = 0x7ffe;
+const RELAXED_F80: u32 = 0x7ffe;
 const PAGE_MASK: u32 = !0xfff;
 const PAGE_PRESENT: u32 = 1;
 const PAGE_WRITABLE: u32 = 2;
@@ -600,8 +600,7 @@ unsafe fn float_to_integer(guest: Guest) -> Option<u32> {
     let top = byte(guest.cpu_base + FPU_TOP) & 7;
     let empty = byte(guest.cpu_base + FPU_EMPTY);
     let register = guest.cpu_base + FPU_REGISTERS + 16 * u32::from(top);
-    let exponent = read_unaligned((register + 8) as *const u16);
-    if empty & (1 << top) != 0 || exponent != RELAXED_F80 {
+    if empty & (1 << top) != 0 || u32_at(register + 8) != RELAXED_F80 {
         return None;
     }
     let value = read_unaligned(register as *const f64) as i64;
@@ -623,7 +622,7 @@ unsafe fn absolute_double(guest: Guest) -> Option<u32> {
     let bits = read_unaligned(address as *const u64) & 0x7fff_ffff_ffff_ffff;
     let register = guest.cpu_base + FPU_REGISTERS + 16 * u32::from(top);
     write_unaligned(register as *mut u64, bits);
-    write_unaligned((register + 8) as *mut u16, RELAXED_F80);
+    put_u32(register + 8, RELAXED_F80);
     mark_fpu_slot(guest.cpu_base, top, empty & !(1 << top));
     Some(u32_at(guest.cpu_base + REG32))
 }

@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { d3d9WasmArena } from "../../src/worker/backends/webgpu/d3d9/d3d9-wasm-arena";
 import { cpuViewsForBuffer } from "../../src/worker/core/cpu/cpu-views";
+import { FPU_ST_OFFSET } from "../../src/worker/core/fpu-helper";
 import type { WwtMachine } from "../../src/worker/wwt/cpu-provider";
 import { installWwtHypercall, type WwtHypercall } from "../../src/worker/wwt/hypercall";
 
@@ -76,6 +77,21 @@ test("extended dispatch IDs honor executable-page guards and count both routes",
     expect(cpu.reg32[0]).toBe(id);
     expect([...bytes.subarray(dst, dst + 4)]).toEqual([0x7b, 0x7b, 0x7b, 0x7b]);
     expect(get32(page + 0x2400 + handler * 4)).toBe(1);
+});
+
+test("native _ftol declines a raw extended value whose exponent matches the relaxed tag", () => {
+    bind(12, 17, []);
+    const slot = cpuStateBase + FPU_ST_OFFSET;
+    view.setBigUint64(slot, 0x8000000000000000n, true);
+    view.setUint16(slot + 8, 0x7ffe, true);
+    view.setUint16(slot + 10, 1, true);
+    expect(portable.dispatch(12)).toBe(false);
+    expect(cpu.reg32[0]).toBe(12);
+    view.setFloat64(slot, -3.25, true);
+    view.setUint16(slot + 10, 0, true);
+    expect(portable.dispatch(12)).toBe(true);
+    expect(cpu.reg32[0]).toBe(-3);
+    expect(cpu.reg32[2]).toBe(-1);
 });
 
 test("direct native dispatch reads WWT registers and updates only WWT EAX", () => {
@@ -360,4 +376,15 @@ test("critical-section release, try-enter and exchange-add stay in Wasm without 
     bind(32, 88, [addend, 5]);
     expect(portable.dispatch(32)).toBe(true);
     expect([cpu.reg32[0] >>> 0, get32(addend)]).toEqual([0xfffffffe, 3]);
+});
+
+test("native fabs replaces the full marker when reusing an extended slot", () => {
+    bind(12, 40, []);
+    view.setFloat64(stack + 4, -3.25, true);
+    const slot = cpuStateBase + FPU_ST_OFFSET + 7 * 16;
+    view.setUint16(slot + 10, 1, true);
+    bytes[cpuStateBase + 816] = 0xff;
+    expect(portable.dispatch(12)).toBe(true);
+    expect(view.getFloat64(slot, true)).toBe(3.25);
+    expect(get32(slot + 8)).toBe(0x7ffe);
 });

@@ -192,6 +192,16 @@ const activeBufferLocks = new Map<number, 'vertex' | 'index'>();
 
 export const openResourceLocks = (): number => activeLockReadOnly.size + activeCubeLocks.size + activeBufferLocks.size;
 
+export const openNonTextureResourceLocks = (): number => activeCubeLocks.size + activeBufferLocks.size;
+
+export const serializeTextureLockPromises = (): Array<[string, { readOnly: boolean; noDirtyUpdate: boolean }]> =>
+    [...activeLockReadOnly.entries()].map(([key, flags]) => [key, { ...flags }]);
+
+export const restoreTextureLockPromises = (entries: Array<[string, { readOnly: boolean; noDirtyUpdate: boolean }]> | undefined): void => {
+    if (!entries) return;
+    for (const [key, flags] of entries) activeLockReadOnly.set(key, { readOnly: !!flags.readOnly, noDirtyUpdate: !!flags.noDirtyUpdate });
+};
+
 export const clearResourceLockPromises = (): void => {
     activeLockReadOnly.clear();
     activeCubeLocks.clear();

@@ -139,7 +139,7 @@ function decodeInstrument(collection: DlsCollection, inst: DlsInstrument, progre
     return pending;
 }
 
-async function decodeRest(collection: DlsCollection): Promise<void> {
+export async function ensureGmBankSamples(collection: DlsCollection): Promise<void> {
     for (const inst of collection.instruments) {
         await decodeInstrument(collection, inst, () => undefined);
     }
@@ -159,7 +159,7 @@ async function fromUrl(url: string): Promise<DlsCollection | null> {
             if (!parsed.waves[first]) throw new Error("Vorbis decoding unsupported");
         }
         setWaveDecoder(decodeInstrument);
-        setTimeout(() => void decodeRest(parsed), BACKGROUND_DECODE_DELAY_MS);
+        setTimeout(() => void ensureGmBankSamples(parsed), BACKGROUND_DECODE_DELAY_MS);
     }
     return parsed;
 }
