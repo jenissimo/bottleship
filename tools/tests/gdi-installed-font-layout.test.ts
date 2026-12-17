@@ -113,3 +113,34 @@ test('corrected advances preserve grapheme clusters and adjacent shaped text', a
     expect(draws.map(d => d.text)).toEqual(['ä\u0301', '😀e\u0301office']);
     expect(draws[1]!.x).toBeCloseTo(2 + gdiWidth('ä\u0301'));
 });
+
+test('corrected runs keep pair kerning on both sides of a corrected character', async () => {
+    await install();
+    selectFace('Liberation Sans');
+    const ctx = gdi.contexts.get(1)!;
+    const measure = ctx.measureText.bind(ctx);
+    ctx.measureText = (text: string) => {
+        const metrics = measure(text);
+        return { ...metrics, width: metrics.width - (text.includes('Tä') ? 2 : 0) - (text.includes('äV') ? 1 : 0) };
+    };
+    expect(extent('TäV')).toBe(Math.round(gdiWidth('TäV') - 3));
+    expect(extTextOut([1, 2, 7, 0, 0, 0x100, 3, 0], true)).toBe(1);
+    expect(draws.map(d => d.text)).toEqual(['T', 'ä', 'V']);
+    expect(draws[1]!.x).toBeCloseTo(2 + hmtx('T') - 2);
+    expect(draws[2]!.x).toBeCloseTo(2 + gdiWidth('Tä') - 3);
+    expect(draws[2]!.x + hmtx('V')).toBeCloseTo(2 + gdiWidth('TäV') - 3);
+});
+
+test('drawing a long corrected string measures a linear number of code units', async () => {
+    await install();
+    selectFace('Liberation Sans');
+    const ctx = gdi.contexts.get(1)!;
+    const measure = ctx.measureText.bind(ctx);
+    let units = 0;
+    ctx.measureText = (text: string) => { units += text.length; return measure(text); };
+    const text = 'ä'.repeat(256);
+    writeWide(0x100, text);
+    expect(extTextOut([1, 2, 7, 0, 0, 0x100, text.length, 0], true)).toBe(1);
+    expect(draws).toHaveLength(text.length);
+    expect(units).toBeLessThan(8 * text.length);
+});

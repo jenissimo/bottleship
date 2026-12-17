@@ -281,10 +281,13 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     const textWidth = metrics.width + correctionTotal(deltas);
     const drawRun = (target: OffscreenCanvasRenderingContext2D, px: number, py: number, plain: (t: string, x: number, y: number) => void): void => {
         if (!deltas) { plain(text, px, py); return; }
-        let shift = 0, start = 0;
+        let shift = 0, start = 0, previous = '';
         const flush = (end: number) => {
             if (start === end) return;
-            plain(text.slice(start, end), px + (start ? target.measureText(text.slice(0, start)).width : 0) + shift, py);
+            const run = text.slice(start, end);
+            if (previous) shift += target.measureText(previous + run).width - target.measureText(run).width;
+            plain(run, px + shift, py);
+            previous = run;
             start = end;
         };
         for (const { index, segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
