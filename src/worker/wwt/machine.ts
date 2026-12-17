@@ -583,7 +583,8 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true): Promise<void> {
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true,
+        skipSignal?: AbortSignal): Promise<void> {
         const guestMmio = this.guestMmio;
         const preciseSmc = this.preciseFast;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
@@ -630,6 +631,7 @@ export class BottleShipMachine implements WwtMachine {
                 onStatus?.({ phase: "starting" });
                 bytes = await this.peCompiler.compile(request, ({ startedAt, work }) => onStatus?.({ phase: "compiling", startedAt, work }), {
                     key,
+                    skipSignal,
                     publish: wasm => {
                         const write = store(wasm);
                         this.peAotWrites.push(write);

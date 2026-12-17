@@ -110,6 +110,10 @@ export class SessionWorker extends EventTarget implements Worker {
     }
 
     postMessage(message: any, options: Transferable[] | StructuredSerializeOptions = []): void {
+        if (message?.type === 'skip_pe_aot') {
+            if (this.launchId) this.root.postMessage({ type: 'skip_pe_aot', launchId: this.launchId });
+            return;
+        }
         if (message?.type === 'load_bundle' || message?.type === 'load_pe') {
             for (const port of this.ports) port.close();
             this.ports.clear();

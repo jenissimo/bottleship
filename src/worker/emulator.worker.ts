@@ -397,8 +397,11 @@ type BundleLoadPayload = {
 };
 let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
 let pendingBundle: BundleLoadPayload | null = null;
-/** @transient(host launch token replaced whenever a different load starts) */
-let peAotLaunchId = 0;
+/** @transient(host launch token and foreground-compile signal scoped to the current load) */
+let peAotLaunch = { id: 0, skip: new AbortController() };
+const beginPeAotLaunch = (id: number) => {
+  if (peAotLaunch.id !== id) peAotLaunch = { id, skip: new AbortController() };
+};
 /** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
 let peAotAttempt = 0;
 let preparedPendingBundle: { payload: BundleLoadPayload; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
@@ -1234,7 +1237,7 @@ const drawPlaceholder = () => {
  *  or the host is told the load succeeded and keeps its launch overlay up over the crash. */
 type PeLoadResult = "ok" | "queued" | "failed";
 
-const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunchId): Promise<PeLoadResult> => {
+const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunch.id): Promise<PeLoadResult> => {
   const system = System.getInstance();
   if (!system.process) {
     Logger.log(LogCategory.SYSTEM, "System not ready, queuing PE data");
@@ -1247,7 +1250,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   // Reset system state before loading new application
   if (!skipReset) {
     await prepareFullGameSwitch();
-    peAotLaunchId = launchId;
+    beginPeAotLaunch(launchId);
     if (await switchWwtRuntime(wwtModeFor(), () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
@@ -1730,7 +1733,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
   const prepared = preparedPendingBundle && preparedPendingBundle.payload === payload ? preparedPendingBundle.bundle : null;
   preparedPendingBundle = null;
   await prepareFullGameSwitch(prepared !== null);
-  peAotLaunchId = payload.launchId ?? 0;
+  beginPeAotLaunch(payload.launchId ?? 0);
 
   // Restart placeholder drawing
   placeholderActive = true;
@@ -1822,12 +1825,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
 
       if (!bundle) {
       const downloadToRam = async (): Promise<Uint8Array> => {
-        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, label: "0 MB" });
+        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, indeterminate: true, label: "0 MB" });
         const buf = await WgbCache.downloadWithProgress(url, (loaded, total) => {
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         });
         self.postMessage({ type: "loading_progress", phase: "starting", percent: 100, label: "" });
         return buf;
@@ -1848,7 +1851,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         }).catch((e) => {
           Logger.warn(LogCategory.SYSTEM, `WGB: streaming download failed (${e}) — falling back to in-RAM`);
           return null;
@@ -2092,6 +2095,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         self.postMessage({
             type: "loading_progress",
             phase: "prefetch",
+            indeterminate: criticalRels.length === 0,
             percent: 0,
             label: `0 / ${criticalRels.length} files`,
         });
@@ -2677,15 +2681,19 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
     const wwt = cpuBackend === "wwt";
     const createWwtRuntime = async () => {
       const { createWwtCpu } = await import("./wwt/cpu");
+      const canSkipPeAot = wwtMode === "fast" && typeof Worker !== "undefined";
       const cpu = await createWwtCpu({
         memorySize: ramSize,
         mode: wwtMode,
+        peAotSkipSignal: canSkipPeAot ? () => peAotLaunch.skip.signal : undefined,
         beginPeAot: module => {
-          const launchId = peAotLaunchId;
+          const { id: launchId, skip } = peAotLaunch;
           const attempt = ++peAotAttempt;
           return status => {
-            if (!launchId || peAotLaunchId !== launchId) return;
-            const message: PeAotProgress = { type: "pe_aot_progress", launchId, attempt, module, ...status };
+            if (!launchId || peAotLaunch.id !== launchId) return;
+            const message: PeAotProgress = {
+              type: "pe_aot_progress", launchId, attempt, module, canSkip: canSkipPeAot && !skip.signal.aborted, ...status,
+            };
             self.postMessage(message);
           };
         },
@@ -4073,6 +4081,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       report: libHleManager.getReport(),
       nativeLeaves: libHleManager.getNativeLeafSites(),
     });
+    return;
+  }
+
+  if (message?.type === "skip_pe_aot") {
+    if (peAotLaunch.id !== 0 && message.launchId === peAotLaunch.id) peAotLaunch.skip.abort();
     return;
   }
 
