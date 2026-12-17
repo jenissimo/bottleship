@@ -47,7 +47,7 @@ test("compiler progress reaches the parent without resolving the worker result",
     expect(CompileWorker.current.terminated).toBe(true);
 });
 
-test("a cold compile is bounded at 30 seconds even after progress", async () => {
+test("a cold compile is bounded at 10 seconds even after progress", async () => {
     let expire: (() => void) | undefined;
     let delay: number | undefined;
     const timer = spyOn(globalThis, "setTimeout").mockImplementation((callback, ms) => {
@@ -58,11 +58,11 @@ test("a cold compile is bounded at 30 seconds even after progress", async () => 
     try {
         const pending = new PeAotCompiler().compile(request);
         CompileWorker.current.emit({ type: "compiling", startedAt: 1234, work: { stage: "lift", completed: 128 } });
-        expect(delay).toBe(30_000);
+        expect(delay).toBe(10_000);
         expect(CompileWorker.current.terminated).toBe(false);
         expire!();
         await expect(pending).rejects.toBeInstanceOf(PeAotCompileTimeoutError);
-        await expect(pending).rejects.toMatchObject({ budgetMs: 30_000 });
+        await expect(pending).rejects.toMatchObject({ budgetMs: 10_000 });
         expect(CompileWorker.current.terminated).toBe(true);
     } finally {
         timer.mockRestore();

@@ -22,7 +22,7 @@ export type PeAotCompileMessage =
 
 // A cold linked translation is optional. Keep a pathological PE from delaying
 // guest entry indefinitely; demand translation remains available on ABI 11.
-const COLD_COMPILE_BUDGET_MS = 30_000;
+const COLD_COMPILE_BUDGET_MS = 10_000;
 
 export class PeAotCompileTimeoutError extends Error {
     constructor(readonly budgetMs: number) {
