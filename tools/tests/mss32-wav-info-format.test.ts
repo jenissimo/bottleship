@@ -1,3 +1,6 @@
+import { createMSSContext } from "../../src/worker/modules/mss32/context";
+import { createSampleExports } from "../../src/worker/modules/mss32/sample";
+import type { MSSSample } from "../../src/worker/modules/mss32/types";
 import { describe, expect, test } from "bun:test";
 import { createWavInfoExports } from "../../src/worker/modules/mss32/wav-info";
 import type { MSSContext } from "../../src/worker/modules/mss32/context";
@@ -59,4 +62,22 @@ describe("AIL_WAV_info reports the WAVE format tag", () => {
         expect(call("_AIL_WAV_info@8", [out, INFO])).toBe(1);
         expect(info()).toEqual({ format: 1, bits: 16, channels: 1, rate: 22050 });
     });
+});
+
+test("AIL_set_sample_info decodes a caller-provided Microsoft ADPCM block without a prior lookup", () => {
+    const memory = new Uint8Array(0x10000);
+    Mem.bind(() => memory);
+    const ctx = createMSSContext({ getCurrentMemory: () => memory } as never);
+    const sample = { id: 1, handle: 0x400 } as MSSSample;
+    ctx.samples.set(sample.handle, sample);
+    ctx.samplesById.set(sample.id, sample);
+    memory.set([0, 16, 0, 0, 8, 0, 4, 0], IMAGE);
+    const v = new DataView(memory.buffer);
+    [2, IMAGE, 8, 22050, 4, 1, 4, 8].forEach((value, i) => v.setUint32(INFO + 4 * i, value, true));
+    expect(ctx.wavFormatByDataPtr.size).toBe(0);
+    expect(createSampleExports(ctx).AIL_set_sample_info!({} as never, memory, [sample.handle, INFO])).toBe(1);
+    expect(sample.formatTag).toBe(2);
+    expect(sample.decodedData?.length).toBe(4);
+    expect(sample.decodedData![0]).toBe(1024 / 32768);
+    expect(sample.decodedData![1]).toBe(2048 / 32768);
 });
