@@ -93,7 +93,7 @@ export function createTimerExports(ctx: MSSContext): Record<string, ThunkImpleme
             if (timer.timerId) {
                 return 0;
             }
-            const periodMs = timer.freq > 0 ? Math.max(1, Math.floor(1000 / timer.freq)) : Math.max(1, timer.period || 15);
+            const periodMs = timer.freq > 0 ? Math.max(1, Math.floor(1000 / timer.freq)) : Math.max(1, Math.round((timer.period || 15000) / 1000));
             const system = System.getInstance();
             const scheduler = system.scheduler;
             if (!scheduler) {
