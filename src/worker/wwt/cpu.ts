@@ -724,7 +724,7 @@ export class WwtCpu {
         for (let i = 0; i < 8; i++) {
             const at = FPU_ST_OFFSET + i * F80_SIZE;
             h.setFloat64(at, g.getFloat64(A.FPU_ST + i * 8, true), true);
-            h.setUint16(at + 8, RELAXED_TAG, true);
+            h.setUint32(at + 8, RELAXED_TAG, true);
         }
         this.mxcsr[0] = this.cpuWord(cpu, A.MXCSR);
         this.bytes.copyWithin(this.reg_xmm.byteOffset, cpu + A.XMM, cpu + A.XMM + 128);
