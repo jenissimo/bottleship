@@ -298,7 +298,7 @@ export function materializeHleModuleImages(process: any): void {
     const extra = registry.getModuleNames()
         .map(n => n.toLowerCase())
         .filter(n => !(n in HLE_IMAGE_SLOT))
-        .sort();
+        .sort((a, b) => a === 'd3dxof' ? (b === 'd3dxof' ? 0 : 1) : b === 'd3dxof' ? -1 : (a < b ? -1 : a > b ? 1 : 0));
     let nextSlot = HLE_IMAGE_FIRST_FREE_SLOT;
     const planned: Array<{ name: string; slot: number }> = [];
     for (const [name, slot] of Object.entries(HLE_IMAGE_SLOT)) {
