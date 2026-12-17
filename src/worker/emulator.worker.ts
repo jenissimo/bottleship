@@ -58,7 +58,11 @@ let requestedWwtLinkage: unknown;
 let activeWwtMode: WwtMode = "fast";
 const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
-execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => statsOverlay.setExecHealth(snapshot));
+execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
+  statsOverlay.setExecHealth(snapshot);
+  const update = statsOverlay.hostSnapshot(snapshot);
+  if (update) self.postMessage(update);
+});
 setChildBootContext(() => ({
   jitMode: hostJitMode,
   jitReason: execHealth.getPolicyReason(),
@@ -1625,6 +1629,8 @@ async function importInstallerBundle(source: BuildSource) {
 
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
+  execHealth.reset();
+  statsOverlay.reset();
   stopChildProcesses();
   if (gameSessionActive) {
     Logger.log(LogCategory.SYSTEM, "[GameSwitch] full reset before loading new game");
@@ -3202,7 +3208,21 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       // NOTE: dispatch is NOT enabled yet (hc_enabled=0) — all thunks still go through JS.
       {
         const cpu = v86?.cpu || v86?.v86?.cpu;
-        if (cpu) preemptionManager.initialize(cpu);
+        if (cpu) {
+          preemptionManager.initialize(cpu);
+          const jitExports = cpu.wm?.exports;
+          execHealth.attach({
+            wwt,
+            // ABI 11 only counts preemption checks and emulated exits. ABI 12
+            // publishes RETIRED_INSNS into the shared CPU view at every yield.
+            readInsns: wwt && activeWwtMode === "fast" ? undefined : () => readRetiredInsns(cpu),
+            readInTickMs: () => workerTime.inTickTotalMs,
+            readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
+            readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
+            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
+            getJitConfig: typeof jitExports?.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
+          });
+        }
         if (cpu?.wm?.exports?.get_hypercall_page_ptr) {
           // DEV-only experiment knob (VITE_BS_JIT_OFF): boot with the JIT disabled so a device
           // that dies inside JIT codegen can be bisected without racing dbg.jitOff() against
@@ -3216,17 +3236,6 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
           const appliedJit = typeof cpu.wm.exports.get_jit_config === "function"
             ? [0, 4, 12].map(i => `${i}=${cpu.wm.exports.get_jit_config(i) >>> 0}`).join(",") : "unknown";
           Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}" (${execHealth.getPolicyReason()}): wrote ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",") || "nothing"}; applied ${appliedJit}`);
-          const jitExports = cpu.wm.exports;
-          execHealth.attach({
-            readInsns: () => readRetiredInsns(cpu),
-            readInTickMs: () => workerTime.inTickTotalMs,
-            readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
-            // Existing counters, read once per sample: HLE density and present rate are the
-            // two symptoms the slow hint needs besides low busy MIPS (issue #354).
-            readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
-            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
-            getJitConfig: typeof jitExports.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
-          });
           hypercallDataManager.initialize(cpu, preemptionManager.getHypercallPageBase());
           // Report the effective FPU mode this bundle booted with (manifest fpuStrict OR a
           // persisted dbg.relaxedFpu(false)) so the dev toolbar "FPU: Strict/Relaxed" button
@@ -4214,7 +4223,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   }
 
   if (message?.type === "toggle_stats_overlay") {
-    statsOverlay.setEnabled(!!message.enabled);
+    statsOverlay.setEnabled(!!message.enabled, cpuBackend === "wwt" && message.host === true);
   }
 
   // Dev-mode strict-FPU toggle: strict=true → relaxed-FPU OFF (full 80-bit x87), strict=false → relaxed ON.
