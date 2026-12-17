@@ -1549,6 +1549,20 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             // there are already coalesced by the MEM_IMAGE branch above).
             const surfaceEnd = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
             const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
+            const addressSpace = system.process?.addressSpace;
+            const high = addressSpace?.getLayoutBucket('HEAP_HIGH') ?? null;
+            const spills = addressSpace && high && pageBase + 0x1000 > high.base
+                ? addressSpace.findRegionsIntersecting(pageBase, 0x1000).filter(r => r.kind === 'SURFACE')
+                : [];
+            const boundBySpill = (end: number): number => {
+                if (!addressSpace || !high || end <= high.base) return end;
+                const from = Math.max(pageBase + 1, high.base);
+                let bound = end;
+                for (const r of addressSpace.findRegionsIntersecting(from, end - from)) {
+                    if (r.kind === 'SURFACE' && r.base > pageBase && r.base < bound) bound = (r.base & ~0xFFF) >>> 0;
+                }
+                return bound;
+            };
             const isBackedInterval = (a: number): boolean =>
                 (a >= MEM_HEAP_BASE && a < MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE) ||
                 (a >= MEM_ROM_BASE && a < MEM_SURFACE_BASE) ||
@@ -1621,9 +1635,21 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 const va = virtualAllocRegions.find(pageBase);
                 const free = freeVirtualPages.find(pageBase);
 
-                if (free) {
+                if (spills.length > 0) {
+                    let lowest = spills[0].base;
+                    let end = 0;
+                    for (const r of spills) {
+                        if (r.base < lowest) lowest = r.base;
+                        end = Math.max(end, r.base + r.size);
+                    }
+                    allocationBase = Math.min((lowest & ~0xFFF) >>> 0, pageBase);
+                    regionSize = Math.max(0x1000, Math.ceil(end / 0x1000) * 0x1000 - pageBase);
+                    memType = MEM_PRIVATE;
+                    protect = PAGE_READWRITE;
+                    state = MEM_COMMIT;
+                } else if (free) {
                     allocationBase = 0;
-                    regionSize = free.base + free.size - pageBase;
+                    regionSize = boundBySpill(free.base + free.size) - pageBase;
                     protect = PAGE_NOACCESS; memType = 0; state = MEM_FREE;
                 } else if (va) {
                     allocationBase = va.base;
@@ -1650,6 +1676,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                     consider(MEM_SURFACE_BASE);
                     for (const [base] of virtualAllocRegions) consider(base);
                     allocationBase = 0;
+                    nextBase = boundBySpill(nextBase);
                     regionSize = Math.max(0x1000, nextBase - pageBase);
                     protect = PAGE_NOACCESS;
                     memType = 0;

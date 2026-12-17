@@ -4,7 +4,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(8, 11, 16, 0.82);
+  background: rgb(4 9 14 / 82%);
   backdrop-filter: blur(2px);
   z-index: 20;
 }
@@ -14,13 +14,18 @@
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 32px 40px;
+  width: min(94%, 520px);
+  max-height: 92%;
+  overflow: auto;
+  touch-action: pan-y;
+  overflow-wrap: anywhere;
+  padding: clamp(16px, 4vw, 32px);
   border-radius: 18px;
-  background: linear-gradient(180deg, #131b27 0%, #0d141d 100%);
-  border: 1px solid #243246;
+  background: linear-gradient(145deg, #142d38, var(--ink-800) 64%);
+  border: 1px solid var(--line-3);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
   text-align: center;
-  min-width: 300px;
+  min-width: 0;
   animation: app__exit-pop 0.18s ease-out;
 }
 
@@ -37,26 +42,25 @@
   height: 52px;
   margin-bottom: 6px;
   border-radius: 50%;
-  background: rgba(120, 140, 165, 0.12);
-  color: #aebccf;
+  background: var(--surf-cyan);
+  color: var(--cyan-soft);
   font-size: 24px;
 }
 
 .app__exit-glyph--crash {
-  background: rgba(214, 90, 100, 0.16);
-  color: #f2b8be;
+  background: var(--surf-coral);
+  color: var(--coral-soft);
 }
 
 .app__exit-title {
-  font-size: 19px;
-  font-weight: 600;
-  color: #eef3fa;
-  letter-spacing: 0.2px;
+  font: 700 var(--fs-xl)/1.15 var(--font-display);
+  color: var(--fg-1);
+  letter-spacing: -.025em;
 }
 
 .app__exit-sub {
-  font-size: 13px;
-  color: #8595a8;
+  font: var(--fs-base)/1.5 var(--font-body);
+  color: #b6cbd0;
   margin-bottom: 8px;
 }
 
@@ -70,7 +74,7 @@
 .app__exit-report > summary {
   cursor: pointer;
   font-size: 12px;
-  color: #93a1b3;
+  color: var(--cyan-soft);
   user-select: none;
 }
 
@@ -91,25 +95,26 @@
 
 .app__exit-actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
   margin-top: 10px;
 }
 
 .app__exit-btn {
   padding: 9px 18px;
   border-radius: 9px;
-  border: 1px solid #2c3a4f;
-  background: #1a2433;
-  color: #cdd8e6;
-  font-size: 13px;
-  font-weight: 500;
+  border: 1px solid var(--line-2);
+  background: var(--surf-2);
+  color: var(--fg-1);
+  font: 600 var(--fs-sm) var(--font-body);
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s, transform 0.08s;
 }
 
 .app__exit-btn:hover {
-  background: #213047;
-  border-color: #3a4d68;
+  background: var(--surf-3);
+  border-color: var(--line-3);
 }
 
 .app__exit-btn:active {
@@ -117,14 +122,19 @@
 }
 
 .app__exit-btn--primary {
-  background: #2d6cdf;
-  border-color: #2d6cdf;
-  color: #fff;
+  background: var(--amber);
+  border-color: var(--amber);
+  color: var(--amber-ink);
 }
 
 .app__exit-btn--primary:hover {
-  background: #3b7bee;
-  border-color: #3b7bee;
+  background: var(--amber-soft);
+  border-color: var(--amber-soft);
+}
+
+.app__exit-card :is(button, summary):focus-visible {
+  outline: 2px solid var(--cyan-soft);
+  outline-offset: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

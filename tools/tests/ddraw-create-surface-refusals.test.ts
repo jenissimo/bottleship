@@ -11,12 +11,12 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { ComObjectFactory } from "../../src/worker/core/com/base-com-object";
-import { DirectDrawSurfaceObject } from "../../src/worker/modules/ddraw/com-objects";
+import { captureSurfaceState, DirectDrawSurfaceObject } from "../../src/worker/modules/ddraw/com-objects";
 import { createDirectDrawExports } from "../../src/worker/modules/ddraw/directdraw";
 import {
     DDERR_INVALIDPIXELFORMAT, DDERR_NOOVERLAYHW,
-    DDSCAPS_OFFSCREENPLAIN, DDSCAPS_OVERLAY, DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE, DDSCAPS_VIDEOMEMORY,
-    DDSD_CAPS, DDSD_HEIGHT, DDSD_WIDTH, DDSD_PIXELFORMAT, DDPF_FOURCC,
+    DDSCAPS_COMPLEX, DDSCAPS_MIPMAP, DDSCAPS_OFFSCREENPLAIN, DDSCAPS_OVERLAY, DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE, DDSCAPS_VIDEOMEMORY,
+    DDSD_CAPS, DDSD_HEIGHT, DDSD_WIDTH, DDSD_PIXELFORMAT, DDSD_MIPMAPCOUNT, DDPF_FOURCC,
     DDSURFACEDESC2_OFFSETS, DDPIXELFORMAT_OFFSETS, SUPPORTED_FOURCC_CODES,
 } from "../../src/worker/modules/ddraw/constants";
 
@@ -66,6 +66,7 @@ beforeEach(() => {
             handle: { value: nextHandle++ },
             getState: { value: () => state },
             setDDrawOwnerAddr: { value: () => {} },
+            setAttachedSurface: { value: (address: number) => { state.attachedSurfaceAddr = address; } },
         });
         objects.set(obj.handle, obj);
         created.push(state);
@@ -77,11 +78,12 @@ beforeEach(() => {
 afterEach(() => { for (const undo of restore) undo(); });
 
 /** CreateSurface with a DDPF_FOURCC pixel format carrying `code`. */
-function createSurface(caps: number, code: number, width = 64, height = 64): { hr: number; out: number } {
+function createSurface(caps: number, code: number, width = 64, height = 64, mipLevels = 0): { hr: number; out: number } {
     mem.fill(0, DESC, DESC + 124);
     const O = DDSURFACEDESC2_OFFSETS;
     view.setUint32(DESC, 124, true);
-    view.setUint32(DESC + O.flags, DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT, true);
+    view.setUint32(DESC + O.flags, DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT | (mipLevels ? DDSD_MIPMAPCOUNT : 0), true);
+    if (mipLevels) view.setUint32(DESC + O.mipMapCount, mipLevels, true);
     view.setUint32(DESC + O.height, height, true);
     view.setUint32(DESC + O.width, width, true);
     view.setUint32(DESC + O.caps, caps, true);
@@ -150,4 +152,16 @@ describe("one FourCC support set for GetFourCCCodes and CreateSurface", () => {
         }
         expect(created).toHaveLength(0);
     });
+});
+
+
+test("only the root of a mip chain owns sublevels, so a save cannot recurse", () => {
+    const caps = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX;
+    expect(createSurface(caps, fourCC("DXT1"), 4, 4, 3).hr).toBe(0);
+    expect(created).toHaveLength(3);
+    const [root, first, second] = created;
+    expect(root.mipSublevels).toEqual([first, second]);
+    expect(first.mipSublevels).toBeUndefined();
+    expect(second.mipSublevels).toBeUndefined();
+    expect(captureSurfaceState(root).mipSublevels).toHaveLength(2);
 });

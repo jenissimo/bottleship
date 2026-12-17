@@ -858,6 +858,7 @@ export class TextureStore {
     isDirty(index: number): boolean { return this.dirtyFlags[index] !== 0; }
     isLocked(index: number): boolean { return this.lockedPtrs[index] !== -1; }
     getLockedPtr(index: number): number { return this.lockedPtrs[index]; }
+    restoreLock(index: number): void { if (this.guestPtrs[index] >= 0) this.lockedPtrs[index] = this.guestPtrs[index]; }
 
     /**
      * The level-0 lock whose staging bytes contain `addr`, if any.

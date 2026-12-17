@@ -1,0 +1,43 @@
+.panel {
+  pointer-events: none;
+  position: absolute;
+  z-index: 4;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  width: 218px;
+  max-width: 90%;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px solid #8fe6f033;
+  background: rgb(4 13 17 / 90%);
+  color: #a4c3cb;
+  font: 11px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--sh-1);
+}
+
+.head, .row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.head { margin-bottom: 4px; }
+.head strong { font: 700 21px/1.05 var(--font-display); color: var(--cyan-soft); }
+.head strong span { font-size: 13px; }
+.row b { color: var(--fg-1); font-weight: 500; }
+.graph {
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin: 5px 0;
+  background: repeating-linear-gradient(to top, #8fe6f01a 0 1px, transparent 1px 50%);
+  stroke: var(--cyan);
+  fill: none;
+}
+
+@media (max-width: 560px), (max-height: 430px) {
+  .panel { width: 192px; font-size: 10px; padding: 6px 9px; }
+  .head strong { font-size: 17px; }
+  .graph { height: 20px; }
+}
