@@ -114,6 +114,8 @@ export const STARVATION_BOOST_QUANTA = 2;
 /** One pass examines at most 16 ready threads and boosts at most 10. */
 export const STARVATION_SCAN_COUNT = 16;
 export const STARVATION_BOOST_COUNT = 10;
+/** A new thread is preferred until its first wait, for at most this many quanta of its own running. */
+export const BOOTSTRAP_PREFERENCE_QUANTA = 8;
 
 // NT wait-completion boosts (KiUnwaitThread): base + increment, never past 15, decaying by one
 // per quantum end. Increments are the ones the signalling side passes.
@@ -206,6 +208,7 @@ export interface SchedulerState {
     mainThreadId: number;
     runQueue: number[];
     bootstrapUntilFirstWait: number[];
+    bootstrapRan: Array<[number, number, number]>;
     tlsSlots: number[];
     nextTlsIndex: number;
     criticalSectionOwners: number[][];
@@ -472,12 +475,15 @@ export class Scheduler {
         const insns = cpu ? readRetiredInsns(cpu) : -1;
         if (this.currentThreadId !== null) {
             const id = this.currentThreadId;
+            const ran = this.bootstrapRan.get(id);
             if (this.threadCpuMarkMs > 0) {
                 this.threadCpuMs.set(id, (this.threadCpuMs.get(id) ?? 0) + (now - this.threadCpuMarkMs));
+                if (ran) ran[0] += now - this.threadCpuMarkMs;
             }
             if (this.threadInsnMark >= 0 && insns >= 0) {
                 const delta = (insns - this.threadInsnMark) >>> 0;
                 this.threadRetiredInsns.set(id, (this.threadRetiredInsns.get(id) ?? 0) + delta);
+                if (ran) ran[1] += delta;
             }
         }
         this.threadCpuMarkMs = now;
@@ -634,6 +640,7 @@ export class Scheduler {
 
     /** New threads run until their first blocking wait so SetEvent cannot be missed. */
     private bootstrapUntilFirstWait = new Set<number>();
+    private bootstrapRan = new Map<number, [number, number]>();
 
     // Yield-to-host (duration in ms, consumed by tick boundary)
     private yieldToHostMs = 0;
@@ -873,6 +880,7 @@ export class Scheduler {
 
     captureState(ref: (obj: unknown, where: string) => number): SchedulerState {
         this.syncObjects.syncFromMirrors();
+        this.accumThreadCpu();
         const threads: SavedThread[] = [];
         for (const t of this.threads.values()) {
             if (this.activeOwnedApcs.get(t.id)?.size) throw new Error(`thread ${t.id}: an APC callback is running`);
@@ -900,6 +908,7 @@ export class Scheduler {
             mainThreadId: this.mainThreadId,
             runQueue: [...this.runQueue],
             bootstrapUntilFirstWait: [...this.bootstrapUntilFirstWait],
+            bootstrapRan: [...this.bootstrapRan].map(([id, [ms, insns]]) => [id, ms, insns]),
             tlsSlots: [...this.tlsSlots],
             nextTlsIndex: this.nextTlsIndex,
             criticalSectionOwners: [...this.criticalSectionOwners],
@@ -952,6 +961,10 @@ export class Scheduler {
         this.mainThreadId = state.mainThreadId;
         this.runQueue = [...state.runQueue];
         this.bootstrapUntilFirstWait = new Set(state.bootstrapUntilFirstWait);
+        this.bootstrapRan = new Map(state.bootstrapUntilFirstWait.map(id => [id, [0, 0]]));
+        for (const [id, ms, insns] of state.bootstrapRan ?? []) if (this.bootstrapRan.has(id)) this.bootstrapRan.set(id, [ms, insns]);
+        this.threadCpuMarkMs = 0;
+        this.threadInsnMark = -1;
         this.tlsSlots = new Set(state.tlsSlots);
         this.nextTlsIndex = state.nextTlsIndex;
         this.criticalSectionOwners = new Map(state.criticalSectionOwners.map(([a, t]) => [a, t]));
@@ -1023,6 +1036,7 @@ export class Scheduler {
         this.lastBalanceScanMs = 0;
         this.processPriorityClass = NORMAL_PRIORITY_CLASS;
         this.bootstrapUntilFirstWait.clear();
+        this.bootstrapRan.clear();
         this.idleAnchorWallMs = 0;
         this.criticalSectionOwners.clear();
         this.csLockSemaphores.clear();
@@ -2193,7 +2207,7 @@ export class Scheduler {
         }
 
         // Pick next thread
-        const next = this.pickNextRunnable(current?.id);
+        const next = this.pickNextRunnable(current?.id, cpu);
         if (!next) {
             this.roundTripStats.noRunnable++;
             if (current?.state === ThreadState.SUSPENDED && this.spinLoopBase > 0) {
@@ -2689,6 +2703,7 @@ export class Scheduler {
     enqueueBootstrapToFirstWait(threadId: number): void {
         if (!this.threads.has(threadId)) return;
         this.bootstrapUntilFirstWait.add(threadId);
+        this.bootstrapRan.set(threadId, [0, 0]);
         this.removeFromRunQueue(threadId);
         this.runQueue.unshift(threadId);
     }
@@ -5801,6 +5816,7 @@ export class Scheduler {
 
         if (newState === ThreadState.WAITING || newState === ThreadState.TERMINATED) {
             this.bootstrapUntilFirstWait.delete(thread.id);
+            this.bootstrapRan.delete(thread.id);
         }
         if (newState === ThreadState.TERMINATED && this.fpuLiveOwnerThreadId === thread.id) {
             this.fpuLiveOwnerThreadId = null;
@@ -5870,7 +5886,15 @@ export class Scheduler {
         return !!t && t.state === ThreadState.READY && t.suspendCount === 0;
     }
 
-    private pickNextRunnable(excludeId?: number): Thread | null {
+    private bootstrapPreferenceSpent(t: Thread, cpu: V86Cpu): boolean {
+        const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number } | undefined)?.wallClockQuantumMs;
+        const ran = this.bootstrapRan.get(t.id) ?? [0, 0];
+        if (wallQuantum !== undefined) return ran[0] >= BOOTSTRAP_PREFERENCE_QUANTA * wallQuantum;
+        const budget = BOOTSTRAP_PREFERENCE_QUANTA * this.config.minQuantumMs * TARGET_INSN_PER_MS;
+        return ran[1] >= budget;
+    }
+
+    private pickNextRunnable(excludeId: number | undefined, cpu: V86Cpu): Thread | null {
         if (this.runQueue.length === 0) return null;
 
         const floor = this.dispatchFloor;
@@ -5879,6 +5903,11 @@ export class Scheduler {
         for (const id of this.bootstrapUntilFirstWait) {
             if (id !== excludeId) {
                 const t = this.threads.get(id);
+                if (t && this.bootstrapPreferenceSpent(t, cpu)) {
+                    this.bootstrapUntilFirstWait.delete(id);
+                    this.bootstrapRan.delete(id);
+                    continue;
+                }
                 if (this.isRunnable(t) && this.effectivePriority(t) >= floor) return t;
             }
         }
