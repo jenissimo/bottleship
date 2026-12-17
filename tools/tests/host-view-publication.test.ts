@@ -337,7 +337,10 @@ test('an oversized windowed presentation leaves display queries and the live Dir
     const system = System.getInstance();
     const user = createSystemExports();
     const display = { width: 640, height: 480, bpp: 16, refresh: 60 };
-    const primary = { width: 640, height: 480, pitch: 1280, caps: 0x200, surfacePtr: 0, format: { rgbBitCount: 16 } };
+    mem = new Uint8Array(0x10000 + 1280 * 480);
+    Object.assign(system.process.v86!, { mem8: mem });
+    mem[mem.length - 1] = 0x5a;
+    const primary = { width: 640, height: 480, pitch: 1280, caps: 0x200, surfacePtr: 0x10000, format: { rgbBitCount: 16 } };
     const dd = {
         display, cooperative: { exclusive: false }, surfaces: { primary: 0x3000 },
         resourceProvider: { getComObjectByAddress: (p: number) => p === 0x3000 ? { getState: () => primary } : null },
@@ -353,6 +356,8 @@ test('an oversized windowed presentation leaves display queries and the live Dir
         expect([Mem.readUint32(0x4000 + 172), Mem.readUint32(0x4000 + 176)]).toEqual([640, 480]);
         expect(surface.IDirectDrawSurface7_GetSurfaceDesc!({} as never, mem, [dd.surfaces.primary, 0x5000])).toBe(0);
         expect([Mem.readUint32(0x500c), Mem.readUint32(0x5008), Mem.readUint32(0x5010)]).toEqual([640, 480, 1280]);
+        expect(Mem.readUint32(0x5024)).toBe(0x10000);
+        expect(mem[mem.length - 1]).toBe(0x5a);
         expect(display).toEqual({ width: 640, height: 480, bpp: 16, refresh: 60 });
     };
     installHostViewPolicy({ registerForegroundWindowObserver: () => {} } as never);
@@ -372,6 +377,10 @@ test('an oversized windowed presentation leaves display queries and the live Dir
         refreshHostView();
         expect(view()).toEqual({ x: 0, y: 0, width: 640, height: 480 });
         dd.cooperative.exclusive = false;
+        win.x = 40;
+        refreshHostView();
+        expect(view()).toEqual({ x: 40, y: 0, width: 600, height: 480 });
+        win.x = 0;
         win.width = 512;
         win.height = 384;
         refreshHostView();
