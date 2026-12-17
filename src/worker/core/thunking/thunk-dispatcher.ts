@@ -1011,6 +1011,10 @@ export class ThunkDispatcher {
         return this._callbackManager;
     }
 
+    getCurrentThunkStubAddress(): number {
+        return this.thunkGenerator.getStubById(this.lastThunkId)?.address ?? 0;
+    }
+
     /**
      * Called by Scheduler when switching threads.
      * Saves current thread's ESP tracking and restores new thread's state.
