@@ -123,6 +123,7 @@ export const DDLOCK_NODIRTYUPDATE = 0x00010000;
 
 // DDBLT flags for Blt
 export const DDBLT_COLORFILL = 0x00000400;
+export const DDBLT_DDFX = 0x00000800;
 export const DDBLT_KEYSRC = 0x00008000;
 export const DDBLT_KEYDEST = 0x00002000;
 export const DDBLT_KEYSRCOVERRIDE = 0x00010000;
@@ -132,8 +133,11 @@ export const DDBLT_DEPTHFILL = 0x02000000;
 export const DDBLT_WAIT = 0x01000000;
 
 // DDBLTFX structure (ddraw.h) - used for Blt override fields
+export const DDBLTFX_MIRRORLEFTRIGHT = 0x00000002;
+export const DDBLTFX_MIRRORUPDOWN = 0x00000004;
 export const DDBLTFX_SIZE = 104;
 export const DDBLTFX_OFFSETS = {
+    effects: 4,              // dwDDFX
     rop: 8,                  // dwROP
     fillColor: 80,            // dwFillColor
     ddckDestColorkey: 88,     // DDCOLORKEY (8 bytes)
