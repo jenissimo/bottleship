@@ -10,11 +10,13 @@ import { System, type HostView } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { getVirtualScreenRect, windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { growScreenForPresentedRoot, installHostViewPolicy, refreshHostView, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
+import { createSystemExports } from '../../src/worker/modules/user32/system';
+import { createSurfaceExports } from '../../src/worker/modules/ddraw/surface';
+import { installHostViewPolicy, refreshHostView, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
 import { EmulatorConfig } from '../../src/worker/core/emulator-config-manager';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { publishPresentedClient, setPresentingDeviceWindowListener } from '../../src/worker/runtime/windowing/fullscreen-window';
-import { clearPresentedClientRect } from '../../src/worker/backends/webgpu/shared/present-geometry';
+import { clearPresentedClientRect, presentedClientPlacement, setGuestView } from '../../src/worker/backends/webgpu/shared/present-geometry';
 
 const WS_VISIBLE = 0x10000000;
 const WS_POPUP = 0x80000000;
@@ -331,30 +333,53 @@ test('the GDI menu occupies the strip above the foreground window client view', 
     expect(view()).toEqual({ x: 40, y: 21, width: 560, height: 419 });
 });
 
-test('a presented window larger than the screen grows the screen to hold it; an unpresented one stays clipped', () => {
+test('an oversized windowed presentation leaves display queries and the live DirectDraw primary unchanged', () => {
+    const system = System.getInstance();
+    const user = createSystemExports();
+    const display = { width: 640, height: 480, bpp: 16, refresh: 60 };
+    const primary = { width: 640, height: 480, pitch: 1280, caps: 0x200, surfacePtr: 0, format: { rgbBitCount: 16 } };
+    const dd = {
+        display, cooperative: { exclusive: false }, surfaces: { primary: 0x3000 },
+        resourceProvider: { getComObjectByAddress: (p: number) => p === 0x3000 ? { getState: () => primary } : null },
+    };
+    (system as unknown as { ddrawContext: unknown }).ddrawContext = dd;
+    const surface = createSurfaceExports(dd as never);
+    const checkMode = () => {
+        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 640, bottom: 480 });
+        expect(system.emulatedDisplayMode).toMatchObject({ width: 640, height: 480 });
+        expect(user.GetSystemMetrics!({} as never, mem, [0])).toBe(640);
+        expect(user.GetSystemMetrics!({} as never, mem, [1])).toBe(480);
+        expect(user.EnumDisplaySettingsW!({} as never, mem, [0, -1, 0x4000])).toBe(1);
+        expect([Mem.readUint32(0x4000 + 172), Mem.readUint32(0x4000 + 176)]).toEqual([640, 480]);
+        expect(surface.IDirectDrawSurface7_GetSurfaceDesc!({} as never, mem, [dd.surfaces.primary, 0x5000])).toBe(0);
+        expect([Mem.readUint32(0x500c), Mem.readUint32(0x5008), Mem.readUint32(0x5010)]).toEqual([640, 480, 1280]);
+        expect(display).toEqual({ width: 640, height: 480, bpp: 16, refresh: 60 });
+    };
     installHostViewPolicy({ registerForegroundWindowObserver: () => {} } as never);
     try {
-        makeWindow(HWND, POPUP, 0, 0, 640, 480);
+        const win = makeWindow(HWND, POPUP, 0, 0, 640, 480);
         publishPresentedClient(HWND);
-        published.length = 0;
-        windows.get(HWND)!.width = 1280; windows.get(HWND)!.height = 960;
-        makeWindow(OTHER, FRAMED, 0, 0, 900, 700);
-        foreground = OTHER;
-        growScreenForPresentedRoot();
-        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 640, bottom: 480 });
-        windows.delete(OTHER);
-        foreground = HWND;
+        checkMode();
+        win.width = 1280;
+        win.height = 960;
         refreshHostView();
-        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 1280, bottom: 960 });
-        expect(System.getInstance().emulatedDisplayMode).toMatchObject({ width: 1280, height: 960 });
+        checkMode();
         expect(view()).toEqual({ x: 0, y: 0, width: 1280, height: 960 });
-        windows.get(HWND)!.width = 1024; windows.get(HWND)!.height = 768;
+        setGuestView(0, 0, view()!.width, view()!.height);
+        publishPresentedClient(HWND);
+        expect(presentedClientPlacement().whole).toBe(true);
+        dd.cooperative.exclusive = true;
         refreshHostView();
-        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 1280, bottom: 960 });
-        expect(view()).toEqual({ x: 0, y: 0, width: 1024, height: 768 });
-        expect(published).toEqual([{ x: 0, y: 0, width: 1280, height: 960 }, { x: 0, y: 0, width: 1024, height: 768 }]);
+        expect(view()).toEqual({ x: 0, y: 0, width: 640, height: 480 });
+        dd.cooperative.exclusive = false;
+        win.width = 512;
+        win.height = 384;
+        refreshHostView();
+        expect(view()).toEqual({ x: 0, y: 0, width: 512, height: 384 });
+        checkMode();
     } finally {
         publishPresentedClient(0);
+        setGuestView(0, 0, 0, 0);
         clearPresentedClientRect();
         setPresentingDeviceWindowListener(null);
     }

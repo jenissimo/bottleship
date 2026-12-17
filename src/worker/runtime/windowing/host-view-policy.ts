@@ -80,9 +80,11 @@ export function selectHostView(out: HostView): void {
     // Include the GDI menu on the same screen plane used for rendering and input.
     const menuHeight = root.hMenu && !presentingDeviceWindow() ? MENU_BAR_HEIGHT : 0;
     const x0 = Math.max(screen.left, root.x), y0 = Math.max(screen.top, root.y - menuHeight);
-    const x1 = Math.min(screen.right, root.x + root.width), y1 = Math.min(screen.bottom, root.y + root.height);
+    const fullClient = root.x === screen.left && root.y === screen.top && presentingDeviceWindow() === root.handle;
+    const x1 = fullClient ? root.x + root.width : Math.min(screen.right, root.x + root.width);
+    const y1 = fullClient ? root.y + root.height : Math.min(screen.bottom, root.y + root.height);
     if (x1 <= x0 || y1 <= y0) return;
-    if (x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
+    if (!fullClient && x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
 
     for (const win of windows.values()) {
         if (!win.visible || !isTopLevel(win) || win.width <= 0 || win.height <= 0) continue;
@@ -97,20 +99,8 @@ export function selectHostView(out: HostView): void {
     out.height = y1 - y0;
 }
 
-export function growScreenForPresentedRoot(): void {
-    const system = System.getInstance();
-    if (EmulatorConfig.getInstance().showWholeDesktop || system.ddrawContext?.cooperative?.exclusive) return;
-    const root = foregroundRoot(system.windowManager?.getForegroundHwnd?.() ?? 0);
-    if (!root || !root.visible || (root.style & WS_MINIMIZE) !== 0 || !presentsIntoRoot(root)) return;
-    const screen = getVirtualScreenRect();
-    if (root.x < screen.left || root.y < screen.top || root.width <= 0 || root.height <= 0) return;
-    const right = root.x + root.width, bottom = root.y + root.height;
-    if (right <= screen.right && bottom <= screen.bottom) return;
-    system.requestHostResize(Math.max(right, screen.right) - screen.left, Math.max(bottom, screen.bottom) - screen.top, { modeSet: true });
-}
-
+/** Re-derive V after anything it depends on changed; publishes only a change. */
 export function refreshHostView(): void {
-    growScreenForPresentedRoot();
     System.getInstance().refreshHostView();
 }
 
