@@ -385,12 +385,13 @@ export class OpenAL implements IModule {
             return getCtrl(src.sab, CTRL_STATE) === STATE_STOPPED ? 0 : getCtrl(src.sab, CTRL_PLAY_CURSOR);
         }
         if (!src.stream) return 0;
-        this.pumpStream(src);
         const st = src.stream;
+        const played = this.streamPlayed(st);
+        this.retirePlayed(src, played);
         const head = src.queue.find(e => e.bytes > 0);
-        if (!st || !head) return 0;
+        if (!head) return 0;
         const start = head.end >= 0 ? head.end - head.bytes : st.written - head.appended;
-        const into = Math.min(Math.max(0, this.streamPlayed(st) - start), head.bytes);
+        const into = Math.min(Math.max(0, played - start), head.bytes);
         return into - into % st.frameBytes;
     }
 
@@ -1342,6 +1343,16 @@ export class OpenAL implements IModule {
         };
     }
 
+    private retirePlayed(src: ALSource, played: number): void {
+        while (src.queue.length > 0 && src.queue[0]!.end >= 0 && src.queue[0]!.end <= played) {
+            src.processedBuffers.push(src.queue.shift()!.bufId);
+        }
+        if (src.state === AL_PLAYING && src.stream && src.queue.length === 0 && played >= src.stream.written) {
+            this.releaseStream(src);
+            src.state = AL_STOPPED;
+        }
+    }
+
     /**
      * Advance a streaming source: top the ring up from the queue, retire what the
      * worklet has played, and stop the source when the queue runs out.
@@ -1398,16 +1409,7 @@ export class OpenAL implements IModule {
         }
 
         // Retire everything the worklet has played through.
-        const played = this.streamPlayed(st);
-        while (src.queue.length > 0 && src.queue[0]!.end >= 0 && src.queue[0]!.end <= played) {
-            src.processedBuffers.push(src.queue.shift()!.bufId);
-        }
-
-        // Underrun with an empty queue is the end of the stream, exactly as in real AL.
-        if (src.queue.length === 0 && played >= st.written) {
-            this.releaseStream(src);
-            src.state = AL_STOPPED;
-        }
+        this.retirePlayed(src, this.streamPlayed(st));
     }
 
     reset(): void {

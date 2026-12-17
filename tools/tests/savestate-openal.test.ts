@@ -141,7 +141,7 @@ test("both modules register as participants covering their DLLs", () => {
     }
 });
 
-test("a cursor inside the second buffer is captured as one observation: first buffer processed, offset inside the second", () => {
+test.each([false, true])("capture retires the first buffer and resumes inside the second (paused=%s)", paused => {
     const { al, call, gen } = module();
     call("alcMakeContextCurrent", call("alcCreateContext", call("alcOpenDevice", 0), 0));
     const stream = gen("alGenSources");
@@ -155,11 +155,13 @@ test("a cursor inside the second buffer is captured as one observation: first bu
     call("alSourceQueueBuffers", stream, 2, SCRATCH);
     call("alSourcePlay", stream);
     setCtrl(posted.find(m => m.type === "audio_register")!.payload!.sab!, CTRL_PLAY_CURSOR, 4196);
+    if (paused) call("alSourcePause", stream);
 
     const saved = al.captureSavestate();
     expect(saved.sources[0]!.queue).toEqual([b]);
     expect(saved.sources[0]!.processedBuffers).toEqual([a]);
     expect(saved.sources[0]!.playOffset).toBe(100);
+    expect(saved.sources[0]!.state).toBe(paused ? AL_PAUSED : AL_PLAYING);
 
     const { al: fresh } = module();
     posted = [];
