@@ -10,11 +10,13 @@ import { System, type HostView } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { getVirtualScreenRect, windows, type WindowInfo } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { installHostViewPolicy, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
+import { createSystemExports } from '../../src/worker/modules/user32/system';
+import { createSurfaceExports } from '../../src/worker/modules/ddraw/surface';
+import { installHostViewPolicy, refreshHostView, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
 import { EmulatorConfig } from '../../src/worker/core/emulator-config-manager';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { publishPresentedClient, setPresentingDeviceWindowListener } from '../../src/worker/runtime/windowing/fullscreen-window';
-import { clearPresentedClientRect } from '../../src/worker/backends/webgpu/shared/present-geometry';
+import { clearPresentedClientRect, presentedClientPlacement, setGuestView } from '../../src/worker/backends/webgpu/shared/present-geometry';
 
 const WS_VISIBLE = 0x10000000;
 const WS_POPUP = 0x80000000;
@@ -329,4 +331,65 @@ test('the GDI menu occupies the strip above the foreground window client view', 
     makeWindow(HWND, FRAMED, 40, 40, 560, 400, { hMenu: 0x50001 });
     System.getInstance().refreshHostView();
     expect(view()).toEqual({ x: 40, y: 21, width: 560, height: 419 });
+});
+
+test('an oversized windowed presentation leaves display queries and the live DirectDraw primary unchanged', () => {
+    const system = System.getInstance();
+    const user = createSystemExports();
+    const display = { width: 640, height: 480, bpp: 16, refresh: 60 };
+    mem = new Uint8Array(0x10000 + 1280 * 480);
+    Object.assign(system.process.v86!, { mem8: mem });
+    mem[mem.length - 1] = 0x5a;
+    const primary = { width: 640, height: 480, pitch: 1280, caps: 0x200, surfacePtr: 0x10000, format: { rgbBitCount: 16 } };
+    const dd = {
+        display, cooperative: { exclusive: false }, surfaces: { primary: 0x3000 },
+        resourceProvider: { getComObjectByAddress: (p: number) => p === 0x3000 ? { getState: () => primary } : null },
+    };
+    (system as unknown as { ddrawContext: unknown }).ddrawContext = dd;
+    const surface = createSurfaceExports(dd as never);
+    const checkMode = () => {
+        expect(getVirtualScreenRect()).toEqual({ left: 0, top: 0, right: 640, bottom: 480 });
+        expect(system.emulatedDisplayMode).toMatchObject({ width: 640, height: 480 });
+        expect(user.GetSystemMetrics!({} as never, mem, [0])).toBe(640);
+        expect(user.GetSystemMetrics!({} as never, mem, [1])).toBe(480);
+        expect(user.EnumDisplaySettingsW!({} as never, mem, [0, -1, 0x4000])).toBe(1);
+        expect([Mem.readUint32(0x4000 + 172), Mem.readUint32(0x4000 + 176)]).toEqual([640, 480]);
+        expect(surface.IDirectDrawSurface7_GetSurfaceDesc!({} as never, mem, [dd.surfaces.primary, 0x5000])).toBe(0);
+        expect([Mem.readUint32(0x500c), Mem.readUint32(0x5008), Mem.readUint32(0x5010)]).toEqual([640, 480, 1280]);
+        expect(Mem.readUint32(0x5024)).toBe(0x10000);
+        expect(mem[mem.length - 1]).toBe(0x5a);
+        expect(display).toEqual({ width: 640, height: 480, bpp: 16, refresh: 60 });
+    };
+    installHostViewPolicy({ registerForegroundWindowObserver: () => {} } as never);
+    try {
+        const win = makeWindow(HWND, POPUP, 0, 0, 640, 480);
+        publishPresentedClient(HWND);
+        checkMode();
+        win.width = 1280;
+        win.height = 960;
+        refreshHostView();
+        checkMode();
+        expect(view()).toEqual({ x: 0, y: 0, width: 1280, height: 960 });
+        setGuestView(0, 0, view()!.width, view()!.height);
+        publishPresentedClient(HWND);
+        expect(presentedClientPlacement().whole).toBe(true);
+        dd.cooperative.exclusive = true;
+        refreshHostView();
+        expect(view()).toEqual({ x: 0, y: 0, width: 640, height: 480 });
+        dd.cooperative.exclusive = false;
+        win.x = 40;
+        refreshHostView();
+        expect(view()).toEqual({ x: 40, y: 0, width: 600, height: 480 });
+        win.x = 0;
+        win.width = 512;
+        win.height = 384;
+        refreshHostView();
+        expect(view()).toEqual({ x: 0, y: 0, width: 512, height: 384 });
+        checkMode();
+    } finally {
+        publishPresentedClient(0);
+        setGuestView(0, 0, 0, 0);
+        clearPresentedClientRect();
+        setPresentingDeviceWindowListener(null);
+    }
 });

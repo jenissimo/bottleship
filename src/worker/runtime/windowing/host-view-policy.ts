@@ -80,9 +80,11 @@ export function selectHostView(out: HostView): void {
     // Include the GDI menu on the same screen plane used for rendering and input.
     const menuHeight = root.hMenu && !presentingDeviceWindow() ? MENU_BAR_HEIGHT : 0;
     const x0 = Math.max(screen.left, root.x), y0 = Math.max(screen.top, root.y - menuHeight);
-    const x1 = Math.min(screen.right, root.x + root.width), y1 = Math.min(screen.bottom, root.y + root.height);
+    const fullClient = root.x === screen.left && root.y === screen.top && presentingDeviceWindow() === root.handle;
+    const x1 = fullClient ? root.x + root.width : Math.min(screen.right, root.x + root.width);
+    const y1 = fullClient ? root.y + root.height : Math.min(screen.bottom, root.y + root.height);
     if (x1 <= x0 || y1 <= y0) return;
-    if (x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
+    if (!fullClient && x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
 
     for (const win of windows.values()) {
         if (!win.visible || !isTopLevel(win) || win.width <= 0 || win.height <= 0) continue;
