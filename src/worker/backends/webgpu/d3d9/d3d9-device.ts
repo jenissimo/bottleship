@@ -551,6 +551,24 @@ function unhandledOpMagenta(): boolean {
 // silently resolves to UV set 0 with no texgen flag visible.
 const D3DTSS_TEXCOORDINDEX = 11;
 const D3DTOP_DISABLE = 1;
+
+function operationSamplesTexture(op: number, arg1: number, arg2: number, arg0: number): boolean {
+    const texture = 2;
+    const mask = 0xf;
+    switch (op) {
+        case D3DTOP_DISABLE: return false;
+        case 2: return (arg1 & mask) === texture;
+        case 3: return (arg2 & mask) === texture;
+        case 13:
+        case 15:
+        case 17:
+        case 22:
+        case 23: return true;
+        default:
+            return (arg1 & mask) === texture || (arg2 & mask) === texture ||
+                ((op === 25 || op === 26) && (arg0 & mask) === texture);
+    }
+}
 // Fixed-function skinning state. Valid XYZBn/declaration blend inputs are lowered by emitFfpShader;
 // malformed combinations are rejected at pipeline resolution rather than transformed by WORLD.
 const D3DRS_VERTEXBLEND = 151;
@@ -6711,12 +6729,8 @@ export class D3D9Device {
         };
         for (let s = 0; s < Math.max(1, stageCount); s++) {
             const noTex = this.stateTracker.getTexture(s) === null;
-            // Stage 0 defaults to MODULATE/SELECTARG1; every stage above it defaults to
-            // DISABLE, and collapses to DISABLE outright once its texture goes away —
-            // sampling the fallback white would MODULATE the base texture by a blank stage.
-            const first = s === 0;
             const st = this.ffpStagePool[s] ??= D3D9Device.emptyStage();
-            st.colorOp = first ? ts(s, D3DTSS_COLOROP) : (noTex ? D3DTOP_DISABLE : ts(s, D3DTSS_COLOROP));
+            st.colorOp = ts(s, D3DTSS_COLOROP);
             st.colorArg1 = tsArg(s, noTex, D3DTSS_COLORARG1);
             st.colorArg2 = tsArg(s, noTex, D3DTSS_COLORARG2);
             st.alphaOp = ts(s, D3DTSS_ALPHAOP);
@@ -10948,7 +10962,13 @@ export class D3D9Device {
         for (let s = 1; s < FFP_MAX_STAGES; s++) {
             const op = this.textureStageStates.get(this.makeStageStateKey(s, D3DTSS_COLOROP));
             if (op === undefined || op === D3DTOP_DISABLE) break;
-            if (this.stateTracker.getTexture(s) === null) break;
+            if (this.stateTracker.getTexture(s) === null) {
+                if (operationSamplesTexture(op, this.getTextureStageState(s, D3DTSS_COLORARG1),
+                    this.getTextureStageState(s, D3DTSS_COLORARG2), this.getTextureStageState(s, D3DTSS_COLORARG0))) break;
+                if (op !== 24 && operationSamplesTexture(this.getTextureStageState(s, D3DTSS_ALPHAOP),
+                    this.getTextureStageState(s, D3DTSS_ALPHAARG1), this.getTextureStageState(s, D3DTSS_ALPHAARG2),
+                    this.getTextureStageState(s, D3DTSS_ALPHAARG0))) break;
+            }
             n = s + 1;
         }
         return n;

@@ -184,3 +184,51 @@ describe("bound texture DIMENSION is part of the pipeline cache key", () => {
         expect(key(1 << 4, 1 << 5, 1)).toBe(key(0, 0, 1));
     });
 });
+
+describe("D3D9 arithmetic stages without a texture binding", () => {
+    function device() {
+        const d = Object.create(D3D9Device.prototype);
+        d.textureStageStates = new Map();
+        d.stateTracker = { getTexture: (s: number) => s === 1 ? null : s };
+        d.ffpStages = [];
+        d.ffpStagePool = [];
+        const set = (s: number, type: number, v: number) => d.textureStageStates.set(d.makeStageStateKey(s, type), v);
+        set(0, 28, 5);
+        set(1, 1, 5);
+        set(1, 2, 5);
+        set(1, 3, 6);
+        set(1, 4, 2);
+        set(1, 5, 5);
+        set(1, 32, 0xff808080);
+        return { d, set };
+    }
+
+    test("TEMP multiplied by CONSTANT retains glyph alpha and writes CURRENT", () => {
+        const { d } = device();
+        expect(d.activeStageCount()).toBe(2);
+        const stages = d.resolveFfpStages(d.activeStageCount());
+        expect(stages[0].resultArg).toBe(5);
+        expect(stages[1]).toMatchObject({ colorOp: 5, colorArg1: 5, colorArg2: 6, alphaOp: 2, alphaArg1: 5, resultArg: 1 });
+        expect(stages[1].constant.r).toBeCloseTo(128 / 255);
+    });
+
+    test("only consumed selectors require a texture, including modifiers and third arguments", () => {
+        const { d, set } = device();
+        set(2, 1, 4);
+        set(1, 26, 0x12);
+        set(1, 6, 0x22);
+        expect(d.activeStageCount()).toBe(3);
+        set(1, 4, 3);
+        expect(d.activeStageCount()).toBe(1);
+        set(1, 4, 1);
+        for (const op of [13, 15, 17, 22, 23, 25, 26]) {
+            set(1, 1, op);
+            expect(d.activeStageCount()).toBe(1);
+        }
+        set(1, 1, 4);
+        set(1, 2, 2);
+        expect(d.activeStageCount()).toBe(1);
+        set(1, 1, 1);
+        expect(d.activeStageCount()).toBe(1);
+    });
+});
