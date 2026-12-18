@@ -66,6 +66,34 @@ test("one complete directory enumeration serves many distinct cold file opens", 
     expect(yielded).toBe(n);
 });
 
+test("concurrent file commits enumerate their shared directory once", async () => {
+    const count = 64;
+    const paths = Array.from({length: count}, (_, i) => write("File" + i + ".bin", [i]));
+    let enumerations = 0;
+    FakeDirHandle.prototype.entries = async function* () {
+        if (this === folder) enumerations++;
+        yield* originalEntries.call(this);
+    };
+    await Promise.all(paths.map(path => vfs.flushFile(path)));
+    expect(enumerations).toBe(1);
+    expect(folder.children.size).toBe(count);
+    for (let i = 0; i < count; i++) {
+        const handle = await folder.getFileHandle("File" + i + ".bin");
+        expect([...handle.file.data]).toEqual([i]);
+    }
+});
+
+test("queued file creates share case identity and later creates refresh it", async () => {
+    await Promise.all([
+        overlay.getFileHandle("C:\\Files\\Leaf.bin", true),
+        overlay.getFileHandle("C:\\Files\\leaf.bin", true),
+    ]);
+    expect([...folder.children.keys()]).toEqual(["Leaf.bin"]);
+    await physical("leaf.bin", [9]);
+    await expect(overlay.getFileHandle("C:\\Files\\LEAF.BIN", true)).rejects.toThrow("case");
+    expect([...folder.children.keys()]).toEqual(["Leaf.bin", "leaf.bin"]);
+});
+
 test("a snapshot records all physical case collisions rather than choosing a winner", async () => {
     await physical("Leaf.bin", [1]); await physical("leaf.bin", [2]);
     await overlay.loadIndex();
