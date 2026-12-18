@@ -12,6 +12,7 @@ const PAGE_COUNT = 1 << 20;
 const MAX_INSTRUCTION_BYTES = 15;
 const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
+const RESUME_CHUNK = 0x400;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 type WasmFn = (...args: number[]) => number;
@@ -87,6 +88,9 @@ export class BottleShipMachine implements WwtMachine {
     // Direct-JMP entries that take their target's slot, keyed by the target's page.
     private readonly aliasesByTargetPage = new Map<number, Map<number, number>>();
     private aliasDepth = 0;
+    // Where a resumed function's region was cut. The next region starts within an
+    // instruction's length below the cut.
+    private readonly resumeCuts = new Set<number>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = { compiled: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0 };
     private readonly peCompiler = new PeAotCompiler();
@@ -479,6 +483,30 @@ export class BottleShipMachine implements WwtMachine {
         return slot;
     }
 
+    /** Whether the bytes before `a` decode as a CALL: `a` is then most likely a return address. */
+    private followsCall(a: number): boolean {
+        const m = this.bytes;
+        return (a >= 5 && m[a - 5] === 0xe8) || (a >= 6 && m[a - 6] === 0xff && (m[a - 5] & 0x38) === 0x10)
+            || (a >= 2 && m[a - 2] === 0xff && (m[a - 1] & 0xf8) === 0xd0)
+            || (a >= 3 && m[a - 3] === 0xff && (m[a - 2] & 0xf8) === 0x50);
+    }
+
+    /**
+     * End of the region for a miss that resumes a function in the middle, or 0 for any other.
+     * Only the dispatcher enters a return address, after a thread switch unwound its frames,
+     * and a function can be resumed at every call it makes: translating the rest of it each
+     * time is quadratic in its size. No translated frame sits above such an entry, so leaving
+     * the region early costs one lookup. A region that was cut continues the same way.
+     */
+    private resumeEnd(address: number): number {
+        const chunk = (globalThis as { __wwtResumeChunk?: number }).__wwtResumeChunk ?? RESUME_CHUNK;
+        if (!this.wallClock || !chunk) return 0;
+        const cut = Math.ceil(address / chunk) * chunk;
+        const continues = cut - address < MAX_INSTRUCTION_BYTES && this.resumeCuts.has(cut);
+        if (!continues && !this.followsCall(address)) return 0;
+        return Math.ceil((address + MAX_INSTRUCTION_BYTES) / chunk) * chunk;
+    }
+
     private zeroRunEnd(address: number, end: number): number {
         const words = ZERO_RUN >>> 2;
         let run = 0;
@@ -503,7 +531,8 @@ export class BottleShipMachine implements WwtMachine {
             if (this.restartAfterSmc !== undefined) return 1;
         }
         const codeEnd = this.codeEnd?.(address) ?? this.guestLimit;
-        let end = Math.min(address + this.regionWindow, codeEnd, this.guestLimit);
+        const resumeEnd = this.resumeEnd(address);
+        let end = Math.min(resumeEnd || address + this.regionWindow, codeEnd, this.guestLimit);
         if (codeEnd >= this.guestLimit) end = this.zeroRunEnd(address, end);
         let known: number[] = [];
         for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
@@ -540,6 +569,7 @@ export class BottleShipMachine implements WwtMachine {
             this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.yieldAddress;
             return 1;
         }
+        if (resumeEnd && end === resumeEnd && ranges && ranges[ranges.length - 1] > end - MAX_INSTRUCTION_BYTES) this.resumeCuts.add(end);
         this.installCompiledModule(module, address.toString(16), undefined, undefined, this.wallClock !== undefined, ranges);
         if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
