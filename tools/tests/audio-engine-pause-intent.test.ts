@@ -476,7 +476,11 @@ test("a running context retries an autoplay-blocked stream on a gesture and repo
         assert.equal(element.paused, false);
         assert.deepEqual(statuses, ["started"]);
     } finally {
-        Object.defineProperty(globalThis, "window", saved ?? { value: undefined, configurable: true });
+        if (saved) {
+            Object.defineProperty(globalThis, "window", saved);
+        } else {
+            Reflect.deleteProperty(globalThis, "window");
+        }
         dispose();
     }
 });
