@@ -35,7 +35,7 @@ export interface WwtMachine {
     memory: WebAssembly.Memory;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
-    readonly translationStats?: Readonly<{ compiled: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number }>;
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;
