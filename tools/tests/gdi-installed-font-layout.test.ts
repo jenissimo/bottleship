@@ -144,3 +144,17 @@ test('drawing a long corrected string measures a linear number of code units', a
     expect(draws).toHaveLength(text.length);
     expect(units).toBeLessThan(8 * text.length);
 });
+
+test('ANSI fit and cumulative widths include installed advances before rounding', async () => {
+    await install();
+    selectFace('Liberation Sans');
+    memory.set([0x61, 0xe4, 0x62, 0], 0x300);
+    expect(call('GetTextExtentPoint32A', [1, 0x300, 3, 0x400])).toBe(1);
+    const boundary = extent('aä');
+    for (const limit of [boundary - 1, boundary]) {
+        expect(call('GetTextExtentExPointA', [1, 0x300, 3, limit, 0x410, 0x420, 0x430])).toBe(1);
+        expect(view().getInt32(0x430, true)).toBe(view().getInt32(0x400, true));
+        expect([0, 1, 2].map(i => view().getInt32(0x420 + 4 * i, true))).toEqual(['a', 'aä', 'aäb'].map(extent));
+        expect(view().getInt32(0x410, true)).toBe(limit === boundary ? 2 : 1);
+    }
+});

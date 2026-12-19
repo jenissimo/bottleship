@@ -2202,7 +2202,8 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         let cy = 16;
         if (dcCtx) {
             try {
-                prefixWidths(dcCtx, text, cum);
+                const deltas = installedAdvanceCorrections(dcCtx, () => gdi.getSelectedFontFace(hdc), gdi.hdcStates?.get(hdc)?.fontSize ?? 0, text);
+                prefixWidths(dcCtx, text, cum, deltas);
                 cy = fontCellHeight(dcCtx) ?? cy;
             } catch (_) { /* fall through to 8px/char fallback below */ }
         }

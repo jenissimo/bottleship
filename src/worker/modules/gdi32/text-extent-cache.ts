@@ -80,13 +80,13 @@ export function fontCorrections(ctx: TextMeasurer): Map<number, number> {
 }
 
 /** out[i] = rounded width of text[0..i]; returns the full string's rounded width (0 for ""). */
-export function prefixWidths(ctx: TextMeasurer, text: string, out: number[]): number {
+export function prefixWidths(ctx: TextMeasurer, text: string, out: number[], deltas?: number[] | null): number {
     const c = cacheFor(ctx.font);
     let width = 0;
     let prev = -1;
     for (let i = 0; i < text.length; i++) {
         const code = text.charCodeAt(i);
-        width += advanceOf(ctx, c, code);
+        width += advanceOf(ctx, c, code) + (deltas?.[i] ?? 0);
         if (prev >= 0) width += kernOf(ctx, c, prev, code);
         out[i] = Math.round(width);
         prev = code;
