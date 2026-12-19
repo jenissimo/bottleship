@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { LanNetwork } from "../../src/worker/net/lan-network";
 import { PROTO_UDP, decodeDatagram, encodeDatagram } from "../../src/worker/net/netplay-wire";
 import { NativeDirectPlayChannel } from "../../src/worker/modules/dpnet/native-wire/channel";
@@ -20,7 +20,7 @@ function pair() {
     return nets;
 }
 function host(network: LanNetwork, configure: { badApplication?: boolean; fail?: number; reply?: Uint8Array; groups?: boolean; holdProcessed?: boolean } = {}) {
-    let peerNode = new Uint8Array(6), peerPort = 0, requests = 0, raw: Uint8Array[] = [], processed: number[] = [], outboundProcessed: number[] = [];
+    let peerNode = new Uint8Array(6), peerPort = 0, requests = 0, snapshots = 0, raw: Uint8Array[] = [], processed: number[] = [], outboundProcessed: number[] = [];
     const link = new NativeReliableLink({ send(bytes) { return network.send(2308, peerNode, peerPort, bytes, PROTO_UDP); },
         onMessage(message) {
             const view = new DataView(message.payload.buffer, message.payload.byteOffset, message.payload.byteLength);
@@ -38,7 +38,7 @@ function host(network: LanNetwork, configure: { badApplication?: boolean; fail?:
                             { id: 21, owner: 7, flags: 0x10, version: 1, unused: 0, coreVersion: 2, name: "Обычная", data: Uint8Array.of(1), url: null },
                             { id: 22, owner: 7, flags: 0x50, version: 2, unused: 0, coreVersion: 2, name: "Авто", data: Uint8Array.of(2), url: null },
                         ] : [])], members: configure.groups ? [{ group: 20, player: 8, version: 1, unused: 0 }, { group: 22, player: 8, version: 2, unused: 0 }] : [] });
-                expect(decodeNativeCoreConnectInfo(packet)?.localId).toBe(8); void link.sendReliable(packet);
+                expect(decodeNativeCoreConnectInfo(packet)?.localId).toBe(8); snapshots++; void link.sendReliable(packet);
             } else if (command === 0xc3) void link.sendReliable(nativeCoreWords(0xc6, 8, 4, 0));
             else if (command === 0xc9) void link.sendReliable(nativeCoreWords(0xca, view.getUint32(4, true), 0));
             else if (command === 0xd6) {
@@ -48,7 +48,7 @@ function host(network: LanNetwork, configure: { badApplication?: boolean; fail?:
             else if (command === 0xe0) { const id = view.getUint32(4, true); outboundProcessed.push(id); raw.push(message.payload.slice(8)); if (!configure.holdProcessed) void link.sendReliable(nativeCoreWords(0xe1, id)); }
         } });
     network.bind(2308, { deliver(dg) { peerNode = Uint8Array.from(dg.srcNode); peerPort = dg.srcPort; link.receive(dg.data); } }, PROTO_UDP); link.listen();
-    cleanup.push(() => link.close()); return { link, raw, processed, outboundProcessed, get requests() { return requests; } };
+    cleanup.push(() => link.close()); return { link, raw, processed, outboundProcessed, get snapshots() { return snapshots; }, get requests() { return requests; } };
 }
 test("native backend joins with a real binary channel, preserves metadata, sends fragmented user data and closes both directions", async () => {
     const [client, server] = pair(), h = host(server), core = new NativeDirectPlayCore(client, "peer", 300, 2);
@@ -65,11 +65,20 @@ test("native backend joins with a real binary channel, preserves metadata, sends
 });
 test("native backend preserves C5 error/reply and does not install a different application snapshot", async () => {
     for (const badApplication of [false, true]) {
-        const [client, server] = pair(); host(server, badApplication ? { badApplication } : { fail: DPN.INVALIDPASSWORD, reply: Uint8Array.of(7, 0, 1) });
-        const core = new NativeDirectPlayCore(client, "peer", 25, 2); cleanup.push(() => core.dispose());
+        const [client, server] = pair(); const peer = host(server, badApplication ? { badApplication } : { fail: DPN.INVALIDPASSWORD, reply: Uint8Array.of(7, 0, 1) });
+        if (badApplication) {
+            const linkTime = performance.now();
+            const tick = NativeReliableLink.prototype.tick;
+            const clock = spyOn(NativeReliableLink.prototype, "tick").mockImplementation(function (this: NativeReliableLink) {
+                tick.call(this, linkTime);
+            });
+            cleanup.push(() => clock.mockRestore());
+        }
+        const core = new NativeDirectPlayCore(client, "peer", badApplication ? 25 : 300, 2); cleanup.push(() => core.dispose());
         expect(await core.connect({ node: [...server.node], port: 2308 }, desc, { name: { short: "Игрок", long: "" }, data: [1, 0, 9], flags: 0 }, Uint8Array.of(3, 0, 7))).toBe(badApplication ? DPN.TIMEDOUT : DPN.INVALIDPASSWORD);
         expect(core.entities.size).toBe(0); expect(core.desc).toBeNull(); expect(client.isBound(2302, PROTO_UDP)).toBe(false);
-        if (!badApplication) expect([...core.joinReply!.data!]).toEqual([7, 0, 1]);
+        if (badApplication) expect(peer.snapshots).toBe(1);
+        else expect([...core.joinReply!.data!]).toEqual([7, 0, 1]);
     }
 });
 test("session backend boundary announces local then host with local context; native state never uses custom send", async () => {
