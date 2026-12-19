@@ -26,6 +26,7 @@ interface FontCache {
     cellHeight: number | undefined;
     baselineDrop: number | undefined;
     metrics: MeasuredTextMetrics | undefined;
+    corrections: Map<number, number>;
 }
 
 // @transient(text metrics measured again on demand)
@@ -49,7 +50,7 @@ export function invalidateTextExtentCache(): void {
 function cacheFor(font: string): FontCache {
     let c = caches.get(font);
     if (!c) {
-        c = { advance: new Map(), kern: new Map(), cellHeight: undefined, baselineDrop: undefined, metrics: undefined };
+        c = { advance: new Map(), kern: new Map(), cellHeight: undefined, baselineDrop: undefined, metrics: undefined, corrections: new Map() };
         caches.set(font, c);
     }
     return c;
@@ -74,14 +75,18 @@ function kernOf(ctx: TextMeasurer, c: FontCache, a: number, b: number): number {
     return k;
 }
 
+export function fontCorrections(ctx: TextMeasurer): Map<number, number> {
+    return cacheFor(ctx.font).corrections;
+}
+
 /** out[i] = rounded width of text[0..i]; returns the full string's rounded width (0 for ""). */
-export function prefixWidths(ctx: TextMeasurer, text: string, out: number[]): number {
+export function prefixWidths(ctx: TextMeasurer, text: string, out: number[], deltas?: number[] | null): number {
     const c = cacheFor(ctx.font);
     let width = 0;
     let prev = -1;
     for (let i = 0; i < text.length; i++) {
         const code = text.charCodeAt(i);
-        width += advanceOf(ctx, c, code);
+        width += advanceOf(ctx, c, code) + (deltas?.[i] ?? 0);
         if (prev >= 0) width += kernOf(ctx, c, prev, code);
         out[i] = Math.round(width);
         prev = code;
