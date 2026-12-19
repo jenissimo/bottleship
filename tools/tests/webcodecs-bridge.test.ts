@@ -19,8 +19,8 @@ import type { MatroskaTrack } from "@bottleship/formats/matroska";
 
 interface FakeFrameOptions {
     format?: string;
-    /** Delay (in resolved-promise ticks) before this frame's copyTo settles. */
-    copyDelay?: number;
+    copyGate?: Promise<void>;
+    onClose?: () => void;
     failCopy?: boolean;
 }
 
@@ -56,8 +56,8 @@ class FakeVideoFrame {
     }
 
     async copyTo(buf: Uint8Array, options?: { format?: string }): Promise<{ offset: number; stride: number }[]> {
-        for (let i = 0; i < (this.opts.copyDelay ?? 0); i++) await Promise.resolve();
-        await new Promise<void>((r) => setTimeout(r, this.opts.copyDelay ? this.opts.copyDelay : 0));
+        if (this.opts.copyGate) await this.opts.copyGate;
+        else await new Promise<void>((resolve) => setTimeout(resolve, 0));
         if (this.closed) throw new Error("copyTo on a closed frame");
         if (this.opts.failCopy) throw new Error("synthetic copy failure");
         buf.fill(this.marker);
@@ -77,6 +77,7 @@ class FakeVideoFrame {
         this.closed = true;
         liveFrames--;
         framesClosed++;
+        this.opts.onClose?.();
     }
 }
 
@@ -180,6 +181,12 @@ afterEach(() => {
 /** Let queued microtasks and timer callbacks (the copyTo settlements) run. */
 async function settle(rounds = 6): Promise<void> {
     for (let i = 0; i < rounds; i++) await new Promise<void>((r) => setTimeout(r, 0));
+}
+
+function signal() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
 }
 
 function makeSession(opts: { width?: number; height?: number; ringBudgetBytes?: number } = {}) {
@@ -286,18 +293,20 @@ describe("webcodecs bridge: pull side", () => {
         const { session, decoder } = makeSession();
         // Frame 1 copies slowly, frame 2 quickly: the later frame is ready first.
         session.pushPacket(packet(1), 1000, true);
-        decoder.frameOptions = { copyDelay: 4 };
+        const release = signal(), firstDone = signal(), secondDone = signal();
+        decoder.frameOptions = { copyGate: release.promise, onClose: firstDone.resolve };
         decoder.emit(1);
         session.pushPacket(packet(2), 2000, false);
-        decoder.frameOptions = { copyDelay: 0 };
+        decoder.frameOptions = { onClose: secondDone.resolve };
         decoder.emit(1);
 
         // Before the slow copy lands, the SECOND frame is ready while the head is not. doFrame()
         // must refuse rather than serve the ready one out of order.
-        await settle(1);
+        await secondDone.promise;
         expect(session.frameReady()).toBe(false);
         expect(session.doFrame()).toBe(false);
-        await settle(10);
+        release.resolve();
+        await firstDone.promise;
 
         expect(session.doFrame()).toBe(true);
         expect(session.currentTimestampUs()).toBe(1000);
@@ -315,13 +324,15 @@ describe("webcodecs bridge: pull side", () => {
     it("does not hand out a frame until its copy has landed", async () => {
         const { session, decoder } = makeSession();
         session.pushPacket(packet(1), 0, true);
-        decoder.frameOptions = { copyDelay: 3 };
+        const release = signal(), copied = signal();
+        decoder.frameOptions = { copyGate: release.promise, onClose: copied.resolve };
         decoder.emit(1);
         // The slot exists (order is reserved on arrival) but is not ready.
         expect(session.stats().ringDepth).toBe(1);
         expect(session.frameReady()).toBe(false);
         expect(session.doFrame()).toBe(false);
-        await settle(10);
+        release.resolve();
+        await copied.promise;
         expect(session.doFrame()).toBe(true);
         session.close();
     });
