@@ -486,20 +486,27 @@ test("a running context retries an autoplay-blocked stream on a gesture and repo
 });
 
 test("the second pass reports one remaining pass and ends once after resume", async () => {
-    const { engine, element, dispose } = streamingEngine();
+    const payload = { id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopRestartMs: 0 };
+    const original = streamingEngine();
+    let remaining = 2;
+    let ended = 0;
     try {
-        let remaining = 2;
-        let ended = 0;
-        engine.onPosition = (_, _frames, passes) => { if (passes !== undefined) remaining = passes; };
-        engine.onEnded = () => { ended++; };
-        const payload = { id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopRestartMs: 0 };
-        await engine.playEncoded({ ...payload, loopCount: 2 });
-        element.dispatchEvent(new Event("ended"));
+        original.engine.onPosition = (_, frames, passes) => {
+            if (passes !== undefined) remaining = passes;
+            if (passes === 1) assert.equal(frames, 0);
+        };
+        original.engine.onEnded = () => { ended++; };
+        await original.engine.playEncoded({ ...payload, loopCount: 2 });
+        original.element.dispatchEvent(new Event("ended"));
         assert.equal(remaining, 1);
         assert.equal(ended, 0);
-        engine.stop(42);
-        await engine.playEncoded({ ...payload, loopCount: remaining });
-        element.dispatchEvent(new Event("ended"));
+    } finally { original.dispose(); }
+
+    const restored = streamingEngine();
+    try {
+        restored.engine.onEnded = id => { assert.equal(id, 42); ended++; };
+        await restored.engine.playEncoded({ ...payload, loopCount: remaining });
+        restored.element.dispatchEvent(new Event("ended"));
         assert.equal(ended, 1);
-    } finally { dispose(); }
+    } finally { restored.dispose(); }
 });
