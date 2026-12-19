@@ -18,7 +18,7 @@ const TAG_OS2 = 0x4f532f32;   // 'OS/2'
 const TAG_HEAD = 0x68656164;  // 'head'
 const TAG_HHEA = 0x68686561;  // 'hhea'
 const TAG_CMAP = 0x636d6170;  // 'cmap'
-const TAG_HMTX = 0x686d7478;  // 'hmtx'
+const TAG_HMTX = 0x686d7478;
 const NAME_ID_FAMILY = 1;
 const NAME_ID_FULL = 4;
 

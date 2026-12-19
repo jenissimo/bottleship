@@ -399,7 +399,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     // Mark as dirty for ReleaseDC optimization
     // Approximate text bounds for dirty rect tracking
     const width = textWidth;
-    const height = Math.max(state.fontSize * 1.5, cellHeight + glyphY - y); // Safe margin
+    const height = Math.max(state.fontSize * 1.5, cellHeight + glyphY - y);
 
     if (state.textEscapement !== 0) {
         // Rotated text: use bounding box

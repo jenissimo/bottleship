@@ -2257,7 +2257,7 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         for (let i = 0; i < count; i++) {
             const ch = wide ? String.fromCharCode(first + i) : characters![i]!;
             let width = 8;
-            try { width = Math.round(dcCtx.measureText(ch).width + correctionTotal(installedAdvanceCorrections(dcCtx, face, emPx, ch))); } catch (_) { /* keep fallback */ }
+            try { width = Math.round(dcCtx.measureText(ch).width + correctionTotal(installedAdvanceCorrections(dcCtx, face, emPx, ch))); } catch (_) {  }
             Mem.writeUint32(out + i * 4, width);
         }
         return 1;
