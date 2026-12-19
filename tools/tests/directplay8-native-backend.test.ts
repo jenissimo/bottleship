@@ -66,7 +66,7 @@ test("native backend joins with a real binary channel, preserves metadata, sends
 test("native backend preserves C5 error/reply and does not install a different application snapshot", async () => {
     for (const badApplication of [false, true]) {
         const [client, server] = pair(); host(server, badApplication ? { badApplication } : { fail: DPN.INVALIDPASSWORD, reply: Uint8Array.of(7, 0, 1) });
-        const core = new NativeDirectPlayCore(client, "peer", 25, 2); cleanup.push(() => core.dispose());
+        const core = new NativeDirectPlayCore(client, "peer", badApplication ? 25 : 300, 2); cleanup.push(() => core.dispose());
         expect(await core.connect({ node: [...server.node], port: 2308 }, desc, { name: { short: "Игрок", long: "" }, data: [1, 0, 9], flags: 0 }, Uint8Array.of(3, 0, 7))).toBe(badApplication ? DPN.TIMEDOUT : DPN.INVALIDPASSWORD);
         expect(core.entities.size).toBe(0); expect(core.desc).toBeNull(); expect(client.isBound(2302, PROTO_UDP)).toBe(false);
         if (!badApplication) expect([...core.joinReply!.data!]).toEqual([7, 0, 1]);
