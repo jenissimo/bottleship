@@ -2859,21 +2859,17 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         self.postMessage({ type: "first_present" });
       });
 
-      // Initialize WebGPU backend immediately if possible
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (canWebGpu) {
-        try {
-          const backend = new WebGPUBackend();
-          await backend.initialize(canvas);
-          system.services.render.setBackend(backend);
-          system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
-          // Start GDI presentation loop
-          requestAnimationFrame(gdiPresentLoop);
-          Logger.log(LogCategory.SYSTEM, "WebGPU backend initialized for compositing");
-        } catch (e) {
-          Logger.warn(LogCategory.SYSTEM, `Failed to initialize WebGPU backend, falling back to 2D: ${e}`);
-        }
+      const renderer = new WebGPUBackend();
+      try {
+        await renderer.initialize(canvas);
+      } catch (error) {
+        Logger.warn(LogCategory.SYSTEM, `WebGPU initialization failed, trying WebGL2: ${error}`);
+        await renderer.initializeWebGL2(canvas);
       }
+      system.services.render.setBackend(renderer);
+      self.postMessage({ type: "graphics_backend_ready", backend: renderer.kind });
+      system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
+      requestAnimationFrame(gdiPresentLoop);
 
       // Create and register modules
       const kernel32 = new Kernel32();
@@ -3487,7 +3483,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       }
 
       // Pass backend to DDraw module if it exists
-      if (canWebGpu && (system.services.render.getBackend()?.kind === "webgpu")) {
+      if (system.services.render.getBackend() instanceof WebGPUBackend) {
         const backend = system.services.render.getBackend() as WebGPUBackend;
         const ddraw = process.getModule("ddraw") as DDraw | undefined;
         if (ddraw && typeof ddraw.setBackend === "function") {
@@ -3826,7 +3822,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const system = System.getInstance();
       const canvas = message.canvas as OffscreenCanvas;
       const backend = system.services.render.getBackend();
-      if (backend?.kind !== 'webgpu') throw new Error('Child display attachment requires the WebGPU backend');
+      if (!(backend instanceof WebGPUBackend)) throw new Error('Child display attachment requires the WebGPU backend');
       (backend as WebGPUBackend).attachCanvas(canvas);
       state.canvas = canvas;
       state.width = canvas.width; state.height = canvas.height;
@@ -4027,13 +4023,6 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (canvas) {
       canvas.width = state.width;
       canvas.height = state.height;
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (!canWebGpu) {
-        state.ctx = canvas.getContext("2d");
-        // Start drawing loop for placeholder/debug
-        requestAnimationFrame(drawPlaceholder);
-      }
-
       // Init emulator
       void initEmulator(canvas);
     }
@@ -4051,7 +4040,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       state.canvas.width = state.width;
       state.canvas.height = state.height;
       const backend = system.services.render.getBackend();
-      if (backend?.kind === "webgpu") {
+      if (backend instanceof WebGPUBackend) {
         (backend as WebGPUBackend).reconfigure();
       }
     }

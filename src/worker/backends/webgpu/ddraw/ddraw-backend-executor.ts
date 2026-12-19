@@ -566,6 +566,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private readonly megaBatchVertexRangeOff = (globalThis as { __ddrawMegaBatchVertexRangeOff?: unknown }).__ddrawMegaBatchVertexRangeOff === true;
 
     constructor(private backend: WebGPUBackend) {
+        if (backend.kind === "webgl2") {
+            this.debugFlags.forceCpuVertexPath = true;
+            this.debugFlags.disableMegaBatch = true;
+        }
         this.buildDeviceResources(backend.getDevice()!, backend.getQueue()!);
         // Debug handle: pure-D3D8 games have no ddraw module context to hang the
         // executor off, so dbg rstats/fstats fall back to this.
@@ -1712,7 +1716,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
              dirty.right < state.width || dirty.bottom < state.height));
 
         // Skip GPU path if we have fresh RGBA data in rgbaScratch (use CPU path instead)
-        if (useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
+        if (this.backend?.kind !== "webgl2" && useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
             if (this.currentRenderPass) {
                 this.currentRenderPass.end();
                 this.currentRenderPass = null;
@@ -1882,7 +1886,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
             let rgba: Uint8Array;
 
-            if (useTextureConverter) {
+            if (this.backend?.kind !== "webgl2" && useTextureConverter) {
                 const requiredBytes = s.width * s.height * 4;
                 const outBuffer =
                     s.rgbaScratch && s.rgbaScratch.length >= requiredBytes
