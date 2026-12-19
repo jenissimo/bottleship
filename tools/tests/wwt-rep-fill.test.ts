@@ -85,3 +85,32 @@ test("REP STOSD invalidates an already translated writable destination", async (
         expect(run(dst)).toBe(1);
     } finally { machine.dispose(); }
 });
+
+test("a fill crossing the guest limit stops at the scalar fault boundary", async () => {
+    const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const limit = 4 << 20;
+    const machine = new BottleShipMachine(provider, limit);
+    machine.canWriteCode = () => false;
+    await machine.init();
+    try {
+        const cpu = machine.newCpu(), pc = 0x20000;
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const regs = new Uint32Array(memory.buffer, cpu + GPR, 8);
+        memory.set([0xfc, 0xf3, 0xab, 0xc3], pc);
+        const faults: number[] = [];
+        machine.onFault = (_cpu, _code, address) => {
+            faults.push(address);
+            return machine.stopAddress;
+        };
+        regs.set([0x12345678, 16, 0, 0, 0x54000, 0, 0, limit - 32]);
+        view.setUint32(0x54000, machine.stopAddress, true);
+        view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+        expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+        expect(faults).toEqual([pc + 1]);
+        expect([regs[1], regs[7]]).toEqual([11, limit - 12]);
+        expect(view.getUint32(limit - 16, true)).toBe(0x12345678);
+    } finally { machine.dispose(); }
+});
