@@ -158,3 +158,20 @@ test('ANSI fit and cumulative widths include installed advances before rounding'
         expect(view().getInt32(0x410, true)).toBe(limit === boundary ? 2 : 1);
     }
 });
+
+test('ANSI extent keeps whole-string shaping when adjacent pairs cannot reproduce it', async () => {
+    await install();
+    selectFace('Liberation Sans');
+    const ctx = gdi.contexts.get(1)!;
+    const measure = ctx.measureText.bind(ctx);
+    ctx.measureText = text => {
+        const metrics = measure(text);
+        return { ...metrics, width: metrics.width - (text === 'äffi' ? 2 : 0) };
+    };
+    memory.set([0xe4, 0x66, 0x66, 0x69], 0x300);
+    const total = extent('äffi');
+    expect(call('GetTextExtentExPointA', [1, 0x300, 4, total, 0x410, 0x420, 0x430])).toBe(1);
+    expect(view().getInt32(0x430, true)).toBe(total);
+    expect(view().getInt32(0x42c, true)).toBe(total);
+    expect(view().getInt32(0x410, true)).toBe(4);
+});
