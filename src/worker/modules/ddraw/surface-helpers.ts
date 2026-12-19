@@ -578,6 +578,77 @@ export const copySurfaceRegionWithColorKey = (
 };
 
 /**
+ * Mirror samples from the original source rectangle. Clipping a destination edge
+ * must not move the mirror axis or change the stretch ratio.
+ */
+export const copyMirroredSurfaceRegion = (
+    mem: Uint8Array,
+    src: DirectDrawSurfaceState,
+    dst: DirectDrawSurfaceState,
+    srcRect: Rect,
+    dstRect: Rect,
+    bounds: { src: Rect; dst: Rect },
+    mirrorX: boolean,
+    mirrorY: boolean,
+    colorKey?: { low: number; high: number },
+): void => {
+    mem = toPlainGuestMemory(mem);
+    const s = bounds.src;
+    const d = bounds.dst;
+    const srcBpp = Math.ceil(src.format.bpp / 8);
+    const dstBpp = Math.ceil(dst.format.bpp / 8);
+    if (srcBpp < 1 || srcBpp > 4 || dstBpp < 1 || dstBpp > 4) return;
+
+    const srcBase = src.surfacePtr + s.top * src.pitch + s.left * srcBpp;
+    const dstBase = dst.surfacePtr + d.top * dst.pitch + d.left * dstBpp;
+    const srcRowBytes = (s.right - s.left) * srcBpp;
+    const dstRowBytes = (d.right - d.left) * dstBpp;
+    if (!rowSpanValid(mem, srcBase, src.pitch, s.bottom - s.top, srcRowBytes) ||
+        !rowSpanValid(mem, dstBase, dst.pitch, d.bottom - d.top, dstRowBytes)) return;
+
+    const srcOffset = absToRel(mem, srcBase);
+    const dstOffset = absToRel(mem, dstBase);
+    const srcEnd = srcOffset + (s.bottom - s.top - 1) * src.pitch + srcRowBytes;
+    const dstEnd = dstOffset + (d.bottom - d.top - 1) * dst.pitch + dstRowBytes;
+    // Mirroring can read a pixel after its destination overwrote it. Keep a snapshot
+    // of the sampled rows only for overlapping storage.
+    const overlap = srcOffset < dstEnd && dstOffset < srcEnd;
+    const source = overlap ? mem.slice(srcOffset, srcEnd) : mem;
+    const sourceOffset = overlap ? 0 : srcOffset;
+
+    const scaleX = (srcRect.right - srcRect.left) / (dstRect.right - dstRect.left);
+    const scaleY = (srcRect.bottom - srcRect.top) / (dstRect.bottom - dstRect.top);
+    const copyBpp = Math.min(srcBpp, dstBpp);
+    const mask = ((src.format.rMask | src.format.gMask | src.format.bMask) >>> 0) || 0xffffffff;
+    const keyLow = colorKey ? (colorKey.low & mask) >>> 0 : 1;
+    const keyHigh = colorKey ? (colorKey.high & mask) >>> 0 : 0;
+
+    for (let y = d.top; y < d.bottom; y++) {
+        const sampleY = Math.floor((y - dstRect.top) * scaleY);
+        const sy = mirrorY ? srcRect.bottom - 1 - sampleY : srcRect.top + sampleY;
+        if (sy < s.top || sy >= s.bottom) continue;
+        const srcRow = sourceOffset + (sy - s.top) * src.pitch;
+        const dstRow = dstOffset + (y - d.top) * dst.pitch;
+        for (let x = d.left; x < d.right; x++) {
+            const sampleX = Math.floor((x - dstRect.left) * scaleX);
+            const sx = mirrorX ? srcRect.right - 1 - sampleX : srcRect.left + sampleX;
+            if (sx < s.left || sx >= s.right) continue;
+            const si = srcRow + (sx - s.left) * srcBpp;
+            const di = dstRow + (x - d.left) * dstBpp;
+            let pixel = 0;
+            for (let byte = 0; byte < srcBpp; byte++) {
+                pixel |= source[si + byte] << (byte * 8);
+            }
+            const color = (pixel & mask) >>> 0;
+            if (color >= keyLow && color <= keyHigh) continue;
+            for (let byte = 0; byte < copyBpp; byte++) {
+                mem[di + byte] = pixel >>> (byte * 8);
+            }
+        }
+    }
+};
+
+/**
  * Copy pixel data between two DirectDraw surfaces using a simple ROP3 operation.
  * Supports common cursor ops (SRCCOPY, SRCAND, SRCPAINT, SRCINVERT, DSTINVERT).
  */

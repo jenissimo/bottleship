@@ -1,8 +1,11 @@
-import { ArrowLeft, ArrowRight, ArrowsIn, ArrowsOut, DotsThree, Pause, Play } from "@phosphor-icons/react";
+import { ArrowRight } from "@phosphor-icons/react";
+import { EmulatorInfo, EmulatorToolbar, type Engine } from "./EmulatorBar";
+import { PerformanceHud } from "./PerformanceHud";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionWorker } from './session-worker';
-import { PeAotLoading } from "./PeAotLoading";
-import { updatePeAotLoadingStatus, type PeAotLoadingStatus } from "./pe-aot-loading";
+import { LaunchOverlay } from "./LaunchOverlay";
+import { updatePeAotLoadingStatus } from "./pe-aot-loading";
+import type { LaunchProgress } from "./launch-progress";
 import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
 import { AudioPauseSync } from "../audio/pause-sync";
 import { ChildSessionSurface } from './child-session-surface';
@@ -253,35 +256,6 @@ function recordSample(
 
 // Win32 MessageBox button tables + the dev-mode modal live in ./MessageBoxModal.tsx.
 
-// Launch overlay: coarse stage stepper (Engine → Fetch → Boot) + the detailed status line.
-// `index` is the stage a given worker phase belongs to; everything before it reads "done".
-const LOAD_STAGES = [
-  { id: "engine", label: "Engine" },
-  { id: "fetch", label: "Fetch" },
-  { id: "boot", label: "Boot" },
-] as const;
-function loadPhaseStageIndex(phase: string): number {
-  switch (phase) {
-    case "init": return 0;
-    case "downloading": case "caching": case "installing": case "loading": case "prefetch": return 1;
-    case "starting": case "booting": default: return 2;
-  }
-}
-function loadPhaseStatus(phase: string, gameName: string): string {
-  switch (phase) {
-    case "init": return "Booting emulator";
-    case "downloading": return "Downloading";
-    case "caching": return "Caching to disk";
-    case "installing": return "Installing";
-    case "prefetch": return "Preloading assets";
-    case "loading": return "Preparing";
-    case "starting": return "Starting";
-    case "booting": return `Starting ${gameName}`;
-    default: return "Loading";
-  }
-}
-
-
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -330,10 +304,7 @@ export default function App() {
   //          → starting → "booting" (PE loaded, guest running until its first frame).
   // `indeterminate` drives a shimmer bar when there is no measurable percent (boot phases).
   // `fadingOut` triggers the crossfade-out once the guest composites its first frame.
-  const [loadingProgress, setLoadingProgress] = useState<{
-    phase: string; percent: number; label?: string; indeterminate?: boolean; fadingOut?: boolean;
-    peAot?: PeAotLoadingStatus;
-  } | null>(null);
+  const [loadingProgress, setLoadingProgress] = useState<LaunchProgress | null>(null);
   /** Display name from the loaded WGB manifest (title || name). Used so ?game=dev&load=…
    *  doesn't keep saying "Dev" / "Starting Dev" once the bundle is known. */
   const [bundleDisplayName, setBundleDisplayName] = useState<string | null>(null);
@@ -399,16 +370,11 @@ export default function App() {
   const [profilerOpen, setProfilerOpen] = useState(false);
   const [debugGpuOpen, setDebugGpuOpen] = useState(false);
   const [frameAnalysisOpen, setFrameAnalysisOpen] = useState(false);
+  const [engine, setEngine] = useState<Engine>();
   const [statsOverlayEnabled, setStatsOverlayEnabled] = useState(false);
   const [perfHint, setPerfHint] = useState<PerfHint | null>(null);
   const dismissPerfHint = useCallback(() => setPerfHint(null), []);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
-  // AOT code cache. Recording is a
-  // two-step ritual whose failure mode is silent — a `stop` that never ran keeps nothing —
-  // so the panel shows the state rather than expecting it to be remembered.
-  const [aotRecording, setAotRecording] = useState(false);
-  const [aotAutoLoad, setAotAutoLoad] = useState(true);
-  const [aotStatus, setAotStatus] = useState<string>("");
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
 
   // Publish a dismisser for the prompt that is on screen. The harness's auto-answer is
@@ -1056,8 +1022,13 @@ export default function App() {
   // Settings-window handlers (shared by the library + in-game drawers).
   const handleToggleStatsOverlay = useCallback((enabled: boolean) => {
     setStatsOverlayEnabled(enabled);
-    globalWorker?.postMessage({ type: "toggle_stats_overlay", enabled });
   }, []);
+  // The library settings can change this before the game worker even exists.
+  useEffect(() => {
+    if (workerStatus === "ready") {
+      globalWorker?.postMessage({ type: "toggle_stats_overlay", enabled: statsOverlayEnabled, host: true });
+    }
+  }, [statsOverlayEnabled, workerStatus]);
   const handleToggleLogStreaming = useCallback((enabled: boolean) => {
     setLoggingEnabled(enabled);
     try {
@@ -1632,6 +1603,9 @@ export default function App() {
         setWorkerStatus("ready");
         // Log streaming to server is manual - use DebugLogViewer "Start Streaming" button
       }
+      if (event.data?.type === "cpu_backend_ready") {
+        setEngine(event.data.backend === "v86" ? "v86" : event.data.wwtMode);
+      }
       if (event.data?.type === "fpu_strict_state") {
         // Worker reports the effective FPU mode (manifest fpuStrict / persisted dbg toggle /
         // live button) so the toolbar reflects reality instead of its default.
@@ -1705,7 +1679,11 @@ export default function App() {
         const progress = event.data as PeAotProgress;
         setLoadingProgress(prev => {
           if (!prev || prev.fadingOut) return prev;
-          return { ...prev, peAot: updatePeAotLoadingStatus(prev.peAot, progress) };
+          const peAot = updatePeAotLoadingStatus(prev.peAot, progress);
+          // The last file progress message may still say "100%". Once PE loading
+          // begins, don't restore that stale bar on cache hit, timeout or skip.
+          if (progress.phase === "lookup" && prev.phase !== "booting") return { phase: "starting", peAot };
+          return { ...prev, peAot };
         });
         return;
       }
@@ -1730,10 +1708,9 @@ export default function App() {
           // load, so re-send the saved global pref after each load (like present mode).
           globalWorker?.postMessage({ type: "set_quality", quality: qualityRef.current });
         } else {
-          // Byte-counted phases (downloading/caching/installing) show a real bar; the rest
-          // (loading/starting) have no measurable progress → indeterminate shimmer.
-          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch";
-          setLoadingProgress(prev => ({ phase, percent: percent ?? 0, label, indeterminate: !determinate, peAot: prev?.peAot }));
+          setLoadingProgress(prev => ({
+            phase, percent, label, indeterminate: event.data.indeterminate, peAot: prev?.peAot,
+          }));
         }
       }
       if (event.data?.type === "perf_hint") {
@@ -1765,7 +1742,7 @@ export default function App() {
           phase: phase === "installing" ? "installing" : phase,
           percent: pct,
           label: phase === "installing" ? `${doneMb} / ${totalMb} MB` : phase,
-          indeterminate: phase !== "installing",
+          indeterminate: phase !== "installing" || !(totalBytes > 0),
         });
         if (phase === "starting") {
           setLoadingProgress({ phase: "starting", percent: 100, label: "", indeterminate: true });
@@ -3208,58 +3185,6 @@ export default function App() {
     }
   }, []);
 
-  /** One request/reply round-trip to the worker's aot_cmd channel. */
-  const aotCmd = useCallback((cmd: string, extra: Record<string, unknown> = {}) => {
-    return new Promise<any>((resolve) => {
-      if (!globalWorker) { resolve(null); return; }
-      const handler = (e: MessageEvent) => {
-        if (e.data?.type !== "aot_result" || e.data.cmd !== cmd) return;
-        globalWorker!.removeEventListener("message", handler);
-        resolve(e.data);
-      };
-      globalWorker.addEventListener("message", handler);
-      globalWorker.postMessage({ type: "aot_cmd", cmd, ...extra });
-    });
-  }, []);
-
-  const describeAot = useCallback((r: any): string => {
-    if (!r) return "no worker";
-    if (!r.ok) return `error: ${r.result}`;
-    const s = r.result ?? {};
-    if (s.saved) {
-      const saved = s.saved?.saved ?? s.saved?.error ?? "?";
-      return `saved ${saved} unit(s) from ${s.captured?.modules ?? 0} module(s)`;
-    }
-    const e = s.entered;
-    const rec = s.recording;
-    const parts: string[] = [];
-    if (rec?.armed) parts.push(`recording ${rec.modules} module(s)${rec.dropped ? `, ${rec.dropped} dropped` : ""}`);
-    if (s.units) parts.push(`${s.units} unit(s) loaded`);
-    if (e && e.units) parts.push(`${e.enteredUnits}/${e.alive} entered`);
-    return parts.join(" · ") || "idle";
-  }, []);
-
-  const handleAotRecord = useCallback(async () => {
-    const next = !aotRecording;
-    const r = await aotCmd(next ? "start" : "stop");
-    setAotRecording(next && !!r?.ok);
-    setAotStatus(describeAot(r));
-    // A stop that failed must not leave the button reading "recording": the whole point of
-    // showing state is that the ritual's silent failure becomes visible.
-    if (!next && r?.ok) setAotRecording(false);
-  }, [aotRecording, aotCmd, describeAot]);
-
-  const handleAotAutoLoad = useCallback(async () => {
-    const next = !aotAutoLoad;
-    const r = await aotCmd("autoload", { enabled: next });
-    setAotAutoLoad(next);
-    setAotStatus(describeAot(r));
-  }, [aotAutoLoad, aotCmd, describeAot]);
-
-  const handleAotStatus = useCallback(async () => {
-    setAotStatus(describeAot(await aotCmd("status")));
-  }, [aotCmd, describeAot]);
-
   const handleToggleFpuStrict = useCallback((strict: boolean) => {
     setFpuStrictEnabled(strict);
     globalWorker?.postMessage({ type: "set_fpu_strict", strict });
@@ -3518,50 +3443,25 @@ export default function App() {
         if (e.dataTransfer.files.length > 0) handleDroppedFiles(e.dataTransfer.files);
       }}
     >
-      {/* Top bar */}
-      <header className={s["emu-topbar"]}>
-        <button className={cx(s, "emu-topbar-btn", "emu-back-btn")} onClick={() => window.location.assign("/")} title="Back to game selection">
-          <ArrowLeft size={16} aria-hidden /> Menu
-        </button>
-        <div className={s["emu-game-title"]}>
-          {(displayGame!.id !== "dev" || bundleDisplayName) && (
-            <>
-              <span className={s["emu-game-name"]}>{gameDisplayName}</span>
-              {!hasImportedBundle && displayGame!.id !== "dev" && displayGame!.subtitle && (
-                <span className={s["emu-game-subtitle"]}>{displayGame!.subtitle}</span>
-              )}
-            </>
-          )}
-        </div>
-        <div className={s["emu-topbar-actions"]}>
-          {networkTouched && (
-            <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network}
-              roomComms={roomComms} onClick={() => setNetworkPanelOpen(true)} />
-          )}
-          <button
-            className={cx(s, "emu-topbar-btn", isPaused && "emu-btn-active")}
-            onClick={togglePause}
-            disabled={workerStatus !== "ready" || isLoadingApp}
-            title={isPaused ? "Resume" : "Pause"}
-          >
-            {isPaused ? <Play size={16} weight="fill" aria-hidden /> : <Pause size={16} weight="fill" aria-hidden />}
-          </button>
-          <button
-            className={cx(s, "emu-topbar-btn", isFullscreen && "emu-btn-active")}
-            onClick={toggleFullscreen}
-            title={isFullscreen ? "Exit fullscreen (F11)" : "Fullscreen (F11)"}
-          >
-            {isFullscreen ? <ArrowsIn size={16} aria-hidden /> : <ArrowsOut size={16} aria-hidden />}
-          </button>
-          <button
-            className={cx(s, "emu-topbar-btn", devPanelOpen && "emu-btn-active")}
-            onClick={toggleDevPanel}
-            title="Developer tools"
-          >
-            <DotsThree size={19} weight="bold" aria-hidden />
-          </button>
-        </div>
-      </header>
+      <EmulatorToolbar
+        engine={engine}
+        title={displayGame!.id === "dev" && !bundleDisplayName ? "Developer console" : gameDisplayName}
+        subtitle={!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.subtitle : undefined}
+        network={networkTouched && (
+          <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network}
+            roomComms={roomComms} onClick={() => setNetworkPanelOpen(true)} />
+        )}
+        paused={isPaused}
+        canPause={workerStatus === "ready" && !isLoadingApp}
+        fullscreen={isFullscreen}
+        stats={statsOverlayEnabled}
+        tools={devPanelOpen}
+        onPause={togglePause}
+        onFullscreen={toggleFullscreen}
+        onStats={() => handleToggleStatsOverlay(!statsOverlayEnabled)}
+        onTools={toggleDevPanel}
+        onSettings={() => setMainSettingsOpen(true)}
+      />
 
       {displayGame!.id !== "dev" && displayGame!.gogUrl && !hasImportedBundle && (
         <div className={cx(s, "gog-upgrade", isFullscreen && "gog-upgrade--hidden")}>
@@ -3580,11 +3480,9 @@ export default function App() {
       {/* Dev panel */}
       {devPanelOpen && (
         <DevPanel
+          engine={engine}
           onLoadFile={handleDevLoadFile}
-          onOpenSettings={() => setMainSettingsOpen(true)}
           onCaptureFrame={() => (window as any).captureFrame?.()}
-          statsOverlayEnabled={statsOverlayEnabled}
-          onToggleStatsOverlay={handleToggleStatsOverlay}
           onOpenLogViewer={() => setLogViewerOpen(true)}
           onOpenProfiler={() => setProfilerOpen(true)}
           onOpenMemory={() => setMemoryPanelOpen(true)}
@@ -3597,12 +3495,6 @@ export default function App() {
           onOpenRegistryTool={() => setRegistryToolOpen(true)}
           fpuStrictEnabled={fpuStrictEnabled}
           onToggleFpuStrict={handleToggleFpuStrict}
-          aotRecording={aotRecording}
-          aotAutoLoad={aotAutoLoad}
-          aotStatus={aotStatus}
-          onAotRecord={handleAotRecord}
-          onAotAutoLoad={handleAotAutoLoad}
-          onAotStatus={handleAotStatus}
           loggingEnabled={loggingEnabled}
           onToggleLogging={toggleLogging}
         />
@@ -3642,6 +3534,10 @@ export default function App() {
           />
         )}
         {workerStatus === "ready" && <InputStatusOverlay status={inputStatus} />}
+        {workerStatus === "ready" && statsOverlayEnabled && engine && engine !== "v86"
+          && globalWorker && !errorMessage && !exitInfo && (
+          <PerformanceHud worker={globalWorker} mode={engine} />
+        )}
         {workerStatus === "ready" && showTouchHud && (
           <TouchHud
             onHostAction={handleHostAction}
@@ -3669,53 +3565,14 @@ export default function App() {
         {/* The HUD's keyboard action only exists on this screen, so the sheet has to be
             mounted here too — not only in the library return. */}
         <VirtualKeyboardSheet open={oskOpen} onClose={() => setOskOpen(false)} />
-        {loadingProgress && !errorMessage && !exitInfo && (() => {
-          const activeStage = loadPhaseStageIndex(loadingProgress.phase);
-          const { peAot, indeterminate } = loadingProgress;
-          const status = loadPhaseStatus(loadingProgress.phase, gameDisplayName);
-          return (
-            <div className={cx(s, "loading-overlay", loadingProgress.fadingOut && "loading-overlay--done")}>
-              {displayGame!.coverUrl && (
-                <div className={s["loading-overlay__cover"]} style={{ backgroundImage: `url(${displayGame!.coverUrl})` }} />
-              )}
-              <div className={s["loading-overlay__content"]}>
-                <div className={s["loading-overlay__title"]}>{gameDisplayName}</div>
-
-                <ol className={s["loading-overlay__steps"]} aria-hidden>
-                  {LOAD_STAGES.map((stage, i) => (
-                    <li
-                      key={stage.id}
-                      className={cx(s, "loading-overlay__step", i < activeStage ? "is-done" : i === activeStage ? "is-active" : false)}
-                    >
-                      <span className={s["loading-overlay__step-dot"]} />
-                      <span className={s["loading-overlay__step-label"]}>{stage.label}</span>
-                    </li>
-                  ))}
-                </ol>
-
-                {!peAot?.pending.length && (
-                  <div
-                    className={cx(s, "loading-overlay__bar-wrap", indeterminate && "is-indeterminate")}
-                    role="progressbar"
-                    aria-label={status}
-                    aria-valuenow={indeterminate ? undefined : loadingProgress.percent}
-                  >
-                    <div
-                      className={s["loading-overlay__bar"]}
-                      style={indeterminate ? undefined : { width: `${loadingProgress.percent}%` }}
-                    />
-                  </div>
-                )}
-
-                <div className={s["loading-overlay__label"]} role="status">
-                  {status}
-                  {loadingProgress.label ? ` · ${loadingProgress.label}` : ""}
-                </div>
-                {peAot && <PeAotLoading {...peAot} />}
-              </div>
-            </div>
-          );
-        })()}
+        {loadingProgress && !errorMessage && !exitInfo && (
+          <LaunchOverlay
+            title={gameDisplayName}
+            cover={displayGame?.coverUrl}
+            progress={loadingProgress}
+            onSkipAot={() => globalWorker?.postMessage({ type: "skip_pe_aot" })}
+          />
+        )}
         {!sabAvailable || !isolated ? (
           <div className={s["app__warning"]}>
             <p>SharedArrayBuffer requires COOP/COEP headers and cross-origin isolation.</p>
@@ -3742,20 +3599,14 @@ export default function App() {
         )}
       </section>
 
-      {/* Info strip — catalog games always; destin mode once the WGB manifest name arrives. */}
       {(displayGame!.id !== "dev" || bundleDisplayName) && (
-        <div className={s["emu-info-strip"]}>
-          <span className={s["emu-info-name"]}>
-            {gameDisplayName}
-            {!hasImportedBundle && displayGame!.id !== "dev" && displayGame!.subtitle && (
-              <span className={s["emu-info-subtitle"]}>&nbsp;{displayGame!.subtitle}</span>
-            )}
-          </span>
-          <span className={s["emu-info-desc"]}>
-            {!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.description : ""}
-          </span>
-          <span className={s["emu-info-hints"]}>F11 · Fullscreen</span>
-        </div>
+        <EmulatorInfo
+          status={exitInfo ? "Stopped" : errorMessage ? "Error" : loadingProgress ? "Loading" : isPaused ? "Paused"
+            : workerStatus === "ready" ? "Playing" : "Ready"}
+          engine={engine}
+          resolution={guestResolutionKnownRef.current ? guestResolution : undefined}
+          description={!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.description : undefined}
+        />
       )}
 
       {messageBox && (

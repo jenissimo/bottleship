@@ -2,6 +2,7 @@ import { TimeService } from "./time";
 import { Logger, LogCategory } from "../core/logger";
 import { harnessBus } from "../harness/event-bus";
 import { frameProfiler } from "../core/frame-profiler";
+import { statsOverlay } from "../core/stats-overlay";
 import { guestTimeSteps } from "../core/guest-time-steps";
 
 export interface RenderBackend {
@@ -232,6 +233,7 @@ export class RenderService {
      */
     notifyGuestPresent(): void {
         this.guestPresentSerial += 1;
+        statsOverlay.noteGuestPresent();
     }
 
     /** Pixels reached the canvas: the mirror, first-present, cadence and frame-time edge. */

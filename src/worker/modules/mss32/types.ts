@@ -12,7 +12,7 @@ export interface MSSSample {
     bufferPlayback?: { submittedFrames: number; writtenFrames: number; pending: Array<{ data: Float32Array; at: number }>; chunks: Array<{ slot: number; data: Float32Array; endFrame: number }>; ending: boolean };
     userData?: number[];
     totalBytes?: number;
-    fileFormat?: "wav" | "mp3" | "ogg" | "raw" | "unknown";
+    fileFormat?: "sample-info" | "wav" | "mp3" | "ogg" | "raw" | "unknown";
     /** Last AIL_set_sample_type (format, flags); undefined until the app declares one. */
     sampleTypeFormat?: number;
     sampleTypeFlags?: number;

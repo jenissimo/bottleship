@@ -18,6 +18,10 @@ export function updatePeAotLoadingStatus(previous: PeAotLoadingStatus | undefine
     return { pending: next, results };
 }
 
+export function canSkipPeAot(event: PeAotProgress): boolean {
+    return event.canSkip === true && (event.phase === "starting" || event.phase === "compiling");
+}
+
 export function peAotStageLabel(event: PeAotProgress): string {
     switch (event.phase) {
         case "lookup": return "Checking cache";
@@ -32,13 +36,14 @@ export function peAotStageLabel(event: PeAotProgress): string {
         case "finalizing": return event.source === "cache" ? "Cache hit, installing" : "Installing compiled module";
         case "ready": return event.source === "cache" ? "Ready from cache" : "Compilation ready";
         case "fallback": {
-            if (event.reason === "timeout") return `Timed out after ${event.budgetMs / 1000}s, using demand translation`;
+            if (event.reason === "skipped") return "Starting with on-demand translation";
+            if (event.reason === "timeout") return `Continuing with on-demand translation after ${event.budgetMs / 1000}s`;
             const reason = {
                 "error": "Compilation failed",
                 "ineligible": "Module is ineligible",
                 "image-changed": "Module or runtime state changed",
             }[event.reason];
-            return `${reason}, using demand translation`;
+            return `${reason}. Continuing with on-demand translation`;
         }
     }
 }

@@ -2530,6 +2530,13 @@ interface WriterCacheEntry {
     flushInFlight: Promise<void> | null;
 }
 
+type DirectoryNameIndexes = Map<string, Map<string, string | null>>;
+
+interface FileCreateBatch {
+    names: DirectoryNameIndexes;
+    pending: number;
+}
+
 class OpfsOverlay {
     private root: FileSystemDirectoryHandle | null = null;
     /** Container dir (parent of overlay/) — where the shadow-index sidecar lives. */
@@ -3731,13 +3738,13 @@ class OpfsOverlay {
 
     /** Resolve identity without holding the lock while waiting for file commits. */
     private async deletionTarget(path: string): Promise<{ path: string }> {
-        return this.inNamespace(() => this.getDirectoryHandle(path, false, true));
+        return this.inNamespace(() => this.getDirectoryHandle(path, false));
     }
 
     private async removePhysicalEntry(path: string, kind: "file" | "directory"): Promise<void> {
         await this.inNamespace(async () => {
             this.invalidateNameLookups(path);
-            const { dirHandle, name } = await this.getDirectoryHandle(path, false, true);
+            const { dirHandle, name } = await this.getDirectoryHandle(path, false);
             // An index entry may be stale; never remove a different physical type.
             if (kind === "file") await dirHandle.getFileHandle(name);
             else await dirHandle.getDirectoryHandle(name);
@@ -3850,27 +3857,50 @@ class OpfsOverlay {
     }
 
     private async getFileHandle(path: string, create: boolean): Promise<FileSystemFileHandle> {
+        if (create) return this.createFileHandle(path);
         return this.inNamespace(async () => {
-            if (create) this.invalidateNameLookups(path);
             try {
-                const { dirHandle, name } = await this.getDirectoryHandle(path, create);
-                return await dirHandle.getFileHandle(name, { create });
+                const { dirHandle, name } = await this.getDirectoryHandle(path, false, this.directoryNameIndexes);
+                return await dirHandle.getFileHandle(name);
             } catch (error) {
-                if (create || (error as { name?: string }).name !== "NotFoundError") throw error;
+                if ((error as { name?: string }).name !== "NotFoundError") throw error;
                 // An out-of-band deletion/rename can invalidate a read snapshot.
-                // Retry identity once from disk; never turn a create into a cached lookup.
+                // Retry identity once from disk.
                 this.invalidateNameLookups(path);
-                const { dirHandle, name } = await this.getDirectoryHandle(path, false, true);
+                const { dirHandle, name } = await this.getDirectoryHandle(path, false);
                 return dirHandle.getFileHandle(name);
             }
         });
     }
 
-    // @transient(derived complete directory-name snapshots; namespace owner invalidates mutations)
-    private directoryNameIndexes = new Map<string, Map<string, string | null>>();
+    private async createFileHandle(path: string): Promise<FileSystemFileHandle> {
+        // CloseHandle can queue hundreds of sibling commits before the guest reads
+        // again. Share a fresh directory enumeration across consecutive queued
+        // creates and fold successful additions into it in namespace order.
+        const batch = this.fileCreateBatch ??= { names: new Map(), pending: 0 };
+        batch.pending++;
+        try {
+            return await this.inNamespace(async () => {
+                this.invalidateNameLookups(path);
+                try {
+                    const { dirHandle, name, parentKey } = await this.getDirectoryHandle(path, true, batch.names);
+                    const handle = await dirHandle.getFileHandle(name, { create: true });
+                    batch.names.get(parentKey)?.set(name.toLowerCase(), name);
+                    return handle;
+                } catch (error) {
+                    batch.names.clear();
+                    throw error;
+                }
+            }, true);
+        } finally {
+            if (--batch.pending === 0 && this.fileCreateBatch === batch) this.fileCreateBatch = undefined;
+        }
+    }
 
-    /** Reads share the existing session snapshot contract; refresh rebuilds collision state.
-     * Creates/removals always enumerate disk afresh, including external case twins. */
+    // @transient(derived complete directory-name snapshots; namespace owner invalidates mutations)
+    private directoryNameIndexes: DirectoryNameIndexes = new Map();
+
+    /** Drop read-side snapshots affected by a namespace mutation or stale lookup. */
     private invalidateNameLookups(path: string): void {
         let key = "";
         this.directoryNameIndexes.delete(key);
@@ -3899,9 +3929,12 @@ class OpfsOverlay {
     private namespaceQueue: Promise<void> = Promise.resolve();
     // @transient(runtime infrastructure)
     private namespaceClosed = false;
+    // @transient(runtime infrastructure) Complete snapshots for consecutive pending file creates.
+    private fileCreateBatch?: FileCreateBatch;
 
-    private async inNamespace<T>(work: () => Promise<T>): Promise<T> {
+    private async inNamespace<T>(work: () => Promise<T>, createsFile = false): Promise<T> {
         if (this.namespaceClosed) throw new Error("OPFS overlay is closed");
+        if (!createsFile) this.fileCreateBatch = undefined;
         const previous = this.namespaceQueue;
         let release!: () => void;
         this.namespaceQueue = new Promise<void>(resolve => { release = resolve; });
@@ -3911,8 +3944,9 @@ class OpfsOverlay {
     }
 
     /** Win32 has one name per case-insensitive component; OPFS itself does not. */
-    private async physicalName(dir: FileSystemDirectoryHandle, requested: string, indexKey?: string): Promise<string> {
-        let names = indexKey === undefined ? undefined : this.directoryNameIndexes.get(indexKey);
+    private async physicalName(dir: FileSystemDirectoryHandle, requested: string, parentKey: string,
+        indexes?: DirectoryNameIndexes): Promise<string> {
+        let names = indexes?.get(parentKey);
         if (!names) {
             names = new Map<string, string | null>();
             const children = dir as unknown as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> };
@@ -3921,7 +3955,7 @@ class OpfsOverlay {
                 names.set(folded, names.has(folded) ? null : name);
             }
             // Publish only a COMPLETE enumeration. Null retains every ambiguous spelling.
-            if (indexKey !== undefined) this.directoryNameIndexes.set(indexKey, names);
+            indexes?.set(parentKey, names);
         }
         const name = names.get(requested.toLowerCase());
         if (name === null) throw new Error(`OPFS case collision for "${requested}"`);
@@ -3929,17 +3963,18 @@ class OpfsOverlay {
     }
 
     /** Called with the namespace held; lookup and creation are one atomic admission. */
-    private async physicalDirectory(dir: FileSystemDirectoryHandle, requested: string, create: boolean, indexKey?: string): Promise<{
-        dir: FileSystemDirectoryHandle; name: string;
-    }> {
-        const name = await this.physicalName(dir, requested, indexKey);
+    private async physicalDirectory(dir: FileSystemDirectoryHandle, requested: string, create: boolean,
+        parentKey = "", indexes?: DirectoryNameIndexes): Promise<{ dir: FileSystemDirectoryHandle; name: string }> {
+        const name = await this.physicalName(dir, requested, parentKey, indexes);
         // A file is not an absent directory. Preserve it and propagate TypeMismatch.
-        return { dir: await dir.getDirectoryHandle(name, { create }), name };
+        const handle = await dir.getDirectoryHandle(name, { create });
+        if (create) indexes?.get(parentKey)?.set(name.toLowerCase(), name);
+        return { dir: handle, name };
     }
 
     /** Caller holds namespace until its final getFileHandle/removeEntry also completes. */
-    private async getDirectoryHandle(path: string, create: boolean, fresh = false): Promise<{
-        dirHandle: FileSystemDirectoryHandle; name: string; path: string;
+    private async getDirectoryHandle(path: string, create: boolean, indexes?: DirectoryNameIndexes): Promise<{
+        dirHandle: FileSystemDirectoryHandle; name: string; path: string; parentKey: string;
     }> {
         if (!this.root) throw new Error("OPFS not initialized");
         const segments = toOpfsSegments(path);
@@ -3947,16 +3982,15 @@ class OpfsOverlay {
         let dir = this.root;
         const actual: string[] = [];
         let parentKey = "";
-        const cachedRead = !create && !fresh;
         for (const segment of segments.slice(0, -1)) {
-            const resolved = await this.physicalDirectory(dir, segment, create, cachedRead ? parentKey : undefined);
+            const resolved = await this.physicalDirectory(dir, segment, create, parentKey, indexes);
             dir = resolved.dir;
             actual.push(resolved.name);
             parentKey = parentKey ? parentKey + "/" + resolved.name.toLowerCase() : resolved.name.toLowerCase();
         }
-        const name = await this.physicalName(dir, segments.at(-1)!, cachedRead ? parentKey : undefined);
+        const name = await this.physicalName(dir, segments.at(-1)!, parentKey, indexes);
         actual.push(name);
-        return { dirHandle: dir, name, path: `${actual[0]}:\\${actual.slice(1).join("\\")}` };
+        return { dirHandle: dir, name, path: `${actual[0]}:\\${actual.slice(1).join("\\")}`, parentKey };
     }
 
     private async scanDirectory(dir: FileSystemDirectoryHandle, prefix: string[]): Promise<void> {
@@ -3964,19 +3998,32 @@ class OpfsOverlay {
         // Use type assertion to access the async iterator
         const dirEntries = (dir as any as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> }).entries();
         const names = new Map<string, string | null>();
+        const files: { path: string; handle: FileSystemFileHandle }[] = [];
+        const indexFiles = async () => {
+            if (files.length === 0) return;
+            const snapshots = await Promise.all(files.map(({ handle }) => handle.getFile()));
+            for (const [i, { path }] of files.entries()) {
+                this.entries.set(toKey(path), { size: snapshots[i].size, kind: "file", path: normalizePath(path) });
+            }
+            files.length = 0;
+        };
         for await (const [name, handle] of dirEntries) {
             const folded = name.toLowerCase();
             names.set(folded, names.has(folded) ? null : name);
             const nextPrefix = prefix.concat(name);
             const vfsPath = fromOpfsSegments(nextPrefix);
             if (handle.kind === "file") {
-                const file = await (handle as FileSystemFileHandle).getFile();
-                this.entries.set(toKey(vfsPath), { size: file.size, kind: "file", path: normalizePath(vfsPath) });
+                // Metadata requests cross into the browser's OPFS service. Read a bounded
+                // batch together, then index it in enumeration order for case-folded names.
+                files.push({ path: vfsPath, handle: handle as FileSystemFileHandle });
+                if (files.length >= 16) await indexFiles();
             } else {
+                await indexFiles();
                 this.entries.set(toKey(vfsPath), { size: 0, kind: "dir", path: normalizePath(vfsPath) });
                 await this.scanDirectory(handle as FileSystemDirectoryHandle, nextPrefix);
             }
         }
+        await indexFiles();
         this.directoryNameIndexes.set(prefix.map(part => part.toLowerCase()).join("/"), names);
     }
 }

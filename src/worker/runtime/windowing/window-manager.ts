@@ -1012,6 +1012,10 @@ export class WindowManager {
         this.messageQueue.restorePendingMouseMove(msg);
     }
 
+    setHitTest(msg: Message, hit: number): void {
+        this.messageQueue.setHitTest(msg, hit);
+    }
+
     hasMessages(msgMin = 0, msgMax = 0, callerThreadId = 0): boolean {
         return this.messageQueue.hasMessages(msgMin, msgMax, callerThreadId);
     }

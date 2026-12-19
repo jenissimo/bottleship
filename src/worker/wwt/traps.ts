@@ -5,7 +5,8 @@ interface Site { eip: number; flags: number; displacement: number }
 export class WwtTrapMap {
     private readonly modules = new Map<number, Set<Uint32Array>>();
 
-    register(entries: Uint32Array, section: ArrayBuffer): void {
+    /** Checks a module's trap section and returns its sites for `add` and `remove`. */
+    static parse(section: ArrayBuffer): Uint32Array {
         if (section.byteLength < 4 || section.byteLength % 16 !== 4) {
             throw new Error("Invalid WWT trap map");
         }
@@ -16,6 +17,10 @@ export class WwtTrapMap {
             if (words[i] <= previous) throw new Error("Unordered WWT trap offsets");
             previous = words[i];
         }
+        return words;
+    }
+
+    add(entries: Uint32Array, words: Uint32Array): void {
         for (const pc of entries) {
             let modules = this.modules.get(pc);
             if (!modules) this.modules.set(pc, modules = new Set());
@@ -23,7 +28,15 @@ export class WwtTrapMap {
         }
     }
 
-    remove(pc: number): void { this.modules.delete(pc); }
+    /** Modules can share a function address, so only the module's own sites go. */
+    remove(entries: Uint32Array, words: Uint32Array): void {
+        for (const pc of entries) {
+            const modules = this.modules.get(pc);
+            if (modules?.delete(words) && !modules.size) this.modules.delete(pc);
+        }
+    }
+
+    removeAll(pc: number): void { this.modules.delete(pc); }
     clear(): void { this.modules.clear(); }
 
     find(error: unknown): Site | undefined {

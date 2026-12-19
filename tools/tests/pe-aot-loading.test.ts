@@ -1,11 +1,35 @@
 import { describe, expect, test } from "bun:test";
 import { SessionWorker } from "../../src/app/session-worker";
-import { peAotStageLabel, updatePeAotLoadingStatus, type PeAotLoadingStatus } from "../../src/app/pe-aot-loading";
+import { launchPhase, launchPercent, workPercent } from "../../src/app/launch-progress";
+import { canSkipPeAot, peAotStageLabel, updatePeAotLoadingStatus, type PeAotLoadingStatus } from "../../src/app/pe-aot-loading";
 import type { PeAotProgress, PeAotStatus } from "../../src/worker/wwt/pe-aot-progress";
 
 function message(launchId: number, attempt: number, module: string, status: PeAotStatus): PeAotProgress {
     return { type: "pe_aot_progress", launchId, attempt, module, ...status };
 }
+
+describe("launch progress", () => {
+    test("only trusts the percentage of measured stages with known totals", () => {
+        for (const phase of ["downloading", "caching", "installing", "packing", "prefetch"]) {
+            expect(launchPhase(phase).stage).toBe(1);
+            expect(launchPercent({ phase, percent: 0 })).toBe(0);
+            expect(launchPercent({ phase, percent: 48 })).toBe(48);
+            expect(launchPercent({ phase, percent: 0, indeterminate: true })).toBeUndefined();
+            expect(launchPercent({ phase })).toBeUndefined();
+        }
+        for (const phase of ["init", "loading", "starting", "booting"]) {
+            expect(launchPercent({ phase, percent: 100 })).toBeUndefined();
+        }
+    });
+
+    test("does not round unfinished work to completion or assume a function count", () => {
+        expect(workPercent({ stage: "discover", completed: 1024 })).toBeUndefined();
+        expect(workPercent({ stage: "lift", completed: 64, total: 0 })).toBeUndefined();
+        expect(workPercent({ stage: "optimize", completed: 64, total: 256 })).toBe(25);
+        expect(workPercent({ stage: "emit", completed: 14400, total: 14417 })).toBe(99);
+        expect(workPercent({ stage: "emit", completed: 14417, total: 14417 })).toBe(100);
+    });
+});
 
 describe("PE AOT loading status", () => {
     test("tracks concurrent modules through cold compilation and a cache hit", () => {
@@ -33,13 +57,45 @@ describe("PE AOT loading status", () => {
         expect(peAotStageLabel(state!.results[1])).toBe("Compilation ready");
     });
 
+    test("offers Start now only during a compiler wait and clears the pending module on skip", () => {
+        const send = (status: PeAotStatus) => ({ ...message(2, 1, "game.exe", status), canSkip: true });
+        const lookup = send({ phase: "lookup" });
+        const compiling = send({ phase: "compiling", startedAt: 123 });
+        expect(canSkipPeAot(lookup)).toBe(false);
+        expect(canSkipPeAot(send({ phase: "starting" }))).toBe(true);
+        expect(canSkipPeAot(compiling)).toBe(true);
+        expect(canSkipPeAot({ ...compiling, canSkip: false })).toBe(false);
+        expect(canSkipPeAot(message(1, 1, "app.exe", { phase: "starting" }))).toBe(false);
+        expect(canSkipPeAot(send({ phase: "output" }))).toBe(false);
+        expect(canSkipPeAot(send({ phase: "finalizing", source: "cache" }))).toBe(false);
+        const state = [lookup, compiling, send({ phase: "fallback", reason: "skipped" })]
+            .reduce<PeAotLoadingStatus | undefined>(updatePeAotLoadingStatus, undefined);
+        expect(state?.pending).toEqual([]);
+        expect(peAotStageLabel(state!.results[0])).toBe("Starting with on-demand translation");
+    });
+
     test("ends a timed-out attempt without reporting completion", () => {
         const start = message(1, 3, "engine.dll", { phase: "lookup" });
-        const timeout = message(1, 3, "engine.dll", { phase: "fallback", reason: "timeout", budgetMs: 30_000 });
+        const timeout = message(1, 3, "engine.dll", { phase: "fallback", reason: "timeout", budgetMs: 60_000 });
         const state = updatePeAotLoadingStatus(updatePeAotLoadingStatus(undefined, start), timeout);
         expect(state?.pending).toEqual([]);
-        expect(peAotStageLabel(state!.results[0])).toBe("Timed out after 30s, using demand translation");
+        expect(peAotStageLabel(state!.results[0])).toBe("Continuing with on-demand translation after 60s");
         expect(updatePeAotLoadingStatus(undefined, timeout)).toBeUndefined();
+    });
+
+    test("routes Start now only to the current launch", () => {
+        const sent: { type: string; launchId: number }[] = [];
+        const worker = new SessionWorker({ postMessage: (data: typeof sent[number]) => sent.push(data) } as unknown as Worker);
+        worker.postMessage({ type: "skip_pe_aot" });
+        expect(sent).toHaveLength(0);
+
+        worker.postMessage({ type: "load_bundle" });
+        worker.postMessage({ type: "skip_pe_aot" });
+        expect(sent[1]).toEqual({ type: "skip_pe_aot", launchId: sent[0].launchId });
+        worker.postMessage({ type: "load_pe" });
+        worker.postMessage({ type: "skip_pe_aot" });
+        expect(sent[2].launchId).not.toBe(sent[0].launchId);
+        expect(sent[3]).toEqual({ type: "skip_pe_aot", launchId: sent[2].launchId });
     });
 
     test("clears status on game switch and drops progress from the prior launch", () => {
