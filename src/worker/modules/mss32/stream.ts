@@ -244,6 +244,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
             Logger.warn(LogCategory.SYSTEM, `MSS32: _AIL_start_stream@4: Invalid stream handle`);
             return 0;
         }
+        stream.remainingPasses = undefined;
         startStream(ctx, stream, "_AIL_start_stream@4");
         return 0;
     };
@@ -671,7 +672,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 /** Begin playback from the current position (AIL_start_stream, and the first
  *  AIL_pause_stream(S,0) on a stream that has never run). */
 function startStream(ctx: MSSContext, stream: MSSStream, who: string): void {
-    if (!stream.isPaused || !stream.isPlaying) stream.remainingPasses = undefined;
+    if (!stream.isPlaying) stream.remainingPasses = undefined;
     stream.startTime = performance.now();
     stream.isPaused = false;
 

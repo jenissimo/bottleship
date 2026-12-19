@@ -646,3 +646,18 @@ test("save during the second MP3 pass and resume only the remaining pass", async
     expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload))
         .toMatchObject([{ startOffsetMs: 1000, loopCount: 1 }]);
 });
+
+test("paused MP3 restore distinguishes resume from an explicit new start", async () => {
+    const original = context();
+    const s = stream(original, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), isPlaying: true, isPaused: true,
+        loopCount: 2, remainingPasses: 1, position: 44100, encodedDurationMs: 9000,
+    });
+    const saved = throughCodec(captureMssSavestate(original));
+    for (const name of ["_AIL_resume_stream@4", "_AIL_start_stream@4"]) {
+        const fresh = context();
+        await restoreMssSavestate(fresh, saved);
+        createStreamExports(fresh)[name]({} as never, fresh.memory, [s.handle]);
+    }
+    expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload.loopCount)).toEqual([1, 2]);
+});
