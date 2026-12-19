@@ -231,7 +231,7 @@ export function publishPresentedClient(hwnd: number): void {
             loggedOffScreenClients.add(hwnd >>> 0);
             Logger.log(LogCategory.SYSTEM,
                 `Present: the client area of hwnd=0x${(hwnd >>> 0).toString(16)} (${x},${y} ${win.width}x${win.height}) `
-                + `reaches past the screen (0,0-${screenW},${screenH}); only its on-screen part is shown`);
+                + `reaches past the screen (0,0-${screenW},${screenH})`);
         }
     }
 }
