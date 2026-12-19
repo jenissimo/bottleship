@@ -37,7 +37,7 @@ function fixture() {
     return {net,table,request,sent, ready:()=>{lease=freshLease();ready(lease);},release:()=>lease.release(),releases:()=>releases,signal:()=>pendingSignal};
 }
 test("listener READY precedes unicast request, fragmented TCP reply and teardown",async()=>{
-    const f=fixture(), result=discoverNativeSessions(f.table,f.request);
+    const f=fixture(), result=discoverNativeSessions(f.table,{...f.request,timeoutMs:500});
     expect(f.sent).toHaveLength(0);
     f.ready(); await tick();
     const udp=f.sent.map(decodeDatagram).find(frame=>frame?.proto===PROTO_UDP)!;
