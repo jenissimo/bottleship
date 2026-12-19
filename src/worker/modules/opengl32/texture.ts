@@ -3,7 +3,7 @@ import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { OpenGLContext, GLTextureObject, boundTextureStorageId } from "./context";
 import {
-    GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_RGBA,
+    GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_RGBA, GL_RGBA4, GL_RGB5_A1, GL_RGBA8,
     GL_PROXY_TEXTURE_2D, GL_IMPL_MAX_TEXTURE_SIZE,
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
     GL_INVALID_ENUM, GL_INVALID_VALUE, GL_INVALID_OPERATION,
@@ -92,6 +92,19 @@ export function baseInternalFormat(internalFormat: number): BaseFormat {
         default:
             return BaseFormat.RGBA;
     }
+}
+
+function isCopyTexImageInternalFormat(format: number): boolean {
+    return [
+        1, 2, 3, 4,
+        GL_ALPHA, GL_ALPHA4, GL_ALPHA8, GL_ALPHA12, GL_ALPHA16,
+        GL_LUMINANCE, GL_LUMINANCE4, GL_LUMINANCE8, GL_LUMINANCE12, GL_LUMINANCE16,
+        GL_LUMINANCE_ALPHA, GL_LUMINANCE4_ALPHA4, GL_LUMINANCE6_ALPHA2, GL_LUMINANCE8_ALPHA8,
+        GL_LUMINANCE12_ALPHA4, GL_LUMINANCE12_ALPHA12, GL_LUMINANCE16_ALPHA16,
+        GL_INTENSITY, GL_INTENSITY4, GL_INTENSITY8, GL_INTENSITY12, GL_INTENSITY16,
+        GL_RGB, GL_R3_G3_B2, GL_RGB4, GL_RGB5, GL_RGB8, GL_RGB10, GL_RGB12, GL_RGB16,
+        GL_RGBA, 0x8055, GL_RGBA4, GL_RGB5_A1, GL_RGBA8, 0x8059, 0x805A, 0x805B,
+    ].includes(format);
 }
 
 export function resolveTexImage2DInternalFormat(requestedFormat: number): number {
@@ -533,9 +546,116 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     exports['glTexImage1D'] = (): number => 0;
     exports['glTexSubImage1D'] = (): number => 0;
     exports['glCopyTexImage1D'] = (): number => 0;
-    exports['glCopyTexImage2D'] = (): number => 0;
     exports['glCopyTexSubImage1D'] = (): number => 0;
-    exports['glCopyTexSubImage2D'] = (): number => 0;
+
+    function copyFramebuffer(
+        target: number,
+        level: number,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        copyTo: { format: number; border: number } | { x: number; y: number },
+    ): number | Promise<number> {
+        if (ctx.immediateMode) {
+            ctx.error = GL_INVALID_OPERATION;
+            return 0;
+        }
+        if (target !== GL_TEXTURE_2D) {
+            ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        if (level !== 0 || width < 0 || height < 0 ||
+            width > GL_IMPL_MAX_TEXTURE_SIZE || height > GL_IMPL_MAX_TEXTURE_SIZE ||
+            ("border" in copyTo && copyTo.border !== 0)) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        const replacing = "format" in copyTo;
+        if (replacing && !isCopyTexImageInternalFormat(copyTo.format)) {
+            ctx.error = GL_INVALID_ENUM;
+            return 0;
+        }
+        const id = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
+        const texture = replacing ? ensureTexture(id) : ctx.textures.get(id);
+        if (!texture || (!replacing && !texture.data)) {
+            ctx.error = GL_INVALID_OPERATION;
+            return 0;
+        }
+        if (!replacing && (copyTo.x < 0 || copyTo.y < 0 ||
+            copyTo.x + width > texture.width || copyTo.y + height > texture.height)) {
+            ctx.error = GL_INVALID_VALUE;
+            return 0;
+        }
+        const internalFormat = replacing ? copyTo.format : texture.internalFormat;
+        const executor = ctx.executor;
+        const define = (rgba: Uint8Array, dx: number, dy: number, cw: number, ch: number): void => {
+            const data = new Uint8Array(width * height * 4);
+            for (let row = 0; row < ch; row++) {
+                data.set(rgba.subarray(row * cw * 4, (row + 1) * cw * 4), ((row + dy) * width + dx) * 4);
+            }
+            applyInternalFormatComponents(data, internalFormat);
+            texture.width = width;
+            texture.height = height;
+            texture.internalFormat = internalFormat;
+            texture.data = data;
+            texture.dirty = true;
+            texture.gpuVersion++;
+        };
+        if (replacing && (width === 0 || height === 0)) {
+            texture.width = width;
+            texture.height = height;
+            texture.internalFormat = internalFormat;
+            texture.data = new Uint8Array(0);
+            texture.dirty = true;
+            texture.gpuVersion++;
+            return 0;
+        }
+        if (width === 0 || height === 0) return 0;
+        if (!executor) {
+            if (replacing) define(new Uint8Array(0), 0, 0, 0, 0);
+            return 0;
+        }
+
+        ctx.presenter?.flushForReadback();
+        const [drawableWidth, drawableHeight] = executor.getDrawableSize() as [number, number];
+        const left = Math.max(x, 0);
+        const bottom = Math.max(y, 0);
+        const clippedWidth = Math.min(x + width, drawableWidth) - left;
+        const clippedHeight = Math.min(y + height, drawableHeight) - bottom;
+        const read: Promise<Uint8Array | null> = clippedWidth > 0 && clippedHeight > 0
+            ? executor.readPixels(left, bottom, clippedWidth, clippedHeight)
+            : Promise.resolve(null);
+        return read.then((rgba: Uint8Array | null) => {
+            const dx = left - x;
+            const dy = bottom - y;
+            if (replacing) {
+                if (rgba) define(rgba, dx, dy, clippedWidth, clippedHeight);
+                else define(new Uint8Array(0), 0, 0, 0, 0);
+                return 0;
+            }
+            if (!rgba) return 0;
+            applyInternalFormatComponents(rgba, internalFormat);
+            const data = texture.data!;
+            for (let row = 0; row < clippedHeight; row++) {
+                const start = row * clippedWidth * 4;
+                const destination = ((row + dy + copyTo.y) * texture.width + dx + copyTo.x) * 4;
+                data.set(rgba.subarray(start, start + clippedWidth * 4), destination);
+            }
+            texture.dirty = true;
+            texture.gpuVersion++;
+            return 0;
+        });
+    }
+
+    exports['glCopyTexImage2D'] = (_c, _m, args) => copyFramebuffer(
+        args[0] >>> 0, args[1] | 0, args[3] | 0, args[4] | 0, args[5] | 0, args[6] | 0,
+        { format: args[2] >>> 0, border: args[7] | 0 },
+    );
+    exports['glCopyTexSubImage2D'] = (_c, _m, args) => copyFramebuffer(
+        args[0] >>> 0, args[1] | 0, args[4] | 0, args[5] | 0, args[6] | 0, args[7] | 0,
+        { x: args[2] | 0, y: args[3] | 0 },
+    );
 
     // GL 1.2
     exports['glTexImage3D'] = (): number => 0;
