@@ -53,7 +53,9 @@ function deferEngineHash() {
 // in one process, so both go back when this file is done, pass or fail.
 const replacedGlobals = ["System", "preemption", "__wasmDump", "navigator", "location", "fetch"].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
 const ownFingerprint = Object.getOwnPropertyDescriptor(aotCache, "engineFingerprint");
+const previousDev = process.env.DEV;
 try {
+    process.env.DEV = "";
     // Persist a marked unit, load it in a new session with the SAME version identity,
     // then capture unrelated pages. Loading is not evidence that its dependencies
     // still match: even unchanged guest pages cannot establish host compatibility.
@@ -144,7 +146,7 @@ try {
         install(memory);
         deferEngineHash().resolve("engine");
         const dev = await aotCache.version().then(() => null, (e: unknown) => String(e));
-        delete process.env.DEV;
+        process.env.DEV = "";
         assert(dev?.includes("dev server"), "a dev-server worker produced a persistence identity");
 
         hostScript.status = 404;
@@ -190,6 +192,8 @@ try {
             "post-boundary JIT fingerprint change relabeled captured bytes");
     }
 } finally {
+    if (previousDev === undefined) delete process.env.DEV;
+    else process.env.DEV = previousDev;
     for (const [key, descriptor] of replacedGlobals) {
         if (descriptor) Object.defineProperty(globalThis, key, descriptor);
         else delete (globalThis as any)[key];
