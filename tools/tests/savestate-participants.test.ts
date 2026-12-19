@@ -486,7 +486,7 @@ describe("schema pin and mutation", () => {
             "dsound": { version: 4, schemaHash: "377e49a82789f81a" },
             "dinput": { version: 3, schemaHash: "f296a7d6f3e0cd3a" },
             "winmm": { version: 6, schemaHash: "a0ad9024170c4f7c" },
-            "dmusic": { version: 7, schemaHash: "c41279b80774487e" },
+            "dmusic": { version: 8, schemaHash: "ba77433f74c04e9d" },
         });
     });
 
