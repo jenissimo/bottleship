@@ -210,7 +210,7 @@ export class AudioEngine {
     this.autoResumeArmed = true;
     const onGesture = () => {
       if (this.userPaused) return;
-      if (this.context && this.context.state === "running") return;
+      if (this.context && this.context.state === "running" && this.pausedEncodedSources.size === 0) return;
       void this.resumeIfNotPaused();
     };
     // A backgrounded WebKit page can miss the state transition. On return
@@ -938,6 +938,10 @@ export class AudioEngine {
         if (source.playAttempt !== attempt || (attempt.cancelledByPause && !this.userPaused)) return;
       } catch (err) {
         if (this.encodedSources.get(id) !== source || source.playAttempt !== attempt) return;
+        if (err instanceof DOMException && err.name === "NotAllowedError") {
+          this.pausedEncodedSources.add(id);
+          return;
+        }
         const aborted = err instanceof DOMException && err.name === "AbortError";
         if (aborted && attempt.cancelledByPause) return;
         if (!aborted || !this.userPaused) {
