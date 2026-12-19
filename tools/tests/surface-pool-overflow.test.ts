@@ -144,6 +144,79 @@ test("VirtualQuery keeps a spill that starts inside a page committed after the s
     });
 });
 
+test("surface backing falls back to the process heap when no upper RAM exists", () => {
+    const ram = new Uint8Array(0x400000);
+    const space = new AddressSpace(() => ram);
+    const heapBase = 0x100000;
+    const surfaceBase = 0x300000;
+    const surfaceSize = 0x10000;
+    space.registerRegion({ base: heapBase, size: 0x100000, kind: "HEAP", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: surfaceBase, size: surfaceSize, kind: "SURFACE", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+
+    expect(memory.allocSurface(surfaceSize)).toBe(surfaceBase);
+    const heapBlock = memory.alloc(0x2000);
+    const spilled = memory.allocSurface(0x20);
+    expect(spilled).toBeGreaterThanOrEqual(heapBase);
+    expect(spilled + 0x1000).toBeLessThanOrEqual(heapBase + 0x100000);
+    expect(space.getRegion(spilled)?.kind).toBe("SURFACE");
+    expect(memory.snapshotHeapAllocations()).toEqual([{ addr: heapBlock, size: 0x2000 }]);
+    ram[spilled] = 77;
+
+    memory.free(spilled);
+    expect(space.getRegion(spilled)?.kind).toBe("HEAP");
+    memory.free(heapBlock);
+    expect(memory.snapshotHeapAllocations()).toEqual([]);
+});
+
+test("surface backing spills into the process heap when the high heap exists but is full", () => {
+    const ram = new Uint8Array(0x400000);
+    const space = new AddressSpace(() => ram);
+    const heapBase = 0x100000;
+    const heapSize = 0x100000;
+    const surfaceBase = 0x300000;
+    const surfaceSize = 0x10000;
+    const highBase = 0x320000;
+    const highSize = 0x4000;
+    space.registerRegion({ base: heapBase, size: heapSize, kind: "HEAP", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: surfaceBase, size: surfaceSize, kind: "SURFACE", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: highBase, size: highSize, kind: "HEAP_HIGH", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+
+    expect(memory.allocSurface(surfaceSize)).toBe(surfaceBase);
+    const heapBlock = memory.alloc(0x2000);
+    expect(heapBlock).toBeGreaterThanOrEqual(heapBase);
+    expect(heapBlock).toBeLessThan(heapBase + heapSize);
+
+    const highSpill = memory.allocSurface(highSize);
+    expect(highSpill).toBe(highBase);
+    expect(space.getRegion(highSpill)?.kind).toBe("SURFACE");
+
+    const heapSpill = memory.allocSurface(0x20);
+    expect(heapSpill).toBeGreaterThanOrEqual(heapBase);
+    expect(heapSpill + 0x1000).toBeLessThanOrEqual(heapBase + heapSize);
+    expect(heapSpill).not.toBe(heapBlock);
+    expect(space.getRegion(heapSpill)?.kind).toBe("SURFACE");
+
+    expect(memory.snapshotHeapAllocations()).toEqual([{ addr: heapBlock, size: 0x2000 }]);
+
+    memory.free(heapSpill);
+    expect(space.getRegion(heapSpill)?.kind).toBe("HEAP");
+    expect(space.getRegion(highSpill)?.kind).toBe("SURFACE");
+    expect(memory.snapshotHeapAllocations()).toEqual([{ addr: heapBlock, size: 0x2000 }]);
+
+    memory.free(highSpill);
+    expect(space.getRegion(highSpill)?.kind).toBe("HEAP_HIGH");
+    expect(memory.snapshotHeapAllocations()).toEqual([{ addr: heapBlock, size: 0x2000 }]);
+
+    expect(memory.allocSurface(highSize)).toBe(highSpill);
+    expect(memory.allocSurface(0x20)).toBe(heapSpill);
+    memory.free(heapBlock);
+    expect(memory.snapshotHeapAllocations().map(entry => entry.addr)).not.toContain(heapBlock);
+});
+
 test("VirtualQuery stops the free gap at the unsigned high spill page", () => {
     const base = 0x80000000;
     withHighHeap((_memory, query, space) => {

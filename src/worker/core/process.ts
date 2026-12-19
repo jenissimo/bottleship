@@ -60,6 +60,8 @@ export interface MemoryManagerState {
 
 const BUCKET_KINDS: RegionKind[] = ['HEAP', 'HEAP_HIGH', 'SURFACE', 'THUNK_CODE', 'THUNK_DATA'];
 
+const SPILLED_SURFACE_MIN = 0x1000;
+
 /** Both halves of the guest heap. HEAP sub-allocations are covered by the layout bucket and
  *  are never registered individually (see alloc), so every membership test has to name both. */
 function isHeapBucket(kind: RegionKind | undefined): boolean {
@@ -313,7 +315,7 @@ export class MemoryManager {
             throw new Error(`Invalid allocation size: ${size}`);
         }
         const minAlign = alignment ?? 8;
-        const aligned = this.alignUp(size, minAlign);
+        let aligned = this.alignUp(size, minAlign);
         const finalKind = kind ?? 'HEAP';
         const finalPerms = perms ?? 'rw';
         const bucketKind = this.resolveBucketKind(finalKind);
@@ -335,6 +337,17 @@ export class MemoryManager {
             if (high) {
                 addr = this.allocateInBucket(high, aligned, minAlign, 'HEAP_HIGH');
                 if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
+            }
+        }
+        if (addr === 0 && bucketKind === 'SURFACE') {
+            const heap = this.bucketState.get('HEAP');
+            if (heap) {
+                const spill = Math.max(aligned, SPILLED_SURFACE_MIN);
+                addr = this.allocateInBucket(heap, spill, minAlign, 'HEAP');
+                if (addr !== 0) {
+                    usedBucketKind = 'HEAP';
+                    aligned = spill;
+                }
             }
         }
         if (addr === 0) {
@@ -608,8 +621,7 @@ export class MemoryManager {
         // HEAP allocs are not registered in addressSpace.regions (skipped in alloc),
         // so skip releaseRegion for them to avoid O(n) scan of a non-existent entry.
         const bucketKind = this.allocs.getBucket(ptr);
-        const spilledSurface = bucketKind === 'HEAP_HIGH' &&
-            this.addressSpace.getRegion(ptr)?.kind === 'SURFACE';
+        const spilledSurface = this.isSpilledSurface(ptr, bucketKind, size);
         if (!isHeapBucket(bucketKind) || spilledSurface) {
             this.addressSpace.releaseRegion(ptr);
         }
@@ -750,6 +762,11 @@ export class MemoryManager {
         return this.bucketState.get(kind)?.next;
     }
 
+    private isSpilledSurface(addr: number, bucket: RegionKind | undefined, size: number): boolean {
+        if (bucket !== 'HEAP_HIGH' && !(bucket === 'HEAP' && size >= SPILLED_SURFACE_MIN)) return false;
+        return this.addressSpace.getRegion(addr)?.kind === 'SURFACE';
+    }
+
     /**
      * Snapshot of live HEAP-bucket allocations for a faithful HeapWalk.
      *
@@ -768,8 +785,7 @@ export class MemoryManager {
     snapshotHeapAllocations(): Array<{ addr: number; size: number }> {
         const out: Array<{ addr: number; size: number }> = [];
         for (const { addr, size, bucket } of this.allocs.entriesByInsertion()) {
-            if (isHeapBucket(bucket) && !(bucket === 'HEAP_HIGH' &&
-                this.addressSpace.getRegion(addr)?.kind === 'SURFACE')) {
+            if (isHeapBucket(bucket) && !this.isSpilledSurface(addr, bucket, size)) {
                 out.push({ addr, size });
             }
         }
