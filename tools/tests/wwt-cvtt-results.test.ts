@@ -50,3 +50,35 @@ test('packed CVTT converts without the separate truncation step', async () => {
     expect(uses([0xf3, 0x0f, 0x5b, 0xc0, 0xc3], 0x69)).toBe(false);
     expect(uses([0x66, 0x0f, 0xe6, 0xc0, 0xc3], 0x7a)).toBe(false);
 });
+
+test('packed CVTT memory operands preserve their source and clear the high double lanes', async () => {
+    const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, true), 4 << 20, 0x40000, 0);
+    await machine.init();
+    try {
+        const cpu = machine.newCpu();
+        const { GPR, XMM, PREEMPT_AT } = machine.abi.cpu;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const output = new Uint32Array(memory.buffer, cpu + XMM, 4);
+        const source = 0x30000;
+        for (const single of [true, false]) {
+            const pc = single ? 0x20000 : 0x21000;
+            const input = single ? new Float32Array([NaN, -1.75, 2147483520, Infinity])
+                : new Float64Array([-2147483647.9, 2147483647.9]);
+            const bytes = new Uint8Array(input.buffer);
+            memory.set(bytes, source);
+            memory.set([single ? 0xf3 : 0x66, 0x0f, single ? 0x5b : 0xe6, 0x05], pc);
+            view.setUint32(pc + 4, source, true);
+            memory[pc + 8] = 0xc3;
+            output.fill(0xdeadbeef);
+            view.setUint32(cpu + GPR + 16, 0x54000, true);
+            view.setUint32(0x54000, machine.stopAddress, true);
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+            expect([...output]).toEqual(single ? [0x80000000, 0xffffffff, 0x7fffff80, 0x80000000]
+                : [0x80000001, 0x7fffffff, 0, 0]);
+            expect(memory.slice(source, source + 16)).toEqual(bytes);
+        }
+    } finally { machine.dispose(); }
+});
