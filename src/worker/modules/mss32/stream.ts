@@ -709,7 +709,8 @@ function pauseStream(ctx: MSSContext, stream: MSSStream): void {
  *  it is opened, so un-pausing one that never ran is how Miles starts it — an app
  *  that never calls AIL_start_stream is using the documented path, not a shortcut. */
 function unpauseStream(ctx: MSSContext, stream: MSSStream): void {
-    if (!stream.isPlaying && !stream.pendingStart) {
+    const pausedMp3 = stream.isPaused && stream.fileFormat === 'mp3' && stream.startTime === undefined && !!stream.fileData;
+    if ((!stream.isPlaying && !stream.pendingStart) || pausedMp3) {
         startStream(ctx, stream, "_AIL_pause_stream@8(resume)");
         return;
     }
