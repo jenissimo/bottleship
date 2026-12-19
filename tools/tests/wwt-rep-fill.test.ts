@@ -20,7 +20,7 @@ for (const writable of [false, true]) {
                 for (const width of [2, 4]) {
                     const prefix = width === 2 ? [0x66] : [];
                     memory.set([backwards ? 0xfd : 0xfc, ...prefix, 0xf3, 0xab, 0xc3], pc + width * 16);
-                    for (const count of [0, 1, 3, 4, 7, 8, 9, 17, 33, 4096, 4097, 16384, 16385]) {
+                    for (const count of [0, 1, 3, 4, 7, 8, 9, 17, 33, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097, 16384, 16385]) {
                         const bytes = count * width;
                         memory.fill(0x55, dst - 1, dst + bytes + 1);
                         regs[0] = 0x87654321;
@@ -55,4 +55,33 @@ test("REP STOSW and REP STOSD translate to 16-byte vector stores, REP STOSB does
     expect(hasVectorStore([0xf3, 0xab, 0xc3])).toBe(true);
     expect(hasVectorStore([0x66, 0xf3, 0xab, 0xc3])).toBe(true);
     expect(hasVectorStore([0xf3, 0xaa, 0xc3])).toBe(false);
+});
+
+test("REP STOSD invalidates an already translated writable destination", async () => {
+    const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const machine = new BottleShipMachine(provider, 4 << 20);
+    machine.canWriteCode = () => true;
+    await machine.init();
+    try {
+        const cpu = machine.newCpu(), pc = 0x20000, dst = 0x30000, stack = 0x54000;
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const memory = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(memory.buffer);
+        const regs = new Uint32Array(memory.buffer, cpu + GPR, 8);
+        memory.set([0xfc, 0xf3, 0xab, 0xc3], pc);
+        memory.set([0x31, 0xc0, 0xc3], dst);
+        machine.codeEnd = address => address < dst ? pc + 4 : dst + 16;
+        function run(address: number) {
+            regs.set([0xc340c031, 4, 0, 0, stack, 0, 0, dst]);
+            view.setUint32(stack, machine.stopAddress, true);
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, address)).toBe(machine.stopAddress);
+            return regs[0];
+        }
+        expect(run(dst)).toBe(0);
+        expect(machine.lookup(dst)).toBeGreaterThan(0);
+        run(pc);
+        expect(run(dst)).toBe(1);
+    } finally { machine.dispose(); }
 });
