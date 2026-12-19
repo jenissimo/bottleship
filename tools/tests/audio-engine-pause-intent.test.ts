@@ -452,3 +452,35 @@ test("gesture unlock listens for activation-triggering touch ends and only resum
         if (hadWindow) g.window = previous; else delete g.window;
     }
 });
+
+test("a running context retries an autoplay-blocked stream on a gesture and reports one start", async () => {
+    const { engine, context, element, statuses, start, dispose } = streamingEngine();
+    const page = new EventTarget();
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+    let plays = 0;
+    element.play = async () => {
+        if (++plays < 3) throw new DOMException("Activation required", "NotAllowedError");
+        element.paused = false;
+    };
+    try {
+        Object.defineProperty(globalThis, "window", { value: page, configurable: true });
+        engine.armAutoResume();
+        await start();
+        assert.equal(context.state, "running");
+        assert.deepEqual(statuses, []);
+        for (const event of ["pointerdown", "pointerup", "keydown"]) {
+            page.dispatchEvent(new Event(event));
+            await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        assert.equal(plays, 3);
+        assert.equal(element.paused, false);
+        assert.deepEqual(statuses, ["started"]);
+    } finally {
+        if (saved) {
+            Object.defineProperty(globalThis, "window", saved);
+        } else {
+            Reflect.deleteProperty(globalThis, "window");
+        }
+        dispose();
+    }
+});

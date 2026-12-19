@@ -5,7 +5,7 @@ import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "070b776e676ee0de415761f95ffac129ebff4fc886420250d1ea3857a11951b7";
+export const WWT_ABI11_SHA256 = "6cb1ef7906621bf9d5cd1d85cb8ab13aa5776e276eaf7d92276b1531a95faf8f";
 
 export interface WwtAbi {
     version: number;
@@ -35,7 +35,7 @@ export interface WwtMachine {
     memory: WebAssembly.Memory;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
-    readonly translationStats?: Readonly<{ compiled: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number }>;
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;
@@ -67,7 +67,8 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean): Promise<void>;
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean,
+        skipSignal?: AbortSignal): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

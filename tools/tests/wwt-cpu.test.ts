@@ -120,6 +120,48 @@ test("interior loop yields at the requested retired count and resumes on the jum
     expect(words[word(A.GPR)]).toBe(1);
 });
 
+test.each([false, true])("native fabs pushes onto the live x87 stack across OUT (fast=%s)", async fast => {
+    const size = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const bytes = fast ? await asset("wwt-provider/wwt_abi11.wasm") : compilerBytes;
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, fast), size);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hypercall = await installWwtHypercall(host, size, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const core = new WwtCpu(host, size, hypercall, state);
+        const view = new DataView(host.memory.buffer);
+        view.setUint32(hypercall.pageAddress + 8, 1, true);
+        view.setUint8(hypercall.pageAddress + 0x4000 + 0x1cfe - 4096, 40);
+        core.enterProtectedMode({ eip: pc, esp: stack, gdtBase: 0, idtBase: 0 });
+        core.io.register_write(0xb077, null, undefined, undefined, () => { throw new Error("unexpected fallback"); });
+        let done = false;
+        core.io.register_write(0x1234, null, undefined, undefined, () => { done = true; core.requestYield(); });
+        view.setFloat64(stack + 4, -3.25, true);
+        core.mem8.set([
+            0xd9, 0xe8,
+            0xdd, 0x44, 0x24, 4,
+            0xdd, 0x5c, 0x24, 4,
+            0xb8, 0xfe, 0x1c, 0, 0,
+            0xba, 0x77, 0xb0, 0, 0, 0xef,
+            0xdd, 0x5c, 0x24, 12,
+            0xdd, 0x5c, 0x24, 20,
+            0xba, 0x34, 0x12, 0, 0, 0xef,
+        ], pc);
+        for (let i = 0; i < 8 && !done; i++) core.main_loop();
+        expect(done).toBe(true);
+        expect(view.getUint32(hypercall.pageAddress + 0x2000 + 4 * 40, true)).toBe(1);
+        expect(view.getFloat64(stack + 12, true)).toBe(3.25);
+        expect(view.getFloat64(stack + 20, true)).toBe(1);
+        expect(core.fpu_stack_ptr[0]).toBe(0);
+        expect(core.fpu_stack_empty[0]).toBe(0xff);
+    } finally {
+        host.dispose();
+    }
+});
+
 test("WWT savestate restores executable RAM, live x87 and integer state, and resumes the same guest", async () => {
     const ramSize = 4 << 20;
     const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), ramSize);

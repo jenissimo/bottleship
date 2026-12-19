@@ -2,6 +2,19 @@
 
 import { DllInitEntry } from './pe-loader';
 
+export const GDT_ADDRESS = 0x7e00;
+const IDT_ADDRESS = GDT_ADDRESS + 32;
+const IDT_SIZE = 256 * 8;
+const BOOT_HANDLER_SIZE = 25;
+const BOOT_HANDLERS_START = IDT_ADDRESS + IDT_SIZE;
+const UD_HANDLER_START = BOOT_HANDLERS_START + BOOT_HANDLER_SIZE;
+const GP_HANDLER_START = UD_HANDLER_START + BOOT_HANDLER_SIZE;
+const PF_HANDLER_START = GP_HANDLER_START + BOOT_HANDLER_SIZE;
+const DE_HANDLER_START = PF_HANDLER_START + 3 * BOOT_HANDLER_SIZE;
+const HANDLERS_END = DE_HANDLER_START + 4 * BOOT_HANDLER_SIZE;
+const HANDLER_LENGTH = createRecoverableFaultHandler(0, false).length;
+const DUMMY_ERROR_HANDLER_LENGTH = createRecoverableFaultHandler(0, true).length;
+
 /**
  * Marker ids for the deliberately-raised trap vectors. The low 16 bits of a 0xDEADxxxx id
  * are what the dispatcher switches on, and there 0x0003/0x0004 are already the bootloader's
@@ -31,11 +44,7 @@ export function createBootloader(
 ): { code: Uint8Array; loadAddress: number; startAddress: number; protectedEntry: number; gdtAddress: number; idtAddress: number; externalDllTable?: Uint8Array } {
     const loadAddress = 0x7c00;
     const gdtAddress = GDT_ADDRESS;
-    // IDT immediately after GDT (32 bytes for 4 entries)
-    const idtAddress = gdtAddress + 32; // 0x7E20
-    const idtSize = 256 * 8; // 2048 bytes
-    // Handlers after IDT
-    const handlersAddress = idtAddress + idtSize; // 0x8618
+    const idtAddress = IDT_ADDRESS;
 
     const code: number[] = [];
 
@@ -175,7 +184,7 @@ export function createBootloader(
 
     // IDT Pointer (6 bytes)
     const idtrOffset = code.length;
-    const idtLimit = idtSize - 1;
+    const idtLimit = IDT_SIZE - 1;
     code.push(idtLimit & 0xff, (idtLimit >> 8) & 0xff);
     code.push(
         idtAddress & 0xff,
@@ -208,14 +217,14 @@ export function createBootloader(
     // --- Final Assembly ---
 
     // Calculate handler positions
-    const handlerSize = 25;
-    const hGenericOff = handlersAddress - loadAddress;
-    const hUdOff = hGenericOff + handlerSize;
-    const hGpOff = hUdOff + handlerSize;
-    const hPfOff = hGpOff + handlerSize;
+    const handlerSize = BOOT_HANDLER_SIZE;
+    const hGenericOff = BOOT_HANDLERS_START - loadAddress;
+    const hUdOff = UD_HANDLER_START - loadAddress;
+    const hGpOff = GP_HANDLER_START - loadAddress;
+    const hPfOff = PF_HANDLER_START - loadAddress;
     const hInt2eOff = hPfOff + handlerSize;
     const hInt80Off = hInt2eOff + handlerSize;
-    const hDeOff = hInt80Off + handlerSize; // #DE (divide error) - recoverable
+    const hDeOff = DE_HANDLER_START - loadAddress; // #DE (divide error) - recoverable
     // Trap vectors a guest raises DELIBERATELY: INT 3 is how anti-debug code probes for a
     // debugger, INTO how compiled overflow checks report. Both must reach the guest's SEH
     // as EXCEPTION_BREAKPOINT / EXCEPTION_INT_OVERFLOW; the generic halt handler would
@@ -225,7 +234,7 @@ export function createBootloader(
     const hOfOff = hBpOff + handlerSize;    // #OF (INTO)  - recoverable
     const hBrOff = hOfOff + handlerSize;    // #BR (BOUND) - recoverable
 
-    const totalSize = 512 + 32 + idtSize + 1024;
+    const totalSize = 512 + 32 + IDT_SIZE + 1024;
     const finalBuffer = new Uint8Array(totalSize);
 
     if (code.length > 510) throw new Error(`Bootloader code is ${code.length} bytes; it must end before the boot signature`);
@@ -421,10 +430,16 @@ function createRecoverablePfHandler(): Uint8Array {
 /**
  * Absolute address of the halt sequence (CLI;HLT;JMP$-1) inside the #PF handler.
  * Used by thunk dispatcher to redirect IRET on unrecoverable page faults.
- *
- * Layout: handlersAddress(0x8620) + 3*handlerSize(75) + haltOffset(19) = 0x867E
  */
-export const PF_HALT_TARGET = (0x7E00 + 32 + 256 * 8) + 3 * 25 + 19;
+export const PF_HALT_TARGET = PF_HANDLER_START + HANDLER_LENGTH;
+
+export function isRecoverableHandlerEip(eip: number): boolean {
+    if (eip >= HANDLERS_END || eip < UD_HANDLER_START) return false;
+    if (eip >= DE_HANDLER_START) return (eip - DE_HANDLER_START) % BOOT_HANDLER_SIZE < DUMMY_ERROR_HANDLER_LENGTH;
+    if (eip >= PF_HANDLER_START) return eip < PF_HALT_TARGET;
+    if (eip >= GP_HANDLER_START) return eip < GP_HANDLER_START + HANDLER_LENGTH;
+    return eip < UD_HANDLER_START + DUMMY_ERROR_HANDLER_LENGTH;
+}
 
 function setIDTEntry(
     view: DataView,
@@ -501,8 +516,6 @@ function createGDTBytes(): Uint8Array {
     return gdt;
 }
 
-/** Guest linear address of the GDT the bootloader lgdt's. */
-export const GDT_ADDRESS = 0x7e00;
 /** Entry 3 (selector 0x18) — the FS descriptor. Base fields live at +2/+3, +4 and +7. */
 export const GDT_FS_DESCRIPTOR_ADDRESS = GDT_ADDRESS + 3 * 8; // 0x7e18
 

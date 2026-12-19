@@ -7,7 +7,7 @@ import { createDirectDrawExports } from "../../src/worker/modules/ddraw/directdr
 import { createSurfaceBltFlipExports } from "../../src/worker/modules/ddraw/surface-blt-flip";
 import { createDefaultPixelFormat, writePixelFormat } from "../../src/worker/modules/ddraw/structs";
 import {
-    DDBLT_COLORFILL, DDBLTFAST_SRCCOLORKEY, DDBLTFX_OFFSETS,
+    DDBLT_COLORFILL, DDBLT_KEYSRCOVERRIDE, DDBLTFAST_SRCCOLORKEY, DDBLTFX_OFFSETS,
     DDSCAPS_3DDEVICE, DDSCAPS_OFFSCREENPLAIN,
     DDSD_CAPS, DDSD_HEIGHT, DDSD_WIDTH, DDSD_PITCH, DDSD_PIXELFORMAT, DDSD_LPSURFACE,
 } from "../../src/worker/modules/ddraw/constants";
@@ -77,6 +77,17 @@ test("an indexed 3D-capable surface clears old pixels before a keyed CPU blit", 
             expect(mem[0x4000 + y * 32 + x]).toBe(y === 0 && x === 1 ? 11 : y === 1 && x === 6 ? 12 : 0);
         }
         expect(clears).toBe(0);
+
+        // Write the Win32 offsets explicitly so the same bad constant cannot mask an ABI error.
+        const fx = mem.length - 100;
+        view.setUint32(fx, 100, true);
+        view.setUint32(fx + 92, 0, true);
+        view.setUint32(fx + 96, 0, true);
+        mem.fill(7, 0x4000, 0x4040);
+        expect(await blt.IDirectDrawSurface7_Blt!({} as any, mem, [dst, 0, src, 0, DDBLT_KEYSRCOVERRIDE, fx])).toBe(0);
+        expect([...mem.subarray(0x4000, 0x4003)]).toEqual([7, 11, 7]);
+        expect([...mem.subarray(0x4025, 0x4028)]).toEqual([7, 12, 7]);
+
         // True-color 3D targets still use GPU storage to preserve D3D-authored frames.
         for (const bpp of [16, 32]) {
             expect(objects.get(create(bpp, 0x8000))!.getState().mode).toBe("GPU_ONLY");

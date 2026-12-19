@@ -8,6 +8,48 @@ import {
 import { StatsOverlay, formatJit, formatMips, type OverlayCtx } from "../../src/worker/core/stats-overlay";
 import { perfHintText } from "../../src/app/perf-hint-text";
 
+describe("WWT host overlay", () => {
+    test("fast measures guest presents and worker time without inventing MIPS", () => {
+        let tick = 0, wait = 0, presents = 0;
+        const h = new ExecutionHealth(), overlay = new StatsOverlay();
+        h.attach({ wwt: true, readInTickMs: () => tick, readSabWaitMs: () => wait, readPresents: () => presents });
+        overlay.setEnabled(true, true);
+        h.maybeSample(0);
+        tick = 400;
+        wait = 50;
+        presents = 30;
+        overlay.noteGuestPresent(20);
+        overlay.updateMetrics(999); // a renderer observing the same frame
+        overlay.noteGuestPresent(36);
+        h.maybeSample(500);
+        const sample = overlay.hostSnapshot(h.snapshot())!;
+        expect(sample.health.mips).toBeNull();
+        expect(sample.health.busyShare).toBeCloseTo(.7);
+        expect(sample.health.presentsPerSec).toBe(60);
+        expect(sample.frames).toEqual([16]);
+        expect(overlay.getCanvas()).toBeNull();
+        overlay.setEnabled(false, true);
+        expect(overlay.hostSnapshot(h.snapshot())).toBeUndefined();
+        overlay.setEnabled(true, true);
+        overlay.noteGuestPresent(2000);
+        expect(overlay.hostSnapshot(h.snapshot())?.frames).toEqual([]);
+    });
+
+    test("protected converts retired instruction deltas to busy MIPS across wrap and resets at switch", () => {
+        let tick = 0, insns = 0xfffffff0;
+        const h = new ExecutionHealth();
+        h.attach({ wwt: true, readInsns: () => insns, readInTickMs: () => tick, readSabWaitMs: () => 0 });
+        h.maybeSample(0);
+        tick = 400;
+        insns = (insns + 100_000_000) >>> 0;
+        h.maybeSample(500);
+        expect(h.snapshot().mips).toBeCloseTo(250);
+        h.reset();
+        h.maybeSample(1000);
+        expect(h.snapshot().mips).toBeNull();
+    });
+});
+
 const c = (atMs: number, insns: number, inTickMs: number, sabWaitMs = 0): ExecCounters =>
     ({ atMs, insns, inTickMs, sabWaitMs });
 

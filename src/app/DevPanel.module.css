@@ -1,38 +1,60 @@
-/* Developer-tools button strip */
-.emu-dev-panel {
-  padding: 8px 12px;
-  background: var(--ink-800);
-  border-bottom: 1px solid var(--line-1);
-  flex-shrink: 0;
-}
-
-.button-group {
+.panel {
+  flex: none;
   display: flex;
-  gap: 8px;
-  align-items: center;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  max-height: 34dvh;
+  overflow-y: auto;
+  padding: 8px 14px;
+  background: var(--ink-800);
+  border-bottom: 1px solid var(--line-2);
 }
 
-.divider {
-  width: 1px;
-  height: 20px;
-  background: var(--line-2);
-  margin: 0 4px;
+.groups, .commands {
+  display: flex;
+  align-items: center;
+  gap: 3px;
 }
 
-/* The AOT recording state, next to its buttons: the ritual's failure mode is silent, so
-   its state has to be readable without opening a console. */
-.status-text {
-  font-size: 11px;
-  opacity: 0.75;
+.groups {
+  padding: 3px;
+  border-radius: var(--r-md);
+  background: var(--ink-1000);
+  border: 1px solid var(--line-1);
+}
+
+.panel button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  font: 600 var(--fs-sm)/1.2 var(--font-body);
+  color: #b6cbd0;
+  background: transparent;
   white-space: nowrap;
-  max-width: 34ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  cursor: pointer;
 }
 
-@media (max-width: 720px) {
-  .button-group { gap: 6px; }
-  .divider { display: none; }
-  .status-text { display: none; }
+.panel svg { font-size: 17px; color: var(--cyan-soft); }
+.panel button:hover { color: var(--fg-1); background: var(--surf-2); }
+.panel button:focus-visible { outline: 2px solid var(--cyan-soft); outline-offset: -2px; }
+.panel [aria-pressed="true"] { color: var(--cyan-soft); background: var(--surf-cyan); }
+.groups [aria-pressed="true"] { color: var(--fg-1); background: var(--surf-3); }
+.commands { flex-wrap: wrap; flex: 1 1 480px; min-width: 0; }
+.commands span { color: var(--fg-2); font: var(--fs-xs) var(--font-mono); overflow-wrap: anywhere; }
+
+@media (max-width: 930px) {
+  .panel { gap: 6px; padding: 6px 9px; }
+  .commands { order: 1; flex-basis: 100%; }
+  .panel button { padding: 5px 8px; }
+}
+
+@media (max-width: 540px) {
+  .groups { flex: 1; }
+  .groups button { flex: 1; }
 }
