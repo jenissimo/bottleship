@@ -20,7 +20,7 @@ for (const writable of [false, true]) {
                 for (const width of [2, 4]) {
                     const prefix = width === 2 ? [0x66] : [];
                     memory.set([backwards ? 0xfd : 0xfc, ...prefix, 0xf3, 0xab, 0xc3], pc + width * 16);
-                    for (const count of [0, 1, 7, 8, 9, 17, 33]) {
+                    for (const count of [0, 1, 3, 4, 7, 8, 9, 17, 33, 4096, 4097, 16384, 16385]) {
                         const bytes = count * width;
                         memory.fill(0x55, dst - 1, dst + bytes + 1);
                         regs[0] = 0x87654321;
