@@ -752,7 +752,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
                     positionRateHz: stream.sampleRate,
                     volume: volume,
                     pan: pan,
-                    loopCount: stream.loopCount,
+                    loopCount: stream.remainingPasses ?? stream.loopCount,
                     startOffsetMs: startMs,
                     // A Miles loop replays the whole stream, not the resume point.
                     loopRestartMs: 0,
@@ -844,7 +844,7 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
         volume: volume,
         pan: pan,
         playbackRate: stream.playbackRate,
-        loopCount: stream.loopCount
+        loopCount: stream.remainingPasses ?? stream.loopCount
     };
 
     if (stream.playbackRateHz && !isEncodedFormat(stream.fileFormat)) {

@@ -122,7 +122,7 @@ export function handleAudioBridgeMessage(message: any): boolean {
     // CD segments declare positionRateHz=1000, so their "frames" arrive as milliseconds.
     if (id && Number.isFinite(frames) && virtualCd().handleAudioPosition(id, frames)) return true;
     if (id && Number.isFinite(frames) && mss32?.handleAudioPosition) {
-      mss32.handleAudioPosition(id, frames);
+      mss32.handleAudioPosition(id, frames, message.remainingPasses);
     }
     const quartz = system.process?.getModule("quartz") as Quartz | undefined;
     if (id && Number.isFinite(frames) && quartz?.handleAudioPosition) {

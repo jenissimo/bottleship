@@ -484,3 +484,22 @@ test("a running context retries an autoplay-blocked stream on a gesture and repo
         dispose();
     }
 });
+
+test("the second pass reports one remaining pass and ends once after resume", async () => {
+    const { engine, element, dispose } = streamingEngine();
+    try {
+        let remaining = 2;
+        let ended = 0;
+        engine.onPosition = (_, _frames, passes) => { if (passes !== undefined) remaining = passes; };
+        engine.onEnded = () => { ended++; };
+        const payload = { id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopRestartMs: 0 };
+        await engine.playEncoded({ ...payload, loopCount: 2 });
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(remaining, 1);
+        assert.equal(ended, 0);
+        engine.stop(42);
+        await engine.playEncoded({ ...payload, loopCount: remaining });
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+    } finally { dispose(); }
+});

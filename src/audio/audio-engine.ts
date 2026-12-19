@@ -170,7 +170,7 @@ export class AudioEngine {
   private sampleMeta: Map<number, SampleMeta> = new Map();
   onEnded: ((id: number) => void) | null = null;
   onStatusChange: ((id: number, status: "started" | "error", error?: string) => void) | null = null;
-  onPosition: ((id: number, positionFrames: number) => void) | null = null;
+  onPosition: ((id: number, positionFrames: number, remainingPasses?: number) => void) | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.context) {
@@ -849,7 +849,7 @@ export class AudioEngine {
       if (source && source.startTime > 0 && !source.startApplied) return;
       const rate = source?.sampleRate ?? this.context?.sampleRate ?? 44100;
       if (this.onPosition && Number.isFinite(element.currentTime)) {
-        this.onPosition(payload.id, Math.floor(element.currentTime * rate));
+        this.onPosition(payload.id, Math.floor(element.currentTime * rate), source?.loopsRemaining === Infinity ? 0 : source?.loopsRemaining);
       }
       // A "play to" boundary inside the stream is the end of playback as far as
       // the caller is concerned — the element itself would keep going.
@@ -985,6 +985,7 @@ export class AudioEngine {
     if (source.loopsRemaining > 1) {
       source.loopsRemaining -= 1;
       source.element.currentTime = source.loopTime;
+      source.positionHandler?.();
       void source.element.play();
       return;
     }

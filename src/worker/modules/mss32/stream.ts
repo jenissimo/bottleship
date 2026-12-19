@@ -500,6 +500,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         if (!stream) return 0;
 
         stream.loopCount = loopCount;
+        stream.remainingPasses = undefined;
         if (stream.isPlaying) updateStreamPlayback(ctx, stream);
         return 0;
     };
@@ -670,6 +671,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 /** Begin playback from the current position (AIL_start_stream, and the first
  *  AIL_pause_stream(S,0) on a stream that has never run). */
 function startStream(ctx: MSSContext, stream: MSSStream, who: string): void {
+    if (!stream.isPaused || !stream.isPlaying) stream.remainingPasses = undefined;
     stream.startTime = performance.now();
     stream.isPaused = false;
 
