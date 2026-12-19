@@ -1,0 +1,326 @@
+import { BufferResource, type View } from "./resources";
+import { link, type Stage } from "./shaders";
+
+type GL = WebGL2RenderingContext;
+type BufferRange = { buffer: BufferResource; offset?: number; size?: number };
+type Resource = BufferRange | View | WebGLSampler;
+type GroupLayout = { entries?: GPUBindGroupLayoutEntry[] };
+type Group = { layout: GroupLayout; entries: { binding: number; resource: Resource }[] };
+type Slot = { buffer: BufferResource; offset: number };
+type Pass = {
+    colorAttachments: ({ view: View; clearValue?: GPUColor; loadOp: GPULoadOp } | null)[];
+    depthStencilAttachment?: GPURenderPassDepthStencilAttachment & { view: View };
+};
+export type Pipeline = GPURenderPipelineDescriptor & {
+    linked?: ReturnType<typeof link>;
+    getBindGroupLayout(index: number): GroupLayout;
+};
+
+function color(c: GPUColor = [0, 0, 0, 0]): [number, number, number, number] {
+    if ("r" in c) return [c.r, c.g, c.b, c.a];
+    const [r, g, b, a] = c;
+    return [r, g, b, a];
+}
+
+export function attach(gl: GL, point: number, view: View) {
+    const { texture, mipLevel, layer } = view;
+    if (texture.target === gl.TEXTURE_3D || texture.target === gl.TEXTURE_2D_ARRAY) {
+        gl.framebufferTextureLayer(gl.FRAMEBUFFER, point, texture.handle, mipLevel, layer);
+    } else gl.framebufferTexture2D(gl.FRAMEBUFFER, point, texture.face(layer), texture.handle, mipLevel);
+}
+
+function comparison(gl: GL, v: GPUCompareFunction = "always") {
+    return {
+        never: gl.NEVER,
+        less: gl.LESS,
+        equal: gl.EQUAL,
+        "less-equal": gl.LEQUAL,
+        greater: gl.GREATER,
+        "not-equal": gl.NOTEQUAL,
+        "greater-equal": gl.GEQUAL,
+        always: gl.ALWAYS,
+    }[v];
+}
+
+function configure(gl: GL, p: Pipeline, stencilRef: number) {
+    const target = Array.from(p.fragment?.targets ?? [])[0];
+    const mask = target?.writeMask ?? 15;
+    gl.colorMask(!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8));
+    const blend = target?.blend;
+    if (blend) {
+        const op = (v: GPUBlendOperation = "add") =>
+            ({
+                add: gl.FUNC_ADD,
+                subtract: gl.FUNC_SUBTRACT,
+                "reverse-subtract": gl.FUNC_REVERSE_SUBTRACT,
+                min: gl.MIN,
+                max: gl.MAX,
+            })[v];
+        const factors: Partial<Record<GPUBlendFactor, number>> = {
+            zero: gl.ZERO,
+            one: gl.ONE,
+            src: gl.SRC_COLOR,
+            "one-minus-src": gl.ONE_MINUS_SRC_COLOR,
+            "src-alpha": gl.SRC_ALPHA,
+            "one-minus-src-alpha": gl.ONE_MINUS_SRC_ALPHA,
+            dst: gl.DST_COLOR,
+            "one-minus-dst": gl.ONE_MINUS_DST_COLOR,
+            "dst-alpha": gl.DST_ALPHA,
+            "one-minus-dst-alpha": gl.ONE_MINUS_DST_ALPHA,
+            "src-alpha-saturated": gl.SRC_ALPHA_SATURATE,
+            constant: gl.CONSTANT_COLOR,
+            "one-minus-constant": gl.ONE_MINUS_CONSTANT_COLOR,
+        };
+        const { color: c, alpha: a } = blend;
+        gl.enable(gl.BLEND);
+        gl.blendEquationSeparate(op(c.operation), op(a.operation));
+        gl.blendFuncSeparate(
+            factors[c.srcFactor ?? "one"]!,
+            factors[c.dstFactor ?? "zero"]!,
+            factors[a.srcFactor ?? "one"]!,
+            factors[a.dstFactor ?? "zero"]!,
+        );
+    } else gl.disable(gl.BLEND);
+    const depth = p.depthStencil;
+    gl.depthMask(!!depth?.depthWriteEnabled);
+    if (depth) {
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(comparison(gl, depth.depthCompare));
+    } else gl.disable(gl.DEPTH_TEST);
+    if (depth?.depthBias || depth?.depthBiasSlopeScale) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(depth.depthBiasSlopeScale ?? 0, depth.depthBias ?? 0);
+    } else gl.disable(gl.POLYGON_OFFSET_FILL);
+    if (depth?.stencilFront || depth?.stencilBack) {
+        const op = (v: GPUStencilOperation = "keep") =>
+            ({
+                keep: gl.KEEP,
+                zero: gl.ZERO,
+                replace: gl.REPLACE,
+                invert: gl.INVERT,
+                "increment-clamp": gl.INCR,
+                "decrement-clamp": gl.DECR,
+                "increment-wrap": gl.INCR_WRAP,
+                "decrement-wrap": gl.DECR_WRAP,
+            })[v];
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilMask(depth.stencilWriteMask ?? 255);
+        for (const face of [gl.FRONT, gl.BACK]) {
+            const s = face === gl.FRONT ? depth.stencilFront : depth.stencilBack;
+            gl.stencilFuncSeparate(face, comparison(gl, s?.compare), stencilRef, depth.stencilReadMask ?? 255);
+            gl.stencilOpSeparate(face, op(s?.failOp), op(s?.depthFailOp), op(s?.passOp));
+        }
+    } else gl.disable(gl.STENCIL_TEST);
+    gl.frontFace(p.primitive?.frontFace === "cw" ? gl.CCW : gl.CW);
+    const cull = p.primitive?.cullMode;
+    if (cull && cull !== "none") {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(cull === "back" ? gl.BACK : gl.FRONT);
+    } else gl.disable(gl.CULL_FACE);
+}
+
+function vertexInput(gl: GL, p: Pipeline, slots: Slot[], base: number, instance: number) {
+    let slot = 0;
+    for (const layout of p.vertex.buffers ?? []) {
+        const range = slots[slot++];
+        if (!layout) continue;
+        if (!range) throw new Error("Missing WebGL2 vertex stream");
+        range.buffer.bind(gl.ARRAY_BUFFER);
+        const perInstance = layout.stepMode === "instance";
+        for (const a of layout.attributes) {
+            const match = /^(float|[us]int|[us]norm)(8|16|32)(?:x([1-4]))?$/.exec(a.format);
+            if (!match) throw new Error("Unknown WebGL2 vertex format " + a.format);
+            const [, kind, bits, n] = match;
+            const size = Number(n ?? 1);
+            const type =
+                kind === "float"
+                    ? bits === "16"
+                        ? gl.HALF_FLOAT
+                        : gl.FLOAT
+                    : kind[0] === "u"
+                      ? bits === "8"
+                          ? gl.UNSIGNED_BYTE
+                          : bits === "16"
+                            ? gl.UNSIGNED_SHORT
+                            : gl.UNSIGNED_INT
+                      : bits === "8"
+                        ? gl.BYTE
+                        : bits === "16"
+                          ? gl.SHORT
+                          : gl.INT;
+            const loc = a.shaderLocation;
+            const offset = range.offset + a.offset + layout.arrayStride * (perInstance ? instance : base);
+            gl.enableVertexAttribArray(loc);
+            gl.vertexAttribDivisor(loc, perInstance ? 1 : 0);
+            if (kind.endsWith("int")) gl.vertexAttribIPointer(loc, size, type, layout.arrayStride, offset);
+            else gl.vertexAttribPointer(loc, size, type, kind.endsWith("norm"), layout.arrayStride, offset);
+        }
+    }
+}
+
+export function recordPass(
+    gl: GL,
+    compile: Parameters<typeof link>[1],
+    desc: Pass,
+    commands: (() => void)[],
+    target: (view: View) => void,
+) {
+    let pipeline: Pipeline;
+    let index: Slot;
+    let index32 = false;
+    let stencil = 0;
+    const slots: Slot[] = [];
+    const groups: { bindings: Map<number, Resource>; offsets: Map<number, number> }[] = [];
+    let fb: WebGLFramebuffer | null;
+    let vao: WebGLVertexArrayObject | null;
+    commands.push(() => {
+        fb = gl.createFramebuffer();
+        vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.colorMask(true, true, true, true);
+        gl.depthMask(true);
+        gl.stencilMask(255);
+        gl.blendColor(0, 0, 0, 0);
+        const depth = desc.depthStencilAttachment;
+        const colors = desc.colorAttachments;
+        const first = colors.find((v) => !!v)?.view ?? depth?.view;
+        if (!first) throw new Error("Empty WebGL2 render pass");
+        const w = Math.max(1, first.texture.width >> first.mipLevel);
+        const h = Math.max(1, first.texture.height >> first.mipLevel);
+        gl.viewport(0, 0, w, h);
+        gl.depthRange(0, 1);
+        gl.scissor(0, 0, w, h);
+        gl.drawBuffers(colors.length ? colors.map((v, i) => (v ? gl.COLOR_ATTACHMENT0 + i : gl.NONE)) : [gl.NONE]);
+        colors.forEach((v, i) => {
+            if (!v) return;
+            attach(gl, gl.COLOR_ATTACHMENT0 + i, v.view);
+            target(v.view);
+        });
+        if (depth) {
+            const point = depth.view.texture.format.includes("stencil")
+                ? gl.DEPTH_STENCIL_ATTACHMENT
+                : gl.DEPTH_ATTACHMENT;
+            attach(gl, point, depth.view);
+        }
+        colors.forEach((v, i) => {
+            if (v?.loadOp === "clear") gl.clearBufferfv(gl.COLOR, i, color(v.clearValue));
+        });
+        if (depth?.depthLoadOp === "clear") gl.clearBufferfv(gl.DEPTH, 0, [depth.depthClearValue ?? 1]);
+        if (depth?.stencilLoadOp === "clear") gl.clearBufferiv(gl.STENCIL, 0, [depth.stencilClearValue ?? 0]);
+    });
+    function draw(count: number, instances = 1, first = 0, base = 0, start = 0, indexed = false) {
+        commands.push(() => {
+            const p = pipeline;
+            const data = (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
+            gl.useProgram(data.program);
+            configure(gl, p, stencil);
+            data.blocks.forEach(({ key: [group, id], size }, i) => {
+                const bound = groups[group];
+                const b = bound.bindings.get(id) as BufferRange;
+                const offset = (b.offset ?? 0) + (bound.offsets.get(id) ?? 0);
+                const handle = b.buffer.bind(gl.UNIFORM_BUFFER);
+                gl.bindBufferRange(gl.UNIFORM_BUFFER, i, handle, offset, size);
+            });
+            data.images.forEach(({ key: [group, id], sampler, location }, unit) => {
+                const v = groups[group].bindings.get(id) as View;
+                const t = v.texture;
+                gl.activeTexture(gl.TEXTURE0 + unit);
+                gl.bindTexture(t.target, t.handle);
+                gl.texParameteri(t.target, gl.TEXTURE_BASE_LEVEL, v.mipLevel);
+                gl.texParameteri(
+                    t.target,
+                    gl.TEXTURE_MAX_LEVEL,
+                    v.levels ? v.mipLevel + v.levels - 1 : t.mipLevelCount - 1,
+                );
+                gl.bindSampler(unit, sampler ? (groups[sampler[0]].bindings.get(sampler[1]) as WebGLSampler) : null);
+                gl.uniform1i(location, unit);
+            });
+            vertexInput(gl, p, slots, base, start);
+            const mode = {
+                "point-list": gl.POINTS,
+                "line-list": gl.LINES,
+                "line-strip": gl.LINE_STRIP,
+                "triangle-list": gl.TRIANGLES,
+                "triangle-strip": gl.TRIANGLE_STRIP,
+            }[p.primitive?.topology ?? "triangle-list"];
+            if (indexed) {
+                index.buffer.bind(gl.ELEMENT_ARRAY_BUFFER);
+                gl.drawElementsInstanced(
+                    mode,
+                    count,
+                    index32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT,
+                    index.offset + first * (index32 ? 4 : 2),
+                    instances,
+                );
+            } else gl.drawArraysInstanced(mode, first, count, instances);
+        });
+    }
+    return {
+        setPipeline(p: Pipeline) {
+            commands.push(() => {
+                pipeline = p;
+            });
+        },
+        setVertexBuffer(i: number, buffer: BufferResource, offset = 0) {
+            commands.push(() => {
+                slots[i] = { buffer, offset };
+            });
+        },
+        setIndexBuffer(buffer: BufferResource, format: string, offset = 0) {
+            commands.push(() => {
+                index = { buffer, offset };
+                index32 = format === "uint32";
+            });
+        },
+        setBindGroup(i: number, group: Group, offsets: Iterable<number> = [], start = 0, length?: number) {
+            const dynamic = Array.from(offsets).slice(start, length == null ? undefined : start + length);
+            const map = new Map<number, number>();
+            const keys =
+                group.layout.entries
+                    ?.filter((e) => e.buffer?.hasDynamicOffset)
+                    .map((e) => e.binding)
+                    .sort((a, b) => a - b) ?? [];
+            keys.forEach((key, j) => map.set(key, dynamic[j]));
+            const bindings = new Map(group.entries.map((e) => [e.binding, e.resource]));
+            commands.push(() => {
+                groups[i] = { bindings, offsets: map };
+            });
+        },
+        setViewport(x: number, y: number, w: number, h: number, min: number, max: number) {
+            commands.push(() => {
+                gl.viewport(x, y, w, h);
+                gl.depthRange(min, max);
+            });
+        },
+        setScissorRect(x: number, y: number, w: number, h: number) {
+            commands.push(() => {
+                gl.enable(gl.SCISSOR_TEST);
+                gl.scissor(x, y, w, h);
+            });
+        },
+        setBlendConstant(c: GPUColor) {
+            const v = color(c);
+            commands.push(() => gl.blendColor(...v));
+        },
+        setStencilReference(n: number) {
+            commands.push(() => {
+                stencil = n;
+            });
+        },
+        draw(n: number, instances?: number, first?: number, start?: number) {
+            draw(n, instances, first, 0, start);
+        },
+        drawIndexed(n: number, instances?: number, first?: number, base?: number, start?: number) {
+            draw(n, instances, first, base, start, true);
+        },
+        end() {
+            commands.push(() => {
+                gl.bindVertexArray(null);
+                gl.deleteVertexArray(vao);
+                gl.deleteFramebuffer(fb);
+            });
+        },
+    };
+}
