@@ -72,6 +72,45 @@ test("ABI11 PE compiler reports work while preserving the translated Wasm", asyn
     expect(progress.at(-1)).toEqual([3, 141, 141]);
 });
 
+test("profile continuations preserve carry, stack and independent entry points", async () => {
+    const path = process.env.BOTTLESHIP_TEST_WWT_COUNTERS ??
+        new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const limit = 8 << 20, start = 0x401000, stack = 0x18000;
+    const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
+    await machine.init();
+    try {
+        const pe = peWithCalls(1);
+        // STC followed by two INCs must carry through to ADC even across resume PCs.
+        const code = Uint8Array.of(0xf9, 0x41, 0x42, 0x83, 0xd0, 0, 0xc3);
+        pe.set(code, 0x200);
+        const wasm = compiler.translatePe(pe, [start + 1, start + 2, start + 3], limit, false, false, false);
+        expect(machine.loadModuleSync(wasm, "continuations").entries).toBe(4);
+        const { GPR, PREEMPT_AT, EVENT_COUNTERS, EVENT_COUNT } = machine.abi.cpu;
+        if (process.env.BOTTLESHIP_TEST_WWT_COUNTERS) expect(EVENT_COUNT).toBe(13);
+        const view = new DataView(machine.memory.buffer);
+        new Uint8Array(view.buffer).set(code, start);
+        for (const offset of [0, 1, 2, 3]) {
+            const cpu = machine.newCpu();
+            view.setUint32(cpu + GPR, 42, true);
+            view.setUint32(cpu + GPR + 16, stack, true);
+            view.setUint32(stack, machine.stopAddress, true);
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, start + offset)).toBe(machine.stopAddress);
+            expect([0, 4, 8, 16].map(i => view.getUint32(cpu + GPR + i, true)))
+                .toEqual([offset === 0 ? 43 : 42, Number(offset <= 1), Number(offset <= 2), stack + 4]);
+            if (EVENT_COUNT) {
+                const counters = new Uint32Array(view.buffer, cpu + EVENT_COUNTERS, EVENT_COUNT);
+                const exits = offset === 0 ? 0 : 3 - offset;
+                expect([counters[0], counters[5], counters[7]]).toEqual([1 + exits, exits, 1]);
+            }
+            machine.freeCpu(cpu);
+        }
+    } finally {
+        machine.dispose();
+    }
+});
+
 function lateGrowCompilerModule(): Uint8Array<ArrayBuffer> {
     const str = (s: string) => {
         const b = Array.from(new TextEncoder().encode(s));

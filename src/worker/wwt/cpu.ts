@@ -486,7 +486,11 @@ export class WwtCpu {
     }
 
     getTranslationStats() {
-        return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
+        const { EVENT_COUNTERS, EVENT_COUNT, SIZE } = this.machine.abi.cpu;
+        const eventCounters = EVENT_COUNTERS >= 0 && EVENT_COUNT > 0 && EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE
+            ? Array.from({ length: EVENT_COUNT }, (_, i) => this.cpuWord(this.cpu, EVENT_COUNTERS + 4 * i) >>> 0)
+            : undefined;
+        return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
