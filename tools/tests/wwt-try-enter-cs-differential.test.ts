@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { ThreadState, type Thread, type V86Cpu } from "../../src/worker/core/scheduler/types";
-import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
