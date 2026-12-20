@@ -30,7 +30,7 @@ import {
 } from './paint-region';
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
-import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect } from './window-geometry';
+import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
@@ -1708,11 +1708,14 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const WM_CLOSE = 0x0010;
         const WM_DESTROY = 0x0002;
         const WM_SETCURSOR = 0x0020;
+        const WM_NCHITTEST = 0x0084;
         const WM_NCACTIVATE_MSG = 0x0086;
         const WM_WINDOWPOSCHANGED = 0x0047;
-        const HTCLIENT = 1;
 
         const win = windows.get(hWnd);
+        if (Msg === WM_NCHITTEST) {
+            return defWindowProcNcHitTest(win, lParam);
+        }
         if (win && Msg === WM_WINDOWPOSCHANGED && lParam) {
             const flags = Mem.readUint32(lParam + 24) ?? 0;
             const sendMove = (flags & 0x1000 /* SWP_NOCLIENTMOVE */) === 0;
