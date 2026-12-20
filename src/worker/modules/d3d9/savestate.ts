@@ -601,7 +601,7 @@ async function backendForRestore(): Promise<WebGPUBackend> {
     const system = System.getInstance();
     const render = system.services.render;
     let backend = render.getBackend() as WebGPUBackend | null;
-    if (!backend || backend.kind !== "webgpu") {
+    if (!WebGPUBackend.supports(backend)) {
         const process = system.process;
         if (!process || !process.canvas) throw new Error("d3d9: restoring a device needs a canvas to create the GPU backend on");
         backend = new WebGPUBackend();

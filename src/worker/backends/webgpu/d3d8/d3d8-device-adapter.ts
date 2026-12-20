@@ -896,7 +896,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     private getGpuDevice(): GPUDevice | null {
         const backend = System.getInstance().services.render.getBackend();
-        if (backend?.kind === "webgpu") {
+        if (WebGPUBackend.supports(backend)) {
             return (backend as WebGPUBackend).getDevice() ?? null;
         }
         return null;
@@ -3888,7 +3888,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
             const system = System.getInstance();
             const backend = system.services.render.getBackend();
-            if (!backend || backend.kind !== "webgpu") {
+            if (!WebGPUBackend.supports(backend)) {
                 this.renderer.endFrameForPresent();
                 return 0;
             }
