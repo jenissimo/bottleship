@@ -177,24 +177,47 @@ describe("msacm32 ADPCM decode", () => {
  * not to police a few percent.
  */
 describe("msacm32 ADPCM decode does not pay per-nibble costs", () => {
-    function armFixture(name: string): { has: number; wav: WavFile; dstBytes: number } {
+    function armFixture(name: string, rateDelta = 0, dst = DST_DATA, limit = Infinity) {
         const wav = readWav(name);
         mem.set(wav.fmt, SRC_FMT);
-        writePcmFormat(DST_FMT, wav.channels, wav.rate);
+        writePcmFormat(DST_FMT, wav.channels, wav.rate + rateDelta);
         mem.set(wav.data, SRC_DATA);
         expect(call("acmStreamOpen", HAS_PTR, 0, SRC_FMT, DST_FMT, 0, 0, 0, 0)).toBe(MMSYSERR_NOERROR);
         const has = view.getUint32(HAS_PTR, true);
         expect(call("acmStreamSize", has, wav.data.length, SIZE_OUT, ACM_STREAMSIZEF_SOURCE)).toBe(MMSYSERR_NOERROR);
-        const dstBytes = view.getUint32(SIZE_OUT, true);
+        const dstBytes = Math.min(limit, view.getUint32(SIZE_OUT, true));
         mem.fill(0, HDR, HDR + ACMSTREAMHEADER_SIZE);
         view.setUint32(HDR + 0, ACMSTREAMHEADER_SIZE, true);
         view.setUint32(HDR + 12, SRC_DATA, true);
         view.setUint32(HDR + 16, wav.data.length, true);
-        view.setUint32(HDR + 28, DST_DATA, true);
+        view.setUint32(HDR + 28, dst, true);
         view.setUint32(HDR + 32, dstBytes, true);
         expect(call("acmStreamPrepareHeader", has, HDR, 0)).toBe(MMSYSERR_NOERROR);
         return { has, wav, dstBytes };
     }
+
+    test("unaligned PCM16 stops at a whole frame and consumes the entire last ADPCM block", () => {
+        const frames = 1013; // One frame into the second 1012-frame block.
+        const dst = DST_DATA + 1, bytes = frames * 4;
+        function convert(rateDelta: number) {
+            const { has, wav } = armFixture("ms_st.wav", rateDelta, dst, bytes + 3);
+            // At one Hz below the input rate the resampler selects the same source
+            // frames over this short window, but must use the general conversion path.
+            expect(wav.rate - 1).toBeGreaterThan(frames);
+            mem.fill(0xa5, dst - 1, dst + bytes + 4);
+            expect(call("acmStreamConvert", has, HDR, 0)).toBe(MMSYSERR_NOERROR);
+            const srcUsed = view.getUint32(HDR + 20, true);
+            const dstUsed = view.getUint32(HDR + 36, true);
+            expect(mem[dst - 1]).toBe(0xa5);
+            expect([...mem.subarray(dst + bytes, dst + bytes + 4)]).toEqual([0xa5, 0xa5, 0xa5, 0xa5]);
+            const pcm = Int16Array.from({ length: frames * 2 }, (_, i) => view.getInt16(dst + 2 * i, true));
+            expect(call("acmStreamClose", has, 0)).toBe(MMSYSERR_NOERROR);
+            return { srcUsed, dstUsed, pcm };
+        }
+        const identity = convert(0);
+        expect(identity).toEqual(convert(-1));
+        expect(identity).toEqual({ srcUsed: 2048, dstUsed: bytes, pcm: reference("ms_st.ref").slice(0, frames * 2) });
+    });
 
     test("the decode loop does not index the guest-memory Proxy", () => {
         const { has, wav } = armFixture("ms_st.wav");
@@ -239,15 +262,27 @@ describe("msacm32 ADPCM decode does not pay per-nibble costs", () => {
         const blocksPerCall = Math.floor(wav.data.length / wav.blockAlign);
         const ITERATIONS = Math.max(1, Math.ceil(10_000 / blocksPerCall));
 
-        for (let i = 0; i < 20; i++) call("acmStreamConvert", has, HDR, 0);   // warm the JIT
+        const expected = reference("ms_st.ref");
+        const convert = () => {
+            view.setUint32(HDR + 20, 0, true);
+            view.setUint32(HDR + 36, 0, true);
+            const status = call("acmStreamConvert", has, HDR, 0);
+            const srcUsed = view.getUint32(HDR + 20, true);
+            const dstUsed = view.getUint32(HDR + 36, true);
+            if (status !== MMSYSERR_NOERROR || srcUsed !== wav.data.length || dstUsed !== expected.byteLength) {
+                throw new Error(`ADPCM conversion returned ${status}, consumed ${srcUsed} and produced ${dstUsed} bytes`);
+            }
+            return srcUsed;
+        };
+        for (let i = 0; i < 20; i++) convert();
+        mem.fill(0xa5, DST_DATA, DST_DATA + expected.byteLength);
+        let consumed = 0;
         const t0 = performance.now();
-        for (let i = 0; i < ITERATIONS; i++) call("acmStreamConvert", has, HDR, 0);
-        const nsPerBlock = ((performance.now() - t0) * 1e6) / (ITERATIONS * blocksPerCall);
-
-        // Measured around 1-3 us/block for a 2-channel 1012-byte block on a laptop; the
-        // per-nibble Proxy path and the four-arrays-per-block path each cost more than an
-        // order of magnitude. 200 us/block is therefore a bound that only a defect of that
-        // shape can cross, on any machine this suite runs on.
+        for (let i = 0; i < ITERATIONS; i++) consumed += convert();
+        const nsPerBlock = ((performance.now() - t0) * 1e6) / (consumed / wav.blockAlign);
+        expect(consumed).toBe(ITERATIONS * wav.data.length);
+        const pcm = Int16Array.from({ length: expected.length }, (_, i) => view.getInt16(DST_DATA + 2 * i, true));
+        expect(pcm).toEqual(expected);
         expect(nsPerBlock).toBeLessThan(200_000);
         expect(call("acmStreamClose", has, 0)).toBe(MMSYSERR_NOERROR);
     });

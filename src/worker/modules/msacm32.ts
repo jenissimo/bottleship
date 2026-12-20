@@ -1306,7 +1306,7 @@ export class Msacm32 implements IModule {
             // Proxy get/set trap per nibble and output sample.
             const convertMem = borrowGuestMemory(mem);
             const done = this.isBlockSource(stream)
-                ? this.convertFromBlocks(convertMem, stream, pbSrc, cbSrcLength, pbDst, dstFrames)
+                ? this.convertFromBlocks(convertMem, v, stream, pbSrc, cbSrcLength, pbDst, dstFrames)
                 : this.convertPcm(convertMem, stream, pbSrc, srcFramesAvailable, pbDst, dstFrames);
 
             v.setUint32(pash + ASH.cbSrcLengthUsed, this.srcBytesForFrames(stream, done.srcFrames), true);
@@ -1388,7 +1388,7 @@ export class Msacm32 implements IModule {
      * whole number of blocks, because a block is the smallest thing that can be decoded.
      */
     private convertFromBlocks(
-        mem: Uint8Array, stream: AcmStream,
+        mem: Uint8Array, output: DataView, stream: AcmStream,
         srcPtr: number, cbSrcLength: number,
         dstPtr: number, dstFrames: number
     ): { srcFrames: number; dstFrames: number } {
@@ -1431,9 +1431,17 @@ export class Msacm32 implements IModule {
         }
         if (frames === 0) return { srcFrames: 0, dstFrames: 0 };
 
+        const room = Math.min(dstFrames, this.dstFramesForSrc(stream, frames));
+        const { dst } = stream;
+        if (dst.bitsPerSample === 16 && dst.channels === src.channels && dst.samplesPerSec === src.samplesPerSec) {
+            // Scratch already contains interleaved signed PCM. The destination may be unaligned,
+            // and a short output buffer still consumes the whole last compressed block.
+            const samples = room * src.channels;
+            for (let i = 0; i < samples; i++) output.setInt16(dstPtr + 2 * i, pcm[i]!, true);
+            return { srcFrames: frames, dstFrames: room };
+        }
         const readSample = (frame: number, channel: number): number =>
             pcm[frame * src.channels + channel]!;
-        const room = Math.min(dstFrames, this.dstFramesForSrc(stream, frames));
         const done = this.writeConverted(mem, stream, readSample, frames, dstPtr, room);
         // Whole blocks were consumed even if the tail of the last one was not needed.
         return { srcFrames: frames, dstFrames: done.dstFrames };
