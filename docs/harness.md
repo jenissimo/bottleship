@@ -275,6 +275,21 @@ bun tools/harness.ts regress --only "quake2*"  # glob against the scenario name
 which prints a scenario → verdict → screenshot table; a failure always has a picture next
 to it even if the scenario itself never calls `.shot()`.
 
+## Checking split D3D8 draws
+
+Use `d3d8Census()` for guest API counts and `d3d8Split({audit: true})` to
+compare device state after replay. For a D3D8 render worker,
+`renderWorker.report.perf.d3d8` contains cumulative counters per live device.
+Match `presents` before comparing `lastPresentedDraws`. Its `requested` count
+includes rejected and programmable draws. The other fields cover fixed-function
+rendering only. `encoded` counts WebGPU pass draw calls, `merged` counts extra
+logical draws folded into those calls, and `pending` counts queued batch entries.
+Encoding does not establish GPU completion.
+
+The live `draws` and `ffp` counters can already include part of the next frame.
+Check `draws.refused`, the `ffp.skip*` counters and `ffp.pendingBatchDraws` when
+reconciling them. Resetting the stream statistics leaves these device counters intact.
+
 ## Inspecting a programmable D3D9 draw
 
 `captureFrame({backend: 'd3d9', minDraws: 300, timeoutMs: 300000})` waits for a complete

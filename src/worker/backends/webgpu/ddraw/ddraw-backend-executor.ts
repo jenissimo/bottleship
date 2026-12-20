@@ -946,11 +946,16 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         skipNoRT: 0,           // target.gpuTextureView missing after prepareDraw
         skipBadRange: 0,       // vertex/index range invalid in guest memory
         skipRingOverflow: 0,   // vertex ring alloc overflow — DRAW DROPPED
+        skipScrub: 0,
+        skipIndexRebase: 0,
+        skipIndexOverflow: 0,
         skipNoData: 0,         // no converted vertex data
         gpuConvFallback: 0,    // GPU vertex conversion failed → CPU retry
         midFrameFlush: 0,      // ensureSpaceForDraw ring switch (flush mid-frame)
         passes: 0,             // render passes created
         batches: 0,            // megabatches flushed
+        encodedDrawCalls: 0,   // physical FFP pass.draw/drawIndexed calls, including immediate paths
+        mergedExtraDraws: 0,   // additional logical draws in successfully encoded legacy ranges
         batchedDraws: 0,       // draws inside flushed megabatches
         megaDrawsEncoded: 0,   // non-indexed megabatch draws encoded into a pass
         vertexRangeBinds: 0,   // non-indexed megabatches that bound one vertex range for all draws
@@ -2584,7 +2589,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             target, texture, stageTextures: stageTextures ?? null, renderStates, textureStates, memory,
         })) return;
         this.renderStats.drawReq++;
-        if (this.scrubbedOut()) return;
+        if (this.scrubbedOut()) {
+            this.renderStats.skipScrub++;
+            return;
+        }
 
         // Point sprites: D3DPT_POINTLIST with a real size (per-vertex PSIZE, or POINTSIZE>1px)
         // or POINTSPRITEENABLE expands each point into a screen-aligned, camera-facing quad so
@@ -3007,6 +3015,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 // Pass size to setVertexBuffer to prevent reading beyond vertex data in ring buffer
                 this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
                 this.currentRenderPass!.draw(useNativeTopology ? count : drawCount);
+                this.renderStats.encodedDrawCalls++;
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM v=${useNativeTopology ? count : drawCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
                 setAuthorityGpu(target, true);
 
@@ -3072,7 +3081,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         })) return;
         this.renderStats.drawReq++;
         this.renderStats.drawIndexedReq++;
-        if (this.scrubbedOut()) return;
+        if (this.scrubbedOut()) {
+            this.renderStats.skipScrub++;
+            return;
+        }
         // Per-stage texture transforms and camera-space texgen live only in the legacy
         // uniform slot (the MegaBatch storage slot has no matrix / World×View fields) —
         // either one vetoes the MegaBatch path. FFP lighting vetoes it too: the MegaBatch
@@ -3452,6 +3464,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         const raw1 = srcView[i + 1];
                         const raw2 = srcView[i + 2];
                         if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
+                            this.renderStats.skipIndexRebase++;
                             Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
                             return;
                         }
@@ -3473,6 +3486,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         const raw1 = srcView[i + 1];
                         const raw2 = srcView[i + 2];
                         if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
+                            this.renderStats.skipIndexRebase++;
                             Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
                             return;
                         }
@@ -3480,6 +3494,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         const idx1 = raw1 - appliedIndexBase;
                         const idx2 = raw2 - appliedIndexBase;
                         if (idx0 > 0xFFFF || idx1 > 0xFFFF || idx2 > 0xFFFF) {
+                            this.renderStats.skipIndexRebase++;
                             Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: rebased uint16 index overflow`);
                             return;
                         }
@@ -3503,6 +3518,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         for (let i = 0; i < iCount; i++) {
                             const raw = srcView.getUint32(i * 4, true);
                             if (raw < appliedIndexBase) {
+                                this.renderStats.skipIndexRebase++;
                                 Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
                                 return;
                             }
@@ -3514,11 +3530,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         for (let i = 0; i < iCount; i++) {
                             const raw = srcView.getUint16(i * 2, true);
                             if (raw < appliedIndexBase) {
+                                this.renderStats.skipIndexRebase++;
                                 Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
                                 return;
                             }
                             const rebased = raw - appliedIndexBase;
                             if (rebased > 0xFFFF) {
+                                this.renderStats.skipIndexRebase++;
                                 Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: rebased uint16 index overflow`);
                                 return;
                             }
@@ -3530,7 +3548,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             const indexData = indexScratch.subarray(0, alignedIndexSize);
             const indexAlloc = this.ringBufferManager.allocateIndexData(indexData);
             if (indexAlloc.overflow) {
-
+                this.renderStats.skipIndexOverflow++;
                 return; // Skip draw — index ring buffer full
             }
             iBuffer = indexAlloc.buffer;
@@ -3698,6 +3716,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                 this.currentRenderPass!.setIndexBuffer(iBuffer, indexFormat, iOffset);
                 // Use finalIndexCount (expanded for triangle fan) instead of original iCount
                 this.currentRenderPass!.drawIndexed(finalIndexCount);
+                this.renderStats.encodedDrawCalls++;
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM-IDX i=${finalIndexCount} v=${effectiveVCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
                 setAuthorityGpu(target, true);
 
@@ -4553,7 +4572,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         owned: boolean,
     ): void {
         if (this.DEBUG_SKIP_RENDERING) return;
-        if (count <= 0) return;
+        if (count <= 0) {
+            this.renderStats.skipNoData++;
+            return;
+        }
 
         const packedStride = computeFvfStride(vertexType);
         const stride = sourceStride && sourceStride > 0 ? Math.max(sourceStride, packedStride) : packedStride;
@@ -4737,6 +4759,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         this.setupPipelineAndBindings(prepareResult);
         this.currentRenderPass!.setVertexBuffer(0, alloc.buffer, alloc.offset, expSize);
         this.currentRenderPass!.draw(outCount);
+        this.renderStats.encodedDrawCalls++;
         if (this.opLogArmed > 0) this.opLog(`PSPRITE v=${outCount} pts=${count} sprite=${spriteEnable ? 1 : 0} scale=${scaleEnable ? 1 : 0}`);
         setAuthorityGpu(target, true);
     }
@@ -5692,6 +5715,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         stencilRef: number;
     } | null = null;
 
+    get pendingBatchDraws(): number {
+        return this.currentBatch?.draws.length ?? 0;
+    }
+
     /**
      * Flush accumulated batch to GPU.
      * MegaBatch mode: Each draw uses drawIndex as firstInstance to index storage buffer.
@@ -5862,6 +5889,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                         startDraw.firstVertex ?? 0
                     );
                     actualDrawCalls++;
+                    this.renderStats.mergedExtraDraws += j - i - 1;
 
                     // Track vertex bytes for merged draws
                     for (let k = i; k < j; k++) {
@@ -5902,6 +5930,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset);
                     this.currentRenderPass!.draw(mergedVertexCount);
                     actualDrawCalls++;
+                    this.renderStats.mergedExtraDraws += j - i - 1;
                     totalVertexBytes += mergedVertexCount * batch.vertexSize;
 
                     i = j;
@@ -5914,6 +5943,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // drawIndexedPrimitive double-bumps version for immediate draws and
         // bumps it early for batched draws before they flush to the GPU.
         if (actualDrawCalls > 0) {
+            this.renderStats.encodedDrawCalls += actualDrawCalls;
             setAuthorityGpu(batch.target, true);
         }
 

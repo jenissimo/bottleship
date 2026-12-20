@@ -37,7 +37,8 @@ type Call = ["setVertexBuffer", FakeBuffer, number, number] | ["draw", number, n
 
 function rig(skipMinIdx = 0, rangeOff = false) {
     const calls: Call[] = [];
-    const stats = { batches: 0, batchedDraws: 0, megaDrawsEncoded: 0, vertexRangeBinds: 0 };
+    const indexedCounts: number[] = [];
+    const stats = { encodedDrawCalls: 0, mergedExtraDraws: 0, batches: 0, batchedDraws: 0, megaDrawsEncoded: 0, vertexRangeBinds: 0 };
     let passes = 0;
     return import("../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor").then(async ({ DDrawWebGPUExecutor }) => {
         const { setAuthorityGpu } = await import("../../src/worker/modules/ddraw/surface-sync");
@@ -60,19 +61,21 @@ function rig(skipMinIdx = 0, rangeOff = false) {
                     setBindGroup: (_i: number, g: unknown) => calls.push(["setBindGroup", g]),
                     setVertexBuffer: (_slot: number, b: FakeBuffer, off = 0, size?: number) => calls.push(["setVertexBuffer", b, off, size ?? b.size - off]),
                     draw: (vc: number, ic = 1, fv = 0, fi = 0) => calls.push(["draw", vc, ic, fv, fi]),
+                    setIndexBuffer: () => {},
+                    drawIndexed: (count: number) => indexedCounts.push(count),
                 };
             },
             resetBindFastPath: () => {}, currentRenderPass: null, currentBatch: null,
         };
         for (const [k, v] of Object.entries(fields)) Object.defineProperty(ex, k, { value: v, writable: true, configurable: true });
-        const flush = (buffer: FakeBuffer, draws: Draw[], primitiveType = TRIANGLELIST) => {
+        const flush = (buffer: FakeBuffer, draws: Draw[], primitiveType = TRIANGLELIST, useMegaBatch = true, indexBuffer?: FakeBuffer) => {
             ex.currentBatch = {
-                useMegaBatch: true, megaBatchBindGroup: { bg: 1 }, pipeline: {}, stencilRef: 0, target, viewport: {},
-                vertexBuffer: buffer, vertexSize: STRIDE, primitiveType, draws,
+                useMegaBatch, megaBatchBindGroup: { bg: 1 }, pipeline: {}, stencilRef: 0, target, viewport: {},
+                vertexBuffer: buffer, vertexSize: STRIDE, primitiveType, draws, indexBuffer, indexFormat: "uint16",
             };
             (ex as unknown as { flushBatch(): void }).flushBatch.call(ex);
         };
-        return { calls, stats, flush, passes: () => passes };
+        return { calls, indexedCounts, stats, flush, passes: () => passes };
     });
 }
 
@@ -136,6 +139,8 @@ describe("non-indexed MegaBatch binds one vertex range for all its draws", () =>
         expect(drawsOf(r.calls).map(d => d[3])).toEqual(draws.map(d => (d.vertexBufferOffset! - 5 * STRIDE) / STRIDE));
         expect(execute(r.calls)).toEqual(expected(buffer, draws));
         expect(r.stats.vertexRangeBinds).toBe(1);
+        expect(r.stats.encodedDrawCalls).toBe(5);
+        expect(r.stats.mergedExtraDraws).toBe(0);
         expect(r.stats.megaDrawsEncoded).toBe(draws.length);
         expect(r.stats.batchedDraws).toBe(draws.length);
     });
@@ -273,5 +278,43 @@ describe("non-indexed MegaBatch binds one vertex range for all its draws", () =>
         expect(vbBinds(r.calls).map(c => [c[2], c[3]])).toEqual([[0, 3 * STRIDE]]);
         expect(r.stats.vertexRangeBinds).toBe(0);
         expect(drawsOf(r.calls).map(c => c[1])).toEqual([3]);
+        expect(r.stats.batchedDraws).toBe(2);
+        expect(r.stats.encodedDrawCalls).toBe(1);
+        expect(r.stats.mergedExtraDraws).toBe(0);
     });
+});
+
+test("FFP encoding separates physical calls from merged draws and ignores empty ranges", async () => {
+    const buffer = fakeGpu().newBuffer(16 * STRIDE);
+    const draws = [
+        { firstVertex: 0, vertexCount: 3, drawIndex: 0 },
+        { firstVertex: 3, vertexCount: 3, drawIndex: 1 },
+        { firstVertex: 7, vertexCount: 0, drawIndex: 2 },
+        { firstVertex: 9, vertexCount: 3, drawIndex: 3 },
+    ];
+    for (const mega of [false, true]) {
+        const r = await rig();
+        r.flush(buffer, draws, TRIANGLELIST, mega);
+        expect(drawsOf(r.calls).map(c => c[1])).toEqual(mega ? [3, 3, 3] : [6, 3]);
+        expect(r.stats.encodedDrawCalls).toBe(drawsOf(r.calls).length);
+        expect(r.stats.encodedDrawCalls + r.stats.mergedExtraDraws).toBe(3);
+        expect(r.stats.batchedDraws).toBe(4);
+    }
+});
+
+test("FFP indexed counts match pass calls across merge boundaries", async () => {
+    const gpu = fakeGpu();
+    const draws = [
+        { firstVertex: 0, vertexCount: 3, drawIndex: 0, firstIndex: 0, indexCount: 3 },
+        { firstVertex: 0, vertexCount: 3, drawIndex: 1, firstIndex: 3, indexCount: 3 },
+        { firstVertex: 3, vertexCount: 3, drawIndex: 2, firstIndex: 6, indexCount: 3 },
+    ];
+    for (const mega of [false, true]) {
+        const r = await rig();
+        r.flush(gpu.newBuffer(6 * STRIDE), draws, TRIANGLELIST, mega, gpu.newBuffer(20));
+        expect(r.indexedCounts).toEqual(mega ? [3, 3, 3] : [6, 3]);
+        expect(r.stats.encodedDrawCalls).toBe(r.indexedCounts.length);
+        expect(r.stats.encodedDrawCalls + r.stats.mergedExtraDraws).toBe(3);
+        expect(r.stats.batchedDraws).toBe(3);
+    }
 });
