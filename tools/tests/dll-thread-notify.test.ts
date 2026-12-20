@@ -188,8 +188,11 @@ describe("scheduler: thread start and exit", () => {
     function setup(mods: LoadedPEModule[]) {
         const mem = new Uint8Array(16 << 20), view = new DataView(mem.buffer);
         let next = 0x100000;
-        const memory = { alloc: (size: number, _k?: string, _p?: string, align = 8) => {
-            const a = (next + align - 1) & ~(align - 1); next = a + size; return a; }, free: () => {} };
+        const allocations = new Map<number, [string | undefined, string | undefined]>();
+        const memory = { alloc: (size: number, kind?: string, perms?: string, align = 8) => {
+            const a = (next + align - 1) & ~(align - 1);
+            allocations.set(a, [kind, perms]);
+            next = a + size; return a; }, free: () => {} };
         const cpu = { reg32: new Int32Array(8), instruction_pointer: new Int32Array(1), flags: new Int32Array(1),
             sreg: new Int16Array(8), segment_offsets: new Int32Array(8), instruction_counter: new Int32Array(1) };
         const s = new Scheduler();
@@ -197,7 +200,7 @@ describe("scheduler: thread start and exit", () => {
             dispatcher: { hasActiveAsyncThunkForThread: () => false }, getCurrentMemory: () => mem, v86: { cpu } };
         s.tebManager.initProcess(() => mem, memory as any);
         (s as any).currentThreadId = 0;
-        return { s, mem, view, cpu, mods };
+        return { s, mem, view, cpu, mods, allocations };
     }
     const words = (view: DataView, at: number, n: number) => Array.from({ length: n }, (_, i) => view.getUint32(at + i * 4, true));
     const mods = () => [mod("a", A, 0x100), mod("b", B, 0x200)];
@@ -222,9 +225,11 @@ describe("scheduler: thread start and exit", () => {
     });
 
     test("a guest thread enters through the start stub with [exit stub, parameter]; host threads start directly", () => {
-        const { s, mem, view } = setup(mods());
+        const { s, mem, view, allocations } = setup(mods());
         s.createThread(START_ADDR, PARAM, 1 << 20, 0, 0, mem, true);
         const t = thread(s, lastId(s));
+        expect(allocations.get(startStub(s))).toEqual(["THUNK_CODE", "rx"]);
+        expect(allocations.get(exitStub(s))).toEqual(["THUNK_CODE", "rx"]);
         expect(t.context.eip >>> 0).toBe(startStub(s));
         expect(t.dllNotify).toBe(DllNotifyPhase.START);
         expect(words(view, t.context.esp >>> 0, 2)).toEqual([exitStub(s), PARAM]);

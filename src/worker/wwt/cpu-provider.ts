@@ -36,7 +36,7 @@ export interface WwtMachine {
     memory: WebAssembly.Memory;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
-    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number; runtimePeDemand?: number }>;
     linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number }[];
     guestLimit: number;
     stopAddress: number;
@@ -70,7 +70,7 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean,
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean | "background",
         skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;

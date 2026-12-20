@@ -562,7 +562,7 @@ export class WwtCpu {
     cycle(): void { this.main_loop(); }
     do_many_cycles(): void { this.main_loop(); }
 
-    async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
+    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, runtime = false): Promise<void> {
         const image = { name, base, end: base + size, digest: undefined as string | undefined };
         this.peImages.push(image);
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
@@ -611,11 +611,13 @@ export class WwtCpu {
             } : undefined;
             const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
             const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
+            // LoadLibrary may only probe exports before immediately unloading the DLL.
+            const build = defaultFast && runtime ? "background" : !learnOnly;
             await this.machine.loadPeAot(prefix?.file ?? packed, name, canInstall, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal, inlineProfile);
+            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, build, skipSignal, inlineProfile);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });

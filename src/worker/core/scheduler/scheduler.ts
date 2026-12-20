@@ -264,15 +264,11 @@ export class Scheduler {
 
     // Thread exit stub
     private readonly threadExitFunctionId = 0x7fff0001;
-    // Allocated from the reserved THUNK_DATA bucket on first use (see writeThreadExitStub).
-    // MUST NOT be a hardcoded HEAP address: the previous value (0x01f90000) sat inside the
-    // HEAP bump range but was never reserved, so the allocator handed it to guest COM-struct
-    // allocations; the per-CreateThread stub rewrite then clobbered that struct's vtable →
-    // use-after-free when the guest released it (Diablo 2 boot crash "escaped to bootloader
-    // at 0x7c07").
+    // These stubs are immutable to the guest. Running them from a writable page
+    // would force WWT to discard all unchecked translations at thread startup.
     private threadExitStubAddr = 0;
     private readonly threadExitStubSize = 32;
-    // Thread start stubs (THUNK_DATA, allocated on first use): +0 enters a new guest thread's
+    // Thread start stubs: +0 enters a new guest thread's
     // DLL_THREAD_ATTACH calls, +16 is where the last of them returns before the start routine.
     // (0x7fff0002 and 0x7fff0003 are the SEH dispatch result and catch completion.)
     private readonly threadStartFunctionId = 0x7fff0010;
@@ -1063,9 +1059,7 @@ export class Scheduler {
         this.cachedWinmmTimerThreadId = 0;
         this.cachedWinmmTimerWakeEvent = 0;
         this.cachedWinmmModule = null;
-        // process.reset() (called after us) clears THUNK_DATA and resets the bump allocator.
-        // If we keep a stale threadExitStubAddr, the next writeThreadExitStub() (CreateThread)
-        // overwrites guest HEAP/COM memory at that address → vtable corruption → EIP 0x7c07.
+        // process.reset() resets the code allocator, so these addresses can be reused.
         this.threadExitStubAddr = 0;
         this.threadStartStubAddr = 0;
         this.dllNotify.reset();
@@ -6273,19 +6267,16 @@ export class Scheduler {
 
     private writeThreadExitStub(): void {
         if (!this.process) return;
-        const mem = this.process.getCurrentMemory();
-        // Lazily allocate the stub in the reserved THUNK_DATA bucket (registered as a region,
-        // separate bump range from HEAP, identity-mapped so executable). This guarantees no
-        // guest HEAP allocation can ever overlap it — see the threadExitStubAddr field comment.
         if (this.threadExitStubAddr === 0) {
             try {
-                this.threadExitStubAddr = this.process.memory.alloc(this.threadExitStubSize, 'THUNK_DATA') >>> 0;
+                this.threadExitStubAddr = this.process.memory.alloc(this.threadExitStubSize, 'THUNK_CODE', 'rx') >>> 0;
             } catch (e) {
                 Logger.error(LogCategory.THREAD, `Failed to allocate thread-exit stub: ${e}`);
                 return;
             }
-            Logger.log(LogCategory.THREAD, `Thread-exit stub allocated at 0x${this.threadExitStubAddr.toString(16)} (THUNK_DATA)`);
+            Logger.log(LogCategory.THREAD, `Thread-exit stub allocated at 0x${this.threadExitStubAddr.toString(16)} (THUNK_CODE)`);
         }
+        const mem = this.process.getCurrentMemory();
         if (this.threadExitStubAddr + this.threadExitStubSize > mem.length) return;
 
         let off = 0;
@@ -6310,7 +6301,7 @@ export class Scheduler {
         if (!this.process) return;
         if (this.threadStartStubAddr === 0) {
             try {
-                this.threadStartStubAddr = this.process.memory.alloc(Scheduler.THREAD_START_STUB_SIZE, 'THUNK_DATA') >>> 0;
+                this.threadStartStubAddr = this.process.memory.alloc(Scheduler.THREAD_START_STUB_SIZE, 'THUNK_CODE', 'rx') >>> 0;
             } catch (e) {
                 Logger.error(LogCategory.THREAD, `Failed to allocate thread-start stub: ${e}`);
                 return;
