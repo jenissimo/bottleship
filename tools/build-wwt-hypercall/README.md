@@ -1,9 +1,10 @@
 # BottleShip Wasm kernels for WWT
 
-Build with Bun and Rust’s `wasm32-unknown-unknown` target.
+To reproduce `public/wwt-hypercall.wasm`, use Bun and Rust 1.100.1 (20ddd0171) on x86-64 Linux. The build also writes the D3D9 arena. Check the two outputs independently when changing only one kernel.
 
 ```sh
-bun tools/build-wwt-hypercall/build.mjs
+rustup toolchain install 1.100.1 --target wasm32-unknown-unknown
+RUSTUP_TOOLCHAIN=1.100.1 bun tools/build-wwt-hypercall/build.mjs
 bun test tools/tests/wwt-hypercall.test.ts
 ```
 
