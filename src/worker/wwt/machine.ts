@@ -15,6 +15,8 @@ const ZERO_RUN = 64;
 const TRANSLATION_WINDOW = 0x4000;
 const RESUME_CHUNK = 0x400;
 const IDLE_WASM_BYTES = 32 << 20;
+// Retired threads can leave code on disjoint stacks. Hints are optional, so bound the scan.
+const MAX_STACK_PUBLICATIONS = 64;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 type WasmFn = (...args: number[]) => number;
@@ -73,6 +75,7 @@ export class BottleShipMachine implements WwtMachine {
     // Page contents that every translation linked on the page is known to match. Data next to
     // code makes the guest store there far more often than it changes the code.
     private readonly checkedPages = new Map<number, Uint32Array>();
+    private readonly stackCode = new Set<CodeSnapshot>();
     private changedFrom = 0;
     private changedEnd = 0;
     readonly zeroL2;
@@ -100,7 +103,8 @@ export class BottleShipMachine implements WwtMachine {
     // instruction's length below the cut.
     private readonly resumeCuts = new Set<number>();
     private readonly recycledCpus: number[] = [];
-    readonly translationStats = { compiled: 0, relinked: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0 };
+    readonly translationStats = { compiled: 0, relinked: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0,
+        smcPageChecks: 0, smcStackEvictions: 0 };
     private readonly peCompiler = new PeAotCompiler();
     private peAotWrites: Promise<unknown>[] = [];
 
@@ -215,11 +219,44 @@ export class BottleShipMachine implements WwtMachine {
         if (this.preciseFast || !this.wallClock || this.abi.fault.SMC_RESUME === undefined) return false;
         this.preciseFast = true;
         console.info("[WWT SMC] Enabled precise code-write tracking");
-        this.invalidateTranslationPages(0, Math.ceil(this.guestLimit / PAGE));
+        // A newly published trampoline can itself trigger the mode switch. Its bytes are unchanged.
+        this.dropTranslationPages(0, Math.ceil(this.guestLimit / PAGE));
         return true;
     }
 
-    private flushSmc(cpu: number): boolean {
+    registerTransientCode(start: number, end: number): void {
+        if (!this.wallClock || start < 0 || end <= start || end > this.guestLimit) return;
+        this.forgetTransientCode(start, end);
+        if (this.stackCode.size >= MAX_STACK_PUBLICATIONS) this.stackCode.delete(this.stackCode.values().next().value!);
+        this.stackCode.add({ address: start, bytes: this.bytes.slice(start, end) });
+    }
+
+    private forgetTransientCode(start: number, end: number): void {
+        for (const code of this.stackCode) {
+            if (code.address < end && code.address + code.bytes.length > start) this.stackCode.delete(code);
+        }
+    }
+
+    private retireStackCode(page: number, modules: Set<LinkedModule>): boolean {
+        let retired = false;
+        for (const code of this.stackCode) {
+            const end = code.address + code.bytes.length;
+            if (code.address >= (page + 1) * PAGE || end <= page * PAGE) continue;
+            if (!holdsCode(this.bytes, code)) {
+                this.stackCode.delete(code);
+                continue;
+            }
+            for (const module of modules) {
+                if (module.root === undefined || module.root < code.address || module.root >= end) continue;
+                this.setAside(module);
+                this.translationStats.smcStackEvictions++;
+                retired = true;
+            }
+        }
+        return retired;
+    }
+
+    private flushSmc(cpu: number, resumePc?: number): boolean {
         const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu;
         if (SMC_END_PAGE === undefined) return false;
         const endWord = (cpu + SMC_END_PAGE) >>> 2;
@@ -231,6 +268,7 @@ export class BottleShipMachine implements WwtMachine {
             this.invalidateTranslationPages(first, end);
             return true;
         }
+        const stackPage = resumePc === undefined ? -1 : this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2] >>> 12;
         let invalidated = false;
         for (let page = first; page < end; page++) {
             const modules = this.linkedBySource.get(page);
@@ -238,6 +276,14 @@ export class BottleShipMachine implements WwtMachine {
                 invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
                 continue;
             }
+            // After a stack trampoline returns, every push would otherwise scan its page.
+            // Park demand code like a normal eviction. Re-entry checks its exact bytes.
+            if (this.stackCode.size && page === stackPage && resumePc !== undefined && page !== resumePc >>> 12 &&
+                !(globalThis as { __wwtKeepStackCode?: boolean }).__wwtKeepStackCode) {
+                invalidated = this.retireStackCode(page, modules) || invalidated;
+                if (!modules.size) continue;
+            }
+            this.translationStats.smcPageChecks++;
             if (!this.findChange(page)) continue;
             for (const module of modules) if (this.wasRewritten(module)) {
                 this.setAside(module);
@@ -317,7 +363,7 @@ export class BottleShipMachine implements WwtMachine {
             this.hotSmcHits = singlePage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
             this.hotSmcPage = singlePage ? page : -1;
         }
-        const wroteCode = this.flushSmc(cpu);
+        const wroteCode = this.flushSmc(cpu, fault === this.abi.fault.SMC_RESUME ? eip : undefined);
         if (fault === this.abi.fault.SMC_RESUME) {
             if (this.wallClock && !wroteCode) return 0;
             this.restartAfterSmc = eip >>> 0;
@@ -374,7 +420,13 @@ export class BottleShipMachine implements WwtMachine {
         if (module.traps) this.traps?.remove(module.entries, module.traps);
     }
 
-    invalidateTranslationPages(first: number, end: number): boolean {
+    invalidateTranslationPages(first: number, end: number, startByte = first * PAGE, endByte = end * PAGE): boolean {
+        // Independent trampolines can share a page. Only the overwritten publication expires.
+        if (this.stackCode.size) this.forgetTransientCode(startByte, endByte);
+        return this.dropTranslationPages(first, end);
+    }
+
+    private dropTranslationPages(first: number, end: number): boolean {
         let invalidated = false;
         for (let page = first; page < end && this.linkedBySource.size; page++) {
             const dependencies = this.linkedBySource.get(page);
