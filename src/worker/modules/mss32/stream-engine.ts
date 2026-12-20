@@ -43,7 +43,7 @@ import {
     convertToFloat, countWavSampleFrames, decodeStreamFile, scanWavChunks, WavChunkInfo,
 } from "./audio-decode";
 import {
-    appendStreamingRing, ensureStreamingRing, hasStreamingRing, resetStreamingRing,
+    appendStreamingRing, ensureStreamingRing, hasStreamingRing, releaseStreamRing, resetStreamingRing,
     startStreamingRing, streamingRingBytes, streamingRingFreeBytes,
 } from "./playback-engine";
 
@@ -113,43 +113,31 @@ function framesPerSourceBlock(info: WavChunkInfo): number {
 
 // ==================== Open ====================
 
-/**
- * Open `namePtr` through the app's file callbacks and, if it is a WAV we decode,
- * leave it OPEN with a primed ring. Returns true when the stream became
- * incremental; false means the caller should fall back to the whole-file read
- * (the sniff said MP3/OGG, or the header was unreadable).
- *
- * On a false return the app's handle has already been closed, and on a true one
- * it belongs to `stream.source` until close_stream.
- */
+/** An incremental WAV owns the open handle and scratch. Encoded audio can use
+ *  a complete probe image after close. Only null requests a fresh whole-file read. */
 export function* openStreamSource(
     ctx: MSSContext,
     stream: MSSStream,
     namePtr: number,
     what: string,
-): Generator<GuestCall, boolean, number> {
-    if (!hasAppFileCallbacks(ctx)) return false;
+): Generator<GuestCall, "incremental" | "failed" | Uint8Array | null, number> {
+    if (!hasAppFileCallbacks(ctx)) return null;
     const cb = ctx.fileCallbacks!;
 
     const scratch = ctx.process.memory.alloc(4 + SCRATCH_BYTES);
     if (!scratch) {
         Logger.error(LogCategory.SYSTEM, `MSS32: stream engine: no guest memory for "${what}"`);
-        return false;
+        return null;
     }
-    const handleOut = scratch;
     const buffer = scratch + 4;
-
-    // Single exit: cleanup has to be able to YIELD (the app's close callback is
-    // guest code), and a `yield` inside a generator's `finally` runs during
-    // .return() — which is exactly how runGuestCallChain abandons a chain it
-    // could not start. Keep the teardown on the normal path instead.
-    let fileHandle = 0;
     let adopted = false;
-    let ok = false;
-
-    const opened = yield { fn: cb.open, args: [namePtr, handleOut], label: "open" };
-    if (opened) {
-        fileHandle = readU32(ctx, handleOut);
+    try {
+        const opened = yield { fn: cb.open, args: [namePtr, scratch], label: "open" };
+        if (!opened) {
+            Logger.warn(LogCategory.SYSTEM, `MSS32: app file callback could not open "${what}"`);
+            return null;
+        }
+        const fileHandle = readU32(ctx, scratch);
 
         const fileSize = (yield { fn: cb.seek, args: [fileHandle, 0, AIL_FILE_SEEK_END], label: "seek(end)" }) >>> 0;
         yield { fn: cb.seek, args: [fileHandle, 0, AIL_FILE_SEEK_BEGIN], label: "seek(begin)" };
@@ -159,6 +147,7 @@ export function* openStreamSource(
             ? (yield { fn: cb.read, args: [fileHandle, buffer, probeLen], label: "read(header)" }) >>> 0
             : 0;
 
+        let result: "failed" | Uint8Array | null = null;
         if (got === 0 || got > probeLen) {
             Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": header read returned ${got}/${probeLen}`);
         } else {
@@ -167,25 +156,30 @@ export function* openStreamSource(
                 Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": app read buffer out of range`);
             } else {
                 const head = mem.slice(buffer, buffer + got);
-                // Not ours to decode (MP3/OGG, or a WAV variant convertToFloat refuses)
-                // → leave `adopted` false and let the whole-file path re-open it.
                 const info = scanWavChunks(head);
                 if (info && isIncrementalWavFormat(info)) {
-                    adopted = adoptSource(ctx, stream, info, head,
-                        { kind: "app", fileHandle, scratch, vfsHandle: null }, fileSize, what);
-                    ok = adopted;
+                    try {
+                        adopted = adoptSource(ctx, stream, info, head,
+                            { kind: "app", fileHandle, scratch, vfsHandle: null }, fileSize, what);
+                        if (adopted) return "incremental";
+                    } catch (error) {
+                        // Priming can fail after ring registration. The probe still owns the handle.
+                        stream.source = null;
+                        releaseStreamRing(stream.id);
+                        Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": cannot prime WAV ring: ${error}`);
+                        result = "failed";
+                    }
+                } else if (got === fileSize && (isMp3(head) || isOgg(head))) {
+                    result = head;
                 }
             }
         }
-    } else {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: app file callback could not open "${what}"`);
+        // Abandoning a suspended chain runs finally, where no guest call can be issued.
+        yield { fn: cb.close, args: [fileHandle], label: "close" };
+        return result;
+    } finally {
+        if (!adopted) ctx.process.memory.free(scratch);
     }
-
-    if (!adopted) {
-        if (fileHandle) yield { fn: cb.close, args: [fileHandle], label: "close" };
-        ctx.process.memory.free(scratch);
-    }
-    return ok;
 }
 
 /**

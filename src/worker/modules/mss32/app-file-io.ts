@@ -32,10 +32,7 @@ export const AIL_FILE_SEEK_END = 2;
  *  of round trips, small enough to keep one guest-visible buffer modest. */
 const READ_CHUNK = 256 * 1024;
 
-/** Refuse to whole-file a stream larger than this — a decode buffer that size is not
- *  a stream, and failing loudly beats silently truncating one. Sized to admit a
- *  CD-era encoded radio bank, which the browser decoder still takes as one buffer;
- *  the peak cost is roughly twice this while the chunks are copied into one array. */
+/** Bound the app's declared size before reserving a host buffer for an encoded image. */
 const MAX_WHOLE_FILE = 96 * 1024 * 1024;
 
 /** One guest call in a chain: stdcall `fn(args…)`, result delivered to the yield. */
@@ -180,7 +177,7 @@ export function* readWholeFileViaApp(
             want = 0;
         }
 
-        const chunks: Uint8Array[] = [];
+        let data: Uint8Array | undefined;
         let total = 0;
         while (total < want) {
             const ask = Math.min(READ_CHUNK, want - total);
@@ -191,14 +188,24 @@ export function* readWholeFileViaApp(
                 Logger.error(LogCategory.SYSTEM, `MSS32: app read buffer out of range for "${what}"`);
                 break;
             }
-            chunks.push(mem.slice(buffer, buffer + got));
+            // A short first read is already the whole result, even if seek overreported.
+            if (!data) {
+                try {
+                    data = new Uint8Array(got < ask ? got : want);
+                } catch {
+                    // The guest still owns an open file. Issue its close callback below.
+                    Logger.error(LogCategory.SYSTEM, `MSS32: cannot allocate an image for "${what}"`);
+                    break;
+                }
+            }
+            data.set(mem.subarray(buffer, buffer + got), total);
             total += got;
             if (got < ask) break;
         }
 
         yield { fn: cb.close, args: [handle], label: "close" };
 
-        if (total === 0) {
+        if (!data) {
             Logger.error(LogCategory.SYSTEM,
                 `MSS32: app file callbacks returned 0 bytes for "${what}" (reported size ${size})`);
             return null;
@@ -209,10 +216,8 @@ export function* readWholeFileViaApp(
         }
         Logger.log(LogCategory.SYSTEM, `MSS32: read ${total} bytes of "${what}" through the app's file callbacks`);
 
-        const out = new Uint8Array(total);
-        let at = 0;
-        for (const c of chunks) { out.set(c, at); at += c.length; }
-        return out;
+        // Do not pin an oversized backing store after a later short read.
+        return total === data.length ? data : data.slice(0, total);
     } finally {
         ctx.process.memory.free(scratch);
     }

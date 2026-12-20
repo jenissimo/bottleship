@@ -122,18 +122,17 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                     restoreName();
                     // Incremental first: one open handle plus a fixed ring, so the app's
                     // reader is asked for a buffer at a time instead of the whole file.
-                    if (yield* openStreamSource(ctx, stream, nameCopy, filenameStr)) {
+                    const probe = yield* openStreamSource(ctx, stream, nameCopy, filenameStr);
+                    if (probe === "failed") return 0;
+                    if (probe === "incremental") {
                         Logger.log(LogCategory.SYSTEM,
                             `MSS32: _AIL_open_stream@12 -> 0x${handle.toString(16)} (streamId=${streamId}, incremental via app callbacks)`);
                         if (stream.pendingStart) startIncrementalStream(ctx, stream);
                         return handle;
                     }
-                    restoreName();
-                    const data = yield* readWholeFileViaApp(ctx, nameCopy, filenameStr);
-                    if (!data) {
-                        discardStream(ctx, stream);
-                        return 0;
-                    }
+                    if (!probe) restoreName();
+                    const data = probe ?? (yield* readWholeFileViaApp(ctx, nameCopy, filenameStr));
+                    if (!data) return 0;
                     stream.fileData = data;
                     decodeStreamFile(ctx, stream);
                     Logger.log(LogCategory.SYSTEM,
@@ -141,9 +140,13 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                     return handle;
                 } finally {
                     ctx.process.memory.free(nameCopy);
+                    // Abandoning a callback chain must also release the unpublished stream.
+                    if (!stream.source && !stream.fileData && ctx.streams.get(handle) === stream) discardStream(ctx, stream);
                 }
             })();
-            return runGuestCallChain(ctx, ctxThunk, 12, "mss32:AIL_open_stream", chain);
+            const result = runGuestCallChain(ctx, ctxThunk, 12, "mss32:AIL_open_stream", chain);
+            if (!result && ctx.streams.get(handle) === stream) discardStream(ctx, stream);
+            return result;
         }
 
         const handlePrefix = "\\".repeat(4);
