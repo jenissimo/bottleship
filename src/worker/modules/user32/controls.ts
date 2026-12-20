@@ -7,7 +7,7 @@
  */
 
 import { System } from '../../core/system';
-import { windows, isEffectivelyVisible, buttonCheckStates, listControlStates, controlImageHandles, getOrCreateTrackbarState, getChildrenInPaintOrder, getAbsoluteWindowPosition, getAncestorClipRect, getHigherZSiblingRects, isFullyCoveredByGuestChild } from './shared-state';
+import { windows, isEffectivelyVisible, buttonCheckStates, listControlStates, controlImageHandles, getOrCreateTrackbarState, getChildrenInPaintOrder, getAbsoluteWindowPosition, getAncestorClipRect, getHigherZSiblingRects, getChildWindowExclusions } from './shared-state';
 import type { GDIContext } from '../gdi32/context';
 import { subtractRects } from '../gdi32/context';
 import type { WindowInfo } from './shared-state';
@@ -229,16 +229,15 @@ function clipToDamage(rect: ControlDamage, damage: ControlDamage | null): Contro
     return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }
 
-/**
- * Screen rects a control's stamp must NOT enter: the guest-owned siblings in front of
- * it. Shared with the restore below so "restore under exactly what you are about to
- * stamp" stays literally true, A/B flag included.
- */
-function stampSiblingHoles(child: WindowInfo): { x: number; y: number; w: number; h: number }[] {
-    // A/B switch: restores the greedy stamp, i.e. reproduces the erased child window
-    // on demand. A check nobody has seen fail is indistinguishable from one that cannot.
-    return (globalThis as { __noSiblingClip?: boolean }).__noSiblingClip
+/** Both the background restore and the control paint must preserve guest pixels.
+ *  A page can be a sibling above its tab or a descendant of a placeholder control. */
+function controlPaintExclusions(child: WindowInfo): ControlDamage[] {
+    const holes = (globalThis as { __noSiblingClip?: boolean }).__noSiblingClip
         ? [] : getHigherZSiblingRects(child);
+    if (child.children.length) {
+        for (const rect of getChildWindowExclusions(child.handle)) holes.push(rect);
+    }
+    return holes;
 }
 
 /**
@@ -270,7 +269,7 @@ export function restoreClientUnderStampedControls(
         const full = { x: origin.x, y: origin.y, w: Math.max(1, child.width), h: Math.max(1, child.height) };
         const rect = clipToDamage(full, damageOf(only, childHwnd));
         if (!rect) continue;
-        for (const r of subtractRects(rect, stampSiblingHoles(child))) {
+        for (const r of subtractRects(rect, controlPaintExclusions(child))) {
             gdi.restoreWindowClientRect(parent.handle, r.x, r.y, r.w, r.h);
         }
         if (listControlStates.get(child.handle)?.dropdownOpen) {
@@ -384,11 +383,8 @@ export function paintSystemControl(
     // with the SAME rect (the parent's ancestors, not the parent) so a full repaint and
     // a single-control repaint cannot disagree about what is clipped.
     const clip = parentAbsX === undefined && parent ? getAncestorClipRect(parent) : null;
-    // WS_CLIPSIBLINGS: a guest-owned window in front of this control owns those
-    // pixels, and on a flat overlay only an explicit hole keeps this stamp out of
-    // them (a property page lives INSIDE its tab control's rect).
-    const siblingHoles = stampSiblingHoles(child);
-    const clipped = !!clip || !!damage || siblingHoles.length > 0;
+    const holes = controlPaintExclusions(child);
+    const clipped = !!clip || !!damage || holes.length > 0;
     if (clipped) {
         if (clip && (clip.w <= 0 || clip.h <= 0)) return false;
         ctx.save();
@@ -405,8 +401,8 @@ export function paintSystemControl(
             ctx.rect(damage.x, damage.y, damage.w, damage.h);
             ctx.clip();
         }
-        if (siblingHoles.length > 0) {
-            const keep = subtractRects({ x: absX, y: absY, w, h }, siblingHoles);
+        if (holes.length > 0) {
+            const keep = subtractRects({ x: absX, y: absY, w, h }, holes);
             if (keep.length === 0) {
                 ctx.restore();
                 return false;
@@ -987,8 +983,6 @@ function paintStatic(
     h: number,
 ): void {
     const styleType = child.style & SS_TYPEMASK;
-    const coveredByGuestChild = styleType >= SS_BLACKRECT && styleType <= SS_WHITEFRAME
-        && isFullyCoveredByGuestChild(child.handle);
 
     // STM_SETIMAGE can supply bitmap content while the control retains a
     // non-image SS_TYPE. Render the supplied image instead of re-stamping the
@@ -999,10 +993,6 @@ function paintStatic(
         paintStaticBitmap(hdc, ctx, child, x, y, w, h);
         return;
     }
-
-    // Preserve bitmap content behind a hosted page, but suppress placeholder
-    // RECT/FRAME chrome when the child completely covers the STATIC.
-    if (coveredByGuestChild) return;
 
     if (styleType === SS_ICON) {
         paintStaticIcon(hdc, ctx, child, x, y, w, h);

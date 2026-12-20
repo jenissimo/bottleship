@@ -1293,6 +1293,7 @@ export class GDIContext {
         excludeRects?: readonly { x: number; y: number; w: number; h: number }[],
         retainForHwnd?: number,
         clipRect?: { x: number; y: number; w: number; h: number } | null,
+        paintBehindChildren = false,
     ): boolean {
         const state = this.hdcStates.get(hdc);
         const ctx = this.contexts.get(hdc);
@@ -1327,6 +1328,17 @@ export class GDIContext {
         }
         let paint = true;
         if (holes) {
+            // A child may paint before its parent and leave some pixels transparent.
+            // Backfill only those holes, without erasing an already painted page.
+            if (paintBehindChildren) {
+                const path = new Path2D();
+                for (const r of excludeRects!) path.rect(r.x, r.y, r.w, r.h);
+                this.overlayCtx.save();
+                this.overlayCtx.clip(path);
+                this.overlayCtx.globalCompositeOperation = 'destination-over';
+                this.overlayCtx.drawImage(canvas, 0, 0, width, height, absX, absY, width, height);
+                this.overlayCtx.restore();
+            }
             // Subtract the UNION of the child rects: stacking them even-odd would turn
             // the intersection of two OVERLAPPING siblings back into painted area.
             const keep = subtractRects({ x: absX, y: absY, w: width, h: height }, excludeRects!);
