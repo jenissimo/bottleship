@@ -107,7 +107,8 @@ export class OpenGLRemoteExecutor {
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed, resetTextures }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
+            redefinitions: commands.redefinitions.slice() }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);

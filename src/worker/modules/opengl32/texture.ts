@@ -189,6 +189,13 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return tex;
     }
 
+    function replaceStorage(tex: GLTextureObject, fromFramebuffer = false): void {
+        const copied = ctx.executor?.gpuCopies?.delete(tex);
+        if (ctx.commands?.count && (copied || (fromFramebuffer && tex.data) || ctx.commands.redefinitions.some(r => r.previous.id === tex.id))) {
+            ctx.commands.redefinitions.push({ at: ctx.commands.count, previous: { ...tex } });
+        }
+    }
+
     function isSupportedTextureTarget(target: number): boolean {
         return target === GL_TEXTURE_1D || target === GL_TEXTURE_2D || target === GL_TEXTURE_3D;
     }
@@ -218,7 +225,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
         const tex = ensureTexture(texId);
-        ctx.executor?.gpuCopies?.delete(tex);
+        replaceStorage(tex);
         tex.width = width;
         tex.height = texHeight;
         tex.internalFormat = internalFormat;
@@ -357,7 +364,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
         const tex = ensureTexture(texId);
 
-        ctx.executor?.gpuCopies?.delete(tex);
+        replaceStorage(tex);
         tex.width = width;
         tex.height = height;
         tex.internalFormat = internalformat;
@@ -369,8 +376,6 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
             );
             applyInternalFormatComponents(tex.data, internalformat);
-            tex.dirty = true;
-            tex.gpuVersion++;
             ctx.frameSnapshot.texUploads++;
             if (texUploadDiagCount < 8) {
                 const cX = Math.max(0, (width >> 1) - 1);
@@ -390,6 +395,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             tex.data = new Uint8Array(width * height * 4);
             applyInternalFormatComponents(tex.data, internalformat);
         }
+        tex.dirty = true;
+        tex.gpuVersion++;
         return 0;
     };
 
@@ -610,10 +617,10 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             texture.gpuVersion++;
         };
         if (replacing && (width === 0 || height === 0)) {
+            replaceStorage(texture);
             texture.width = width;
             texture.height = height;
             texture.internalFormat = internalFormat;
-            ctx.executor?.gpuCopies?.delete(texture);
             texture.data = new Uint8Array(0);
             texture.dirty = true;
             texture.gpuVersion++;
@@ -622,6 +629,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         if (width === 0 || height === 0) return 0;
         if (executor?.gpuCopies && ctx.commands) {
             if (replacing) {
+                if (texture.data || texture.width !== width || texture.height !== height) replaceStorage(texture, true);
                 texture.width = width;
                 texture.height = height;
                 texture.internalFormat = internalFormat;

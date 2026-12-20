@@ -402,7 +402,25 @@ export class OpenGLBackendExecutor {
         const I = stream.i32;
         const F = stream.f32;
 
-        for (let c = 0; c < stream.count; c++) {
+        const changes = stream.redefinitions;
+        const textures = changes.length ? new Map(input.textures) : input.textures;
+        const replacements: (GLTextureObject | undefined)[] = [];
+        for (let j = changes.length - 1; j >= 0; j--) {
+            const { previous } = changes[j];
+            replacements[j] = textures.get(previous.id);
+            textures.set(previous.id, previous);
+        }
+        let change = 0;
+        for (let c = 0; c <= stream.count; c++) {
+            while (change < changes.length && changes[change].at === c) {
+                const id = changes[change].previous.id;
+                const next = replacements[change++];
+                if (next) textures.set(id, next);
+                else textures.delete(id);
+                this.textureCache.delete(id);
+                this.bindGroupCache.clear();
+            }
+            if (c === stream.count) break;
             const i = c * CMD_I32;
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
@@ -441,8 +459,8 @@ export class OpenGLBackendExecutor {
                     const vertexOffset = this.uploadVertices(queue, prepared.data, prepared.byteLength);
                     if (vertexOffset < 0) break;
 
-                    const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
-                    const tex1 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID1]);
+                    const tex0 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID0]);
+                    const tex1 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID1]);
                     const useTex0 = !!tex0;
                     const useTex1 = !!tex1;
 
@@ -519,7 +537,7 @@ export class OpenGLBackendExecutor {
                 }
                 case GLDrawCommandType.COPY_TEX_IMAGE: {
                     endPass();
-                    this.encodeCopyTexImage(device, queue, encoder, input.textures, I, i, colorHasContent);
+                    this.encodeCopyTexImage(device, queue, encoder, textures, I, i, colorHasContent);
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:

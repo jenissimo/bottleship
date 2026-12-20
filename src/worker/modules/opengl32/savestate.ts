@@ -712,6 +712,7 @@ export async function prepareOpenGL(ctx: OpenGLContext | null): Promise<void> {
     const executor = ctx?.executor as ReturnType<typeof createOpenGLExecutor> | null | undefined;
     if (!executor || !ctx) return;
     try {
+        if (ctx.commands.redefinitions.length) ctx.presenter?.flushForReadback();
         for (const tex of ctx.textures.values()) {
             if (!executor.gpuCopies?.has(tex)) continue;
             ctx.presenter?.flushForReadback();

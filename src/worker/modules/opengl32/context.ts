@@ -153,6 +153,7 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 
 export class GLCommandStream {
+    readonly redefinitions: { at: number; previous: GLTextureObject }[] = [];
     count = 0;
     i32: Int32Array;
     f32: Float32Array;
@@ -183,10 +184,12 @@ export class GLCommandStream {
     }
 
     reset(): void {
+        this.redefinitions.length = 0;
         this.count = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
+        this.redefinitions.length = 0;
         while (this.capacity < count) this.grow();
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));

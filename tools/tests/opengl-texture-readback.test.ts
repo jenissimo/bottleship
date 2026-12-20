@@ -389,3 +389,18 @@ test('GPU encoder clips the source before offsetting the destination and preserv
     expect(Array.from(uv.slice(0, 4))).toEqual([0, 1, 1, 0]);
     expect(Array.from(uv.slice(64, 68))).toEqual([0, 0.25, 0.75, 0]);
 });
+
+test('same-size redefinition retains the copy generation until the upload boundary', () => {
+    const {ctx, call, upload} = fixture();
+    ctx.commands = new GLCommandStream();
+    ctx.executor = {gpuCopies: new WeakSet()} as never;
+    call('glBindTexture', GL_TEXTURE_2D, 11);
+    call('glCopyTexImage2D', GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 2, 2, 0);
+    const version = ctx.textures.get(11)!.gpuVersion;
+    ctx.commands.alloc(GLDrawCommandType.DRAW);
+    upload(11, 2, 2, new Array(16).fill(42));
+    expect(ctx.commands.redefinitions).toMatchObject([{at: 2, previous: {id: 11, data: null, gpuVersion: version}}]);
+    expect(ctx.textures.get(11)).toMatchObject({dirty: true, gpuVersion: version + 1});
+    ctx.commands.reset();
+    expect(ctx.commands.redefinitions).toHaveLength(0);
+});
