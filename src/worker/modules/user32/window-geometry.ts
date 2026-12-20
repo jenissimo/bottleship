@@ -294,6 +294,103 @@ export function windowRectFromClientRect(
     };
 }
 
+// Win32 WM_NCHITTEST hit-test result codes (WinUser.h).
+const HTTRANSPARENT = -1;
+const HTNOWHERE = 0;
+const HTCLIENT = 1;
+const HTCAPTION = 2;
+const HTMENU = 5;
+const HTLEFT = 10;
+const HTRIGHT = 11;
+const HTTOP = 12;
+const HTTOPLEFT = 13;
+const HTTOPRIGHT = 14;
+const HTBOTTOM = 15;
+const HTBOTTOMLEFT = 16;
+const HTBOTTOMRIGHT = 17;
+const HTBORDER = 18;
+
+/**
+ * DefWindowProc's WM_NCHITTEST (WinUser.h / MSDN WM_NCHITTEST contract).
+ *
+ * lParam packs signed 16-bit screen coordinates (GET_X_LPARAM / GET_Y_LPARAM).
+ * Uses the same windowRectFromClientRect / getWindowFrameMetrics geometry as
+ * GetWindowRect and AdjustWindowRectEx so hit zones and drawn frames agree.
+ * System-control transparent classes (Static without SS_NOTIFY, Button with
+ * BS_GROUPBOX) return HTTRANSPARENT, matching WindowManager.isHitTransparent.
+ */
+export function defWindowProcNcHitTest(win: WindowInfo | undefined, lParam: number): number {
+    if (!win) return HTNOWHERE;
+    const ptX = (lParam << 16) >> 16;
+    const ptY = lParam >> 16;
+
+    const abs = getAbsoluteWindowPosition(win);
+    const cLeft = abs.x;
+    const cTop = abs.y;
+    const cRight = abs.x + win.width;
+    const cBottom = abs.y + win.height;
+    const wRect = windowRectFromClientRect(win, abs.x, abs.y);
+
+    if (ptX < wRect.left || ptX >= wRect.right || ptY < wRect.top || ptY >= wRect.bottom) {
+        return HTNOWHERE;
+    }
+
+    const style = win.style >>> 0;
+    if (win.isSystemControl) {
+        const cls = (win.systemControlClass ?? '').trim().toLowerCase();
+        if (cls === 'static' && (style & 0x0100 /* SS_NOTIFY */) === 0) return HTTRANSPARENT;
+        if (cls === 'button' && (style & 0x000F /* BS_TYPEMASK */) === 0x0007 /* BS_GROUPBOX */) {
+            return HTTRANSPARENT;
+        }
+    }
+
+    if (ptX >= cLeft && ptX < cRight && ptY >= cTop && ptY < cBottom) {
+        return HTCLIENT;
+    }
+
+    const exStyle = (win.exStyle ?? 0) >>> 0;
+    const frame = getWindowFrameMetrics(style, exStyle, !!win.hMenu);
+    const onLeft = ptX < wRect.left + frame.padSide;
+    const onRight = ptX >= wRect.right - frame.padSide;
+    const onTop = ptY < wRect.top + frame.borderY;
+    const onBottom = ptY >= wRect.bottom - frame.padBottom;
+
+    if (onLeft || onRight || onTop || onBottom) {
+        const canSize = (style & 0x00040000 /* WS_THICKFRAME */) !== 0
+            && (style & 0x01000000 /* WS_MAXIMIZE */) === 0
+            && (style & 0x20000000 /* WS_MINIMIZE */) === 0;
+        if (!canSize) return HTBORDER;
+        const cornerX = Math.max(frame.padSide, 18);
+        const cornerY = Math.max(frame.borderY, 18);
+        if (onTop) {
+            if (ptX < wRect.left + cornerX) return HTTOPLEFT;
+            if (ptX >= wRect.right - cornerX) return HTTOPRIGHT;
+            return HTTOP;
+        }
+        if (onBottom) {
+            if (ptX < wRect.left + cornerX) return HTBOTTOMLEFT;
+            if (ptX >= wRect.right - cornerX) return HTBOTTOMRIGHT;
+            return HTBOTTOM;
+        }
+        if (onLeft) {
+            if (ptY < wRect.top + cornerY) return HTTOPLEFT;
+            if (ptY >= wRect.bottom - cornerY) return HTBOTTOMLEFT;
+            return HTLEFT;
+        }
+        if (ptY < wRect.top + cornerY) return HTTOPRIGHT;
+        if (ptY >= wRect.bottom - cornerY) return HTBOTTOMRIGHT;
+        return HTRIGHT;
+    }
+
+    if (win.hMenu && ptY >= cTop - MENU_BAR_HEIGHT && ptY < cTop) {
+        return HTMENU;
+    }
+    if ((style & 0x00C00000 /* WS_CAPTION */) === 0x00C00000) {
+        return HTCAPTION;
+    }
+    return HTBORDER;
+}
+
 function getWindowScreenOrigin(window: WindowInfo): { x: number; y: number } {
     const WS_CHILD_STYLE = 0x40000000;
 
