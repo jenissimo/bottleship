@@ -1,10 +1,11 @@
+import { OpenGLRemoteExecutor } from "../src/worker/modules/opengl32/remote-executor";
 import { OpenGLBackendExecutor } from "../src/worker/backends/webgpu/opengl/opengl-backend-executor";
 import * as C from "../src/worker/modules/opengl32/context";
 import { createTextureExports } from "../src/worker/modules/opengl32/texture";
 import { createStateExports } from "../src/worker/modules/opengl32/state";
 import { GL_RGBA, GL_TEXTURE_2D, GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_REPLACE } from "../src/worker/modules/opengl32/constants";
 
-export async function run() {
+async function check(packet: boolean) {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw new Error("WebGPU adapter required");
     const device = await adapter.requestDevice();
@@ -12,9 +13,12 @@ export async function run() {
     const canvas = new OffscreenCanvas(8, 8);
     const context = canvas.getContext("webgpu")!;
     context.configure({ device, format: "rgba8unorm" });
-    const executor = new OpenGLBackendExecutor({
+    const backend = {
         getDevice: () => device, getContext: () => context, getQueue: () => device.queue, getFormat: () => "rgba8unorm",
-    } as never);
+    } as never;
+    const executor = packet
+        ? new OpenGLRemoteExecutor(backend, Promise.resolve(null), () => true)
+        : new OpenGLBackendExecutor(backend);
     executor.setDrawableSize(8, 8);
     const commands = new C.GLCommandStream();
     const mem = new Uint8Array(8192);
@@ -54,7 +58,9 @@ export async function run() {
     for (let i = 0; i < 4; i++) mem.set([0, 255, 0, 255], 4096 + i * 4);
     call("glTexImage2D", GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, 4096);
     draw(4);
-    if (ctx.error || !executor.executeFrame({ commands, textures: ctx.textures, vertArena }, undefined, false)) {
+    const submitted = executor.executeFrame({ commands, textures: ctx.textures, vertArena }, undefined, false);
+    commands.reset();
+    if (ctx.error || !await submitted) {
         throw new Error("Failed to submit copy and draws");
     }
     const pixels = await executor.readPixels(0, 0, 8, 8);
@@ -65,7 +71,12 @@ export async function run() {
         const actual = pixels.slice(i * 4, i * 4 + 4);
         if (actual.some((v, k) => v !== expected[k])) throw new Error(`Pixel ${i}: ${actual} expected ${expected}`);
     }
-    return "64 pixels passed";
+    executor.destroy();
+    return { packet, pixels: 64 };
+}
+
+export async function run() {
+    return [await check(true), await check(false)];
 }
 
 Object.assign(globalThis, { run });
