@@ -227,6 +227,7 @@ export class BottleShipMachine implements WwtMachine {
     registerTransientCode(start: number, end: number): void {
         if (!this.wallClock || start < 0 || end <= start || end > this.guestLimit) return;
         this.forgetTransientCode(start, end);
+        if ((globalThis as { __wwtKeepStackCode?: boolean }).__wwtKeepStackCode) return;
         if (this.stackCode.size >= MAX_STACK_PUBLICATIONS) this.stackCode.delete(this.stackCode.values().next().value!);
         this.stackCode.add({ address: start, bytes: this.bytes.slice(start, end) });
     }
@@ -268,7 +269,11 @@ export class BottleShipMachine implements WwtMachine {
             this.invalidateTranslationPages(first, end);
             return true;
         }
-        const stackPage = resumePc === undefined ? -1 : this.words[(cpu + this.abi.cpu.GPR + 16) >>> 2] >>> 12;
+        let stackPage = -1;
+        if (this.stackCode.size && resumePc !== undefined) {
+            const esp = this.words[((cpu + this.abi.cpu.GPR) >>> 2) + 4];
+            if (esp >>> 12 !== resumePc >>> 12) stackPage = esp >>> 12;
+        }
         let invalidated = false;
         for (let page = first; page < end; page++) {
             const modules = this.linkedBySource.get(page);
@@ -278,8 +283,7 @@ export class BottleShipMachine implements WwtMachine {
             }
             // After a stack trampoline returns, every push would otherwise scan its page.
             // Park demand code like a normal eviction. Re-entry checks its exact bytes.
-            if (this.stackCode.size && page === stackPage && resumePc !== undefined && page !== resumePc >>> 12 &&
-                !(globalThis as { __wwtKeepStackCode?: boolean }).__wwtKeepStackCode) {
+            if (page === stackPage) {
                 invalidated = this.retireStackCode(page, modules) || invalidated;
                 if (!modules.size) continue;
             }
