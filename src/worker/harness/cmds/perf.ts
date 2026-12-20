@@ -1459,6 +1459,12 @@ export function registerPerfCommands(svc: HarnessService): void {
      *
      * Flow: frameReport({reset:true, budgetMs:33.34}) -> play/tickFrames -> frameReport().
      */
+    // Request a cursor before the window, then pass it back to read only new records.
+    svc.register("wwtCallSamples", args => {
+        const snapshot = cpu()?.getCallSamples?.(args[0]);
+        return snapshot ? { ...snapshot, samples: Array.from(snapshot.samples) } : null;
+    });
+
     svc.register("wwtJitStats", () => cpu()?.getTranslationStats?.() ?? null);
 
     svc.register("frameReport", (args) => {
