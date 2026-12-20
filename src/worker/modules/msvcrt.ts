@@ -4250,8 +4250,23 @@ function registerFastPathMbsFunctions(dispatcher: HleDispatcher): void {
 
     const mbslen: FastPathImplementation = (esp, view, mem8) => {
         if (esp + 8 > mem8.length || !sbcs()) return null;
-        const n = count(mem8, arg(view, esp, 0), 0xffffffff);
-        return n < 0 ? null : n;
+        const ptr = arg(view, esp, 0);
+        if (!ptr) return null;
+        const end = mem8.length;
+        let p = ptr;
+        // Align so no word load can cross a guest page after the terminator.
+        while (p < end && (p & 3)) {
+            if (view.getUint8(p) === 0) return p - ptr;
+            p++;
+        }
+        for (; p <= end - 4; p += 4) {
+            const word = view.getInt32(p, true);
+            const mask = (word - 0x01010101) & ~word & 0x80808080;
+            // A borrow can mark bytes after the first NUL. Only the lowest set bit matters.
+            if (mask) return p - ptr + ((31 - Math.clz32(mask & -mask)) >>> 3);
+        }
+        while (p < end && view.getUint8(p)) p++;
+        return p >= end ? null : p - ptr;
     };
     const mbsnbcnt: FastPathImplementation = (esp, view, mem8) => {
         if (esp + 12 > mem8.length || !sbcs()) return null;
@@ -4283,6 +4298,20 @@ function registerFastPathMbsFunctions(dispatcher: HleDispatcher): void {
             if (ac === 0) return 0;
         }
     };
+    const mbsnbcmp: FastPathImplementation = (esp, view, mem8) => {
+        if (esp + 16 > mem8.length || !sbcs()) return null;
+        const n = arg(view, esp, 2);
+        if (!n) return 0;
+        const a = arg(view, esp, 0), b = arg(view, esp, 1);
+        if (!a || !b) return null;
+        const end = Math.min(n, mem8.length - a, mem8.length - b);
+        for (let i = 0; i < end; i++) {
+            const ac = view.getUint8(a + i), bc = view.getUint8(b + i);
+            if (ac !== bc) return ac - bc;
+            if (!ac) return 0;
+        }
+        return end === n ? 0 : null;
+    };
 
     for (const dll of ['msvcrt', 'crtdll', 'msvcr90']) {
         // Pure reads of guest memory: no scheduler boundary needed on every call.
@@ -4292,6 +4321,7 @@ function registerFastPathMbsFunctions(dispatcher: HleDispatcher): void {
         dispatcher.registerFastPath(dll, '_mbsninc', mbsninc, { trivial: true });
         dispatcher.registerFastPath(dll, '_mbsinc', mbsinc, { trivial: true });
         dispatcher.registerFastPath(dll, '_mbscmp', mbscmp, { trivial: true });
+        dispatcher.registerFastPath(dll, '_mbsnbcmp', mbsnbcmp, { trivial: true });
     }
 }
 

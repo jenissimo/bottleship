@@ -1,10 +1,19 @@
 /**
  * Browser-console capture for the harness CLI: errors/warnings/uncaught exceptions of
- * the page AND the emulator worker over a window, template-deduplicated. The worker
+ * the page AND the emulator worker over a window, template-deduplicated or streamed. The worker
  * log stream does not carry these — a host-side `console.error` is visible nowhere else.
  */
 import type { CdpSession } from "./cdp-core";
 import { attachEmulatorWorker } from "./cdp-worker-session";
+
+export interface ConsoleEvent {
+    /** CDP Runtime.Timestamp, milliseconds since the Unix epoch, including buffered events. */
+    timestamp: number;
+    realm: "page" | "worker";
+    level: string;
+    text: string;
+    where: string;
+}
 
 export interface ConsoleTemplate {
     realm: "page" | "worker";
@@ -24,14 +33,18 @@ const argText = (a: any): string =>
 export async function watchConsole(
     session: CdpSession,
     seconds: number,
-    opts: { levels?: ReadonlySet<string> } = {},
+    opts: { levels?: ReadonlySet<string>; onRaw?: (event: ConsoleEvent) => void } = {},
 ): Promise<{ total: number; templates: ConsoleTemplate[] }> {
     const levels = opts.levels ?? new Set(["error", "warning", "assert"]);
     const workerSid = await attachEmulatorWorker(session).catch(() => null);
     const seen = new Map<string, ConsoleTemplate>();
     let total = 0;
-    const note = (realm: "page" | "worker", level: string, text: string, where: string): void => {
+    const note = (timestamp: number, realm: "page" | "worker", level: string, text: string, where: string): void => {
         total++;
+        if (opts.onRaw) {
+            opts.onRaw({ timestamp, realm, level, text, where });
+            return;
+        }
         const template = templateOf(text);
         const key = `${realm}|${level}|${template}`;
         const hit = seen.get(key);
@@ -45,11 +58,11 @@ export async function watchConsole(
     };
     const onConsole = (p: any, sid?: string): void => {
         if (!levels.has(p.type)) return;
-        note(realmOf(sid), p.type, (p.args ?? []).map(argText).join(" "), frameOf(p.stackTrace));
+        note(p.timestamp, realmOf(sid), p.type, (p.args ?? []).map(argText).join(" "), frameOf(p.stackTrace));
     };
     const onException = (p: any, sid?: string): void => {
         const d = p.exceptionDetails ?? {};
-        note(realmOf(sid), "exception", d.exception?.description ?? d.text ?? "exception", frameOf(d.stackTrace));
+        note(p.timestamp, realmOf(sid), "exception", d.exception?.description ?? d.text ?? "exception", frameOf(d.stackTrace));
     };
     session.on("Runtime.consoleAPICalled", onConsole);
     session.on("Runtime.exceptionThrown", onException);

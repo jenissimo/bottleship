@@ -104,7 +104,7 @@ export class BottleShipMachine implements WwtMachine {
     private readonly resumeCuts = new Set<number>();
     private readonly recycledCpus: number[] = [];
     readonly translationStats = { compiled: 0, relinked: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0,
-        smcPageChecks: 0, smcStackEvictions: 0 };
+        smcPageChecks: 0, smcStackEvictions: 0, runtimePeDemand: 0 };
     private readonly peCompiler = new PeAotCompiler();
     private peAotWrites: Promise<unknown>[] = [];
 
@@ -215,10 +215,10 @@ export class BottleShipMachine implements WwtMachine {
         return images;
     }
 
-    private activatePreciseFast(): boolean {
+    private activatePreciseFast(reason: string, address: number): boolean {
         if (this.preciseFast || !this.wallClock || this.abi.fault.SMC_RESUME === undefined) return false;
         this.preciseFast = true;
-        console.info("[WWT SMC] Enabled precise code-write tracking");
+        console.info(`[WWT SMC] Enabled precise code-write tracking (${reason} at 0x${address.toString(16)})`);
         // A newly published trampoline can itself trigger the mode switch. Its bytes are unchanged.
         this.dropTranslationPages(0, Math.ceil(this.guestLimit / PAGE));
         return true;
@@ -694,7 +694,7 @@ export class BottleShipMachine implements WwtMachine {
         const module = new WebAssembly.Module(wasm);
         const preciseCapable = this.wallClock && this.abi.fault.SMC_RESUME !== undefined;
         const ranges = preciseCapable ? this.demandCodeRanges(module, address.toString(16)) : undefined;
-        if (ranges && !this.preciseFast && this.hasWritableSource(ranges) && this.activatePreciseFast()) {
+        if (ranges && !this.preciseFast && this.hasWritableSource(ranges) && this.activatePreciseFast("translation", address)) {
             // The miss may be inside older translated callers. Unwind first so no
             // unchecked continuation can execute after the new code becomes reachable.
             this.restartAfterSmc = address;
@@ -746,7 +746,7 @@ export class BottleShipMachine implements WwtMachine {
 
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true,
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile: boolean | "background" = true,
         skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void> {
         const guestMmio = this.guestMmio;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
@@ -781,6 +781,17 @@ export class BottleShipMachine implements WwtMachine {
             await writePeAot(key, wasm, profile);
             await bundle?.record(key);
         };
+        // A profiled runtime DLL can warm the cache for a future load. Never link
+        // after returning to the guest, which may have already unmapped the DLL.
+        if (allowCompile === "background" && !layerModule && plan === "rebuild") {
+            this.translationStats.runtimePeDemand++;
+            if (background && profile.length && !skipSignal?.aborted) {
+                const refresh = this.peCompiler.refresh(request, key, store);
+                if (refresh) this.peAotWrites.push(refresh);
+            }
+            onStatus?.({ phase: "fallback", reason: "skipped" });
+            return;
+        }
         let bytes: Uint8Array<ArrayBuffer>;
         if (layerModule) {
             bytes = baked!.bytes;
@@ -828,7 +839,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         const installing = performance.now();
         // Flush unchecked callers only after the candidate passed all asynchronous checks.
-        if (preciseSmc && !this.preciseFast) this.activatePreciseFast();
+        if (preciseSmc && !this.preciseFast) this.activatePreciseFast("PE", fullImage!.base);
         const module = this.installCompiledModule(compiled, name, executable, fullImage);
         const report = { name, policy, seeds: profile.length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,
@@ -982,7 +993,7 @@ export class BottleShipMachine implements WwtMachine {
         for (let page = first; page < end; page++) {
             if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);
-            if (writable && this.activatePreciseFast()) return true;
+            if (writable && this.activatePreciseFast("permission", page * PAGE)) return true;
             if (writable && (this.preciseFast || this.linkedBySource.has(page))) {
                 invalidated = this.invalidateTranslationPages(page, page + 1) || invalidated;
             }

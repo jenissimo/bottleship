@@ -197,6 +197,25 @@ async function restoreInto(fresh: Session, state: ModuleImagesState, blobs: Read
     restoreModuleImages(state, files, fresh.registry, fresh.loader);
 }
 
+test("PE registration distinguishes boot imports from a runtime DLL and its dependencies", async () => {
+    const s = session({ ...FILES(), "C:\\APP\\plugin.dll": image({ importDll: "other.dll" }) });
+    const registrations: [string, boolean][] = [];
+    const cpu = {
+        registerCodeRange() {},
+        registerPeImage(name: string, _base: number, _size: number, _file: Uint8Array, runtime: boolean) {
+            registrations.push([name, runtime]);
+        },
+    };
+    system.process = { ...(s.process as object), v86: { cpu } } as never;
+    const exe = image({ importDll: "boot.dll" });
+    new DataView(exe.buffer).setUint32(0x58 + 28, 0x60000, true);
+    await s.loader.loadExecutable(exe);
+    await s.loader.loadDll("plugin.dll");
+    expect(registrations).toEqual([
+        ["boot.dll", false], [system.executableName, false], ["other.dll", true], ["plugin.dll", true],
+    ]);
+});
+
 describe("a DLL loaded at run time is part of the savestate", () => {
     test("the fresh session registers it at the same base without mapping it or running DllMain", async () => {
         const a = await booted(FILES());
