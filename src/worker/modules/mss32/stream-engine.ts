@@ -33,7 +33,7 @@ import { System } from "../../core/system";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import { MSSContext } from "./context";
 import { MSSStream, MSSStreamSource } from "./types";
-import { getMemory, isMp3, isOgg, makeView, refreshStreamLenDone } from "./helpers";
+import { getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshStreamLenDone, syncStreamRate } from "./helpers";
 import { ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import {
     AIL_FILE_SEEK_BEGIN, AIL_FILE_SEEK_END,
@@ -245,7 +245,7 @@ function adoptSource(
     // never managed that for ADPCM: it reported 4-bit samples and a compressed length
     // while advancing position at the decoded rate.
     stream.fileFormat = "wav";
-    stream.sampleRate = info.sampleRate;
+    syncStreamRate(ctx, stream, info.sampleRate);
     stream.channels = info.channels;
     stream.bitsPerSample = 16;
     stream.formatTag = 1;
@@ -513,7 +513,7 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
         Logger.warn(LogCategory.SYSTEM, `MSS32: stream "${path}": header read failed: ${e}`);
         return false;
     }
-    if (!head || head.length === 0) return false;
+    if (ctx.streams.get(stream.handle) !== stream || !head || head.length === 0) return false;
 
     // Not ours to decode (MP3/OGG, or a WAV variant convertToFloat refuses) → the
     // whole-file path re-opens it and hands the encoded image to the host.
@@ -626,8 +626,14 @@ export function sniffVfsStream(ctx: MSSContext, stream: MSSStream, path: string)
             { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
         if (adopted) return "incremental";
     }
-    if (info || isMp3(head) || isOgg(head)) return "other-audio";
-    return "not-audio";
+    if (!info && !isMp3(head) && !isOgg(head)) return "not-audio";
+    // A partial MP3 image can tell us the rate but its duration is not the file's duration.
+    const format = info ?? inspectEncodedAudio(head);
+    if (!format.sampleRate || !format.channels) return "unknown";
+    syncStreamRate(ctx, stream, format.sampleRate);
+    stream.channels = format.channels;
+    stream.blockAlign = format.channels * 2;
+    return "other-audio";
 }
 
 /**

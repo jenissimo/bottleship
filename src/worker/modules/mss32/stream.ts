@@ -9,7 +9,7 @@ import { System } from "../../core/system";
 import {
     getBytesPerSecond, getPlaybackLengthBytes,
     setStreamStatus, writeStreamPosition, writeStreamVolume, writeStreamPan,
-    writeStreamPlaybackRate, refreshStreamLenDone, isEncodedFormat,
+    syncStreamRate, isEncodedFormat,
 } from "./helpers";
 import {
     playStream, updateStreamPlayback, stopRingBuffer, resumeRingBuffer,
@@ -177,11 +177,16 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                 discardStream(ctx, stream, sniff === "not-found" ? "no such file" : "not a playable stream format");
                 return 0;
             }
-            if (sniff !== "incremental") {
-                loadStreamFile(ctx, stream, sniff === "unknown").catch(err => {
-                    Logger.error(LogCategory.SYSTEM, `MSS32: Failed to load stream file "${filenameStr}": ${err}`);
+            if (sniff === "unknown") {
+                // Without a readable header even the first rate query would see the allocator default.
+                return loadStreamFile(ctx, stream).then<number>(() => {
+                    if (ctx.streams.get(handle) !== stream) return 0;
+                    if (stream.fileFormat) return handle;
+                    discardStream(ctx, stream, "could not determine the stream format");
+                    return 0;
                 });
             }
+            if (sniff === "other-audio") void loadStreamFile(ctx, stream, false);
         }
 
         Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_open_stream@12 -> 0x${handle.toString(16)} (streamId=${streamId})`);
@@ -513,11 +518,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         const stream = ctx.streams.get(streamHandle);
         if (!stream) return 0;
 
-        const targetRate = rate >>> 0;
-        const baseRate = stream.sampleRate || 22050;
-        stream.playbackRate = targetRate / baseRate;
-        stream.playbackRateHz = targetRate;
-        writeStreamPlaybackRate(ctx, stream, targetRate);
+        stream.playbackRateHz = rate >>> 0;
+        syncStreamRate(ctx, stream, stream.sampleRate);
         if (stream.isPlaying) updateStreamPlayback(ctx, stream);
         return 0;
     };
@@ -748,9 +750,13 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
         // when the synchronous sniff could not read the header; a format we do not feed
         // a slab at a time falls through to the whole-file read below, which is what
         // the host media element needs anyway.
-        if (tryIncremental && await openVfsStreamSource(ctx, stream, stream.filename)) {
-            if (stream.pendingStart) startIncrementalStream(ctx, stream);
-            return;
+        if (tryIncremental) {
+            const opened = await openVfsStreamSource(ctx, stream, stream.filename);
+            if (ctx.streams.get(stream.handle) !== stream) return;
+            if (opened) {
+                if (stream.pendingStart) startIncrementalStream(ctx, stream);
+                return;
+            }
         }
 
         let handle = system.fileSystem.openSync(stream.filename, 0x80000000, 3);
@@ -797,6 +803,8 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
             return;
         }
 
+        // A resident header allows close (and handle reuse) while the body is still arriving.
+        if (ctx.streams.get(stream.handle) !== stream) return;
         stream.fileData = fileData;
         decodeStreamFile(ctx, stream);
     } catch (err) {
