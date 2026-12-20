@@ -111,6 +111,62 @@ test("profile continuations preserve carry, stack and independent entry points",
     }
 });
 
+test("ranked PE calls preserve guest state and the return-address fallback", async () => {
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const module = await WebAssembly.compile(bytes);
+    const compiler = WwtCompiler.fromAbi11Module(module, "test");
+    const limit = 8 << 20, start = 0x401000, helper = start + 0x20;
+    const stack = 0x18000, counter = 0x19000;
+    const file = peWithCalls(60);
+    const code = file.subarray(0x200);
+    code.fill(0xcc);
+    // Three sites share a body with enough observable stores to exceed the small-function budget.
+    code[0] = 0xf9;
+    for (const at of [1, 6, 11]) code.set([0xe8, 0x20 - at - 5, 0, 0, 0], at);
+    code.set([0x83, 0xd0, 0, 0xc3], 16); // adc eax, 0; ret
+    for (let i = 0; i < 80; i++) code.set([0xff, 0x02], 0x20 + 2 * i); // inc dword [edx]
+    // If ECX is set, replace the return PC with the address of the final ADC.
+    code.set([0xe3, 7, 0xc7, 4, 0x24, 0x10, 0x10, 0x40, 0, 0xc3], 0x20 + 160);
+    const hints = new Uint8Array(new Uint32Array([start, helper]).buffer);
+    const base = compiler.translatePe(file, [], limit, false, false);
+    const optimized = compiler.translatePe(file, [], limit, false, false, false, hints);
+    expect(optimized.length).not.toBe(base.length);
+    const stale = new Uint8Array(new Uint32Array([start + 1, helper]).buffer);
+    expect(compiler.translatePe(file, [], limit, false, false, false, stale)).toEqual(base);
+    expect(compiler.translatePe(file, [], limit, false, false)).toEqual(base);
+    const progress: number[] = [];
+    const reporting = WwtCompiler.fromAbi11Module(module, "test", phase => progress.push(phase));
+    expect(reporting.translatePe(file, [], limit, false, false, false, hints)).toEqual(optimized);
+    expect(progress.at(-1)).toBe(3);
+    for (const wasm of [base, optimized]) {
+        const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
+        await machine.init();
+        try {
+            machine.loadModuleSync(wasm, "callers");
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            for (const redirect of [0, 1]) {
+                const cpu = machine.newCpu();
+                const view = new DataView(machine.memory.buffer);
+                new Uint8Array(view.buffer).set(code, start);
+                view.setUint32(cpu + GPR, 42, true);
+                view.setUint32(cpu + GPR + 4, redirect, true);
+                view.setUint32(cpu + GPR + 8, counter, true);
+                view.setUint32(cpu + GPR + 16, stack, true);
+                view.setUint32(counter, 0, true);
+                view.setUint32(stack, machine.stopAddress, true);
+                view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+                expect(machine.run(cpu, start)).toBe(machine.stopAddress);
+                expect(view.getUint32(counter, true)).toBe(redirect ? 80 : 240);
+                expect(view.getUint32(cpu + GPR, true)).toBe(43);
+                expect(view.getUint32(cpu + GPR + 16, true)).toBe(stack + 4);
+                machine.freeCpu(cpu);
+            }
+        } finally {
+            machine.dispose();
+        }
+    }
+});
+
 function lateGrowCompilerModule(): Uint8Array<ArrayBuffer> {
     const str = (s: string) => {
         const b = Array.from(new TextEncoder().encode(s));

@@ -70,7 +70,10 @@ export interface PeAotCacheEntry {
     seeds: number[];
 }
 
-export async function peAotCacheKey(image: Uint8Array<ArrayBuffer>, modeKey: string): Promise<string> {
+export async function peAotCacheKey(image: Uint8Array<ArrayBuffer>, modeKey: string,
+    inlineProfile?: Uint8Array<ArrayBuffer>): Promise<string> {
+    // Unlike discovery seeds, the order of inline candidates changes the emitted code.
+    if (inlineProfile?.length) modeKey += "/inline-v1/" + await sha256Hex(inlineProfile);
     const digest = await sha256Hex(image);
     return await sha256Hex(new TextEncoder().encode(modeKey + "/" + digest)) + ".wasm";
 }

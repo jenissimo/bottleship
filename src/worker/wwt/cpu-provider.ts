@@ -5,7 +5,7 @@ import { WwtCompiler } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "bb8a7176a00d48d08811d7bd25a980019a68708ebf0d41720ee14cda8dc004fa";
+export const WWT_ABI11_SHA256 = "d817c9749dd18648811877318e30e6fa0805118b3f2acf605c14248331529c1b";
 
 export interface WwtAbi {
     version: number;
@@ -68,7 +68,7 @@ export interface WwtMachine {
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean,
-        skipSignal?: AbortSignal): Promise<void>;
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

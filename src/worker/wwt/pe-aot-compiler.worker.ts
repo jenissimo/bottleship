@@ -32,7 +32,7 @@ scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
             if (changed || performance.now() - lastUpdate >= 125) publish();
         });
         scope.postMessage({ type: "compiling", startedAt });
-        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, preciseSmc);
+        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, preciseSmc, event.data.inlineProfile);
         publish();
         scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
     } catch (error) {

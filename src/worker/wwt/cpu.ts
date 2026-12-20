@@ -8,7 +8,7 @@ import { packMappedPe } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
+import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
 import { installWwtHypercall, type WwtHypercall } from "./hypercall";
@@ -168,7 +168,7 @@ export class WwtCpu {
     private managedPageDirectory = 0;
     private profileRecorder?: PeProfileRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
-    private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
+    private readonly peImages: Array<{ name: string; base: number; end: number; digest?: string }> = [];
     private readonly untranslatable = new Set<number>();
     private readonly pageLimit: number;
     private cpu: number;
@@ -496,6 +496,7 @@ export class WwtCpu {
             ? Array.from({ length: EVENT_COUNT }, (_, i) => this.cpuWord(this.cpu, EVENT_COUNTERS + 4 * i) >>> 0)
             : undefined;
         return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
+            peImages: this.peImages.filter(image => image.digest).map(image => ({ ...image })),
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
@@ -561,7 +562,8 @@ export class WwtCpu {
     do_many_cycles(): void { this.main_loop(); }
 
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
-        this.peImages.push({ name, base, end: base + size });
+        const image = { name, base, end: base + size, digest: undefined as string | undefined };
+        this.peImages.push(image);
         const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -577,6 +579,7 @@ export class WwtCpu {
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
             const digest = await sha256Hex(file);
+            image.digest = digest;
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size);
             // Keep the canonical RVA order and leave obsolete, non-executable entries
@@ -601,11 +604,12 @@ export class WwtCpu {
             const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
             const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
+            const inlineProfile = fast ? peInlineProfile(digest, base, size, executable) : undefined;
             await this.machine.loadPeAot(packed, name, executable, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal);
+            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal, inlineProfile);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });
