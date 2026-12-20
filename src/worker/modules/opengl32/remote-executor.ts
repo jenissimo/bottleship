@@ -23,6 +23,7 @@ export function createOpenGLExecutor(ctx: OpenGLContext, backend: WebGPUBackend)
 }
 
 export class OpenGLRemoteExecutor {
+    readonly gpuCopies = new WeakSet<GLTextureObject>();
     private readonly slot = nextSlot++;
     private readonly screen: PacketScreen;
     private readonly textures = new Map<number, GLTextureObject>();
@@ -96,16 +97,18 @@ export class OpenGLRemoteExecutor {
                 old.width === tex.width && old.height === tex.height && old.internalFormat === tex.internalFormat &&
                 old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
                 old.minFilter === tex.minFilter && old.magFilter === tex.magFilter) continue;
-            this.textures.set(id, { ...tex });
+            this.textures.set(id, { ...tex, dirty: false });
             const data = tex.data?.slice() ?? null;
             if (data) transfer.push(data.buffer);
             changed.push({ ...tex, data });
+            tex.dirty = false;
         }
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
-            count: commands.count, i32, f32, vertices, changed, removed, resetTextures }, transfer).then(raw => {
+            count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
+            redefinitions: commands.redefinitions.slice() }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);
@@ -119,6 +122,10 @@ export class OpenGLRemoteExecutor {
             this.resetTextures = true;
             throw error;
         });
+    }
+
+    readTexture(id: number): Promise<Uint8Array | null> {
+        return this.enqueue({ type: "texture-read", id }) as Promise<Uint8Array | null>;
     }
 
     readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
