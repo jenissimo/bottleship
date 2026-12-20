@@ -1,4 +1,5 @@
 import type { WwtAbi } from "./cpu-provider";
+import { MAX_INLINE_EDGES } from "./pe-profile";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
 const ABI11_FLAG_NO_SMC_CHECKS = 1 << 1;
@@ -46,6 +47,8 @@ interface TranslatorExports {
     wwt_pe_aot_policy_version?(): number;
     wwt_translate_pe: TranslatePe;
     wwt_translate_pe_with_progress?: TranslatePe;
+    wwt_translate_pe_with_inline_profile?(file: number, length: number, profile: number, profileCount: number,
+        optLevel: number, flags: number, edges: number, edgeCount: number, progress: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
 }
@@ -133,7 +136,12 @@ export class WwtCompiler {
         }
     }
 
-    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true, preciseSmc = false): Uint8Array<ArrayBuffer> {
+    get supportsInlineProfile(): boolean {
+        return this.abi.version === 11 && typeof this.wasm.wwt_translate_pe_with_inline_profile === "function";
+    }
+
+    translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
+        preciseSmc = false, inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const policy = ex.wwt_pe_aot_policy_version?.() ?? 0;
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
@@ -141,16 +149,23 @@ export class WwtCompiler {
         }
         if (this.peProgress) this.reserveHeap(Math.max(HEAP_STEP, file.length * 4));
         const input = ex.wwt_alloc(file.length) >>> 0;
-        const profileBytes = Math.max(profile.length, 1) * 8;
+        const withEdges = this.supportsInlineProfile && inlineProfile?.length && inlineProfile.length % 8 === 0 &&
+            inlineProfile.length <= MAX_INLINE_EDGES * 8 ? ex.wwt_translate_pe_with_inline_profile : undefined;
+        const seedBytes = Math.max(profile.length, 1) * 8;
+        const edgeBytes = withEdges ? inlineProfile!.length : 0;
+        const profileBytes = seedBytes + edgeBytes;
         const seeds = ex.wwt_alloc(profileBytes) >>> 0;
         try {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
-            const view = new DataView(ex.memory.buffer, seeds, profileBytes);
+            const view = new DataView(ex.memory.buffer, seeds, seedBytes);
+            if (withEdges) new Uint8Array(ex.memory.buffer, seeds + seedBytes, edgeBytes).set(inlineProfile!);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
             const flags = this.flags(guestLimit, guestMmio, preciseSmc) |
                 (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
-            const wasm = this.invokeTranslation(() => translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
+            const wasm = this.invokeTranslation(() => withEdges
+                ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))
+                : translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
             if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
             return wasm;
         } finally {

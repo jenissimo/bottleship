@@ -8,6 +8,28 @@ This branch connects the WebWindows ABI 11 i386-to-Wasm compiler to BottleShip's
 2. To compare against v86, initialize the optional v86 submodule and use a separate dev origin with `VITE_CPU_BACKEND=v86`. The [harness documentation](harness.md) has the comparison commands.
 3. Use the same browser version, window visibility, scene, camera, resolution and settings. Run one backend at a time. Record the backend shown by the harness. Measure time to gameplay and frame times separately. Report cold and warm AOT runs separately because the compiler and trained entries affect the cache key.
 
+## Testing profile-guided inlining
+
+Capture a V8 CPU profile of the emulator worker during gameplay. Save the
+result of `wwtJitStats()` from that same load as `stats.json`. The `peImages`
+field ties the sampled addresses to the loaded images and file digests.
+
+```sh
+bun tools/wwt-inline-profile.ts worker.cpuprofile stats.json > inline.json
+```
+
+Pass the parsed JSON as the worker flag `__wwtPeInlineProfile` before the next
+load. To study part of a capture, pass e.g. `--from 0.5 --to 1` to the tool.
+It ranks caller and callee RVAs in the same image by sampled callee self time.
+Pairs below 0.04% of the selected interval are omitted. The compiler accepts
+only verified direct calls. The profile is optional and independent of
+`__wwtPeProfile`, which supplies entry points.
+
+Warm each configuration separately. The ordered hints affect the compilation
+cache key for their image. Reset the worker flags before each fresh load and
+time with V8 profiling off. Compare against a run without the inline profile
+and check the guest workload and Present counters in both arms.
+
 ## Measurements from development
 
 | Workload | Observation |

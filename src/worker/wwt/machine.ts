@@ -679,7 +679,7 @@ export class BottleShipMachine implements WwtMachine {
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true,
-        skipSignal?: AbortSignal): Promise<void> {
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void> {
         const guestMmio = this.guestMmio;
         const preciseSmc = this.preciseFast;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
@@ -691,7 +691,9 @@ export class BottleShipMachine implements WwtMachine {
         const started = performance.now();
         let translateMs = 0;
         let translated = false;
-        const key = await peAotCacheKey(file, modeKey);
+        // Snapshot the exact bytes used for both the cache lookup and any deferred refresh.
+        const edges = inlineProfile?.length && this.compiler.supportsInlineProfile ? inlineProfile.slice() : undefined;
+        const key = await peAotCacheKey(file, modeKey, edges);
         const cached = allowCompile ? await readPeAot(key) : null;
         const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
@@ -705,7 +707,7 @@ export class BottleShipMachine implements WwtMachine {
             return;
         }
         notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
-        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, preciseSmc };
+        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, preciseSmc, inlineProfile: edges };
         const store = async (wasm: Uint8Array<ArrayBuffer>) => {
             await writePeAot(key, wasm, profile);
             await bundle?.record(key);
@@ -736,7 +738,7 @@ export class BottleShipMachine implements WwtMachine {
                 });
             } else {
                 onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
-                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, preciseSmc);
+                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, preciseSmc, edges);
             }
             translateMs = performance.now() - start;
             translated = true;

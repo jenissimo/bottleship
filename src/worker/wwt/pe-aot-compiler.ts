@@ -5,6 +5,7 @@ export interface PeAotCompileRequest {
     cacheId: string;
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
+    inlineProfile?: Uint8Array<ArrayBuffer>;
     guestLimit: number;
     preciseSmc?: boolean;
 }
