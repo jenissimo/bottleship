@@ -10,6 +10,7 @@ import type { NamedObjectSpec } from '../modules/kernel32/named-objects';
 import type { GuestImagePatch } from './system';
 import type { HostJitMode } from '../../utils/host-jit-policy';
 import type { ProcessStartupInfo } from './process-startup-info';
+import { ChildWorkerPreload } from './child-worker-preload';
 
 export interface ChildProcessPreparation { imagePatches?: GuestImagePatch[]; }
 
@@ -128,6 +129,8 @@ export interface ChildProcessRecord extends ChildProcessRequest {
     exitCode?: number;
     error?: string;
     backend?: 'worker' | 'host';
+    /** This child got a fresh worker whose module load had started before the request. */
+    workerPreloaded?: boolean;
     needsSession?: string;
     fileMutations?: number;
     mutationPaths?: string[];
@@ -191,6 +194,8 @@ export class ChildNeedsSession extends Error {
 
 export const childProcessHistory: ChildProcessRecord[] = [];
 const active = new Set<ChildProcessTask>();
+// @transient(unbooted worker, discarded at the process reset boundary)
+const childWorkers = new ChildWorkerPreload();
 let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
@@ -242,6 +247,7 @@ export function pendingChildHandoff(): ChildProcessRecord | null {
 
 /** Stops execution immediately; await the result before replacing/resetting the shared VFS. */
 export function stopChildProcesses(keepSession = false): Promise<void> {
+    childWorkers.reset();
     const tasks = [...active].filter(task => !keepSession || !task.record.session);
     for (const task of tasks) task.cancel();
     unfinished.clear();
@@ -339,7 +345,7 @@ export function startChildExecution(
 }
 
 export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessRequest,
-    createWorker: () => Worker = () => new Worker(self.location.href, { type: 'module', name: 'guest-child' }),
+    createWorker?: () => Worker,
     onSessionRequest?: (record: ChildProcessRecord) => boolean,
 ): ChildProcessTask {
     const inherited = bootContext?.();
@@ -399,7 +405,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             if (paths.length < 16 && !paths.includes(path)) paths.push(path);
         });
         const identity = childProcessIdentity(request.processId);
-        const child = createWorker();
+        const child = createWorker ? createWorker() : childWorkers.acquire(vfs, context.record,
+            active.size === 1 && !request.startSuspended && !context.record.session);
         const ipc = createChildProcessIpc(identity.pid);
         let network;
         try { network = createChildNetworkNamespace(identity.pid); }
