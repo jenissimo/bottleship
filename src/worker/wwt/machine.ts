@@ -199,6 +199,18 @@ export class BottleShipMachine implements WwtMachine {
         return this.words[this.l1At(address >>> 12) / 4 + (address & (PAGE - 1))];
     }
 
+    /** A cache hit does not imply that the linked module survived code invalidation. */
+    linkedPeAot() {
+        const images = [];
+        for (const [page, modules] of this.linkedBySource) {
+            for (const m of modules) {
+                if (m.root !== undefined || m.sourcePages[0] !== page) continue;
+                images.push({ firstEntry: m.entries[0], entries: m.entries.length, sourcePages: m.sourcePages.length });
+            }
+        }
+        return images;
+    }
+
     private activatePreciseFast(): boolean {
         if (this.preciseFast || !this.wallClock || this.abi.fault.SMC_RESUME === undefined) return false;
         this.preciseFast = true;
@@ -681,11 +693,12 @@ export class BottleShipMachine implements WwtMachine {
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile = true,
         skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void> {
         const guestMmio = this.guestMmio;
-        const preciseSmc = this.preciseFast;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
             return;
         }
+        // The first call into mutable code must not discard its freshly linked caller.
+        const preciseSmc = this.preciseFast || !!(fullImage?.writableTail && this.wallClock && this.abi.fault.SMC_RESUME !== undefined);
         const policy = this.wallClock ? "upstream-linked-v1" : fullImage ? "linked-smc-v2" : "page-local-v2";
         const modeKey = `${this.compiler.cacheId}/${this.guestLimit}/${this.compiler.flags(this.guestLimit, guestMmio, preciseSmc)}/${policy}-opt1`;
         const started = performance.now();
@@ -749,7 +762,7 @@ export class BottleShipMachine implements WwtMachine {
         onStatus?.({ phase: "finalizing", source });
         const compiling = performance.now();
         const compiled = layerModule ?? await WebAssembly.compile(bytes);
-        if (this.guestMmio !== guestMmio || this.preciseFast !== preciseSmc || !verifyCurrent()) {
+        if (this.guestMmio !== guestMmio || (this.preciseFast && !preciseSmc) || !verifyCurrent()) {
             onStatus?.({ phase: "fallback", reason: "image-changed" });
             return;
         }
@@ -758,6 +771,8 @@ export class BottleShipMachine implements WwtMachine {
             return;
         }
         const installing = performance.now();
+        // Flush unchecked callers only after the candidate passed all asynchronous checks.
+        if (preciseSmc && !this.preciseFast) this.activatePreciseFast();
         const module = this.installCompiledModule(compiled, name, executable, fullImage);
         const report = { name, policy, seeds: profile.length, source, translateMs,
             lookupAndStoreMs: compiling - started - translateMs, compileModuleMs: installing - compiling,

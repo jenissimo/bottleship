@@ -24,6 +24,7 @@ export interface WwtPeImageBounds {
     base: number;
     end: number;
     executableRanges?: readonly { start: number; end: number }[];
+    writableTail?: boolean;
 }
 
 export interface WwtModule {
@@ -36,6 +37,7 @@ export interface WwtMachine {
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
     readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number }[];
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;

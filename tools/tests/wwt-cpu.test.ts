@@ -376,6 +376,99 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
     }
 });
 
+const tailCases = ["isolated", "overlap", "straddling", "adjacent data", "writable entry", "directory", "permission change"];
+test.each(tailCases)("Fast PE AOT with a writable executable tail (%s)", async mode => {
+    const base = 0x90000, entry = base + 0x1000, size = 0x5000;
+    const tailRva = mode === "overlap" ? 0x2000 : mode === "straddling" ? 0x3000 : 0x4000;
+    const target = base + tailRva;
+    const file = new Uint8Array(0x2400);
+    file.set(minimalPe(mode === "writable entry" ? tailRva : 0x1000));
+    const pe = new DataView(file.buffer);
+    let section = 0x138 + 40;
+    if (mode === "adjacent data") {
+        pe.setUint32(section + 8, 0x1000, true);
+        pe.setUint32(section + 12, 0x3000, true);
+        pe.setUint32(section + 36, 0xc0000080, true);
+        section += 40;
+    }
+    pe.setUint16(0x46, mode === "adjacent data" ? 3 : 2, true);
+    pe.setUint32(0x58 + 0x38, size, true);
+    // The packer strips the import directory but must still respect a resource directory.
+    const directory = 0x58 + 96 + 8 * (mode === "directory" ? 2 : 1);
+    pe.setUint32(directory, tailRva + 0x100, true);
+    pe.setUint32(directory + 4, 20, true);
+    file.set(new TextEncoder().encode(".tail"), section);
+    pe.setUint32(section + 8, 0x200, true);
+    pe.setUint32(section + 12, tailRva, true);
+    pe.setUint32(section + 16, 0x200, true);
+    pe.setUint32(section + 20, 0x2200, true);
+    pe.setUint32(section + 36, 0xe0000020, true);
+    // Call the mutable leaf, keep its result, rewrite its immediate, then call it again.
+    file.set([
+        0xe8, 0, 0, 0, 0, 0x89, 0xc1, 0xc6, 5, 0, 0, 0, 0, 3,
+        0xe8, 0, 0, 0, 0, 1, 0xc8, 0xef, 0x90, 0xc3,
+    ], 0x200);
+    pe.setInt32(0x201, target - (entry + 5), true);
+    pe.setUint32(0x209, target + 1, true);
+    pe.setInt32(0x20f, target - (entry + 19), true);
+    file.set([0xb8, 39, 0, 0, 0, 0xc3], 0x2200);
+    const original = file.slice();
+    const ram = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ram);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hooks = await installWwtHypercall(host, ram, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const phases: string[] = [];
+        const core = new WwtCpu(host, ram, hooks, state, () => status => {
+            phases.push(status.phase);
+            if (mode === "permission change" && status.phase === "finalizing") core.updateCodePermissions(entry, 4096);
+        });
+        core.setCodePermissionReader(() => true);
+        core.mem8.set(file.subarray(0, 0x200), base);
+        core.mem8.set(file.subarray(0x200, 0x2200), entry);
+        core.mem8.set(file.subarray(0x2200), target);
+        core.registerCodeRange(entry, entry + 0x2000, false);
+        core.registerCodeRange(target, target + 0x200, true);
+        const mapped = core.mem8.slice(base, base + size);
+        await core.registerPeImage("mixed.exe", base, size, file);
+        expect(file).toEqual(original);
+        expect(core.mem8.slice(base, base + size)).toEqual(mapped);
+        expect(host.lookup(target)).toBe(0);
+        if (mode !== "isolated") {
+            expect(core.getTranslationStats().linkedPeAot).toEqual([]);
+            expect(phases.includes("finalizing")).toBe(mode === "permission change");
+            expect(phases.at(-1)).toBe("fallback");
+            expect(host.lookup(entry)).toBe(0);
+            return;
+        }
+        expect(phases.at(-1)).toBe("ready");
+        const slot = host.lookup(entry);
+        expect(slot).toBeGreaterThan(0);
+        expect(core.getTranslationStats().linkedPeAot).toMatchObject([{ firstEntry: entry, sourcePages: 2 }]);
+        const results: number[] = [];
+        core.io.register_write(0x1234, null, undefined, undefined, value => {
+            results.push(value);
+            core.requestYield();
+        });
+        core.enterProtectedMode({ eip: entry, esp: stack, gdtBase: 0, idtBase: 0 });
+        core.reg32[2] = 0x1234;
+        for (let i = 0; i < 8 && !results.length; i++) core.main_loop();
+        expect(results).toEqual([42]);
+        expect(core.reg32[1]).toBe(39);
+        expect(core.reg32[4]).toBe(stack);
+        expect(core.mem8[target + 1]).toBe(3);
+        expect(host.lookup(entry)).toBe(slot);
+        expect(core.getTranslationStats().linkedPeAot).toHaveLength(1);
+        core.updateCodePermissions(entry, 4096);
+        expect(host.lookup(entry)).toBe(0);
+        expect(core.getTranslationStats().linkedPeAot).toEqual([]);
+    } finally { host.dispose(); }
+});
+
 test("a trusted baked entry installs real PE code, skips new cache records, and misses on a different profile", async () => {
     const ramSize = 4 << 20;
     const compiler = await WwtCompiler.fromBytes(compilerBytes);
