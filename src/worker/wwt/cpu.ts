@@ -12,6 +12,7 @@ import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
 import { installWwtHypercall, type WwtHypercall } from "./hypercall";
+import { readCallSamples, type CallSampleCursor } from "./call-samples";
 import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
@@ -483,6 +484,10 @@ export class WwtCpu {
 
     fpu_get_sti_f64(index: number): number {
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
+    }
+
+    getCallSamples(after?: CallSampleCursor) {
+        return readCallSamples(this.machine.abi.cpu, this.words, this.cpu, this.peAotGeneration, after);
     }
 
     getTranslationStats() {
