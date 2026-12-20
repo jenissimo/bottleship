@@ -4,7 +4,7 @@ import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-con
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
-import { packMappedPe } from "./pe-aot";
+import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
@@ -497,6 +497,7 @@ export class WwtCpu {
             : undefined;
         return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
             peImages: this.peImages.filter(image => image.digest).map(image => ({ ...image })),
+            linkedPeAot: this.machine.linkedPeAot?.(),
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
@@ -603,13 +604,18 @@ export class WwtCpu {
             }
             const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
-            const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
-            const inlineProfile = fast ? peInlineProfile(digest, base, size, executable) : undefined;
-            await this.machine.loadPeAot(packed, name, executable, () => {
+            const prefix = fast ? readOnlyCodePrefix(packed, base, ranges) : undefined;
+            const imageBounds = linkage === "full" ? {
+                base, end: prefix?.end ?? base + size, executableRanges: prefix?.ranges ?? ranges,
+                writableTail: !!prefix,
+            } : undefined;
+            const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
+            const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
+            await this.machine.loadPeAot(prefix?.file ?? packed, name, canInstall, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal, inlineProfile);
+            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal, inlineProfile);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });
