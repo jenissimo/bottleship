@@ -1,6 +1,6 @@
 import { shaderCompiler } from "./shaders";
-import { BufferResource, bytes, extent, type Region, sampler, Texture, type View, xyz } from "./resources";
-import { attach, type Pipeline, recordPass } from "./render";
+import { MAX_BUFFER_SIZE, BufferResource, bytes, extent, type Region, sampler, Texture, type View, xyz } from "./resources";
+import { attach, colorSetup, type Pipeline, recordPass } from "./render";
 
 type Commands = (() => void)[];
 type Layout = GPUTexelCopyBufferLayout & { buffer: BufferResource };
@@ -42,6 +42,7 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
     const gl = contextGL;
     provideConstants();
     const compile = await shaderCompiler();
+    const indexed = gl.getExtension("OES_draw_buffers_indexed");
     gl.getExtension("EXT_color_buffer_float");
     gl.getExtension("OES_texture_float_linear");
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -253,6 +254,7 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
             ...d,
             vertex,
             fragment,
+            configureColor: colorSetup(gl, fragment?.targets ?? [], indexed),
             primitive: structuredClone(d.primitive),
             depthStencil: structuredClone(d.depthStencil),
             getBindGroupLayout(index: number) {
@@ -270,7 +272,7 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
             maxUniformBufferBindingSize: gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE),
             maxStorageBuffersPerShaderStage: 0,
             maxStorageBufferBindingSize: 0,
-            maxBufferSize: 268435456,
+            maxBufferSize: MAX_BUFFER_SIZE,
         },
         features: new Set(),
         createTexture: (d: GPUTextureDescriptor) => new Texture(gl, d),

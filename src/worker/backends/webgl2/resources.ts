@@ -11,6 +11,8 @@ export function bytes(src: Data, offset = 0, size?: number) {
     );
 }
 
+export const MAX_BUFFER_SIZE = 256 * 1024 * 1024;
+
 export class BufferResource {
     private handle: WebGLBuffer | null = null;
     private mapped?: ArrayBuffer;
@@ -24,6 +26,10 @@ export class BufferResource {
         private gl: GL,
         d: GPUBufferDescriptor,
     ) {
+        if (!Number.isSafeInteger(d.size) || d.size < 0 || d.size > MAX_BUFFER_SIZE) {
+            const path = d.label || `createBuffer usage=0x${d.usage.toString(16)}`;
+            throw new RangeError(`WebGL2 ${path} requested ${d.size} bytes (limit ${MAX_BUFFER_SIZE})`);
+        }
         this.size = d.size;
         this.usage = d.usage;
         if (d.mappedAtCreation) {

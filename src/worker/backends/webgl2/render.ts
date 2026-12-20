@@ -13,6 +13,7 @@ type Pass = {
 };
 export type Pipeline = GPURenderPipelineDescriptor & {
     linked?: ReturnType<typeof link>;
+    configureColor(): void;
     getBindGroupLayout(index: number): GroupLayout;
 };
 
@@ -42,45 +43,86 @@ function comparison(gl: GL, v: GPUCompareFunction = "always") {
     }[v];
 }
 
-function configure(gl: GL, p: Pipeline, stencilRef: number) {
-    const target = Array.from(p.fragment?.targets ?? [])[0];
-    const mask = target?.writeMask ?? 15;
-    gl.colorMask(!!(mask & 1), !!(mask & 2), !!(mask & 4), !!(mask & 8));
+type ColorState = {
+    mask: number;
+    blend?: [number, number, number, number, number, number];
+};
+
+function colorState(gl: GL, target: GPUColorTargetState | null | undefined): ColorState {
+    const mask = target ? target.writeMask ?? 15 : 0;
     const blend = target?.blend;
-    if (blend) {
-        const op = (v: GPUBlendOperation = "add") =>
-            ({
-                add: gl.FUNC_ADD,
-                subtract: gl.FUNC_SUBTRACT,
-                "reverse-subtract": gl.FUNC_REVERSE_SUBTRACT,
-                min: gl.MIN,
-                max: gl.MAX,
-            })[v];
-        const factors: Partial<Record<GPUBlendFactor, number>> = {
-            zero: gl.ZERO,
-            one: gl.ONE,
-            src: gl.SRC_COLOR,
-            "one-minus-src": gl.ONE_MINUS_SRC_COLOR,
-            "src-alpha": gl.SRC_ALPHA,
-            "one-minus-src-alpha": gl.ONE_MINUS_SRC_ALPHA,
-            dst: gl.DST_COLOR,
-            "one-minus-dst": gl.ONE_MINUS_DST_COLOR,
-            "dst-alpha": gl.DST_ALPHA,
-            "one-minus-dst-alpha": gl.ONE_MINUS_DST_ALPHA,
-            "src-alpha-saturated": gl.SRC_ALPHA_SATURATE,
-            constant: gl.CONSTANT_COLOR,
-            "one-minus-constant": gl.ONE_MINUS_CONSTANT_COLOR,
-        };
-        const { color: c, alpha: a } = blend;
+    if (!blend || !mask) return { mask };
+    const op = (v: GPUBlendOperation = "add") =>
+        ({
+            add: gl.FUNC_ADD,
+            subtract: gl.FUNC_SUBTRACT,
+            "reverse-subtract": gl.FUNC_REVERSE_SUBTRACT,
+            min: gl.MIN,
+            max: gl.MAX,
+        })[v];
+    const factors: Partial<Record<GPUBlendFactor, number>> = {
+        zero: gl.ZERO,
+        one: gl.ONE,
+        src: gl.SRC_COLOR,
+        "one-minus-src": gl.ONE_MINUS_SRC_COLOR,
+        "src-alpha": gl.SRC_ALPHA,
+        "one-minus-src-alpha": gl.ONE_MINUS_SRC_ALPHA,
+        dst: gl.DST_COLOR,
+        "one-minus-dst": gl.ONE_MINUS_DST_COLOR,
+        "dst-alpha": gl.DST_ALPHA,
+        "one-minus-dst-alpha": gl.ONE_MINUS_DST_ALPHA,
+        "src-alpha-saturated": gl.SRC_ALPHA_SATURATE,
+        constant: gl.CONSTANT_COLOR,
+        "one-minus-constant": gl.ONE_MINUS_CONSTANT_COLOR,
+    };
+    const { color: c, alpha: a } = blend;
+    return {
+        mask,
+        blend: [
+            op(c.operation), op(a.operation),
+            factors[c.srcFactor ?? "one"]!, factors[c.dstFactor ?? "zero"]!,
+            factors[a.srcFactor ?? "one"]!, factors[a.dstFactor ?? "zero"]!,
+        ],
+    };
+}
+
+function applyColor(gl: GL, { mask, blend }: ColorState, ext?: OES_draw_buffers_indexed, i = 0) {
+    const r = !!(mask & 1), g = !!(mask & 2), b = !!(mask & 4), a = !!(mask & 8);
+    if (ext) {
+        ext.colorMaskiOES(i, r, g, b, a);
+        if (!blend) return ext.disableiOES(gl.BLEND, i);
+        ext.enableiOES(gl.BLEND, i);
+        ext.blendEquationSeparateiOES(i, blend[0], blend[1]);
+        ext.blendFuncSeparateiOES(i, blend[2], blend[3], blend[4], blend[5]);
+    } else {
+        gl.colorMask(r, g, b, a);
+        if (!blend) return gl.disable(gl.BLEND);
         gl.enable(gl.BLEND);
-        gl.blendEquationSeparate(op(c.operation), op(a.operation));
-        gl.blendFuncSeparate(
-            factors[c.srcFactor ?? "one"]!,
-            factors[c.dstFactor ?? "zero"]!,
-            factors[a.srcFactor ?? "one"]!,
-            factors[a.dstFactor ?? "zero"]!,
-        );
-    } else gl.disable(gl.BLEND);
+        gl.blendEquationSeparate(blend[0], blend[1]);
+        gl.blendFuncSeparate(blend[2], blend[3], blend[4], blend[5]);
+    }
+}
+
+export function colorSetup(gl: GL, targets: GPUFragmentState["targets"], indexed: OES_draw_buffers_indexed | null) {
+    const states = Array.from(targets, t => colorState(gl, t));
+    if (states.length < 2) return () => applyColor(gl, states[0] ?? { mask: 0 });
+    if (indexed) return () => states.forEach((state, i) => applyColor(gl, state, indexed, i));
+    const common = states.find(s => s.mask) ?? states[0];
+    const buffers = states.map(({ mask, blend }, i) => {
+        if (!mask) return gl.NONE;
+        if (mask !== common.mask || !!blend !== !!common.blend || blend?.some((v, j) => v !== common.blend?.[j])) {
+            throw new Error("Independent WebGL2 color masks or blending require OES_draw_buffers_indexed");
+        }
+        return gl.COLOR_ATTACHMENT0 + i;
+    });
+    return () => {
+        gl.drawBuffers(buffers);
+        applyColor(gl, common);
+    };
+}
+
+function configure(gl: GL, p: Pipeline, stencilRef: number) {
+    p.configureColor();
     const depth = p.depthStencil;
     gl.depthMask(!!depth?.depthWriteEnabled);
     if (depth) {

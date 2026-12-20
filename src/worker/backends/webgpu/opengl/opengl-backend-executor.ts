@@ -916,6 +916,7 @@ export class OpenGLBackendExecutor {
             this.vertexBuffer.destroy();
         }
         this.vertexBuffer = device.createBuffer({
+            label: "OpenGL vertex upload",
             size: nextSize,
             usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });

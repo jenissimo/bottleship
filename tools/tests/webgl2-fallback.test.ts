@@ -75,3 +75,23 @@ test("reject missing or lost contexts and release probe contexts", () => {
         else Reflect.deleteProperty(globalThis, "OffscreenCanvas");
     }
 });
+
+test("oversized buffers report the allocation path before mapping or binding", () => {
+    expect(() => new BufferResource({} as WebGL2RenderingContext, {
+        label: "OpenGL vertex upload", size: 2 ** 31, usage: 32,
+    })).toThrow(/OpenGL vertex upload.*2147483648/);
+});
+
+test("WebGL2 without indexed blending routes enabled outputs and rejects conflicting state", async () => {
+    const { colorSetup } = await import("../../src/worker/backends/webgl2/render");
+    let buffers: number[] = [];
+    const gl = {
+        NONE: 0, COLOR_ATTACHMENT0: 10, drawBuffers: (v: number[]) => { buffers = v; },
+        colorMask() {}, disable() {},
+    } as unknown as WebGL2RenderingContext;
+    const rt = { format: "rgba8unorm" } as const;
+    colorSetup(gl, [{ ...rt, writeMask: 0 }, rt, null, rt], null)();
+    expect(buffers).toEqual([0, 11, 0, 13]);
+    expect(() => colorSetup(gl, [rt, { ...rt, writeMask: 1 }], null)).toThrow("OES_draw_buffers_indexed");
+    expect(() => colorSetup(gl, [rt, { ...rt, blend: { color: {}, alpha: {} } }], null)).toThrow("OES_draw_buffers_indexed");
+});
