@@ -12,7 +12,7 @@ import {
 } from "./helpers";
 import {
     AILSOUNDINFO_SIZE, DIG_F_16BITS_MASK, DIG_F_ADPCM_MASK, DIG_F_STEREO_MASK,
-    convertToFloat, decodeAudioFile, readAilSoundInfo,
+    convertToFloat, decodeAudioFile, readAilSoundInfo, syncSampleRate,
 } from "./audio-decode";
 import { playSample, updateSamplePlayback, stopRingBuffer, resumeRingBuffer, seekRingBuffer, applySample3D } from "./playback-engine";
 import { System } from "../../core/system";
@@ -146,7 +146,6 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             volume: 127,
             pan: 64,
             playbackRate: 1.0,
-            playbackRateHz: 22050,
             loopCount: 1,
             isPlaying: false,
             isStopped: false,
@@ -214,9 +213,8 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         sampleObj.streamBuffers = undefined;
         sampleObj.volume = 127;
         sampleObj.pan = 64;
-        sampleObj.playbackRate = 1.0;
-        sampleObj.playbackRateHz = 22050;
-        resetSampleLoopState(sampleObj);
+        sampleObj.sampleRate = 22050;
+        resetSampleDefaults(sampleObj);
         sampleObj.isPlaying = false;
         sampleObj.isStopped = false;
         sampleObj.pendingStart = false;
@@ -493,15 +491,8 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_set_sample_playback_rate@8: handle=0x${args[0].toString(16)} rate=${args[1]}`);
         const s = ctx.samples.get(args[0]);
         if (!s) return 0;
-        const base = Math.max(1, s.sampleRate | 0);
-        const hz = Math.max(1, args[1] | 0);
-        s.playbackRateHz = hz;
-        s.playbackRate = hz / base;
-        const m = getMemory(ctx);
-        const view = new DataView(m.buffer, m.byteOffset, m.byteLength);
-        // Dual-write: legacy +0x34, real MSS32 +0x58
-        MemoryGuard.writeUint32(m, view, s.handle + 0x34, hz >>> 0, "MSS32:set_rate:legacy");
-        MemoryGuard.writeUint32(m, view, s.handle + 0x58, hz >>> 0, "MSS32:set_rate:real");
+        s.playbackRateHz = Math.max(1, args[1] | 0);
+        syncSampleRate(ctx, s);
         if (s.isPlaying) updateSamplePlayback(ctx, s);
         return 0;
     };
@@ -559,7 +550,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         // prior use of the voice persists, so every reused voice loops forever and
         // the pool saturates — i.e. every one-shot SFX loops. (mss.h SAMPLE.loop_count
         // doc: "1=one-shot, 0=indefinite".)
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
 
         if (filePtr) {
             const memSize = mem.byteLength;
@@ -624,7 +615,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             return 0;
         }
         // Auto-init the sample like real Miles (see _AIL_set_sample_file@12).
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
 
         if (fileName) {
             Logger.verbose(LogCategory.SYSTEM, `MSS32: Loading sample file: "${fileName}"`);
@@ -699,14 +690,14 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
         // Real Miles auto-inits the sample here, same as set_sample_file — loop state goes
         // back to the one-shot default, or a reused voice inherits the last sound's looping.
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
         sampleObj.isStopped = false;
 
         sampleObj.fileData = mem.slice(info.dataPtr, info.dataPtr + info.dataLen);
         sampleObj.fileDataAllocated = false;
         sampleObj.fileDataAddress = info.dataPtr;
         sampleObj.fileFormat = "sample-info";
-        sampleObj.sampleRate = info.rate > 0 ? info.rate : 22050;
+        syncSampleRate(ctx, sampleObj, info.rate > 0 ? info.rate : 22050);
         sampleObj.channels = channels;
         sampleObj.bitsPerSample = bits;
         sampleObj.formatTag = formatTag;
@@ -1249,15 +1240,10 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
 // ==================== Private helpers ====================
 
-/**
- * Reset a sample's loop state to the one-shot default (loop_count=1), mirroring how
- * real Miles AIL_set_sample_file auto-inits the sample for the new file. Called from
- * the set-file handlers so a stale loop_count left on a reused voice (e.g. a prior
- * looping sound, or a value set once at pool init) can't silently turn a one-shot
- * into an infinite loop. Genuinely looping sounds re-assert their count by calling
- * AIL_set_sample_loop_count AFTER set_file, exactly as on real Miles.
- */
-function resetSampleLoopState(sample: MSSSample): void {
+/** A new file or AILSOUNDINFO auto-initializes the voice. A raw address keeps the caller's rate. */
+function resetSampleDefaults(sample: MSSSample): void {
+    sample.playbackRateHz = undefined;
+    sample.playbackRate = 1;
     sample.loopCount = 1;
     sample.loopStartBytes = undefined;
     sample.loopEndBytes = undefined;

@@ -53,7 +53,7 @@ export function createSampleBufferExports(ctx: MSSContext): Record<string, Thunk
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         MemoryGuard.writeUint32(mem, view, sample + 0x2C, sampleObj.formatTag, "MSS32:set_sample_type:format");
         MemoryGuard.writeUint32(mem, view, sample + 0x30, flags, "MSS32:set_sample_type:flags");
-        MemoryGuard.writeUint32(mem, view, sample + 0x34, sampleObj.sampleRate >>> 0, "MSS32:set_sample_type:rate");
+        MemoryGuard.writeUint32(mem, view, sample + 0x34, (sampleObj.playbackRateHz ?? sampleObj.sampleRate) >>> 0, "MSS32:set_sample_type:rate");
         MemoryGuard.writeUint32(mem, view, sample + 0x38, sampleObj.volume >>> 0, "MSS32:set_sample_type:vol");
         if (sampleObj.fileFormat === "raw" && sampleObj.fileData) {
             // Re-interpret the image the voice points at, as it is in guest memory now.

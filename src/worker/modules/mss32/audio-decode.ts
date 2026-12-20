@@ -5,7 +5,7 @@ import { probeAudio, probeAudioAt, type AudioProbe } from "@bottleship/formats/a
 import { decodeMsAdpcmBlock, MS_STANDARD_COEFS } from "../msacm32";
 import { MSSContext } from "./context";
 import { MSSSample, MSSStream } from "./types";
-import { applyEncodedPcmLength, inspectEncodedAudio, isMp3, isOgg, refreshSampleLenDone, refreshStreamLenDone } from "./helpers";
+import { applyEncodedPcmLength, getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshSampleLenDone, refreshStreamLenDone, syncStreamRate } from "./helpers";
 import { playSample, playStream } from "./playback-engine";
 
 // Decoded audio cache - avoids re-decoding same WAV files (significant perf win)
@@ -59,6 +59,17 @@ function mpegWavePayload(data: Uint8Array): { data: Uint8Array; durationMs?: num
     return { data: payload, durationMs: wave.durationMs > 0 ? wave.durationMs : undefined };
 }
 
+/** A rate set while a named image is loading stays absolute when the decoder learns its source rate. */
+export function syncSampleRate(ctx: MSSContext, sample: MSSSample, sourceRate = sample.sampleRate): void {
+    sample.sampleRate = sourceRate;
+    const hz = sample.playbackRateHz ?? sourceRate;
+    sample.playbackRate = hz / Math.max(1, sourceRate);
+    const mem = getMemory(ctx);
+    const view = makeView(mem);
+    MemoryGuard.writeUint32(mem, view, sample.handle + 0x34, hz >>> 0, "MSS32:set_rate:legacy");
+    MemoryGuard.writeUint32(mem, view, sample.handle + 0x58, hz >>> 0, "MSS32:set_rate:real");
+}
+
 /**
  * Decode audio file from memory (WAV or MP3).
  * @param formatHint Optional filename/extension hint (e.g. ".mp3", "frontend.mp3") from file_suffix arg.
@@ -85,7 +96,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         const info = inspectEncodedAudio(sample.fileData, "mp3");
         sample.fileFormat = "mp3";
         sample.decodedData = null;
-        sample.sampleRate = info.sampleRate ?? 44100;
+        syncSampleRate(ctx, sample, info.sampleRate ?? 44100);
         sample.channels = info.channels ?? 2;
         sample.bitsPerSample = 16;
         sample.blockAlign = sample.channels * 2;
@@ -103,7 +114,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         const info = inspectEncodedAudio(sample.fileData, "ogg");
         sample.fileFormat = "ogg";
         sample.decodedData = null;
-        sample.sampleRate = info.sampleRate ?? 44100;
+        syncSampleRate(ctx, sample, info.sampleRate ?? 44100);
         sample.channels = info.channels ?? 2;
         sample.bitsPerSample = 16;
         sample.blockAlign = sample.channels * 2;
@@ -122,7 +133,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     if (cached) {
         sample.fileFormat = "wav";
         sample.decodedData = cached.data;
-        sample.sampleRate = cached.sampleRate;
+        syncSampleRate(ctx, sample, cached.sampleRate);
         sample.channels = cached.channels;
         sample.pcmBytes = (cached.data.length / cached.channels) * 2;
         sample.bitsPerSample = 16;
@@ -141,7 +152,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         sample.fileFormat = "wav";
         sample.pcmBytes = parsed.data.byteLength;
         sample.decodedData = convertToFloat(parsed.data, parsed.channels, parsed.bitsPerSample, parsed.formatTag, parsed.blockAlign);
-        sample.sampleRate = parsed.sampleRate;
+        syncSampleRate(ctx, sample, parsed.sampleRate);
         sample.channels = parsed.channels;
         sample.bitsPerSample = parsed.bitsPerSample;
         sample.formatTag = parsed.formatTag;
@@ -178,7 +189,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         const info = inspectEncodedAudio(stream.fileData, "mp3");
         stream.fileFormat = "mp3";
         stream.decodedData = null;
-        stream.sampleRate = info.sampleRate ?? 44100;
+        syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
         stream.channels = info.channels ?? 2;
         stream.bitsPerSample = 16;
         stream.blockAlign = stream.channels * 2;
@@ -195,7 +206,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         const info = inspectEncodedAudio(stream.fileData, "ogg");
         stream.fileFormat = "ogg";
         stream.decodedData = null;
-        stream.sampleRate = info.sampleRate ?? 44100;
+        syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
         stream.channels = info.channels ?? 2;
         stream.bitsPerSample = 16;
         stream.blockAlign = stream.channels * 2;
@@ -213,7 +224,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
     if (cached) {
         stream.fileFormat = "wav";
         stream.decodedData = cached.data;
-        stream.sampleRate = cached.sampleRate;
+        syncStreamRate(ctx, stream, cached.sampleRate);
         stream.channels = cached.channels;
         stream.pcmBytes = (cached.data.length / cached.channels) * 2;
         stream.bitsPerSample = 16;
@@ -232,7 +243,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         stream.fileFormat = "wav";
         stream.pcmBytes = parsed.data.byteLength;
         stream.decodedData = convertToFloat(parsed.data, parsed.channels, parsed.bitsPerSample, parsed.formatTag, parsed.blockAlign);
-        stream.sampleRate = parsed.sampleRate;
+        syncStreamRate(ctx, stream, parsed.sampleRate);
         stream.channels = parsed.channels;
         stream.bitsPerSample = parsed.bitsPerSample;
         stream.formatTag = parsed.formatTag;
