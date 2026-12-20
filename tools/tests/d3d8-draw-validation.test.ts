@@ -298,3 +298,31 @@ describe("a GPU-side failure after validation answers D3D_OK and draws nothing",
         expect(progDraws).toBe(0);
     });
 });
+
+test("rebinding a declaration matches a fresh mapping and preserves prior draw snapshots", () => {
+    function run(reuse: boolean) {
+        resetD3D8Census();
+        const start = ffpDraws;
+        const a = declOnly(adapter());
+        const vs = a.shaders.getActiveVs()!;
+        const mapping = vs.ffpMapping;
+        expect(mapping?.interleave?.length).toBe(2);
+        a.setFVF(FVF_XYZ_DIFFUSE);
+        a.setStreamSource(0, vb(a, 0x910, 16 * 12), 16);
+        expect(a.drawPrimitive(TRILIST, 0, 1)).toBe(D3D_OK);
+        const before = a.getFrameSnapshot();
+        if (!reuse) delete vs.ffpMapping;
+        expect(a.setVertexShaderHandle(vs.guestHandle)).toBe(D3D_OK);
+        expect(a.shaders.getActiveVs()!.ffpMapping === mapping).toBe(reuse);
+        expect(a.drawPrimitive(TRILIST, 0, 2) >>> 0).toBe(INVALIDCALL);
+        expect(before.lastDraw?.numVerts).toBe(3);
+        expect(a.getFrameSnapshot().lastDraw?.numVerts).toBe(6);
+        a.setStreamSource(1, vb(a, 0x920, 4 * 6), 4);
+        expect(a.drawPrimitive(TRILIST, 0, 2)).toBe(D3D_OK);
+        expect(a.getFrameSnapshot().drawCalls).toBe(3);
+        expect(a.drawOutcomes).toEqual({ refused: 1, rendered: 2 });
+        expect(ffpDraws - start).toBe(2);
+        return { ...d3d8Census, ...a.drawOutcomes, encodedByStub: ffpDraws - start };
+    }
+    expect(run(true)).toEqual(run(false));
+});

@@ -96,6 +96,7 @@ afterEach(() => {
 
 function twinExecutor() {
     return {
+        renderStats: { encodedDrawCalls: 0, mergedExtraDraws: 0 }, pendingBatchDraws: 0,
         setFfpFilterVocabulary() {}, setBytesSource() {}, flush() {}, clear() {}, setGuestRequestedMsaa() {},
         updateClipPlanes() {}, canUseDirectVertexInput: () => false, scrubDraw: () => false,
         drawPrimitive(_rt: unknown, _pt: number, _fvf: number, addr: number, count: number, view: Uint8Array, ...rest: unknown[]) {
