@@ -51,7 +51,8 @@ export interface WwtMachine {
     setParkExit?(address: number, publish: (cpu: number, pc: number) => void): () => void;
     dispose?(): void;
     codeEnd?: (address: number) => number;
-    invalidateTranslationPages?(first: number, end: number): boolean;
+    invalidateTranslationPages?(first: number, end: number, startByte?: number, endByte?: number): boolean;
+    registerTransientCode?(start: number, end: number): void;
     canExecute?: (address: number) => boolean;
     onMiss?: (cpu: number, address: number) => number;
     onFault?: (cpu: number, code: number, eip: number, info: number) => number | undefined;

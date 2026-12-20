@@ -645,10 +645,14 @@ export class WwtCpu {
         return this.machine.wallClock ? this.mem8.length : Math.min((address & ~(PAGE - 1)) + PAGE + 14, this.mem8.length);
     }
 
+    registerTransientCode(start: number, end: number): void {
+        this.machine.registerTransientCode?.(start, end);
+    }
+
     invalidateCode(start: number, end: number): void {
         if (this.machine.invalidateTranslationPages) {
             const invalidated = this.machine.invalidateTranslationPages(start >>> 12,
-                Math.min(this.pageLimit, Math.ceil(end / PAGE)));
+                Math.min(this.pageLimit, Math.ceil(end / PAGE)), start, end);
             if (invalidated && this.running) this.requestYield();
             return;
         }

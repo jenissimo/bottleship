@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 
@@ -96,6 +98,150 @@ test("a data store on a code page keeps the live translation", async () => {
     const code = Uint8Array.of(0xc7, 0x05, 0, 0, 0, 0, 0x34, 0x12, 0, 0, 0xb8, 5, 0, 0, 0, 0xc3);
     dword(code, 2, START + 0x180);
     expect(await execute(code, START, 1)).toBe(5);
+});
+
+async function withStackCode<T>(compiler: WwtCompiler, keep: boolean,
+    exercise: (machine: BottleShipMachine, bytes: Uint8Array, run: (entry: number) => number, esp: number) => T) {
+    const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
+    await machine.init();
+    const flags = globalThis as { __wwtKeepStackCode?: boolean };
+    const prev = flags.__wwtKeepStackCode;
+    try {
+        flags.__wwtKeepStackCode = keep;
+        const cpu = machine.newCpu();
+        const { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const bytes = new Uint8Array(machine.memory.buffer);
+        const view = new DataView(bytes.buffer);
+        const esp = STACK + 0x800;
+        machine.canWriteCode = address => address === STACK;
+        const run = (entry: number) => {
+            view.setUint32(esp, machine.stopAddress, true);
+            view.setUint32(cpu + GPR + 16, esp, true);
+            view.setUint32(cpu + PREEMPT_AT, 1000, true);
+            expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+            expect(view.getUint32(cpu + GPR + 16, true)).toBe(esp + 4);
+            return view.getUint32(cpu + GPR, true);
+        };
+        return exercise(machine, bytes, run, esp);
+    } finally {
+        if (prev === undefined) delete flags.__wwtKeepStackCode;
+        else flags.__wwtKeepStackCode = prev;
+        machine.dispose();
+    }
+}
+
+test("a caller's stack write retires a returned trampoline and re-entry checks its bytes", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const exercise = (keep: boolean) => withStackCode(compiler, keep, (machine, bytes, run, esp) => {
+        const trampoline = STACK + 0x100, writer = START + PAGE;
+        // Both sides push a value on the same page. The trampoline must survive its own push.
+        bytes.set([0xb8, 40, 0, 0, 0, 0x50, 0x58, 0xc3], trampoline);
+        machine.registerTransientCode(trampoline, trampoline + 8);
+        const caller = Uint8Array.of(
+            0xe8, 0, 0, 0, 0, 0xb9, 4, 0, 0, 0, // call trampoline; mov ecx,4
+            0x50, 0x40, 0xe2, 0xfc,             // push eax; inc eax; loop
+            0x83, 0xc4, 16, 0xc3,               // add esp,16; ret
+        );
+        dword(caller, 1, trampoline - START - 5);
+        bytes.set(caller, START);
+        const patch = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 41, 0xc3);
+        dword(patch, 2, trampoline + 1);
+        bytes.set(patch, writer);
+        const call = (linked: boolean) => {
+            const eax = run(START);
+            expect(machine.lookup(trampoline) > 0).toBe(linked);
+            return [eax, ...new Uint32Array(bytes.buffer, esp - 16, 4)];
+        };
+        expect(run(trampoline)).toBe(40);
+        expect(machine.lookup(trampoline)).toBeGreaterThan(0);
+        const first = call(keep);
+        const slot = machine.lookup(START);
+        expect(slot).toBeGreaterThan(0);
+        const again = call(keep);
+        run(writer);
+        const changed = call(true); // Guest replacement no longer matches the published code.
+        expect(machine.lookup(START)).toBe(slot);
+        const { smcPageChecks, smcStackEvictions, relinked } = machine.translationStats;
+        return { calls: [first, again, changed], smcPageChecks, smcStackEvictions, relinked };
+    });
+    const retained = await exercise(true);
+    const retired = await exercise(false);
+    expect(retained.calls).toEqual([[44, 43, 42, 41, 40], [44, 43, 42, 41, 40], [45, 44, 43, 42, 41]]);
+    expect(retired.calls).toEqual(retained.calls);
+    expect([retained.smcStackEvictions, retired.smcStackEvictions]).toEqual([0, 2]);
+    expect([retained.relinked, retired.relinked]).toEqual([0, 1]);
+    // Both check four inner pushes, the first CALL and four pushes after replacement.
+    // Keeping code also checks the second CALL, eight earlier pushes and the patch.
+    expect([retained.smcPageChecks, retired.smcPageChecks]).toEqual([19, 9]);
+});
+
+test("retiring stack code still checks instructions rooted on the preceding page", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    await withStackCode(compiler, false, (machine, bytes, run) => {
+        const trampoline = STACK + 0x100, neighbour = trampoline + 1, second = STACK + 0x200, entry = STACK - 2;
+        bytes.set([0xc3, 0xb8, 7, 0, 0, 0, 0xc3], trampoline);
+        bytes[second] = 0xc3;
+        machine.registerTransientCode(trampoline, neighbour);
+        machine.registerTransientCode(second, second + 1);
+        bytes.set([0xb8, 0, 1, 0, 0, 0xc3], entry); // mov eax,256; ret
+        const patch = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 2, 0xc3);
+        dword(patch, 2, STACK);
+        bytes.set(patch, START);
+        run(trampoline);
+        run(second);
+        expect(run(neighbour)).toBe(7);
+        const slot = machine.lookup(neighbour);
+        expect(slot).toBeGreaterThan(0);
+        expect(run(entry)).toBe(256);
+        expect(machine.lookup(trampoline)).toBeGreaterThan(0);
+        expect(machine.lookup(second)).toBeGreaterThan(0);
+        expect(machine.lookup(entry)).toBeGreaterThan(0);
+        run(START);
+        expect(machine.translationStats.smcStackEvictions).toBe(2);
+        expect(machine.translationStats.smcPageChecks).toBe(1);
+        expect(machine.lookup(trampoline)).toBe(0);
+        expect(machine.lookup(second)).toBe(0);
+        expect(machine.lookup(entry)).toBe(0);
+        expect(machine.lookup(neighbour)).toBe(slot);
+        expect(run(entry)).toBe(512);
+    });
+});
+
+test("WwtCpu host invalidation ends transient ownership even if the same bytes return", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const machine = new BottleShipMachine(compiler, LIMIT);
+    await machine.init();
+    try {
+        const asset = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
+        const state = machine.nativeAlloc(PAGE, PAGE);
+        const hooks = await installWwtHypercall(machine, LIMIT, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const core = new WwtCpu(machine, LIMIT, hooks, state);
+        core.setCodePermissionReader(address => address === STACK);
+        const trampoline = STACK + 0x100, esp = STACK + 0x800;
+        core.mem8[trampoline] = 0xc3;
+        const caller = Uint8Array.of(0xe8, 0, 0, 0, 0, 0x50, 0x58, 0xef, 0x90); // call; push eax; pop eax; out dx,eax
+        dword(caller, 1, trampoline - START - 5);
+        core.mem8.set(caller, START);
+        let done = false;
+        core.io.register_write(0x1234, null, undefined, undefined, () => { done = true; core.requestYield(); });
+        const call = () => {
+            done = false;
+            core.enterProtectedMode({ eip: START, esp, gdtBase: 0, idtBase: 0 });
+            core.reg32[2] = 0x1234;
+            for (let i = 0; i < 8 && !done; i++) core.main_loop();
+            expect(done).toBe(true);
+            expect(core.reg32[4]).toBe(esp);
+        };
+        core.registerTransientCode(trampoline, trampoline + 1);
+        call();
+        expect(machine.lookup(trampoline)).toBe(0);
+        expect(machine.translationStats.smcStackEvictions).toBe(1);
+        core.invalidateCode(trampoline, trampoline + 1);
+        call();
+        expect(machine.lookup(trampoline)).toBeGreaterThan(0);
+    } finally { machine.dispose(); }
 });
 
 test("an active read-only caller unwinds before entering the first writable code", async () => {
