@@ -25,7 +25,7 @@ export const MSS_CONTEXT_FIELDS = {
     process: 'host',
     samples: 'save', samplesById: 'derive', streams: 'save', streamsById: 'derive', quickAudio: 'save',
     waveOuts: 'save', fileHandles: 'transient', redbookHandles: 'save', timers: 'save', sequences: 'save', ribProviders: 'save',
-    nextSampleId: 'save', nextStreamId: 'save', nextWaveOutId: 'save', nextFileHandleId: 'save', nextTimerId: 'save',
+    nextSampleId: 'save', nextStreamId: 'save', playbackGeneration: 'transient', nextWaveOutId: 'save', nextFileHandleId: 'save', nextTimerId: 'save',
     nextRedbookId: 'save', nextSequenceId: 'save',
     initialized: 'save', digitalDriverHandle: 'save', directSoundHwnd: 'save', driverDummyBuffer: 'save', driverWaveFormat: 'save',
     driverNoopStub: 'save', driverNoopTable: 'save', driverSampleArray: 'save', driverMaxSamples: 'save', driverOutputRate: 'save',
@@ -55,7 +55,7 @@ export const MSS_SAMPLE_FIELDS = {
 export const MSS_STREAM_FIELDS = {
     id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', filename: 'save', embedded: 'save', fileFormat: 'save', sampleRate: 'save',
     channels: 'save', bitsPerSample: 'save', formatTag: 'save', blockAlign: 'save', streamMemory: 'save', volume: 'save', pan: 'save',
-    playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', remainingPasses: 'save', streamDummyBuffer: 'save', isPlaying: 'save',
+    playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', remainingPasses: 'save', playbackGeneration: 'transient', streamDummyBuffer: 'save', isPlaying: 'save',
     isPaused: 'save', position: 'save', pendingStart: 'save', startTime: 'derive', lastAudioPositionTime: 'transient',
     lastAudioPositionBytes: 'transient', encodedDurationMs: 'save', source: 'derive',
 } as const satisfies Record<keyof MSSStream, FieldPolicy>;

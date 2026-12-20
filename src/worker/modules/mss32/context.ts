@@ -45,6 +45,7 @@ export interface MSSContext {
 
     nextSampleId: number;
     nextStreamId: number;
+    playbackGeneration: number;
     nextWaveOutId: number;
     nextFileHandleId: number;
     nextTimerId: number;
@@ -151,6 +152,7 @@ export function createMSSContext(process: Process): MSSContext {
 
         nextSampleId: 1,
         nextStreamId: 0x00010001,
+        playbackGeneration: 0,
         nextWaveOutId: 1,
         nextFileHandleId: 0x50000000,
         nextTimerId: 1,

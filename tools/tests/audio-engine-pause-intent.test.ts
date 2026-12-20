@@ -510,3 +510,29 @@ test("the second pass reports one remaining pass and ends once after resume", as
         assert.equal(ended, 1);
     } finally { restored.dispose(); }
 });
+
+test("volume changes during a pass transition preserve EOS and explicit resets tag new reports", async () => {
+    const { engine, element, dispose } = streamingEngine();
+    const reports: unknown[] = [];
+    let ended = 0;
+    try {
+        engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        engine.onEnded = () => { ended++; };
+        await engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopCount: 2, generation: 1 });
+        element.dispatchEvent(new Event("ended"));
+        engine.update({ id: 42, volume: 0.5 });
+        assert.equal(ended, 0);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+        assert.deepEqual(reports.at(-1), [1, 1]);
+    } finally { dispose(); }
+
+    const next = streamingEngine();
+    try {
+        next.engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        await next.start();
+        next.engine.update({ id: 42, loopCount: 3, generation: 2 });
+        next.element.dispatchEvent(new Event("ended"));
+        assert.deepEqual(reports.at(-1), [2, 2]);
+    } finally { next.dispose(); }
+});

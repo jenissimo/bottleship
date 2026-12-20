@@ -13,6 +13,7 @@ export type AudioPlayPayload = {
 };
 
 export type AudioPlayEncodedPayload = {
+  generation?: number;
   id: number;
   data: Uint8Array;
   mimeType?: string;
@@ -37,6 +38,7 @@ export type AudioPlayEncodedPayload = {
 };
 
 export type AudioUpdatePayload = {
+  generation?: number;
   id: number;
   volume?: number;
   pan?: number;
@@ -86,6 +88,7 @@ type EncodedSource = {
   gainNode: GainNode;
   panNode: StereoPannerNode;
   loopsRemaining: number;
+  generation?: number;
   /** Multiplier applied to element time for position reports (payload.positionRateHz,
    *  else the decoded sample rate — i.e. frames). */
   sampleRate?: number;
@@ -170,7 +173,7 @@ export class AudioEngine {
   private sampleMeta: Map<number, SampleMeta> = new Map();
   onEnded: ((id: number) => void) | null = null;
   onStatusChange: ((id: number, status: "started" | "error", error?: string) => void) | null = null;
-  onPosition: ((id: number, positionFrames: number, remainingPasses?: number) => void) | null = null;
+  onPosition: ((id: number, positionFrames: number, remainingPasses?: number, generation?: number) => void) | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.context) {
@@ -521,6 +524,7 @@ export class AudioEngine {
         encoded.element.playbackRate = payload.playbackRateHz / encoded.sampleRate;
       }
       if (typeof payload.loopCount === "number") {
+        encoded.generation = payload.generation;
         encoded.loopsRemaining = payload.loopCount <= 0 ? Infinity : Math.max(1, payload.loopCount);
         encoded.element.loop = encoded.loopsRemaining === Infinity;
       }
@@ -843,13 +847,14 @@ export class AudioEngine {
 
     const reportPosition = () => {
       const source = this.encodedSources.get(payload.id);
+      if (source?.element !== element) return;
       // Until the start offset has been attempted, element time says nothing about where
       // playback will actually begin — reporting it would tell the caller "0" for a
       // mid-track start that is about to succeed.
       if (source && source.startTime > 0 && !source.startApplied) return;
       const rate = source?.sampleRate ?? this.context?.sampleRate ?? 44100;
       if (this.onPosition && Number.isFinite(element.currentTime)) {
-        this.onPosition(payload.id, Math.floor(element.currentTime * rate), source?.loopsRemaining === Infinity ? 0 : source?.loopsRemaining);
+        this.onPosition(payload.id, Math.floor(element.currentTime * rate), source.loopsRemaining === Infinity ? 0 : source.loopsRemaining, source.generation);
       }
       // A "play to" boundary inside the stream is the end of playback as far as
       // the caller is concerned — the element itself would keep going.
@@ -866,6 +871,7 @@ export class AudioEngine {
       gainNode,
       panNode,
       loopsRemaining,
+      generation: payload.generation,
       sampleRate: payload.positionRateHz ?? sampleRate ?? undefined,
       positionHandler: reportPosition,
       startTime,
@@ -875,7 +881,7 @@ export class AudioEngine {
     this.encodedSources.set(payload.id, source);
 
     element.addEventListener("ended", () => {
-      this.handleEncodedEnded(payload.id);
+      if (this.encodedSources.get(payload.id) === source) this.handleEncodedEnded(payload.id);
     });
     element.addEventListener("timeupdate", reportPosition);
     element.addEventListener("seeking", reportPosition);

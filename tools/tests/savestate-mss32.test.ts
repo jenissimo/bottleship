@@ -29,7 +29,7 @@ import {
 
 const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
 const rings = new Map<number, SharedArrayBuffer>();
-const posted: Array<{ type: string; payload?: { id?: number } }> = [];
+const posted: Array<{ type: string; payload?: { id?: number; loopCount?: number; generation?: number } }> = [];
 const system = System.getInstance();
 const savedSystem = { fileSystem: system.fileSystem };
 
@@ -572,7 +572,7 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 5, schemaHash: "2ebde0827a3a95aa" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 5, schemaHash: "5fb8dd98f86a4856" });
             const current = savestateParticipants.schemas();
             const withMss32 = (saved: { version: number; schemaHash: string }) => ({
                 buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: saved },
@@ -660,4 +660,43 @@ test("paused MP3 restore distinguishes resume from an explicit new start", async
         createStreamExports(fresh)[name]({} as never, fresh.memory, [s.handle]);
     }
     expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload.loopCount)).toEqual([1, 2]);
+});
+
+test("Miles parameter updates leave the host pass count alone", () => {
+    const ctx = context();
+    const s = stream(ctx, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), isPlaying: true, loopCount: 2,
+    });
+    const api = createStreamExports(ctx);
+    for (const [param, value] of [["volume", 80], ["pan", 40], ["playback_rate", 11025]] as const) {
+        api[`_AIL_set_stream_${param}@8`]({} as never, ctx.memory, [s.handle, value]);
+    }
+    const updates = posted.filter(m => m.type === "audio_update");
+    expect(updates).toHaveLength(3);
+    for (const { payload } of updates) expect(payload).not.toHaveProperty("loopCount");
+});
+
+test("queued MP3 positions cannot undo a loop reset or a new start", async () => {
+    const ctx = context();
+    const s = stream(ctx, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), loopCount: 2, encodedDurationMs: 9000,
+    });
+    const module = Object.assign(Object.create(MSS32.prototype), { ctx }) as MSS32;
+    const api = createStreamExports(ctx);
+    const start = () => api["_AIL_start_stream@4"]({} as never, ctx.memory, [s.handle]);
+    start();
+    const first = posted.at(-1)!.payload!.generation;
+    module.handleAudioPosition(s.id, 22050, 1, first);
+    api["_AIL_set_stream_loop_count@8"]({} as never, ctx.memory, [s.handle, 3]);
+    const reset = posted.at(-1)!.payload!;
+    expect(reset.loopCount).toBe(3);
+    module.handleAudioPosition(s.id, 11025, 1, first);
+    const snapshot = throughCodec(captureMssSavestate(ctx));
+    await restoreMssSavestate(context(), snapshot);
+    expect(posted.at(-1)!.payload).toMatchObject({ startOffsetMs: 1000, loopCount: 3 });
+    module.handleAudioPosition(s.id, 11025, 2, reset.generation);
+    expect(s.remainingPasses).toBe(2);
+    start();
+    module.handleAudioPosition(s.id, 22050, 1, reset.generation);
+    expect(s.remainingPasses).toBeUndefined();
 });

@@ -502,7 +502,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 
         stream.loopCount = loopCount;
         stream.remainingPasses = undefined;
-        if (stream.isPlaying) updateStreamPlayback(ctx, stream);
+        if (stream.isPlaying) updateStreamPlayback(ctx, stream, true);
         return 0;
     };
 
