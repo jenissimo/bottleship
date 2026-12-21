@@ -58,6 +58,7 @@ export const MSS_STREAM_FIELDS = {
     playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', streamDummyBuffer: 'save', isPlaying: 'save',
     isPaused: 'save', position: 'save', pendingStart: 'save', startTime: 'derive', lastAudioPositionTime: 'transient',
     lastAudioPositionBytes: 'transient', encodedDurationMs: 'save', source: 'derive',
+    viaAppCallbacks: 'transient', deferredMp3: 'transient', // capture refuses live archive handles
 } as const satisfies Record<keyof MSSStream, FieldPolicy>;
 
 export const MSS_STREAM_SOURCE_FIELDS = {
@@ -269,11 +270,14 @@ function streamName(s: MSSStream): string {
 
 function captureStream(ctx: MSSContext, s: MSSStream): MssStreamState {
     const src = s.source ?? null;
+    if (!src && !s.fileData && s.viaAppCallbacks) {
+        throw new Error(`mss32: stream ${streamName(s)} holds an app file callback handle, which is not part of a v1 savestate`);
+    }
     if (src?.busy) throw new Error(`mss32: stream ${streamName(s)} is being refilled; try saving again`);
     if (!src && s.isPlaying && isEncodedFormat(s.fileFormat)) {
         throw new Error(`mss32: stream ${streamName(s)} plays ${s.fileFormat} data through the host decoder, which is not part of a v1 savestate`);
     }
-    if (!src && s.fileData && (!s.filename || ctx.fileCallbacks)) {
+    if (!src && s.fileData && (!s.filename || ctx.fileCallbacks || s.viaAppCallbacks)) {
         throw new Error(`mss32: stream ${streamName(s)} was read whole through the title's own file callbacks, which is not part of a v1 savestate`);
     }
     const fields = pickDefined(s, MSS_STREAM_FIELDS);
@@ -458,8 +462,12 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 4, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
-        migrations: { 3: { schemaHash: '1ed07c699b5ae2a7', migrate: state => state } },
+        id: 'mss32', version: 5, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        // The new stream fields describe live callbacks only and never enter a snapshot.
+        migrations: {
+            3: { schemaHash: '1ed07c699b5ae2a7', migrate: state => state },
+            4: { schemaHash: 'e800b1f2fcaa2fb0', migrate: state => state },
+        },
         capture: () => {
             try {
                 return captureMssSavestate(ctx) as unknown as SaveValue;

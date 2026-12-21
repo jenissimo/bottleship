@@ -16,6 +16,7 @@ import {
     incrementalStreamPosition, releaseStreamRing, seekRingBuffer,
 } from "./playback-engine";
 import { decodeStreamFile } from "./audio-decode";
+import { serveDeferredMp3 } from "./deferred-mp3";
 import { GuestCallChain, hasAppFileCallbacks, readWholeFileViaApp, runGuestCallChain } from "./app-file-io";
 import {
     closeStreamSource, closeVfsStreamSource, openStreamSource, openVfsStreamSource, openVfsStreamFromHandle,
@@ -97,6 +98,9 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         ctx.streamsById.set(streamId, stream);
 
         if (filenameStr && hasAppFileCallbacks(ctx)) {
+            stream.viaAppCallbacks = true;
+            // A guest callback may replace the installed table while a probe is in flight.
+            const callbacks = ctx.fileCallbacks!;
             const chain = (function* (): GuestCallChain {
                 // Miles owns a stable copy of the name while it probes and potentially
                 // reopens a stream. Some app callbacks use their input buffer as scratch;
@@ -122,18 +126,18 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                     restoreName();
                     // Incremental first: one open handle plus a fixed ring, so the app's
                     // reader is asked for a buffer at a time instead of the whole file.
-                    if (yield* openStreamSource(ctx, stream, nameCopy, filenameStr)) {
+                    const probe = yield* openStreamSource(ctx, stream, nameCopy, filenameStr, callbacks);
+                    if (probe === "failed") return 0;
+                    if (probe === "deferred") return handle;
+                    if (probe === "incremental") {
                         Logger.log(LogCategory.SYSTEM,
                             `MSS32: _AIL_open_stream@12 -> 0x${handle.toString(16)} (streamId=${streamId}, incremental via app callbacks)`);
                         if (stream.pendingStart) startIncrementalStream(ctx, stream);
                         return handle;
                     }
-                    restoreName();
-                    const data = yield* readWholeFileViaApp(ctx, nameCopy, filenameStr);
-                    if (!data) {
-                        discardStream(ctx, stream);
-                        return 0;
-                    }
+                    if (!probe) restoreName();
+                    const data = probe ?? (yield* readWholeFileViaApp(ctx, nameCopy, filenameStr, 0, callbacks));
+                    if (!data) return 0;
                     stream.fileData = data;
                     decodeStreamFile(ctx, stream);
                     Logger.log(LogCategory.SYSTEM,
@@ -141,9 +145,15 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
                     return handle;
                 } finally {
                     ctx.process.memory.free(nameCopy);
+                    // Abandoning a callback chain must also release the unpublished stream.
+                    if (!stream.source && !stream.fileData && !stream.deferredMp3 && ctx.streams.get(handle) === stream) {
+                        discardStream(ctx, stream);
+                    }
                 }
             })();
-            return runGuestCallChain(ctx, ctxThunk, 12, "mss32:AIL_open_stream", chain);
+            const result = runGuestCallChain(ctx, ctxThunk, 12, "mss32:AIL_open_stream", chain);
+            if (!result && ctx.streams.get(handle) === stream) discardStream(ctx, stream);
+            return result;
         }
 
         const handlePrefix = "\\".repeat(4);
@@ -225,6 +235,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 
         // An app-backed source owns one of the app's OWN file handles; closing it is
         // the app's close callback, i.e. guest code, so the caller parks until it ran.
+        const deferred = serveDeferredMp3(ctx, ctxThunk, stream, 4, "mss32:AIL_close_stream", teardown);
+        if (deferred !== undefined) return deferred;
         if (stream.source?.kind === "app") {
             const chain = (function* (): GuestCallChain {
                 yield* closeStreamSource(ctx, stream);
@@ -249,6 +261,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
             Logger.warn(LogCategory.SYSTEM, `MSS32: _AIL_start_stream@4: Invalid stream handle`);
             return 0;
         }
+        const deferred = serveDeferredMp3(ctx, ctxThunk, stream, 4, "mss32:AIL_start_stream");
+        if (deferred !== undefined) return deferred;
         startStream(ctx, stream, "_AIL_start_stream@4");
         return 0;
     };
@@ -276,6 +290,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         if (pause) {
             pauseStream(ctx, stream);
         } else {
+            const deferred = serveDeferredMp3(ctx, ctxThunk, stream, 8, "mss32:AIL_pause_stream");
+            if (deferred !== undefined) return deferred;
             unpauseStream(ctx, stream);
         }
         return 0;
@@ -288,6 +304,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 
         const stream = ctx.streams.get(streamHandle);
         if (!stream) return 0;
+        const deferred = serveDeferredMp3(ctx, ctxThunk, stream, 4, "mss32:AIL_resume_stream");
+        if (deferred !== undefined) return deferred;
         unpauseStream(ctx, stream);
         return 0;
     };
@@ -698,6 +716,12 @@ function startStream(ctx: MSSContext, stream: MSSStream, who: string): void {
 }
 
 function pauseStream(ctx: MSSContext, stream: MSSStream): void {
+    if (stream.pendingStart && stream.deferredMp3) {
+        stream.pendingStart = false;
+        stream.isPaused = true;
+        setStreamStatus(ctx, stream, SMP_STOPPED);
+        return;
+    }
     if (!stream.isPlaying || stream.isPaused) return;
     if (!stopRingBuffer(stream.id)) {
         self.postMessage({ type: "audio_pause", payload: { id: stream.id } });
