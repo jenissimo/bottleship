@@ -36,9 +36,9 @@ export class WebGPUBackend implements RenderBackend {
     private webgl2 = false;
     get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
 
-    async initializeWebGL2(canvas: OffscreenCanvas): Promise<void> {
+    async initializeWebGL2(canvas: OffscreenCanvas, handoff = false): Promise<void> {
         const { createWebGL2Device } = await import("../webgl2/device");
-        const { context, device } = await createWebGL2Device(canvas);
+        const { context, device } = await createWebGL2Device(canvas, handoff);
         this.webgl2 = true;
         this.context = context;
         this.format = "rgba8unorm";
