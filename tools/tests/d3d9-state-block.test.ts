@@ -153,7 +153,7 @@ describe("D3D9StateBlockRecorder", () => {
             setNPatchMode(value: number): number { segments = value; return 0; },
             getNPatchMode(): number { return segments; },
         };
-        applyStateBlockEntries(fake as never, entries, new Uint8Array());
+        applyStateBlockEntries(fake as never, entries);
         expect(segments).toBe(8);
 
         segments = 3;
