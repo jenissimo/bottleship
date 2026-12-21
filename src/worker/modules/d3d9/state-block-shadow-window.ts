@@ -27,6 +27,7 @@ import { System } from '../../core/system';
 
 type ShadowDispatcher = {
     setShadowOwner?: (ptr: number) => void;
+    resumeShadowOwner?: () => void;
     getShadowStats?: () => Record<string, number>;
 };
 
@@ -68,10 +69,18 @@ export function beginStateBlockShadowWindow(devicePtr: number): void {
 }
 
 /**
+ * Reopen the gate for the device the shadow tables mirror, unless some device is recording.
+ * For whoever closed it, and for the drain of an Apply whose trampoline had to.
+ */
+export function reopenSetterShadowGate(): void {
+    if (openWindows.size === 0) dispatcher()?.resumeShadowOwner?.();
+}
+
+/**
  * Close it: count anything elided while the block was recording (0 is the only correct
- * answer), then re-arm the gate for the device that was recording. Call at the point the
- * DEVICE stopped recording, not at the end of the export — a failure after that point still
- * leaves the device applying setters normally.
+ * answer), then reopen the gate. Call at the point the DEVICE stopped recording, not at the
+ * end of the export — a failure after that point still leaves the device applying setters
+ * normally.
  */
 export function endStateBlockShadowWindow(devicePtr: number): void {
     const d = dispatcher();
@@ -90,7 +99,7 @@ export function endStateBlockShadowWindow(devicePtr: number): void {
             }
         }
     }
-    d.setShadowOwner?.(key);
+    reopenSetterShadowGate();
 }
 
 /**

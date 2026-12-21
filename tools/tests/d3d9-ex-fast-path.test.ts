@@ -143,19 +143,26 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
     // BeginStateBlock recording and Reset all change state without the trampoline).
     it('syncSetterShadow and resetSetterShadows name both tables', async () => {
         const { D3D9Device } = await import('../../src/worker/backends/webgpu/d3d9/d3d9-device');
-        const writes: Array<[string, number, number]> = [];
+        const writes: unknown[][] = [];
         const resets: string[] = [];
-        const self = {
+        const self = Object.assign(Object.create(D3D9Device.prototype), {
             role: 'both',
             shadowSyncDispatcher: {
-                writeShadowSlot: (_d: string, fn: string, slot: number, value: number) => { writes.push([fn, slot, value]); },
+                writeShadowSlot: (_d: string, ...rest: unknown[]) => { writes.push(rest); },
+                writeShadowRange: (_d: string, ...rest: unknown[]) => { writes.push(rest); },
                 resetShadow: (_d: string, fn: string) => { resets.push(fn); },
             },
-        };
-        (D3D9Device.prototype as any).syncSetterShadow.call(self, 'IDirect3DDevice9_SetRenderState', 7, 1);
+        });
+        self.syncSetterShadow('IDirect3DDevice9_SetRenderState', 7, 1);
         expect(writes).toEqual([['IDirect3DDevice9_SetRenderState', 7, 1], ['IDirect3DDevice9Ex_SetRenderState', 7, 1]]);
-        (D3D9Device.prototype as any).resetSetterShadows.call(self);
-        for (const m of ['SetRenderState', 'SetSamplerState', 'SetTexture', 'SetVertexShader', 'SetPixelShader']) {
+        writes.length = 0;
+        const bank = new Uint32Array(16);
+        self.syncConstantShadow('IDirect3DDevice9_SetPixelShaderConstantF', bank, 4, 8);
+        expect(writes).toEqual([
+            ['IDirect3DDevice9_SetPixelShaderConstantF', 4, 8, bank], ['IDirect3DDevice9Ex_SetPixelShaderConstantF', 4, 8, bank]]);
+        self.resetSetterShadows();
+        for (const m of ['SetRenderState', 'SetSamplerState', 'SetTextureStageState', 'SetTexture', 'SetVertexShader', 'SetPixelShader',
+            'SetVertexShaderConstantF', 'SetPixelShaderConstantF']) {
             expect(resets).toContain(`IDirect3DDevice9_${m}`);
             expect(resets).toContain(`IDirect3DDevice9Ex_${m}`);
         }
@@ -166,8 +173,9 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
         (globalThis as { __d3d9PtrShadow?: boolean }).__d3d9PtrShadow = true;
         try {
             const { ex } = await passes();
-            const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction').map((c) => c.name);
-            expect(shadowed.length).toBe(5);
+            const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction'
+                || (c.method === 'registerShaderConstantWriteBufferFunction' && Number(c.args[2]) > 0)).map((c) => c.name);
+            expect(shadowed.length).toBe(8);
             expect(shadowed.sort()).toEqual(Object.values(D3D9EX_SHADOWED_SETTERS).sort());
             for (const [base, exFn] of Object.entries(D3D9EX_SHADOWED_SETTERS)) expect(exName(base)).toBe(exFn);
         } finally {
@@ -307,7 +315,7 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
         const handlersByName = new Map<string, QueueHandler>();
         const ringRegs = new Set(['registerWriteBufferFunction', 'registerShadowedWriteBufferFunction',
             'registerStructCaptureWriteBufferFunction', 'registerShaderConstantWriteBufferFunction',
-            'registerUpDrawWriteBufferFunction', 'registerOwnerDisarmWriteBufferFunction', 'registerDeferredWriteBufHandler']);
+            'registerUpDrawWriteBufferFunction', 'registerShadowListWriteBufferFunction', 'registerDeferredWriteBufHandler']);
         const twinDispatcher = new Proxy({} as Record<string, unknown>, {
             get: (_t, prop) => {
                 if (typeof prop !== 'string') return undefined;

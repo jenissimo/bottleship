@@ -110,7 +110,7 @@ import {
 } from "./shader";
 import type { CensusSummary } from "./shader/census";
 import { AlphaTest, alphaTestSnippet } from "./shader/sm-wgsl";
-import { D3D9EX_SHADOWED_SETTERS, devices as d3d9Devices, noteD3D9TextureUpload, twinStateBlocks } from "../../../modules/d3d9/shared-state";
+import { D3D9EX_SHADOWED_SETTERS, devices as d3d9Devices, noteD3D9TextureUpload, textureStageShadowSlot, twinStateBlocks } from "../../../modules/d3d9/shared-state";
 import { pixelShaderComObjects, vertexDeclComObjects, vertexShaderComObjects } from "./d3d9-com-objects";
 // renderSpace only: the windowed regime is exactly where the guest picture space and the
 // guest POINTER space stop coinciding, so the verb has to be able to print both.
@@ -2388,27 +2388,53 @@ export class D3D9Device {
         return 0;
     }
 
+    /** The COM pointer the guest calls this device through; 0 until the modules bind it. */
+    guestPointer = 0;
+
     /** Cached dispatcher ref for setter-shadow write-back (stable for the process). */
     private shadowSyncDispatcher: {
         writeShadowSlot?: (d: string, f: string, s: number, v: number) => void;
+        writeShadowRange?: (d: string, f: string, s: number, n: number, words: Uint32Array) => void;
+        getShadowOwner?: () => number;
         resetShadow?: (dll: string, fn: string) => void;
     } | null = null;
     /** Keep a guest-side setter shadow slot in lock-step with this tracker on every real change,
-     *  regardless of which path drove the change. No-op when the shadow isn't registered. */
+     *  regardless of which path drove the change. No-op when the shadow isn't registered, and
+     *  for a device the tables do not mirror: its state in them would skip the owner's sets. */
     private syncSetterShadow(funcName: string, slot: number, value: number): void {
-        if (this.role === "render") return;
-        let d = this.shadowSyncDispatcher;
-        if (!d) {
-            d = (System.getInstance().process?.dispatcher as typeof this.shadowSyncDispatcher) ?? null;
-            this.shadowSyncDispatcher = d;
-        }
-        d?.writeShadowSlot?.('d3d9', funcName, slot, value);
+        const d = this.mirroredShadows();
+        if (!d) return;
+        d.writeShadowSlot?.('d3d9', funcName, slot, value);
         // The IDirect3DDevice9Ex setter stubs carry their own shadow tables (bound when the
         // first Ex device is created, modules/d3d9/fast-path.ts). They get exactly the writes
         // the base table gets, so either one can be the table a guest call compares against.
         // A no-op until they exist.
         const exName = D3D9EX_SHADOWED_SETTERS[funcName];
-        if (exName !== undefined) d?.writeShadowSlot?.('d3d9', exName, slot, value);
+        if (exName !== undefined) d.writeShadowSlot?.('d3d9', exName, slot, value);
+    }
+
+    /** syncSetterShadow for `count` words of a shader-constant bank from word `baseIdx`; a slot is
+     *  one word of a register. */
+    private syncConstantShadow(
+        funcName: "IDirect3DDevice9_SetVertexShaderConstantF" | "IDirect3DDevice9_SetPixelShaderConstantF",
+        bank: Uint32Array, baseIdx: number, count: number,
+    ): void {
+        const d = this.mirroredShadows();
+        if (!d) return;
+        d.writeShadowRange?.('d3d9', funcName, baseIdx, count, bank);
+        d.writeShadowRange?.('d3d9', D3D9EX_SHADOWED_SETTERS[funcName]!, baseIdx, count, bank);
+    }
+
+    /** The dispatcher, when its shadow tables mirror this device; null otherwise. */
+    private mirroredShadows(): typeof this.shadowSyncDispatcher {
+        if (this.role === "render") return null;
+        let d = this.shadowSyncDispatcher;
+        if (!d) {
+            d = (System.getInstance().process?.dispatcher as typeof this.shadowSyncDispatcher) ?? null;
+            this.shadowSyncDispatcher = d;
+        }
+        const owner = d?.getShadowOwner?.() ?? 0;
+        return owner !== 0 && this.guestPointer !== 0 && owner !== this.guestPointer ? null : d;
     }
 
     private samplerSpecForStage(stage: number): SamplerSpec {
@@ -3189,6 +3215,7 @@ export class D3D9Device {
             d3d9PerfSkip("vsConstantUnchanged");
         } else {
             this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, baseIdx, n);
         }
         if (d3d9WasmArena.isInitialized()) {
             // Mirror from the just-updated authoritative bank (not the raw guest pointer —
@@ -3222,6 +3249,7 @@ export class D3D9Device {
             d3d9PerfSkip("psConstantUnchanged");
         } else {
             this.psConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, baseIdx, n);
         }
         if (d3d9WasmArena.isInitialized()) {
             const count = Math.min(n, max - baseIdx);
@@ -3423,6 +3451,7 @@ export class D3D9Device {
         const changedSwvp = this.copyShaderConstantsFromArray(this.swvpVsConstants, startRegister, data);
         if (changedHw || changedSwvp) {
             this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, startRegister * 4, data.length);
         }
         if (d3d9WasmArena.isInitialized()) {
             const baseIdx = startRegister * 4;
@@ -3456,8 +3485,10 @@ export class D3D9Device {
         const changedSwvp = this.copyShaderConstantBitsFromMem32(
             this.swvpVsConstantBits, baseIdx, mem32, srcIdx, swvpCount,
         );
-        if (changedHw || changedSwvp) this.vsConstantsVersion++;
-        else d3d9PerfSkip("vsConstantUnchanged");
+        if (changedHw || changedSwvp) {
+            this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, baseIdx, hwCount);
+        } else d3d9PerfSkip("vsConstantUnchanged");
         if (!arenaAlreadyUpdated && d3d9WasmArena.isInitialized() && hwCount > 0) {
             d3d9WasmArena.setVertexShaderConstantBits(baseIdx, this.vsConstantBits, hwCount);
         }
@@ -3474,6 +3505,8 @@ export class D3D9Device {
             "ps",
         )) {
             this.psConstantsVersion++;
+            const w = dataPtr >> 2;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, mem32[w + 1]! * 4, mem32[w + 2]! * 4);
         }
     }
 
@@ -3486,6 +3519,7 @@ export class D3D9Device {
         const floatBank = this.psConstants.subarray(0, PS_FLOAT_REGISTER_COUNT * 4);
         if (this.copyShaderConstantsFromArray(floatBank, startRegister, data)) {
             this.psConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, startRegister * 4, data.length);
         }
         if (d3d9WasmArena.isInitialized()) {
             const baseIdx = startRegister * 4;
@@ -5976,6 +6010,8 @@ export class D3D9Device {
         }
         this.textureStageStates.set(key, v);
         this.pipelineStateGeneration++;
+        const shadowSlot = textureStageShadowSlot(stage, type);
+        if (shadowSlot >= 0) this.syncSetterShadow('IDirect3DDevice9_SetTextureStageState', shadowSlot, v);
         // Diagnostic: remember if the title ever requests projective texturing (D3DTTFF_PROJECTED).
         // A per-draw flag toggled on/off is invisible to a between-frames stage-state snapshot, so a
         // sticky counter + flag-union is the reliable "does this game project at all" signal.
@@ -13494,14 +13530,17 @@ export class D3D9Device {
         return [...this.clipPlanes.entries()].map(([index, plane]) => ({ index, plane }));
     }
 
+    /** The float banks as bits, the way the setter shadows hold them. */
+    get vertexConstantWords(): Uint32Array { return this.vsConstantBits; }
+    get pixelConstantWords(): Uint32Array { return this.psConstantBits; }
+
     getVertexShaderConstants(start: number, vector4fCount: number): Float32Array {
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         const out = new Float32Array(count);
         const source = this.softwareVertexProcessing ? this.swvpVsConstants : this.vsConstants;
-        for (let i = 0; i < count && baseIdx + i < source.length; i++) {
-            out[i] = source[baseIdx + i]!;
-        }
+        // A typed-array copy keeps the bits; reading a signalling NaN as a number would not.
+        out.set(source.subarray(baseIdx, baseIdx + count));
         return out;
     }
 
@@ -13519,9 +13558,7 @@ export class D3D9Device {
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         const out = new Float32Array(count);
-        for (let i = 0; i < count && baseIdx + i < this.psConstants.length; i++) {
-            out[i] = this.psConstants[baseIdx + i]!;
-        }
+        out.set(this.psConstants.subarray(baseIdx, baseIdx + count));
         return out;
     }
 
