@@ -358,6 +358,23 @@ const SHADER_INTEGER_REGISTER_COUNT = 16;
 const SHADER_BOOLEAN_REGISTER_COUNT = 16;
 const PS_FLOAT_REGISTER_COUNT = 224;
 
+/** The split encoder consumes this view synchronously. Only a state block retains a copy. */
+function readShaderConstantWords(mem: Uint8Array, ptr: number, words: number): Int32Array | null {
+    const size = words * 4;
+    if (!ptr || ptr + size > mem.byteLength || !isValidAddress(mem, ptr, size, "r")) return null;
+    const bytes = Mem.readBytes(ptr, size);
+    if (!bytes || bytes.byteLength !== size) return null;
+    // x86 accepts unaligned DWORDs, typed arrays require aligned offsets.
+    if (bytes.byteOffset & 3) return new Int32Array(new Uint8Array(bytes).buffer);
+    return new Int32Array(bytes.buffer, bytes.byteOffset, words);
+}
+
+function copyShaderBools(data: Int32Array): Int32Array {
+    const copy = new Int32Array(data.length);
+    for (let i = 0; i < data.length; i++) copy[i] = data[i] ? 1 : 0;
+    return copy;
+}
+
 /**
  * D3D9 diagnostic toggles — the D3D9 half of the DDraw executor's DebugFlags, in the same
  * shape (`gpuToggle` addresses either backend). Each flag deletes exactly ONE pipeline
@@ -3211,25 +3228,17 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        this.setPixelShaderConstantBFromArray(startRegister, data);
-        return D3D_OK;
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setPixelShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
-    /** Replay one recorded BOOL register (state-block Apply). */
     setPixelShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || startRegister + data.length > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         for (let i = 0; i < data.length; i++) this.storePixelShaderConstantB(startRegister + i, data[i] ? 1 : 0);
         return D3D_OK;
     }
@@ -3257,19 +3266,9 @@ export class D3D9Device {
 
     setVertexShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
         const integerLimit = this.softwareVertexProcessing ? 2048 : SHADER_INTEGER_REGISTER_COUNT;
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setVertexShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
@@ -3277,8 +3276,11 @@ export class D3D9Device {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > limit) {
             return D3DERR_INVALIDCALL;
         }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
+        }
         const base = startRegister * 4;
-        const target = this.softwareVertexProcessing ? this.swvpVsIntegerConstants : this.vsIntegerConstants;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
             const index = base + i;
@@ -3297,24 +3299,18 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setPixelShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setPixelShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setPixelShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > SHADER_INTEGER_REGISTER_COUNT) {
             return D3DERR_INVALIDCALL;
+        }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
         }
         const base = startRegister * 4;
         let changed = false;
@@ -3331,24 +3327,18 @@ export class D3D9Device {
 
     setVertexShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
         const boolLimit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantBFromArray(startRegister, data);
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setVertexShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         const limit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
         if (startRegister < 0 || startRegister + data.length > limit) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         let nextMask = this.vsBooleanMask;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
