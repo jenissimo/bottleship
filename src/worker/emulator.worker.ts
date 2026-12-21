@@ -192,6 +192,7 @@ import { SabIoSource } from "./runtime/filesystem/sab-io-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
+import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
@@ -1988,6 +1989,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
+    void pipelineLibrary.open(gameId, "main");
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.

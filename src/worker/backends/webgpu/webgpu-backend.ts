@@ -15,6 +15,7 @@ import {
 } from "./shared/present-geometry";
 
 import { instrumentGpuDeviceCensus } from "./shared/gpu-memory-census";
+import { pipelineLibrary } from "./shared/pipeline-library";
 
 /** A placement with no area: nothing of the source is drawn. */
 const NOTHING: readonly [number, number, number, number] = [0, 0, 0, 0];
@@ -170,6 +171,7 @@ export class WebGPUBackend implements RenderBackend {
     private async adoptDevice(device: GPUDevice): Promise<void> {
         // Byte census for harness `footprint` (estimates; see gpu-memory-census.ts).
         instrumentGpuDeviceCensus(device);
+        pipelineLibrary.attach(device);
         this.device = device;
         this.bcSupported = device.features.has("texture-compression-bc");
         this.queue = device.queue;

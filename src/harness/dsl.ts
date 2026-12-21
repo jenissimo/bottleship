@@ -438,6 +438,8 @@ export class HarnessChain {
     gpuLoseDevice(): this { return this.pushTimed("gpuLoseDevice", [], 30_000); }
     /** Device status/generation plus what TestCooperativeLevel and IsLost would answer now. */
     gpuDeviceState(): this { return this.push("gpuDeviceState", []); }
+    /** Pipelines remembered from earlier sessions, and how many requests found theirs built. */
+    pipelineLibrary(): this { return this.push("pipelineLibrary", []); }
 
     // ── perf (frame profiler / worst-frames, POJO equivalent of the System Profiler) ──
     /** Arm (default) / disarm + optionally reset the worker frame profiler. */
