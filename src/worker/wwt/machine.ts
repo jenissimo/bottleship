@@ -17,6 +17,7 @@ const RESUME_CHUNK = 0x400;
 const IDLE_WASM_BYTES = 32 << 20;
 // Retired threads can leave code on disjoint stacks. Hints are optional, so bound the scan.
 const MAX_STACK_PUBLICATIONS = 64;
+const STACK_WRITE_THRESHOLD = 32;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 type WasmFn = (...args: number[]) => number;
@@ -75,6 +76,8 @@ export class BottleShipMachine implements WwtMachine {
     // Page contents that every translation linked on the page is known to match. Data next to
     // code makes the guest store there far more often than it changes the code.
     private readonly checkedPages = new Map<number, Uint32Array>();
+    private lastStackPage = -1;
+    private stackWrites = 0;
     private readonly stackCode = new Set<CodeSnapshot>();
     private changedFrom = 0;
     private changedEnd = 0;
@@ -254,6 +257,22 @@ export class BottleShipMachine implements WwtMachine {
                 retired = true;
             }
         }
+        // Guest-generated thunks have no host publication. Tolerate short bursts
+        // of writes so an occasional push does not churn the translation cache.
+        if (page !== this.lastStackPage) {
+            this.lastStackPage = page;
+            this.stackWrites = 0;
+        }
+        if (!modules.size || ++this.stackWrites < STACK_WRITE_THRESHOLD) return retired;
+        this.stackWrites = 0;
+        if ((globalThis as { __wwtKeepGuestStackCode?: boolean }).__wwtKeepGuestStackCode) return retired;
+        for (const module of modules) {
+            // Crossing blocks rooted elsewhere still need ordinary write checks.
+            if (module.root === undefined || module.root >>> 12 !== page || !module.code) continue;
+            this.setAside(module);
+            this.translationStats.smcStackEvictions++;
+            retired = true;
+        }
         return retired;
     }
 
@@ -270,7 +289,7 @@ export class BottleShipMachine implements WwtMachine {
             return true;
         }
         let stackPage = -1;
-        if (this.stackCode.size && resumePc !== undefined) {
+        if (resumePc !== undefined) {
             const esp = this.words[((cpu + this.abi.cpu.GPR) >>> 2) + 4];
             if (esp >>> 12 !== resumePc >>> 12) stackPage = esp >>> 12;
         }
