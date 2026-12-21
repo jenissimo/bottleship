@@ -318,3 +318,37 @@ test("FFP indexed counts match pass calls across merge boundaries", async () => 
         expect(r.stats.batchedDraws).toBe(3);
     }
 });
+
+describe("non-indexed MegaBatch triangle boundaries", () => {
+    const draw = (start: number, count: number, slot = 7): Draw => ({
+        firstVertex: start, vertexCount: count, drawIndex: slot,
+        vertexBufferOffset: start * STRIDE, vertexBufferSize: count * STRIDE,
+    });
+
+    test("contiguous lists and expanded fans keep every vertex and the original uniform slot", async () => {
+        for (const type of [TRIANGLELIST, TRIANGLEFAN]) {
+            const buffer = fakeGpu().newBuffer(32 * STRIDE);
+            buffer.bytes.set(vertices(32, 1));
+            const draws = [draw(2, 3), draw(5, 6), draw(11, 3), draw(14, 3, 8), draw(17, 3, 8)];
+            const r = await rig();
+            r.flush(buffer, draws, type);
+            expect(execute(r.calls)).toEqual(expected(buffer, [draw(2, 12), draw(14, 6, 8)]));
+            expect(r.stats.batchedDraws).toBe(5);
+            expect(r.stats.megaDrawsEncoded).toBe(2);
+        }
+    });
+
+    test("gaps, partial triangles, different slots and strips keep their own draws", async () => {
+        const buffer = fakeGpu().newBuffer(32 * STRIDE);
+        buffer.bytes.set(vertices(32, 10));
+        for (const [type, draws] of [
+            [TRIANGLELIST, [draw(0, 3), draw(4, 3), draw(7, 4), draw(11, 3), draw(14, 3, 0)]],
+            [TRIANGLESTRIP, [draw(0, 3), draw(3, 6)]],
+            [TRIANGLEFAN, [draw(0, 3), draw(3, 2), draw(5, 3)]],
+        ] as const) {
+            const r = await rig();
+            r.flush(buffer, [...draws], type);
+            expect(execute(r.calls)).toEqual(expected(buffer, [...draws]));
+        }
+    });
+});

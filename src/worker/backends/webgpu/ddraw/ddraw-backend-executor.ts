@@ -2881,17 +2881,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                                      primitiveType === D3DPT_TRIANGLEFAN;
 
         // Get MegaBatch pipeline for comparison (cached, very fast lookup)
-        const megaBatchPipeline = megaBatchEnabled && isBatchablePrimitive
-            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
-                vertexType,
-                primitiveType,
-                this.ffpStages,
-                false,
-                renderStates,
-                texture,
-                fromD3D8,
-            )
-            : null;
+        const megaBatchPipeline = isBatchableHint ? prepareResult.pipeline
+            : megaBatchEnabled && isBatchablePrimitive
+                ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                    vertexType, primitiveType, this.ffpStages, false, renderStates, texture, fromD3D8,
+                )
+                : null;
 
         // Normalize viewport once — used in canBatch check and in currentBatch creation below.
         const vpX = viewport.x || 0;
@@ -3566,17 +3561,12 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                                      primitiveType === D3DPT_TRIANGLEFAN;
 
         const _tSPipe = drawCostProfiler.now();
-        const megaBatchPipeline = megaBatchEnabled && isBatchablePrimitive
-            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
-                vertexType,
-                primitiveType,
-                this.ffpStages,
-                false,
-                renderStates,
-                texture,
-                fromD3D8,
-            )
-            : null;
+        const megaBatchPipeline = isBatchableHint ? prepareResult.pipeline
+            : megaBatchEnabled && isBatchablePrimitive
+                ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                    vertexType, primitiveType, this.ffpStages, false, renderStates, texture, fromD3D8,
+                )
+                : null;
         drawCostProfiler.add(DC.s_pipe, _tSPipe);
 
         // Normalize viewport once — used in canBatch check and in currentBatch creation below.
@@ -5426,16 +5416,13 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         drawCostProfiler.add(DC.p_uni, _tPUni);
 
         const _tPPipe = drawCostProfiler.now();
-        const pipeline = this.pipelineFactory.getOrCreatePipeline(
-            vertexType,
-            primitiveType,
-            stages,
-            stages.missingMask !== 0,
-            renderStates,
-            texture,
-            directVertex,
-            fromD3D8,
-        );
+        const pipeline = skipLegacyUniform
+            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                vertexType, primitiveType, stages, false, renderStates, texture, fromD3D8,
+            )
+            : this.pipelineFactory.getOrCreatePipeline(
+                vertexType, primitiveType, stages, stages.missingMask !== 0, renderStates, texture, directVertex, fromD3D8,
+            );
         drawCostProfiler.add(DC.p_pipe, _tPPipe);
 
         pr.uniformOffset = uniformOffset;
@@ -5819,11 +5806,24 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, rangeStart, rangeEnd - rangeStart);
                     this.renderStats.vertexRangeBinds++;
                 }
-                for (const draw of batch.draws) {
+                const mergeTriangles = oneRange &&
+                    (batch.primitiveType === D3DPT_TRIANGLELIST || batch.primitiveType === D3DPT_TRIANGLEFAN);
+                for (let i = 0; i < batch.draws.length; i++) {
+                    const draw = batch.draws[i];
                     if (draw.vertexCount <= 0) continue;
                     if (skipMinIdx && draw.vertexCount >= skipMinIdx) { this.opLog(`SKIP-DRAW v=${draw.vertexCount}`); continue; }
 
                     const vertexOffset = draw.vertexBufferOffset ?? ((draw.firstVertex ?? 0) * stride);
+                    let count = draw.vertexCount;
+                    if (mergeTriangles && count % 3 === 0) {
+                        while (i + 1 < batch.draws.length) {
+                            const next = batch.draws[i + 1];
+                            if (next.drawIndex !== draw.drawIndex || next.vertexCount <= 0 || next.vertexCount % 3 !== 0 ||
+                                (next.vertexBufferOffset ?? next.firstVertex * stride) !== vertexOffset + count * stride) break;
+                            count += next.vertexCount;
+                            i++;
+                        }
+                    }
                     let firstVertex = 0;
                     if (oneRange) {
                         firstVertex = (vertexOffset - rangeStart) / stride;
@@ -5833,14 +5833,14 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
                     }
                     // firstInstance = drawIndex: shader indexes draws[] via @builtin(instance_index)
                     this.currentRenderPass!.draw(
-                        draw.vertexCount,
+                        count,
                         1,
                         firstVertex,
                         draw.drawIndex ?? 0
                     );
                     this.renderStats.megaDrawsEncoded++;
                     actualDrawCalls++;
-                    totalVertexBytes += draw.vertexCount * stride;
+                    totalVertexBytes += count * stride;
                 }
             }
         } else {
