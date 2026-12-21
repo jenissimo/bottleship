@@ -67,6 +67,8 @@ export interface PipelineInfo {
     /** Optional exact-instancing variant. It differs only in binding 0 (VS constants in
      * instance-indexed read-only storage); the recorder continues to name the normal id. */
     megaBatch?: { pipeline: GPURenderPipeline; vsSlotBytes: number };
+    /** Builds `megaBatch`; present until the first run that asks for the variant. */
+    buildMegaBatch?: () => void;
 }
 
 /** Vertex-buffer slots the encoder tracks; D3D9 advertises 16 streams. */
@@ -1205,6 +1207,22 @@ export class D3D9BackendExecutor {
         }
     }
 
+    deferMegaBatchPipeline(pipelineId: number, build: () => void): void {
+        const info = this.pipelineInfo[pipelineId];
+        if (info?.programmable) info.buildMegaBatch = build;
+    }
+
+    /** The variant for an arena run, built on the first request. A refused build is not retried. */
+    megaBatchVariant(pipelineId: number): PipelineInfo["megaBatch"] {
+        const info = this.pipelineInfo[pipelineId];
+        const build = info?.buildMegaBatch;
+        if (build && this.megaBatchEnabled()) {
+            info.buildMegaBatch = undefined;
+            build();
+        }
+        return info?.megaBatch;
+    }
+
     attachMegaBatchPipeline(pipelineId: number, pipeline: GPURenderPipeline, vsSlotBytes: number): void {
         const info = this.pipelineInfo[pipelineId];
         if (!info?.programmable || vsSlotBytes <= 0 || (vsSlotBytes & 15) !== 0) return;
@@ -1863,7 +1881,7 @@ export class D3D9BackendExecutor {
         let requestedSlots = 0;
         for (let runIndex = 0; runIndex < frame.arenaIndexedRuns.length; runIndex++) {
             const run = frame.arenaIndexedRuns[runIndex]!;
-            const mega = this.pipelineInfo[run.pipelineId]?.megaBatch;
+            const mega = this.megaBatchVariant(run.pipelineId);
             if (!mega) {
                 this.metrics.megaBatchRunsWithoutPipeline++;
                 continue;
