@@ -8,6 +8,9 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { stubsPreserveEflags, type StubAllocator } from '../../core/thunking/thunk-memory-manager';
 
+/** this, Offset, Size, ppData, Flags. */
+export const MAPPED_LOCK_ARGS = 5;
+
 /** "Unknown" in a shadow slot: the next set of that slot passes through. */
 export const SHADOW_SENTINEL = 0x80000000;
 
@@ -768,6 +771,117 @@ export function writeStructCaptureTrampoline(
     Logger.log(LogCategory.SYSTEM,
         `StructCapture trampoline: 0x${trampStart.toString(16)} (args=${argCount} ptrIdx=${ptrArgIndex} payload=${payloadDwords}dw stride=${strideBytes})`);
     return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
+/** Where a mapped-lock trampoline finds its answer and which locks it may give. */
+export interface MappedLockSpec {
+    /** Object field holding the guest address of the storage. */
+    baseField: number;
+    /** Object field holding the storage size in bytes; 0 = not published, so every lock traps. */
+    sizeField: number;
+    /** Flags a lock must carry to be answered here: the promise not to touch bytes in use. */
+    needFlags: number;
+    /** Flags that send a lock to the trap even so. */
+    trapFlags: number;
+}
+
+/**
+ * GENERIC guest-side answer for a stdcall `Lock(this, Offset, Size, ppData, Flags)` on a
+ * resource whose storage is one guest allocation for its whole life: the pointer is
+ * `base + Offset`, which the guest can compute itself. The call then goes into the ring, so the
+ * module's bookkeeping runs at the next drain, in order with the setters and draws around it.
+ *
+ * Only a lock that promises not to overwrite bytes in use may skip the trap. For every other
+ * one the trap's drain is what lets the work already in the ring read the old bytes before the
+ * caller writes new ones; that is also why the matching Unlock may ride the ring after ANY lock.
+ *
+ * A range that does not fit, a null `this` or `ppData`, and a full ring take the OUT trap, whose
+ * handler owns the errors. The pointer is stored BEFORE the ring entry is written: a fault on
+ * `ppData` then leaves no entry behind.
+ *
+ * The returned code region must be scheduler-registered non-preemptible by the caller.
+ */
+export function writeMappedLockTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+    spec: MappedLockSpec,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const { baseField, sizeField, needFlags, trapFlags } = spec;
+    if ([baseField, sizeField].some(f => f < 4 || f > 0x7c || (f & 3) !== 0) || baseField === sizeField
+        || needFlags === 0 || (needFlags & trapFlags) !== 0) {
+        throw new Error(`writeMappedLockTrampoline: bad spec ${JSON.stringify(spec)}`);
+    }
+    const CODE_SIZE = 224;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+
+    const ARGS = MAPPED_LOCK_ARGS;
+    const stride = (ARGS + 1) * 4;
+    const retPop = ARGS * 4;
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // 3 pushes (edx,ebx,ecx) [+ flags] + retAddr: stdcall arg i at [esp+16+pf+4i].
+    const argDisp = (i: number) => 16 + pf + i * 4;
+    const outPatch: number[] = [];
+    const jccOut = (cc: number) => { w8(0x0F); w8(cc); outPatch.push(off); w32(0); };
+
+    const trampAddr = off;
+    if (pf) w8(0x9C);                                            // pushfd
+    w8(0x52); w8(0x53); w8(0x51);                                // push edx,ebx,ecx
+    w8(0x8B); w8(0x4C); w8(0x24); w8(argDisp(4));                // mov ecx, [esp+Flags]
+    w8(0x81); w8(0xE1); w32(needFlags | trapFlags);              // and ecx, need|trap
+    w8(0x81); w8(0xF9); w32(needFlags);                          // cmp ecx, need
+    jccOut(0x85);                                                // jne .out
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                           // mov edx, [ctrlAddr]
+    w8(0x81); w8(0xFA); w32(capacity - stride);                  // cmp edx, capacity-stride
+    jccOut(0x8D);                                                // jge .out
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(0));                // mov ebx, [esp+this]
+    w8(0x85); w8(0xDB);                                          // test ebx, ebx
+    jccOut(0x84);                                                // jz .out
+    w8(0x8B); w8(0x4B); w8(sizeField);                           // mov ecx, [ebx+size]
+    w8(0x2B); w8(0x4C); w8(0x24); w8(argDisp(1));                // sub ecx, [esp+Offset]
+    jccOut(0x86);                                                // jbe .out  (nothing past Offset)
+    w8(0x39); w8(0x4C); w8(0x24); w8(argDisp(2));                // cmp [esp+Size], ecx
+    jccOut(0x87);                                                // ja .out
+    w8(0x8B); w8(0x4B); w8(baseField);                           // mov ecx, [ebx+base]
+    w8(0x03); w8(0x4C); w8(0x24); w8(argDisp(1));                // add ecx, [esp+Offset]
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(3));                // mov ebx, [esp+ppData]
+    w8(0x85); w8(0xDB);                                          // test ebx, ebx
+    jccOut(0x84);                                                // jz .out
+    w8(0x89); w8(0x0B);                                          // mov [ebx], ecx
+    w8(0xBB); w32(dataBase);                                     // mov ebx, dataBase
+    w8(0x03); w8(0xDA);                                          // add ebx, edx
+    w8(0x89); w8(0x03);                                          // mov [ebx], eax (funcId)
+    for (let i = 0; i < ARGS; i++) {
+        w8(0x8B); w8(0x4C); w8(0x24); w8(argDisp(i));            // mov ecx, [esp+arg i]
+        w8(0x89); w8(0x4B); w8((i + 1) * 4);                     // mov [ebx+(i+1)*4], ecx
+    }
+    w8(0x83); w8(0x05); w32(ctrlAddr); w8(stride);               // add dword [ctrlAddr], stride
+    w8(0x59); w8(0x5B); w8(0x5A);                                // pop ecx,ebx,edx
+    w8(0xBA); w32(0xB077);                                       // mov edx, 0xB077
+    w8(0x31); w8(0xC0);                                          // xor eax, eax
+    if (pf) w8(0x9D);                                            // popfd
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);       // ret retPop
+
+    const outAddr = off;                                         // .out: OUT-trap fallback
+    w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);                                                    // out dx, eax (EAX = funcId)
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);
+    for (const p of outPatch) dv.setInt32(p, outAddr - (p + 4), true);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeMappedLockTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM,
+        `MappedLock trampoline: 0x${trampAddr.toString(16)} (base@+${baseField} size@+${sizeField} ` +
+        `need=0x${needFlags.toString(16)} trap=0x${trapFlags.toString(16)})`);
+    return { trampAddr, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 
 /**

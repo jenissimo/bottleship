@@ -41,6 +41,7 @@ import { reopenSetterShadowGate } from './state-block-shadow-window';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
+import { GUEST_BUFFER_LOCK } from '../d3d-common/guest-buffer-lock';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
 import {
@@ -554,10 +555,8 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // lease — the buffer stores own their memory and track the lock in lockedPtrs/
     // lockedSizes themselves, which unlock() checks).
     //
-    // FastPath (OUT trap), NOT write-buffer: Lock returns a pointer the guest
-    // dereferences on the very next instruction, so it cannot be deferred to a drain;
-    // and a deferred Unlock would read the guest bytes at drain time, after a later
-    // Lock(DISCARD) may have refilled the same range. The trap-time drain of the ring
+    // These answer every Lock the guest-side trampoline below does not (DISCARD, plain,
+    // READONLY, errors) and a full ring. The trap-time drain of the ring
     // (handlePortWrite → drainWriteBuffer) keeps both correctly ordered against the
     // buffered setters and draws.
     //
@@ -865,6 +864,32 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
             }, true, 0, { barrier: true });
     }
 
+    // Buffer Lock/Unlock on the ring. The guest answers a NOOVERWRITE lock itself
+    // (d3d-common/guest-buffer-lock.ts) and every other lock traps, which drains the ring
+    // first. That is what lets an Unlock wait for the drain after ANY lock: nothing may
+    // overwrite the bytes it copies before a trap has run it.
+    // Kill-switch (A/B): globalThis.__noLockWbuf.
+    if (typeof baseOnly?.registerMappedLockWriteBufferFunction === 'function') {
+        for (const [iface, lockFn, unlockFn] of [
+            ['IDirect3DVertexBuffer9', 'lockVertexBuffer', 'unlockVertexBuffer'],
+            ['IDirect3DIndexBuffer9', 'lockIndexBuffer', 'unlockIndexBuffer'],
+        ] as const) {
+            // Lock(thisPtr, OffsetToLock, SizeToLock, ppbData, Flags)
+            baseOnly.registerMappedLockWriteBufferFunction('d3d9', `${iface}_Lock`,
+                (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                    const pBuf = mem32[ptr >> 2]!;
+                    resourceToDevice.get(pBuf)?.[lockFn](
+                        pBuf, mem32[(ptr + 4) >> 2]!, mem32[(ptr + 8) >> 2]!, mem32[(ptr + 16) >> 2]!);
+                }, GUEST_BUFFER_LOCK);
+
+            // Unlock(thisPtr)
+            baseOnly.registerWriteBufferFunction('d3d9', `${iface}_Unlock`, 1,
+                (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                    const pBuf = mem32[ptr >> 2]!;
+                    resourceToDevice.get(pBuf)?.[unlockFn](pBuf, mem8);
+                }, true, 0, { barrier: true, readsGuest: true });
+        }
+    }
     // ── State-block Capture/Apply on the ring ────────────────────────────────
     // Both are barriers: Capture READS device state and Apply WRITES it, so the coalescer may
     // not move a setter across either.

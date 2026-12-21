@@ -39,6 +39,7 @@ import { isBitmapTexture, isRenderSurface } from '../../modules/ddraw/com-object
 import { lockCostProfiler, LP, LC } from '../ddraw/lock-cost-profiler';
 import { decideD3D8LockSync, noteD3D8Lock } from './lock-flags';
 import { noteReadLockServedStale } from '../ddraw/lock-flags';
+import { publishBufferStorage } from '../d3d-common/guest-buffer-lock';
 import { d3d8Census, noteD3D8BufferLock } from './census';
 
 import {
@@ -540,6 +541,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const vbPtr = createComObject(vtableAddr);
         device.registerVertexBuffer(vbPtr, guestPtr, Length, FVF, Usage, Pool);
         resourceToDevice.set(vbPtr, device);
+        publishBufferStorage(vbPtr, guestPtr, Length);
 
         Mem.writeUint32(ppVB, vbPtr);
         d3d8Census.createVertexBuffer++;
@@ -582,6 +584,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const ibPtr = createComObject(vtableAddr);
         device.registerIndexBuffer(ibPtr, guestPtr, Length, Format, Usage, Pool);
         resourceToDevice.set(ibPtr, device);
+        publishBufferStorage(ibPtr, guestPtr, Length);
 
         Mem.writeUint32(ppIB, ibPtr);
         d3d8Census.createIndexBuffer++;
