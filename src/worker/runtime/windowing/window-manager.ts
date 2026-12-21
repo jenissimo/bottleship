@@ -849,6 +849,11 @@ export class WindowManager {
         this.zOrder.splice(idx + 1, 0, hwnd);
     }
 
+    /** Live list for synchronous queries. Use getZOrder() across callbacks. */
+    get desktopZOrder(): readonly number[] {
+        return this.zOrder;
+    }
+
     /** Query the desktop sibling list without allocating a snapshot for each GetWindow call. */
     getZOrderWindow(hwnd: number, relation: 'first' | 'last' | 'next' | 'prev'): number {
         const idx = this.zOrder.indexOf(hwnd);

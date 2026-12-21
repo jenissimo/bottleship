@@ -19,10 +19,9 @@ export interface WindowInfo {
     height: number;
     parent?: number;
     /**
-     * THE Z-ORDER sibling list, front-to-back: children[0] is topmost (GW_CHILD), +1 is
-     * GW_HWNDNEXT. It is the ONLY ordering — Win32 has the sibling list serve as Z-order,
-     * paint order (getChildrenInPaintOrder), hit-test order AND the order the dialog
-     * manager walks for tab stops and WS_GROUP ranges.
+     * Front-to-back order shared by paint, hit testing, and dialog navigation.
+     * Also retains owned windows for teardown. Only WS_CHILD entries belong to
+     * this parent's sibling list; owned popups have a separate desktop Z-order.
      *
      * So a new CHILD is APPENDED, whoever creates it: Windows puts a child at the bottom of
      * its parent's list, pinned by Wine's test_children_zorder (which runs against Windows) — creation order == list order, which is what makes a
@@ -291,6 +290,25 @@ export function reorderChildInParent(childHwnd: number, insertAfter: number): vo
     }
 }
 
+export function isChildOf(win: WindowInfo | undefined, parent: number): boolean {
+    return !!win && win.parent === parent && (win.style & 0x40000000 /* WS_CHILD */) !== 0;
+}
+
+// Crossing into the desktop list mid-walk can send a recursive enumerator back to its root.
+function scanChildren(parent: WindowInfo, start: number, step: number): number {
+    const children = parent.children;
+    for (let i = start; i >= 0 && i < children.length; i += step) {
+        const hwnd = children[i]!;
+        if (isChildOf(windows.get(hwnd), parent.handle)) return hwnd;
+    }
+    return 0;
+}
+
+export function getTopChild(hwnd: number): number {
+    const parent = windows.get(hwnd);
+    return parent ? scanChildren(parent, 0, 1) : 0;
+}
+
 /** FIRST/LAST/NEXT/PREV use one complete sibling list, including owned desktop popups. */
 export function getZOrderWindow(hwnd: number, relation: 'first' | 'last' | 'next' | 'prev'): number {
     const win = windows.get(hwnd);
@@ -298,13 +316,13 @@ export function getZOrderWindow(hwnd: number, relation: 'first' | 'last' | 'next
     if ((win.style & 0x40000000 /* WS_CHILD */) === 0) {
         return System.getInstance().windowManager.getZOrderWindow(hwnd, relation);
     }
-    const siblings = windows.get(win.parent ?? 0)?.children;
-    if (!siblings) return 0;
-    const idx = siblings.indexOf(hwnd);
+    const parent = windows.get(win.parent ?? 0);
+    if (!parent) return 0;
+    const idx = parent.children.indexOf(hwnd);
     if (idx < 0) return 0;
-    const target = relation === 'first' ? 0 : relation === 'last' ? siblings.length - 1
-        : relation === 'next' ? idx + 1 : idx - 1;
-    return siblings[target] ?? 0;
+    const step = relation === 'last' || relation === 'prev' ? -1 : 1;
+    const start = relation === 'first' ? 0 : relation === 'last' ? parent.children.length - 1 : idx + step;
+    return scanChildren(parent, start, step);
 }
 
 /** GW_HWNDNEXT / GW_HWNDPREV in the window's child or desktop sibling list. */
