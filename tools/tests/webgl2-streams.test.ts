@@ -44,7 +44,7 @@ test("reuse only identical streams on the same vertex array and refresh dynamic 
     expect(calls.vertexAttribIPointer.map((c) => c.at(-1))).toEqual([2, 18, 2]);
     expect(calls.useProgram.length).toBe(2);
     expect(calls.colorMask.length).toBe(4);
-    expect(calls.vertexAttribDivisor).toEqual([[0, 0], [1, 1], [0, 0], [1, 1]]);
+    expect(calls.vertexAttribDivisor).toEqual([[0, 0], [1, 1]]);
     for (const command of commands) command();
     expect(calls.vertexAttribPointer.length).toBe(10);
 });
@@ -99,4 +99,43 @@ test("bind only changed ranges, texture levels and samplers, snapshotting ordere
     expect(calls.bindTexture).toHaveLength(2);
     expect(calls.bindBufferRange).toHaveLength(6);
     expect(calls.uniform1i).toHaveLength(2);
+});
+
+test("offset array draws only for vertex-independent shaders and reuse layouts across switches", () => {
+    const calls: Record<string, unknown[][]> = {};
+    const gl = new Proxy({} as WebGL2RenderingContext, {
+        get: (_, key: string) => (...args: unknown[]) => (calls[key] ??= []).push(args),
+    });
+    function pipeline(arrayStride: number, readsVertexId = false) {
+        return {
+            linked: { program: {}, blocks: [], images: [], readsVertexId },
+            configureColor() {},
+            vertex: { buffers: [{ arrayStride, attributes: [{ shaderLocation: 0, format: "float32", offset: 0 }] }] },
+        } as unknown as Pipeline;
+    }
+    const desc = { colorAttachments: [{ view: { texture: { width: 10, height: 10, face: () => 0 }, mipLevel: 0 } }] };
+    const commands: (() => void)[] = [];
+    const pass = recordPass(gl, () => { throw Error(); }, desc as Parameters<typeof recordPass>[2], commands, () => {});
+    const buffer = { bind: () => {} } as unknown as BufferResource;
+    pass.setPipeline(pipeline(8));
+    pass.setVertexBuffer(0, buffer, 12);
+    pass.draw(3, 1, 2);
+    pass.setVertexBuffer(0, buffer, 28);
+    pass.draw(3);
+    pass.setPipeline(pipeline(12));
+    pass.draw(3);
+    pass.setPipeline(pipeline(8));
+    pass.draw(3);
+    pass.setPipeline(pipeline(8, true));
+    pass.draw(3);
+    pass.setIndexBuffer(buffer, "uint16");
+    pass.drawIndexed(3, 1, 1, 2);
+    pass.drawIndexed(3, 1, 2, 2);
+    pass.end();
+    for (const command of commands) command();
+    expect(calls.drawArraysInstanced.map(c => c[1])).toEqual([3, 3, 2, 3, 0]);
+    expect(calls.drawElementsInstanced.map(c => c[3])).toEqual([2, 4]);
+    expect(calls.vertexAttribPointer.map(c => c.at(-1))).toEqual([4, 4, 28, 44]);
+    expect(calls.createVertexArray).toHaveLength(2);
+    expect(calls.deleteVertexArray).toHaveLength(2);
 });

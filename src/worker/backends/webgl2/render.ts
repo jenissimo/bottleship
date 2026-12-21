@@ -29,6 +29,7 @@ export type Pipeline = GPURenderPipelineDescriptor & {
     linked?: ReturnType<typeof link>;
     streams?: ReturnType<typeof vertexStreams>;
     unitsAssigned?: boolean;
+    layoutKey?: string;
     configureColor(): void;
     getBindGroupLayout(index: number): GroupLayout;
 };
@@ -224,7 +225,9 @@ export function recordPass(
     let pipeline: Pipeline;
     let applied: Pipeline | undefined;
     let appliedStencil = 0;
-    const inputs: Slot[] = [];
+    type ArrayState = { vao: WebGLVertexArrayObject; inputs: Slot[]; index?: BufferResource };
+    const arrays = new Map<string, ArrayState>();
+    let current: ArrayState | undefined;
     let index: Slot;
     let index32 = false;
     let stencil = 0;
@@ -236,14 +239,13 @@ export function recordPass(
     const samplers: (WebGLSampler | null)[] = [];
     let activeUnit = -1;
     let fb: WebGLFramebuffer | null;
-    let vao: WebGLVertexArrayObject | null;
+
     commands.push(() => {
         applied = undefined;
         uniforms.length = textures.length = samplers.length = 0;
         activeUnit = -1;
         fb = gl.createFramebuffer();
-        vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
+        current = undefined;
         gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.disable(gl.SCISSOR_TEST);
         gl.colorMask(true, true, true, true);
@@ -334,21 +336,42 @@ export function recordPass(
             }
             p.unitsAssigned = true;
             const streams = (p.streams ??= vertexStreams(gl, p));
+            if (changed) {
+                const key = p.layoutKey ??= JSON.stringify(streams);
+                let state = arrays.get(key);
+                if (!state) {
+                    const vao = gl.createVertexArray();
+                    if (!vao) throw new Error("WebGL2 vertex array allocation failed");
+                    state = { vao, inputs: [] };
+                    arrays.set(key, state);
+                }
+                if (state !== current) {
+                    gl.bindVertexArray(state.vao);
+                    current = state;
+                }
+            }
+            const inputs = current!.inputs;
+            let firstVertex = first;
             for (const stream of streams) {
                 if (!stream) continue;
                 const { slot, stride, perInstance, attributes } = stream;
                 const range = slots[slot];
                 if (!range) throw new Error("Missing WebGL2 vertex stream");
-                const offset = range.offset + stride * (perInstance ? start : base);
+                let offset = range.offset + stride * (perInstance ? start : base);
+                if (!indexed && !perInstance && streams.length === 1 && stride && !data.readsVertexId) {
+                    const skip = Math.floor(offset / stride);
+                    offset -= skip * stride;
+                    firstVertex += skip;
+                }
                 const last = inputs[slot];
-                if (!changed && last.buffer === range.buffer && last.offset === offset) continue;
+                if (last && last.buffer === range.buffer && last.offset === offset) continue;
                 if (last) {
                     last.buffer = range.buffer;
                     last.offset = offset;
                 } else inputs[slot] = { buffer: range.buffer, offset };
                 range.buffer.bind(gl.ARRAY_BUFFER);
                 for (const a of attributes) {
-                    if (changed) {
+                    if (!last) {
                         gl.enableVertexAttribArray(a.loc);
                         gl.vertexAttribDivisor(a.loc, perInstance ? 1 : 0);
                     }
@@ -365,7 +388,10 @@ export function recordPass(
                 "triangle-strip": gl.TRIANGLE_STRIP,
             }[p.primitive?.topology ?? "triangle-list"];
             if (indexed) {
-                index.buffer.bind(gl.ELEMENT_ARRAY_BUFFER);
+                if (current!.index !== index.buffer) {
+                    index.buffer.bind(gl.ELEMENT_ARRAY_BUFFER);
+                    current!.index = index.buffer;
+                }
                 gl.drawElementsInstanced(
                     mode,
                     count,
@@ -373,7 +399,7 @@ export function recordPass(
                     index.offset + first * (index32 ? 4 : 2),
                     instances,
                 );
-            } else gl.drawArraysInstanced(mode, first, count, instances);
+            } else gl.drawArraysInstanced(mode, firstVertex, count, instances);
         });
     }
     return {
@@ -431,7 +457,8 @@ export function recordPass(
         end() {
             commands.push(() => {
                 gl.bindVertexArray(null);
-                gl.deleteVertexArray(vao);
+                for (const state of arrays.values()) gl.deleteVertexArray(state.vao);
+                arrays.clear();
                 gl.deleteFramebuffer(fb);
             });
         },

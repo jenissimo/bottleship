@@ -90,5 +90,5 @@ export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs
             if (location) images.push({ key, sampler, location });
         }
     }
-    return { program, blocks, images };
+    return { program, blocks, images, readsVertexId: /\bgl_VertexID\b/.test(shaders[0].code) };
 }
