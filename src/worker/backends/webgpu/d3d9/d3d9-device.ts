@@ -712,6 +712,7 @@ export class D3D9Device {
      *  behind that another frame may be recorded (back-pressure; see split.ts). */
     splitPresentGate: (() => Promise<void>) | null = null;
     splitPresentReady: (() => boolean) | null = null;
+    splitReplayGate: ((method: string) => Promise<void> | null) | null = null;
     /** Guest-side Presents that completed synchronously / that parked the guest thread. */
     presentsReleased = 0;
     presentParks = 0;
@@ -2349,6 +2350,12 @@ export class D3D9Device {
         }
     }
 
+    /** SRGBWRITEENABLE changes the color attachment view format: the command stream is split
+     *  before it applies, so a pass and its pipelines use one format. */
+    renderStateEndsPass(state: number, value: number): boolean {
+        return state === D3DRS_SRGBWRITEENABLE && this.stateTracker.getRenderState(state) !== value && this.hasPendingWork();
+    }
+
     setRenderState(state: number, value: number): number {
         d3d9PerfInc("setRenderState");
         if (!Number.isInteger(state) || state < 0 || state >= 256) {
@@ -2367,13 +2374,7 @@ export class D3D9Device {
             this.syncSetterShadow('IDirect3DDevice9_SetRenderState', state, this.stateTracker.getRenderState(state));
             return 0;
         }
-        // SRGBWRITEENABLE changes the color attachment view format. Split the
-        // command stream before applying it so a pass and its pipelines use one format.
-        if (state === D3DRS_SRGBWRITEENABLE
-            && this.stateTracker.getRenderState(state) !== value
-            && this.hasPendingWork()) {
-            this.submitFrame(false);
-        }
+        if (this.renderStateEndsPass(state, value)) this.submitFrame(false);
         if (d3d9WasmArena.isInitialized()) d3d9WasmArena.setRenderState(state, value);
         if (!this.noteRenderStateWrite(state, value)) {
             d3d9PerfSkip("setRenderState");
@@ -2599,6 +2600,27 @@ export class D3D9Device {
             recordGpuError("scope", site, String(error));
             Logger.error(LogCategory.D3D9, `[D3D9] shader compilation inspection failed at ${site}: ${error}`);
         });
+    }
+
+    /** Build synchronously, with the validation error observed. A scope left open by a throw would
+     *  swallow the errors of everything built after it. */
+    private createPipeline(
+        device: GPUDevice, descriptor: GPURenderPipelineDescriptor, pair: ShaderPairDiagnosticRecord | null, site: string,
+    ): GPURenderPipeline {
+        device.pushErrorScope("validation");
+        let pipeline: GPURenderPipeline;
+        try {
+            pipeline = device.createRenderPipeline(descriptor);
+        } catch (error) {
+            void device.popErrorScope().catch(() => undefined);
+            if (pair) {
+                pair.build = "failed";
+                pair.error = String(error);
+            }
+            throw error;
+        }
+        this.observePipelineValidation(device, pair, site);
+        return pipeline;
     }
 
     private observePipelineValidation(
@@ -10737,11 +10759,8 @@ export class D3D9Device {
 
         // A throw here (an unsupported format, a layout the shader disagrees with) must cost
         // this draw alone — uncaught it unwinds through the recorder and the whole frame dies.
-        let pipeline: GPURenderPipeline;
-        let countingDescriptor: GPURenderPipelineDescriptor;
-        gpuDevice.pushErrorScope("validation");
         try {
-            pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
+            const descriptor: GPURenderPipelineDescriptor = {
                 // Shared explicit layout when the FFP dynamic-offset shape is on (one cached bind
                 // group serves every FFP draw); WebGPU's implicit per-pipeline layout otherwise.
                 layout: this.backendExecutor.getFfpPipelineLayout(cubeMask),
@@ -10769,22 +10788,20 @@ export class D3D9Device {
                     mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
                 },
                 depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS),
-            });
+            };
+            // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
+            // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
+            const pipelineId = this.backendExecutor.registerPipeline(
+                { device: gpuDevice, descriptor, now: () => this.createPipeline(gpuDevice, descriptor, null, "ffp-pipeline") },
+                hasTexture, false, ffpStageCount,
+                layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask, countingSource);
+            d3d9NoteFfpSamplerDims(cubeMask);
+            this.pipelineCache.set(cacheKey, pipelineId);
+            return pipelineId;
         } catch (e) {
-            void gpuDevice.popErrorScope().catch(() => undefined);
             Logger.error(LogCategory.D3D9, `[D3D9] fixed-function pipeline build failed: ${e}`);
             return -1;
         }
-        this.observePipelineValidation(gpuDevice, null, "ffp-pipeline");
-
-        // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
-        // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
-        d3d9NoteFfpSamplerDims(cubeMask);
-        const pipelineId = this.backendExecutor.registerPipeline(pipeline, hasTexture, false, ffpStageCount,
-            layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask,
-            { descriptor: countingDescriptor!, source: countingSource });
-        this.pipelineCache.set(cacheKey, pipelineId);
-        return pipelineId;
     }
 
     // ── Programmable (VS/PS) pipeline + per-draw state ────────────────────
@@ -11217,36 +11234,29 @@ export class D3D9Device {
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
-            gpuDevice.pushErrorScope("validation");
-            let pipeline: GPURenderPipeline;
-            let countingDescriptor: GPURenderPipelineDescriptor;
-            try {
-                pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
-                    layout: pipelineLayout,
-                    vertex: {
-                        module,
-                        entryPoint: "vs_main",
-                        buffers,
-                    },
-                    fragment: { module, entryPoint: "fs_main", targets: colorTargets },
-                    primitive: {
-                        topology, frontFace: "cw", cullMode,
-                        ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
-                    },
-                    multisample: {
-                        count: this.activeRenderTargetSampleCount(),
-                        mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
-                    },
-                    depthStencil,
-                });
-            } catch (error) {
-                void gpuDevice.popErrorScope().catch(() => undefined);
-                throw error;
-            }
-            this.observePipelineValidation(gpuDevice, pair, `programmable-pipeline:${pair.handle}`);
-            const pipelineId = this.backendExecutor.registerPipeline(pipeline, link.hasTexture, true,
-                1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
-                { descriptor: countingDescriptor!, source: link.wgsl });
+            const descriptor: GPURenderPipelineDescriptor = {
+                layout: pipelineLayout,
+                vertex: {
+                    module,
+                    entryPoint: "vs_main",
+                    buffers,
+                },
+                fragment: { module, entryPoint: "fs_main", targets: colorTargets },
+                primitive: {
+                    topology, frontFace: "cw", cullMode,
+                    ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
+                },
+                multisample: {
+                    count: this.activeRenderTargetSampleCount(),
+                    mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
+                },
+                depthStencil,
+            };
+            pair.build = "built";
+            const pipelineId = this.backendExecutor.registerPipeline({
+                device: gpuDevice, descriptor,
+                now: () => this.createPipeline(gpuDevice, descriptor, pair, `programmable-pipeline:${pair.handle}`),
+            }, link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0, link.wgsl);
             // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
             // milliseconds, so it is built for the first arena run that would draw with it; the
             // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
@@ -11259,7 +11269,13 @@ export class D3D9Device {
                     projectedStages, ffpStageCount: hybridStages || undefined,
                     pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
                 };
-                this.backendExecutor.deferMegaBatchPipeline(pipelineId, () => {
+                this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
+                    // MegaBatch is an optional companion to the exact programmable pipeline.
+                    // A variant build failure must never invalidate that base pipeline.
+                    const unavailable = (error: unknown): void => {
+                        this.shaderBuildFailures++;
+                        Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
+                    };
                     try {
                         const megaLink = linkProgram(megaOptions);
                         if (megaLink.interpolantBudgetExceeded || megaLink.vsStorageSlotBytes <= 0) return;
@@ -11269,32 +11285,25 @@ export class D3D9Device {
                             megaLink.cubeMask, megaLink.comparisonMask,
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
-                        gpuDevice.pushErrorScope("validation");
-                        let megaPipeline: GPURenderPipeline;
-                        try {
-                            megaPipeline = gpuDevice.createRenderPipeline({
-                                ...countingDescriptor,
-                                layout: megaLayout.pipelineLayout,
-                                vertex: { ...countingDescriptor.vertex, module },
-                                fragment: { ...countingDescriptor.fragment!, module },
-                            });
-                        } catch (error) {
-                            void gpuDevice.popErrorScope().catch(() => undefined);
-                            throw error;
+                        const megaDescriptor: GPURenderPipelineDescriptor = {
+                            ...descriptor,
+                            layout: megaLayout.pipelineLayout,
+                            vertex: { ...descriptor.vertex, module },
+                            fragment: { ...descriptor.fragment!, module },
+                        };
+                        const slotBytes = megaLink.vsStorageSlotBytes;
+                        if (this.backendExecutor.buildsPipelinesLater()) {
+                            gpuDevice.createRenderPipelineAsync(megaDescriptor)
+                                .then((pipeline) => attach(pipeline, slotBytes), unavailable);
+                        } else {
+                            attach(this.createPipeline(gpuDevice, megaDescriptor, null,
+                                `programmable-megabatch-pipeline:${pair.handle}`), slotBytes);
                         }
-                        this.observePipelineValidation(gpuDevice, null, `programmable-megabatch-pipeline:${pair.handle}`);
-                        this.backendExecutor.attachMegaBatchPipeline(
-                            pipelineId, megaPipeline, megaLink.vsStorageSlotBytes,
-                        );
                     } catch (error) {
-                        // MegaBatch is an optional companion to the exact programmable pipeline.
-                        // A variant build failure must never invalidate that base pipeline.
-                        this.shaderBuildFailures++;
-                        Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
+                        unavailable(error);
                     }
                 });
             }
-            pair.build = "built";
             pair.pipelineId = pipelineId;
             this.shaderPipelinePairs.set(pipelineId, pair.handle);
             return pipelineId;

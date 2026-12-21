@@ -11,7 +11,7 @@ import type { GammaRampData } from "../../core/gamma-service";
  */
 
 import { WBUF_ARG_PAYLOAD } from "../../core/thunking/wbuf-format";
-import { walkSplitQueue } from "./queue-walk";
+import { walkSplitQueue, type EntryGate } from "./queue-walk";
 import { RENDER_TWIN_KINDS } from "./twin-kinds";
 import { REPLY_LATER, type RenderRequest, type RenderTwinFactory, type RenderTwinHost } from "./render-twin";
 import type { SplitDevice } from "./types";
@@ -42,6 +42,10 @@ const loadedKinds = new Map<string, RenderTwinFactory>();
 const slotKinds = new Map<number, string>();
 const handlersByName = new Map<string, RingHandler>();
 let handlerTable: Array<RingHandler | null> = [];
+// @transient(render-worker lifetime: registered with the ring handlers of the same kind)
+const gatesByName = new Map<string, EntryGate>();
+// @transient(render-worker lifetime: rebuilt with the handler table)
+let gateTable: Array<EntryGate | null> = [];
 let argCounts = new Int32Array(0);
 // @transient(render-worker lifetime: the last handler table shipped, rebuilt when a later kind adds ring handlers)
 let lastHandlers: { entries: Array<[number, string, number]>; splitRecordId: number } | null = null;
@@ -72,6 +76,7 @@ const host: RenderTwinHost = {
         (self as unknown as Worker).postMessage({ type: "frame", slot, bitmap, meta }, [bitmap]);
     },
     captureRingHandlers: (register) => captureRingHandlers(register),
+    gateRingHandler: (name, gate) => { gatesByName.set(name, gate); },
     scheduleQueryResults: () => scheduleQueryResults(),
 };
 
@@ -151,36 +156,45 @@ function rebuildHandlerTable(entries: Array<[number, string, number]>, splitReco
     let max = splitRecordId;
     for (const [id] of entries) if (id > max) max = id;
     handlerTable = new Array(max + 1).fill(null);
+    gateTable = new Array(max + 1).fill(null);
     argCounts = new Int32Array(max + 1);
     for (const [id, name, argCount] of entries) {
         const sep = name.indexOf(":");
-        const handler = handlersByName.get(`${name.slice(0, sep).toLowerCase()}:${name.slice(sep + 1)}`);
+        const key = `${name.slice(0, sep).toLowerCase()}:${name.slice(sep + 1)}`;
+        const handler = handlersByName.get(key);
         if (!handler) { unknownIds.add(id); continue; }
         handlerTable[id] = handler;
+        gateTable[id] = gatesByName.get(key) ?? null;
         argCounts[id] = argCount;
     }
     argCounts[splitRecordId] = WBUF_ARG_PAYLOAD;
+    gateTable[splitRecordId] = (m32, ptr) => replayer!.recordGate(m32, ptr);
 }
 
-function replayQueue(msg: QueueMessage): void {
+async function replayQueue(msg: QueueMessage): Promise<void> {
     if (!replayer) throw new Error("render worker: queue before init");
     if (msg.handlers) rebuildHandlerTable(msg.handlers, msg.splitRecordId);
     for (let i = 0; i < msg.methodNames.length; i++) replayer.methodNames[msg.methodBase + i] = msg.methodNames[i]!;
     const u8 = new Uint8Array(msg.bytes);
     const u32 = new Uint32Array(msg.bytes, 0, msg.bytes.byteLength >>> 2);
     const r = replayer;
-    const result = walkSplitQueue(u8, u32, msg.end, handlerTable, argCounts, msg.splitRecordId,
-        (m8, m32, ptr) => r.replayRecord(m8, m32, ptr));
     walk.batches++;
-    walk.entries += result.entries;
-    walk.records += result.records;
-    walk.unknown += result.unknown;
-    walk.handlerThrows += result.handlerThrows;
-    if (result.malformedAt >= 0) {
-        walk.malformed++;
-        post({ type: "error", message: `queue batch ${msg.batch}: no stride at +${result.malformedAt}; rest of batch dropped` });
+    for (let from = 0; ;) {
+        const result = walkSplitQueue(u8, u32, msg.end, handlerTable, argCounts, msg.splitRecordId,
+            (m8, m32, ptr) => r.replayRecord(m8, m32, ptr), gateTable, from);
+        walk.entries += result.entries;
+        walk.records += result.records;
+        walk.unknown += result.unknown;
+        walk.handlerThrows += result.handlerThrows;
+        if (result.malformedAt >= 0) {
+            walk.malformed++;
+            post({ type: "error", message: `queue batch ${msg.batch}: no stride at +${result.malformedAt}; rest of batch dropped` });
+        }
+        if (result.firstThrow && walk.handlerThrows <= 3) post({ type: "error", message: result.firstThrow });
+        if (!result.paused) break;
+        await result.paused.settled;
+        from = result.paused.offset;
     }
-    if (result.firstThrow && walk.handlerThrows <= 3) post({ type: "error", message: result.firstThrow });
     const errors = pendingGpuErrors.size ? [...pendingGpuErrors.values()] : undefined;
     pendingGpuErrors.clear();
     const results = collectQueryResults();
@@ -388,7 +402,7 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
                 slotKinds.set(msg.slot, msg.kind);
                 break;
             }
-            case "queue": replayQueue(msg); break;
+            case "queue": await replayQueue(msg); break;
             case "request": await answer(msg); break;
         }
     }).catch((err) => {
