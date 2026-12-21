@@ -679,6 +679,7 @@ function beginWindowErase(hWnd: number, window: WindowInfo, hdc: number, bounds:
 /** EndPaint's composite step: put the painted client DC on the overlay, then restamp the
  *  OS-owned controls that sit on top of it. Returns whether the blit actually landed. */
 function flushPaintDCToOverlay(hWnd: number, hdc: number): boolean {
+    const WS_CLIPCHILDREN = 0x02000000;
     const gdi = System.getInstance().gdiContext;
     // This is the ONE composite path that restamps guest-painted children afterwards
     // (tryEndPaintOwnerDrawChain, below), so it is the one that may let a parent without
@@ -698,7 +699,8 @@ function flushPaintDCToOverlay(hWnd: number, hdc: number): boolean {
         ? false
         : gdi.flushWindowMemoryDCToOverlay(
             hdc, exclusions, painted?.isSystemControl ? undefined : hWnd,
-            painted ? getAncestorClipRect(painted) : null);
+            painted ? getAncestorClipRect(painted) : null,
+            !!painted && !(painted.style & WS_CLIPCHILDREN));
     if (flushed) {
         markGuestCustomPaint(hWnd);
         // OS-owned controls (statics/edits) paint on top of the guest's flushed
