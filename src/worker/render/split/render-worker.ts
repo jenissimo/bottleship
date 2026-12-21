@@ -129,7 +129,7 @@ function captureRingHandlers(register: (dispatcher: never) => void): void {
     const ringRegistrations = new Set([
         "registerWriteBufferFunction", "registerShadowedWriteBufferFunction", "registerStructCaptureWriteBufferFunction",
         "registerShaderConstantWriteBufferFunction", "registerUpDrawWriteBufferFunction",
-        "registerOwnerDisarmWriteBufferFunction", "registerDeferredWriteBufHandler",
+        "registerShadowListWriteBufferFunction", "registerDeferredWriteBufHandler",
     ]);
     const dispatcher = new Proxy({} as Record<string, unknown>, {
         get: (_t, prop) => {

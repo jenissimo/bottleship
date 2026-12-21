@@ -8,7 +8,8 @@ import { frameProfiler } from '../frame-profiler';
 import { ThunkMemoryManager, ThunkMemoryRegions, SEH_CATCH_COMPLETION_FUNCID, ptrDerefTrampolineIndex } from './thunk-memory-manager';
 import {
     writeShadowTrampoline,
-    writeOwnerDisarmScalarTrampoline,
+    writeConstantShadowTrampoline,
+    writeShadowListTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
     writeUpDrawCaptureTrampoline,
@@ -161,6 +162,8 @@ const WBUF_NO_FENCE_MODULES = new Set(['kernel32', 'kernelbase', 'ntdll', 'dsoun
 /** A queue past this size runs at the next boundary rather than waiting for a fence. */
 const WBUF_DEFER_QUEUE_LIMIT = 8 * 1024 * 1024;
 
+/** How a ring function moves shadow slots: its direction and the object field naming its list. */
+interface ShadowListBinding { mode: 'save' | 'restore'; listField: number }
 interface ShadowHandle { trampAddr: number; shadowBase: number; slotCount: number; sentinel: number; skipCounterAddr: number }
 
 interface WriteBufPairRunRegistration {
@@ -572,7 +575,7 @@ export class ThunkDispatcher {
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
-    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; ownerDisarm?: boolean }> = new Map();
+    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; shadowList?: ShadowListBinding }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
 
@@ -582,9 +585,14 @@ export class ThunkDispatcher {
         predictAddr: number; expectVtableAddr: number;
     }>();
 
-    /** Shared "active owner" pointer (guest RAM) for setter-shadow trampolines (the bound COM
-     *  device `this`). Allocated lazily on first shadowed registration; seeded via setShadowOwner. */
+    /** Owner gate (guest RAM) of the setter-shadow trampolines: the bound COM device `this`, or 0
+     *  while nothing may skip. Allocated lazily on first shadowed registration. */
     private shadowOwnerGlobal = 0;
+    /** The owner whose state the shadow tables mirror, whether or not the gate is open. */
+    private shadowOwnerPtr = 0;
+    /** No host hook writes setter entries into the ring behind the trampolines (set at boot by the
+     *  CPU backend). Only then may a setter that such a hook does not know about be shadowed. */
+    guestOwnsSetterRing = false;
     /** Per-(dll:func) shadow trampoline handles, for the registering module to seed/invalidate/A-B. */
     private shadowHandles = new Map<string, ShadowHandle>();
     /** shadowHandles by the caller's (dll, func) strings as passed. The per-set lookup
@@ -1789,7 +1797,12 @@ export class ThunkDispatcher {
     }
 
     restoreState(state: { wbufTail: number; asyncEpoch: number; uef: number; callbacks: ReturnType<CallbackManager['captureState']> }): void {
+        // The restored allocator does not know this session's tables: re-emit into fresh ones.
+        this.shadowHandles.clear();
+        this.shadowHandleCache.clear();
         this.applyPendingRegistrations();
+        this.shadowOwnerPtr = this.shadowOwnerGlobal === 0
+            ? 0 : this.memDataView()?.getUint32(this.shadowOwnerGlobal, true) ?? 0;
         this.wbufTail = state.wbufTail;
         this.wbufQueueEnd = 0;
         this.asyncEpoch = state.asyncEpoch;
@@ -4700,7 +4713,7 @@ export class ThunkDispatcher {
         handler: WriteBufHandler,
         isStdcall: boolean = true,
         coalesceArgMask: number = 0,
-        opts?: { trampolineOverride?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; ownerDisarm?: boolean },
+        opts?: { trampolineOverride?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; shadowList?: ShadowListBinding },
     ): boolean {
         if (this.writeBufControlAddr === 0) {
             Logger.warn(LogCategory.THUNK,
@@ -4721,7 +4734,7 @@ export class ThunkDispatcher {
             coalesceArgMask: coalesceArgMask & 0x7,
             shadowSpec: opts?.shadowSpec,
             barrier: opts?.barrier,
-            ownerDisarm: opts?.ownerDisarm,
+            shadowList: opts?.shadowList,
         });
 
         // EVERY stub for the name, not just the first: an export reached through both an
@@ -4799,9 +4812,9 @@ export class ThunkDispatcher {
             this.writeBufCoalesceMaskTable[id] = coalesceArgMask & 0x7;
             this.writeBufBarrierTable[id] = opts?.barrier ? 1 : 0;
             // Only plain ring trampolines are semantically interchangeable with the
-            // dynarec intrinsic. Shadow/owner-disarm overrides contain extra guest-side
+            // dynarec intrinsic. Shadow and shadow-list overrides contain extra guest-side
             // state transitions and must continue through their specialized code.
-            if (!opts?.trampolineOverride && !opts?.shadowSpec && !opts?.ownerDisarm) {
+            if (!opts?.trampolineOverride && !opts?.shadowSpec && !opts?.shadowList) {
                 this.registerWbufDynarecIntrinsic(
                     stubAddr, id, 0, argCount, isStdcall,
                     opts?.barrier && si === 0 ? 2 : undefined,
@@ -4941,10 +4954,14 @@ export class ThunkDispatcher {
         }
         if (this.shadowOwnerGlobal === 0) this.shadowOwnerGlobal = this.thunkMemoryManager.allocShadowOwnerGlobal();
 
+        // Every pending pass (each DLL load) re-emits the code. The table stays: it is coherent
+        // as it stands, and state-block shadow lists hold the addresses of its slots.
+        const previous = this.shadowHandles.get(key);
+        const liveTable = previous?.slotCount === spec.slotCount ? previous.skipCounterAddr : 0;
         const h = writeShadowTrampoline(
             this.thunkMemoryManager.stubAllocator,
             this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
-            this.shadowOwnerGlobal, spec);
+            this.shadowOwnerGlobal, spec, liveTable);
 
         // The shadow cmp/mov RMW must not interleave a quantum switch (mirrors heap/getc stubs).
         try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
@@ -4965,50 +4982,60 @@ export class ThunkDispatcher {
     }
 
     /**
-     * Register a ring function whose guest trampoline DISARMS the setter-shadow owner gate
-     * (mov [shadowOwnerGlobal], 0) before writing its entry — for ring-deferred operations
-     * that WRITE state the shadows mirror (canonical case: IDirect3DStateBlock9_Apply).
-     * The drain handler MUST re-arm via setShadowOwner(ownerPtr) after syncing the shadows,
-     * or shadow skipping stays off (correct but slow). When no shadow trampolines are active
-     * (shadowOwnerGlobal === 0) this degrades to the plain ring registration — a plain ring
-     * entry is already correctly ordered when nothing skips at call time. Stdcall scalar only.
+     * Register a one-argument ring function (`this`, stdcall) that saves or restores state the
+     * setter shadows mirror (IDirect3DStateBlock9 Capture / Apply). Its trampoline moves the
+     * values between the tables and the object's shadow list at call time, so skipping stays on
+     * across it; see writeShadowListTrampoline. A 'restore' whose object has no usable list closes
+     * the owner gate instead, and its drain handler MUST call resumeShadowOwner() after applying.
+     * When nothing is shadowed (shadowOwnerGlobal === 0) this is the plain ring registration.
      */
-    registerOwnerDisarmWriteBufferFunction(
+    registerShadowListWriteBufferFunction(
         dllName: string,
         funcName: string,
-        argCount: number,
         handler: WriteBufHandler,
-        coalesceArgMask: number = 0,
+        binding: ShadowListBinding,
         opts?: { barrier?: boolean },
     ): void {
         const key = `${dllName}:${funcName}`.toLowerCase();
         if (this.writeBufControlAddr === 0 || !this.thunkMemoryManager || !this.getMemory) {
-            // Not ready — record pending so applyPendingRegistrations re-runs this path.
+            // Not ready: record pending so applyPendingRegistrations re-runs this path.
             this.pendingWriteBufRegistrations.set(key, {
-                handler, dllName, functionName: funcName, argCount, isStdcall: true,
-                coalesceArgMask: coalesceArgMask & 0x7, barrier: opts?.barrier, ownerDisarm: true,
+                handler, dllName, functionName: funcName, argCount: 1, isStdcall: true,
+                coalesceArgMask: 0, barrier: opts?.barrier, shadowList: binding,
             });
             return;
         }
-        if (this.shadowOwnerGlobal === 0) {
-            // No shadow trampolines registered — nothing to disarm. Keep ownerDisarm in the
-            // pending record so a later re-apply (after shadows appear) upgrades the path.
-            this.registerWriteBufferFunction(dllName, funcName, argCount, handler, true,
-                coalesceArgMask, { barrier: opts?.barrier, ownerDisarm: true });
-            return;
+        let trampolineOverride: number | undefined;
+        if (this.shadowOwnerGlobal !== 0) {
+            const h = writeShadowListTrampoline(
+                this.thunkMemoryManager.stubAllocator,
+                this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
+                { ...binding, ownerGlobalAddr: this.shadowOwnerGlobal });
+            // A quantum switch inside the copy would let another thread's setter land between two
+            // slots of one block.
+            try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+            trampolineOverride = h.trampAddr;
         }
-        const h = writeOwnerDisarmScalarTrampoline(
-            this.thunkMemoryManager.stubAllocator,
-            this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
-            argCount, this.shadowOwnerGlobal);
-        this.registerWriteBufferFunction(dllName, funcName, argCount, handler, true,
-            coalesceArgMask, { trampolineOverride: h.trampAddr, barrier: opts?.barrier, ownerDisarm: true });
+        this.registerWriteBufferFunction(dllName, funcName, 1, handler, true, 0,
+            { trampolineOverride, barrier: opts?.barrier, shadowList: binding });
     }
 
-    /** Bind the active owner (e.g. COM device `this`) for all setter-shadow trampolines. */
+    /** Bind the owner (e.g. COM device `this`) the shadow tables mirror from now on, and open the
+     *  gate for it. 0 closes the gate and keeps the owner: see resumeShadowOwner. */
     setShadowOwner(ownerPtr: number): void {
+        if (ownerPtr !== 0) this.shadowOwnerPtr = ownerPtr >>> 0;
         if (this.shadowOwnerGlobal === 0) return;
         this.memDataView()?.setUint32(this.shadowOwnerGlobal, ownerPtr >>> 0, true);
+    }
+
+    /** Reopen the gate for the owner the tables mirror. */
+    resumeShadowOwner(): void {
+        this.setShadowOwner(this.shadowOwnerPtr);
+    }
+
+    /** The owner the shadow tables mirror; 0 before the first bind. */
+    getShadowOwner(): number {
+        return this.shadowOwnerPtr;
     }
 
     private shadowHandle(dllName: string, funcName: string): ShadowHandle | null {
@@ -5048,6 +5075,16 @@ export class ThunkDispatcher {
             return;
         }
         this.memDataView()?.setInt32(h.shadowBase + slot * 4, value | 0, true);
+    }
+
+    /** writeShadowSlot for `count` slots starting at `slot`, from the same indices of `words`. */
+    writeShadowRange(dllName: string, funcName: string, slot: number, count: number, words: Uint32Array): void {
+        const h = this.shadowHandle(dllName, funcName);
+        const dv = h ? this.memDataView() : null;
+        if (!h || !dv) return;
+        for (let i = Math.max(0, slot), end = Math.min(slot + count, h.slotCount); i < end; i++) {
+            dv.setUint32(h.shadowBase + i * 4, words[i]!, true);
+        }
     }
 
     /** Raw guest-RAM shadow slot values for a shadowed setter (diagnostic: diff vs the JS
@@ -5239,11 +5276,14 @@ export class ThunkDispatcher {
      * Register a D3D9-style shader-constant write-buffer function.
      * Trampoline captures float bits inline at call time (variable vec4Count).
      * Ring layout: funcId, thisPtr, startReg, vec4Count, [vec4Count×4 float bits].
+     * `shadowRegisters` > 0 also shadows that many registers (writeConstantShadowTrampoline); the
+     * module then owes every change of the bank to writeShadowRange.
      */
     registerShaderConstantWriteBufferFunction(
         dllName: string,
         funcName: string,
         handler: WriteBufHandler,
+        shadowRegisters = 0,
     ): void {
         if (this.writeBufControlAddr === 0) {
             Logger.warn(LogCategory.THUNK,
@@ -5254,7 +5294,7 @@ export class ThunkDispatcher {
         const key = `${dllName}:${funcName}`.toLowerCase();
         this.pendingWriteBufRegistrations.set(key, {
             handler, dllName, functionName: funcName,
-            argCount: WBUF_ARG_SHADER_CONSTANT, isStdcall: true, shaderConstant: true,
+            argCount: WBUF_ARG_SHADER_CONSTANT, isStdcall: true, shaderConstant: true, shadowRegisters,
         });
 
         const stub = this.findStubsByName(dllName, funcName)[0];
@@ -5264,7 +5304,8 @@ export class ThunkDispatcher {
             return;
         }
 
-        const trampolineAddr = this.writeBufTrampolineAddrs[20];
+        const shadowTrampoline = shadowRegisters > 0 ? this.emitConstantShadow(key, shadowRegisters) : 0;
+        const trampolineAddr = shadowTrampoline || this.writeBufTrampolineAddrs[20];
         if (!trampolineAddr) {
             Logger.warn(LogCategory.THUNK,
                 `registerShaderConstantWriteBufferFunction: no shader-constant trampoline for ${dllName}:${funcName}`);
@@ -5306,11 +5347,30 @@ export class ThunkDispatcher {
         this.writeBufBarrierTable[id] = 0;
         // Direct slots are ABI-stable: 0=VS constants, 1=PS constants, 2=draw barrier.
         const hotSlot = /SetPixelShaderConstantF$/i.test(funcName) ? 1 : 0;
-        this.registerWbufDynarecIntrinsic(stubAddr, id, 1, 4, true, hotSlot);
+        if (!shadowTrampoline) this.registerWbufDynarecIntrinsic(stubAddr, id, 1, 4, true, hotSlot);
 
         Logger.log(LogCategory.THUNK,
             `[WBUF] Registered ShaderConstant [${id}] ${dllName}:${funcName} ` +
             `(stub=0x${stubAddr.toString(16)}, trampoline=0x${trampolineAddr.toString(16)})`);
+    }
+
+    /** Emit (or re-emit over the live table) the constant shadow of one setter; 0 = not possible yet. */
+    private emitConstantShadow(key: string, registers: number): number {
+        if (!this.thunkMemoryManager || !this.getMemory) return 0;
+        if (this.shadowOwnerGlobal === 0) this.shadowOwnerGlobal = this.thunkMemoryManager.allocShadowOwnerGlobal();
+        const previous = this.shadowHandles.get(key);
+        const h = writeConstantShadowTrampoline(
+            this.thunkMemoryManager.stubAllocator,
+            this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity,
+            this.shadowOwnerGlobal, registers,
+            previous?.slotCount === registers * 4 ? previous.skipCounterAddr : 0);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        this.shadowHandles.set(key, {
+            trampAddr: h.trampAddr, shadowBase: h.shadowBase, slotCount: h.slotCount,
+            sentinel: h.sentinel, skipCounterAddr: h.skipCounterAddr,
+        });
+        this.shadowHandleCache.clear();
+        return h.trampAddr;
     }
 
     registerZeroArgWriteBufferFunction(dllName: string, funcName: string, handler: WriteBufHandler): boolean {
@@ -8501,6 +8561,7 @@ export class ThunkDispatcher {
                 pending.dllName,
                 pending.functionName,
                 pending.handler,
+                pending.shadowRegisters,
             );
             return;
         }
@@ -8533,10 +8594,9 @@ export class ThunkDispatcher {
             return;
         }
 
-        if (pending.ownerDisarm) {
-            this.registerOwnerDisarmWriteBufferFunction(
-                pending.dllName, pending.functionName, pending.argCount,
-                pending.handler, pending.coalesceArgMask ?? 0,
+        if (pending.shadowList) {
+            this.registerShadowListWriteBufferFunction(
+                pending.dllName, pending.functionName, pending.handler, pending.shadowList,
                 pending.barrier ? { barrier: true } : undefined);
             return;
         }
@@ -9074,7 +9134,12 @@ export class ThunkDispatcher {
         for (const [id, handler] of this.queuePayloadHandlers) this.bindQueuePayloadHandler(id, handler);
         // Emitted-code handles name addresses in the OLD thunk arena. The pending
         // registrations survive (above) and re-emit against the new one; keeping the handles
-        // would point a stub JMP at whatever the new layout put there.
+        // would point a stub JMP at whatever the new layout put there. The same holds for the
+        // shadow tables and their owner gate, which guest code and JS both write.
+        this.shadowHandles.clear();
+        this.shadowHandleCache.clear();
+        this.shadowOwnerGlobal = 0;
+        this.shadowOwnerPtr = 0;
         this.incRefStubHandles.clear();
         this.refStubPredictSlots.clear();
         this.argCountsTable.fill(-1);

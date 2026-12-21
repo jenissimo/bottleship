@@ -97,10 +97,28 @@ export const devices = new DeviceRegistry();
 export const D3D9EX_SHADOWED_SETTERS: Readonly<Record<string, string>> = Object.freeze({
     IDirect3DDevice9_SetRenderState: 'IDirect3DDevice9Ex_SetRenderState',
     IDirect3DDevice9_SetSamplerState: 'IDirect3DDevice9Ex_SetSamplerState',
+    IDirect3DDevice9_SetTextureStageState: 'IDirect3DDevice9Ex_SetTextureStageState',
+    IDirect3DDevice9_SetVertexShaderConstantF: 'IDirect3DDevice9Ex_SetVertexShaderConstantF',
+    IDirect3DDevice9_SetPixelShaderConstantF: 'IDirect3DDevice9Ex_SetPixelShaderConstantF',
     IDirect3DDevice9_SetTexture: 'IDirect3DDevice9Ex_SetTexture',
     IDirect3DDevice9_SetVertexShader: 'IDirect3DDevice9Ex_SetVertexShader',
     IDirect3DDevice9_SetPixelShader: 'IDirect3DDevice9Ex_SetPixelShader',
 });
+
+/** Float registers of the shader-constant shadows: the whole hardware banks. */
+export const D3D9_VS_SHADOW_REGISTERS = 256;
+export const D3D9_PS_SHADOW_REGISTERS = 224;
+
+/** SetTextureStageState's shadow slot is (Stage << 6) | Type: eight fixed-function stages, and
+ *  types up to D3DTSS_CONSTANT (32). The trampoline's key parts spell the same fold. */
+export const D3D9_TSS_SHADOW_STAGES = 8;
+export const D3D9_TSS_SHADOW_TYPES = 33;
+export const D3D9_TSS_SHADOW_SLOTS = D3D9_TSS_SHADOW_STAGES << 6;
+/** -1 = outside the shadowed range. */
+export function textureStageShadowSlot(stage: number, type: number): number {
+    return stage >= 0 && stage < D3D9_TSS_SHADOW_STAGES && type >= 0 && type < D3D9_TSS_SHADOW_TYPES
+        ? (stage << 6) | type : -1;
+}
 
 /**
  * Split D3D9 (modules/d3d9/split.ts): while the render twin replays the call stream, the

@@ -2763,6 +2763,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         getCpu: () => v86?.cpu || v86?.v86?.cpu,
         getMemory: () => v86.mem8 || (v86.v86 && v86.v86.cpu.mem8) || null,
       });
+      // EAGL's token hook is the one host hook that writes D3D9 setters into the ring itself.
+      process.dispatcher.guestOwnsSetterRing = wwt;
 
       // Universal hot-spot hook framework (module:rva SIMD hooks) — same wiring.
       hookRegistry.initialize({

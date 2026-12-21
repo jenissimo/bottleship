@@ -392,6 +392,7 @@ export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean,
 }
 
 export function bindD3D9DevicePointer(device: D3D9Device, devicePtr: number): void {
+    device.guestPointer = devicePtr >>> 0;
     splitBindDevicePointer(device, devicePtr);
     registerLossTrackedDevice(devicePtr, device.getSplitLossSource() ?? undefined);
 }

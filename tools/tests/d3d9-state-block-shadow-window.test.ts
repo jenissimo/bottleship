@@ -102,6 +102,7 @@ beforeEach(() => {
         // the trampolines (and the EAGL WASM path) bump, read back the same way here.
         dispatcher: {
             setShadowOwner: (ptr: number) => { ownerWord = ptr >>> 0; },
+            resumeShadowOwner: () => { ownerWord = DEVICE; },
             getShadowStats: () => ({ [SHADOWED]: skipCounter }),
             applyPendingRegistrations: () => { },
         },

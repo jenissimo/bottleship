@@ -81,7 +81,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     samplerCache: "derive", stageSamplers: "derive", stageSamplersValid: "derive", stageSamplerQualityToken: "derive",
     stageSamplerDevice: "derive", materialData: "save", lights: "save", lightEnables: "save", clipPlanes: "save",
     stateBlockRecorder: "save", boundTexturePtrs: "save", suppressStateBlockRecording: "refuse", viewport: "save",
-    gpuResourceGeneration: "derive", shadowSyncDispatcher: "derive", progDrawsSeen: "transient",
+    gpuResourceGeneration: "derive", shadowSyncDispatcher: "derive", guestPointer: "derive", progDrawsSeen: "transient",
     progDrawsUnattributed: "transient", bankHashMismatches: "transient", verifyingBankHash: "transient",
     ptMemoDecl: "derive", ptMemoFvf: "derive", ptMemoValue: "derive", discardedVb: "derive", discardedIb: "derive",
     vbVersions: "derive", ibVersions: "derive", vbSlotThisFrame: "derive", ibSlotThisFrame: "derive",
