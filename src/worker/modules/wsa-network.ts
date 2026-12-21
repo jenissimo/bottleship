@@ -1076,7 +1076,7 @@ export class WsaSocketTable {
         if (s.readShutdown) fail(WSA.ESHUTDOWN);
         if (s.type !== 1) {
             if (flags & 9) fail(WSA.EOPNOTSUPP);
-            if (!s.local) { if (s.type === 3) this.autoBind(s); else fail(WSA.EINVAL); }
+            if (!s.local) { if (s.type !== 3) fail(WSA.EINVAL); this.autoBind(s); this.changed(); }
             if (s.type === 2 && (s.af === 2 || s.af === 23)) return this.receiveUdp(s, length, flags);
             const packet = s.packets[0];
             if (!packet) {

@@ -8,13 +8,21 @@ let started = false;
 function start(network: NetworkNamespaceBoot, control: MessagePort): void {
     const lan = new LanNetwork(), namespace = new ChildProcessNetworkNamespace(lan, network), kernel = new WsaActorKernel(new WsaSocketTable(lan));
     let closing = false;
-    const clients = new Map<number, { identity: WsaActorIdentity; port: MessagePort }>();
+    interface Client { identity: WsaActorIdentity; port: MessagePort; revisions: Int32Array[]; }
+    const clients = new Map<number, Client>();
+    kernel.onRevision = revision => { for (const client of clients.values()) for (const cell of client.revisions) Atomics.store(cell, 0, revision); };
+    const retire = (client: Client) => { for (const cell of client.revisions) Atomics.store(cell, 0, 0); client.port.close(); };
     const reconcile = () => {
         kernel.reconcile(readNetworkNamespaceProcesses(network.shared, network.capacity));
     };
     const request = (identity: WsaActorIdentity, message: WsaActorRequest) => {
         if (!message || message.type !== "request" || !(message.mailbox instanceof SharedArrayBuffer) || message.mailbox.byteLength !== WSA_ACTOR_MAILBOX_BYTES) return;
         const header = new Int32Array(message.mailbox, 0, WSA_ACTOR_HEADER_BYTES / 4);
+        const client = clients.get(identity.pid);
+        if (client?.identity === identity && message.revisionCell instanceof SharedArrayBuffer && message.revisionCell.byteLength === 4) {
+            const cell = new Int32Array(message.revisionCell);
+            Atomics.store(cell, 0, kernel.revision); client.revisions.push(cell);
+        }
         if (Atomics.compareExchange(header, 0, WSA_ACTOR_PENDING, WSA_ACTOR_EXECUTING) !== WSA_ACTOR_PENDING) return;
         let status = WSA_ACTOR_DONE, result: unknown;
         try {
@@ -46,7 +54,7 @@ function start(network: NetworkNamespaceBoot, control: MessagePort): void {
         const encoded=encodeWsaActorResponse(kernel,identity,message.command,result,status,message.mailbox.byteLength-WSA_ACTOR_HEADER_BYTES);
         status=encoded.status;const bytes=encoded.bytes;
         new Uint8Array(message.mailbox, WSA_ACTOR_HEADER_BYTES, bytes.length).set(bytes);
-        Atomics.store(header, 1, bytes.length); Atomics.store(header, 0, status); Atomics.notify(header, 0);
+        Atomics.store(header, 1, bytes.length); Atomics.store(header, 2, kernel.revision); Atomics.store(header, 0, status); Atomics.notify(header, 0);
     };
     control.onmessage = async ({ data }) => {
         if(data?.type==="shutdown"&&Number.isInteger(data.id)) {
@@ -56,7 +64,7 @@ function start(network: NetworkNamespaceBoot, control: MessagePort): void {
             try{kernel.reconcile([]);await namespace.barrier();}catch(reason){error=String(reason);}
             finally{
                 namespace.close();
-                for(const client of clients.values())client.port.close();clients.clear();
+                for(const client of clients.values())retire(client);clients.clear();
                 control.postMessage({type:"shutdownDone",id:data.id,...(error?{error}:{})});
                 if(typeof self.close === "function") self.close();
             }
@@ -77,11 +85,12 @@ function start(network: NetworkNamespaceBoot, control: MessagePort): void {
         if (data.type === "process") { if (isNetworkNamespaceProcessLive(network.shared, network.capacity, identity)) { try { kernel.register(identity); } catch {} } }
         else if (data.type === "drop") {
             kernel.drop(identity); const previous = clients.get(identity.pid);
-            if (previous && previous.identity.epoch === identity.epoch && previous.identity.slot === identity.slot) { previous.port.close(); clients.delete(identity.pid); }
+            if (previous && previous.identity.epoch === identity.epoch && previous.identity.slot === identity.slot) { retire(previous); clients.delete(identity.pid); }
         } else if (data.type === "client" && data.port instanceof MessagePort) {
             const port: MessagePort = data.port;
             try { reconcile(); kernel.attach(identity, message => { try { port.postMessage(message); } catch { /* A stale completion channel cannot kill shared sockets. */ } }); } catch { port.close(); return; }
-            clients.get(identity.pid)?.port.close(); clients.set(identity.pid, { identity, port });
+            const previous = clients.get(identity.pid); if (previous) retire(previous);
+            clients.set(identity.pid, { identity, port, revisions: [] });
             port.onmessage = ({ data }) => request(identity, data); port.start();
         }
     }; control.start();
