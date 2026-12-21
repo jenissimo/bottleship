@@ -59,23 +59,24 @@ export function decodeD3DPresentInterval(raw: number): number {
 const IMMEDIATE_PRESENTS_PER_REFRESH = 8;
 
 /**
- * How long a frame-slot wait may hold when no rAF arrives. Far above any real refresh
- * interval (so a foreground tab never reaches it and pacing is unchanged), far below the
- * point where a stalled guest reads as a hang. See parkForPermit.
+ * How long a frame-slot wait may hold on a display that has stopped (hidden tab, occlusion)
+ * or was never seen to refresh. Far above any real refresh interval, far below the point
+ * where a stalled guest reads as a hang. See parkForPermit.
  */
 const STALL_RELEASE_MS = 250;
 
 /**
- * Short watchdog, used ONLY for the first stall after frames were flowing (a live display
- * whose rAF is merely late: main thread busy, compositor hiccup). Two measured refresh
- * periods, clamped. It is never used on consecutive stalls: once a release happens with no
- * rAF in between, the display has stopped (hidden tab, occlusion) and the full
- * STALL_RELEASE_MS applies again, so a dead display costs one short release, not a ~30 Hz
- * busy loop. Unknown period (no measured rAF interval yet) also uses STALL_RELEASE_MS.
+ * The same on a display whose rAF is merely late: two measured refresh periods, clamped. The
+ * GPU process delivers no rAF while it compiles shaders, a second or more for a new scene.
+ * A real display keeps its cadence through that, so the guest goes on at close to it: held
+ * for STALL_RELEASE_MS per present, it would starve the sound it mixes from its main loop.
  */
 const STALL_RELEASE_MIN_MS = 33;
 const STALL_RELEASE_MAX_MS = 100;
 const STALL_RELEASE_PERIODS = 2;
+
+/** Without a steady rAF for this long the display has stopped, not stalled. */
+const DISPLAY_LOST_MS = 3000;
 
 export type FramePacerStats = {
     enabled: boolean;
@@ -106,9 +107,8 @@ class FramePacerImpl {
     private waiterWatchdog: ReturnType<typeof setTimeout> | null = null;
     /** Permits released by the watchdog because no frame arrived (reported in stats). */
     private stalledReleases = 0;
-    /** True once a rAF interval was measured and no watchdog release has happened since the
-     *  last rAF: the display is demonstrably alive, so the short watchdog is safe. */
-    private rafAliveSinceStall = false;
+    /** When rAF last came at a refresh interval: the display was refreshing then. */
+    private steadyRafAt = -Infinity;
 
     // Per-frame callbacks: fired once per rAF, synchronized with display refresh.
     // Used by THRASH auto-presenter and other subsystems that need frame-boundary events.
@@ -380,7 +380,7 @@ class FramePacerImpl {
     }
 
     /**
-     * Park until the next frame — but never longer than STALL_RELEASE_MS.
+     * Park until the next frame — but never longer than the watchdog allows.
      *
      * The permit comes from requestAnimationFrame, and rAF is DELIVERY-CONDITIONAL: a hidden
      * tab, a window another window covers (Chrome's native occlusion), a compositor that
@@ -399,7 +399,7 @@ class FramePacerImpl {
         return new Promise<void>((resolve) => {
             this.waiters.push(resolve);
             if (this.waiterWatchdog === null) {
-                const timeoutMs = this.rafAliveSinceStall
+                const timeoutMs = performance.now() - this.steadyRafAt < DISPLAY_LOST_MS
                     ? Math.min(STALL_RELEASE_MAX_MS,
                         Math.max(STALL_RELEASE_MIN_MS, this.rAfInterval * STALL_RELEASE_PERIODS))
                     : STALL_RELEASE_MS;
@@ -407,7 +407,6 @@ class FramePacerImpl {
                     this.waiterWatchdog = null;
                     if (!this.waiters.length) return;
                     this.stalledReleases++;
-                    this.rafAliveSinceStall = false;
                     this.releaseWaiters();
                 }, timeoutMs);
             }
@@ -562,7 +561,7 @@ class FramePacerImpl {
             // Only incorporate reasonable intervals (3ms-50ms) to filter outliers
             if (measured > 3 && measured < 50) {
                 this.rAfInterval = this.rAfInterval * 0.9 + measured * 0.1;
-                this.rafAliveSinceStall = true;
+                this.steadyRafAt = now;
 
                 // Record rAF interval for diagnostics
                 if (frameVarianceDiagnostics.isEnabled()) {

@@ -9,7 +9,7 @@ const BLOCK_ALIGN = 4;
 const RING = 2 * SIZE;
 const PTR = 0x1000;
 const LOCK_WINDOW = 8;
-const FLAGS = ["__noFrontierHold", "__noHostLatency", "__noCursorSmoothing", "__noCursorCatchup", "__noCursorStepCap"] as const;
+const FLAGS = ["__noHostLatency", "__noCursorSmoothing", "__noCursorCatchup", "__noCursorStepCap"] as const;
 
 type Buf = Record<string, unknown> & { sab: SharedArrayBuffer; bytes: number; frequency: number; isPlaying: boolean };
 type Cursors = { playCursor: number; writeCursor: number };
@@ -89,9 +89,10 @@ function referenceSmoothed(ds: Ds, buffer: Buf, raw: number, leadBytes: number, 
     const ramp = (): number => {
         const from = buffer.smoothFromCursor as number;
         const gap = ((buffer.smoothRawCursor as number) - from + size) % size;
-        const speed = gap > leadBytes / 2
-            && !(globalThis as { __noCursorCatchup?: boolean }).__noCursorCatchup ? 2 : 1;
-        const moved = Math.min(gap, (now - (buffer.smoothRawAtMs as number)) * bytesPerMs * speed);
+        const due = (now - (buffer.smoothRawAtMs as number)) * bytesPerMs;
+        const drain = gap > leadBytes / 2
+            && !(globalThis as { __noCursorCatchup?: boolean }).__noCursorCatchup ? Math.min(due, 20 * bytesPerMs) : 0;
+        const moved = Math.min(gap, due + drain);
         return (from + moved) % size;
     };
     let cursor: number;
@@ -112,7 +113,8 @@ function referenceSmoothed(ds: Ds, buffer: Buf, raw: number, leadBytes: number, 
     } else {
         cursor = ramp();
     }
-    cursor = ds.capCursorStep.call(ds, buffer, cursor, now, (hz * blockAlign) / 1000) as number;
+    const slack = Math.max(0, latencyBytes - (raw - cursor + size) % size);
+    cursor = ds.capCursorStep.call(ds, buffer, cursor, now, (hz * blockAlign) / 1000, slack) as number;
     return cursor - (cursor % blockAlign);
 }
 
