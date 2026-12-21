@@ -1,3 +1,4 @@
+import { D3D9ColorSnapshot } from "./color-snapshot";
 /// <reference types="@webgpu/types" />
 import { WebGPUBackend } from "../webgpu-backend";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
@@ -920,6 +921,8 @@ export class D3D9Device {
     private rtNonBackThisFrame = 0;
     // Active render target: null = swap-chain backbuffer (offscreen); else a TextureStore index.
     private currentRtIndex: number | null = null;
+    private readonly feedbackViews = new WeakMap<GPUTexture, D3D9ColorSnapshot>();
+    private pendingFeedback?: D3D9ColorSnapshot;
     // When the active RT is a cube map, the face (0..5) being rendered into; -1 otherwise.
     private currentRtFace: number = -1;
     /** D3D9 keeps four independent render-target slots. Slot 0 selects the pass size;
@@ -7871,6 +7874,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             if (primitiveType !== D3DPT_TRIANGLELIST) return d3d9DropDraw("drawPrimitive:npatchTopology");
             const streamSource = this.stateTracker.getStreamSource();
@@ -8378,6 +8382,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // Indexed NPatch requires the hardware patch evaluator's control-point and edge
             // sharing rules. The bounded path only handles a contiguous non-indexed FVF list;
@@ -8535,6 +8540,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
 
         const fvf = this.stateTracker.getFVF();
         const device = this.backend.getDevice()!;
@@ -8799,6 +8805,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // The bounded tessellator accepts contiguous non-indexed control points only.
             // Refuse indexed patches until control-point sharing and edge tessellation are
@@ -9020,6 +9027,7 @@ export class D3D9Device {
             || this.role !== "both" || pairCount < 2 || this.gpuGone || frameCapture.isCapturing()
             || this.recordingStateBlock || this.softwareVertexProcessing
             || this.npatchMode > 1.0 || this.scrubbedOut()
+            || (this.currentRtIndex != null && this.samplesCurrentColor())
             || !d3d9WasmArena.supportsWbufIndexedRuns()) return false;
 
         const startWord = startPtr >> 2;
@@ -12243,7 +12251,9 @@ export class D3D9Device {
     ): GPUTextureView | null {
         const ti = this.stateTracker.getTexture(stage);
         if (ti === null) return null;
-        if (this.isTextureConflictingWithActiveRt(ti)) return null;
+        if (this.isTextureConflictingWithActiveRt(ti)) {
+            return ((cubeMask | volumeMask) & (1 << stage)) ? null : this.feedbackView(stage, ti);
+        }
         const stageIsVolume = ((volumeMask >> stage) & 1) !== 0;
         if (stageIsVolume) {
             if (ps === null || !this.isVolumeIndex(ti)) return null;
@@ -12367,6 +12377,8 @@ export class D3D9Device {
 
     private submitFrame(present: boolean): void {
         if (this.role === "front") return;
+        const feedback = this.pendingFeedback;
+        this.pendingFeedback = undefined;
         if (!this.commandRecorder.hasWork() && !present) {
             return;
         }
@@ -12429,6 +12441,7 @@ export class D3D9Device {
         // When a render target is active, the pass renders into that texture (its own size +
         // depth) instead of the swap-chain offscreen, and never composites overlays / presents.
         let target: {
+            feedback?: D3D9ColorSnapshot;
             colorViews: Array<GPUTextureView | null>;
             /** Exact render-pass layout used to validate/cache GPURenderBundles. */
             colorFormats: Array<GPUTextureFormat | null>;
@@ -12528,6 +12541,7 @@ export class D3D9Device {
                 && !depthAttachment.substituted
                 && (depthAttachment.width > vpW || depthAttachment.height > vpH);
             target = {
+                feedback,
                 colorViews,
                 colorFormats: formats,
                 depthView: depthAttachment?.view
@@ -12715,13 +12729,51 @@ export class D3D9Device {
             || this.renderTargetIndices.some(index => index !== null && textureIndex === index);
     }
 
+    private samplesCurrentColor(): boolean {
+        const ps = this.getActivePsShader();
+        if (ps) {
+            for (const stage of ps.analysis.samplers) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        } else {
+            const count = this.activeStageCount();
+            for (let stage = 0; stage < count; stage++) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        }
+        return false;
+    }
+
+    // In-place filters need the previous draw's result. WebGPU cannot bind the
+    // live color attachment as a sampler, even through a different view.
+    private prepareColorFeedback(): void {
+        const rt = this.currentRtIndex;
+        if (rt === null || this.role === "front" || !this.samplesCurrentColor() || this.textures.isCubeMap(rt)) return;
+        if (this.hasPendingWork()) this.submitFrame(false);
+        const source = this.textures.getGpuTexture(rt);
+        if (!source || source.sampleCount !== 1 || !(source.usage & GPUTextureUsage.COPY_SRC)) return;
+        let copy = this.feedbackViews.get(source);
+        if (!copy) {
+            copy = new D3D9ColorSnapshot(this.backend.getDevice()!, source);
+            this.feedbackViews.set(source, copy);
+            this.invalidateLastResolve();
+        }
+        this.pendingFeedback = copy;
+    }
+
+    private feedbackView(stage: number, index: number): GPUTextureView | null {
+        if (index !== this.currentRtIndex) return null;
+        const source = this.textures.getGpuTexture(index);
+        return source ? this.feedbackViews.get(source)?.view(this.samplerSpecForStage(stage).srgbTexture === true) ?? null : null;
+    }
+
     private resolveCurrentTexture(stage = 0, allowCube = false): GPUTextureView | null {
         const textureIndex = this.stateTracker.getTexture(stage);
         if (textureIndex === null) {
             return null;
         }
         if (this.isTextureConflictingWithActiveRt(textureIndex)) {
-            return null;
+            return this.feedbackView(stage, textureIndex);
         }
         if (this.isVolumeIndex(textureIndex)) return null;
         // A texture slot is typed by its view dimension, so the view must match the dimension
