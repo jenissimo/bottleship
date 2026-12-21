@@ -572,3 +572,136 @@ test("stopping an encoded stream before readiness cancels its pending start", as
         assert.deepEqual(statuses, []);
     } finally { dispose(); }
 });
+
+for (const stage of ["ready", "resume", "play", "abort"] as const) {
+    test(`a guest pause during ${stage} keeps the starting stream silent until the guest resumes it`, async () => {
+        const { engine, context, calls, element, statuses, start, dispose } = streamingEngine();
+        const entered = deferred(), release = deferred();
+        if (stage === "ready") {
+            Object.assign(engine, { ensureReady: () => { entered.resolve(); return release.promise; } });
+        }
+        context.resume = async () => {
+            if (++calls.resume === 1 && stage === "resume") { entered.resolve(); await release.promise; }
+            context.state = "running";
+        };
+        let plays = 0;
+        element.play = async () => {
+            plays++;
+            element.paused = false;
+            if (plays > 1 || (stage !== "play" && stage !== "abort")) return;
+            entered.resolve();
+            await release.promise;
+            if (stage === "abort") throw new DOMException("Paused", "AbortError");
+        };
+        try {
+            const starting = start();
+            await entered.promise;
+            engine.pauseSource(42);
+            release.resolve();
+            await starting;
+            assert.equal(element.paused, true);
+            assert.deepEqual(statuses, []);
+            const before = plays;
+            await engine.pause();
+            await engine.resume();
+            assert.equal(plays, before, "the host's resume does not undo the guest's pause");
+            engine.resumeSource(42);
+            await new Promise(resolve => setTimeout(resolve, 0));
+            assert.equal(element.paused, false);
+            assert.deepEqual(statuses, ["started"]);
+        } finally {
+            release.resolve();
+            dispose();
+        }
+    });
+}
+
+test("a guest resume while the host is paused waits for the host", async () => {
+    const { engine, element, start, dispose } = streamingEngine();
+    try {
+        await start();
+        engine.pauseSource(42);
+        await engine.pause();
+        engine.resumeSource(42);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.equal(element.paused, true);
+        await engine.resume();
+        assert.equal(element.paused, false);
+    } finally { dispose(); }
+});
+
+test("a new start is not held by the pause of the previous one", async () => {
+    const { engine, element, start, dispose } = streamingEngine();
+    try {
+        await start();
+        engine.pauseSource(42);
+        assert.equal(element.paused, true);
+        await start();
+        assert.equal(element.paused, false);
+    } finally { dispose(); }
+});
+
+for (const stage of ["ready", "metadata"] as const) {
+    test(`a seek before ${stage} is where the stream starts, and its loop still restarts at the old origin`, async () => {
+        const { engine, element, dispose } = streamingEngine();
+        const ready = deferred();
+        const media = Object.assign(element, { currentTime: 0, readyState: 0 });
+        const saved = Object.getOwnPropertyDescriptor(globalThis, "HTMLMediaElement");
+        Object.defineProperty(globalThis, "HTMLMediaElement", { value: { HAVE_NOTHING: 0, HAVE_METADATA: 1 }, configurable: true });
+        try {
+            if (stage === "ready") Object.assign(engine, { ensureReady: () => ready.promise });
+            const starting = engine.playEncoded({
+                id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopCount: 2, startOffsetMs: 1000,
+            });
+            if (stage === "ready") engine.seekSource(42, 5000);
+            ready.resolve();
+            await starting;
+            if (stage === "metadata") engine.seekSource(42, 5000);
+            element.dispatchEvent(new Event("loadedmetadata"));
+            assert.equal(media.currentTime, 5);
+            element.dispatchEvent(new Event("ended"));
+            assert.equal(media.currentTime, 1);
+        } finally {
+            if (saved) Object.defineProperty(globalThis, "HTMLMediaElement", saved);
+            else Reflect.deleteProperty(globalThis, "HTMLMediaElement");
+            dispose();
+        }
+    });
+}
+
+test("changes made while a sound is being decoded reach it", async () => {
+    const { engine, calls } = mockedEngine("running");
+    const decoded = deferred();
+    Object.assign(engine, {
+        decodeWithCache: async () => { await decoded.promise; return { data: new Float32Array(4), channels: 1, sampleRate: 22050 }; },
+    });
+    const playing = engine.playEncoded({ id: 7, data: new Uint8Array(8), volume: 1 });
+    await Promise.resolve();
+    engine.update({ id: 7, volume: 0.25, playbackRateHz: 11025 });
+    engine.pauseSource(7);
+    decoded.resolve();
+    await playing;
+    const [play, pause] = calls.messages.slice(-2) as Array<{ type: string; volume?: number; playbackRate?: number }>;
+    assert.deepEqual([play!.type, play!.volume, play!.playbackRate, pause!.type], ["play", 0.25, 0.5, "pause"]);
+});
+
+test("what the guest asks before the worklet is ready arrives behind the start it concerns", async () => {
+    const engine = new AudioEngine();
+    const ready = deferred();
+    const messages: string[] = [];
+    const internals = engine as unknown as { node: unknown; ready: Promise<void> | null };
+    engine.stop(1);
+    assert.equal(internals.ready, null, "a stop alone does not create the audio context");
+    internals.ready = ready.promise.then(() => {
+        internals.node = { port: { postMessage: (message: { type: string; id: number }) => messages.push(`${message.type} ${message.id}`) } };
+    });
+    const sample = (id: number) => ({ id, data: new Float32Array(4), channels: 1, sampleRate: 22050, volume: 1 });
+    const pending = [engine.play(sample(1)), engine.play(sample(2)), engine.registerBuffer(3, new SharedArrayBuffer(64))];
+    engine.stop(1);
+    engine.update({ id: 2, volume: 0.5 });
+    engine.unregisterBuffer(3);
+    ready.resolve();
+    await Promise.all(pending);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(messages, ["play 1", "play 2", "register 3", "stop 1", "update 2", "unregister 3"]);
+});
