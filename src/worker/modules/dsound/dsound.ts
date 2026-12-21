@@ -9,6 +9,7 @@ import { allocateComObject, freeComObject } from "../../core/com/com-memory";
 import { TimerKind } from "../../core/scheduler/types";
 import { setTimerHandler } from "../../core/scheduler/timer-wheel";
 import { TimeService } from "../../runtime/time";
+import { hostStall } from "../../runtime/host-stall";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../../savestate/participant";
 import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
@@ -34,6 +35,7 @@ import {
     CTRL_BLOCK_BYTES,
     FLAG_CIRCULAR,
     FLAG_STREAMING,
+    FLAG_HOST_HOLD,
     MIX_HISTORY_FRAMES,
     STATE_STOPPED,
     STATE_PLAYING,
@@ -215,6 +217,8 @@ const PREMIX_STEP_MS = 2;
 const SMOOTH_RAMP_SPEEDUP = 1.1;
 /** Extra ramp speed while draining a lag larger than half the write-cursor lead. */
 const SMOOTH_CATCHUP_SPEEDUP = 2;
+/** The most lag one query wins back. */
+const SMOOTH_CATCHUP_MAX_MS = 20;
 /** Queries closer than this are one poll, not a cadence (see capCursorStep). */
 const CURSOR_QUERY_BURST_MS = 0.2;
 /** How many typical query gaps the reported cursor may advance in one step. */
@@ -225,6 +229,8 @@ const CURSOR_GAP_WINDOW = 16;
 const CURSOR_LOCK_WINDOW = 8;
 /** Output latency behind the reported play cursor on a looping buffer (see hostLatencyBytes). */
 const HOST_LATENCY_MS = 120;
+/** How long after a host stall a held stream waits for the app's next write (see onHostStall). */
+const HOST_HOLD_RELEASE_MS = 100;
 /** Buffers up to this size get a multi-lap host ring (see ringBytesFor). */
 const RING_LAPS_MAX_BYTES = 1 << 20;
 
@@ -283,10 +289,10 @@ const mixerFedBuffers = new WeakSet<SoundBuffer>();
 
 function apiDebugFlags(): number {
     const g = globalThis as {
-        __noFrontierHold?: boolean; __noHostLatency?: boolean; __noCursorSmoothing?: boolean;
+        __noHostLatency?: boolean; __noCursorSmoothing?: boolean;
         __noCursorCatchup?: boolean; __noCursorStepCap?: boolean; __detAudio?: unknown;
     };
-    return (g.__noFrontierHold ? 1 : 0) | (g.__noHostLatency ? 2 : 0) | (g.__noCursorSmoothing ? 4 : 0)
+    return (g.__noHostLatency ? 2 : 0) | (g.__noCursorSmoothing ? 4 : 0)
         | (g.__noCursorCatchup ? 8 : 0) | (g.__noCursorStepCap ? 16 : 0) | (g.__detAudio === true ? 32 : 0);
 }
 
@@ -328,6 +334,8 @@ type SoundBuffer = {
     /** Classified as an actively-refilled looping buffer rather than a write-once static
      *  loop. Diagnostics only — see updateStreamFrontier. */
     streamed?: boolean;
+    /** Host time of the app's last write to a buffer whose frontier is tracked. */
+    streamWroteAtMs?: number;
     /** Software-mixer premix depth in ms; the reported write cursor leads play by it.
      *  Ramped on a timer and reset by a remix — see dsoundLeadBytes. */
     premixMs?: number;
@@ -378,7 +386,7 @@ export const SOUND_BUFFER_FIELDS = {
     id: 'save', bytes: 'save', format: 'save', flags: 'save', ptr: 'save', currentPosition: 'save', volume: 'save',
     volumeDb: 'save', pan: 'save', frequency: 'save', playbackRate: 'save', isPlaying: 'save', isLooping: 'save',
     playAnchorVirtualMs: 'derive', playAnchorByte: 'derive', locks: 'save', lastUnlockCursor: 'save',
-    cumulativeWritten: 'save', streamed: 'save', premixMs: 'host', premixStepMs: 'host', premixAdvancedAtMs: 'host',
+    cumulativeWritten: 'save', streamed: 'save', streamWroteAtMs: 'host', premixMs: 'host', premixStepMs: 'host', premixAdvancedAtMs: 'host',
     reportedLeadBytes: 'host', lastReportedPlayCursor: 'host', smoothRawCursor: 'host', smoothRawAtMs: 'host',
     smoothFromCursor: 'host', stepLastQueryAt: 'host', stepLastCursor: 'host', stepTypicalGapMs: 'host', stepGaps: 'host',
     stepGapCount: 'host', stepLockSizes: 'host', stepLockCount: 'host', ringBytes: 'save', trailRaw: 'host', sab: 'host',
@@ -414,7 +422,7 @@ export interface DSoundState {
 export const DSOUND_FIELDS = {
     name: 'transient', exports: 'host', process: 'host', objects: 'save', vtables: 'derive', nextBufferId: 'save',
     notifyTimerId: 'save', primaryByDevice: 'save', speakerConfig: 'save', dbgAudioCalls: 'transient', bufferLifeRing: 'transient',
-    dbgLockTrace: 'transient', listenerState: 'save', listenerSab: 'host', deferredListenerState: 'save', stepGapScratch: 'transient',
+    hostHoldTimer: 'transient', dbgLockTrace: 'transient', listenerState: 'save', listenerSab: 'host', deferredListenerState: 'save', stepGapScratch: 'transient',
 } as const satisfies Record<string, FieldPolicy>;
 
 export const DSOUND_SCHEMA = {
@@ -533,11 +541,13 @@ export class DSound implements IModule {
         distanceFactor: 1.0, rolloffFactor: 1.0, dopplerFactor: 1.0,
     };
     private listenerSab: SharedArrayBuffer | null = null;
+    /** Ends the hold on streams the app has not written to since a host stall. */
+    private hostHoldTimer: ReturnType<typeof setTimeout> | undefined;
     private deferredListenerState: typeof DSound.prototype.listenerState | null = null;
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'dsound', version: 4, order: 61, covers: ['dsound'], schema: DSOUND_SCHEMA as unknown as SaveValue,
+            id: 'dsound', version: 5, order: 61, covers: ['dsound'], schema: DSOUND_SCHEMA as unknown as SaveValue,
             migrations: {
                 3: {
                     schemaHash: 'd59d33450645191b',
@@ -551,6 +561,7 @@ export class DSound implements IModule {
                         } as unknown as SaveValue;
                     },
                 },
+                4: { schemaHash: '377e49a82789f81a', migrate: saved => saved },
             },
             capture: () => {
                 try {
@@ -567,6 +578,7 @@ export class DSound implements IModule {
         this.process = process;
         this.vtables = createVTablesFromDescriptor(this.process, dsoundModule);
         if (savestatesEnabled()) this.registerSavestate();
+        hostStall.listen("dsound", (stalled) => this.onHostStall(stalled));
 
         // Log vtable addresses for debugging
         for (const [name, info] of Object.entries(this.vtables)) {
@@ -2867,15 +2879,16 @@ export class DSound implements IModule {
     /**
      * A host pause stops the app while the output keeps playing; one longer than the host
      * latency lets the output reach ring space the app has not refilled for this lap, and the
-     * stale lap splices in as a click. A stream's output therefore holds at the furthest span
-     * the app has written for its lap (the worklet's streaming mode: fade out, wait, fade in),
-     * and the reported cursor holds with it, so the app sees no more time pass than was
-     * played. The pause is ours, not the app's, so concealing it here is not a behavior the
-     * app can observe beyond a cursor that pauses — which is exactly what a stalled mixer is.
+     * stale lap is heard again. While such a pause lasts (onHostStall) a stream's output
+     * therefore holds at the furthest span the app has written for its lap (the worklet fades
+     * out, waits, fades in), and the reported cursor holds with it, so the app sees no more
+     * time pass than was played. The pause is ours, not the app's, so concealing it here is
+     * not a behavior the app can observe beyond a cursor that pauses — which is exactly what
+     * a stalled mixer is. An app that stops writing by itself gets no hold: DirectSound plays
+     * its ring on, and a pump that waits for the cursor to move depends on that.
      */
     private holdsAtFrontier(buffer: SoundBuffer): boolean {
-        return !!buffer.streamed && buffer.isLooping && this.ringSize(buffer) > buffer.bytes
-            && !(globalThis as { __noFrontierHold?: boolean }).__noFrontierHold;
+        return !!buffer.streamed && buffer.isLooping && this.ringSize(buffer) > buffer.bytes;
     }
 
     captureSavestate(): DSoundState {
@@ -2996,8 +3009,31 @@ export class DSound implements IModule {
         this.flushListenerToSab();
     }
 
-    /** Switch the worklet's hold on or off to match holdsAtFrontier. Switching on marks the
-     *  whole ring written: every lap was filled from the buffer when playback (re)started. */
+    /** The app runs again when a stall ends, but its next write is still to come: a held stream
+     *  is let go by that write (writeToLaps), or by the timer if the app has nothing to write. */
+    private onHostStall(stalled: boolean): void {
+        clearTimeout(this.hostHoldTimer);
+        if (stalled) this.setHostHold((globalThis as { __noFrontierHold?: boolean }).__noFrontierHold !== true);
+        else this.hostHoldTimer = setTimeout(() => this.setHostHold(false), HOST_HOLD_RELEASE_MS);
+    }
+
+    /** Holds only what the app was still feeding: a stream it has left alone for a whole lap
+     *  (a loop filled in pieces, then left to repeat) has no write to wait for. */
+    private setHostHold(held: boolean): void {
+        const now = performance.now();
+        for (const { buffer } of this.objects.values()) {
+            if (!buffer?.sab) continue;
+            const flags = getCtrl(buffer.sab, CTRL_FLAGS);
+            const lapMs = buffer.bytes * 1000 / Math.max(1, buffer.frequency * buffer.format.blockAlign);
+            const fed = (flags & FLAG_STREAMING) !== 0 && now - (buffer.streamWroteAtMs ?? -Infinity) < lapMs;
+            const next = held && fed ? flags | FLAG_HOST_HOLD : flags & ~FLAG_HOST_HOLD;
+            if (next !== flags) setCtrl(buffer.sab, CTRL_FLAGS, next);
+        }
+    }
+
+    /** Track the app's frontier in the worklet's ring, or stop, to match holdsAtFrontier.
+     *  Starting marks the whole ring written: every lap was filled from the buffer when
+     *  playback (re)started. */
     private syncFrontierHold(buffer: SoundBuffer): void {
         const sab = buffer.sab;
         if (!sab) return;
@@ -3149,7 +3185,7 @@ export class DSound implements IModule {
         chain.end = (pos + total) % size;
         chain.queryAt = queryAt;
         const shown = buffer.isPlaying && buffer.stepLastCursor !== undefined
-            ? Math.floor(buffer.stepLastCursor) % size : -1;
+            ? this.shownCursor(buffer, buffer.stepLastCursor) % size : -1;
         // Bytes of the chain before the shown cursor; 0 when it does not cover the cursor.
         const head = shown < 0 ? 0 : (shown - start + size) % size;
         const lead = Math.max(0, Math.floor(buffer.reportedLeadBytes ?? 0));
@@ -3200,10 +3236,10 @@ export class DSound implements IModule {
             writeRingData(sab, pos, mem.subarray(buffer.ptr + pos, buffer.ptr + pos + len), len);
             return;
         }
-        // Split exactly where the placement below measures from (the shown cursor, not
-        // block-aligned), or the head of the first part reads as a whole lap away.
+        // Split exactly where the placement below measures from, or the head of the first part
+        // reads as a whole lap away.
         const split = buffer.isPlaying && buffer.stepLastCursor !== undefined
-            ? Math.floor(buffer.stepLastCursor) % size : -1;
+            ? this.shownCursor(buffer, buffer.stepLastCursor) % size : -1;
         if (fromShown === undefined && split > pos && split < pos + len) {
             this.writeToLaps(buffer, mem, split, pos + len - split);
             this.writeToLaps(buffer, mem, pos, split - pos);
@@ -3212,22 +3248,27 @@ export class DSound implements IModule {
         const raw = getCtrl(sab, CTRL_PLAY_CURSOR) % ring;
         // Distance from the worklet to where the span belongs.
         let start: number;
-        const shown = buffer.stepLastCursor;
-        if (buffer.isPlaying && shown !== undefined) {
+        if (buffer.isPlaying && buffer.stepLastCursor !== undefined) {
+            const shown = this.shownCursor(buffer, buffer.stepLastCursor);
             // The shown cursor never leads the worklet by more than the host latency (it
             // ramps toward raw + latency, never past it), so a larger lead is a lag.
-            let ahead = (Math.floor(shown) - raw + ring) % ring;
+            let ahead = (shown - raw + ring) % ring;
             if (ahead > this.hostLatencyBytes(buffer)) ahead -= ring;
-            start = ahead + (fromShown ?? ((pos - (Math.floor(shown) % size) + size) % size));
+            start = ahead + (fromShown ?? ((pos - (shown % size) + size) % size));
         } else {
             start = (pos - (raw % size) + size) % size;
         }
-        if (buffer.isPlaying && (getCtrl(sab, CTRL_FLAGS) & FLAG_STREAMING)) {
+        const flags = getCtrl(sab, CTRL_FLAGS);
+        if (buffer.isPlaying && (flags & FLAG_STREAMING)) {
+            buffer.streamWroteAtMs = performance.now();
             // The span's own lap moves the frontier; the later laps are placeholders.
             const blockAlign = Math.max(1, buffer.format.blockAlign);
             const end = Math.min(start + len, ring - blockAlign);
             const cur = (getCtrl(sab, CTRL_WRITE_CURSOR) - raw + ring) % ring;
-            if (end > cur) setCtrl(sab, CTRL_WRITE_CURSOR, (raw + end) % ring);
+            if (end > cur) {
+                setCtrl(sab, CTRL_WRITE_CURSOR, (raw + end) % ring);
+                if ((flags & FLAG_HOST_HOLD) && !hostStall.active) setCtrl(sab, CTRL_FLAGS, flags & ~FLAG_HOST_HOLD);
+            }
         }
         // The farthest lap ends just behind the worklet's head, in the frames its interpolator
         // still reads (see trailRing): those are filled once the head has passed them.
@@ -3360,8 +3401,15 @@ export class DSound implements IModule {
         } else {
             cursor = this.rampCursor(buffer, now, size, leadBytes, bytesPerMs);
         }
-        cursor = this.capCursorStep(buffer, cursor, now, (hz * blockAlign) / 1000);
-        return cursor - (cursor % blockAlign);
+        const slack = Math.max(0, latencyBytes - (raw - cursor + size) % size);
+        cursor = this.capCursorStep(buffer, cursor, now, (hz * blockAlign) / 1000, slack);
+        return this.shownCursor(buffer, cursor);
+    }
+
+    /** A cursor as the app reads it: whole blocks. Its writes are placed against this value; a
+     *  finer one would put a write that starts at the cursor behind it, a lap away. */
+    private shownCursor(buffer: SoundBuffer, cursor: number): number {
+        return cursor - (cursor % Math.max(1, buffer.format.blockAlign));
     }
 
     private rampCursor(buffer: SoundBuffer, now: number, size: number, leadBytes: number, bytesPerMs: number): number {
@@ -3369,11 +3417,14 @@ export class DSound implements IModule {
         const gap = (buffer.smoothRawCursor! - from + size) % size;
         // Lag left behind by a held-back step (capCursorStep) drains at twice the rate,
         // so a second host pause does not stack on the first. capCursorStep still bounds
-        // each query's advance, so draining faster cannot become a jump.
-        const speed = gap > leadBytes / 2
+        // each query's advance, so draining faster cannot become a jump. After a long gap the
+        // time alone is most of what an app that mixes ahead once per frame has written; the
+        // drain adds little to it, or the cursor passes the app's data.
+        const due = (now - buffer.smoothRawAtMs!) * bytesPerMs;
+        const drain = gap > leadBytes / 2
             && !(globalThis as { __noCursorCatchup?: boolean }).__noCursorCatchup
-            ? SMOOTH_CATCHUP_SPEEDUP : 1;
-        const moved = Math.min(gap, (now - buffer.smoothRawAtMs!) * bytesPerMs * speed);
+            ? Math.min(due * (SMOOTH_CATCHUP_SPEEDUP - 1), SMOOTH_CATCHUP_MAX_MS * bytesPerMs) : 0;
+        const moved = Math.min(gap, due + drain);
         return (from + moved) % size;
     }
 
@@ -3388,10 +3439,16 @@ export class DSound implements IModule {
      * re-anchors the ramp so the lag drains over the next queries. The typical gap ignores
      * back-to-back queries (<0.2ms), so a caller that polls in bursts is judged by its real
      * period and is left alone.
+     *
+     * `slack` is how far back the cursor may be held before it is behind the worklet. A pump
+     * that sizes its Locks from the cursor is never held further: it makes up for any step by
+     * itself, and what it writes past a cursor behind the output is a lap late (Half-Life 2,
+     * when its frames turn from 10 ms to 60).
      */
     private readonly stepGapScratch = new Float64Array(CURSOR_GAP_WINDOW);
 
-    private capCursorStep(buffer: SoundBuffer, cursor: number, now: number, nominalBytesPerMs: number): number {
+    private capCursorStep(buffer: SoundBuffer, cursor: number, now: number, nominalBytesPerMs: number,
+        slack = Infinity): number {
         const lastAt = buffer.stepLastQueryAt;
         const last = buffer.stepLastCursor;
         buffer.stepLastQueryAt = now;
@@ -3441,7 +3498,8 @@ export class DSound implements IModule {
                 let fixedLock = true;
                 for (let i = 1; i < n && fixedLock; i++) fixedLock = locks[i] === locks[0];
                 limit = Math.max(typical * nominalBytesPerMs * (fixedLock ? 1 : SMOOTH_CATCHUP_SPEEDUP),
-                    medianOf(locks, n, this.stepGapScratch) - Math.max(1, buffer.format.blockAlign));
+                    medianOf(locks, n, this.stepGapScratch) - Math.max(1, buffer.format.blockAlign),
+                    fixedLock ? 0 : advance - slack);
             } else {
                 limit = Math.max(1, typical * CURSOR_STEP_TYPICAL_GAPS) * nominalBytesPerMs;
             }
@@ -3511,9 +3569,7 @@ export class DSound implements IModule {
             const playCursor = (buffer.currentPosition ?? 0) % buffer.bytes;
             return { playCursor, writeCursor: this.dsoundStoppedWriteCursor(buffer, playCursor) };
         }
-        const blockAlign = Math.max(1, buffer.format.blockAlign);
-        let playCursor = Math.floor(buffer.stepLastCursor) % buffer.bytes;
-        playCursor -= playCursor % blockAlign;
+        const playCursor = this.shownCursor(buffer, buffer.stepLastCursor) % buffer.bytes;
         return { playCursor, writeCursor: (playCursor + (buffer.reportedLeadBytes ?? 0)) % buffer.bytes };
     }
 

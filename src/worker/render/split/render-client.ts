@@ -17,6 +17,7 @@ import { Logger, type LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { recordGpuError, type GpuErrorKind } from "../../core/gpu-error-log";
 import { pipelineLibrary } from "../../backends/webgpu/shared/pipeline-library";
+import { hostStall } from "../../runtime/host-stall";
 import {
     RemoteGpuLifecycle, SplitQueryResultTable, type RemoteGpuStatus, type SplitQueryResult,
 } from "./remote-state";
@@ -343,7 +344,11 @@ export class SplitRenderClient implements SplitRemote {
         return true;
     }
 
-    async waitForPresentBacklog(depth: number): Promise<void> {
+    waitForPresentBacklog(depth: number): Promise<void> {
+        return hostStall.during(this.backlogRetired(depth));
+    }
+
+    private async backlogRetired(depth: number): Promise<void> {
         while (this.presents.inFlight() > depth) {
             this.counters.backpressureWaits++;
             await new Promise<void>((resolve) => this.retireWaiters.push(resolve));
