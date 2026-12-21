@@ -9217,7 +9217,7 @@ export class D3D9Device {
         if (compactMode === 2
             && (globalThis as { __d3d9CompactMegaRunStorage?: boolean })
                 .__d3d9CompactMegaRunStorage !== false) {
-            const mega = this.backendExecutor.getPipelineInfo(pipelineId)?.megaBatch;
+            const mega = this.backendExecutor.megaBatchVariant(pipelineId);
             const template = frame.drawStates[bindStateIndex];
             const slotWords = (mega?.vsSlotBytes ?? 0) >>> 2;
             if (template && slotWords > 0 && template.vsLen >= slotWords
@@ -11247,54 +11247,52 @@ export class D3D9Device {
             const pipelineId = this.backendExecutor.registerPipeline(pipeline, link.hasTexture, true,
                 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
                 { descriptor: countingDescriptor!, source: link.wgsl });
-            // Exact programmable MegaBatch variant. It is created while the complete shader
-            // and fixed pipeline descriptor are still available; GPURenderPipeline itself is
-            // intentionally opaque and cannot be cloned later by the executor.
+            // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
+            // milliseconds, so it is built for the first arena run that would draw with it; the
+            // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
             const hasInstanceRateStream = buffers.some(buffer => buffer?.stepMode === "instance");
-            // An explicit false is the A/B kill switch and avoids companion shader compilation.
             if (!diagnostic && !preTransformed && !pointExpansion && !hasInstanceRateStream
-                && !shaderUsesIntegerBoolean(vs.prog)
-                && (globalThis as { __d3d9MegaBatch?: boolean }).__d3d9MegaBatch !== false) {
-                try {
-                    const megaLink = linkProgram({
-                        vs, ps, declElements, streamStride: stride, streamStrides, alphaTest,
-                        cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates,
-                        projectedStages, ffpStageCount: hybridStages || undefined,
-                        pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
-                    });
-                    if (!megaLink.interpolantBudgetExceeded && megaLink.vsStorageSlotBytes > 0) {
-                        const megaModule = gpuDevice.createShaderModule({ code: megaLink.wgsl });
-                        this.observeShaderCompilation(megaModule, null, `programmable-megabatch:${pair.handle}`);
+                && !shaderUsesIntegerBoolean(vs.prog)) {
+                const megaOptions: Parameters<typeof linkProgram>[0] = {
+                    vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
+                    cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
+                    projectedStages, ffpStageCount: hybridStages || undefined,
+                    pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
+                };
+                this.backendExecutor.deferMegaBatchPipeline(pipelineId, () => {
+                    try {
+                        const megaLink = linkProgram(megaOptions);
+                        if (megaLink.interpolantBudgetExceeded || megaLink.vsStorageSlotBytes <= 0) return;
+                        const module = gpuDevice.createShaderModule({ code: megaLink.wgsl });
+                        this.observeShaderCompilation(module, null, `programmable-megabatch:${pair.handle}`);
                         const megaLayout = this.backendExecutor.getProgrammableLayout(
                             megaLink.cubeMask, megaLink.comparisonMask,
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
                         gpuDevice.pushErrorScope("validation");
-                        const megaPipeline = gpuDevice.createRenderPipeline({
-                            layout: megaLayout.pipelineLayout,
-                            vertex: { module: megaModule, entryPoint: "vs_main", buffers },
-                            fragment: { module: megaModule, entryPoint: "fs_main", targets: colorTargets },
-                            primitive: {
-                                topology, frontFace: "cw", cullMode,
-                                ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
-                            },
-                            multisample: {
-                                count: this.activeRenderTargetSampleCount(),
-                                mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
-                            },
-                            depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS),
-                        });
+                        let megaPipeline: GPURenderPipeline;
+                        try {
+                            megaPipeline = gpuDevice.createRenderPipeline({
+                                ...countingDescriptor,
+                                layout: megaLayout.pipelineLayout,
+                                vertex: { ...countingDescriptor.vertex, module },
+                                fragment: { ...countingDescriptor.fragment!, module },
+                            });
+                        } catch (error) {
+                            void gpuDevice.popErrorScope().catch(() => undefined);
+                            throw error;
+                        }
                         this.observePipelineValidation(gpuDevice, null, `programmable-megabatch-pipeline:${pair.handle}`);
                         this.backendExecutor.attachMegaBatchPipeline(
                             pipelineId, megaPipeline, megaLink.vsStorageSlotBytes,
                         );
+                    } catch (error) {
+                        // MegaBatch is an optional companion to the exact programmable pipeline.
+                        // A variant build failure must never invalidate that base pipeline.
+                        this.shaderBuildFailures++;
+                        Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
                     }
-                } catch (error) {
-                    // MegaBatch is an optional companion to the exact programmable pipeline.
-                    // A variant build failure must never invalidate that base pipeline.
-                    this.shaderBuildFailures++;
-                    Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
-                }
+                });
             }
             pair.build = "built";
             pair.pipelineId = pipelineId;
