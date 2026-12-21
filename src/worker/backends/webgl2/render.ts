@@ -13,6 +13,7 @@ type Pass = {
 };
 export type Pipeline = GPURenderPipelineDescriptor & {
     linked?: ReturnType<typeof link>;
+    streams?: ReturnType<typeof vertexStreams>;
     configureColor(): void;
     getBindGroupLayout(index: number): GroupLayout;
 };
@@ -161,15 +162,10 @@ function configure(gl: GL, p: Pipeline, stencilRef: number) {
     } else gl.disable(gl.CULL_FACE);
 }
 
-function vertexInput(gl: GL, p: Pipeline, slots: Slot[], base: number, instance: number) {
-    let slot = 0;
-    for (const layout of p.vertex.buffers ?? []) {
-        const range = slots[slot++];
-        if (!layout) continue;
-        if (!range) throw new Error("Missing WebGL2 vertex stream");
-        range.buffer.bind(gl.ARRAY_BUFFER);
-        const perInstance = layout.stepMode === "instance";
-        for (const a of layout.attributes) {
+function vertexStreams(gl: GL, p: Pipeline) {
+    return Array.from(p.vertex.buffers ?? [], (layout, slot) => {
+        if (!layout) return null;
+        const attributes = Array.from(layout.attributes, (a) => {
             const match = /^(float|[us]int|[us]norm)(8|16|32)(?:x([1-4]))?$/.exec(a.format);
             if (!match) throw new Error("Unknown WebGL2 vertex format " + a.format);
             const [, kind, bits, n] = match;
@@ -190,14 +186,17 @@ function vertexInput(gl: GL, p: Pipeline, slots: Slot[], base: number, instance:
                         : bits === "16"
                           ? gl.SHORT
                           : gl.INT;
-            const loc = a.shaderLocation;
-            const offset = range.offset + a.offset + layout.arrayStride * (perInstance ? instance : base);
-            gl.enableVertexAttribArray(loc);
-            gl.vertexAttribDivisor(loc, perInstance ? 1 : 0);
-            if (kind.endsWith("int")) gl.vertexAttribIPointer(loc, size, type, layout.arrayStride, offset);
-            else gl.vertexAttribPointer(loc, size, type, kind.endsWith("norm"), layout.arrayStride, offset);
-        }
-    }
+            return {
+                loc: a.shaderLocation,
+                offset: a.offset,
+                size,
+                type,
+                integer: kind.endsWith("int"),
+                normalized: kind.endsWith("norm"),
+            };
+        });
+        return { slot, attributes, stride: layout.arrayStride, perInstance: layout.stepMode === "instance" };
+    });
 }
 
 export function recordPass(
@@ -208,6 +207,9 @@ export function recordPass(
     target: (view: View) => void,
 ) {
     let pipeline: Pipeline;
+    let applied: Pipeline | undefined;
+    let appliedStencil = 0;
+    const inputs: Slot[] = [];
     let index: Slot;
     let index32 = false;
     let stencil = 0;
@@ -216,6 +218,7 @@ export function recordPass(
     let fb: WebGLFramebuffer | null;
     let vao: WebGLVertexArrayObject | null;
     commands.push(() => {
+        applied = undefined;
         fb = gl.createFramebuffer();
         vao = gl.createVertexArray();
         gl.bindVertexArray(vao);
@@ -256,8 +259,12 @@ export function recordPass(
         commands.push(() => {
             const p = pipeline;
             const data = (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
-            gl.useProgram(data.program);
-            configure(gl, p, stencil);
+            const changed = applied !== p;
+            if (changed) gl.useProgram(data.program);
+            if (changed || stencil !== appliedStencil) {
+                configure(gl, p, stencil);
+                appliedStencil = stencil;
+            }
             data.blocks.forEach(({ key: [group, id], size }, i) => {
                 const bound = groups[group];
                 const b = bound.bindings.get(id) as BufferRange;
@@ -279,7 +286,30 @@ export function recordPass(
                 gl.bindSampler(unit, sampler ? (groups[sampler[0]].bindings.get(sampler[1]) as WebGLSampler) : null);
                 gl.uniform1i(location, unit);
             });
-            vertexInput(gl, p, slots, base, start);
+            const streams = (p.streams ??= vertexStreams(gl, p));
+            for (const stream of streams) {
+                if (!stream) continue;
+                const { slot, stride, perInstance, attributes } = stream;
+                const range = slots[slot];
+                if (!range) throw new Error("Missing WebGL2 vertex stream");
+                const offset = range.offset + stride * (perInstance ? start : base);
+                const last = inputs[slot];
+                if (!changed && last.buffer === range.buffer && last.offset === offset) continue;
+                if (last) {
+                    last.buffer = range.buffer;
+                    last.offset = offset;
+                } else inputs[slot] = { buffer: range.buffer, offset };
+                range.buffer.bind(gl.ARRAY_BUFFER);
+                for (const a of attributes) {
+                    if (changed) {
+                        gl.enableVertexAttribArray(a.loc);
+                        gl.vertexAttribDivisor(a.loc, perInstance ? 1 : 0);
+                    }
+                    if (a.integer) gl.vertexAttribIPointer(a.loc, a.size, a.type, stride, offset + a.offset);
+                    else gl.vertexAttribPointer(a.loc, a.size, a.type, a.normalized, stride, offset + a.offset);
+                }
+            }
+            applied = p;
             const mode = {
                 "point-list": gl.POINTS,
                 "line-list": gl.LINES,
