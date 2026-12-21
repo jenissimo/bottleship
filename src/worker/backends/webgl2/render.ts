@@ -279,10 +279,32 @@ export function recordPass(
         if (depth?.depthLoadOp === "clear") gl.clearBufferfv(gl.DEPTH, 0, [depth.depthClearValue ?? 1]);
         if (depth?.stencilLoadOp === "clear") gl.clearBufferiv(gl.STENCIL, 0, [depth.stencilClearValue ?? 0]);
     });
+    let triangleCount = 0;
+    let triangleFirst = 0;
+    let nextOffset = 0;
+    function flushTriangles() {
+        if (!triangleCount) return;
+        gl.drawArraysInstanced(gl.TRIANGLES, triangleFirst, triangleCount, 1);
+        triangleCount = 0;
+    }
     function draw(count: number, instances = 1, first = 0, base = 0, start = 0, indexed = false) {
         commands.push(() => {
             const p = pipeline;
             const data = (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
+            const streams = (p.streams ??= vertexStreams(gl, p));
+            const stream = !indexed && instances === 1 && count > 0 && count % 3 === 0 &&
+                (p.primitive?.topology ?? "triangle-list") === "triangle-list" &&
+                !data.readsVertexId && streams.length === 1 ? streams[0] : null;
+            const stride = stream && !stream.perInstance ? stream.stride : 0;
+            const offset = stride && slots[0] ? slots[0].offset + stride * first : 0;
+            if (triangleCount) {
+                if (stride && slots[0]?.buffer === current!.inputs[0].buffer && offset === nextOffset) {
+                    triangleCount += count;
+                    nextOffset += stride * count;
+                    return;
+                }
+                flushTriangles();
+            }
             const changed = applied !== p;
             if (changed) gl.useProgram(data.program);
             if (changed || stencil !== appliedStencil) {
@@ -335,7 +357,6 @@ export function recordPass(
                 if (!p.unitsAssigned) gl.uniform1i(location, unit);
             }
             p.unitsAssigned = true;
-            const streams = (p.streams ??= vertexStreams(gl, p));
             if (changed) {
                 const key = p.layoutKey ??= JSON.stringify(streams);
                 let state = arrays.get(key);
@@ -399,12 +420,17 @@ export function recordPass(
                     index.offset + first * (index32 ? 4 : 2),
                     instances,
                 );
+            } else if (stride) {
+                triangleFirst = firstVertex;
+                triangleCount = count;
+                nextOffset = offset + stride * count;
             } else gl.drawArraysInstanced(mode, firstVertex, count, instances);
         });
     }
     return {
         setPipeline(p: Pipeline) {
             commands.push(() => {
+                flushTriangles();
                 pipeline = p;
             });
         },
@@ -423,28 +449,35 @@ export function recordPass(
             const plan = group.plan ??= bindingPlan(group);
             const values = plan.dynamic.size ? Array.from(offsets).slice(start, length == null ? undefined : start + length) : [];
             commands.push(() => {
+                flushTriangles();
                 groups[i] = plan;
                 dynamicOffsets[i] = values;
             });
         },
         setViewport(x: number, y: number, w: number, h: number, min: number, max: number) {
             commands.push(() => {
+                flushTriangles();
                 gl.viewport(x, y, w, h);
                 gl.depthRange(min, max);
             });
         },
         setScissorRect(x: number, y: number, w: number, h: number) {
             commands.push(() => {
+                flushTriangles();
                 gl.enable(gl.SCISSOR_TEST);
                 gl.scissor(x, y, w, h);
             });
         },
         setBlendConstant(c: GPUColor) {
             const v = color(c);
-            commands.push(() => gl.blendColor(...v));
+            commands.push(() => {
+                flushTriangles();
+                gl.blendColor(...v);
+            });
         },
         setStencilReference(n: number) {
             commands.push(() => {
+                flushTriangles();
                 stencil = n;
             });
         },
@@ -456,6 +489,7 @@ export function recordPass(
         },
         end() {
             commands.push(() => {
+                flushTriangles();
                 gl.bindVertexArray(null);
                 for (const state of arrays.values()) gl.deleteVertexArray(state.vao);
                 arrays.clear();

@@ -139,3 +139,40 @@ test("offset array draws only for vertex-independent shaders and reuse layouts a
     expect(calls.createVertexArray).toHaveLength(2);
     expect(calls.deleteVertexArray).toHaveLength(2);
 });
+
+test("join contiguous complete triangle lists only while draw state and source remain unchanged", () => {
+    const calls: Record<string, unknown[][]> = {};
+    const gl = new Proxy({} as WebGL2RenderingContext, {
+        get: (_, key: string) => (...args: unknown[]) => (calls[key] ??= []).push(args),
+    });
+    const pipeline = {
+        linked: { program: {}, blocks: [], images: [], readsVertexId: false },
+        configureColor() {},
+        vertex: { buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, format: "float32", offset: 0 }] }] },
+    } as unknown as Pipeline;
+    const desc = { colorAttachments: [{ view: { texture: { width: 10, height: 10, face: () => 0 }, mipLevel: 0 } }] };
+    const commands: (() => void)[] = [];
+    const pass = recordPass(gl, () => { throw Error(); }, desc as Parameters<typeof recordPass>[2], commands, () => {});
+    const b = { bind: () => {} } as unknown as BufferResource;
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0, b);
+    pass.draw(3);
+    pass.setVertexBuffer(0, b, 24);
+    pass.draw(6);
+    pass.setScissorRect(0, 0, 5, 5);
+    pass.draw(3, 1, 6);
+    pass.draw(3, 1, 10);
+    pass.setVertexBuffer(0, Object.create(b), 128);
+    pass.draw(3);
+    pass.draw(2, 1, 3);
+    pass.draw(3, 2, 5);
+    pass.draw(3, 1, 8);
+    pass.setBindGroup(0, { layout: {}, entries: [] });
+    pass.draw(3, 1, 11);
+    pass.end();
+    for (const command of commands) command();
+    expect(calls.drawArraysInstanced.map(c => c.slice(1))).toEqual([
+        [0, 9, 1], [9, 3, 1], [13, 3, 1], [16, 3, 1],
+        [19, 2, 1], [21, 3, 2], [24, 3, 1], [27, 3, 1],
+    ]);
+});
