@@ -175,6 +175,41 @@ test("a caller's stack write retires a returned trampoline and re-entry checks i
     expect([retained.smcPageChecks, retired.smcPageChecks]).toEqual([19, 9]);
 });
 
+test("guest stack code survives repeated pushes, re-entry and replacement", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const flags = globalThis as { __wwtKeepGuestStackCode?: boolean };
+    const prev = flags.__wwtKeepGuestStackCode;
+    const exercise = (keep: boolean) => withStackCode(compiler, false, (machine, bytes, run, esp) => {
+        flags.__wwtKeepGuestStackCode = keep;
+        const entry = STACK + 0x100;
+        bytes.set([0xb8, 40, 0, 0, 0, 0xc3], entry);
+        // Push 64 ascending values, restore ESP and return.
+        bytes.set([0xb9, 64, 0, 0, 0, 0x50, 0x40, 0xe2, 0xfc, 0x81, 0xc4, 0, 1, 0, 0, 0xc3], START);
+        const patch = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 41, 0xc3);
+        dword(patch, 2, entry + 1);
+        bytes.set(patch, START + PAGE);
+        const calls = [];
+        for (let i = 0; i < 3; i++) {
+            if (i === 2) run(START + PAGE);
+            calls.push([run(entry), run(START), ...new Uint32Array(bytes.buffer, esp - 256, 64)]);
+        }
+        const { smcPageChecks, smcStackEvictions, relinked } = machine.translationStats;
+        return { calls, smcPageChecks, smcStackEvictions, relinked };
+    });
+    try {
+        const retained = await exercise(true), parked = await exercise(false);
+        expect(retained.calls).toEqual([40, 40, 41].map(n =>
+            [n, n + 64, ...Array.from({ length: 64 }, (_, i) => n + 63 - i)]));
+        expect(parked.calls).toEqual(retained.calls);
+        expect([retained.smcStackEvictions, parked.smcStackEvictions]).toEqual([0, 3]);
+        expect([retained.relinked, parked.relinked]).toEqual([0, 1]);
+        expect([retained.smcPageChecks, parked.smcPageChecks]).toEqual([193, 93]);
+    } finally {
+        if (prev === undefined) delete flags.__wwtKeepGuestStackCode;
+        else flags.__wwtKeepGuestStackCode = prev;
+    }
+});
+
 test("retiring stack code still checks instructions rooted on the preceding page", async () => {
     const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
     await withStackCode(compiler, false, (machine, bytes, run) => {
