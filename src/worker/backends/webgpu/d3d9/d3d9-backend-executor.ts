@@ -3216,6 +3216,7 @@ export class D3D9BackendExecutor {
          *  swap-chain offscreen and the canvas-copy / overlay compositing is skipped (RT passes
          *  never present). */
         target?: {
+            feedback?: import("./color-snapshot").D3D9ColorSnapshot;
             /** Sparse attachment list: null preserves a D3D9-disabled MRT slot. */
             colorViews: Array<GPUTextureView | null>;
             /** Exact sparse format layout used by pipelines and render bundles. */
@@ -3450,6 +3451,7 @@ export class D3D9BackendExecutor {
 
             // Create command encoder
             const encoder = device.createCommandEncoder();
+            target?.feedback?.encode(encoder);
             let hasQuery = (this.preciseOcclusion?.active.size ?? 0) > 0;
             for (let i=0;!hasQuery && i<frame.commandCount;i++) hasQuery = frame.commandTypes[i] === RenderCommandType.BeginOcclusionQuery;
             // WBUF pair-runs are arena-authoritative commands even when the broader per-draw

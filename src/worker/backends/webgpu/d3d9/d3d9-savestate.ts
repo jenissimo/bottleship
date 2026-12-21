@@ -42,6 +42,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     indexedArenaSpec: "transient", drawIndexedCmd: "transient", lastDrawSnapshot: "transient", frameSnapshot: "transient",
     frameIdCounter: "transient", frameLogRing: "transient", frameLogSerial: "transient", rtSetsThisFrame: "transient",
     rtNonBackThisFrame: "transient", currentRtIndex: "derive", currentRtFace: "derive", renderTargetIndices: "save",
+    feedbackViews: "derive", pendingFeedback: "transient",
     renderTargetFaces: "save", depthTextureIndex: "save", renderTargetGpuFormats: "derive", srgbTextureViews: "derive",
     cubeFaceRenderViews: "derive", rtDepthCache: "derive", rtResolveLog: "transient", rtCreateLog: "transient",
     rtResolveLast: "transient", deviceWindowHwnd: "save", deviceIsWindowed: "save", lastDepthClearSpace: "transient",
