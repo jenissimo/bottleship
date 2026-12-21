@@ -97,8 +97,8 @@ type EncodedSource = {
   startTime: number;
   /** Where a finite loop restarts, in seconds (payload.loopRestartMs, else startTime). */
   loopTime: number;
-  /** The startTime seek has been attempted; element time is meaningful from here on. */
-  startApplied?: boolean;
+  /** No startTime seek is owed any more; element time is meaningful from here on. */
+  startApplied: boolean;
   /** Stop here instead of at the stream's end; null = play to the end. */
   endTime: number | null;
 };
@@ -164,13 +164,17 @@ export class AudioEngine {
   private userPaused = false;
   /** Idempotency guard for armAutoResume(). */
   private autoResumeArmed = false;
-  private pendingDecodes: Map<number, number> = new Map();
+  /** Requested sounds that have yet to start; the entry's identity tells a restart or a stop
+   *  from the request that is still waiting, and changes made meanwhile are applied to it. */
+  private pendingDecodes = new Map<number, AudioPlayEncodedPayload>();
   private inflightDecodes: Map<string, Promise<DecodedAudio>> = new Map();
   private decodeCache = new LruCache<string, DecodedAudio>(8);
   private pendingStreams = new Map<number, AudioPlayEncodedPayload>();
   private encodedSources: Map<number, EncodedSource> = new Map();
+  /** Streams the host pause (or the autoplay policy) silenced; the next resume starts them. */
   private pausedEncodedSources: Set<number> = new Set();
-  private nextDecodeToken = 1;
+  /** Ids the guest itself paused. It may do so before the sound has started. */
+  private guestPaused: Set<number> = new Set();
   private sampleMeta: Map<number, SampleMeta> = new Map();
   onEnded: ((id: number) => void) | null = null;
   onStatusChange: ((id: number, status: "started" | "error", error?: string) => void) | null = null;
@@ -340,10 +344,22 @@ export class AudioEngine {
     if (this.masterGain) this.masterGain.gain.value = this.muted ? 0 : this.masterVolume;
   }
 
+  /** Reaches the worklet behind the play or register that is still waiting for it. */
+  private postToWorklet(message: unknown): void {
+    if (this.node) this.node.port.postMessage(message);
+    // A failed start is reported by the request that waits for the same promise.
+    else if (this.ready) this.ensureReady().then(() => this.node?.port.postMessage(message), () => {});
+  }
+
   async play(payload: AudioPlayPayload): Promise<void> {
+    this.guestPaused.delete(payload.id);
+    await this.startSamples(payload);
+  }
+
+  private async startSamples(payload: AudioPlayPayload): Promise<void> {
+    this.sampleMeta.set(payload.id, { sampleRate: payload.sampleRate });
     await this.ensureReady();
     if (!this.node) return;
-    this.sampleMeta.set(payload.id, { sampleRate: payload.sampleRate });
     this.node.port.postMessage(
       {
         type: "play",
@@ -358,6 +374,8 @@ export class AudioEngine {
       },
       [payload.data.buffer]
     );
+    // The worklet starts every sound running, and it did not know this one when the guest paused it.
+    if (this.guestPaused.has(payload.id)) this.node.port.postMessage({ type: "pause", id: payload.id });
   }
 
   async append(payload: AudioAppendPayload): Promise<void> {
@@ -388,15 +406,21 @@ export class AudioEngine {
   }
 
   async playEncoded(payload: AudioPlayEncodedPayload): Promise<void> {
-    const pending = this.shouldStreamEncoded(payload) ? { ...payload } : undefined;
-    if (pending) this.pendingStreams.set(payload.id, pending);
-    else this.pendingStreams.delete(payload.id);
+    const pending = { ...payload };
+    const streams = this.shouldStreamEncoded(payload);
+    const waiting = streams ? this.pendingStreams : this.pendingDecodes;
+    this.guestPaused.delete(payload.id);
+    this.pendingStreams.delete(payload.id);
+    this.pendingDecodes.delete(payload.id);
+    waiting.set(payload.id, pending);
+    let current = false;
     try {
       await this.ensureReady();
-      if (pending && this.pendingStreams.get(payload.id) !== pending) return;
+      current = waiting.get(payload.id) === pending;
     } finally {
-      if (pending && this.pendingStreams.get(payload.id) === pending) this.pendingStreams.delete(payload.id);
+      if ((streams || !current) && waiting.get(payload.id) === pending) waiting.delete(payload.id);
     }
+    if (!current) return;
     if (!this.context) {
       const error = "AudioContext not initialized";
       console.error(`BottleShip: ${error}`, { id: payload.id });
@@ -406,7 +430,7 @@ export class AudioEngine {
       return;
     }
     
-    if (pending) {
+    if (streams) {
       console.log("BottleShip: Audio stream requested (MP3)", {
         id: payload.id,
         bytes: payload.data.byteLength,
@@ -431,8 +455,6 @@ export class AudioEngine {
       mimeType: payload.mimeType ?? "application/octet-stream",
       contextState: this.context.state
     });
-    const token = this.nextDecodeToken++;
-    this.pendingDecodes.set(payload.id, token);
 
     const key = this.buildDecodeKey(payload);
     const cached = this.decodeCache.get(key);
@@ -444,22 +466,22 @@ export class AudioEngine {
         frames: Math.floor(cached.data.length / Math.max(1, cached.channels)),
         contextState: this.context?.state
       });
-      if (this.pendingDecodes.get(payload.id) !== token) {
-        console.log("BottleShip: Audio decode cache hit ignored (stale token)", { id: payload.id });
+      if (this.pendingDecodes.get(payload.id) !== pending) {
+        console.log("BottleShip: Audio decode cache hit ignored (stale request)", { id: payload.id });
         return;
       }
       this.pendingDecodes.delete(payload.id);
-      const playbackRate = this.resolvePlaybackRate(payload, cached.sampleRate);
+      const playbackRate = this.resolvePlaybackRate(pending, cached.sampleRate);
       try {
-        await this.play({
+        await this.startSamples({
           id: payload.id,
           data: this.applyEncodedOffsets(cached, payload).slice(),
           channels: cached.channels,
           sampleRate: cached.sampleRate,
           playbackRate,
-          volume: payload.volume,
-          pan: payload.pan,
-          loopCount: payload.loopCount,
+          volume: pending.volume,
+          pan: pending.pan,
+          loopCount: pending.loopCount,
         });
         console.log("BottleShip: Audio decode finished (from cache)", { id: payload.id });
         if (this.onStatusChange) {
@@ -485,30 +507,30 @@ export class AudioEngine {
         frames: Math.floor(decoded.data.length / Math.max(1, decoded.channels)),
         contextState: this.context?.state
       });
-      if (this.pendingDecodes.get(payload.id) !== token) {
-        console.log("BottleShip: Audio decode result ignored (stale token)", { id: payload.id });
+      if (this.pendingDecodes.get(payload.id) !== pending) {
+        console.log("BottleShip: Audio decode result ignored (stale request)", { id: payload.id });
         return;
       }
       this.pendingDecodes.delete(payload.id);
-      const playbackRate = this.resolvePlaybackRate(payload, decoded.sampleRate);
+      const playbackRate = this.resolvePlaybackRate(pending, decoded.sampleRate);
       const decodedBytes = decoded.data.byteLength;
       const shaped = this.applyEncodedOffsets(decoded, payload);
-      await this.play({
+      await this.startSamples({
         id: payload.id,
         data: shaped === decoded.data && decodedBytes > MAX_CACHE_BYTES ? decoded.data : shaped.slice(),
         channels: decoded.channels,
         sampleRate: decoded.sampleRate,
         playbackRate,
-        volume: payload.volume,
-        pan: payload.pan,
-        loopCount: payload.loopCount,
+        volume: pending.volume,
+        pan: pending.pan,
+        loopCount: pending.loopCount,
       });
       console.log("BottleShip: Audio decode finished (from decode)", { id: payload.id });
       if (this.onStatusChange) {
         this.onStatusChange(payload.id, "started");
       }
     } catch (err) {
-      this.pendingDecodes.delete(payload.id);
+      if (this.pendingDecodes.get(payload.id) === pending) this.pendingDecodes.delete(payload.id);
       const error = err instanceof Error ? err.message : String(err);
       console.error("BottleShip: Audio decode failed", { id: payload.id, error, err });
       if (this.onStatusChange) {
@@ -518,7 +540,7 @@ export class AudioEngine {
   }
 
   update(payload: AudioUpdatePayload): void {
-    const pending = this.pendingStreams.get(payload.id);
+    const pending = this.pendingStreams.get(payload.id) ?? this.pendingDecodes.get(payload.id);
     if (pending) {
       if (typeof payload.loopCount === "number") {
         pending.loopCount = payload.loopCount;
@@ -532,7 +554,6 @@ export class AudioEngine {
       }
       return;
     }
-    if (!this.node) return;
     const encoded = this.encodedSources.get(payload.id);
     if (encoded) {
       if (typeof payload.volume === "number") {
@@ -561,7 +582,7 @@ export class AudioEngine {
         updated.playbackRate = payload.playbackRateHz / meta.sampleRate;
       }
     }
-    this.node.port.postMessage({ type: "update", ...updated });
+    this.postToWorklet({ type: "update", ...updated });
   }
 
   async registerBuffer(id: number, sab: SharedArrayBuffer): Promise<void> {
@@ -571,8 +592,7 @@ export class AudioEngine {
   }
 
   unregisterBuffer(id: number): void {
-    if (!this.node) return;
-    this.node.port.postMessage({ type: "unregister", id });
+    this.postToWorklet({ type: "unregister", id });
   }
 
   async registerListenerSab(sab: SharedArrayBuffer): Promise<void> {
@@ -597,13 +617,17 @@ export class AudioEngine {
   }
 
   stop(id: number): void {
+    this.guestPaused.delete(id);
+    this.dropSource(id);
+  }
+
+  private dropSource(id: number): void {
     this.pendingStreams.delete(id);
     this.pendingDecodes.delete(id);
     this.sampleMeta.delete(id);
     this.pausedEncodedSources.delete(id);
     this.cleanupEncodedSource(id);
-    if (!this.node) return;
-    this.node.port.postMessage({ type: "stop", id });
+    this.postToWorklet({ type: "stop", id });
   }
 
   /** Silence and drop EVERY source — for guest process exit/crash. The worker is
@@ -616,32 +640,38 @@ export class AudioEngine {
     this.sampleMeta.clear();
     for (const id of Array.from(this.encodedSources.keys())) this.cleanupEncodedSource(id);
     this.pausedEncodedSources.clear();
-    this.node?.port.postMessage({ type: "stop_all" });
+    this.guestPaused.clear();
+    this.postToWorklet({ type: "stop_all" });
   }
 
   pauseSource(id: number): void {
+    this.guestPaused.add(id);
     const encoded = this.encodedSources.get(id);
     if (encoded && !encoded.element.paused) {
+      if (encoded.playAttempt) encoded.playAttempt.cancelledByPause = true;
       encoded.element.pause();
     }
-    if (this.node) {
-      this.node.port.postMessage({ type: "pause", id });
-    }
+    this.postToWorklet({ type: "pause", id });
   }
 
   resumeSource(id: number): void {
+    this.guestPaused.delete(id);
     const encoded = this.encodedSources.get(id);
-    if (encoded && encoded.element.paused) {
-      void encoded.element.play();
-    }
-    if (this.node) {
-      this.node.port.postMessage({ type: "resume", id });
-    }
+    if (encoded && encoded.element.paused) void this.playStreamElement(id, encoded);
+    this.postToWorklet({ type: "resume", id });
   }
 
   seekSource(id: number, timeMs: number): void {
+    const pending = this.pendingStreams.get(id);
+    if (pending) {
+      // The seek moves this pass only; a loop still restarts where it was going to.
+      pending.loopRestartMs ??= pending.startOffsetMs ?? 0;
+      pending.startOffsetMs = timeMs;
+      return;
+    }
     const encoded = this.encodedSources.get(id);
     if (encoded) {
+      if (!encoded.startApplied) encoded.startTime = Math.max(0, timeMs / 1000);
       encoded.element.currentTime = timeMs / 1000;
       encoded.positionHandler?.();
     }
@@ -830,7 +860,7 @@ export class AudioEngine {
 
   private async playEncodedStreaming(payload: AudioPlayEncodedPayload): Promise<void> {
     if (!this.context) return;
-    this.stop(payload.id);
+    this.dropSource(payload.id);
 
     const mimeType = payload.mimeType ?? "audio/mpeg";
     // Blob takes an ArrayBufferView directly and copies once internally. Only a
@@ -876,7 +906,7 @@ export class AudioEngine {
       // Until the start offset has been attempted, element time says nothing about where
       // playback will actually begin — reporting it would tell the caller "0" for a
       // mid-track start that is about to succeed.
-      if (source && source.startTime > 0 && !source.startApplied) return;
+      if (!source.startApplied) return;
       const rate = source?.sampleRate ?? this.context?.sampleRate ?? 44100;
       if (this.onPosition && Number.isFinite(element.currentTime)) {
         this.onPosition(payload.id, Math.floor(element.currentTime * rate), source.loopsRemaining === Infinity ? 0 : source.loopsRemaining, source.generation);
@@ -900,6 +930,7 @@ export class AudioEngine {
       sampleRate: payload.positionRateHz ?? sampleRate ?? undefined,
       positionHandler: reportPosition,
       startTime,
+      startApplied: startTime <= 0,
       loopTime: typeof payload.loopRestartMs === "number" ? Math.max(0, payload.loopRestartMs / 1000) : startTime,
       endTime,
     };
@@ -929,14 +960,13 @@ export class AudioEngine {
     if (startTime > 0) {
       const applyStartOffset = () => {
         try {
-          element.currentTime = startTime;
+          element.currentTime = source.startTime;
         } catch {
           // Seek before the browser has a seekable range — the media is played from 0.
         }
         // Either way the offset is now settled: unblock position reporting so the caller
         // learns the offset that was actually ACHIEVED and can retime its own transport.
-        const source = this.encodedSources.get(payload.id);
-        if (source) source.startApplied = true;
+        source.startApplied = true;
         reportPosition();
       };
       if (element.readyState >= HTMLMediaElement.HAVE_METADATA) applyStartOffset();
@@ -958,6 +988,11 @@ export class AudioEngine {
   }
 
   private async playStreamElement(id: number, source: EncodedSource): Promise<void> {
+    if (this.guestPaused.has(id)) {
+      // Only the guest's own resume may start it now.
+      if (this.encodedSources.get(id) === source) this.pausedEncodedSources.delete(id);
+      return;
+    }
     // Both context.resume() and play() can settle after a pause or a source swap.
     if (!this.userPaused && this.encodedSources.get(id) === source) {
       const attempt = { cancelledByPause: false };
@@ -1017,7 +1052,7 @@ export class AudioEngine {
       source.loopsRemaining -= 1;
       source.element.currentTime = source.loopTime;
       source.positionHandler?.();
-      void source.element.play();
+      void this.playStreamElement(id, source);
       return;
     }
     this.cleanupEncodedSource(id);
