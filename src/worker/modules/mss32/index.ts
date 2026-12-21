@@ -208,7 +208,7 @@ export class MSS32 implements IModule {
         }
     }
 
-    handleAudioPosition(id: number, positionFrames: number): void {
+    handleAudioPosition(id: number, positionFrames: number, remainingPasses?: number, generation?: number): void {
         if (!Number.isFinite(positionFrames) || positionFrames < 0) return;
         const ctx = this.ctx;
 
@@ -243,6 +243,11 @@ export class MSS32 implements IModule {
         // Check if it's a stream (a paused one keeps isPlaying; a late position report
         // must not stamp SMP_PLAYING back over the SMP_STOPPED pause published for it)
         const stream = ctx.streamsById.get(id);
+        if (stream?.fileFormat === "mp3" && generation !== stream.playbackGeneration) return;
+        if (stream?.isPlaying && stream.fileFormat === "mp3" && remainingPasses !== undefined &&
+            Number.isSafeInteger(remainingPasses) && remainingPasses >= 0) {
+            stream.remainingPasses = remainingPasses;
+        }
         if (stream && stream.isPlaying && !stream.isPaused) {
             const channels = Math.max(1, stream.channels || 1);
             const bytesPerSample = Math.max(1, (stream.bitsPerSample || 16) >> 3);

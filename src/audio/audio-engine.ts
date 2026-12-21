@@ -13,6 +13,7 @@ export type AudioPlayPayload = {
 };
 
 export type AudioPlayEncodedPayload = {
+  generation?: number;
   id: number;
   data: Uint8Array;
   mimeType?: string;
@@ -37,6 +38,7 @@ export type AudioPlayEncodedPayload = {
 };
 
 export type AudioUpdatePayload = {
+  generation?: number;
   id: number;
   volume?: number;
   pan?: number;
@@ -86,6 +88,7 @@ type EncodedSource = {
   gainNode: GainNode;
   panNode: StereoPannerNode;
   loopsRemaining: number;
+  generation?: number;
   /** Multiplier applied to element time for position reports (payload.positionRateHz,
    *  else the decoded sample rate — i.e. frames). */
   sampleRate?: number;
@@ -164,13 +167,14 @@ export class AudioEngine {
   private pendingDecodes: Map<number, number> = new Map();
   private inflightDecodes: Map<string, Promise<DecodedAudio>> = new Map();
   private decodeCache = new LruCache<string, DecodedAudio>(8);
+  private pendingStreams = new Map<number, AudioPlayEncodedPayload>();
   private encodedSources: Map<number, EncodedSource> = new Map();
   private pausedEncodedSources: Set<number> = new Set();
   private nextDecodeToken = 1;
   private sampleMeta: Map<number, SampleMeta> = new Map();
   onEnded: ((id: number) => void) | null = null;
   onStatusChange: ((id: number, status: "started" | "error", error?: string) => void) | null = null;
-  onPosition: ((id: number, positionFrames: number) => void) | null = null;
+  onPosition: ((id: number, positionFrames: number, remainingPasses?: number, generation?: number) => void) | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.context) {
@@ -384,7 +388,15 @@ export class AudioEngine {
   }
 
   async playEncoded(payload: AudioPlayEncodedPayload): Promise<void> {
-    await this.ensureReady();
+    const pending = this.shouldStreamEncoded(payload) ? { ...payload } : undefined;
+    if (pending) this.pendingStreams.set(payload.id, pending);
+    else this.pendingStreams.delete(payload.id);
+    try {
+      await this.ensureReady();
+      if (pending && this.pendingStreams.get(payload.id) !== pending) return;
+    } finally {
+      if (pending && this.pendingStreams.get(payload.id) === pending) this.pendingStreams.delete(payload.id);
+    }
     if (!this.context) {
       const error = "AudioContext not initialized";
       console.error(`BottleShip: ${error}`, { id: payload.id });
@@ -394,7 +406,7 @@ export class AudioEngine {
       return;
     }
     
-    if (this.shouldStreamEncoded(payload)) {
+    if (pending) {
       console.log("BottleShip: Audio stream requested (MP3)", {
         id: payload.id,
         bytes: payload.data.byteLength,
@@ -402,7 +414,7 @@ export class AudioEngine {
         contextState: this.context.state
       });
       try {
-        await this.playEncodedStreaming(payload);
+        await this.playEncodedStreaming(pending);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         console.error("BottleShip: Audio stream failed", { id: payload.id, error });
@@ -506,6 +518,20 @@ export class AudioEngine {
   }
 
   update(payload: AudioUpdatePayload): void {
+    const pending = this.pendingStreams.get(payload.id);
+    if (pending) {
+      if (typeof payload.loopCount === "number") {
+        pending.loopCount = payload.loopCount;
+        pending.generation = payload.generation;
+      }
+      if (typeof payload.volume === "number") pending.volume = payload.volume;
+      if (typeof payload.pan === "number") pending.pan = payload.pan;
+      if (typeof payload.playbackRate === "number" || payload.playbackRateHz) {
+        pending.playbackRate = payload.playbackRate;
+        pending.playbackRateHz = payload.playbackRateHz;
+      }
+      return;
+    }
     if (!this.node) return;
     const encoded = this.encodedSources.get(payload.id);
     if (encoded) {
@@ -521,6 +547,7 @@ export class AudioEngine {
         encoded.element.playbackRate = payload.playbackRateHz / encoded.sampleRate;
       }
       if (typeof payload.loopCount === "number") {
+        encoded.generation = payload.generation;
         encoded.loopsRemaining = payload.loopCount <= 0 ? Infinity : Math.max(1, payload.loopCount);
         encoded.element.loop = encoded.loopsRemaining === Infinity;
       }
@@ -570,6 +597,7 @@ export class AudioEngine {
   }
 
   stop(id: number): void {
+    this.pendingStreams.delete(id);
     this.pendingDecodes.delete(id);
     this.sampleMeta.delete(id);
     this.pausedEncodedSources.delete(id);
@@ -583,6 +611,7 @@ export class AudioEngine {
    *  loop a stale ring/encoded buffer forever. The worklet stays alive (renders
    *  silence) so the next loaded game can register fresh sources. */
   stopAll(): void {
+    this.pendingStreams.clear();
     this.pendingDecodes.clear();
     this.sampleMeta.clear();
     for (const id of Array.from(this.encodedSources.keys())) this.cleanupEncodedSource(id);
@@ -843,13 +872,14 @@ export class AudioEngine {
 
     const reportPosition = () => {
       const source = this.encodedSources.get(payload.id);
+      if (source?.element !== element) return;
       // Until the start offset has been attempted, element time says nothing about where
       // playback will actually begin — reporting it would tell the caller "0" for a
       // mid-track start that is about to succeed.
       if (source && source.startTime > 0 && !source.startApplied) return;
       const rate = source?.sampleRate ?? this.context?.sampleRate ?? 44100;
       if (this.onPosition && Number.isFinite(element.currentTime)) {
-        this.onPosition(payload.id, Math.floor(element.currentTime * rate));
+        this.onPosition(payload.id, Math.floor(element.currentTime * rate), source.loopsRemaining === Infinity ? 0 : source.loopsRemaining, source.generation);
       }
       // A "play to" boundary inside the stream is the end of playback as far as
       // the caller is concerned — the element itself would keep going.
@@ -866,6 +896,7 @@ export class AudioEngine {
       gainNode,
       panNode,
       loopsRemaining,
+      generation: payload.generation,
       sampleRate: payload.positionRateHz ?? sampleRate ?? undefined,
       positionHandler: reportPosition,
       startTime,
@@ -875,7 +906,7 @@ export class AudioEngine {
     this.encodedSources.set(payload.id, source);
 
     element.addEventListener("ended", () => {
-      this.handleEncodedEnded(payload.id);
+      if (this.encodedSources.get(payload.id) === source) this.handleEncodedEnded(payload.id);
     });
     element.addEventListener("timeupdate", reportPosition);
     element.addEventListener("seeking", reportPosition);
@@ -985,6 +1016,7 @@ export class AudioEngine {
     if (source.loopsRemaining > 1) {
       source.loopsRemaining -= 1;
       source.element.currentTime = source.loopTime;
+      source.positionHandler?.();
       void source.element.play();
       return;
     }

@@ -261,6 +261,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
             Logger.warn(LogCategory.SYSTEM, `MSS32: _AIL_start_stream@4: Invalid stream handle`);
             return 0;
         }
+        stream.remainingPasses = undefined;
         const deferred = serveDeferredMp3(ctx, ctxThunk, stream, 4, "mss32:AIL_start_stream");
         if (deferred !== undefined) return deferred;
         startStream(ctx, stream, "_AIL_start_stream@4");
@@ -523,7 +524,8 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
         if (!stream) return 0;
 
         stream.loopCount = loopCount;
-        if (stream.isPlaying) updateStreamPlayback(ctx, stream);
+        stream.remainingPasses = undefined;
+        if (stream.isPlaying) updateStreamPlayback(ctx, stream, true);
         return 0;
     };
 
@@ -690,6 +692,7 @@ export function createStreamExports(ctx: MSSContext): Record<string, ThunkImplem
 /** Begin playback from the current position (AIL_start_stream, and the first
  *  AIL_pause_stream(S,0) on a stream that has never run). */
 function startStream(ctx: MSSContext, stream: MSSStream, who: string): void {
+    if (!stream.isPlaying) stream.remainingPasses = undefined;
     stream.startTime = performance.now();
     stream.isPaused = false;
 
@@ -735,7 +738,8 @@ function pauseStream(ctx: MSSContext, stream: MSSStream): void {
  *  it is opened, so un-pausing one that never ran is how Miles starts it — an app
  *  that never calls AIL_start_stream is using the documented path, not a shortcut. */
 function unpauseStream(ctx: MSSContext, stream: MSSStream): void {
-    if (!stream.isPlaying && !stream.pendingStart) {
+    const pausedMp3 = stream.isPaused && stream.fileFormat === 'mp3' && stream.startTime === undefined && !!stream.fileData;
+    if ((!stream.isPlaying && !stream.pendingStart) || pausedMp3) {
         startStream(ctx, stream, "_AIL_pause_stream@8(resume)");
         return;
     }

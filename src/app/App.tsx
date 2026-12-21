@@ -1457,9 +1457,9 @@ export default function App() {
         }
       }
     };
-    audioEngine.onPosition = (id: number, positionFrames: number) => {
+    audioEngine.onPosition = (id, positionFrames, remainingPasses, generation) => {
       if (globalWorker) {
-        globalWorker.postMessage({ type: "audio_position", id, positionFrames });
+        globalWorker.postMessage({ type: "audio_position", id, positionFrames, remainingPasses, generation });
       }
     };
 

@@ -155,6 +155,8 @@ export interface MSSStream {
     playbackRateHz?: number;
     loopCount: number;
     pcmBytes?: number;
+    remainingPasses?: number;
+    playbackGeneration?: number;
     streamDummyBuffer?: number; // Allocated dummy buffer for stream struct
     isPlaying: boolean;
     isPaused: boolean;

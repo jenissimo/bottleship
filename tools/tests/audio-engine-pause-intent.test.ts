@@ -484,3 +484,91 @@ test("a running context retries an autoplay-blocked stream on a gesture and repo
         dispose();
     }
 });
+
+test("the second pass reports one remaining pass and ends once after resume", async () => {
+    const payload = { id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopRestartMs: 0 };
+    const original = streamingEngine();
+    let remaining = 2;
+    let ended = 0;
+    try {
+        original.engine.onPosition = (_, frames, passes) => {
+            if (passes !== undefined) remaining = passes;
+            if (passes === 1) assert.equal(frames, 0);
+        };
+        original.engine.onEnded = () => { ended++; };
+        await original.engine.playEncoded({ ...payload, loopCount: 2 });
+        original.element.dispatchEvent(new Event("ended"));
+        assert.equal(remaining, 1);
+        assert.equal(ended, 0);
+    } finally { original.dispose(); }
+
+    const restored = streamingEngine();
+    try {
+        restored.engine.onEnded = id => { assert.equal(id, 42); ended++; };
+        await restored.engine.playEncoded({ ...payload, loopCount: remaining });
+        restored.element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+    } finally { restored.dispose(); }
+});
+
+test("volume changes during a pass transition preserve EOS and explicit resets tag new reports", async () => {
+    const { engine, element, dispose } = streamingEngine();
+    const reports: unknown[] = [];
+    let ended = 0;
+    try {
+        engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        engine.onEnded = () => { ended++; };
+        await engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopCount: 2, generation: 1 });
+        element.dispatchEvent(new Event("ended"));
+        engine.update({ id: 42, volume: 0.5 });
+        assert.equal(ended, 0);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+        assert.deepEqual(reports.at(-1), [1, 1]);
+    } finally { dispose(); }
+
+    const next = streamingEngine();
+    try {
+        next.engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        await next.start();
+        next.engine.update({ id: 42, loopCount: 3, generation: 2 });
+        next.element.dispatchEvent(new Event("ended"));
+        assert.deepEqual(reports.at(-1), [2, 2]);
+    } finally { next.dispose(); }
+});
+
+test("a loop reset while audio is initializing reaches the first position report", async () => {
+    const { engine, element, dispose } = streamingEngine();
+    const ready = deferred();
+    const reports: unknown[] = [];
+    let ended = 0;
+    try {
+        Object.assign(engine, { ensureReady: () => ready.promise });
+        engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        engine.onEnded = () => { ended++; };
+        const start = engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopCount: 2, generation: 1 });
+        engine.update({ id: 42, loopCount: 3, generation: 2 });
+        engine.update({ id: 42, volume: 0.5 });
+        ready.resolve();
+        await start;
+        element.dispatchEvent(new Event("ended"));
+        assert.deepEqual(reports.at(-1), [2, 2]);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 0);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+    } finally { dispose(); }
+});
+
+test("stopping an encoded stream before readiness cancels its pending start", async () => {
+    const { engine, start, statuses, dispose } = streamingEngine();
+    const ready = deferred();
+    try {
+        Object.assign(engine, { ensureReady: () => ready.promise });
+        const pending = start();
+        engine.stop(42);
+        ready.resolve();
+        await pending;
+        assert.deepEqual(statuses, []);
+    } finally { dispose(); }
+});
