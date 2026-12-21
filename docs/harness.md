@@ -275,6 +275,21 @@ bun tools/harness.ts regress --only "quake2*"  # glob against the scenario name
 which prints a scenario → verdict → screenshot table; a failure always has a picture next
 to it even if the scenario itself never calls `.shot()`.
 
+## Checking split D3D8 draws
+
+Use `d3d8Census()` for guest API counts and `d3d8Split({audit: true})` to
+compare device state after replay. For a D3D8 render worker,
+`renderWorker.report.perf.d3d8` contains cumulative counters per live device.
+Match `presents` before comparing `lastPresentedDraws`. Its `requested` count
+includes rejected and programmable draws. The other fields cover fixed-function
+rendering only. `encoded` counts WebGPU pass draw calls, `merged` counts extra
+logical draws folded into those calls, and `pending` counts queued batch entries.
+Encoding does not establish GPU completion.
+
+The live `draws` and `ffp` counters can already include part of the next frame.
+Check `draws.refused`, the `ffp.skip*` counters and `ffp.pendingBatchDraws` when
+reconciling them. Resetting the stream statistics leaves these device counters intact.
+
 ## Inspecting a programmable D3D9 draw
 
 `captureFrame({backend: 'd3d9', minDraws: 300, timeoutMs: 300000})` waits for a complete
@@ -331,3 +346,42 @@ distinction, and COM vtable topology all mis-model easily; a dump settles it.
 `BS_URL_MATCH=http://localhost:5174/` selects an existing library tab for host UI checks with `eval` and `shot`. Leave it unset for the normal `?game=dev` guest tab, or use `BS_TAB` to select a named guest tab.
 
 The original Thief Gold demo scenario takes `WGB` from the environment: `bun tools/harness.ts run tools/harness/regression/thief-gold-demo.harness.ts`. It navigates to Thieves' Guild, requires actual reads from miss15.mis in the VFS census, and captures the mission after keyboard movement and mouse look, rejecting crashes and unimplemented APIs.
+
+### WWT indirect call samples
+
+The `wwtCallSamples` RPC is available on Fast i386 providers compiled with
+`--features wwt/call-samples`. A standard provider returns null. Build the
+diagnostic Wasm from WebWindows commit
+a02e78fda4b3b1de926bf4906dc043f4c170367d with Rust 1.99.0 and
+use a separate development dist with its matching provider digest. Keep
+diagnostic cache entries and FPS runs separate. The instrumented provider
+adds a 512 KiB ring per x86 CPU. To check the guest loop fixture, set
+`BOTTLESHIP_TEST_WWT_SAMPLES` to that compiler's path and run
+`bun test tools/tests/wwt-call-samples.test.ts`.
+
+```js
+const h = window.__BS__.harness;
+const start = await h.rpc("wwtCallSamples", []);
+if (!start) throw new Error("Load a diagnostic WWT provider first");
+// Run the workload, polling at least once per second on a busy guest.
+const end = await h.rpc("wwtCallSamples", [start.cursor]);
+if (end.dropped) throw new Error("Sample ring overrun");
+const calls = (end.cursor.calls - start.cursor.calls) >>> 0;
+const sites = new Map();
+for (let i = 0; i < end.samples.length; i += 4) {
+    const pc = end.samples[i], target = end.samples[i + 1];
+    const dist = sites.get(pc) ?? new Map();
+    dist.set(target, (dist.get(target) ?? 0) + 1);
+    sites.set(pc, dist);
+}
+```
+
+Use the last returned cursor for the next window. Reading does not consume
+samples for another client. Discard cursors after a reload, CPU reset or
+snapshot restore. Poll before 2^32 calls have elapsed. The ring holds
+32,768 records sampled every 1,024 indirect calls. Each record is four u32
+words in order — guest return PC, requested destination before lookup, GPR
+masks, and enclosing translated function entry. Bits 0–7 of the mask word
+are dirty before the call. Bits 16–23 are live for reload on a matching
+return. Registers follow x86 encoding order. Inlined copies may share a
+return PC. A single observed destination cannot prove a site is monomorphic.

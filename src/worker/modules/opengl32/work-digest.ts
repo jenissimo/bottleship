@@ -48,8 +48,9 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
     let draws = 0, vertices = 0, words = 0;
     for (let c = 0; c < s.count; c++) {
         const i = c * CMD_I32, f = c * CMD_F32, type = I[i + CI_TYPE]!;
-        if (type < 0 || type > 3) throw new Error('unknown command type');
-        types[type]++; h?.add(type);
+        if (type < 0 || type > GLDrawCommandType.COPY_TEX_IMAGE) throw new Error('unknown command type');
+        if (type < types.length) types[type]++;
+        h?.add(type);
         words += CMD_I32 + CMD_F32;
         if (words > MAX_WORDS) throw new Error('per-frame word limit exceeded');
         if (type === GLDrawCommandType.DRAW) {
@@ -71,6 +72,8 @@ function canonical(ctx: OpenGLContext, hash: boolean) {
         } else if (h && type === GLDrawCommandType.CLEAR) {
             h.add(I[i + 1]!); h.add(I[i + 2]!);
             for (let k = 0; k < 5; k++) h.add(fb![f + k]!);
+        } else if (h && type === GLDrawCommandType.COPY_TEX_IMAGE) {
+            for (let k = 1; k <= 11; k++) h.add(I[i + k]!);
         } else if (h) {
             const first = type === GLDrawCommandType.SCISSOR ? CI_SCISSOR_X : CI_VP_X;
             for (let k = first; k < first + 4; k++) h.add(I[i + k]!);

@@ -78,6 +78,8 @@ const DMUS_E_LOADER_OBJECTNOTFOUND = 0x88781185 | 0;
 const GUID_NULL = "00000000-0000-0000-0000-000000000000";
 const GUID_NOTIFICATION_SEGMENT = "d2ac2899-b39b-11d1-8704-00600893b1bd";
 const GUID_CommandParam = "d2ac289d-b39b-11d1-8704-00600893b1bd";
+const GUID_IDirectMusicStyle = "d2ac28a1-b39b-11d1-8704-00600893b1bd";
+const DMUS_SEG_ANYTRACK = 0x80000000;
 const GUID_Download = "d2ac28a7-b39b-11d1-8704-00600893b1bd";
 const GUID_Unload = "d2ac28a8-b39b-11d1-8704-00600893b1bd";
 const GUID_PerfMasterTempo = "d2ac28b0-b39b-11d1-8704-00600893b1bd";
@@ -143,6 +145,13 @@ interface LoadPlan {
     styles: ObjectReference[];
     collections: ObjectReference[];
     build(found: FoundReference): boolean;
+}
+
+/** Successful loads carry one reference, including when the loader already owns the object. */
+type SystemLoad = number | { obj: LoadableObject; hr: number; cacheKey?: string };
+
+function relativeTo(dir: string, file: string): string {
+    return !dir || /^(?:[a-z]:|[\\/])/i.test(file) ? file : dir.replace(/[\\/]+$/, "") + "\\" + file;
 }
 
 function waveKey(bytes: Uint8Array): string {
@@ -593,10 +602,14 @@ export class DMusic implements IModule {
             obj.file = file;
             obj.identity = file.identity;
             const bandItems = file.tracks.flatMap((t) => t.kind === "band" ? t.items : []);
+            const styles = file.tracks.flatMap((t) => t.kind === "style" ? t.items.map((i) => i.style) : []);
             return {
-                styles: file.tracks.flatMap((t) => t.kind === "style" ? t.items.map((i) => i.style) : []),
+                styles,
                 collections: collectionsOf(bandItems.map((i) => i.band)),
                 build: (found) => {
+                    // GetParam needs the original COM object for each event, including
+                    // gaps. Saved graphs already record these slots before collections.
+                    if (!savestatesEnabled() && styles.length) obj.resolved = styles.map(found);
                     const bands = loadBands(bandItems.map((i) => i.band), found);
                     const loadedByBand = new Map(bandItems.map((item, i) => [item.band, bands[i]!]));
                     const segment = buildSegment(file,
@@ -679,7 +692,7 @@ export class DMusic implements IModule {
         if (obj instanceof SegmentObject && isRiffWave(bytes)) {
             return !!this.waveSegment(bytes, "file" in source ? null : waveKey(bytes), obj.fileName, obj);
         }
-        if (obj instanceof SegmentObject && "file" in source) {
+        if (obj instanceof SegmentObject && isStandardMidiFile(bytes)) {
             const gm = resolved[0];
             return gm instanceof CollectionObject && !!this.midiSegment(bytes, obj.fileName, () => gm, obj);
         }
@@ -915,22 +928,129 @@ export class DMusic implements IModule {
         return obj;
     }
 
-    private objectFromMemory(desc: number): LoadableObject | null {
-        const length = Mem.readUint32(desc + DESC.memLength) ?? 0;
-        const data = Mem.readUint32(desc + DESC.memData) ?? 0;
-        if (!data || length < 12 || length > MAX_OBJECT_BYTES || !validPointer(data, length, "r")) return null;
-        const bytes = Mem.readBytes(data, length);
-        if (!bytes || !isRiffWave(bytes)) return null;
-        const obj = this.waveSegment(bytes, waveKey(bytes), "");
-        if (obj && savestatesEnabled()) obj.source = { bytes: bytes.slice() };
-        return obj;
+    private cachedById(loader: LoaderObject, classId: string, id: string): LoadableObject | null {
+        if (!id || id === GUID_NULL) return null;
+        if (id === GUID_DefaultGMCollection && (!classId || classId === CLSID_DirectMusicCollection)) {
+            return this.defaultCollection(loader);
+        }
+        for (const obj of loader.cache.values()) {
+            if ((!classId || obj.classId === classId) && obj.identity.objectId === id) return obj;
+        }
+        return null;
     }
 
-    private objectFromFile(loader: LoaderObject, bytes: Uint8Array, fileName: string, path: string): LoadableObject | null {
-        const obj = isRiffWave(bytes) ? this.waveSegment(bytes, null, fileName)
-            : isStandardMidiFile(bytes) ? this.midiSegment(bytes, fileName, () => this.defaultCollection(loader)) : null;
-        if (obj && savestatesEnabled()) obj.source = { file: path, length: bytes.length, hash: sha256HexSync(bytes) };
-        return obj;
+    private systemReference(loader: LoaderObject, ref: ObjectReference, classId: string, dir: string): SystemLoad {
+        // The track determines the expected class. A segment can only load a style or
+        // collection, and a style or band can only load a collection.
+        if (ref.classId && ref.classId !== classId) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+        const known = this.cachedById(loader, classId, ref.objectId);
+        if (known) {
+            known.addRef();
+            return { obj: known, hr: S_OK };
+        }
+        if (!ref.fileName) return DMUS_E_LOADER_OBJECTNOTFOUND;
+        const sibling = relativeTo(dir || loader.searchDirectory, ref.fileName);
+        const result = this.systemObject(loader, classId, ref.fileName, sibling);
+        if (result !== DMUS_E_LOADER_FAILEDOPEN || !loader.searchDirectory) return result;
+        const fallback = relativeTo(loader.searchDirectory, ref.fileName);
+        return fallback.toLowerCase() === sibling.toLowerCase()
+            ? result : this.systemObject(loader, classId, ref.fileName, fallback);
+    }
+
+    private buildSystemObject(loader: LoaderObject, obj: LoadableObject, plan: LoadPlan, dir: string): number {
+        this.holdReferences(obj);
+        const found = new Map<ObjectReference, LoadableObject | null>();
+        const byKey = new Map<string, LoadableObject | null>();
+        let partial = false;
+        const resolve = (refs: ObjectReference[], classId: string) => {
+            for (const ref of refs) {
+                const key = classId + "|" + ref.classId + "|" + ref.objectId + "|" + ref.fileName.toLowerCase();
+                if (!byKey.has(key)) {
+                    const load = this.systemReference(loader, ref, classId, dir);
+                    if (typeof load === "number") {
+                        partial = true;
+                        byKey.set(key, null);
+                    } else {
+                        this.cacheLoad(loader, load);
+                        if (load.hr === DMUS_S_PARTIALLOAD) partial = true;
+                        if (obj.references.includes(load.obj)) load.obj.release();
+                        else obj.references.push(load.obj);
+                        byKey.set(key, load.obj);
+                    }
+                }
+                found.set(ref, byKey.get(key) ?? null);
+            }
+        };
+        resolve(plan.styles, CLSID_DirectMusicStyle);
+        resolve(plan.collections, CLSID_DirectMusicCollection);
+        const target: FoundReference = ref => found.get(ref) ?? null;
+        if (savestatesEnabled()) obj.resolved = [...plan.styles, ...plan.collections].map(target);
+        return plan.build(target) || partial ? DMUS_S_PARTIALLOAD : S_OK;
+    }
+
+    private systemObject(loader: LoaderObject, classId: string, name: string, source: string | Uint8Array,
+        iid = IID_IUnknown): SystemLoad {
+        const path = typeof source === "string" ? System.getInstance().fileSystem.resolvePath?.(source) ?? source : "";
+        const key = path.toLowerCase();
+        const cached = key && loader.cache.get(key);
+        if (cached) {
+            if (classId && cached.classId !== classId) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+            cached.addRef();
+            return { obj: cached, hr: S_OK };
+        }
+        const bytes = typeof source === "string" ? this.readSystemFile([path]) : source;
+        if (!bytes) return DMUS_E_LOADER_FAILEDOPEN;
+        let obj: LoadableObject | null;
+        let hr = S_OK;
+        if (isRiffWave(bytes) || isStandardMidiFile(bytes)) {
+            if (classId && classId !== CLSID_DirectMusicSegment) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+            obj = isRiffWave(bytes) ? this.waveSegment(bytes, path ? null : waveKey(bytes), name)
+                : this.midiSegment(bytes, name, () => this.defaultCollection(loader));
+            if (!obj) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+        } else {
+            const root = riffChunks(bytes, 0, bytes.length).next().value;
+            // riffChunks clamps truncated input. Require a complete form with at
+            // least one child before letting the tolerant content parsers run.
+            if (!root || root.id !== "RIFF" || root.start + 8 > root.end) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+            if (view.getUint32(4, true) > bytes.length - 8 || view.getUint32(root.start + 4, true) > root.end - root.start - 8) {
+                return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+            }
+            switch (root.type) {
+                case "DMSG": obj = new SegmentObject(); break;
+                case "DMST": obj = new StyleObject(); break;
+                case "DMBD": obj = new BandObject(); break;
+                case "DLS ": obj = new CollectionObject(); break;
+                default: return DMUS_E_LOADER_FORMATNOTSUPPORTED;
+            }
+            if (classId && obj.classId !== classId) { obj.release(); return DMUS_E_LOADER_FORMATNOTSUPPORTED; }
+            if (iid !== IID_IUnknown && !obj.interfaces[iid]) { obj.release(); return E_NOINTERFACE; }
+            const plan = this.planLoad(obj, bytes);
+            if (typeof plan === "number") { obj.release(); return plan; }
+            obj.fileName = name;
+            const dir = path.slice(0, Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")) + 1);
+            hr = this.buildSystemObject(loader, obj, plan, dir);
+            obj.loaded = true;
+        }
+        if (savestatesEnabled()) obj.source = path
+            ? { file: path, length: bytes.length, hash: sha256HexSync(bytes) } : { bytes };
+        return { obj, hr, cacheKey: key || undefined };
+    }
+
+    /** Keep an independent owner for a complete, successfully requested file. */
+    private cacheLoad(loader: LoaderObject, load: Exclude<SystemLoad, number>): void {
+        if (load.cacheKey && load.hr === S_OK && this.loaderCaches(loader, load.obj.classId)) {
+            load.obj.addRef();
+            loader.cache.set(load.cacheKey, load.obj);
+        }
+    }
+
+    private returnLoad(loader: LoaderObject, load: SystemLoad, iid: string, ppv: number): number {
+        if (typeof load === "number") return load;
+        const hr = this.queryInterface(load.obj, iid, ppv);
+        if (hr === S_OK) this.cacheLoad(loader, load);
+        load.obj.release();
+        return hr === S_OK ? load.hr : hr;
     }
 
     private midiSegment(bytes: Uint8Array, fileName: string, collection: () => CollectionObject, into?: SegmentObject): SegmentObject | null {
@@ -985,35 +1105,34 @@ export class DMusic implements IModule {
             const loader = this.object<LoaderObject>(a[0]);
             const desc = a[1] >>> 0;
             const ppv = a[3] >>> 0;
-            if (ppv) Mem.writeUint32(ppv, 0);
-            if (!loader || !desc || !ppv) return E_POINTER;
+            if (!validPointer(ppv, 4, "w")) return E_POINTER;
+            Mem.writeUint32(ppv, 0);
+            if (!(loader instanceof LoaderObject) || !validPointer(desc, DESC.size, "r")
+                || !validPointer(a[2]! >>> 0, 16, "r")) return E_POINTER;
             const valid = Mem.readUint32(desc + DESC.validData) ?? 0;
-            if ((valid & DMUS_OBJ_OBJECT) && guidAt(desc + DESC.guidObject) === GUID_DefaultGMCollection) {
-                return this.queryInterface(this.defaultCollection(loader), guidAt(a[2]! >>> 0), ppv);
+            const iid = guidAt(a[2]! >>> 0);
+            const classId = valid & DMUS_OBJ_CLASS ? guidAt(desc + DESC.guidClass) : "";
+            if (valid & DMUS_OBJ_OBJECT) {
+                const known = this.cachedById(loader, classId, guidAt(desc + DESC.guidObject));
+                if (known) return this.queryInterface(known, iid, ppv);
             }
             const name = valid & DMUS_OBJ_FILENAME ? readWide(desc + DESC.fileName, DESC_FILENAME_CHARS) : "";
             if (name) {
-                const dir = loader.searchDirectory;
-                const full = (valid & DMUS_OBJ_FULLPATH) || !dir || /^[a-z]:|^\\/i.test(name)
-                    ? name : dir.replace(/[\\/]+$/, "") + "\\" + name;
-                const key = full.toLowerCase();
-                const cached = loader.cache.get(key);
-                if (cached) return this.queryInterface(cached, guidAt(a[2]! >>> 0), ppv);
-                const bytes = this.readSystemFile([full]);
-                const obj = bytes ? this.objectFromFile(loader, bytes, name, full) : null;
-                Logger.log(LogCategory.COM, `[DMusic] system loader GetObject("${full}") -> ${obj ? "loaded" : "DMUS_E_LOADER_FAILEDOPEN"}`);
-                if (!obj) return DMUS_E_LOADER_FAILEDOPEN;
-                const hr = this.queryInterface(obj, guidAt(a[2]! >>> 0), ppv);
-                if (hr === S_OK && this.loaderCaches(loader, obj.classId)) loader.cache.set(key, obj);
-                else obj.release();
+                const full = valid & DMUS_OBJ_FULLPATH ? name : relativeTo(loader.searchDirectory, name);
+                const hr = this.returnLoad(loader, this.systemObject(loader, classId, name, full, iid), iid, ppv);
+                Logger.log(LogCategory.COM, '[DMusic] system loader GetObject("' + full + '") -> ' + (hr === S_OK ? "loaded" : "0x" + (hr >>> 0).toString(16)));
                 return hr;
             }
             if (valid & DMUS_OBJ_MEMORY) {
-                const obj = this.objectFromMemory(desc);
-                if (!obj) return DMUS_E_LOADER_FAILEDOPEN;
-                const hr = this.queryInterface(obj, guidAt(a[2]! >>> 0), ppv);
-                obj.release();
-                return hr;
+                const length = Mem.readUint32(desc + DESC.memLength) ?? 0;
+                const data = Mem.readUint32(desc + DESC.memData) ?? 0;
+                if (Mem.readUint32(desc + DESC.memLength + 4) !== 0 || length < 12
+                    || length > MAX_OBJECT_BYTES || !validPointer(data, length, "r")) return DMUS_E_LOADER_FAILEDOPEN;
+                const bytes = Mem.readBytes(data, length);
+                if (!bytes) return DMUS_E_LOADER_FAILEDOPEN;
+                // WAV decodes into owned channels. DLS sample views and savestates keep the source.
+                const input = isRiffWave(bytes) && !savestatesEnabled() ? bytes : bytes.slice();
+                return this.returnLoad(loader, this.systemObject(loader, classId, "", input, iid), iid, ppv);
             }
             Logger.log(LogCategory.COM, `[DMusic] system loader GetObject -> DMUS_E_LOADER_OBJECTNOTFOUND`);
             return DMUS_E_LOADER_OBJECTNOTFOUND;
@@ -1086,17 +1205,9 @@ export class DMusic implements IModule {
                 const path = vfs.resolvePath(candidate), key = path.toLowerCase();
                 if (seen.has(key)) continue;
                 seen.add(key);
-                const cached = loader.cache.get(key);
-                if (cached?.classId === classId) return this.queryInterface(cached, iid, ppObject);
-                const bytes = this.readSystemFile([path]);
-                if (!bytes) continue;
-                if (!isRiffWave(bytes)) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
-                const obj = this.objectFromFile(loader, bytes, file, path);
-                if (!obj) return DMUS_E_LOADER_FORMATNOTSUPPORTED;
-                const hr = this.queryInterface(obj, iid, ppObject);
-                if (hr === S_OK && this.loaderCaches(loader, classId)) loader.cache.set(key, obj);
-                else obj.release();
-                return hr;
+                const load = this.systemObject(loader, classId, file, path, iid);
+                if (load === DMUS_E_LOADER_FAILEDOPEN) continue;
+                return this.returnLoad(loader, load, iid, ppObject);
             }
             return DMUS_E_LOADER_FAILEDOPEN;
         };
@@ -1765,7 +1876,43 @@ export class DMusic implements IModule {
             if (type === GUID_Download || type === GUID_Unload) return obj.segment.bands.length > 0 ? S_OK : DMUS_E_TRACK_NOT_FOUND;
             return DMUS_E_SET_UNSUPPORTED;
         };
-        e["IDirectMusicSegment8_GetParam"] = () => DMUS_E_GET_UNSUPPORTED;
+        e["IDirectMusicSegment8_GetParam"] = (_c, _m, a) => {
+            const obj = this.object<SegmentObject>(a[0]);
+            if (!(obj instanceof SegmentObject) || !validPointer(a[1]! >>> 0, 16, "r")) return E_POINTER;
+            if (guidAt(a[1]! >>> 0) !== GUID_IDirectMusicStyle) return DMUS_E_GET_UNSUPPORTED;
+            const groups = a[2]! >>> 0, index = a[3]! >>> 0, time = a[4]! | 0;
+            const pNext = a[5]! >>> 0, ppStyle = a[6]! >>> 0;
+            if (!validPointer(ppStyle, 4, "w")) return E_POINTER;
+            Mem.writeUint32(ppStyle, 0);
+            if (pNext) {
+                if (!validPointer(pNext, 4, "w")) return E_POINTER;
+                Mem.writeUint32(pNext, 0);
+            }
+            if (!obj.loaded || !obj.file) return DMUS_E_TRACK_NOT_FOUND;
+            let offset = 0, matched = 0;
+            for (const track of obj.file.tracks) {
+                if (track.kind !== "style") continue;
+                const base = offset;
+                offset += track.items.length;
+                if (!(track.group & groups)) continue;
+                if (matched++ !== index && index !== DMUS_SEG_ANYTRACK) continue;
+                let current = -1, next = Infinity;
+                for (let i = 0; i < track.items.length; i++) {
+                    const at = track.items[i]!.time;
+                    if (at > time) next = Math.min(next, at);
+                    else if (current < 0 || at >= track.items[current]!.time) current = i;
+                }
+                const style = current < 0 ? null : obj.resolved[base + current];
+                if (!(style instanceof StyleObject) || !style.style) {
+                    if (index === DMUS_SEG_ANYTRACK) continue;
+                    return DMUS_E_NOT_FOUND;
+                }
+                const hr = this.queryInterface(style, IID_IDirectMusicStyle, ppStyle);
+                if (hr === S_OK && pNext && next !== Infinity) Mem.writeUint32(pNext, next - time);
+                return hr;
+            }
+            return matched && index === DMUS_SEG_ANYTRACK ? DMUS_E_NOT_FOUND : DMUS_E_TRACK_NOT_FOUND;
+        };
 
         for (const name of [
             "InsertTrack", "RemoveTrack", "SetGraph", "AddNotificationType", "RemoveNotificationType",
@@ -1880,12 +2027,12 @@ export class DMusic implements IModule {
         };
         e["IDirectMusicStyle8_GetDefaultBand"] = (_c, _m, a) => {
             const obj = styleOf(a);
-            if (!obj?.style || !a[1]) return E_POINTER;
-            if (obj.bands.length === 0) {
-                Mem.writeUint32(a[1] >>> 0, 0);
-                return S_FALSE;
-            }
-            return made(obj, { made: "style-band", index: 0 }, a[1] >>> 0);
+            const ppBand = a[1]! >>> 0;
+            if (!validPointer(ppBand, 4, "w")) return E_POINTER;
+            Mem.writeUint32(ppBand, 0);
+            if (!(obj instanceof StyleObject) || !obj.style) return E_POINTER;
+            if (obj.bands.length === 0) return S_FALSE;
+            return made(obj, { made: "style-band", index: 0 }, ppBand);
         };
         // HRESULT GetTimeSignature(DMUS_TIMESIGNATURE *pTimeSig): mtTime, then the three fields.
         e["IDirectMusicStyle8_GetTimeSignature"] = (_c, _m, a) => {

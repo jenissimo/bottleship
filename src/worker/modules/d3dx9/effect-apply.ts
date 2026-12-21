@@ -534,8 +534,8 @@ function uploadShaderConstants(
         }
         if (upload.floats) {
             noteConstantUpload(vertex ? "vs" : "ps", constant.name, upload.registerIndex, upload.floats, param);
-            if (vertex) device.setVertexShaderConstantFFromArray(upload.registerIndex, upload.floats, deps.mem);
-            else device.setPixelShaderConstantFFromArray(upload.registerIndex, upload.floats, deps.mem);
+            if (vertex) device.setVertexShaderConstantFFromArray(upload.registerIndex, upload.floats);
+            else device.setPixelShaderConstantFFromArray(upload.registerIndex, upload.floats);
         } else if (upload.ints) {
             if (vertex) device.setVertexShaderConstantIFromArray(upload.registerIndex, upload.ints);
             else device.setPixelShaderConstantIFromArray(upload.registerIndex, upload.ints);
@@ -582,9 +582,9 @@ function applyShaderConst(
             const source = floats(bytes, Math.min(bytes.byteLength >>> 2, registers * 4));
             if (source) data.set(source);
             if (info.op === EffectShaderConstType.VSFloat) {
-                device.setVertexShaderConstantFFromArray(register, data, deps.mem);
+                device.setVertexShaderConstantFFromArray(register, data);
             } else {
-                device.setPixelShaderConstantFFromArray(register, data, deps.mem);
+                device.setPixelShaderConstantFFromArray(register, data);
             }
             break;
         }

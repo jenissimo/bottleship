@@ -1,11 +1,11 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { WwtCompiler } from "./translator";
+import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "acaa5ad565b4ab2dc0b5209e89edc6e72194d335fc15a412534808087bf9686e";
+export const WWT_ABI11_SHA256 = "bce69f5aa5086a43d4b0967192b83d4244374a2859b0d90ca6c2815f2da0f907";
 
 export interface WwtAbi {
     version: number;
@@ -24,6 +24,7 @@ export interface WwtPeImageBounds {
     base: number;
     end: number;
     executableRanges?: readonly { start: number; end: number }[];
+    writableTail?: boolean;
 }
 
 export interface WwtModule {
@@ -35,7 +36,8 @@ export interface WwtMachine {
     memory: WebAssembly.Memory;
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
-    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number }>;
+    readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number; runtimePeDemand?: number }>;
+    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number; codeWrites: CodeWrites }[];
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;
@@ -49,7 +51,8 @@ export interface WwtMachine {
     setParkExit?(address: number, publish: (cpu: number, pc: number) => void): () => void;
     dispose?(): void;
     codeEnd?: (address: number) => number;
-    invalidateTranslationPages?(first: number, end: number): boolean;
+    invalidateTranslationPages?(first: number, end: number, startByte?: number, endByte?: number): boolean;
+    registerTransientCode?(start: number, end: number): void;
     canExecute?: (address: number) => boolean;
     onMiss?: (cpu: number, address: number) => number;
     onFault?: (cpu: number, code: number, eip: number, info: number) => number | undefined;
@@ -67,8 +70,8 @@ export interface WwtMachine {
     loadModuleSync(bytes: Uint8Array, name: string): WwtModule;
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
-        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean,
-        skipSignal?: AbortSignal): Promise<void>;
+        onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean | "background",
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void>;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

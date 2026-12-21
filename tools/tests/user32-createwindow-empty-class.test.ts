@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
-import { windows } from '../../src/worker/modules/user32/shared-state';
+import { finalizeWindowDestroy, windows } from '../../src/worker/modules/user32/shared-state';
 import { System } from '../../src/worker/core/system';
 
 // Above 0xFFFF: lower values are MAKEINTATOM class atoms, not string pointers.
@@ -23,7 +23,6 @@ let savedSetLastError: unknown;
 
 beforeEach(() => {
     mem = new Uint8Array(0x11000);
-    windows.clear();
     api = createWindowExports();
     const scheduler = System.getInstance().scheduler as unknown as Record<string, unknown>;
     savedSetLastError = scheduler.setLastError;
@@ -50,9 +49,14 @@ test('an empty class name fails with ERROR_CANNOT_FIND_WND_CLASS and creates not
 test('a drop-down list combobox created at run time keeps its closed height', () => {
     mem.set(new TextEncoder().encode('ComboBox\0'), CLASS_PTR);
     const CBS_DROPDOWNLIST = 0x3, WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000;
-    api.CreateWindowExA({ esp: 0x10f00 } as never, mem,
+    const hwnd = api.CreateWindowExA({ esp: 0x10f00 } as never, mem,
         [0, CLASS_PTR, NAME_PTR, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 298, 254, 270, 130, 0, 1026, 0x400000, 0]);
-    const combo = [...windows.values()].find(w => w.controlId === 1026);
-    expect(combo).toBeDefined();
-    expect(combo!.height).toBeLessThan(40);
+    try {
+        const combo = windows.get(hwnd);
+        expect(combo?.controlId).toBe(1026);
+        expect(combo!.height).toBeLessThan(40);
+    } finally {
+        // The visible control also owns a pending WM_PAINT in the shared message queue.
+        finalizeWindowDestroy(hwnd);
+    }
 });

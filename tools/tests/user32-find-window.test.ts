@@ -71,3 +71,81 @@ test("native class names remain discoverable without a registered atom", () => {
     windows.get(hwnd)!.nativeClassName = "LookupNative";
     expect(api.FindWindowA({}, mem, [ansi(CLASS, "lookupnative"), 0])).toBe(hwnd);
 });
+
+const WS_CHILD = 0x40000000, WS_POPUP = 0x80000000;
+const get = (hwnd: number, cmd: number): number => api.GetWindow({}, mem, [hwnd, cmd]);
+const top = (hwnd: number): number => api.GetTopWindow({}, mem, [hwnd]);
+
+test("recursive GetTopWindow / GW_HWNDNEXT stays out of the desktop list", () => {
+    const owner = create();
+    const child = create(CLASS, owner, WS_CHILD);
+    const popup = create(CLASS, owner, WS_POPUP);
+    const control = create(CLASS, popup, WS_CHILD);
+    const second = create(CLASS, owner, WS_CHILD);
+    const nested = create(CLASS, second, WS_CHILD);
+
+    expect(get(popup, 2)).toBe(owner);
+    const visited: number[] = [];
+    function visit(parent: number): void {
+        for (let h = top(parent); h; h = get(h, 2)) {
+            expect(h).not.toBe(owner);
+            expect(visited).not.toContain(h);
+            visited.push(h);
+            visit(h);
+        }
+    }
+    visit(owner);
+    expect(visited).toEqual([child, second, nested]);
+    expect(top(popup)).toBe(control);
+    expect(get(second, 3)).toBe(child);
+});
+
+test("first and last ignore owned windows on either end of the child list", () => {
+    const owner = create();
+    const popup = create(CLASS, owner, WS_POPUP);
+    expect(top(owner)).toBe(0);
+    expect(get(owner, 5)).toBe(0);
+    const child = create(CLASS, owner, WS_CHILD);
+    create(CLASS, owner, WS_POPUP);
+    expect(top(owner)).toBe(child);
+    expect(get(owner, 5)).toBe(child);
+    expect(get(child, 0)).toBe(child);
+    expect(get(child, 1)).toBe(child);
+    expect(get(child, 2)).toBe(0);
+    expect(get(child, 3)).toBe(0);
+    expect(get(child, 4)).toBe(0);
+    expect(get(popup, 4)).toBe(owner);
+    expect(top(0)).toBe(get(owner, 0));
+});
+
+test("child lookup stops at an ownership boundary, even for nested controls", () => {
+    const owner = create();
+    const popup = create(CLASS, owner, WS_POPUP);
+    const control = create(CLASS, popup, WS_CHILD);
+    const child = create(CLASS, owner, WS_CHILD);
+    const nested = create(CLASS, child, WS_CHILD);
+    expect(api.FindWindowExA({}, mem, [owner, 0, atom, 0])).toBe(child);
+    expect(api.FindWindowExW({}, mem, [popup, 0, atom, 0])).toBe(control);
+    expect(api.IsChild({}, mem, [owner, popup])).toBe(0);
+    expect(api.IsChild({}, mem, [owner, control])).toBe(0);
+    expect(api.IsChild({}, mem, [owner, nested])).toBe(1);
+    expect(api.IsChild({}, mem, [owner, owner])).toBe(0);
+    expect(api.FindWindowA({}, mem, [atom, 0])).toBe(popup);
+    expect(api.FindWindowExA({}, mem, [0, popup, atom, 0])).toBe(owner);
+    expect(api.FindWindowExA({}, mem, [owner, popup, atom, 0])).toBe(0);
+});
+
+test("EnumChildWindows on an owner with only a popup never enters a guest callback", () => {
+    const owner = create();
+    const popup = create(CLASS, owner, WS_POPUP);
+    create(CLASS, popup, WS_CHILD);
+    const system = System.getInstance();
+    let frames = 0;
+    system.process = { dispatcher: { callbackManager: {
+        saveSuspendedThunkContext: () => { frames++; return 0; },
+    } } } as never;
+    expect(api.EnumChildWindows({}, mem, [owner, 0x112233, 0])).toBe(0);
+    expect(frames).toBe(0);
+    api.EnumChildWindows({}, mem, [popup, 0x112233, 0]);
+    expect(frames).toBe(1);
+});

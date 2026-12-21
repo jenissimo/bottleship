@@ -59,7 +59,7 @@ class FakeMemory {
         this.free_.push({ addr: ptr, size });
     }
 
-    /** Stack allocations only — the exit stub lands in THUNK_DATA. */
+    /** Stack allocations only — the exit stub lands in THUNK_CODE. */
     stackAllocs(): Array<{ addr: number; size: number }> {
         return this.allocs.filter(a => a.kind === undefined);
     }

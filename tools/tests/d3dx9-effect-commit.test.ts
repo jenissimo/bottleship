@@ -1,4 +1,9 @@
 import { expect, test } from "bun:test";
+import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
+import { attachD3D9Split, d3d9SplitFlush, d3d9SplitStats, resetD3D9SplitStreamForTests } from "../../src/worker/modules/d3d9/split";
+import { SPLIT_MAX_TYPED_BYTES } from "../../src/worker/render/split/codec";
+import type { SplitDispatcher } from "../../src/worker/render/split/types";
+import { fakeSplitDispatcher } from "./helpers/d3d9-savestate-rig";
 import { applyPassStates } from "../../src/worker/modules/d3dx9/effect-apply";
 import { EFFECT_STATE_TABLE, EffectStateClass } from "../../src/worker/modules/d3dx9/effect-state-table";
 import { setMatrix, setObjectParam, setRawBytesAt, setRawValue, setVector } from "../../src/worker/modules/d3dx9/effect-values";
@@ -115,6 +120,46 @@ test("CommitChanges with nothing written sends nothing", () => {
     s.take();
     expect(applyPassStates(s.deps, s.instance, s.pass, true)).toBe(0);
     expect(s.take()).toEqual([]);
+});
+
+test("CommitChanges sends only the register and a snapshot of the floats to the render twin", () => {
+    const s = scene();
+    // The vertex shader reads Tint through CTAB. Exercise an explicit pixel register in the same commit.
+    const glow = numeric("Glow", EffectParamClass.Vector, 1, 4);
+    s.instance.model.parameters.push(glow);
+    s.pass.assignments.push({
+        state: EFFECT_STATE_TABLE.findIndex(x => x.name === "PixelShaderConstantF"), index: 3,
+        kind: EffectAssignmentKind.ParameterRef, parameterName: "Glow", objectIndex: -1,
+    });
+    class Constants extends D3D9Device {
+        declare uploads: [string, number, Float32Array][];
+        override setVertexShaderConstantFFromArray(...args: [number, Float32Array]) { this.uploads.push(["vs", ...args]); return 0; }
+        override setPixelShaderConstantFFromArray(...args: [number, Float32Array]) { this.uploads.push(["ps", ...args]); return 0; }
+    }
+    const device = (): Constants => Object.assign(Object.create(Constants.prototype), { uploads: [] });
+    const front = device(), twin = device();
+    s.deps.device.setPixelShaderConstantFFromArray = () => {};
+    expect(applyPassStates(s.deps, s.instance, s.pass)).toBe(0);
+    resetD3D9SplitStreamForTests();
+    try {
+        attachD3D9Split(front, twin, fakeSplitDispatcher().dispatcher as SplitDispatcher, null);
+        s.deps.device = front;
+        s.deps.mem = new Uint8Array(SPLIT_MAX_TYPED_BYTES + 1);
+        setVector(s.tint, [0.25, -1, 2, 1]);
+        setVector(glow, [0, 4, 0.5, 1]);
+        expect(applyPassStates(s.deps, s.instance, s.pass, true)).toBe(0);
+        expect(front.uploads).toHaveLength(2);
+        expect(twin.uploads).toHaveLength(0);
+        for (const [, , data] of front.uploads) data.fill(0);
+        d3d9SplitFlush();
+        expect(d3d9SplitStats()!.encodeErrors).toEqual({});
+        expect(twin.uploads).toEqual([
+            ["vs", 5, new Float32Array([0.25, -1, 2, 1])],
+            ["ps", 3, new Float32Array([0, 4, 0.5, 1])],
+        ]);
+    } finally {
+        resetD3D9SplitStreamForTests();
+    }
 });
 
 test("CommitChanges sends only the parameters written since the pass was applied", () => {

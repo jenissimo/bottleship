@@ -15,6 +15,7 @@ import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
 preserveSavestateParticipants();
 import { packMappedPe } from "../../src/worker/wwt/pe-aot";
 import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
+import { peProfileEntries } from "../../src/worker/wwt/pe-profile";
 import { installFakeOpfs } from "./fixtures/fake-opfs";
 
 let compilerBytes: ArrayBuffer;
@@ -374,6 +375,175 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         if (previous) Object.defineProperty(globalThis, "navigator", previous);
         else Reflect.deleteProperty(globalThis, "navigator");
     }
+});
+
+test("Fast runtime DLLs link on first load by default and verify warm and deferred code", async () => {
+    const base = 0x90000, entry = base + 0x1000, size = 0x3000, ram = 4 << 20;
+    const file = minimalPe(0x1000);
+    file.set([0xb8, 19, 0, 0, 0, 0xef, 0x90, 0xc3], 0x200); // mov eax,19; out dx,eax; nop; ret
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ram);
+    await host.init();
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const options = globalThis as { __wwtPeAot?: unknown; __wwtBackgroundDllAot?: boolean };
+    const oldBackground = options.__wwtBackgroundDllAot;
+    const oldMode = options.__wwtPeAot;
+    try {
+        installFakeOpfs();
+        delete options.__wwtPeAot;
+        options.__wwtBackgroundDllAot = true;
+        const state = host.nativeAlloc(4096, 4096);
+        const hooks = await installWwtHypercall(host, ram, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const phases: string[] = [], output: number[] = [];
+        let changeImage = false;
+        const core: WwtCpu = new WwtCpu(host, ram, hooks, state, () => status => {
+            phases.push(status.phase);
+            if (changeImage && status.phase === "finalizing") core.mem8[entry + 1] = 23;
+        });
+        core.setCodePermissionReader(() => true);
+        core.io.register_write(0x1234, null, undefined, undefined, value => { output.push(value); core.requestYield(); });
+        const before = core.getTranslationStats();
+        for (const [mode, hits, misses, writes] of [
+            ["cold", 0, 1, 0], ["profiled", 0, 2, 1], ["warm", 1, 2, 1],
+            ["stale", 2, 2, 1], ["eager", 2, 3, 2],
+        ] as const) {
+            core.reset();
+            phases.length = output.length = 0;
+            changeImage = mode === "stale";
+            if (mode === "eager") { delete options.__wwtBackgroundDllAot; file[0x201] = 31; }
+            core.mem8.set(file.subarray(0x200), entry);
+            core.registerCodeRange(entry, base + size, false);
+            await core.registerPeImage("demo.dll", base, size, file, true);
+            const linked = mode === "warm" || mode === "eager";
+            expect(host.lookup(entry) > 0).toBe(linked);
+            expect(phases.includes("compiling")).toBe(mode === "eager");
+            const start = core.getTranslationStats();
+            const demand = host.translationStats.compiled + host.translationStats.relinked;
+            // A profiled miss must return to the guest before the worker publishes its result.
+            if (mode === "profiled") expect(start.peAotCache.writes).toBe(before.peAotCache.writes);
+            core.enterProtectedMode({ eip: entry, esp: stack, gdtBase: 0, idtBase: 0 });
+            core.reg32[2] = 0x1234;
+            core.main_loop();
+            const expected = changeImage ? 23 : mode === "eager" ? 31 : 19;
+            expect(output).toEqual([expected]);
+            expect([core.reg32[0], core.reg32[4], core.instruction_pointer[0]]).toEqual([expected, stack, entry + 6]);
+            await core.flushPeProfile();
+            if (mode === "cold") expect(await peProfileEntries(start.peImages[0].digest!, base, size)).toEqual([entry]);
+            await host.settlePeAotWrites();
+            const after = core.getTranslationStats();
+            expect(after.linkedPeAot).toHaveLength(linked ? 1 : 0);
+            expect(host.translationStats.compiled + host.translationStats.relinked - demand).toBe(linked ? 0 : 1);
+            expect(after.contract.thunks - start.contract.thunks).toBe(1);
+            expect(after.runtimePeDemand).toBe(mode === "cold" ? 1 : 2);
+            expect(after.peAotCache).toMatchObject({
+                hits: before.peAotCache.hits + hits, misses: before.peAotCache.misses + misses,
+                writes: before.peAotCache.writes + writes,
+            });
+        }
+    } finally {
+        host.dispose();
+        if (oldBackground === undefined) delete options.__wwtBackgroundDllAot;
+        else options.__wwtBackgroundDllAot = oldBackground;
+        if (oldMode === undefined) delete options.__wwtPeAot;
+        else options.__wwtPeAot = oldMode;
+        if (previous) Object.defineProperty(globalThis, "navigator", previous);
+        else Reflect.deleteProperty(globalThis, "navigator");
+    }
+});
+
+const tailCases = ["isolated", "overlap", "straddling", "adjacent data", "writable entry", "directory", "permission change"];
+test.each(tailCases)("Fast PE AOT with a writable executable tail (%s)", async mode => {
+    const base = 0x90000, entry = base + 0x1000, size = 0x5000;
+    const tailRva = mode === "overlap" ? 0x2000 : mode === "straddling" ? 0x3000 : 0x4000;
+    const target = base + tailRva;
+    const file = new Uint8Array(0x2400);
+    file.set(minimalPe(mode === "writable entry" ? tailRva : 0x1000));
+    const pe = new DataView(file.buffer);
+    let section = 0x138 + 40;
+    if (mode === "adjacent data") {
+        pe.setUint32(section + 8, 0x1000, true);
+        pe.setUint32(section + 12, 0x3000, true);
+        pe.setUint32(section + 36, 0xc0000080, true);
+        section += 40;
+    }
+    pe.setUint16(0x46, mode === "adjacent data" ? 3 : 2, true);
+    pe.setUint32(0x58 + 0x38, size, true);
+    // The packer strips the import directory but must still respect a resource directory.
+    const directory = 0x58 + 96 + 8 * (mode === "directory" ? 2 : 1);
+    pe.setUint32(directory, tailRva + 0x100, true);
+    pe.setUint32(directory + 4, 20, true);
+    file.set(new TextEncoder().encode(".tail"), section);
+    pe.setUint32(section + 8, 0x200, true);
+    pe.setUint32(section + 12, tailRva, true);
+    pe.setUint32(section + 16, 0x200, true);
+    pe.setUint32(section + 20, 0x2200, true);
+    pe.setUint32(section + 36, 0xe0000020, true);
+    // Call the mutable leaf, keep its result, rewrite its immediate, then call it again.
+    file.set([
+        0xe8, 0, 0, 0, 0, 0x89, 0xc1, 0xc6, 5, 0, 0, 0, 0, 3,
+        0xe8, 0, 0, 0, 0, 1, 0xc8, 0xef, 0x90, 0xc3,
+    ], 0x200);
+    pe.setInt32(0x201, target - (entry + 5), true);
+    pe.setUint32(0x209, target + 1, true);
+    pe.setInt32(0x20f, target - (entry + 19), true);
+    file.set([0xb8, 39, 0, 0, 0, 0xc3], 0x2200);
+    const original = file.slice();
+    const ram = 4 << 20;
+    const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ram);
+    await host.init();
+    try {
+        const state = host.nativeAlloc(4096, 4096);
+        const hooks = await installWwtHypercall(host, ram, state, {
+            hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+        });
+        const phases: string[] = [];
+        const core = new WwtCpu(host, ram, hooks, state, () => status => {
+            phases.push(status.phase);
+            if (mode === "permission change" && status.phase === "finalizing") core.updateCodePermissions(entry, 4096);
+        });
+        core.setCodePermissionReader(() => true);
+        core.mem8.set(file.subarray(0, 0x200), base);
+        core.mem8.set(file.subarray(0x200, 0x2200), entry);
+        core.mem8.set(file.subarray(0x2200), target);
+        core.registerCodeRange(entry, entry + 0x2000, false);
+        core.registerCodeRange(target, target + 0x200, true);
+        const mapped = core.mem8.slice(base, base + size);
+        await core.registerPeImage("mixed.exe", base, size, file);
+        expect(file).toEqual(original);
+        expect(core.mem8.slice(base, base + size)).toEqual(mapped);
+        expect(host.lookup(target)).toBe(0);
+        if (mode !== "isolated") {
+            expect(core.getTranslationStats().linkedPeAot).toEqual([]);
+            expect(phases.includes("finalizing")).toBe(mode === "permission change");
+            expect(phases.at(-1)).toBe("fallback");
+            expect(host.lookup(entry)).toBe(0);
+            return;
+        }
+        expect(phases.at(-1)).toBe("ready");
+        const slot = host.lookup(entry);
+        expect(slot).toBeGreaterThan(0);
+        expect(core.getTranslationStats().linkedPeAot).toMatchObject([{ firstEntry: entry, sourcePages: 2 }]);
+        const results: number[] = [];
+        core.io.register_write(0x1234, null, undefined, undefined, value => {
+            results.push(value);
+            core.requestYield();
+        });
+        core.enterProtectedMode({ eip: entry, esp: stack, gdtBase: 0, idtBase: 0 });
+        core.reg32[2] = 0x1234;
+        for (let i = 0; i < 8 && !results.length; i++) core.main_loop();
+        expect(results).toEqual([42]);
+        expect(core.reg32[1]).toBe(39);
+        expect(core.reg32[4]).toBe(stack);
+        expect(core.mem8[target + 1]).toBe(3);
+        expect(host.lookup(entry)).toBe(slot);
+        expect(core.getTranslationStats().linkedPeAot).toHaveLength(1);
+        core.updateCodePermissions(entry, 4096);
+        expect(host.lookup(entry)).toBe(0);
+        expect(core.getTranslationStats().linkedPeAot).toEqual([]);
+    } finally { host.dispose(); }
 });
 
 test("a trusted baked entry installs real PE code, skips new cache records, and misses on a different profile", async () => {

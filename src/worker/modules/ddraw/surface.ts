@@ -64,7 +64,7 @@ import { ComObjectFactory } from "../../core/com/base-com-object";
 import { allocateComObject, checkComGuard } from "../../core/com/com-memory";
 
 import { convertRGBAToSurface, uploadToGPUTexture, convertSurfaceToRGBA } from "./gpu-texture-utils";
-import { setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
+import { unionSurfaceDirtyRegion, setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
 import { noteReadLockCandidate } from "./surface-readback-prefetch";
 import { lockCostProfiler, LP, LC, type LockClass } from "./lock-cost-profiler";
 import { decideLockSync, lockMustNotBlock, noteReadLockServedStale } from "./lock-flags";
@@ -77,7 +77,7 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Mem } from "../../core/memory/mem-accessor";
 import { lockTracker } from "../../core/lock-tracker";
 import { getLastGetDIBitsBuffer } from "../gdi32/painting";
-import { clipRect } from "./surface-helpers";
+import { buildFullRect, clipRect } from "./surface-helpers";
 import { createSurfaceStubsExports } from "./surface-stubs";
 import { createSurfacePrivateDataExports } from "./surface-private-data";
 import { createSurfaceBltFlipExports } from "./surface-blt-flip";
@@ -207,6 +207,8 @@ const consumeActiveLeaseWriteState = (
     if (!snapshot || base === undefined || size === undefined ||
         base !== lease.base || size !== lease.size ||
         base < 0 || size <= 0 || base + size > mem.length) {
+        // A previous partial blit must not narrow an unsnapshotted writable lock.
+        unionSurfaceDirtyRegion(state, lease.rect ?? buildFullRect(state));
         // No snapshot: textures used to false-dirty on empty writes; backbuffers
         // without a skip-readback snapshot still mean "writable lock = write intent".
         clearActiveLeaseSnapshot(state);

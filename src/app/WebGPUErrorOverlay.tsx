@@ -72,7 +72,7 @@ export default function WebGPUErrorOverlay({
             Can’t start graphics
           </h1>
           <div style={{ marginTop: "3px", fontSize: "0.82rem", color: "#9c8778", letterSpacing: ".02em" }}>
-            WebGPU didn’t initialize on this machine
+            Neither WebGPU nor WebGL2 could start
           </div>
         </div>
       </div>

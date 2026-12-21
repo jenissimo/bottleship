@@ -139,7 +139,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
             deliverEvent(evt.event, evt.data);
             return;
         }
-        if (m.type === "cpu_backend_ready" || m.type === "process_exit" || m.type === "error") {
+        if (m.type === "graphics_backend_ready" || m.type === "cpu_backend_ready" || m.type === "process_exit" || m.type === "error") {
             deliverEvent(m.type, m);
             return;
         }

@@ -123,7 +123,7 @@ function decodeImaAdpcm(data: Uint8Array, f: Format, out: Float32Array[]): numbe
 export function decodeWave(bytes: Uint8Array): WaveData | null {
     if (!isRiffWave(bytes)) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let format: Format | null = null;
+    let fmt: Uint8Array | null = null;
     let data: Uint8Array | null = null;
     for (let p = 12; p + 8 <= bytes.length;) {
         const id = String.fromCharCode(bytes[p]!, bytes[p + 1]!, bytes[p + 2]!, bytes[p + 3]!);
@@ -131,28 +131,36 @@ export function decodeWave(bytes: Uint8Array): WaveData | null {
         const body = p + 8;
         const end = Math.min(bytes.length, body + size);
         if (id === "fmt " && end - body >= 16) {
-            const tag = view.getUint16(body, true);
-            const coefs: Array<[number, number]> = MS_COEF1.map((c, i) => [c, MS_COEF2[i]!]);
-            if (tag === WAVE_FORMAT_ADPCM && end - body >= 22) {
-                const count = view.getUint16(body + 20, true);
-                if (count > 0 && body + 22 + count * 4 <= end) {
-                    coefs.length = 0;
-                    for (let i = 0; i < count; i++) coefs.push([view.getInt16(body + 22 + i * 4, true), view.getInt16(body + 24 + i * 4, true)]);
-                }
-            }
-            const subFormat = tag === WAVE_FORMAT_EXTENSIBLE && end - body >= 40 ? view.getUint16(body + 24, true) : tag;
-            format = {
-                tag: subFormat, channels: view.getUint16(body + 2, true), rate: view.getUint32(body + 4, true),
-                blockAlign: view.getUint16(body + 12, true), bits: view.getUint16(body + 14, true), coefs,
-            };
+            fmt = bytes.subarray(body, end);
         } else if (id === "data") {
             data = bytes.subarray(body, end);
         }
         p = body + size + (size & 1);
     }
-    if (!format || !data || format.channels < 1 || format.channels > 2 || format.rate <= 0) return null;
+    return fmt && data ? decodeWaveChunks(fmt, data) : null;
+}
+
+/** DLS LIST wave and standalone RIFF WAVE share the same fmt and data chunk bodies. */
+export function decodeWaveChunks(fmt: Uint8Array, data: Uint8Array): WaveData | null {
+    if (fmt.length < 16) return null;
+    const view = new DataView(fmt.buffer, fmt.byteOffset, fmt.byteLength);
+    const code = view.getUint16(0, true);
+    const tag = code === WAVE_FORMAT_EXTENSIBLE && fmt.length >= 40 ? view.getUint16(24, true) : code;
+    const coefs: Format["coefs"] = [];
+    if (tag === WAVE_FORMAT_ADPCM) {
+        const count = code === WAVE_FORMAT_ADPCM && fmt.length >= 22 ? view.getUint16(20, true) : 0;
+        if (count && 22 + count * 4 <= fmt.length) {
+            for (let i = 0; i < count; i++) coefs.push([view.getInt16(22 + i * 4, true), view.getInt16(24 + i * 4, true)]);
+        } else {
+            for (let i = 0; i < MS_COEF1.length; i++) coefs.push([MS_COEF1[i]!, MS_COEF2[i]!]);
+        }
+    }
+    const format: Format = {
+        tag, channels: view.getUint16(2, true), rate: view.getUint32(4, true),
+        blockAlign: view.getUint16(12, true), bits: view.getUint16(14, true), coefs,
+    };
+    if (format.channels < 1 || format.channels > 2 || format.rate <= 0) return null;
     const ch = format.channels;
-    let tag = format.tag;
     if (tag === WAVE_FORMAT_EXTENSIBLE) return null;
     let capacity: number;
     if (tag === WAVE_FORMAT_ADPCM || tag === WAVE_FORMAT_IMA_ADPCM) {

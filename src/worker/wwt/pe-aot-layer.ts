@@ -64,6 +64,7 @@ async function catalogDir(id: string, create: boolean): Promise<Directory | unde
 
 export interface BundlePeAot {
     readonly hasLayer: boolean;
+    has(key: string): boolean;
     read(key: string): Promise<PeAotCacheEntry | undefined>;
     record(key: string): Promise<void>;
 }
@@ -84,6 +85,7 @@ export async function bundlePeAot(archive: ZipArchive, romRoot: string, pins: re
     const seen = new Set<string>();
     return {
         hasLayer: !!entries,
+        has: key => entries?.has(key) ?? false,
         async read(key) {
             const entry = entries?.get(key);
             if (!entry) return;

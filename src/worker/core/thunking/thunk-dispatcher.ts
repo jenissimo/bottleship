@@ -16,13 +16,14 @@ import {
     writeDecRefStubTrampoline,
 } from '../../modules/d3d9/capture-trampolines';
 import type { ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
-import { sehOnCatchCompletion, dispatchCxxException, recordSehUnwindTrace } from '../seh-dispatch';
+import { sehOnCatchCompletion, dispatchCxxException, publishStackTrampoline, recordSehUnwindTrace } from '../seh-dispatch';
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
 import { BusyWaitDetector } from './busy-wait-detector';
 import { WinApiCallRing } from './winapi-call-ring';
 import { dumpExceptionContext } from './exception-context-dumper';
 import { guardStackWrite } from '../memory/stack-write-guard';
+import { isValidAddress } from '../memory/address-guard';
 import { guestMemoryBorrowCount, setGuestMemoryBorrowProbe, toPlainGuestMemory } from '../memory/guest-memory';
 import * as DispatcherForensics from './dispatcher-forensics';
 import { APIRegistry } from '../api-registry';
@@ -226,7 +227,6 @@ export interface ThunkResult {
     blockedNoSwitch?: boolean;  // Thread is WAITING, redirect EIP to spin loop (no runnable peers)
     deferredWrites?: DeferredWrite[];  // Writes to apply after async completion
     dllInits?: Array<{ baseAddress: number; entryPoint: number; name: string }>;  // DllMains to invoke after async load
-    sehTrampoline?: { base: number; end: number };  // Trampoline code range for SEH unwind (seh-dispatch.ts)
     /**
      * Async-only: defer initiation of a guest-callback chain to the safe apply point.
      * INVARIANT: an async thunk handler MUST NOT call CallbackManager.invokeCallback eagerly inside
@@ -6890,6 +6890,7 @@ export class ThunkDispatcher {
                     mem[off++] = 0xB8; // MOV EAX, imm32
                     view.setUint32(off, uefAddr, true); off += 4;
                     mem[off++] = 0xFF; mem[off++] = 0xE0; // JMP EAX
+                    const entryEnd = off;
 
                     off = completion;
                     mem[off++] = 0xa3; // MOV [absolute LAST_HANDLER_RESULT], EAX
@@ -6897,6 +6898,13 @@ export class ThunkDispatcher {
                     mem[off++] = 0xb8; view.setUint32(off, 0x7fff0002, true); off += 4;
                     mem[off++] = 0xba; view.setUint32(off, 0xb077, true); off += 4;
                     mem[off++] = 0xef; mem[off++] = 0xc3; // OUT DX,EAX; RET
+                    // A later dispatch can reuse these addresses with a different filter or stack.
+                    if (scratchAddr === this.sehScratchAddr) {
+                        invalidateGuestCode(stubAddr, off - stubAddr);
+                    } else {
+                        publishStackTrampoline(cpu, stubAddr, entryEnd);
+                        publishStackTrampoline(cpu, completion, off);
+                    }
                     ctx.awaitingUef = true;
 
                     // After dispatch stub's OUT, the RET pops [ESP]. Write stub address there.
@@ -7747,6 +7755,11 @@ export class ThunkDispatcher {
             : this.sehScratchAddr;
 
         if (isNested) {
+            // SAFE_ESP is 16 bytes below scratch. The dispatch stub then pushes
+            // six words and a return PC before the handler starts using its stack.
+            const frameBase = scratchAddr - 0x10 - 7 * 4;
+            if (frameBase < 0x10000 || preFaultEsp > view.byteLength ||
+                !isValidAddress(frameBase, preFaultEsp - frameBase, 'rw')) return false;
             Logger.warn(LogCategory.SYSTEM,
                 `SEH AV dispatch: NESTED (depth=${this.sehDispatchStack.length}), ` +
                 `scratch on game stack at 0x${scratchAddr.toString(16)}`);
@@ -7789,10 +7802,10 @@ export class ThunkDispatcher {
         view.setUint32(epPtr + 4, ctxBase, true);              // Context*
 
         // --- Store faulting EIP and dispatch ESP ---
-        // Use the GAME's stack for dispatch (512 bytes below fault point), not the safe
-        // THUNK_DATA stack. On real Windows, SEH dispatch runs on the faulting thread's stack.
+        // Nested dispatch stores its scratch block on this stack. Keep the return slot
+        // and handler pushes below it so they cannot overwrite the UEF entry code.
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.FAULT_EIP, faultingEip, true);
-        const dispatchEsp = (preFaultEsp - 0x200) >>> 0;
+        const dispatchEsp = (isNested ? scratchAddr - 0x10 : preFaultEsp - 0x200) >>> 0;
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.SAFE_ESP, dispatchEsp, true);
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.DISPATCH_RESULT, 1, true);
         view.setUint32(scratchAddr + SEH_SCRATCH_LAYOUT.LAST_HANDLER_RESULT, 0, true);

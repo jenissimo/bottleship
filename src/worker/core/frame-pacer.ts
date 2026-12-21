@@ -127,10 +127,6 @@ class FramePacerImpl {
     private rAfInterval = 16.67;  // default 60Hz
     private lastRafTime = 0;
 
-    // Sleep coordination: skip rAF wait if game already self-throttled via Sleep(N)
-    private recentSleepMs = 0;
-    private recentSleepTime = 0;
-
     // Stats
     private totalWaits = 0;
     private totalWaitTimeMs = 0;
@@ -207,17 +203,6 @@ class FramePacerImpl {
      *   (cooldown). Used by Blt-to-primary games that issue many Blts
      *   per visual frame — prevents 16ms stall on each Blt.
      */
-    /**
-     * Notify the pacer that the game called Sleep(N).
-     * If N >= 5ms, the next Flip can skip the rAF wait — game is self-throttling.
-     */
-    notifySleep(ms: number): void {
-        if (ms >= 5) {
-            this.recentSleepMs = ms;
-            this.recentSleepTime = performance.now();
-        }
-    }
-
     async waitForFrameSlot(options?: { nonBlocking?: boolean }): Promise<void> {
         if (!this.enabled || !this.running) return;
 
@@ -226,12 +211,6 @@ class FramePacerImpl {
             return this.waitSmooth();
         }
 
-        // Vsync-lock (faithful) pacing: release every present on a FRESH vsync edge so the
-        // present phase is pinned to the grid (opt-in). Unlike 'off' this deliberately ignores
-        // both the self-throttle skip and the pre-queued stale permit, since either releases at
-        // an arbitrary sub-vsync phase — the exact jitter that turns a self-limited guest's clean
-        // 3:2 cadence into a 2↔3 flap. Native rate preserved (no hold count), one present per
-        // edge → honest pull-up. Costs up to one vsync of latency vs 'off'.
         if (this.pacingMode === 'vsync' && !options?.nonBlocking) {
             return this.waitVsync();
         }
@@ -267,15 +246,7 @@ class FramePacerImpl {
 
     /** The frame-slot permits that need no wait; true = one was taken (and counted). */
     private takeFramePermitNow(): boolean {
-        // If the game recently slept >= 5ms, it's self-throttling — skip rAF wait.
-        // The 20ms staleness window covers one full frame at ~50+ FPS.
-        if (this.recentSleepMs >= 5 && (performance.now() - this.recentSleepTime) < 20) {
-            this.recentSleepMs = 0;
-            this.totalWaits++;
-            return true;
-        }
-
-        // Fast path: rAF already fired while we were rendering → no wait needed.
+        // Guest sleeps on any thread are independent of the display clock.
         if (this.permitAvailable) {
             this.permitAvailable = false;
             this.totalWaits++;

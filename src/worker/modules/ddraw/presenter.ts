@@ -501,7 +501,7 @@ export class DDrawPresenter implements RenderActive {
                     `${surface.width}x${surface.height} bpp=${surface.format.bpp} gpuDirty=${isRenderSurface(surface) ? (surface as any).gpuDirty : '?'} ` +
                     `gpuTex=${!!surface.gpuTexture} gpuTexView=${!!surface.gpuTextureView} backend=${backend?.kind ?? 'none'}`);
             }
-            if (backend?.kind === "webgpu") {
+            if (WebGPUBackend.supports(backend)) {
                 const webgpu = backend as WebGPUBackend;
                 const device = webgpu.getDevice();
                 const queue = webgpu.getQueue();
@@ -904,7 +904,7 @@ export class DDrawPresenter implements RenderActive {
         if (!this.blendEnabled || !this.interpolator || !this.interpolator.hasFrame()) return;
         const system = System.getInstance();
         const backend = system.services.render.getBackend();
-        if (backend?.kind !== "webgpu") return;
+        if (!WebGPUBackend.supports(backend)) return;
         const webgpu = backend as WebGPUBackend;
         const device = webgpu.getDevice();
         const queue = webgpu.getQueue();
@@ -1076,6 +1076,18 @@ export class DDrawPresenter implements RenderActive {
             return;
         }
 
+        if (device.limits?.maxStorageBufferBindingSize === 0) {
+            executor.flush();
+            const pixels = decodeSurfaceFormatToRgba8(mem, surfacePtr, width, height, pitch, format,
+                surface.rgbaScratch, surface.srcColorKey, resolvePalette(surface));
+            surface.rgbaScratch = pixels;
+            uploadToGPUTexture(queue, surface.gpuTexture!, pixels, width, height, undefined, "rgba8unorm");
+            if (isRenderSurface(surface)) {
+                surface.gpuDirty = false;
+                surface.lastUploadVersion = surface.version;
+            }
+            return;
+        }
         const textureConverter = executor.getTextureConverter();
         const palette = resolvePalette(surface);
         if (!palette) {
@@ -1206,7 +1218,7 @@ export class DDrawPresenter implements RenderActive {
         // Convert RGB565→RGBA using GPU shader
         profiler.start("present:rgb565Upload:gpuConvert");
         const backend = system.services.render.getBackend();
-        if (backend?.kind === "webgpu") {
+        if (WebGPUBackend.supports(backend)) {
             const webgpu = backend as WebGPUBackend;
             const encoder = device.createCommandEncoder();
 

@@ -1,3 +1,4 @@
+import { canPresentWithWebGL2 } from "./webgl2-support";
 // Capability-based browser-support gate for the host shell.
 
 export type BrowserSupportInfo = {
@@ -49,8 +50,7 @@ export function detectBrowserSupport(): BrowserSupportInfo {
 
   const missing: string[] = [];
 
-  // WebGPU — entire rendering backend (ddraw/d3d8/d3d9/glide/opengl/postfx) is WebGPU.
-  if (!("gpu" in navigator)) missing.push("WebGPU (navigator.gpu)");
+  if (!navigator.gpu && !canPresentWithWebGL2()) missing.push("WebGPU or WebGL2");
 
   // OPFS — the virtual filesystem lives in Origin Private File System.
   const storage = (navigator as Navigator & {
@@ -74,16 +74,6 @@ export function detectBrowserSupport(): BrowserSupportInfo {
   return { supported: missing.length === 0, detectedBrowser, missing };
 }
 
-/**
- * Result of the async WebGPU probe. `stage` says how far adapter/device acquisition got;
- * `reason` is user-facing prose; `hints` are actionable remediation lines. The whole render
- * backend (ddraw/d3d8/d3d9/glide/opengl/postfx) is WebGPU, so a failure here means NO game can
- * run — but the outright-absent case is the only one detectBrowserSupport() catches. This probe
- * closes the gap the sync gate flags in its NOTE: `navigator.gpu` can be present while
- * requestAdapter() still yields null (hardware acceleration off, GPU blocklisted, VM/RDP with no
- * GPU) — which otherwise only surfaced deep inside CreateDevice as a swallowed D3DERR_INVALIDCALL
- * and a silent guest exit ("no crash logs").
- */
 export type WebGPUProbeStage = "ok" | "no-api" | "no-adapter" | "no-device";
 export type WebGPUProbeResult = {
   ok: boolean;
@@ -130,11 +120,11 @@ async function readAdapterInfo(adapter: GPUAdapter): Promise<WebGPUProbeResult["
  * Returns a precise, user-facing reason on failure instead of letting it degrade into a D3DERR.
  */
 export async function probeWebGPU(): Promise<WebGPUProbeResult> {
-  if (typeof navigator === "undefined" || !("gpu" in navigator)) {
+  if (typeof navigator === "undefined" || !navigator.gpu) {
     return {
       ok: false,
       stage: "no-api",
-      reason: "This browser does not expose the WebGPU API (`navigator.gpu`), which BottleShip's entire graphics backend is built on.",
+      reason: "This browser does not expose WebGPU.",
       hints: [
         "Use an up-to-date Google Chrome or Microsoft Edge, or Safari 26+.",
         "Firefox does not yet enable WebGPU by default.",

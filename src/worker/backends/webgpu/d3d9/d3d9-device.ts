@@ -1,3 +1,4 @@
+import { D3D9ColorSnapshot } from "./color-snapshot";
 /// <reference types="@webgpu/types" />
 import { WebGPUBackend } from "../webgpu-backend";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
@@ -357,6 +358,23 @@ const D3DFMT_INDEX16 = 101;
 const SHADER_INTEGER_REGISTER_COUNT = 16;
 const SHADER_BOOLEAN_REGISTER_COUNT = 16;
 const PS_FLOAT_REGISTER_COUNT = 224;
+
+/** The split encoder consumes this view synchronously. Only a state block retains a copy. */
+function readShaderConstantWords(mem: Uint8Array, ptr: number, words: number): Int32Array | null {
+    const size = words * 4;
+    if (!ptr || ptr + size > mem.byteLength || !isValidAddress(mem, ptr, size, "r")) return null;
+    const bytes = Mem.readBytes(ptr, size);
+    if (!bytes || bytes.byteLength !== size) return null;
+    // x86 accepts unaligned DWORDs, typed arrays require aligned offsets.
+    if (bytes.byteOffset & 3) return new Int32Array(new Uint8Array(bytes).buffer);
+    return new Int32Array(bytes.buffer, bytes.byteOffset, words);
+}
+
+function copyShaderBools(data: Int32Array): Int32Array {
+    const copy = new Int32Array(data.length);
+    for (let i = 0; i < data.length; i++) copy[i] = data[i] ? 1 : 0;
+    return copy;
+}
 
 /**
  * D3D9 diagnostic toggles — the D3D9 half of the DDraw executor's DebugFlags, in the same
@@ -903,6 +921,8 @@ export class D3D9Device {
     private rtNonBackThisFrame = 0;
     // Active render target: null = swap-chain backbuffer (offscreen); else a TextureStore index.
     private currentRtIndex: number | null = null;
+    private readonly feedbackViews = new WeakMap<GPUTexture, D3D9ColorSnapshot>();
+    private pendingFeedback?: D3D9ColorSnapshot;
     // When the active RT is a cube map, the face (0..5) being rendered into; -1 otherwise.
     private currentRtFace: number = -1;
     /** D3D9 keeps four independent render-target slots. Slot 0 selects the pass size;
@@ -3211,25 +3231,17 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        this.setPixelShaderConstantBFromArray(startRegister, data);
-        return D3D_OK;
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setPixelShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
-    /** Replay one recorded BOOL register (state-block Apply). */
     setPixelShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || startRegister + data.length > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         for (let i = 0; i < data.length; i++) this.storePixelShaderConstantB(startRegister + i, data[i] ? 1 : 0);
         return D3D_OK;
     }
@@ -3257,19 +3269,9 @@ export class D3D9Device {
 
     setVertexShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
         const integerLimit = this.softwareVertexProcessing ? 2048 : SHADER_INTEGER_REGISTER_COUNT;
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setVertexShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
@@ -3277,8 +3279,11 @@ export class D3D9Device {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > limit) {
             return D3DERR_INVALIDCALL;
         }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
+        }
         const base = startRegister * 4;
-        const target = this.softwareVertexProcessing ? this.swvpVsIntegerConstants : this.vsIntegerConstants;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
             const index = base + i;
@@ -3297,24 +3302,18 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setPixelShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setPixelShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setPixelShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > SHADER_INTEGER_REGISTER_COUNT) {
             return D3DERR_INVALIDCALL;
+        }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
         }
         const base = startRegister * 4;
         let changed = false;
@@ -3331,24 +3330,18 @@ export class D3D9Device {
 
     setVertexShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
         const boolLimit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantBFromArray(startRegister, data);
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setVertexShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         const limit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
         if (startRegister < 0 || startRegister + data.length > limit) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         let nextMask = this.vsBooleanMask;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
@@ -3421,7 +3414,7 @@ export class D3D9Device {
         return out;
     }
 
-    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "vertexShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -3484,7 +3477,7 @@ export class D3D9Device {
         }
     }
 
-    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "pixelShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -7881,6 +7874,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             if (primitiveType !== D3DPT_TRIANGLELIST) return d3d9DropDraw("drawPrimitive:npatchTopology");
             const streamSource = this.stateTracker.getStreamSource();
@@ -8388,6 +8382,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // Indexed NPatch requires the hardware patch evaluator's control-point and edge
             // sharing rules. The bounded path only handles a contiguous non-indexed FVF list;
@@ -8545,6 +8540,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
 
         const fvf = this.stateTracker.getFVF();
         const device = this.backend.getDevice()!;
@@ -8809,6 +8805,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // The bounded tessellator accepts contiguous non-indexed control points only.
             // Refuse indexed patches until control-point sharing and edge tessellation are
@@ -9030,6 +9027,7 @@ export class D3D9Device {
             || this.role !== "both" || pairCount < 2 || this.gpuGone || frameCapture.isCapturing()
             || this.recordingStateBlock || this.softwareVertexProcessing
             || this.npatchMode > 1.0 || this.scrubbedOut()
+            || (this.currentRtIndex != null && this.samplesCurrentColor())
             || !d3d9WasmArena.supportsWbufIndexedRuns()) return false;
 
         const startWord = startPtr >> 2;
@@ -12253,7 +12251,9 @@ export class D3D9Device {
     ): GPUTextureView | null {
         const ti = this.stateTracker.getTexture(stage);
         if (ti === null) return null;
-        if (this.isTextureConflictingWithActiveRt(ti)) return null;
+        if (this.isTextureConflictingWithActiveRt(ti)) {
+            return ((cubeMask | volumeMask) & (1 << stage)) ? null : this.feedbackView(stage, ti);
+        }
         const stageIsVolume = ((volumeMask >> stage) & 1) !== 0;
         if (stageIsVolume) {
             if (ps === null || !this.isVolumeIndex(ti)) return null;
@@ -12377,6 +12377,8 @@ export class D3D9Device {
 
     private submitFrame(present: boolean): void {
         if (this.role === "front") return;
+        const feedback = this.pendingFeedback;
+        this.pendingFeedback = undefined;
         if (!this.commandRecorder.hasWork() && !present) {
             return;
         }
@@ -12439,6 +12441,7 @@ export class D3D9Device {
         // When a render target is active, the pass renders into that texture (its own size +
         // depth) instead of the swap-chain offscreen, and never composites overlays / presents.
         let target: {
+            feedback?: D3D9ColorSnapshot;
             colorViews: Array<GPUTextureView | null>;
             /** Exact render-pass layout used to validate/cache GPURenderBundles. */
             colorFormats: Array<GPUTextureFormat | null>;
@@ -12538,6 +12541,7 @@ export class D3D9Device {
                 && !depthAttachment.substituted
                 && (depthAttachment.width > vpW || depthAttachment.height > vpH);
             target = {
+                feedback,
                 colorViews,
                 colorFormats: formats,
                 depthView: depthAttachment?.view
@@ -12725,13 +12729,51 @@ export class D3D9Device {
             || this.renderTargetIndices.some(index => index !== null && textureIndex === index);
     }
 
+    private samplesCurrentColor(): boolean {
+        const ps = this.getActivePsShader();
+        if (ps) {
+            for (const stage of ps.analysis.samplers) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        } else {
+            const count = this.activeStageCount();
+            for (let stage = 0; stage < count; stage++) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        }
+        return false;
+    }
+
+    // In-place filters need the previous draw's result. WebGPU cannot bind the
+    // live color attachment as a sampler, even through a different view.
+    private prepareColorFeedback(): void {
+        const rt = this.currentRtIndex;
+        if (rt === null || this.role === "front" || !this.samplesCurrentColor() || this.textures.isCubeMap(rt)) return;
+        if (this.hasPendingWork()) this.submitFrame(false);
+        const source = this.textures.getGpuTexture(rt);
+        if (!source || source.sampleCount !== 1 || !(source.usage & GPUTextureUsage.COPY_SRC)) return;
+        let copy = this.feedbackViews.get(source);
+        if (!copy) {
+            copy = new D3D9ColorSnapshot(this.backend.getDevice()!, source);
+            this.feedbackViews.set(source, copy);
+            this.invalidateLastResolve();
+        }
+        this.pendingFeedback = copy;
+    }
+
+    private feedbackView(stage: number, index: number): GPUTextureView | null {
+        if (index !== this.currentRtIndex) return null;
+        const source = this.textures.getGpuTexture(index);
+        return source ? this.feedbackViews.get(source)?.view(this.samplerSpecForStage(stage).srgbTexture === true) ?? null : null;
+    }
+
     private resolveCurrentTexture(stage = 0, allowCube = false): GPUTextureView | null {
         const textureIndex = this.stateTracker.getTexture(stage);
         if (textureIndex === null) {
             return null;
         }
         if (this.isTextureConflictingWithActiveRt(textureIndex)) {
-            return null;
+            return this.feedbackView(stage, textureIndex);
         }
         if (this.isVolumeIndex(textureIndex)) return null;
         // A texture slot is typed by its view dimension, so the view must match the dimension
@@ -13338,16 +13380,16 @@ export class D3D9Device {
                             const start = ranges[idx * 2]!;
                             const count = ranges[idx * 2 + 1]!;
                             const floats = views.constPool.subarray(val, val + count);
-                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
-                            else this.setPixelShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
+                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats);
+                            else this.setPixelShaderConstantFFromArray(start, floats);
                         }
                     }
                 }
                 if (data.handleEntries && data.handleEntries.length > 0) {
-                    applyStateBlockEntries(this, data.handleEntries, NO_GUEST_MEMORY);
+                    applyStateBlockEntries(this, data.handleEntries);
                 }
             } else {
-                applyStateBlockEntries(this, data.entries, NO_GUEST_MEMORY);
+                applyStateBlockEntries(this, data.entries);
             }
         } finally {
             this.suppressStateBlockRecording = false;
