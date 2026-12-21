@@ -565,7 +565,11 @@ export class WwtCpu {
     async registerPeImage(name: string, base: number, size: number, file: Uint8Array, runtime = false): Promise<void> {
         const image = { name, base, end: base + size, digest: undefined as string | undefined };
         this.peImages.push(image);
-        const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
+        const options = globalThis as {
+            __wwtPeAot?: boolean | "learn" | "auto" | string[];
+            __wwtPeAotLinkage?: "page-local" | "full";
+            __wwtBackgroundDllAot?: boolean;
+        };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
@@ -611,8 +615,10 @@ export class WwtCpu {
             } : undefined;
             const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
             const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
-            // LoadLibrary may only probe exports before immediately unloading the DLL.
-            const build = defaultFast && runtime ? "background" : !learnOnly;
+            // A busy background compiler can decline a DLL on every launch. Link
+            // before LoadLibrary returns unless explicitly testing deferred compilation.
+            const build = defaultFast && runtime && options.__wwtBackgroundDllAot === true
+                ? "background" : !learnOnly;
             await this.machine.loadPeAot(prefix?.file ?? packed, name, canInstall, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
