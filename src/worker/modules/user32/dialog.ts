@@ -1515,14 +1515,19 @@ function createModelessDialog(
     const showDialogAfterInit = (): void => {
         if (shown) return;
         shown = true;
-        if (!templateVisible) return;
-        showDialogWindow(hwnd);
+        if (windows.get(hwnd) !== windowInfo || windowInfo.pendingDestroy) return;
+        if (templateVisible) showDialogWindow(hwnd);
+        if (!windowInfo.visible) return;
+        // The guest can show an initially hidden dialog itself during WM_INITDIALOG.
+        // A no-activate show leaves both the active slot and the pending flag untouched.
+        if (!templateVisible && windowInfo.dialogInitInProgress !== 'activate'
+            && system.windowManager.getActiveHwnd() !== hwnd) return;
         // Nothing active yet: the first visible top-level window of a process owns
         // activation, and for a dialog that moment is the show, not the create.
         if (!hWndParent && system.windowManager.getActiveHwnd() === 0) {
             system.windowManager.setActiveWindow(hwnd);
         }
-        needsActivation = !hWndParent && system.windowManager.getActiveHwnd() === hwnd;
+        needsActivation = !hWndParent && system.windowManager.getActiveHwnd() === hwnd && needsActivationDelivery(hwnd);
         if (needsActivation) {
             markPendingActivation(hwnd);
             activationSteps = buildPendingActivationSteps(hwnd, lpDialogFunc, prevActiveBeforeCreate);
@@ -1574,7 +1579,7 @@ function createModelessDialog(
 
             if (phase <= totalCbtHooks) {
                 phase = totalCbtHooks + 1;
-                windowInfo.dialogInitInProgress = true;
+                windowInfo.dialogInitInProgress = hWndParent ? true : 'modeless';
                 try {
                     callbackManager.invokeCallback(
                         lpDialogFunc,
@@ -1654,7 +1659,7 @@ function createModelessDialog(
         }
 
         phase = totalCbtHooks;
-        windowInfo.dialogInitInProgress = true;
+        windowInfo.dialogInitInProgress = hWndParent ? true : 'modeless';
         const first = callbackManager.invokeCallback(
             lpDialogFunc,
             [hwnd, WM_INITDIALOG, initFocusHwnd, dwInitParam],
