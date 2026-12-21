@@ -557,7 +557,7 @@ export class PELoader {
 
     private registerExecutableSections(
         baseAddress: number, imageSize: number, sections: readonly import('./module-registry').PESection[],
-        originalFile: Uint8Array, name: string,
+        originalFile: Uint8Array, name: string, runtime = false,
     ): Promise<void> | undefined {
         const v86 = System.getInstance().process?.v86;
         const cpu = v86?.cpu ?? v86?.v86?.cpu;
@@ -570,7 +570,7 @@ export class PELoader {
                 cpu.registerCodeRange(start, start + size, Boolean(section.characteristics & 0x80000000));
             }
         }
-        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile);
+        return cpu.registerPeImage?.(name, baseAddress, imageSize, originalFile, runtime);
     }
 
     async loadExecutable(peData: Uint8Array): Promise<LoadedModule> {
@@ -1042,7 +1042,7 @@ export class PELoader {
                 `[PE] Loaded real DLL "${dllName}" at 0x${baseAddress.toString(16)}, ` +
                 `exports: ${exports.size} by name, ${ordinals.size} by ordinal, entryPointRVA=0x${entryPointRVA.toString(16)}`);
 
-            const aot = this.registerExecutableSections(baseAddress, sizeOfImage, sections, peData, `${normalizeDllBaseName(dllPath)}.dll`);
+            const aot = this.registerExecutableSections(baseAddress, sizeOfImage, sections, peData, `${normalizeDllBaseName(dllPath)}.dll`, runTime);
             if (aot) await aot;
 
             // Queue DllMain for bootloader trampoline (runs as x86 code before EXE entry).

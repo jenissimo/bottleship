@@ -536,3 +536,39 @@ test("volume changes during a pass transition preserve EOS and explicit resets t
         assert.deepEqual(reports.at(-1), [2, 2]);
     } finally { next.dispose(); }
 });
+
+test("a loop reset while audio is initializing reaches the first position report", async () => {
+    const { engine, element, dispose } = streamingEngine();
+    const ready = deferred();
+    const reports: unknown[] = [];
+    let ended = 0;
+    try {
+        Object.assign(engine, { ensureReady: () => ready.promise });
+        engine.onPosition = (_, __, passes, generation) => reports.push([passes, generation]);
+        engine.onEnded = () => { ended++; };
+        const start = engine.playEncoded({ id: 42, data: new Uint8Array(8), volume: 1, stream: true, loopCount: 2, generation: 1 });
+        engine.update({ id: 42, loopCount: 3, generation: 2 });
+        engine.update({ id: 42, volume: 0.5 });
+        ready.resolve();
+        await start;
+        element.dispatchEvent(new Event("ended"));
+        assert.deepEqual(reports.at(-1), [2, 2]);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 0);
+        element.dispatchEvent(new Event("ended"));
+        assert.equal(ended, 1);
+    } finally { dispose(); }
+});
+
+test("stopping an encoded stream before readiness cancels its pending start", async () => {
+    const { engine, start, statuses, dispose } = streamingEngine();
+    const ready = deferred();
+    try {
+        Object.assign(engine, { ensureReady: () => ready.promise });
+        const pending = start();
+        engine.stop(42);
+        ready.resolve();
+        await pending;
+        assert.deepEqual(statuses, []);
+    } finally { dispose(); }
+});

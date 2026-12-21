@@ -86,7 +86,7 @@ describe("MSS32 Miles ABI fixes", () => {
         const saved = system.fileSystem;
         system.fileSystem = {
             openSync: () => null,
-            fileExists: (path: string) => path.toLowerCase().endsWith("track.mp3"),
+            fileExists: () => false,
         };
         try {
             const open = createStreamExports(ctx)["_AIL_open_stream@12"]!;
@@ -95,12 +95,71 @@ describe("MSS32 Miles ABI fixes", () => {
             expect(open({} as never, memory, [0x10, name("C:\\mp3\\.."), 0])).toBe(0);
             expect(open({} as never, memory, [0x10, name("C:\\mp3\\gone.mp3"), 0])).toBe(0);
             expect(ctx.streams.size).toBe(0);
-            // A file that exists but is not resident yet still opens; its data arrives later.
-            expect(open({} as never, memory, [0x10, name("C:\\mp3\\track.mp3"), 0])).not.toBe(0);
         } finally {
             system.fileSystem = saved;
         }
     });
+
+    for (const [headerReady, override] of [[true, false], [false, false], [true, true]] as const) {
+        test(`Miles MP3 rate round trip (resident header: ${headerReady}, override: ${override})`, async () => {
+            const memory = new Uint8Array(0x10000);
+            Mem.bind(() => memory);
+            let next = 0x400;
+            const ctx = {
+                process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
+                streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+                streamUserData: new Map(), nextStreamId: 1,
+            } as unknown as MSSContext;
+            const system = System.getInstance() as unknown as { fileSystem: unknown };
+            const saved = system.fileSystem;
+            const data = new Uint8Array(417 * 180);
+            for (let i = 0; i < data.length; i += 417) data.set([0xff, 0xfb, 0x90, 0x00], i); // MPEG-1 Layer III, 44.1 kHz
+            const pending = Promise.withResolvers<Uint8Array>();
+            system.fileSystem = {
+                openSync: () => headerReady ? { path: "music.mp3" } : null,
+                fileExists: () => true,
+                open: async () => ({ path: "music.mp3" }),
+                getFileSize: () => data.length,
+                setPosition: () => {},
+                readSync: (_file: unknown, size: number) => headerReady && size < data.length ? data.slice(0, size) : null,
+                read: (_file: unknown, size: number) => size < data.length ? Promise.resolve(data.slice(0, size)) : pending.promise,
+            };
+            try {
+                const api = createStreamExports(ctx);
+                const call = (name: string, ...args: number[]) => api[name]!({} as never, memory, args);
+                memory.set(new TextEncoder().encode("music.mp3\0"), 0x100);
+                const opening = call("_AIL_open_stream@12", 0x10, 0x100, 0);
+                if (headerReady) expect(typeof opening).toBe("number");
+                else pending.resolve(data);
+                const handle = await opening as number;
+                expect(handle).toBeGreaterThan(0);
+                const rate = () => call("_AIL_stream_playback_rate@4", handle) as number;
+                const setRate = (hz: number) => call("_AIL_set_stream_playback_rate@8", handle, hz);
+                const field = () => new DataView(memory.buffer).getUint32(handle + 0x34, true);
+                const stream = ctx.streams.get(handle)!;
+                expect(rate()).toBe(44100);
+                expect(field()).toBe(44100);
+                const requested = override ? 32000 : rate();
+                setRate(requested);
+                pending.resolve(data);
+                await pending.promise;
+                expect(stream.fileFormat).toBe("mp3");
+                expect(stream.pcmBytes).toBeGreaterThan(0);
+                expect(rate()).toBe(requested);
+                expect(field()).toBe(requested);
+                expect(stream.playbackRate).toBe(requested / 44100);
+                setRate(rate());
+                expect(stream.playbackRate).toBe(requested / 44100);
+                setRate(22050);
+                expect(rate()).toBe(22050);
+                expect(field()).toBe(22050);
+                expect(stream.playbackRate).toBe(0.5);
+            } finally {
+                pending.resolve(data);
+                system.fileSystem = saved;
+            }
+        });
+    }
 
     test("Miles WAV handle names stream from the current offset and stop at the embedded RIFF bound", async () => {
         const memory = new Uint8Array(0x10000);

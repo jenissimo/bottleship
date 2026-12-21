@@ -370,7 +370,7 @@ export function registerDeviceFinalizer(devicePtr: number, device: D3D9Device, d
 export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean, dispatcher: unknown): Promise<D3D9Device> {
     const device = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
     device.isExtended = isExtended;
-    if (d3d9SplitWanted() && dispatcher) {
+    if (backend.kind !== "webgl2" && d3d9SplitWanted() && dispatcher) {
         const source = dispatcher as Parameters<typeof attachD3D9Split>[2] & RenderHandlerSource;
         const remote = d3d9SplitWorkerWanted() ? await acquireD3D9RenderClient(source) : null;
         if (remote) {
@@ -633,7 +633,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
             // Get or create WebGPU backend
             let backend = system.services.render.getBackend() as WebGPUBackend | null;
-            if (!backend || backend.kind !== 'webgpu') {
+            if (!WebGPUBackend.supports(backend)) {
                 backend = new WebGPUBackend();
                 await backend.initialize(process.canvas);
                 system.services.render.setBackend(backend);

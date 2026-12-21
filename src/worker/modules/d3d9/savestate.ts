@@ -601,7 +601,7 @@ async function backendForRestore(): Promise<WebGPUBackend> {
     const system = System.getInstance();
     const render = system.services.render;
     let backend = render.getBackend() as WebGPUBackend | null;
-    if (!backend || backend.kind !== "webgpu") {
+    if (!WebGPUBackend.supports(backend)) {
         const process = system.process;
         if (!process || !process.canvas) throw new Error("d3d9: restoring a device needs a canvas to create the GPU backend on");
         backend = new WebGPUBackend();
@@ -829,7 +829,7 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 3, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 4, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
         migrations: {

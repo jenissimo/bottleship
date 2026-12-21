@@ -572,20 +572,23 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 5, schemaHash: "5fb8dd98f86a4856" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 6, schemaHash: "fc2743f2e59f6492" });
             const current = savestateParticipants.schemas();
             const withMss32 = (saved: { version: number; schemaHash: string }) => ({
                 buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: saved },
             }) as never;
             const only = { buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: current.mss32! } } as never;
             const canMigrate = (id: string, schema: { version: number; schemaHash: string }) => !!savestateParticipants.migrationFor(id, schema);
-            expect(canMigrate("mss32", { version: 4, schemaHash: "e800b1f2fcaa2fb0" })).toBe(true);
+            expect(canMigrate("mss32", { version: 5, schemaHash: "bbf220ec95a19b44" })).toBe(true);
             expect(canMigrate("mss32", { version: 4, schemaHash: "unknown" })).toBe(false);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only, canMigrate)).toEqual([]);
+            expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb0" }), only, canMigrate)).toEqual([]);
+            expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb1" }), only, canMigrate))
+                .toEqual(["participant mss32 is v6, snapshot has v4"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "e14dc5add5c06465" }), only, canMigrate))
-                .toEqual(["participant mss32 is v5, snapshot has v3"]);
+                .toEqual(["participant mss32 is v6, snapshot has v3"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only))
-                .toEqual(["participant mss32 is v5, snapshot has v3"]);
+                .toEqual(["participant mss32 is v6, snapshot has v3"]);
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {

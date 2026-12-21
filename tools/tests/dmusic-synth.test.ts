@@ -1,14 +1,14 @@
 /**
- * The DLS synthesizer, measured on what it renders from a collection built here: one
- * cycle-exact sine wave, so pitch, level, envelopes and stereo placement can be read back
- * from the output instead of assumed.
+ * A cycle-exact sine measures pitch, level, envelopes and stereo placement. Embedded
+ * compressed samples are checked against the equivalent PCM through the same mixer.
  */
 import { describe, expect, test } from "bun:test";
 import {
     CONN_DST_EG1_ATTACKTIME, CONN_DST_EG1_RELEASETIME, CONN_DST_EG1_SUSTAINLEVEL, CONN_DST_PAN,
-    F_INSTRUMENT_DRUMS, type DlsCollection, type DlsConnection, type DlsRegion,
+    F_INSTRUMENT_DRUMS, parseDls, type DlsCollection, type DlsConnection, type DlsRegion,
 } from "../../packages/formats/src/dmusic/dls";
-import { DlsSynth, findInstrument } from "../../src/worker/core/audio/directmusic/synth";
+import { DlsSynth, findInstrument, setWaveDecoder } from "../../src/worker/core/audio/directmusic/synth";
+import { bytes, chunk, i16, list, riff, u8, u16, u32 } from "./dmusic-fixtures";
 
 const RATE = 22050;
 /** A sine at exactly 441 Hz when played at its recorded rate: 50 frames per cycle. */
@@ -81,6 +81,40 @@ function playing(c: DlsCollection, key = 60, velocity = 127): DlsSynth {
     synth.noteOn(0, key, velocity);
     return synth;
 }
+
+describe("DLS Microsoft ADPCM", () => {
+    const fmt = chunk("fmt ", u16(2, 1), u32(RATE, 33075), u16(9, 4, 8, 6, 1), i16(128, 128));
+    const block = bytes(u8(0), i16(16, -6000, 12000), u8(0x2f, 0x0d));
+    function bank(format: Uint8Array, data: Uint8Array): DlsCollection {
+        return parseDls(riff("DLS ", chunk("colh", u32(1)),
+            list("lins", list("ins ", chunk("insh", u32(1, 1, 25)),
+                list("lrgn", list("rgn ", chunk("rgnh", u16(0, 127, 0, 127, 0, 0)), chunk("wlnk", u32(0, 1, 0)))))),
+            chunk("ptbl", u32(8, 1, 0)),
+            list("wvpl", list("wave", format,
+                chunk("wsmp", u32(20), u16(60, 0), u32(0, 0, 1), u32(16, 0, 0, 6)), chunk("data", data)))))!;
+    }
+
+    test("the first note uses the embedded predictor and matches PCM without invoking Vorbis", () => {
+        // Predictor 0 averages the previous two samples. The four residuals are +32, -16, 0, -48.
+        const pcm = bank(chunk("fmt ", u16(1, 1), u32(RATE, RATE * 2), u16(2, 16)),
+            i16(12000, -6000, 3032, -1500, 766, -415));
+        const expected = render(playing(pcm), 12);
+        expect(peak(expected.left)).toBeGreaterThan(0.01);
+        let vorbisCalls = 0;
+        setWaveDecoder(async () => { vorbisCalls++; });
+        try {
+            const synth = playing(bank(fmt, block));
+            expect({ vorbisCalls, ...synth.stats }).toEqual({ vorbisCalls: 0, notes: 1, noInstrument: 0, noRegion: 0 });
+            expect(render(synth, 12)).toEqual(expected);
+        } finally { setWaveDecoder(null); }
+    });
+
+    test("a truncated block header leaves the instrument silent", () => {
+        const synth = playing(bank(fmt, block.subarray(0, 6)));
+        expect(synth.stats).toEqual({ notes: 0, noInstrument: 0, noRegion: 1 });
+        expect(peak(render(synth, 12).left)).toBe(0);
+    });
+});
 
 describe("DlsSynth", () => {
     test("a patch selects by program, bank and drum flag", () => {

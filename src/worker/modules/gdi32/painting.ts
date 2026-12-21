@@ -19,7 +19,8 @@ import { LOGPEN_OFFSETS, LOGPEN_SIZE, STOCK_NULL_BRUSH, colorToCss, getStockObje
 import { writeBackDibSectionRect, readDibSectionRgbaGeneric } from './bitmap-resolve';
 import { patBlt } from './gdi-blit';
 import { extTextOut } from './ext-text-out';
-import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths } from './text-extent-cache';
+import { fontCellHeight, measureTextMetricsCached, measureWholeTextCached, prefixWidths, type TextMeasurer } from './text-extent-cache';
+import { correctionTotal, exactTextWidth, installedAdvanceCorrections } from './installed-text';
 import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 // Track GetPixel HDC usage for profiling
@@ -623,6 +624,12 @@ function dibToCanvas(
  *   +48 tmItalic (byte)     +49 tmUnderlined      +50 tmStruckOut
  *   +51 tmPitchAndFamily    +52 tmCharSet
  */
+function correctedTextWidth(ctx: TextMeasurer, text: string, deltas: number[] | null): number | undefined {
+    if (!deltas) return undefined;
+    const width = exactTextWidth(ctx, text);
+    return width === undefined ? undefined : Math.max(0, Math.round(width + correctionTotal(deltas)));
+}
+
 /**
  * Measure text extent using the DC's current font, writing SIZE struct (cx, cy)
  */
@@ -630,7 +637,9 @@ function measureTextExtent(hdc: number, text: string, lpSize: number, mem: Uint8
     const gdi = System.getInstance().gdiContext;
     const ctx = gdi.getMeasureContext(hdc);
     const extent = ctx ? measureWholeTextCached(ctx, text) : null;
-    Mem.writeUint32(lpSize, extent?.width ?? text.length * 8);
+    const deltas = ctx ? installedAdvanceCorrections(ctx, () => gdi.getSelectedFontFace(hdc), gdi.hdcStates?.get(hdc)?.fontSize ?? 0, text) : null;
+    const exact = ctx ? correctedTextWidth(ctx, text, deltas) : undefined;
+    Mem.writeUint32(lpSize, exact ?? extent?.width ?? text.length * 8);
     Mem.writeUint32(lpSize + 4, extent?.height ?? 16);
 }
 
@@ -2199,7 +2208,10 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         let cy = 16;
         if (dcCtx) {
             try {
-                prefixWidths(dcCtx, text, cum);
+                const deltas = installedAdvanceCorrections(dcCtx, () => gdi.getSelectedFontFace(hdc), gdi.hdcStates?.get(hdc)?.fontSize ?? 0, text);
+                prefixWidths(dcCtx, text, cum, deltas);
+                const total = correctedTextWidth(dcCtx, text, deltas);
+                if (total !== undefined) cum[text.length - 1] = total;
                 cy = fontCellHeight(dcCtx) ?? cy;
             } catch (_) { /* fall through to 8px/char fallback below */ }
         }
@@ -2249,10 +2261,11 @@ export function createPaintingExports(): Record<string, ThunkImplementation> {
         const characters = wide ? null : decodeAnsiCharRange(first, last,
             fontCodePage(gdi.getSelectedFontCharset(hdc) ?? systemDefaultCharset()));
         if (!wide && !characters) return 0;
+        const face = () => gdi.getSelectedFontFace(hdc), emPx = gdi.hdcStates?.get(hdc)?.fontSize ?? 0;
         for (let i = 0; i < count; i++) {
             const ch = wide ? String.fromCharCode(first + i) : characters![i]!;
             let width = 8;
-            try { width = Math.round(dcCtx.measureText(ch).width); } catch (_) { /* keep fallback */ }
+            try { width = Math.round(dcCtx.measureText(ch).width + correctionTotal(installedAdvanceCorrections(dcCtx, face, emPx, ch))); } catch (_) {  }
             Mem.writeUint32(out + i * 4, width);
         }
         return 1;

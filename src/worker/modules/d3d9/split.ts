@@ -32,7 +32,8 @@ export function d3d9SplitWanted(): boolean {
     return (globalThis as { __d3d9Split?: boolean }).__d3d9Split !== false;
 }
 
-/** API calls that change device state: recorded, then replayed on the twin. */
+/** I/B setters enter the stream at FromArray, after the front has validated the guest range.
+ *  Wrapping the pointer setter as well would suppress that call as nested. */
 const RECORDED = [
     "applyStateBlockData", "beginScene", "beginStateBlock", "captureStateBlockData", "clear",
     "clearTargetRects", "colorFillSurface", "configureD3D9MultisampleType", "createCubeTexture",
@@ -48,15 +49,15 @@ const RECORDED = [
     "resyncPixelShaderShadow", "resyncVertexShaderShadow", "setBackBufferSize", "setClipPlane",
     "setCurrentTexturePalette", "setDebugToggle", "setDepthStencilSurface", "setDepthStencilTexture",
     "setDialogBoxMode", "setDrawScrub", "setFVF", "setIndices", "setLight", "setMaterial",
-    "setNPatchMode", "setPaletteEntries", "setPixelShader", "setPixelShaderConstantB",
+    "setNPatchMode", "setPaletteEntries", "setPixelShader",
     "setPixelShaderConstantBFromArray", "setPixelShaderConstantF", "setPixelShaderConstantFFromArray",
-    "setPixelShaderConstantI", "setPixelShaderConstantIFromArray", "setPresentationInterval",
+    "setPixelShaderConstantIFromArray", "setPresentationInterval",
     "setRenderState", "setRenderTarget", "setSamplerState", "setScissorRect", "setShaderOutputOverride",
     "setSoftwareVertexProcessing", "setStreamSource", "setStreamSourceFreq", "setSwapEffect",
     "setTexture", "setTextureLevelPixels", "setCubeFacePixels", "setTextureStageState", "setTransform",
-    "setVertexDeclaration", "setVertexShader", "setVertexShaderConstantB",
+    "setVertexDeclaration", "setVertexShader",
     "setVertexShaderConstantBFromArray", "setVertexShaderConstantF", "setVertexShaderConstantFFromArray",
-    "setVertexShaderConstantI", "setVertexShaderConstantIFromArray", "setViewport", "setViewportValues",
+    "setVertexShaderConstantIFromArray", "setViewport", "setViewportValues",
     "restoreViewportSnapshot",
     "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
     "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
@@ -94,8 +95,6 @@ type Transform = SplitTransform<D3D9Device>;
 
 const f32 = (mem: Uint8Array, ptr: number, count: number): Float32Array =>
     new Float32Array(mem.slice(ptr, ptr + count * 4).buffer);
-const i32 = (mem: Uint8Array, ptr: number, count: number): Int32Array =>
-    new Int32Array(mem.slice(ptr, ptr + count * 4).buffer);
 
 const TRANSFORMS: Record<string, Transform> = {
     unlockVertexBuffer: (front, [vbPtr]) =>
@@ -122,17 +121,9 @@ const TRANSFORMS: Record<string, Transform> = {
         return spans ? ["drawIndexedPrimitiveUP", [type, minV, numV, count, 0, is32, 0, stride, spans]] : null;
     },
     setVertexShaderConstantF: (_f, [start, ptr, n, mem]) =>
-        ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
+        ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4)]],
     setPixelShaderConstantF: (_f, [start, ptr, n, mem]) =>
-        ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
-    setVertexShaderConstantI: (_f, [start, ptr, n, mem]) =>
-        ["setVertexShaderConstantIFromArray", [start, i32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
-    setPixelShaderConstantI: (_f, [start, ptr, n, mem]) =>
-        ["setPixelShaderConstantIFromArray", [start, i32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
-    setVertexShaderConstantB: (_f, [start, ptr, n, mem]) =>
-        ["setVertexShaderConstantBFromArray", [start, i32(mem as Uint8Array, ptr as number, n as number), null]],
-    setPixelShaderConstantB: (_f, [start, ptr, n, mem]) =>
-        ["setPixelShaderConstantBFromArray", [start, i32(mem as Uint8Array, ptr as number, n as number), null]],
+        ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4)]],
     createVertexShader: (front, [ptr, mem]) =>
         ["createVertexShaderFromTokens", [front.captureShaderTokens(ptr as number, mem as Uint8Array)]],
     createPixelShader: (front, [ptr, mem]) =>

@@ -29,9 +29,10 @@ function noGpu(): never {
 
 function stubExecutor() {
     return {
+        renderStats: { encodedDrawCalls: 0, mergedExtraDraws: 0 }, pendingBatchDraws: 0,
         setFfpFilterVocabulary() {}, setBytesSource() {}, flush() {}, clear() {}, setGuestRequestedMsaa() {},
         updateClipPlanes() {}, canUseDirectVertexInput: () => false, scrubDraw: () => false,
-        drawPrimitive() { calls.push("gpu:draw"); }, drawIndexedPrimitive() { calls.push("gpu:draw"); },
+        drawPrimitive() { this.renderStats.encodedDrawCalls++; calls.push("gpu:draw"); }, drawIndexedPrimitive() { calls.push("gpu:draw"); },
         syncSurfaceFromMemory() {}, finalizePendingDraws: () => null, flushVertexParams() {},
         ringBufferManager: { flushUniforms() {}, flushStorageBuffer() {}, nextFrame() {} },
         sampleFrameStats() {}, postSubmitCleanup() {}, discardPendingDraws() {}, invalidateSurfaceCache() {},
@@ -147,6 +148,7 @@ describe("D3D8 role gates", () => {
         twin.setStreamSource(0, 0x900, 16);
         expect(twin.drawPrimitive(4, 0, 1)).toBe(D3D_OK);
         expect(twin.present()).toBe(0);
+        expect(twin.lastPresentedDraws).toEqual({ requested: 1, encoded: 1, merged: 0, pending: 0 });
         expect(twin.reset(RESET)).toBe(D3D_OK);
         expect(calls).toContain("gpu:draw");
         expect(calls).toContain("gpu:canvas");

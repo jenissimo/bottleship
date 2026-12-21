@@ -23,6 +23,17 @@ export const d3d8RenderTwinKind: RenderTwinKind = {
         host.captureRingHandlers(fastPath.registerFastPathD3D8Functions as (dispatcher: never) => void);
         return {
             logCategory: LogCategory.SYSTEM,
+            // The front has no render pass. Read the live twins only when the stats message
+            // reaches this point in the replay stream. These cumulative counters survive stats resets.
+            perfSnapshot: () => ({
+                d3d8: Array.from(shared.devices, ([device, twin]) => ({
+                    device,
+                    presents: twin.getFrameSnapshot().presents,
+                    draws: { ...twin.drawOutcomes },
+                    lastPresentedDraws: { ...twin.lastPresentedDraws },
+                    ffp: { ...twin.renderer.renderStats, pendingBatchDraws: twin.renderer.pendingBatchDraws },
+                })),
+            }),
             create: (slot, options) => {
                 const backend = host.backend();
                 const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), options.width as number, options.height as number, backend, "render");

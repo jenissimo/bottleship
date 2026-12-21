@@ -167,6 +167,7 @@ export class AudioEngine {
   private pendingDecodes: Map<number, number> = new Map();
   private inflightDecodes: Map<string, Promise<DecodedAudio>> = new Map();
   private decodeCache = new LruCache<string, DecodedAudio>(8);
+  private pendingStreams = new Map<number, AudioPlayEncodedPayload>();
   private encodedSources: Map<number, EncodedSource> = new Map();
   private pausedEncodedSources: Set<number> = new Set();
   private nextDecodeToken = 1;
@@ -387,7 +388,15 @@ export class AudioEngine {
   }
 
   async playEncoded(payload: AudioPlayEncodedPayload): Promise<void> {
-    await this.ensureReady();
+    const pending = this.shouldStreamEncoded(payload) ? { ...payload } : undefined;
+    if (pending) this.pendingStreams.set(payload.id, pending);
+    else this.pendingStreams.delete(payload.id);
+    try {
+      await this.ensureReady();
+      if (pending && this.pendingStreams.get(payload.id) !== pending) return;
+    } finally {
+      if (pending && this.pendingStreams.get(payload.id) === pending) this.pendingStreams.delete(payload.id);
+    }
     if (!this.context) {
       const error = "AudioContext not initialized";
       console.error(`BottleShip: ${error}`, { id: payload.id });
@@ -397,7 +406,7 @@ export class AudioEngine {
       return;
     }
     
-    if (this.shouldStreamEncoded(payload)) {
+    if (pending) {
       console.log("BottleShip: Audio stream requested (MP3)", {
         id: payload.id,
         bytes: payload.data.byteLength,
@@ -405,7 +414,7 @@ export class AudioEngine {
         contextState: this.context.state
       });
       try {
-        await this.playEncodedStreaming(payload);
+        await this.playEncodedStreaming(pending);
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         console.error("BottleShip: Audio stream failed", { id: payload.id, error });
@@ -509,6 +518,20 @@ export class AudioEngine {
   }
 
   update(payload: AudioUpdatePayload): void {
+    const pending = this.pendingStreams.get(payload.id);
+    if (pending) {
+      if (typeof payload.loopCount === "number") {
+        pending.loopCount = payload.loopCount;
+        pending.generation = payload.generation;
+      }
+      if (typeof payload.volume === "number") pending.volume = payload.volume;
+      if (typeof payload.pan === "number") pending.pan = payload.pan;
+      if (typeof payload.playbackRate === "number" || payload.playbackRateHz) {
+        pending.playbackRate = payload.playbackRate;
+        pending.playbackRateHz = payload.playbackRateHz;
+      }
+      return;
+    }
     if (!this.node) return;
     const encoded = this.encodedSources.get(payload.id);
     if (encoded) {
@@ -574,6 +597,7 @@ export class AudioEngine {
   }
 
   stop(id: number): void {
+    this.pendingStreams.delete(id);
     this.pendingDecodes.delete(id);
     this.sampleMeta.delete(id);
     this.pausedEncodedSources.delete(id);
@@ -587,6 +611,7 @@ export class AudioEngine {
    *  loop a stale ring/encoded buffer forever. The worklet stays alive (renders
    *  silence) so the next loaded game can register fresh sources. */
   stopAll(): void {
+    this.pendingStreams.clear();
     this.pendingDecodes.clear();
     this.sampleMeta.clear();
     for (const id of Array.from(this.encodedSources.keys())) this.cleanupEncodedSource(id);

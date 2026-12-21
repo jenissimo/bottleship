@@ -715,6 +715,14 @@ export function writeStreamPlaybackRate(ctx: MSSContext, stream: MSSStream, rate
     }
 }
 
+/** Miles callers can read the rate immediately, then set an absolute Hz override before decoding finishes. */
+export function syncStreamRate(ctx: MSSContext, stream: MSSStream, sourceRate: number): void {
+    stream.sampleRate = sourceRate;
+    const hz = stream.playbackRateHz ?? sourceRate;
+    stream.playbackRate = hz / Math.max(1, sourceRate);
+    writeStreamPlaybackRate(ctx, stream, hz);
+}
+
 export function refreshStreamLenDone(ctx: MSSContext, stream: MSSStream): void {
     const mem = getMemory(ctx);
     const view = makeView(mem);

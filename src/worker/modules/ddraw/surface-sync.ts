@@ -1210,7 +1210,7 @@ export class SurfaceSyncManager {
             let attemptedGpuRoundTrip = false;
             const surfacePixelFormat = detectPixelFormat(state.format);
             const gpuConvertSupported =
-                textureConverter &&
+                device.limits?.maxStorageBufferBindingSize !== 0 && textureConverter &&
                 state.gpuTexture &&
                 (surfacePixelFormat === PixelFormat.RGB565 ||
                  surfacePixelFormat === PixelFormat.RGB555 ||

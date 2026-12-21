@@ -4,14 +4,15 @@ import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-con
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
-import { packMappedPe } from "./pe-aot";
+import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
+import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
 import { installWwtHypercall, type WwtHypercall } from "./hypercall";
+import { readCallSamples, type CallSampleCursor } from "./call-samples";
 import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
@@ -167,7 +168,7 @@ export class WwtCpu {
     private managedPageDirectory = 0;
     private profileRecorder?: PeProfileRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
-    private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
+    private readonly peImages: Array<{ name: string; base: number; end: number; digest?: string }> = [];
     private readonly untranslatable = new Set<number>();
     private readonly pageLimit: number;
     private cpu: number;
@@ -485,8 +486,18 @@ export class WwtCpu {
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
     }
 
+    getCallSamples(after?: CallSampleCursor) {
+        return readCallSamples(this.machine.abi.cpu, this.words, this.cpu, this.peAotGeneration, after);
+    }
+
     getTranslationStats() {
-        return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
+        const { EVENT_COUNTERS, EVENT_COUNT, SIZE } = this.machine.abi.cpu;
+        const eventCounters = EVENT_COUNTERS >= 0 && EVENT_COUNT > 0 && EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE
+            ? Array.from({ length: EVENT_COUNT }, (_, i) => this.cpuWord(this.cpu, EVENT_COUNTERS + 4 * i) >>> 0)
+            : undefined;
+        return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
+            peImages: this.peImages.filter(image => image.digest).map(image => ({ ...image })),
+            linkedPeAot: this.machine.linkedPeAot?.(),
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
@@ -551,9 +562,14 @@ export class WwtCpu {
     cycle(): void { this.main_loop(); }
     do_many_cycles(): void { this.main_loop(); }
 
-    async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
-        this.peImages.push({ name, base, end: base + size });
-        const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
+    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, runtime = false): Promise<void> {
+        const image = { name, base, end: base + size, digest: undefined as string | undefined };
+        this.peImages.push(image);
+        const options = globalThis as {
+            __wwtPeAot?: boolean | "learn" | "auto" | string[];
+            __wwtPeAotLinkage?: "page-local" | "full";
+            __wwtBackgroundDllAot?: boolean;
+        };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
@@ -568,6 +584,7 @@ export class WwtCpu {
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
             const digest = await sha256Hex(file);
+            image.digest = digest;
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size);
             // Keep the canonical RVA order and leave obsolete, non-executable entries
@@ -591,12 +608,22 @@ export class WwtCpu {
             }
             const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
-            const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
-            await this.machine.loadPeAot(packed, name, executable, () => {
+            const prefix = fast ? readOnlyCodePrefix(packed, base, ranges) : undefined;
+            const imageBounds = linkage === "full" ? {
+                base, end: prefix?.end ?? base + size, executableRanges: prefix?.ranges ?? ranges,
+                writableTail: !!prefix,
+            } : undefined;
+            const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
+            const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
+            // A busy background compiler can decline a DLL on every launch. Link
+            // before LoadLibrary returns unless explicitly testing deferred compilation.
+            const build = defaultFast && runtime && options.__wwtBackgroundDllAot === true
+                ? "background" : !learnOnly;
+            await this.machine.loadPeAot(prefix?.file ?? packed, name, canInstall, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal);
+            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, build, skipSignal, inlineProfile);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });
@@ -626,10 +653,14 @@ export class WwtCpu {
         return this.machine.wallClock ? this.mem8.length : Math.min((address & ~(PAGE - 1)) + PAGE + 14, this.mem8.length);
     }
 
+    registerTransientCode(start: number, end: number): void {
+        this.machine.registerTransientCode?.(start, end);
+    }
+
     invalidateCode(start: number, end: number): void {
         if (this.machine.invalidateTranslationPages) {
             const invalidated = this.machine.invalidateTranslationPages(start >>> 12,
-                Math.min(this.pageLimit, Math.ceil(end / PAGE)));
+                Math.min(this.pageLimit, Math.ceil(end / PAGE)), start, end);
             if (invalidated && this.running) this.requestYield();
             return;
         }
