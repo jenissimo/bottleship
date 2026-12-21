@@ -24,7 +24,7 @@
  *
  * Scope: formats we decode ourselves (PCM and IMA ADPCM WAV). An MP3/OGG stream
  * is played by a host media element that takes the whole encoded image, so those
- * keep the whole-file path — see the sniff in both open functions.
+ * need a whole image only once playback begins.
  */
 
 import { Logger, LogCategory } from "../../core/logger";
@@ -33,11 +33,12 @@ import { System } from "../../core/system";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import { MSSContext } from "./context";
 import { MSSStream, MSSStreamSource } from "./types";
+import { tryDeferMp3 } from "./deferred-mp3";
 import { getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshStreamLenDone, syncStreamRate } from "./helpers";
 import { ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import {
     AIL_FILE_SEEK_BEGIN, AIL_FILE_SEEK_END,
-    GuestCall, GuestCallChain, hasAppFileCallbacks, runGuestCallChain,
+    GuestCall, GuestCallChain, runGuestCallChain,
 } from "./app-file-io";
 import {
     convertToFloat, countWavSampleFrames, decodeStreamFile, scanWavChunks, WavChunkInfo,
@@ -113,17 +114,15 @@ function framesPerSourceBlock(info: WavChunkInfo): number {
 
 // ==================== Open ====================
 
-/** An incremental WAV owns the open handle and scratch. Encoded audio can use
- *  a complete probe image after close. Only null requests a fresh whole-file read. */
+/** WAV owns the open handle and scratch. A deferred MP3 keeps only the handle.
+ *  A complete encoded probe can be used after close. Only null requests a fresh read. */
 export function* openStreamSource(
     ctx: MSSContext,
     stream: MSSStream,
     namePtr: number,
     what: string,
-): Generator<GuestCall, "incremental" | "failed" | Uint8Array | null, number> {
-    if (!hasAppFileCallbacks(ctx)) return null;
-    const cb = ctx.fileCallbacks!;
-
+    cb: NonNullable<MSSContext["fileCallbacks"]>,
+): Generator<GuestCall, "incremental" | "deferred" | "failed" | Uint8Array | null, number> {
     const scratch = ctx.process.memory.alloc(4 + SCRATCH_BYTES);
     if (!scratch) {
         Logger.error(LogCategory.SYSTEM, `MSS32: stream engine: no guest memory for "${what}"`);
@@ -171,6 +170,9 @@ export function* openStreamSource(
                     }
                 } else if (got === fileSize && (isMp3(head) || isOgg(head))) {
                     result = head;
+                } else if (!info && got === probeLen && got < fileSize && isMp3(head)
+                    && (yield* tryDeferMp3(ctx, stream, cb, fileHandle, fileSize, head, buffer))) {
+                    return "deferred";
                 }
             }
         }

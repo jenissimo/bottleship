@@ -173,6 +173,18 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     Logger.warn(LogCategory.SYSTEM, "MSS32: Unsupported audio format");
 }
 
+/** Publish the same guest-visible length and rate for a probe and a complete image. */
+export function describeMp3Stream(ctx: MSSContext, stream: MSSStream, info: ReturnType<typeof inspectEncodedAudio>): void {
+    stream.fileFormat = "mp3";
+    stream.decodedData = null;
+    syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
+    stream.channels = info.channels ?? 2;
+    stream.bitsPerSample = 16;
+    stream.blockAlign = stream.channels * 2;
+    stream.encodedDurationMs = info.durationMs;
+    applyEncodedPcmLength(ctx, stream);
+}
+
 /**
  * Decode audio for a stream, using cache.
  * Returns true if file was decoded/cached successfully.
@@ -187,14 +199,8 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
 
     if (isMp3(stream.fileData)) {
         const info = inspectEncodedAudio(stream.fileData, "mp3");
-        stream.fileFormat = "mp3";
-        stream.decodedData = null;
-        syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
-        stream.channels = info.channels ?? 2;
-        stream.bitsPerSample = 16;
-        stream.blockAlign = stream.channels * 2;
-        stream.encodedDurationMs = embeddedMpeg?.durationMs ?? info.durationMs;
-        applyEncodedPcmLength(ctx, stream);
+        info.durationMs = embeddedMpeg?.durationMs ?? info.durationMs;
+        describeMp3Stream(ctx, stream, info);
         Logger.log(LogCategory.SYSTEM, `MSS32: Stream loaded as MP3: "${stream.filename}"`);
         if (stream.pendingStart) {
             playStream(ctx, stream);
