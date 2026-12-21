@@ -362,7 +362,7 @@ test("Miles reopens through the original callbacks if the guest uninstalls them 
     for (const failure of [{ failSeekAt: 375108 }, { shortReadAt: 375108 }]) {
         const { ctx, close } = prepare(data, { ...failure, clearCallbacksOnFailure: true });
         expect(ctx.fileCallbacks).toBeNull();
-        expect(() => captureMssSavestate(ctx)).toThrow("was read whole through the title's own file callbacks");
+        expect(captureMssSavestate(ctx).streams[0].mp3?.data).toEqual(data);
         const result = close();
         expect(result.bytes).toEqual(data);
         expect(result.transcript).toEqual([...largeProbe.slice(0, -1),
