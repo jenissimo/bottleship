@@ -1056,7 +1056,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         let layout = this.directFvfLayouts.get(key);
         if (layout === undefined) {
             if (this.directFvfLayouts.size >= 128) this.directFvfLayouts.clear();
-            layout = makeDirectVertexLayout(fvf, [sourceStride]);
+            layout = makeDirectVertexLayout(fvf, [sourceStride], undefined, this.renderer.maxDirectVertexStride);
             this.directFvfLayouts.set(key, layout);
         }
         const bytes = vertexCount * sourceStride;
@@ -1090,7 +1090,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         let layout = variants.get(strideKey);
         if (layout === undefined) {
             if (variants.size >= 16) variants.clear();
-            layout = makeDirectVertexLayout(this.syntheticDeclFvf, strides, this.declInterleave);
+            layout = makeDirectVertexLayout(this.syntheticDeclFvf, strides, this.declInterleave, this.renderer.maxDirectVertexStride);
             variants.set(strideKey, layout);
         }
         return layout && directVertexBytes(layout, vertexCount) <= (8 << 20)
