@@ -8,6 +8,9 @@ import { wbufEntryStride } from "../../core/thunking/wbuf-format";
 
 export type QueueHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 
+/** What must settle before the entry at `ptr` may run; null when it may run now. */
+export type EntryGate = (mem32: Uint32Array, ptr: number) => Promise<void> | null;
+
 export interface QueueWalkResult {
     entries: number;
     records: number;
@@ -16,6 +19,8 @@ export interface QueueWalkResult {
     malformedAt: number;
     handlerThrows: number;
     firstThrow: string | null;
+    /** The walk stopped before the entry at `offset`: walk on from there once `settled` resolves. */
+    paused: { offset: number; settled: Promise<void> } | null;
 }
 
 export function walkSplitQueue(
@@ -26,15 +31,24 @@ export function walkSplitQueue(
     argCounts: Int32Array,
     splitRecordId: number,
     onRecord: QueueHandler,
+    gates: ReadonlyArray<EntryGate | null> = [],
+    from = 0,
 ): QueueWalkResult {
-    const out: QueueWalkResult = { entries: 0, records: 0, unknown: 0, malformedAt: -1, handlerThrows: 0, firstThrow: null };
-    let off = 0;
+    const out: QueueWalkResult = {
+        entries: 0, records: 0, unknown: 0, malformedAt: -1, handlerThrows: 0, firstThrow: null, paused: null,
+    };
+    let off = from;
     while (off < end) {
         const id = u32[off >> 2]! >>> 0;
         const argCount = id < argCounts.length ? argCounts[id]! : 0;
         const stride = argCount > 0 ? wbufEntryStride(u32, 0, off, argCount) : -1;
         if (stride <= 0 || off + stride > end) {
             out.malformedAt = off;
+            break;
+        }
+        const settled = gates[id]?.(u32, off + 4);
+        if (settled) {
+            out.paused = { offset: off, settled };
             break;
         }
         out.entries++;

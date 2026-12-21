@@ -48,6 +48,8 @@ export interface SplitDevice {
     /** Render worker: query generations this twin resolved since the last call, each once. */
     collectSplitQueryResults?(): SplitQueryResult[];
     splitQueryHostCounters?(): Record<string, unknown> | null;
+    /** Render worker: what must settle before this twin replays `method`; null when nothing. */
+    splitReplayGate?: ((method: string) => Promise<void> | null) | null;
 }
 
 export type SplitArgs = unknown[];

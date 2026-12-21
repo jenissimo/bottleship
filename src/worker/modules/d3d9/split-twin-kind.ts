@@ -17,6 +17,16 @@ interface D3D9Request extends RenderRequest {
     timeoutMs?: number; maxVerts?: number; maxIndexedVerts?: number; minDraws?: number; minRenderTargets?: number;
 }
 
+/** Calls that encode what was recorded before them, so its pipelines have to be there. A call
+ *  missing here costs time only (PipelineBuilds.finish). */
+// @transient(constant table, identical in every session)
+const ENCODING_CALLS: ReadonlySet<string> = new Set<keyof D3D9Device>([
+    "present", "presentEx", "setRenderTarget", "setDepthStencilSurface", "setDepthStencilTexture", "clear",
+    "clearTargetRects", "colorFillSurface", "stretchRect", "twinQuery", "recordQueryBegin", "recordQueryEnd",
+    "readBackbufferIntoGuestTexture", "readTextureIntoGuestTexture", "textureReadbackForLock",
+    "releaseStandaloneDepthSurface", "resetFromParams", "seedRenderTargetContents", "seedBackbufferImage",
+]);
+
 type Twins = ReadonlyMap<number, D3D9Device>;
 const d3d9 = (msg: RenderRequest): D3D9Request => msg as D3D9Request;
 const twinsOf = (twins: ReadonlyMap<number, unknown>): Twins => twins as Twins;
@@ -34,6 +44,13 @@ export const d3d9RenderTwinKind: RenderTwinKind = {
         // Every registry read in this worker is the twin's side, and no guest-visible effect runs.
         shared.beginD3D9SplitReplay();
         host.captureRingHandlers(fastPath.registerFastPathD3D9Functions);
+        for (const device of ["IDirect3DDevice9", "IDirect3DDevice9Ex"]) {
+            host.gateRingHandler(`d3d9:${device}_SetRenderState`, (m32, ptr) => {
+                const twin = shared.devices.lookup(m32[ptr >> 2]);
+                return twin?.renderStateEndsPass(m32[(ptr + 4) >> 2], m32[(ptr + 8) >> 2])
+                    ? twin.getBackendExecutor().pipelineBuilds.sideBySide() : null;
+            });
+        }
         return {
             logCategory: LogCategory.D3D9,
             create: (slot, options) => {
@@ -41,8 +58,11 @@ export const d3d9RenderTwinKind: RenderTwinKind = {
                 twin.role = "render";
                 twin.isExtended = options.isExtended === true;
                 twin.skipCleanLockReadback = options.skipCleanLockReadback === true;
+                const executor = twin.getBackendExecutor();
+                executor.mayWaitForPipelines = true;
+                twin.splitReplayGate = (method) => ENCODING_CALLS.has(method) ? executor.pipelineBuilds.sideBySide() : null;
                 // Each present leaves as a pre-PostFx ImageBitmap; the emulator worker composites it.
-                twin.getBackendExecutor().setFrameSink((bitmap, meta) => host.postFrame(slot, bitmap, meta));
+                executor.setFrameSink((bitmap, meta) => host.postFrame(slot, bitmap, meta));
                 return twin;
             },
             // With the devices: the executor ledgers (encoded draws, pipeline/bind-group sets) live on them.

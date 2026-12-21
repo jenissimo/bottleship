@@ -227,7 +227,10 @@ far too much log output to grep. So the harness gives you structured views inste
   device, how many it knows and has built, and what the title's requests found: `ready`, `late`
   (known, not built yet) or `fresh` (never seen). The last two were compiled inside a frame, so a
   hitch comparison needs both arms in the same state: `setWorkerFlag('__noPipelineLibrary', true)`
-  before the load turns the library off.
+  before the load turns the library off. D3D9 pipelines the library does not have are built side by
+  side before the pass that needs them is encoded; `d3d9Split()` counts them
+  (`pipelineBuildsSideBySide`, `pipelineBuildWaitMs`, and `pipelineBuildsOnTheSpot` for the rest),
+  and `setWorkerFlag('__noAsyncPipelines', true)` builds each at its draw instead.
 
 ## Memory footprint
 

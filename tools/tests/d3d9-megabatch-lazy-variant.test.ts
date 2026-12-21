@@ -126,7 +126,7 @@ describe("D3D9 MegaBatch variant is built on demand", () => {
         expect(r.gpu.openScopes).toBe(0);
         expect(r.executor.megaBatchVariant(id)).toBeUndefined();
         expect(r.modules).toHaveLength(2);
-        expect(r.executor.getPipelineInfo(id)?.pipeline).toBeDefined();
+        expect(r.executor.getPipeline(id)).not.toBeNull();
     });
 
     test("the kill switch builds nothing, and lifting it still finds the recipe", () => {
