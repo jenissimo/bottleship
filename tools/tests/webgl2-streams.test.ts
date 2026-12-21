@@ -48,3 +48,55 @@ test("reuse only identical streams on the same vertex array and refresh dynamic 
     for (const command of commands) command();
     expect(calls.vertexAttribPointer.length).toBe(10);
 });
+
+test("bind only changed ranges, texture levels and samplers, snapshotting ordered dynamic offsets", () => {
+    const calls: Record<string, unknown[][]> = {};
+    const gl = new Proxy({} as WebGL2RenderingContext, {
+        get: (_, key: string) => (...args: unknown[]) => (calls[key] ??= []).push(args),
+    });
+    const pipeline = {
+        linked: {
+            program: {}, blocks: [{ key: [0, 3], size: 32 }],
+            images: [{ key: [0, 4], sampler: [0, 5], location: {} }],
+        },
+        configureColor() {}, vertex: {},
+    } as unknown as Pipeline;
+    const texture = { width: 10, height: 10, face: () => 0, mipLevelCount: 3, baseLevel: 0, maxLevel: 2 };
+    const desc = { colorAttachments: [{ view: { texture, mipLevel: 0 } }] };
+    const commands: (() => void)[] = [];
+    const pass = recordPass(gl, () => { throw Error(); }, desc as Parameters<typeof recordPass>[2], commands, () => {});
+    const layout = { entries: [3, 1].map(binding => ({ binding, buffer: { hasDynamicOffset: true } })) };
+    const buffer = { ensureBuffer: () => 7 };
+    function group(mipLevel: number, sampler: object) {
+        return { layout, entries: [
+            { binding: 3, resource: { buffer, offset: 256 } },
+            { binding: 4, resource: { texture, mipLevel, levels: 1 } },
+            { binding: 5, resource: sampler },
+        ] } as unknown as Parameters<typeof pass.setBindGroup>[1];
+    }
+    const sampler = {};
+    const offsets = new Uint32Array([0, 256, 512, 0]);
+    const g = group(0, sampler);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, g, offsets, 1, 2);
+    pass.draw(3);
+    pass.draw(3);
+    offsets[2] = 768;
+    pass.setBindGroup(0, g, offsets, 1, 2);
+    pass.draw(3);
+    pass.setBindGroup(0, group(1, {}), [256, 768]);
+    pass.draw(3);
+    pass.setPipeline({ ...pipeline, linked: { ...pipeline.linked!, blocks: [{ index: 0, key: [0, 3], size: 16 }] } });
+    pass.draw(3);
+    pass.end();
+    for (const command of commands) command();
+    expect(calls.bindBufferRange.map(c => c.slice(2))).toEqual([[7, 768, 32], [7, 1024, 32], [7, 1024, 16]]);
+    expect(calls.bindTexture).toHaveLength(1);
+    expect(calls.bindSampler).toHaveLength(2);
+    expect(calls.uniform1i).toHaveLength(2);
+    expect(calls.texParameteri.map(c => c[2])).toEqual([0, 1, 1]);
+    for (const command of commands) command();
+    expect(calls.bindTexture).toHaveLength(2);
+    expect(calls.bindBufferRange).toHaveLength(6);
+    expect(calls.uniform1i).toHaveLength(2);
+});

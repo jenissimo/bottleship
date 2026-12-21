@@ -80,12 +80,10 @@ export function link(gl: WebGL2RenderingContext, compile: Compile, vs: Stage, fs
         for (const [name, key] of info.uniforms) {
             const index = gl.getUniformBlockIndex(program, name);
             if (index === gl.INVALID_INDEX) continue;
-            gl.uniformBlockBinding(program, index, blocks.length);
-            blocks.push({
-                index,
-                key,
-                size: gl.getActiveUniformBlockParameter(program, index, gl.UNIFORM_BLOCK_DATA_SIZE),
-            });
+            const size = gl.getActiveUniformBlockParameter(program, index, gl.UNIFORM_BLOCK_DATA_SIZE);
+            const slot = blocks.findIndex(b => b.key[0] === key[0] && b.key[1] === key[1] && b.size === size);
+            gl.uniformBlockBinding(program, index, slot < 0 ? blocks.length : slot);
+            if (slot < 0) blocks.push({ index, key, size });
         }
         for (const [name, key, sampler] of info.textures) {
             const location = gl.getUniformLocation(program, name);
