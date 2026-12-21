@@ -48,7 +48,6 @@ import { postHostTask } from '../host-task';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
 import { setFsBase } from './fs-base';
-import { framePacer } from '../frame-pacer';
 import { frameVarianceDiagnostics } from '../frame-variance-diagnostics';
 import {
     Thread, ThreadState, THREAD_STATE_NAMES,
@@ -2930,9 +2929,6 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
-
-        // Notify frame pacer: game is self-throttling via Sleep — skip rAF wait on next Flip
-        if (ms >= 5) framePacer.notifySleep(ms);
 
         // Alertable: check pending APCs
         if (alertable && thread.apcQueue.length > 0) {

@@ -17,6 +17,7 @@ import { SystemResourceProvider } from "../../src/worker/core/resources/system-r
 import { createBootloader, PF_HALT_TARGET } from "../../src/worker/core/bootloader";
 import { describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
+import { framePacer, PRESENT_INTERVAL_ONE } from "../../src/worker/core/frame-pacer";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
 import {
@@ -2065,6 +2066,30 @@ const CALLER_CONTEXT = {
 };
 
 describe("scheduler/NT delay semantics", () => {
+    test("guest Sleep cannot release a synchronized present without a refresh", () => {
+        const s = new Scheduler();
+        const sleeper = mkBlockableCurrent(s, 1);
+        inject(s, mkThread(2, ThreadState.READY));
+        const original = globalThis.requestAnimationFrame;
+        let refresh!: FrameRequestCallback;
+        globalThis.requestAnimationFrame = cb => { refresh = cb; return 1; };
+        try {
+            framePacer.start();
+            refresh(performance.now());
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(true);
+            s.sleepWithContext(10, 0x401000, 0x10ffa00, CALLER_CONTEXT);
+            expect(sleeper.state).toBe(ThreadState.WAITING);
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(false);
+            refresh(performance.now());
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(true);
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(false);
+        } finally {
+            framePacer.stop();
+            if (original) globalThis.requestAnimationFrame = original;
+            else Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+        }
+    });
+
     test("sole-runnable Sleep(INFINITE) remains blocked without a timeout timer", () => {
         const s = new Scheduler();
         const t = mkBlockableCurrent(s, 1);
