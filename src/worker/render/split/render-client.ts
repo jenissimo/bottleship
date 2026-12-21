@@ -16,6 +16,7 @@ import type { SplitReplayStats } from "./replay";
 import { Logger, type LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { recordGpuError, type GpuErrorKind } from "../../core/gpu-error-log";
+import { pipelineLibrary } from "../../backends/webgpu/shared/pipeline-library";
 import {
     RemoteGpuLifecycle, SplitQueryResultTable, type RemoteGpuStatus, type SplitQueryResult,
 } from "./remote-state";
@@ -170,6 +171,16 @@ export class SplitRenderClient implements SplitRemote {
             this.settleReady(false);
         };
         this.worker.postMessage({ type: "init", flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
+        this.syncPipelineLibrary();
+    }
+
+    /** The title whose pipelines the worker's device should build ahead: this worker's own. */
+    private sentLibraryTitle: string | null = null;
+
+    private syncPipelineLibrary(): void {
+        if (pipelineLibrary.title === this.sentLibraryTitle) return;
+        this.sentLibraryTitle = pipelineLibrary.title;
+        this.worker.postMessage({ type: "pipelineLibrary", gameId: this.sentLibraryTitle });
     }
 
     /** True once the worker reported a live GPU device; false on an init failure or timeout. */
@@ -197,6 +208,7 @@ export class SplitRenderClient implements SplitRemote {
     createTwin<F extends SplitDevice>(slot: number, profile: SplitProfile<F>, front: F): RemoteTwinScreen {
         const screen = this.screenFactories.get(profile.kind) as ((front: F) => SplitScreenLayer) | undefined;
         if (!screen) throw new Error(`[split] no screen registered for ${profile.kind}`);
+        this.syncPipelineLibrary();
         this.worker.postMessage({ type: "twin", slot, kind: profile.kind, options: profile.twinOptions(front) });
         const layer = screen(front);
         this.screens.set(slot, layer);
@@ -348,6 +360,7 @@ export class SplitRenderClient implements SplitRemote {
     /** Submit an API packet in the same order as twin calls. */
     packet(api: string, slot: number, command: unknown, transfer: Transferable[] = []): Promise<unknown> {
         this.syncPresentTarget();
+        this.syncPipelineLibrary();
         this.syncGammaRamp();
         return this.request("packet", { api, slot, command }, transfer);
     }
