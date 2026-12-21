@@ -476,12 +476,17 @@ into a false assurance. When one of these passes, confirm it CAN fail — feed i
 is meant to catch — before trusting a green run.
 
 Tooling:
-  - analyze-trace.ts  — Chrome profiler trace → self/total time per thread, WASM breakdown
-    (JIT blocks, io_port_write32, hypercall annotation), 2s-bucket timeline. Primary perf tool.
-    Usage: bun tools/analyze-trace.ts <trace.json.gz> [--top N] [--thread worker|main|audio]
-           [--budget-ms 33.34] [--range A-Bs] [--map blocks.json]
-    Interpreting output: io_port_write32 in top → heavy thunks; jit_find_cache_entry → indirect
-    jump pressure; wasm% > 85% → CPU bound in guest code, not JS overhead.
+  - analyze-trace.ts  — Chrome profiler trace → self/total time and ms/frame per function, on
+    WWT or v86 (the engine is detected per thread; `analyze-trace-engine.ts` owns what each
+    frame IS). Primary perf tool.
+    Usage: bun tools/analyze-trace.ts <trace.json.gz> [--top N] [--thread emulator|split-render|worker|main|audio]
+           [--target-fps 60] [--budget-ms 33.34] [--range A-Bs] [--map blocks.json] [--all-threads]
+    Reading order: THREAD BUDGET (which thread is over 1/fps, by its CPU clock) → ROLL-UP (whose
+    code) → HLE BOUNDARY (the trap itself vs the work behind it) → HOT GUEST FUNCTIONS.
+    `(idle)` IS NOT SLACK on a thread that runs guest code: V8 reports it whenever it cannot walk
+    a stack through fresh wasm. The report checks it against per-task CPU time and says how much
+    of it was work; compare two traces by the CPU column, never by the idle row.
+    v86 only: io_port_write32 in top → heavy thunks; jit_find_cache_entry → indirect jump pressure.
     FRAME TAIL: the render-frame stats (p50/p95/p99, frames over budget) come from the SAME
     module as the live harness `frameReport` (src/worker/core/frame-time-distribution.ts) — one
     definition, two callers, so a trace and a live window cannot disagree by rounding. Budget is
@@ -489,10 +494,12 @@ Tooling:
     percentile whose rank has no observation behind it prints `n/a`, not a number. WORST FRAMES
     adds per-frame stack attribution (JS/wasm split + leaf functions) — that, and GC, are what
     the trace can see and the live profiler cannot.
-    GUEST ATTRIBUTION needs the `bottleship.hotblocks` mark to resolve `wasm-function[N]` →
-    `module:rva` (v86 table indices ≠ Chrome's numbering, so the join is SAMPLED, never
-    computed). `bun tools/harness.ts trace <sec>` now emits it inside the recording window; a
-    trace without it prints an explicit "GUEST ATTRIBUTION: UNAVAILABLE" section rather than
+    GUEST ATTRIBUTION: a WWT function carries its guest address in its name, and the
+    `bottleship.modules` mark turns that into `module+rva`. On v86 it needs the
+    `bottleship.hotblocks` mark instead, to resolve `wasm-function[N]` → `module:rva` (v86 table
+    indices ≠ Chrome's numbering, so the join is SAMPLED, never computed).
+    `bun tools/harness.ts trace <sec>` emits both inside the recording window; a v86 trace
+    without its mark prints an explicit "GUEST ATTRIBUTION: UNAVAILABLE" section rather than
     degrading silently to bare indices.
   - make-wgb — HIGH-LEVEL bundle creator. Takes a raw game dir + CLI flags, generates
     manifest.json + registry.json via JSON.stringify (guarantees correct \\ escaping),

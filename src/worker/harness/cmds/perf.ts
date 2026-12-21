@@ -1811,14 +1811,19 @@ export function registerPerfCommands(svc: HarnessService): void {
      * threadMarks() — emit a `bottleship.thread` UserTiming mark on this worker ("emulator") and
      * on the split render worker ("split-render"), INSIDE an active trace: every worker is a
      * "DedicatedWorker thread" in a trace, and the mark is what lets `analyze-trace.ts --thread
-     * split-render` pick one. `bun tools/harness.ts trace` calls this itself.
+     * split-render` pick one. Also emits `bottleship.modules`, the loaded PE images as
+     * [name, base, size]: WWT names a translated function after its guest address, and the map
+     * turns that into module+rva. `bun tools/harness.ts trace` calls this itself.
      */
     svc.register("threadMarks", async () => {
         performance.mark("bottleship.thread", { detail: "emulator" });
+        const modules = (proc()?.moduleRegistry?.getAllModules() ?? [])
+            .map((m: { name: string; baseAddress: number; size: number }) => [m.name, m.baseAddress >>> 0, m.size]);
+        performance.mark("bottleship.modules", { detail: modules });
         const { getSplitRenderClient } = await import("../../render/split/render-client");
         const client = getSplitRenderClient();
         const render = client ? await client.request("markThread") === true : false;
-        return { emulator: true, splitRender: render };
+        return { emulator: true, splitRender: render, modules: modules.length };
     });
 
     /**
