@@ -122,9 +122,9 @@ const TRANSFORMS: Record<string, Transform> = {
         return spans ? ["drawIndexedPrimitiveUP", [type, minV, numV, count, 0, is32, 0, stride, spans]] : null;
     },
     setVertexShaderConstantF: (_f, [start, ptr, n, mem]) =>
-        ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
+        ["setVertexShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4)]],
     setPixelShaderConstantF: (_f, [start, ptr, n, mem]) =>
-        ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
+        ["setPixelShaderConstantFFromArray", [start, f32(mem as Uint8Array, ptr as number, (n as number) * 4)]],
     setVertexShaderConstantI: (_f, [start, ptr, n, mem]) =>
         ["setVertexShaderConstantIFromArray", [start, i32(mem as Uint8Array, ptr as number, (n as number) * 4), null]],
     setPixelShaderConstantI: (_f, [start, ptr, n, mem]) =>

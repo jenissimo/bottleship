@@ -608,7 +608,7 @@ export function restoreDeviceState(device: D3D9Device, s: SavedDeviceState, blob
     if (s.vsFloatExtended !== null) {
         vsFloat.set(new Float32Array(savedBytes(s.vsFloatExtended, blob, (swvpFloats - HW_VS_FLOATS) * 4, "software vertex constants").buffer), HW_VS_FLOATS);
     }
-    check("the vertex shader constants", device.setVertexShaderConstantFFromArray(0, vsFloat, null as unknown as Uint8Array));
+    check("the vertex shader constants", device.setVertexShaderConstantFFromArray(0, vsFloat));
     const swvpInts = (d.swvpVsIntegerConstants as Int32Array).length;
     const vsInt = new Int32Array(s.vsIntExtended === null ? s.vsInt.length : swvpInts);
     vsInt.set(s.vsInt);
@@ -617,7 +617,7 @@ export function restoreDeviceState(device: D3D9Device, s: SavedDeviceState, blob
     }
     check("the vertex shader integer constants", device.setVertexShaderConstantIFromArray(0, vsInt));
     check("the vertex shader boolean constants", device.setVertexShaderConstantBFromArray(0, Int32Array.from(s.vsBool)));
-    check("the pixel shader constants", device.setPixelShaderConstantFFromArray(0, s.psFloat.slice(), null as unknown as Uint8Array));
+    check("the pixel shader constants", device.setPixelShaderConstantFFromArray(0, s.psFloat.slice()));
     check("the pixel shader integer constants", device.setPixelShaderConstantIFromArray(0, s.psInt.slice()));
     device.restoreShaderBooleanMasks(s.vsBoolMask, s.psBoolMask);
     check("software vertex processing", device.setSoftwareVertexProcessing(s.softwareVertexProcessing));

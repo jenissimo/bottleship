@@ -8,7 +8,6 @@ interface OutputRange {
     data: Float32Array|Int32Array;
 }
 const noFloatOutput=new Float32Array(0);
-const noGuestMemory=new Uint8Array(0);
 
 /** A shader PRES owns only the registers it writes, not the gaps before its highest output. */
 export class ShaderPreshader {
@@ -37,8 +36,8 @@ export class ShaderPreshader {
             const source=this.pres.registers[table]!;
             for(let i=0;i<data.length;i++)data[i]=source[start*width+i]!;
             if(table===PresTable.OConst) {
-                if(vertex)device.setVertexShaderConstantFFromArray(start,data as Float32Array,noGuestMemory);
-                else device.setPixelShaderConstantFFromArray(start,data as Float32Array,noGuestMemory);
+                if(vertex)device.setVertexShaderConstantFFromArray(start,data as Float32Array);
+                else device.setPixelShaderConstantFFromArray(start,data as Float32Array);
             } else if(table===PresTable.OIConst) {
                 if(vertex)device.setVertexShaderConstantIFromArray(start,data as Int32Array);
                 else device.setPixelShaderConstantIFromArray(start,data as Int32Array);

@@ -848,8 +848,7 @@
     "lastError"
   ],
   "src/worker/modules/d3dx9/effect-shader-preshader.ts": [
-    "noFloatOutput",
-    "noGuestMemory"
+    "noFloatOutput"
   ],
   "src/worker/modules/d3dx9/effect-state.ts": [
     "effectStampCounter",

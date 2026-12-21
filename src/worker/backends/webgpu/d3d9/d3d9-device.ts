@@ -3421,7 +3421,7 @@ export class D3D9Device {
         return out;
     }
 
-    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "vertexShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -3484,7 +3484,7 @@ export class D3D9Device {
         }
     }
 
-    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "pixelShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -13338,16 +13338,16 @@ export class D3D9Device {
                             const start = ranges[idx * 2]!;
                             const count = ranges[idx * 2 + 1]!;
                             const floats = views.constPool.subarray(val, val + count);
-                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
-                            else this.setPixelShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
+                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats);
+                            else this.setPixelShaderConstantFFromArray(start, floats);
                         }
                     }
                 }
                 if (data.handleEntries && data.handleEntries.length > 0) {
-                    applyStateBlockEntries(this, data.handleEntries, NO_GUEST_MEMORY);
+                    applyStateBlockEntries(this, data.handleEntries);
                 }
             } else {
-                applyStateBlockEntries(this, data.entries, NO_GUEST_MEMORY);
+                applyStateBlockEntries(this, data.entries);
             }
         } finally {
             this.suppressStateBlockRecording = false;
