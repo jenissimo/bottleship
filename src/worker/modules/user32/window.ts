@@ -217,7 +217,7 @@ function planSyncActivation(target: number): SyncActivationPlan | undefined {
     if (isWindowInitInProgress(target)) {
         // ShowWindow and SetWindowPos have already ruled out no-activate requests.
         // Defer the messages until the dialog procedure returns from WM_INITDIALOG.
-        if (win.dialogInitInProgress && win.visible && previous !== target) win.dialogInitInProgress = 'activate';
+        if (win.dialogInitInProgress === 'modeless' && win.visible && previous !== target) win.dialogInitInProgress = 'activate';
         return;
     }
     if (previous === target && !needsActivationDelivery(target)) return;
@@ -1993,7 +1993,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 if (wmWin) wmWin.visible = show;
 
                 if (!show) {
-                    if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = true;
+                    if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
                     eraseHiddenWindowPixels(live);
                     if (!isChild && wm.getActiveHwnd() === hWnd) {
                         const successor = wm.getZOrder().find(candidate => {
@@ -2333,7 +2333,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             } else if (hiding) {
                 live.visible = false;
                 live.style &= ~WS_VISIBLE;
-                if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = true;
+                if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
             }
             if (!moved) flags |= SWP_NOCLIENTMOVE;
             if (!resized) flags |= SWP_NOCLIENTSIZE;

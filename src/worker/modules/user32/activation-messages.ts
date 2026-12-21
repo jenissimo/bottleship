@@ -207,14 +207,18 @@ export function postActivationTransition(newHwnd: number, prevHwnd: number): voi
         if (appBoundary) forEachAppWindow(prevHwnd, target => wm.postMessage(target, WM_ACTIVATEAPP, 0, 0));
         markPendingActivation(prevHwnd);
     }
-    if (newHwnd) {
+    // SetActiveWindow can restore a still-initializing owner from a nested dialog.
+    // The slot changes now, but the owner owes its full first activation on return.
+    const init = windows.get(newHwnd)?.dialogInitInProgress;
+    const deliverIncoming = newHwnd && init !== 'modeless' && init !== 'activate';
+    if (deliverIncoming) {
         if (appBoundary) forEachAppWindow(newHwnd, target => wm.postMessage(target, WM_ACTIVATEAPP, 1, 0));
         wm.postMessage(newHwnd, WM_NCACTIVATE, 1, prevHwnd >>> 0);
         postActivation(newHwnd, WA_ACTIVE, prevHwnd >>> 0);
     }
     // Focus moves after activation has settled (Wine input.c:2094).
     if (deactivating) wm.postMessage(prevHwnd, WM_KILLFOCUS, newHwnd >>> 0, 0);
-    if (newHwnd) {
+    if (deliverIncoming) {
         wm.postMessage(newHwnd, WM_SETFOCUS, prevHwnd >>> 0, 0);
         // Queued counts as delivered for the needsActivationDelivery gate. Without this,
         // a guest that calls SetForegroundWindow/SetFocus from its WM_ACTIVATE handler

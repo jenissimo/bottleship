@@ -1579,7 +1579,7 @@ function createModelessDialog(
 
             if (phase <= totalCbtHooks) {
                 phase = totalCbtHooks + 1;
-                windowInfo.dialogInitInProgress = true;
+                windowInfo.dialogInitInProgress = hWndParent ? true : 'modeless';
                 try {
                     callbackManager.invokeCallback(
                         lpDialogFunc,
@@ -1659,7 +1659,7 @@ function createModelessDialog(
         }
 
         phase = totalCbtHooks;
-        windowInfo.dialogInitInProgress = true;
+        windowInfo.dialogInitInProgress = hWndParent ? true : 'modeless';
         const first = callbackManager.invokeCallback(
             lpDialogFunc,
             [hwnd, WM_INITDIALOG, initFocusHwnd, dwInitParam],

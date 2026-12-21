@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { windows } from '../../src/worker/modules/user32/shared-state';
-import { isDialogInitInProgress } from '../../src/worker/modules/user32/activation-messages';
+import { isDialogInitInProgress, resetPostedActivations } from '../../src/worker/modules/user32/activation-messages';
 import { createDialogExports } from '../../src/worker/modules/user32/dialog';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { resetDialogPumps } from '../../src/worker/modules/user32/modal-dialog-state';
@@ -89,6 +89,7 @@ beforeEach(() => {
 afterEach(() => {
     const system = System.getInstance();
     resetDialogPumps();
+    resetPostedActivations();
     system.process = savedProcess as never;
     Mem.bind(savedMemory as () => Uint8Array);
     for (const hwnd of created) {
@@ -100,13 +101,14 @@ afterEach(() => {
     system.windowManager = savedWindowManager;
 });
 
-function runDialog(exportName: string, style: number): number {
+function runDialog(exportName: string, style: number, owner = 0): number {
     writeTemplate(mem, style);
     const exports = createDialogExports();
-    exports[exportName]({} as never, mem, [0x400000, TEMPLATE_AT, 0, DLGPROC, 0] as never);
+    const start = invoked.length;
+    exports[exportName]({} as never, mem, [0x400000, TEMPLATE_AT, owner, DLGPROC, 0] as never);
 
     // The dialog manager sends WM_INITDIALOG first; the fake callback manager records it.
-    const init = invoked.find((c) => c.args[1] === WM_INITDIALOG);
+    const init = invoked.slice(start).find((c) => c.args[1] === WM_INITDIALOG);
     expect(init).toBeDefined();
     const hwnd = init!.args[0];
     created.push(hwnd);
@@ -189,6 +191,34 @@ test('an owner restored by a nested dialog during WM_INITDIALOG still receives i
     finishInit();
     expect(activationMessages()).toEqual(activation);
     expect(windows.get(hwnd)!.activationDelivered).toBe(true);
+});
+
+test('SetActiveWindow from a nested dialog defers activation of its hidden owner until WM_INITDIALOG returns', () => {
+    const wm = System.getInstance().windowManager;
+    const owner = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    const nested = runDialog('CreateDialogIndirectParamA', WS_POPUP | WS_VISIBLE, owner);
+    invoked.find(c => c.args[0] === nested && c.args[1] === WM_INITDIALOG)!.complete(0);
+    expect(wm.getActiveHwnd()).toBe(nested);
+    expect(windows.get(owner)!.visible).toBe(false);
+
+    // Only the return to the owner is under test, after the nested dialog gained activation.
+    posted.length = 0;
+    const previous = createWindowExports()['SetActiveWindow']!({ esp: 0x800 } as never, mem, [owner]);
+    expect(previous).toBe(nested);
+    expect(wm.getActiveHwnd()).toBe(owner);
+    duringInit(nested, 'DestroyWindow');
+    duringInit(owner, 'ShowWindow', SW_SHOWNORMAL);
+    expect(isDialogInitInProgress(owner)).toBe(true);
+    expect(posted.filter(m => m.hwnd === owner && activation.includes(m.msg))).toEqual([]);
+
+    finishInit();
+    expect(invoked.filter(c => c.args[0] === owner && activation.includes(c.args[1]!)).map(c => c.args)).toEqual([
+        [owner, WM_ACTIVATEAPP, 1, 0],
+        [owner, WM_NCACTIVATE, 1, 0],
+        [owner, WM_ACTIVATE, 1, 0],
+        [owner, WM_SETFOCUS, 0, 0],
+    ]);
+    expect(windows.get(owner)!.activationDelivered).toBe(true);
 });
 
 test.each([SW_SHOWNOACTIVATE, SW_SHOWNA])('ShowWindow(%i) during init leaves a visible dialog inactive', cmd => {
