@@ -1,4 +1,5 @@
 import type { PeAotWork } from "./pe-aot-progress";
+import type { CodeWrites } from "./translator";
 
 export interface PeAotCompileRequest {
     module: WebAssembly.Module;
@@ -7,7 +8,7 @@ export interface PeAotCompileRequest {
     profile: number[];
     inlineProfile?: Uint8Array<ArrayBuffer>;
     guestLimit: number;
-    preciseSmc?: boolean;
+    codeWrites?: CodeWrites;
 }
 
 export interface PeAotCompileUpdate {

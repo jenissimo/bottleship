@@ -100,8 +100,9 @@ test("a data store on a code page keeps the live translation", async () => {
     expect(await execute(code, START, 1)).toBe(5);
 });
 
+/** Callers from START up are writable, so each of their stores is checked at once, unless `readOnly`. */
 async function withStackCode<T>(compiler: WwtCompiler, keep: boolean,
-    exercise: (machine: BottleShipMachine, bytes: Uint8Array, run: (entry: number) => number, esp: number) => T) {
+    exercise: (machine: BottleShipMachine, bytes: Uint8Array, run: (entry: number) => number, esp: number) => T, readOnly = false) {
     const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
     await machine.init();
     const flags = globalThis as { __wwtKeepStackCode?: boolean };
@@ -113,7 +114,7 @@ async function withStackCode<T>(compiler: WwtCompiler, keep: boolean,
         const bytes = new Uint8Array(machine.memory.buffer);
         const view = new DataView(bytes.buffer);
         const esp = STACK + 0x800;
-        machine.canWriteCode = address => address === STACK;
+        machine.canWriteCode = address => address === STACK || (!readOnly && address >= START);
         const run = (entry: number) => {
             view.setUint32(esp, machine.stopAddress, true);
             view.setUint32(cpu + GPR + 16, esp, true);
@@ -208,6 +209,28 @@ test("guest stack code survives repeated pushes, re-entry and replacement", asyn
         if (prev === undefined) delete flags.__wwtKeepGuestStackCode;
         else flags.__wwtKeepGuestStackCode = prev;
     }
+});
+
+test("a read-only caller's pushes beside stack code are checked once, when that code runs again", async () => {
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    await withStackCode(compiler, false, (machine, bytes, run, esp) => {
+        const entry = STACK + 0x100;
+        bytes.set([0xb8, 40, 0, 0, 0, 0xc3], entry);
+        // Push 64 ascending values, restore ESP and return.
+        bytes.set([0xb9, 64, 0, 0, 0, 0x50, 0x40, 0xe2, 0xfc, 0x81, 0xc4, 0, 1, 0, 0, 0xc3], START);
+        const patch = Uint8Array.of(0xc6, 0x05, 0, 0, 0, 0, 41, 0xc3);
+        dword(patch, 2, entry + 1);
+        bytes.set(patch, START + PAGE);
+        const calls = [];
+        for (let i = 0; i < 3; i++) {
+            if (i === 2) run(START + PAGE);
+            calls.push([run(entry), run(START), ...new Uint32Array(bytes.buffer, esp - 256, 64)]);
+        }
+        expect(calls).toEqual([40, 40, 41].map(n => [n, n + 64, ...Array.from({ length: 64 }, (_, i) => n + 63 - i)]));
+        const { smcPageChecks, smcStackEvictions } = machine.translationStats;
+        expect(smcStackEvictions).toBe(0);
+        expect(smcPageChecks).toBeLessThanOrEqual(8);
+    }, true);
 });
 
 test("retiring stack code still checks instructions rooted on the preceding page", async () => {
@@ -339,8 +362,10 @@ test("code-write checks are compiled in only once precise tracking is on", async
     const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
     const NO_SMC_CHECKS = 2;
     expect(compiler.abi.fault.SMC_RESUME).toBeDefined();
-    expect(compiler.flags(LIMIT, false, false) & NO_SMC_CHECKS).toBe(NO_SMC_CHECKS);
-    expect(compiler.flags(LIMIT, false, true) & NO_SMC_CHECKS).toBe(0);
+    expect(compiler.flags(LIMIT, false, "ignore") & NO_SMC_CHECKS).toBe(NO_SMC_CHECKS);
+    const checked = [compiler.flags(LIMIT, false, "record"), compiler.flags(LIMIT, false, "leave")];
+    expect(checked.map(flags => flags & NO_SMC_CHECKS)).toEqual([0, 0]);
+    expect(checked[0]).not.toBe(checked[1]);
 });
 
 test("a host call that makes its caller's code writable resumes the caller in checked code", async () => {

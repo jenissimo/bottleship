@@ -1,11 +1,11 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { WwtCompiler } from "./translator";
+import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 
-export const WWT_ABI11_SHA256 = "d817c9749dd18648811877318e30e6fa0805118b3f2acf605c14248331529c1b";
+export const WWT_ABI11_SHA256 = "bce69f5aa5086a43d4b0967192b83d4244374a2859b0d90ca6c2815f2da0f907";
 
 export interface WwtAbi {
     version: number;
@@ -37,7 +37,7 @@ export interface WwtMachine {
     table: WebAssembly.Table;
     natives: WebAssembly.ModuleImports;
     readonly translationStats?: Readonly<{ compiled: number; relinked: number; compilerMs: number; installMs: number; wasmBytes: number; runtimePeDemand?: number }>;
-    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number }[];
+    linkedPeAot?(): { firstEntry: number; entries: number; sourcePages: number; codeWrites: CodeWrites }[];
     guestLimit: number;
     stopAddress: number;
     yieldAddress: number;

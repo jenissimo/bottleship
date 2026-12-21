@@ -3,6 +3,8 @@
  * The compiler is WebWindows, distributed under MIT OR Apache-2.0.
  * Loading, relocation and imports remain owned by BottleShip's PE loader.
  */
+import { holdsCode } from "./idle-translations";
+
 const MAX_FILE_SIZE = 32 << 20;
 const IMAGE_FILE_MACHINE_I386 = 0x14c;
 const EXECUTE = 0x20000000;
@@ -91,6 +93,25 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
 }
 
 type CodeRange = { start: number; end: number; writable: boolean };
+
+/** Whether memory still holds the code in `ranges` that `packed` was made from. Its data may have changed. */
+export function holdsPackedCode(memory: Uint8Array, packed: Uint8Array, base: number,
+    ranges: readonly { start: number; end: number }[]): boolean {
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    const pe = view.getUint32(0x3c, true);
+    const table = pe + 24 + view.getUint16(pe + 20, true);
+    const count = view.getUint16(pe + 6, true);
+    return ranges.every(({ start, end }) => {
+        for (let at = table; at < table + count * 40; at += 40) {
+            const address = base + view.getUint32(at + 12, true);
+            const length = view.getUint32(at + 16, true);
+            if (start < address || start >= address + length) continue;
+            const from = start - address + view.getUint32(at + 20, true);
+            return holdsCode(memory, { address: start, bytes: packed.subarray(from, from + Math.min(end - start, address + length - start)) });
+        }
+        return false;
+    });
+}
 
 /** Fast links across sections. Bound the compiler's view at a trailing writable code
  * section so neither instruction decoding nor jump-table reads can reach that suffix. */

@@ -84,7 +84,7 @@ test("profile continuations preserve carry, stack and independent entry points",
         // STC followed by two INCs must carry through to ADC even across resume PCs.
         const code = Uint8Array.of(0xf9, 0x41, 0x42, 0x83, 0xd0, 0, 0xc3);
         pe.set(code, 0x200);
-        const wasm = compiler.translatePe(pe, [start + 1, start + 2, start + 3], limit, false, false, false);
+        const wasm = compiler.translatePe(pe, [start + 1, start + 2, start + 3], limit, false, false);
         expect(machine.loadModuleSync(wasm, "continuations").entries).toBe(4);
         const { GPR, PREEMPT_AT, EVENT_COUNTERS, EVENT_COUNT } = machine.abi.cpu;
         if (process.env.BOTTLESHIP_TEST_WWT_COUNTERS) expect(EVENT_COUNT).toBe(13);
@@ -129,14 +129,14 @@ test("ranked PE calls preserve guest state and the return-address fallback", asy
     code.set([0xe3, 7, 0xc7, 4, 0x24, 0x10, 0x10, 0x40, 0, 0xc3], 0x20 + 160);
     const hints = new Uint8Array(new Uint32Array([start, helper]).buffer);
     const base = compiler.translatePe(file, [], limit, false, false);
-    const optimized = compiler.translatePe(file, [], limit, false, false, false, hints);
+    const optimized = compiler.translatePe(file, [], limit, false, false, "ignore", hints);
     expect(optimized.length).not.toBe(base.length);
     const stale = new Uint8Array(new Uint32Array([start + 1, helper]).buffer);
-    expect(compiler.translatePe(file, [], limit, false, false, false, stale)).toEqual(base);
+    expect(compiler.translatePe(file, [], limit, false, false, "ignore", stale)).toEqual(base);
     expect(compiler.translatePe(file, [], limit, false, false)).toEqual(base);
     const progress: number[] = [];
     const reporting = WwtCompiler.fromAbi11Module(module, "test", phase => progress.push(phase));
-    expect(reporting.translatePe(file, [], limit, false, false, false, hints)).toEqual(optimized);
+    expect(reporting.translatePe(file, [], limit, false, false, "ignore", hints)).toEqual(optimized);
     expect(progress.at(-1)).toBe(3);
     for (const wasm of [base, optimized]) {
         const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
