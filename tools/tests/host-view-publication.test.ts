@@ -12,11 +12,12 @@ import { getVirtualScreenRect, windows, type WindowInfo } from '../../src/worker
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { createSystemExports } from '../../src/worker/modules/user32/system';
 import { createSurfaceExports } from '../../src/worker/modules/ddraw/surface';
+import { publishCreateDeviceHostView, resizeFullscreenDeviceWindow } from '../../src/worker/modules/d3d8/device-lifecycle';
 import { installHostViewPolicy, refreshHostView, selectHostView } from '../../src/worker/runtime/windowing/host-view-policy';
 import { EmulatorConfig } from '../../src/worker/core/emulator-config-manager';
 import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { publishPresentedClient, setPresentingDeviceWindowListener } from '../../src/worker/runtime/windowing/fullscreen-window';
-import { clearPresentedClientRect, presentedClientPlacement, setGuestView } from '../../src/worker/backends/webgpu/shared/present-geometry';
+import { clearPresentedClientRect, guestViewOnPlane, presentedClientPlacement, setGuestView } from '../../src/worker/backends/webgpu/shared/present-geometry';
 
 const WS_VISIBLE = 0x10000000;
 const WS_POPUP = 0x80000000;
@@ -217,6 +218,35 @@ test('a mode set re-derives the view against the new screen', () => {
     System.getInstance().requestHostResize(1024, 768, { modeSet: true });
     expect(view()).toEqual({ x: 0, y: 0, width: 800, height: 600 });
     System.getInstance().requestHostResize(640, 480, { modeSet: true });
+});
+
+test('D3D8 fullscreen CreateDevice expands a visible framed window and its video view exactly once', () => {
+    const system = System.getInstance();
+    const win = makeWindow(HWND, 0x10ca0000, 0, 0, 320, 240);
+    const pp = new DataView(new ArrayBuffer(52));
+    pp.setUint32(24, HWND, true);
+    pp.setUint32(28, 0, true); // Windowed = FALSE
+    system.setHostResizeCallback(rect => {
+        published.push({ ...rect });
+        setGuestView(rect.x, rect.y, rect.width, rect.height);
+    });
+    try {
+        refreshHostView();
+        expect(guestViewOnPlane(1024, 768)).toEqual({ x: 0, y: 0, w: 320, h: 240, whole: false });
+        published.length = 0;
+        const full = { x: 0, y: 0, width: 1024, height: 768 };
+        for (let i = 0; i < 2; i++) {
+            // CreateDevice sets the mode before it resizes the device window.
+            publishCreateDeviceHostView(pp, 0, full.width, full.height);
+            resizeFullscreenDeviceWindow(HWND, full.width, full.height);
+            expect(win).toMatchObject(full);
+            expect(view()).toEqual(full);
+            expect(guestViewOnPlane(1024, 768)).toEqual({ x: 0, y: 0, w: 1024, h: 768, whole: true });
+            expect(published).toEqual([full]);
+        }
+    } finally {
+        setGuestView(0, 0, 0, 0);
+    }
 });
 
 test('destroying the root gives the screen back', () => {

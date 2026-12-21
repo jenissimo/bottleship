@@ -68,6 +68,9 @@ export function resizeFullscreenWindowToMode(
     if (!winObj && !sharedWin) return;
 
     showFullscreenWindow(hwnd, source);
+    // A mode set can publish the view before the client rect changes. An already
+    // visible foreground window won't trigger another foreground notification.
+    system.refreshHostView();
 
     // The app updates its viewport/projection from this, exactly as it does for a real
     // fullscreen switch. A mode-set that leaves the client area at the size it already
