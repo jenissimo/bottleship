@@ -69,7 +69,7 @@ test("ABI11 passes independent u64 discovery seeds and little-endian u32 edge pa
         const compiler: WwtCompiler = Object.assign(Object.create(WwtCompiler.prototype), {
             wasm, abi: { version, fault: {} }, peProgress: progress ? () => {} : undefined, heapLimit: 65536,
         });
-        expect(compiler.translatePe(Uint8Array.of(0x4d), [0x81234567], 0x8000000, false, true, false, profile))
+        expect(compiler.translatePe(Uint8Array.of(0x4d), [0x81234567], 0x8000000, false, true, "ignore", profile))
             .toEqual(Uint8Array.of(42));
     };
     const profile = encode([high, low]);
