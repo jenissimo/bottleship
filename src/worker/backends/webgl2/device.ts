@@ -123,7 +123,7 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
                 b[i + 2] = r;
             }
         }
-        dst.buffer.write(dst.offset ?? 0, b);
+        dst.buffer.takePixels(dst.offset ?? 0, b);
     }
 
     function encoder() {

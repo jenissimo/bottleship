@@ -16,6 +16,7 @@ export const MAX_BUFFER_SIZE = 256 * 1024 * 1024;
 export class BufferResource {
     private handle: WebGLBuffer | null = null;
     private mapped?: ArrayBuffer;
+    private readback?: Uint8Array;
     private ranges: [number, ArrayBuffer][] = [];
     private mapOffset = 0;
     private mapEnd = 0;
@@ -48,8 +49,20 @@ export class BufferResource {
             gl.bindBuffer(this.usage & 16 ? gl.ELEMENT_ARRAY_BUFFER : gl.ARRAY_BUFFER, this.handle);
             gl.bufferData(this.usage & 16 ? gl.ELEMENT_ARRAY_BUFFER : gl.ARRAY_BUFFER, this.size, gl.DYNAMIC_DRAW);
         }
+        if (this.readback) {
+            gl.bindBuffer(gl.COPY_WRITE_BUFFER, this.handle);
+            gl.bufferSubData(gl.COPY_WRITE_BUFFER, 0, this.readback);
+            this.readback = undefined;
+        }
         gl.bindBuffer(target, this.handle);
         return this.handle;
+    }
+    takePixels(offset: number, data: Uint8Array) {
+        if ((this.usage & 1) && offset === 0 && data.byteLength === this.size) {
+            this.readback = data;
+        } else {
+            this.write(offset, data);
+        }
     }
     write(offset: number, data: Uint8Array) {
         this.bind(this.gl.COPY_WRITE_BUFFER);
@@ -62,7 +75,9 @@ export class BufferResource {
         this.mapEnd = offset + size;
         this.writeMapping = !!(mode & 2);
         this.mapped = new ArrayBuffer(size);
-        if (mode & 1) {
+        if ((mode & 1) && this.readback) {
+            new Uint8Array(this.mapped).set(this.readback.subarray(offset, offset + size));
+        } else if (mode & 1) {
             this.bind(this.gl.COPY_READ_BUFFER);
             this.gl.getBufferSubData(this.gl.COPY_READ_BUFFER, offset, new Uint8Array(this.mapped));
         }
@@ -82,6 +97,7 @@ export class BufferResource {
         this.mapped = undefined;
     }
     destroy() {
+        this.readback = undefined;
         this.gl.deleteBuffer(this.handle);
         this.handle = null;
     }

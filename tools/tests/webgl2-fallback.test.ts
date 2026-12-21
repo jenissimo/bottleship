@@ -95,3 +95,39 @@ test("WebGL2 without indexed blending routes enabled outputs and rejects conflic
     expect(() => colorSetup(gl, [rt, { ...rt, writeMask: 1 }], null)).toThrow("OES_draw_buffers_indexed");
     expect(() => colorSetup(gl, [rt, { ...rt, blend: { color: {}, alpha: {} } }], null)).toThrow("OES_draw_buffers_indexed");
 });
+
+test("complete pixel readbacks remain on the CPU until another command needs the buffer", async () => {
+    const gpu = new Uint8Array(8);
+    let uploads = 0;
+    const gl = {
+        createBuffer: () => ({}),
+        bindBuffer() {},
+        bufferData() {},
+        bufferSubData(_target: number, offset: number, data: Uint8Array) {
+            uploads++;
+            gpu.set(data, offset);
+        },
+        getBufferSubData(_target: number, offset: number, data: Uint8Array) {
+            data.set(gpu.subarray(offset, offset + data.length));
+        },
+        deleteBuffer() {},
+    } as unknown as WebGL2RenderingContext;
+    const b = new BufferResource(gl, { size: 8, usage: 9 });
+    b.takePixels(0, new Uint8Array(8).fill(2));
+    b.takePixels(0, new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
+    await b.mapAsync(1, 4, 4);
+    const copy = new Uint8Array(b.getMappedRange(4, 4));
+    expect([...copy]).toEqual([4, 5, 6, 7]);
+    copy.fill(99);
+    b.unmap();
+    expect(uploads).toBe(0);
+    b.takePixels(4, new Uint8Array([42]));
+    expect(uploads).toBe(2);
+    await b.mapAsync(1);
+    expect([...new Uint8Array(b.getMappedRange())]).toEqual([0, 1, 2, 3, 42, 5, 6, 7]);
+    b.unmap();
+    b.takePixels(0, new Uint8Array(8).fill(5));
+    b.bind(gl.COPY_READ_BUFFER);
+    expect([...gpu]).toEqual(Array(8).fill(5));
+    b.destroy();
+});
