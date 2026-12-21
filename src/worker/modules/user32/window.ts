@@ -213,7 +213,13 @@ interface SyncActivationPlan {
 function planSyncActivation(target: number): SyncActivationPlan | undefined {
     const system = System.getInstance(), wm = system.windowManager;
     const previous = wm.getActiveHwnd(), win = windows.get(target);
-    if (!win || (win.style & 0x40000000) || isWindowInitInProgress(target)) return;
+    if (!win || (win.style & 0x40000000)) return;
+    if (isWindowInitInProgress(target)) {
+        // ShowWindow and SetWindowPos have already ruled out no-activate requests.
+        // Defer the messages until the dialog procedure returns from WM_INITDIALOG.
+        if (win.dialogInitInProgress && win.visible && previous !== target) win.dialogInitInProgress = 'activate';
+        return;
+    }
     if (previous === target && !needsActivationDelivery(target)) return;
     const currentThread = system.scheduler.getCurrentThreadId();
     if ([target, previous].some(hwnd => hwnd && wm.getWindowOwnerThread(hwnd)
@@ -1987,6 +1993,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 if (wmWin) wmWin.visible = show;
 
                 if (!show) {
+                    if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = true;
                     eraseHiddenWindowPixels(live);
                     if (!isChild && wm.getActiveHwnd() === hWnd) {
                         const successor = wm.getZOrder().find(candidate => {
@@ -2326,6 +2333,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             } else if (hiding) {
                 live.visible = false;
                 live.style &= ~WS_VISIBLE;
+                if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = true;
             }
             if (!moved) flags |= SWP_NOCLIENTMOVE;
             if (!resized) flags |= SWP_NOCLIENTSIZE;

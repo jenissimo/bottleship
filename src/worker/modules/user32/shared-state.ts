@@ -82,8 +82,8 @@ export interface WindowInfo {
     createSyncActivationDelivered?: boolean;
     /** False until WM_ACTIVATE is delivered (CreateDialog top-level); gates RDW_UPDATENOW paint. */
     activationDelivered?: boolean;
-    /** True while WM_INITDIALOG callback is in flight (nested pump). */
-    dialogInitInProgress?: boolean;
+    /** A show during WM_INITDIALOG can request activation when the callback returns. */
+    dialogInitInProgress?: boolean | 'activate';
     /** True while CreateWindowEx WM_NCCREATE/WM_CREATE callbacks are in flight. */
     createInProgress?: boolean;
     /** DestroyWindow posted WM_DESTROY/WM_NCDESTROY; the window stays in the maps until
