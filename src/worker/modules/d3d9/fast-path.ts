@@ -28,9 +28,11 @@
  */
 
 import { Logger, LogCategory } from '../../core/logger';
-import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
+import type { HleDispatcher, ThunkImplementation, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
+import { System } from '../../core/system';
+import { apiCensus } from '../../core/diagnostics/api-census';
 import {
     devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay,
     D3D9_PS_SHADOW_REGISTERS, D3D9_TSS_SHADOW_SLOTS, D3D9_TSS_SHADOW_STAGES, D3D9_TSS_SHADOW_TYPES,
@@ -40,6 +42,7 @@ import { attachStateBlockShadowList, captureStateBlock, D3D9_STATE_BLOCK_SHADOW_
 import { reopenSetterShadowGate } from './state-block-shadow-window';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
+import { SHADER_BOOLEAN_REGISTER_COUNT, SHADER_INTEGER_REGISTER_COUNT } from '../../backends/webgpu/d3d9/shader/link/uniforms';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
 import { GUEST_BUFFER_LOCK } from '../d3d-common/guest-buffer-lock';
 import { readComRefGuestWord } from './com-refs';
@@ -94,6 +97,37 @@ const setStreamSourceFreqEntry = (_mem8: Uint8Array, mem32: Uint32Array, ptr: nu
 };
 const D3D9_MAX_STREAMS = 16;
 
+const NO_CONTEXT = {} as X86Context;
+
+/**
+ * Answer a call on the fast tier with its ordinary handler, `IDirect3DDevice9_X` or the name
+ * given. Only for a handler that is synchronous, does not re-enter the guest, and neither reads
+ * `ctx` nor keeps `args`: all that goes away is the slow path's dispatch, which costs more than
+ * these setters do.
+ */
+function registerOrdinaryFastPath(
+    dispatcher: HleDispatcher | null, name: string, handlerName: string, argCount: number, trivial = true,
+): void {
+    const args = new Array<number>(argCount).fill(0);
+    dispatcher?.registerFastPath('d3d9', name, (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        const module = System.getInstance().process?.getModule('d3d9') as {
+            exports?: Record<string, ThunkImplementation>;
+        } | undefined;
+        const handler = module?.exports?.[handlerName];
+        if (!handler) return null;
+        for (let i = 0; i < argCount; i++) args[i] = view.getUint32(esp + 4 + i * 4, true);
+        const hr = handler(NO_CONTEXT, mem, args) as number;
+        // The slow path names a failed COM call and its caller; so does this one.
+        if ((hr & 0x80000000) !== 0) apiCensus.recordFailure(`d3d9:${name}`, hr, view.getUint32(esp, true));
+        return hr;
+    }, { trivial });
+}
+
+/** The payload of a counted capture: its byte count at ptr+16, the words from ptr+20. */
+function countedCaptureInts(mem32: Uint32Array, ptr: number): Int32Array {
+    return new Int32Array(mem32.buffer, mem32.byteOffset + ptr + 20, mem32[(ptr + 16) >> 2]! >>> 2);
+}
+
 /**
  * The interface prefixes one registration pass spells its device/factory method names with.
  *
@@ -136,6 +170,8 @@ export function registerD3D9ExInheritedFastPaths(dispatcher: HleDispatcher | nul
     if (!dispatcher || exInheritedBound.has(dispatcher)) return false;
     exInheritedBound.add(dispatcher);
     registerD3D9Paths(dispatcher, D3D9_EX_NAMES, true);
+    // An Ex device has no lost state to report, so this answer never changes (ex.ts).
+    dispatcher.registerConstantReturnStub?.('d3d9', 'IDirect3DDevice9Ex_TestCooperativeLevel', D3D_OK, 4);
     return true;
 }
 
@@ -485,6 +521,22 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         if (meta) device.setVertexDeclaration(meta.internalHandle, pDecl);
         return D3D_OK;
     }, { trivial: true });
+
+    // ── Per-pass and per-material calls whose own handler is the whole answer ──────
+    // Half-Life 2 makes several hundred of these a frame. They stay traps: a render target or
+    // depth surface can be refused, and the caller is owed that HRESULT.
+    const ordinary = (method: string, argCount: number, trivial = true): void =>
+        registerOrdinaryFastPath(dispatcher, dev(method), `IDirect3DDevice9_${method}`, argCount, trivial);
+    ordinary('SetRenderTarget', 3);
+    ordinary('SetDepthStencilSurface', 2);
+    ordinary('Clear', 7, false);
+    // The fallback of the counted captures below.
+    for (const method of ['SetVertexShaderConstantI', 'SetVertexShaderConstantB', 'SetPixelShaderConstantI', 'SetPixelShaderConstantB']) {
+        ordinary(method, 4);
+    }
+    // Ex answers TestCooperativeLevel itself, so this one is the base interface's alone.
+    registerOrdinaryFastPath(baseOnly, 'IDirect3DDevice9_TestCooperativeLevel', 'IDirect3DDevice9_TestCooperativeLevel', 1);
+    registerOrdinaryFastPath(baseOnly, 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_Issue', 2);
 
     // ── Draw calls — FastPath OUT-trap handlers. For the scalar draws
     // (DrawPrimitive/DrawIndexedPrimitive) this is now the RING-OVERFLOW FALLBACK:
@@ -981,6 +1033,25 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
                 for (let i = 0; i < 4; i++) u[i] = mem32[w + i];
                 device.setClipPlane(mem32[(ptr + 4) >> 2], f);
             });
+    }
+
+    // ── Integer and boolean shader constants on the ring (capture-at-call) ─────────
+    // The trampoline takes only a range that fits the hardware bank, so the D3D_OK it answers is
+    // the handler's own. Kill-switch: __noStructCapture, as for the captures above.
+    if (typeof dispatcher.registerCountedCaptureWriteBufferFunction === 'function'
+        && !(globalThis as any).__noStructCapture) {
+        for (const [method, unitDwords, limit, apply] of [
+            ['SetVertexShaderConstantI', 4, SHADER_INTEGER_REGISTER_COUNT, 'setVertexShaderConstantIFromArray'],
+            ['SetVertexShaderConstantB', 1, SHADER_BOOLEAN_REGISTER_COUNT, 'setVertexShaderConstantBFromArray'],
+            ['SetPixelShaderConstantI', 4, SHADER_INTEGER_REGISTER_COUNT, 'setPixelShaderConstantIFromArray'],
+            ['SetPixelShaderConstantB', 1, SHADER_BOOLEAN_REGISTER_COUNT, 'setPixelShaderConstantBFromArray'],
+        ] as const) {
+            dispatcher.registerCountedCaptureWriteBufferFunction('d3d9', dev(method),
+                { unitDwords, limit },
+                (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                    devices.lookup(mem32[ptr >> 2])?.[apply](mem32[(ptr + 4) >> 2]!, countedCaptureInts(mem32, ptr));
+                });
+        }
     }
 
     // ── DrawPrimitiveUP on the ring (capture-at-call) ────────────────────────

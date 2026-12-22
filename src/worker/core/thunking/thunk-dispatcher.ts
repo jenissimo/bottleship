@@ -15,10 +15,11 @@ import {
     writeMappedLockTrampoline,
     MAPPED_LOCK_ARGS,
     writeUpDrawCaptureTrampoline,
+    writeCountedCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
 } from '../../modules/d3d9/capture-trampolines';
-import type { MappedLockSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
+import type { CountedCaptureSpec, MappedLockSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
 import { sehOnCatchCompletion, dispatchCxxException, publishStackTrampoline, recordSehUnwindTrace } from '../seh-dispatch';
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
@@ -583,7 +584,7 @@ export class ThunkDispatcher {
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
-    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
+    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; countedCapture?: CountedCaptureSpec; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
 
@@ -5646,6 +5647,41 @@ export class ThunkDispatcher {
     }
 
     /**
+     * Capture-at-call WBUF registration for a stdcall `Set(this, Start, pData, Count)` over a
+     * register bank (writeCountedCaptureTrampoline). The drain handler reads the units from the
+     * ring, `byteCount` at ptr+16 and the payload at ptr+20. The FastPath handler must stay
+     * registered: it answers every call the trampoline refuses.
+     */
+    registerCountedCaptureWriteBufferFunction(
+        dllName: string,
+        funcName: string,
+        spec: CountedCaptureSpec,
+        handler: WriteBufHandler,
+    ): void {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        this.pendingWriteBufRegistrations.set(key, {
+            handler, dllName, functionName: funcName, argCount: 4, isStdcall: true, countedCapture: spec,
+        });
+        if (this.writeBufControlAddr === 0 || !this.thunkMemoryManager || !this.getMemory) return;
+        const h = writeCountedCaptureTrampoline(
+            this.thunkMemoryManager.stubAllocator,
+            this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity, spec);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        const id = this.patchStubToTrampoline(dllName, funcName, h.trampAddr);
+        if (id < 0) {
+            Logger.verbose(LogCategory.THUNK, `CountedCapture stub not found for ${dllName}:${funcName}, registration deferred`);
+            return;
+        }
+        this.writeBufHandlerTable[id] = handler;
+        this.noteWriteBufTransportSafety(id, dllName);
+        this.writeBufArgCountTable[id] = WBUF_ARG_UP_DRAW;
+        this.writeBufCoalesceMaskTable[id] = 0;
+        this.writeBufBarrierTable[id] = 0;
+        Logger.log(LogCategory.THUNK,
+            `[WBUF] Registered CountedCapture [${id}] ${dllName}:${funcName} (trampoline=0x${h.trampAddr.toString(16)})`);
+    }
+
+    /**
      * Patch a thunk stub to return a CONSTANT with zero boundary crossing:
      * `mov eax, value; ret popBytes` written over the 16-byte stub. For dummy-refcount COM
      * AddRef/Release (our objects are never reference-freed) this removes the trap entirely —
@@ -8681,6 +8717,12 @@ export class ThunkDispatcher {
 
         if (pending.upDraw) {
             this.registerUpDrawWriteBufferFunction(pending.dllName, pending.functionName, pending.handler);
+            return;
+        }
+
+        if (pending.countedCapture) {
+            this.registerCountedCaptureWriteBufferFunction(
+                pending.dllName, pending.functionName, pending.countedCapture, pending.handler);
             return;
         }
 

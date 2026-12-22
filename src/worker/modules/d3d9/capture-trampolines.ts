@@ -1107,3 +1107,105 @@ export function writeUpDrawCaptureTrampoline(
     Logger.log(LogCategory.SYSTEM, `UpDrawCapture trampoline: 0x${trampStart.toString(16)}`);
     return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
+
+/** The size rule of a counted capture: `Count` units of `unitDwords`, inside a bank of `limit` units. */
+export interface CountedCaptureSpec { unitDwords: 1 | 4; limit: number }
+
+/**
+ * GENERIC capture-at-call WBUF trampoline for a stdcall `Set(this, Start, pData, Count)` that
+ * writes `Count` units of a register bank (the integer and boolean shader constants). Ring entry
+ * (variable stride): [funcId][this][Start][pData][Count][byteCount][payload...], the
+ * WBUF_ARG_UP_DRAW layout.
+ *
+ * Answers only what the handler always accepts: 0 < Count, Start + Count <= limit, a pointer
+ * inside RAM. Everything else, and a full ring, takes the OUT trap, whose handler owns the
+ * errors. Register the code region non-preemptible (same rule as the captures above).
+ */
+export function writeCountedCaptureTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+    spec: CountedCaptureSpec,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const { unitDwords, limit } = spec;
+    if ((unitDwords !== 1 && unitDwords !== 4) || !Number.isInteger(limit) || limit < 1 || limit > 256) {
+        throw new Error(`writeCountedCaptureTrampoline: bad spec ${JSON.stringify(spec)}`);
+    }
+    const CODE_SIZE = 256;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const ramLimit = mem.length >>> 0;
+    const ovfPatch: number[] = [];
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // 5 pushes [+ flags] + retAddr: this, Start, pData, Count from [esp+24+pf].
+    const argDisp = (i: number) => 24 + pf + i * 4;
+    const START = argDisp(1), P_DATA = argDisp(2), COUNT = argDisp(3);
+
+    const trampStart = off;
+    if (pf) w8(0x9C);                                       // pushfd
+    w8(0x52); w8(0x53); w8(0x51); w8(0x56); w8(0x57);       // push edx,ebx,ecx,esi,edi
+    w8(0x89); w8(0xC7);                                     // mov edi, eax (funcId)
+    w8(0x8B); w8(0x4C); w8(0x24); w8(COUNT);                // mov ecx, [esp+Count]
+    w8(0x85); w8(0xC9);                                     // test ecx, ecx
+    w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
+    w8(0x81); w8(0xF9); w32(limit);                         // cmp ecx, limit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x8B); w8(0x44); w8(0x24); w8(START);                // mov eax, [esp+Start]
+    w8(0x3D); w32(limit);                                   // cmp eax, limit (kills add wrap)
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x01); w8(0xC8);                                     // add eax, ecx
+    w8(0x3D); w32(limit);                                   // cmp eax, limit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0xC1); w8(0xE1); w8(unitDwords === 4 ? 4 : 2);       // shl ecx, n (byteCount)
+    w8(0x8B); w8(0x74); w8(0x24); w8(P_DATA);               // mov esi, [esp+pData]
+    w8(0x85); w8(0xF6);                                     // test esi, esi
+    w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
+    w8(0x81); w8(0xFE); w32(ramLimit);                      // cmp esi, ramLimit (kills lea wrap)
+    w8(0x0F); w8(0x83); ovfPatch.push(off); w32(0);         // jae .ovf
+    w8(0x8D); w8(0x04); w8(0x0E);                           // lea eax, [esi+ecx] (end)
+    w8(0x3D); w32(ramLimit);                                // cmp eax, ramLimit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                      // mov edx, [ctrlAddr]
+    w8(0x8D); w8(0x44); w8(0x0A); w8(24);                   // lea eax, [edx+ecx+24]
+    w8(0x3D); w32(capacity);                                // cmp eax, capacity
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0xBB); w32(dataBase);                                // mov ebx, dataBase
+    w8(0x03); w8(0xDA);                                     // add ebx, edx
+    w8(0x89); w8(0x3B);                                     // mov [ebx], edi (funcId)
+    for (let i = 0; i < 4; i++) {
+        w8(0x8B); w8(0x44); w8(0x24); w8(argDisp(i));       // mov eax, [esp+disp]
+        w8(0x89); w8(0x43); w8((i + 1) * 4);                // mov [ebx+(i+1)*4], eax
+    }
+    w8(0x89); w8(0x4B); w8(20);                             // mov [ebx+20], ecx (byteCount)
+    w8(0x8D); w8(0x7B); w8(24);                             // lea edi, [ebx+24]
+    w8(0xC1); w8(0xE9); w8(2);                              // shr ecx, 2
+    w8(0xF3); w8(0xA5);                                     // rep movsd
+    w8(0x8B); w8(0x43); w8(20);                             // mov eax, [ebx+20]
+    w8(0x83); w8(0xC0); w8(24);                             // add eax, 24
+    w8(0x01); w8(0x05); w32(ctrlAddr);                      // add [ctrlAddr], eax
+    w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);       // pops
+    w8(0xBA); w32(0xB077);
+    w8(0x31); w8(0xC0);                                     // xor eax, eax
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xC2); w8(16); w8(0);                                // ret 16
+
+    const ovfAddr = off;                                    // .ovf: OUT-trap fallback
+    w8(0x89); w8(0xF8);                                     // mov eax, edi
+    w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);
+    w8(0xC2); w8(16); w8(0);
+    for (const p of ovfPatch) dv.setInt32(p, ovfAddr - (p + 4), true);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeCountedCaptureTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM,
+        `CountedCapture trampoline: 0x${trampStart.toString(16)} (unit=${unitDwords}dw limit=${limit})`);
+    return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
