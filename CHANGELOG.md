@@ -51,7 +51,8 @@ summarize the changes by theme.
   a writable tail follows it (#576), and it no longer rescans busy stack pages (#577, #591).
   Eligible DLLs compile as they load (#593), and boot translations survive the first code
   write (#578). Shared code regions are lifted once (#568), and REP STOSW/STOSD fills use
-  SIMD (#480). Profile-guided inlining is optional (#573).
+  SIMD (#480). Profile-guided inlining is optional (#573). The first launch translates a
+  game two to four times faster, with about half the memory (#620).
 - Direct3D 9: guest code answers redundant setters across state blocks (#600), NOOVERWRITE
   buffer locks (#607), per-pass calls (#609) and surface references (#611). A pipeline
   library builds a title's pipelines before it asks for them (#602), and pipelines of one
