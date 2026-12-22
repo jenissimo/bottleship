@@ -72,6 +72,7 @@ const EXPORTS: Array<[string, keyof TebInlineStubs]> = [
     ["GetLastError", "getLastErrorStub"], ["SetLastError", "setLastErrorStub"],
     ["TlsGetValue", "tlsGetValueStub"], ["TlsSetValue", "tlsSetValueStub"],
     ["FlsGetValue", "flsGetValueStub"], ["FlsSetValue", "flsSetValueStub"],
+    ["GetCurrentThreadId", "currentThreadIdStub"], ["GetCurrentProcessId", "currentProcessIdStub"],
 ];
 
 describe("kernel32 TEB stub binding", () => {

@@ -663,6 +663,11 @@ export class Scheduler {
         return buildYieldReport(this.yieldStats, this.yieldStatsSince);
     }
 
+    /** The same counters as numbers to subtract: a window is the difference of two of these. */
+    snapshotYieldStats(): Map<string, { count: number; totalMs: number }> {
+        return new Map([...this.yieldStats].map(([source, s]) => [source, { count: s.count, totalMs: s.totalMs }]));
+    }
+
     resetYieldStats(): void {
         this.yieldStats.clear();
         this.yieldStatsSince = performance.now();
