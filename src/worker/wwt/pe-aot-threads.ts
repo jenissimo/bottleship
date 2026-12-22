@@ -4,7 +4,11 @@ import type { WwtCompiler } from "./translator";
 const START_TIMEOUT_MS = 2000;
 const FAILURE_REPORT_MS = 250;
 
-/** The workers that help one PE translation. They end with the worker that started them. */
+/**
+ * The workers that help one PE translation. They end with the worker that started them, and nothing
+ * here may terminate one: when their parent is terminated right after, Chrome keeps all of them, and
+ * the shared heap, until the page is closed.
+ */
 export class PeAotThreads {
     private readonly failure: Promise<string>;
 
@@ -35,7 +39,6 @@ export class PeAotThreads {
             }
             const give = (started: boolean) => {
                 clearTimeout(timer);
-                if (!started) worker.terminate();
                 resolve(started ? worker : undefined);
             };
             const timer = setTimeout(() => give(false), START_TIMEOUT_MS);
@@ -56,9 +59,5 @@ export class PeAotThreads {
     async explain(error: unknown): Promise<unknown> {
         const none = new Promise<undefined>(resolve => { setTimeout(resolve, FAILURE_REPORT_MS); });
         return await Promise.race([this.failure, none]) ?? error;
-    }
-
-    stop(): void {
-        for (const worker of this.workers) worker.terminate();
     }
 }

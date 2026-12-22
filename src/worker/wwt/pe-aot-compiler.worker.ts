@@ -18,13 +18,14 @@ function translate(request: PeAotWorkerRequest, startedAt: number, helpers?: PeA
             helpers.join(compiler, threads!.control);
         } catch {
             // Some hosts cannot reserve the address space of a shared heap this large.
-            helpers.stop();
             compiler = undefined;
         }
     }
     compiler ??= WwtCompiler.fromAbi11Module(module, cacheId, progress.update);
     scope.postMessage({ type: "compiling", startedAt });
     const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile);
+    // A browser takes seconds to end a worker that is blocked, and the shared heap lives as long.
+    if (compiler.threaded) compiler.endThreads();
     progress.flush();
     scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
 }
@@ -40,8 +41,6 @@ scope.onmessage = (event: MessageEvent<PeAotWorkerRequest>) => {
                 translate(request, startedAt, helpers);
             } catch (error) {
                 fail(helpers ? await helpers.explain(error) : error);
-            } finally {
-                helpers?.stop();
             }
         });
         return;

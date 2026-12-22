@@ -137,40 +137,37 @@ describe("a threaded translation that fails", () => {
     });
 });
 
-describe("the translation's worker stops every helper", () => {
+describe("the translation's worker never terminates a helper", () => {
     class Helper {
-        static readonly running = new Set<Helper>();
+        static started = 0;
+        static terminated = 0;
         onmessage: ((event: { data: "ready" }) => void) | null = null;
-        constructor() { Helper.running.add(this); }
+        constructor() { Helper.started++; }
         postMessage(message: unknown) { if (message === "wake") queueMicrotask(() => this.onmessage!({ data: "ready" })); }
-        terminate() { Helper.running.delete(this); }
+        terminate() { Helper.terminated++; }
     }
     const scope = self as unknown as { postMessage(message: PeAotCompileMessage): void };
 
-    async function translate(threaded: Uint8Array<ArrayBuffer>): Promise<PeAotCompileMessage> {
+    const endings: [string, Parameters<typeof threadedCompilerStub>[0], PeAotCompileMessage["type"]][] = [
+        ["the translation traps", { trap: true }, "error"],
+        ["it goes on alone", { maxPages: 16 }, "done"],
+    ];
+    test.each(endings)("when %s", async (_name, stub, type) => {
         const { postMessage } = scope;
         globalThis.Worker = Helper as unknown as typeof Worker;
+        Helper.started = Helper.terminated = 0;
         const { loadThreaded: _, ...translation } = await request();
-        const module = await WebAssembly.compile(threaded), control = new Int32Array(new SharedArrayBuffer(8));
+        const module = await WebAssembly.compile(threadedCompilerStub(stub)), control = new Int32Array(new SharedArrayBuffer(8));
         try {
-            return await new Promise(resolve => {
+            const message = await new Promise<PeAotCompileMessage>(resolve => {
                 scope.postMessage = message => { if (message.type !== "compiling") resolve(message); };
                 compileWorkerHandler(new MessageEvent("message", { data: { ...translation, threads: { module, count: 4, control } } }));
             });
+            expect(message.type).toBe(type);
         } finally {
             scope.postMessage = postMessage;
         }
-    }
-
-    test("when the translation traps", async () => {
-        expect(await translate(threadedCompilerStub({ trap: true }))).toMatchObject({ type: "error", error: expect.stringMatching(/unreachable/i) });
-        expect(Helper.running.size).toBe(0);
-    });
-
-    test("when it goes on alone", async () => {
-        const { type } = await translate(threadedCompilerStub({ maxPages: 16 }));
-        expect(type).toBe("done");
-        expect(Helper.running.size).toBe(0);
+        expect(Helper).toMatchObject({ started: 3, terminated: 0 });
     });
 });
 

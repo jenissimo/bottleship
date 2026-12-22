@@ -1,13 +1,14 @@
 /**
  * One of the threads of a PE translation: another instance of the threaded compiler on its shared
- * memory (crates/wwt-wasm/src/threads.rs). It works until the translation's worker is terminated.
+ * memory (crates/wwt-wasm/src/threads.rs).
  */
 import { HELPER_FAILED, HELPERS_ALLOWED, type PeAotHelperStart, type PeAotThreadMessage } from "./pe-aot-thread-protocol";
 
 interface ThreadExports {
     __stack_pointer: WebAssembly.Global;
     __wasm_init_tls(tls: number): void;
-    wwt_thread_run(stackTop: number): never;
+    /** Returns when the translation is done. */
+    wwt_thread_run(stackTop: number): void;
     wwt_thread_failed(): void;
 }
 

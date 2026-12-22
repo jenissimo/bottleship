@@ -57,6 +57,7 @@ interface TranslatorExports {
     __tls_size?: WebAssembly.Global;
     __tls_align?: WebAssembly.Global;
     wwt_thread_new?(tlsSize: number, tlsAlign: number): number;
+    wwt_threads_end?(): void;
 }
 
 export class WwtTranslationStackOverflow extends Error {}
@@ -113,6 +114,11 @@ export class WwtCompiler {
         const at = wwt_thread_new!(__tls_size!.value, __tls_align!.value) >>> 0;
         const [stackTop, tls] = new Uint32Array(memory.buffer, at, 2);
         return { module: this.module, memory, stackTop: stackTop!, tls: tls! };
+    }
+
+    /** Lets the helping workers return to their event loop. */
+    endThreads(): void {
+        this.wasm.wwt_threads_end!();
     }
 
     flags(guestLimit: number, guestMmio = false, codeWrites: CodeWrites = "ignore"): number {
