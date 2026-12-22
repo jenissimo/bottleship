@@ -4,8 +4,11 @@ import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
+import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "369d298419ca79cc157b13b3d14576d55a30e86659b6a162fa678efd08f9d049";
+export const WWT_ABI11_SHA256 = "e55af40dd79e9361d4c44fa57e1fdfef87886439cac18f36c6e10ab54d7a7bd3";
+/** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
+export const WWT_ABI11_THREADS_SHA256: string = "66f3b6f992e59e839de96ec65c36afda9eefd550f7c0ef7f6f1f61df633a75de";
 
 export interface WwtAbi {
     version: number;
@@ -76,6 +79,22 @@ export interface WwtMachine {
     run(cpu: number, eip: number): number;
 }
 
+/** Loads a compiler built with threads on the first call. It is optional: any failure means nothing is loaded. */
+export function threadedCompilerLoader(url: string, sha256: string): () => Promise<WebAssembly.Module | undefined> {
+    const load = async () => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const bytes = await response.arrayBuffer();
+        if (await sha256Hex(new Uint8Array(bytes)) !== sha256) throw new Error("unexpected SHA-256");
+        return await WebAssembly.compile(bytes);
+    };
+    let loading: Promise<WebAssembly.Module | undefined> | undefined;
+    return () => loading ??= load().catch((error: unknown) => {
+        console.warn(`[WWT AOT] translating on one thread, no ${url}: ${String(error)}`);
+        return undefined;
+    });
+}
+
 export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast"): Promise<WwtMachine> {
     const prefix = base.endsWith("/") ? base : base + "/";
     const fast = mode === "fast";
@@ -94,6 +113,9 @@ export async function loadWwtProvider(base: string, guestLimit: number, mode: Ww
     const debug = globalThis as { __wwtRegionWindow?: number; __wwtRegionOpt?: number };
     const machine = new BottleShipMachine(compiler, guestLimit,
         fast ? 0x40000 : debug.__wwtRegionWindow, fast ? 0 : debug.__wwtRegionOpt);
+    if (fast && WWT_ABI11_THREADS_SHA256) {
+        machine.loadThreadedCompiler = threadedCompilerLoader(prefix + "wwt_abi11_threads.wasm", WWT_ABI11_THREADS_SHA256);
+    }
     try {
         await machine.init();
         await machine.wallClock?.init();

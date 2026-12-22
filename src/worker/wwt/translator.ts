@@ -1,4 +1,5 @@
 import type { WwtAbi } from "./cpu-provider";
+import type { PeAotThreadStart } from "./pe-aot-thread-protocol";
 import { MAX_INLINE_EDGES } from "./pe-profile";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
@@ -31,10 +32,13 @@ function canMapWasmTrap(): boolean {
 }
 
 const HEAP_LIMIT = 3.75 * 1024 ** 3;
+// At least the threaded compiler's own data and first stack.
+const SHARED_HEAP_INITIAL = 8 << 20;
+const WASM_PAGE = 1 << 16;
 
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
-type PeProgressSink = (phase: number, completed: number, total: number) => void;
+export type PeProgressSink = (phase: number, completed: number, total: number) => void;
 
 interface TranslatorExports {
     memory: WebAssembly.Memory;
@@ -49,9 +53,15 @@ interface TranslatorExports {
         optLevel: number, flags: number, edges: number, edgeCount: number, progress: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
+    // Only the threaded compiler has these.
+    __tls_size?: WebAssembly.Global;
+    __tls_align?: WebAssembly.Global;
+    wwt_thread_new?(tlsSize: number, tlsAlign: number): number;
+    wwt_threads_end?(): void;
 }
 
 export class WwtTranslationStackOverflow extends Error {}
+export class WwtPeRefused extends Error {}
 
 /**
  * What ABI 11 code does when it stores to a page that holds translated code: nothing, mark the
@@ -65,11 +75,14 @@ export type CodeWrites = "ignore" | "record" | "leave";
 export class WwtCompiler {
     readonly abi: WwtAbi;
     readonly memTraps: boolean;
+    /** Built with threads: its heap is a shared memory, which other workers' instances can use too. */
+    readonly threaded: boolean;
     private wasm: TranslatorExports;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly cacheId: string,
         private readonly peProgress?: PeProgressSink, private readonly heapLimit = HEAP_LIMIT) {
+        this.threaded = WebAssembly.Module.imports(module).some(({ kind }) => kind === "memory");
         this.wasm = this.instantiate();
         this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
         this.memTraps = this.abi.version === 11 && canMapWasmTrap();
@@ -94,6 +107,19 @@ export class WwtCompiler {
         ]);
         const cacheId = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
         return new WwtCompiler(module, flatRam, inlinePageWalk, cacheId);
+    }
+
+    /** What another worker needs to help with this compiler's translations. */
+    newThread(): PeAotThreadStart {
+        const { memory, wwt_thread_new, __tls_size, __tls_align } = this.wasm;
+        const at = wwt_thread_new!(__tls_size!.value, __tls_align!.value) >>> 0;
+        const [stackTop, tls] = new Uint32Array(memory.buffer, at, 2);
+        return { module: this.module, memory, stackTop: stackTop!, tls: tls! };
+    }
+
+    /** Lets the helping workers return to their event loop. */
+    endThreads(): void {
+        this.wasm.wwt_threads_end!();
     }
 
     flags(guestLimit: number, guestMmio = false, codeWrites: CodeWrites = "ignore"): number {
@@ -171,7 +197,7 @@ export class WwtCompiler {
             const wasm = this.invokeTranslation(() => withEdges
                 ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))
                 : translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
-            if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
+            if (wasm.length === 0) throw new WwtPeRefused("WWT could not translate the linked PE");
             return wasm;
         } finally {
             if (ex === this.wasm) {
@@ -191,8 +217,14 @@ export class WwtCompiler {
         const progress = this.peProgress;
         const imports = { bottleship: { pe_progress: progress
             ? (phase: number, completed: number, total: number) => { this.checkHeapLimit(); progress(phase, completed, total); }
-            : () => {} } };
-        return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
+            : () => {},
+            // Only helping threads ask, and theirs is in pe-aot-thread.worker.ts.
+            pe_thread_limit: () => 0 } };
+        if (!this.threaded) return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
+        const memory = new WebAssembly.Memory({ initial: SHARED_HEAP_INITIAL / WASM_PAGE,
+            maximum: Math.floor(this.heapLimit / WASM_PAGE), shared: true });
+        const { exports } = new WebAssembly.Instance(this.module, { ...imports, env: { memory } });
+        return { ...exports, memory } as unknown as TranslatorExports;
     }
 
     private invokeTranslation(translate: () => number, checkHeapLimit = false): Uint8Array<ArrayBuffer> {
@@ -201,6 +233,8 @@ export class WwtCompiler {
             result = translate();
         } catch (error) {
             if (!(error instanceof Error) || !/^(Maximum call stack size exceeded\.?|too much recursion)$/i.test(error.message)) {
+                // Other threads may hold a lock of this heap for good.
+                if (this.threaded) this.wasm = this.instantiate();
                 throw error;
             }
             // A Wasm stack overflow can leave the Rust stack pointer and heap

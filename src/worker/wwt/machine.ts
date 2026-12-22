@@ -118,6 +118,11 @@ export class BottleShipMachine implements WwtMachine {
     readonly translationStats = { compiled: 0, relinked: 0, compilerMs: 0, installMs: 0, wasmBytes: 0, jumpAliases: 0,
         smcPageChecks: 0, smcStackEvictions: 0, runtimePeDemand: 0 };
     private readonly peCompiler = new PeAotCompiler();
+    /**
+     * Loads the compiler built with threads, for the PE translations that can use them. Its output is
+     * the same, so cached translations go by the cacheId of `compiler` whichever of the two made them.
+     */
+    loadThreadedCompiler?: () => Promise<WebAssembly.Module | undefined>;
     private peAotWrites: Promise<unknown>[] = [];
     private imageRelinks: Promise<void> = Promise.resolve();
     private fullResets = 0;
@@ -861,7 +866,8 @@ export class BottleShipMachine implements WwtMachine {
             return;
         }
         notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
-        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges };
+        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges,
+            loadThreaded: this.loadThreadedCompiler };
         const store = async (wasm: Uint8Array<ArrayBuffer>) => {
             await writePeAot(key, wasm, profile);
             await bundle?.record(key);

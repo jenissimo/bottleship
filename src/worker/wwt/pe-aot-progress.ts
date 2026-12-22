@@ -6,7 +6,8 @@ export interface PeAotWork {
     total?: number;
 }
 
-const COMPILER_PHASES = ["discover", "lift", "optimize", "emit"] as const;
+// By the compiler's phase numbers.
+const COMPILER_PHASES = ["discover", "lift", "optimize", "emit", "inline"] as const;
 const UPDATE_INTERVAL_MS = 125;
 
 /** Turns the compiler's progress callback into page updates: every stage change, and a few per second within a stage. */
@@ -23,7 +24,7 @@ export function createPeAotWorkReporter(post: (work: PeAotWork) => void, now: ()
     const update = (phase: number, completed: number, total: number) => {
         const compilerPhase = COMPILER_PHASES[phase];
         if (!compilerPhase) return;
-        // The last optimized function starts the inlining pass, which reports nothing until code generation.
+        // The last optimized function starts the inlining pass, whose first report comes later (never, from older compilers).
         const inlining = compilerPhase === "optimize" && total > 0 && completed >= total;
         const stage = inlining ? "inline" : compilerPhase;
         const changed = stage !== lastStage;
