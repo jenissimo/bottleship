@@ -11,6 +11,14 @@ export type QueueHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) =
 /** What must settle before the entry at `ptr` may run; null when it may run now. */
 export type EntryGate = (mem32: Uint32Array, ptr: number) => Promise<void> | null;
 
+/**
+ * Does this dispatcher method bind a ring handler? The render worker keeps the handlers such
+ * calls carry. A rule and not a list: a handler it misses is a call the twin silently never sees.
+ */
+export function isRingRegistration(method: string): boolean {
+    return method === "registerDeferredWriteBufHandler" || /^register\w*WriteBufferFunction$/.test(method);
+}
+
 export interface QueueWalkResult {
     entries: number;
     records: number;

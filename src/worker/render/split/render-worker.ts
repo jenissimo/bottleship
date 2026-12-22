@@ -11,7 +11,7 @@ import type { GammaRampData } from "../../core/gamma-service";
  */
 
 import { WBUF_ARG_PAYLOAD } from "../../core/thunking/wbuf-format";
-import { walkSplitQueue, type EntryGate } from "./queue-walk";
+import { isRingRegistration, walkSplitQueue, type EntryGate } from "./queue-walk";
 import { RENDER_TWIN_KINDS } from "./twin-kinds";
 import { REPLY_LATER, type RenderRequest, type RenderTwinFactory, type RenderTwinHost } from "./render-twin";
 import type { SplitDevice } from "./types";
@@ -133,15 +133,10 @@ function captureRingHandlers(register: (dispatcher: never) => void): void {
         const handler = rest.find((r) => typeof r === "function") as RingHandler | undefined;
         if (handler) handlersByName.set(`${dll.toLowerCase()}:${name}`, handler);
     };
-    const ringRegistrations = new Set([
-        "registerWriteBufferFunction", "registerShadowedWriteBufferFunction", "registerStructCaptureWriteBufferFunction",
-        "registerShaderConstantWriteBufferFunction", "registerUpDrawWriteBufferFunction",
-        "registerShadowListWriteBufferFunction", "registerDeferredWriteBufHandler",
-    ]);
     const dispatcher = new Proxy({} as Record<string, unknown>, {
         get: (_t, prop) => {
             if (typeof prop !== "string") return undefined;
-            if (ringRegistrations.has(prop)) return keep;
+            if (isRingRegistration(prop)) return keep;
             // Guest stubs and FastPath traps belong to the front; declining them is the answer.
             if (prop.includes("Guest") || prop.includes("IncRef")) return undefined;
             if (prop === "wbufDeferring") return () => false;

@@ -9,8 +9,8 @@
 /** Stride = (4 + vec4Count×4) × 4 bytes; vec4Count is the third argument. */
 export const WBUF_ARG_SHADER_CONSTANT = 255;
 
-/** Captured UP draw: [funcId][this][primType][primCount][stride][byteCount][payload…],
- *  stride = 24 + byteCount. */
+/** Four arguments and a payload of variable size: [funcId][this][a][b][c][byteCount][payload…],
+ *  stride = 24 + byteCount. A captured UP draw or a counted capture (integer/boolean constants). */
 export const WBUF_ARG_UP_DRAW = 254;
 
 /** Deferred-queue payload entry (never written by a guest trampoline): funcId, four header
