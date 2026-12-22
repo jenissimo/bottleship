@@ -218,3 +218,48 @@ test("agrees under alloc/free churn that crosses the rebuild threshold", () => {
     }
     expect(live.length).toBeGreaterThan(64); // threshold really was crossed
 });
+
+test("findBlockingRegion answers as the linear sweep does, through churn and protect()", () => {
+    const space = mk();
+    buildMap(space);
+    const sweep = (base: number, size: number): RegionEntry | null => space.getRegions().find((r) =>
+        !r.allowOverlap && r.owner !== "Layout" && r.owner !== "MemoryManager" &&
+        r.base < base + size && r.base + r.size > base) ?? null;
+    const OWNERS = ["PELoader", "VirtualAlloc", "MemoryManager"];
+    const live: number[] = [];
+    let hits = 0, misses = 0;
+    const probe = () => {
+        for (let i = 0; i < 200; i++) {
+            const base = 0x0A00_0000 + ri(0x0100_0000), size = 1 + ri(0x30000);
+            const want = sweep(base, size);
+            expect(space.findBlockingRegion(base, size)?.id ?? null).toBe(want?.id ?? null);
+            if (want) hits++; else misses++;
+        }
+    };
+    probe();
+    for (let round = 0; round < 120; round++) {
+        for (let i = 0; i < 5; i++) {
+            const base = 0x0A00_0000 + ri(0x100) * 0x10000 + ri(8) * 0x1000, size = (1 + ri(12)) * 0x1000;
+            // Registration rejects a plain overlap; skipOverlapCheck lets some regions overlap.
+            const skipOverlapCheck = ri(4) === 0;
+            if (!skipOverlapCheck && space.findRegionsIntersecting(base, size).length > 0) continue;
+            if (live.includes(base)) continue;
+            space.registerRegion({ base, size, perms: "rw", kind: "ROM", owner: OWNERS[ri(3)], skipOverlapCheck });
+            live.push(base);
+        }
+        if (live.length > 60) for (let i = 0; i < 6; i++) space.releaseRegion(live.splice(ri(live.length), 1)[0]!);
+        if (round % 7 === 0) space.protect(live[ri(live.length)]!, 0x1000, "r");
+        probe();
+    }
+    expect(hits).toBeGreaterThan(1000);
+    expect(misses).toBeGreaterThan(1000);
+});
+
+test("findBlockingRegion treats touching ranges as free", () => {
+    const space = mk();
+    space.registerRegion({ base: 0x0200_0000, size: 0x1000, perms: "rx", kind: "ROM", owner: "PELoader" });
+    expect(space.findBlockingRegion(0x01FF_F000, 0x1000)).toBeNull();
+    expect(space.findBlockingRegion(0x0200_1000, 0x1000)).toBeNull();
+    expect(space.findBlockingRegion(0x01FF_F000, 0x1001)?.base).toBe(0x0200_0000);
+    expect(space.findBlockingRegion(0x0200_0FFF, 1)?.base).toBe(0x0200_0000);
+});
