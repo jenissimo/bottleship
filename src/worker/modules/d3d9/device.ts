@@ -922,7 +922,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (result !== D3D_OK) return result;
             setDeviceRenderTarget(devicePtr, renderTargetIndex, 0);
             releaseSurfaceSlot(devicePtr, renderTargetSlot(renderTargetIndex));
-            Logger.verbose(LogCategory.D3D9, `SetRenderTarget(index=${renderTargetIndex}, surface=NULL)`);
             return D3D_OK;
         }
 
@@ -946,7 +945,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         // A cube-face surface carries its face index (GetCubeMapSurface recorded it); -1 = 2D RT.
         const face = meta?.face ?? -1;
         device.noteRtResolve(surfacePtr, true, texturePtr);
-        Logger.verboseLazy(LogCategory.D3D9, () => `SetRenderTarget(index=${renderTargetIndex}, surface=0x${surfacePtr.toString(16)} -> tex=0x${texturePtr.toString(16)} face=${face})`);
         const result = device.setRenderTarget(renderTargetIndex, texturePtr >>> 0, face, meta.multiSampleType);
         if (result !== D3D_OK) return result;
         if (getDeviceRenderTarget(devicePtr, renderTargetIndex) !== surfacePtr) {
@@ -1538,7 +1536,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (pNewZStencil) deviceBoundDepthStencil.set(pDevice, pNewZStencil);
             else deviceBoundDepthStencil.delete(pDevice);
         }
-        Logger.verbose(LogCategory.D3D9, `SetDepthStencilSurface(0x${pNewZStencil.toString(16)})`);
         return D3D_OK;
     };
 

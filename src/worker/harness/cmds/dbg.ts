@@ -26,6 +26,7 @@ import { d3d9BindingRefStats, d3d9RefcountStorageStats } from "../../modules/d3d
 import { d3d9GuestAddRefStats } from "../../modules/d3d9/guest-addref-stub";
 import { d3d9StateBlockShadowStats } from "../../modules/d3d9/state-block-shadow-window";
 import { d3d9GuestReleaseStats } from "../../modules/d3d9/guest-release-stub";
+import { d3d9GuestSurfaceRefStats } from "../../modules/d3d9/guest-surface-ref-stubs";
 import { d3d9StreamRingEnabled } from "../../modules/d3d9/stream-ring";
 import { d3d9PipelineMemoProfileStats, d3d9PipelineMemoStats } from "../../backends/webgpu/d3d9/d3d9-pipeline-memo";
 import type { RegionKind } from "../../core/memory/address-space";
@@ -579,6 +580,7 @@ export function registerDbgCommands(svc: HarnessService): void {
         return {
             addRef: d3d9GuestAddRefStats(!!opts.reset),
             release: d3d9GuestReleaseStats(!!opts.reset),
+            surface: d3d9GuestSurfaceRefStats(),
             storage: d3d9RefcountStorageStats(!!opts.reset),
             requested: {
                 guestRefcount: !g.__d3d9MirrorRefcount,

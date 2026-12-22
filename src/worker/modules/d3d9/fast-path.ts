@@ -67,6 +67,7 @@ import {
 } from '../../backends/webgpu/d3d9/d3d9-com-objects';
 import { registerGuestAddRefStub, guestAddRefOracleActive, noteGuestAddRefOracle } from './guest-addref-stub';
 import { registerGuestReleaseStub, guestReleaseOracleActive, noteGuestReleaseOracle } from './guest-release-stub';
+import { registerGuestSurfaceRefStubs } from './guest-surface-ref-stubs';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -693,6 +694,8 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // Texture9::Release, the other 40 %. Default ON; answers only above zero — the 1→0
     // transition keeps trapping, because that is where the finalizer and disposer run.
     if (baseOnly) registerGuestReleaseStub(baseOnly);
+
+    if (baseOnly) registerGuestSurfaceRefStubs(baseOnly);
 
     // ========================================================================
     // Tier-0 Write-Buffer registrations (the no-trap hot path).

@@ -205,6 +205,8 @@ export interface IncRefStubSpec {
      * above zero — the 1→0 transition traps, because that is where JS runs the finalizer.
      */
     kind?: 'inc' | 'dec';
+    /** Byte offset of the dword naming the object whose refcount moves (default: `this`). */
+    ownerField?: number;
 }
 
 
@@ -5763,6 +5765,7 @@ export class ThunkDispatcher {
                 fieldOffset: spec.fieldOffset,
                 popBytes: spec.popBytes,
                 expectVtableAddr,
+                ownerField: spec.ownerField,
                 predictAddr,
             });
             // The read-modify-write of the guest refcount must not interleave a quantum switch
