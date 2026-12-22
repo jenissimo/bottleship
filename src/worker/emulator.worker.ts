@@ -3679,6 +3679,7 @@ function announceGuestPauseState(paused: boolean): void {
 function pauseEmulator(): void {
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = true;
   system.isPaused = true;
   announceGuestPauseState(true);
@@ -3697,6 +3698,7 @@ function resumeEmulator(): void {
   if (childStartupGate && !childStartupGate.canRun) return;
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = false;
   system.isPaused = false;
   announceGuestPauseState(false);
