@@ -27,6 +27,7 @@ import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
 import { d3d8Census, noteD3D8BufferLock } from './census';
 import { D3DLOCK_READONLY } from './lock-flags';
+import { GUEST_BUFFER_LOCK } from '../d3d-common/guest-buffer-lock';
 import { blankD3DLight, readD3DLight8, readD3DMaterial8 } from './state';
 import { D3D8_MAX_STREAMS } from '../../backends/webgpu/d3d8/vsd-constants';
 import {
@@ -240,8 +241,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
         });
 
     // ── per-DRAW buffer traffic ────────────────────────────────────────────────
-    // FastPath-only (no WBUF): Lock has an out-param the guest reads immediately.
-    // Finish the same write generation at Unlock on both dispatcher paths.
+    // These answer the locks the guest-side trampoline below sends here (DISCARD, plain,
+    // READONLY, errors) and a full ring.
+    // Finish the same write generation at Unlock on every path.
 
     // IDirect3DVertexBuffer8_Lock(this, Offset, Size, ppData, Flags)
     dispatcher.registerFastPath('d3d8', 'IDirect3DVertexBuffer8_Lock',
@@ -413,6 +415,36 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                 m32[(ptr + 16) >> 2], m32[(ptr + 20) >> 2]);
         }, true, 0, { barrier: true });
 
+    // Buffer Lock/Unlock on the ring: the guest answers a NOOVERWRITE lock itself
+    // (d3d-common/guest-buffer-lock.ts), every other lock traps and drains the ring first, so
+    // the bytes an Unlock hands on are still the caller's when the drain runs it.
+    // Kill-switch (A/B): globalThis.__noLockWbuf.
+    if (typeof dispatcher.registerMappedLockWriteBufferFunction === 'function') {
+        for (const [iface, kind] of [['IDirect3DVertexBuffer8', 'vb'], ['IDirect3DIndexBuffer8', 'ib']] as const) {
+            // Lock(this, Offset, Size, ppData, Flags)
+            dispatcher.registerMappedLockWriteBufferFunction('d3d8', `${iface}_Lock`,
+                (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                    const pBuf = m32[ptr >> 2]!;
+                    const d = resourceToDevice.get(pBuf);
+                    const buf = kind === 'vb' ? d?.vbData.get(pBuf) : d?.ibData.get(pBuf);
+                    if (!d || !buf) return;
+                    const offset = m32[(ptr + 4) >> 2]!;
+                    const size = validateLockRange(buf.size, offset, m32[(ptr + 8) >> 2]!);
+                    if (size === null) return;
+                    noteD3D8BufferLock(kind === 'ib', m32[(ptr + 16) >> 2]!);
+                    d.markBufferDirty(kind, pBuf, offset, size, buf.size);
+                }, GUEST_BUFFER_LOCK);
+
+            // Unlock(this)
+            dispatcher.registerWriteBufferFunction('d3d8', `${iface}_Unlock`, 1,
+                (_m8: Uint8Array, m32: Uint32Array, ptr: number) => {
+                    const pBuf = m32[ptr >> 2]!;
+                    if (kind === 'vb') d3d8Census.vbUnlocks++;
+                    else d3d8Census.ibUnlocks++;
+                    resourceToDevice.get(pBuf)?.unlockGeometryBuffer(kind, pBuf);
+                }, true, 0, { barrier: true, readsGuest: true });
+        }
+    }
     // SetTransform (this, State, pMatrix[16 floats]) — capture-at-call (pMatrix is guest
     // scratch). Ring layout: this@+0, State@+4, pMatrix-ptr@+8, payload floats@+12.
     if (typeof dispatcher.registerStructCaptureWriteBufferFunction === 'function') {

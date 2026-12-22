@@ -4,6 +4,7 @@ import { System } from "../../core/system";
 import { freeComObject } from "../../core/com/com-memory";
 import { forgetComObject, getComRefCount, releaseComRef, resourceToDevice } from "./shared-state";
 import { d3d8Census } from "./census";
+import { retireBufferStorage } from "../d3d-common/guest-buffer-lock";
 
 export type BufferKind = "vb" | "ib";
 
@@ -21,6 +22,7 @@ function retireBuffer(device: D3D8DeviceAdapter, kind: BufferKind, ptr: number):
     if (device.role === "render") return;
     if (!device.bufferUnreferenced(kind, ptr) || getComRefCount(ptr) !== 0) return;
     d3d8Census.destroys++;
+    retireBufferStorage(ptr);
     device.destroyBuffer(kind, ptr);
     const process = System.getInstance().process;
     resourceToDevice.delete(ptr);

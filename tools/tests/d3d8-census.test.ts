@@ -51,6 +51,7 @@ beforeEach(() => {
     registerFastPathD3D8Functions({
         registerFastPath: (_dll: string, name: string, fn: Function) => fast.set(name, fn),
         registerWriteBufferFunction: (_dll: string, name: string, _argc: number, fn: Function) => wbuf.set(name, fn),
+        registerMappedLockWriteBufferFunction: (_dll: string, name: string, fn: Function) => wbuf.set(name, fn),
     } as never);
 });
 
@@ -74,6 +75,12 @@ function fastCall(name: string, args: number[]): number | null {
     return fast.get(name)!(0x1fc, new DataView(mem.buffer), mem);
 }
 
+/** Lay a ring entry's arguments at 0x400 for a drain handler. */
+function ringCall(name: string, args: number[]): void {
+    args.forEach((a, i) => Mem.writeUint32(0x400 + i * 4, a));
+    wbuf.get(name)!(mem, new Uint32Array(mem.buffer), 0x400);
+}
+
 test("reset zeroes every counter and a snapshot does not alias the live counters", () => {
     noteD3D8BufferLock(false, D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE);
     noteD3D8BufferLock(true, D3DLOCK_READONLY);
@@ -84,17 +91,19 @@ test("reset zeroes every counter and a snapshot does not alias the live counters
     expect(snap.vbLocks).toBe(1);
 });
 
-test("VB Lock/Unlock count on the slow thunk and the FastPath, with the written range", () => {
+test("VB Lock/Unlock count on all three routes, with the written range", () => {
     const vb = vertexBuffer();
     expect(api.IDirect3DVertexBuffer8_Lock!({} as never, mem, [vb, 0, 64, 0x300, D3DLOCK_DISCARD])).toBe(0);
     expect(api.IDirect3DVertexBuffer8_Unlock!({} as never, mem, [vb])).toBe(0);
     expect(fastCall("IDirect3DVertexBuffer8_Lock", [vb, 64, 32, 0x304, D3DLOCK_NOOVERWRITE])).toBe(0);
     expect(fastCall("IDirect3DVertexBuffer8_Unlock", [vb])).toBe(0);
+    ringCall("IDirect3DVertexBuffer8_Lock", [vb, 96, 0, 0x304, D3DLOCK_NOOVERWRITE]);
+    ringCall("IDirect3DVertexBuffer8_Unlock", [vb]);
     // A read-only lock is a lock, but writes nothing an Unlock payload would carry.
     expect(fastCall("IDirect3DVertexBuffer8_Lock", [vb, 0, 0, 0x308, D3DLOCK_READONLY])).toBe(0);
     expect(snapshotD3D8Census()).toMatchObject({
-        vbLocks: 3, vbUnlocks: 2, vbLockWriteBytes: 64 + 32,
-        bufLockDiscard: 1, bufLockNoOverwrite: 1, bufLockReadOnly: 1,
+        vbLocks: 4, vbUnlocks: 3, vbLockWriteBytes: 64 + 32 + (256 - 96),
+        bufLockDiscard: 1, bufLockNoOverwrite: 2, bufLockReadOnly: 1,
     });
 });
 

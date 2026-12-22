@@ -60,6 +60,7 @@ import {
     noteLock,
     type LockRect,
 } from '../d3d-common/lock-flags';
+import { publishBufferStorage, retireBufferStorage } from '../d3d-common/guest-buffer-lock';
 import { d3d9LockCounters } from './lock-stats';
 import { textureWriteLog } from './texture-write-log';
 import type { D3D9Device } from '../../backends/webgpu/d3d9/d3d9-device';
@@ -451,6 +452,7 @@ export const registerBufferFinalizer = (ptr: number, devicePtr: number, kind: 'v
         // forever — which an app reads as a permanently lost device, not as a leak.
         defaultPoolBufferTally.entered++;
         const pool = (kind === 'vertex' ? vertexBufferMeta : indexBufferMeta).get(ptr)?.pool;
+        retireBufferStorage(ptr);
         try {
             clearResourceContract(ptr);
             clearActiveBufferLock(ptr);
@@ -616,6 +618,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         });
         if ((Pool >>> 0) === 0) defaultPoolBufferTally.created++;
         registerBufferFinalizer(vbPtr, pDevice, 'vertex');
+        publishBufferStorage(vbPtr, guestPtr, Length);
 
         if (!Mem.writeUint32(ppVertexBuffer, vbPtr)) {
             releaseComRef(vbPtr);
@@ -688,6 +691,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         });
         if ((Pool >>> 0) === 0) defaultPoolBufferTally.created++;
         registerBufferFinalizer(ibPtr, pDevice, 'index');
+        publishBufferStorage(ibPtr, guestPtr, Length);
 
         if (!Mem.writeUint32(ppIndexBuffer, ibPtr)) {
             releaseComRef(ibPtr);

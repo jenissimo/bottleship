@@ -12,11 +12,13 @@ import {
     writeShadowListTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
+    writeMappedLockTrampoline,
+    MAPPED_LOCK_ARGS,
     writeUpDrawCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
 } from '../../modules/d3d9/capture-trampolines';
-import type { ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
+import type { MappedLockSpec, ShadowTrampolineSpec } from '../../modules/d3d9/capture-trampolines';
 import { sehOnCatchCompletion, dispatchCxxException, publishStackTrampoline, recordSehUnwindTrace } from '../seh-dispatch';
 import { JMP_REL8, JMP_LOOP, HLT } from './thunk-constants';
 import { parseStdcallCleanup, normalizeApiName } from './thunk-utils';
@@ -155,6 +157,12 @@ export type WriteBufPairRunHandler = (
  *  from its entry pointer, including the struct and shader-constant captures; d3d8: likewise,
  *  including SetTransform's captured matrix — tools/tests/d3d8-wbuf-transport-handlers). */
 const WBUF_TRANSPORT_SAFE_MODULES = new Set(['d3d9', 'd3d8']);
+/** wbufTransportSafe values. READS_GUEST: a handler of such a module that needs guest memory
+ *  itself, so a split drain runs it recorded instead of copying its entry to the twin. */
+const WBUF_NOT_TRANSPORT_SAFE = 0;
+const WBUF_TRANSPORT_SAFE = 1;
+const WBUF_READS_GUEST = 2;
+const locksTrap = (): boolean => (globalThis as { __noLockWbuf?: boolean }).__noLockWbuf === true;
 
 /** Modules whose traps neither read nor change graphics back-end state, so deferred execution
  *  (`__wbufDefer`) lets the queue stay pending across them. Anything not listed is a fence. */
@@ -575,7 +583,7 @@ export class ThunkDispatcher {
     // Pending registrations for stubs that aren't created yet
     private pendingRegistrations: Map<string, { impl: ThunkImplementation; dllName: string; functionName: string }> = new Map();
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
-    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; shadowList?: ShadowListBinding }> = new Map();
+    private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
 
@@ -1268,7 +1276,8 @@ export class ThunkDispatcher {
      *  entries kept at their ring offsets so the parser runs unchanged over either. */
     private wbufTransportU8: Uint8Array | null = null;
     private wbufTransportU32: Uint32Array | null = null;
-    /** 1 = the funcId's drain handler reads only its own entry, so it can run from the copy. */
+    /** WBUF_TRANSPORT_SAFE = the funcId's drain handler reads only its own entry, so it can run
+     *  from the copy. */
     private readonly wbufTransportSafe = new Uint8Array(MAX_THUNK_ID);
     private readonly wbufTransportStats = { drains: 0, bytes: 0, guestBorrows: 0 };
     /** Deferred execution (`__wbufDefer`): ring entries accumulate here, copied out of the guest
@@ -1484,8 +1493,10 @@ export class ThunkDispatcher {
     }
 
     /** Modules whose ring handlers were audited to read nothing but their own entry. */
-    private noteWriteBufTransportSafety(id: number, dllName: string): void {
-        this.wbufTransportSafe[id] = WBUF_TRANSPORT_SAFE_MODULES.has(dllName.toLowerCase()) ? 1 : 0;
+    private noteWriteBufTransportSafety(id: number, dllName: string, readsGuest = false): void {
+        this.wbufTransportSafe[id] = !WBUF_TRANSPORT_SAFE_MODULES.has(dllName.toLowerCase())
+            ? WBUF_NOT_TRANSPORT_SAFE
+            : readsGuest ? WBUF_READS_GUEST : WBUF_TRANSPORT_SAFE;
         this.wbufHandlerGeneration++;
     }
 
@@ -1503,7 +1514,7 @@ export class ThunkDispatcher {
     describeTransportSafeHandlers(): { generation: number; entries: Array<[number, string, number]> } {
         const entries: Array<[number, string, number]> = [];
         for (let id = 1; id < MAX_THUNK_ID; id++) {
-            if (this.wbufTransportSafe[id] !== 1 || !this.writeBufHandlerTable[id] || this.queuePayloadHandlers.has(id)) continue;
+            if (this.wbufTransportSafe[id] !== WBUF_TRANSPORT_SAFE || !this.writeBufHandlerTable[id] || this.queuePayloadHandlers.has(id)) continue;
             const name = this.namesTable[id];
             if (name) entries.push([id, name, this.writeBufArgCountTable[id]]);
         }
@@ -1614,7 +1625,7 @@ export class ThunkDispatcher {
         // two setters across it (the front applied them one trap at a time).
         this.writeBufBarrierTable[id] = 1;
         this.wbufQueueOnly[id] = 1;
-        this.wbufTransportSafe[id] = 1;
+        this.wbufTransportSafe[id] = WBUF_TRANSPORT_SAFE;
     }
 
     setWbufSplitClient(client: WbufSplitClient | null): void {
@@ -1730,7 +1741,7 @@ export class ThunkDispatcher {
         for (let off = tail; off < head;) {
             const id = mem32[(base + off) >> 2] >>> 0;
             const argCount = id > 0 && id < MAX_THUNK_ID ? this.writeBufArgCountTable[id] : 0;
-            const stride = argCount > 0 && this.writeBufHandlerTable[id] && this.wbufTransportSafe[id] === 1
+            const stride = argCount > 0 && this.writeBufHandlerTable[id] && this.wbufTransportSafe[id] === WBUF_TRANSPORT_SAFE
                 ? this.getWbufEntryStride(mem32, base, off, argCount) : -1;
             if (stride <= 0) {
                 this.wbufDeferStats.unsafeFlushes++;
@@ -1753,8 +1764,42 @@ export class ThunkDispatcher {
         this.tryResetWbufHead(mem32, headWordIdx, head);
     }
 
-    /** Entries of modules not marked transport-safe that the current drain applied. */
+    /** Entries of modules not marked transport-safe in the current drain's run. */
     private drainUnsafeSeen = 0;
+    /** The split client while the front drains its ring, and where the run of entries the twin
+     *  has not been given yet starts. */
+    private drainSplit: WbufSplitClient | null = null;
+    private drainRunStart = 0;
+
+    /** Queue the entries [drainRunStart, to) the front applied for the render twin. */
+    private queueDrainedRun(mem32: Uint32Array, base: number, to: number): void {
+        const from = this.drainRunStart;
+        if (to > from) {
+            // Only transport-safe entries seen (the usual case): the range is the twin's as is.
+            if (this.drainUnsafeSeen === 0) this.appendRingBytes(base, from, to);
+            else this.queueSplitRingRange(mem32, base, from, to);
+        }
+        this.drainUnsafeSeen = 0;
+        this.drainRunStart = to;
+    }
+
+    /** A split drain's WBUF_READS_GUEST entry: the twin has no guest memory, so it gets the
+     *  calls the handler records (with the bytes they captured), queued in the entry's place. */
+    private runDrainedRecorded(
+        split: WbufSplitClient, handler: WriteBufHandler,
+        mem8: Uint8Array, mem32: Uint32Array, base: number, offset: number, stride: number,
+    ): void {
+        split.drainEnd();
+        this.queueDrainedRun(mem32, base, offset);
+        this.drainRunStart = offset + stride;
+        // What the twin has been given must not be applied again if a later handler throws.
+        this.wbufTail = offset + stride;
+        try {
+            handler(mem8, mem32, base + offset + 4);
+        } finally {
+            split.drainBegin();
+        }
+    }
 
     /** Split mode: after the front applied ring entries [from, to), queue the ones of
      *  transport-safe modules (d3d9) for the render twin, runs copied as blocks. */
@@ -1769,7 +1814,7 @@ export class ThunkDispatcher {
                 Logger.error(LogCategory.THUNK, `[WBUF] split: unparsable ring entry id=${id} at +${off}; the twin misses [${off}, ${to})`);
                 break;
             }
-            const safe = this.wbufTransportSafe[id] === 1;
+            const safe = this.wbufTransportSafe[id] === WBUF_TRANSPORT_SAFE;
             if (safe && runStart < 0) runStart = off;
             if (!safe && runStart >= 0) { this.appendRingBytes(base, runStart, off); runStart = -1; }
             off += stride;
@@ -1903,7 +1948,10 @@ export class ThunkDispatcher {
         // Counts say WHAT the ring carries; only the order says what shape a run detector
         // would have to match, which is why this is a separate, separately-armed tier.
         if (this.wbufSequenceWant > 0) this.recordWriteBufSequence(rMem32, rBase, offset, head);
-        const coalescing = this.wbufCoalescingEnabled && this.buildWbufCoalesceIndex(rMem32, rBase, offset, head);
+        // The index is one per dispatcher: a queue run started from inside a split drain must
+        // not rebuild it under the drain that is still using it.
+        const coalescing = this.wbufCoalescingEnabled && !(transport && this.drainSplit !== null)
+            && this.buildWbufCoalesceIndex(rMem32, rBase, offset, head);
         while (offset < head) {
             const funcId: number = rMem32[(rBase + offset) >> 2] >>> 0;
             if (funcId > 0 && funcId < MAX_THUNK_ID) {
@@ -2084,12 +2132,15 @@ export class ThunkDispatcher {
                         segment++;
                         this.wbufBarrierEntriesTotal++;
                     }
-                    if (this.wbufTransportSafe[funcId] !== 1) this.drainUnsafeSeen++;
+                    const safety = this.wbufTransportSafe[funcId];
+                    if (safety === WBUF_NOT_TRANSPORT_SAFE) this.drainUnsafeSeen++;
                     const coalesceMask = coalescing ? this.writeBufCoalesceMaskTable[funcId] : 0;
                     if (coalesceMask && this.wbufCoalesceLatest(rMem32, rBase + offset + 4, funcId, coalesceMask, segment) !== offset) {
                         this.wbufCoalescedSkipsTotal++;
-                    } else if (transport && this.wbufTransportSafe[funcId] === 0) {
+                    } else if (transport && safety !== WBUF_TRANSPORT_SAFE) {
                         handler(guestMem8, mem32, this.writeBufDataBase + offset + 4);
+                    } else if (safety === WBUF_READS_GUEST && this.drainSplit !== null) {
+                        this.runDrainedRecorded(this.drainSplit, handler, rMem8, rMem32, rBase, offset, stride);
                     } else {
                         handler(rMem8, rMem32, rBase + offset + 4);
                     }
@@ -2160,17 +2211,17 @@ export class ThunkDispatcher {
         // entry is still handed the guest ring, which the copy leaves intact until the reset.
         const split = this.wbufSplitting() ? this.wbufSplitClient : null;
         if (split) {
-            const start = offset;
+            this.drainRunStart = offset;
             this.drainUnsafeSeen = 0;
+            this.drainSplit = split;
             split.drainBegin();
             try {
                 offset = this.applyWriteBufEntries(rMem8, rMem32, rBase, offset, head, false, guestMem8, mem32, verbose);
             } finally {
+                this.drainSplit = null;
                 split.drainEnd();
             }
-            // Only transport-safe entries seen (the usual case): the range is the twin's as is.
-            if (this.drainUnsafeSeen === 0) this.appendRingBytes(rBase, start, offset);
-            else this.queueSplitRingRange(mem32, rBase, start, offset);
+            this.queueDrainedRun(mem32, rBase, offset);
             this.wbufTail = offset;
             this.tryResetWbufHead(mem32, headWordIdx, mem32[headWordIdx]);
             return;
@@ -4705,6 +4756,7 @@ export class ThunkDispatcher {
      * @param coalesceArgMask Optional bitmask over arg0..arg2 that defines the state slot.
      *                        During one drain only the last entry per (funcId + selected args)
      *                        is applied; use only for scalar last-write-wins state setters.
+     * @param opts.readsGuest The handler reads guest memory besides its entry (Unlock).
      */
     registerWriteBufferFunction(
         dllName: string,
@@ -4713,7 +4765,7 @@ export class ThunkDispatcher {
         handler: WriteBufHandler,
         isStdcall: boolean = true,
         coalesceArgMask: number = 0,
-        opts?: { trampolineOverride?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; shadowList?: ShadowListBinding },
+        opts?: { trampolineOverride?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; shadowList?: ShadowListBinding; readsGuest?: boolean },
     ): boolean {
         if (this.writeBufControlAddr === 0) {
             Logger.warn(LogCategory.THUNK,
@@ -4735,7 +4787,9 @@ export class ThunkDispatcher {
             shadowSpec: opts?.shadowSpec,
             barrier: opts?.barrier,
             shadowList: opts?.shadowList,
+            readsGuest: opts?.readsGuest,
         });
+        if (opts?.readsGuest && locksTrap()) return false;
 
         // EVERY stub for the name, not just the first: an export reached through both an
         // import table and GetProcAddress/wglGetProcAddress owns two stubs with different
@@ -4807,7 +4861,7 @@ export class ThunkDispatcher {
             const id = stub.functionId;
             this.writeBufHandlerTable[id]  = handler;
 
-            this.noteWriteBufTransportSafety(id, dllName);
+            this.noteWriteBufTransportSafety(id, dllName, opts?.readsGuest);
             this.writeBufArgCountTable[id] = argCount;
             this.writeBufCoalesceMaskTable[id] = coalesceArgMask & 0x7;
             this.writeBufBarrierTable[id] = opts?.barrier ? 1 : 0;
@@ -5468,6 +5522,44 @@ export class ThunkDispatcher {
         Logger.log(LogCategory.THUNK,
             `[WBUF] Registered StructCapture [${id}] ${dllName}:${funcName} ` +
             `(args=${argCount} ptrIdx=${ptrArgIndex} payload=${payloadDwords}dw, trampoline=0x${h.trampAddr.toString(16)})`);
+    }
+
+    /**
+     * A stdcall Lock(this, Offset, Size, ppData, Flags) the guest answers itself where it may
+     * (writeMappedLockTrampoline) and leaves in the ring for `handler`; every other lock keeps
+     * trapping, so the FastPath handler must stay registered. The module owes `spec`'s object
+     * fields: published once the storage exists, size cleared before it goes away.
+     * Kill switch `globalThis.__noLockWbuf`, read at every (re-)registration; it covers the
+     * `readsGuest` registrations (Unlock) as well, so the disabled path traps for both.
+     */
+    registerMappedLockWriteBufferFunction(
+        dllName: string,
+        funcName: string,
+        handler: WriteBufHandler,
+        spec: MappedLockSpec,
+    ): void {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        this.pendingWriteBufRegistrations.set(key, {
+            handler, dllName, functionName: funcName, argCount: MAPPED_LOCK_ARGS, isStdcall: true, mappedLock: spec,
+        });
+        if (this.writeBufControlAddr === 0 || !this.thunkMemoryManager || !this.getMemory || locksTrap()) return;
+        const h = writeMappedLockTrampoline(
+            this.thunkMemoryManager.stubAllocator,
+            this.getMemory, this.writeBufControlAddr, this.writeBufDataBase, this.writeBufCapacity, spec);
+        try { System.getInstance().scheduler?.registerNonPreemptibleRange(h.codeRegionBase, h.codeRegionEnd); } catch { /* non-fatal */ }
+        const id = this.patchStubToTrampoline(dllName, funcName, h.trampAddr);
+        if (id < 0) {
+            Logger.verbose(LogCategory.THUNK, `MappedLock stub not found for ${dllName}:${funcName}, registration deferred`);
+            return;
+        }
+        this.writeBufHandlerTable[id] = handler;
+        this.noteWriteBufTransportSafety(id, dllName, true);
+        this.writeBufArgCountTable[id] = MAPPED_LOCK_ARGS;
+        this.writeBufCoalesceMaskTable[id] = 0;
+        // A draw after the lock may read what the holder writes: setters must not merge across it.
+        this.writeBufBarrierTable[id] = 1;
+        Logger.log(LogCategory.THUNK,
+            `[WBUF] Registered MappedLock [${id}] ${dllName}:${funcName} (trampoline=0x${h.trampAddr.toString(16)})`);
     }
 
     /**
@@ -8582,6 +8674,11 @@ export class ThunkDispatcher {
             return;
         }
 
+        if (pending.mappedLock) {
+            this.registerMappedLockWriteBufferFunction(pending.dllName, pending.functionName, pending.handler, pending.mappedLock);
+            return;
+        }
+
         if (pending.upDraw) {
             this.registerUpDrawWriteBufferFunction(pending.dllName, pending.functionName, pending.handler);
             return;
@@ -8608,7 +8705,7 @@ export class ThunkDispatcher {
             pending.handler,
             pending.isStdcall,
             pending.coalesceArgMask ?? 0,
-            pending.barrier ? { barrier: true } : undefined,
+            pending.barrier || pending.readsGuest ? { barrier: pending.barrier, readsGuest: pending.readsGuest } : undefined,
         );
     }
 

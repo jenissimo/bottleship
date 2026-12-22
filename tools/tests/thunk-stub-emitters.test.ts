@@ -23,6 +23,7 @@ import {
     writeConstantShadowTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
+    writeMappedLockTrampoline,
     writeUpDrawCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
@@ -180,6 +181,13 @@ const cases: Record<string, (ctx: Ctx) => Snapshot> = {
             { argCount: 3, ptrArgIndices: [0, 1, 2], payloadDwords: 12 });
         return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
     },
+    mappedLockTrampoline: (ctx) => {
+        // Buffer Lock shape: storage at +0x10, size at +0x14; NOOVERWRITE in, DISCARD|READONLY out.
+        const r = writeMappedLockTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { baseField: 0x10, sizeField: 0x14, needFlags: 0x1000, trapFlags: 0x2010 });
+        return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
+    },
     upDrawCaptureTrampoline: (ctx) => {
         const r = writeUpDrawCaptureTrampoline(ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP);
         return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
@@ -224,6 +232,7 @@ const EXPECTED: Record<string, Snapshot> = {
     shadowListRestoreTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4256},"hashes":{"code":"da4aa3179013a93bb4b6c6dea8b5cc4f272e01ec68b28c3294f2adbfacc4b380"}},
     structCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4320},"hashes":{"code":"5d293abd758de09ed96fd7f134676f6d330dc1e97ae570b1f8f3bb34b928257a"}},
     multiStructCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4480},"hashes":{"code":"f15062fa65701ca1c3033e2c81bd3c8ed02a102007335fa836622d26a3b0c309"}},
+    mappedLockTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4320},"hashes":{"code":"01d36a84c94212a52e493c445410da1460d302f958de99c946372ce693acbbae"}},
     upDrawCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4480},"hashes":{"code":"b00b7b67d4d3b24635e50aff18d2d926fca36bdeacb3b6c9fbf1e79885d0220a"}},
     incRefStubTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4192},"hashes":{"code":"42e25fac653277fa0f5bc7c5d0c3b6761ee9c21b68513615269982e48376e0c6"}},
     incRefStubTrampolineVerify: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4192},"hashes":{"code":"91cc1754b0c9d3e1d6076ca455c4ca097878066bc626173c19390dfe2ea7f439"}},
