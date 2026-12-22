@@ -26,11 +26,11 @@ RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build.py public/wwt-provider
 
 Use Python 3.12 or newer and Rust 1.99.0 on x86-64 Linux for a byte-for-byte rebuild. For a shallow or single-branch submodule clone, fetch the needed branch history before building. Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `BS_WWT_PROVIDER_DIR` to package a protected compiler from a separate output directory. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from its optional submodule. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
 
-The fast build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares both rebuilt BottleShip providers with the checked-in binaries.
+The fast build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares the rebuilt BottleShip providers with the checked-in binaries.
 
 ### The fast compiler with threads
 
-`build-fast.py --threads` builds the source of `wwt_abi11.wasm` a second time as `wwt_abi11_threads.wasm`. Several workers can share one translation of a PE image in it. Its output is the same byte for byte, so cached translations do not depend on which of the two made them. The host loads it for such a translation when the browser offers shared memory and more than one processor. Everything else, including demand translation, uses `wwt_abi11.wasm`.
+`build-fast.py --threads` builds the source of `wwt_abi11.wasm` a second time as `wwt_abi11_threads.wasm`. Several workers can share one translation of a PE image in it. Its output is the same byte for byte, so cached translations do not depend on which of the two made them. The host loads it for PE files of 128 KB or more when the browser offers shared memory and more than one processor, unless it reports less than 4 GB of memory. Everything else, including demand translation, uses `wwt_abi11.wasm`.
 
 ```sh
 rustup component add rust-src --toolchain 1.99.0

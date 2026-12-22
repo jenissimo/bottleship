@@ -15,10 +15,11 @@ The CPU compiler comes from the `wwt` and `wwt-wasm` crates in
 [WebWindows](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3).
 Both crates inherit the workspace's MIT OR Apache-2.0 license. The packaged compiler
 uses the Apache-2.0 option. `wwt_abi11.wasm` includes BottleShip's scheduler,
-flat data segment, x87, and PE progress changes. `wwt_wasm.wasm` is the protected
+flat data segment, x87, and PE progress changes. `wwt_abi11_threads.wasm` is the same
+source built for several threads. `wwt_wasm.wasm` is the protected
 compiler with BottleShip's memory and CPU-state changes. Source and reproducible
 build instructions are in [tools/build-wwt-cpu](tools/build-wwt-cpu/README.md).
-License notices for both binaries ship in `public/wwt-compiler-NOTICES.txt`. BottleShip supplies the worker and HLE.
+License notices for these binaries ship in `public/wwt-compiler-NOTICES.txt`. BottleShip supplies the worker and HLE.
 
 ### v86 (legacy comparison build, `vendor/v86`, `public/v86.wasm` and `libv86.mjs`)
 - x86 CPU/system emulator. Git submodule of the BottleShip fork of
