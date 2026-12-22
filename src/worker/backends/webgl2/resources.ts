@@ -42,7 +42,7 @@ export class BufferResource {
     get mapState() {
         return this.mapped ? "mapped" : "unmapped";
     }
-    bind(target: number) {
+    ensureBuffer() {
         const gl = this.gl;
         if (!this.handle) {
             this.handle = gl.createBuffer();
@@ -54,8 +54,12 @@ export class BufferResource {
             gl.bufferSubData(gl.COPY_WRITE_BUFFER, 0, this.readback);
             this.readback = undefined;
         }
-        gl.bindBuffer(target, this.handle);
         return this.handle;
+    }
+    bind(target: number) {
+        const handle = this.ensureBuffer();
+        this.gl.bindBuffer(target, handle);
+        return handle;
     }
     takePixels(offset: number, data: Uint8Array) {
         if ((this.usage & 1) && offset === 0 && data.byteLength === this.size) {
@@ -128,6 +132,8 @@ export class Texture {
     readonly dimension: GPUTextureDimension;
     readonly sampleCount: number;
     readonly mipLevelCount: number;
+    baseLevel = 0;
+    maxLevel: number;
     readonly layout: number[];
     readonly target: number;
     constructor(
@@ -140,6 +146,7 @@ export class Texture {
         this.usage = d.usage;
         this.sampleCount = d.sampleCount ?? 1;
         this.mipLevelCount = d.mipLevelCount ?? 1;
+        this.maxLevel = this.mipLevelCount - 1;
         const formats: Partial<Record<GPUTextureFormat, number[]>> = {
             rgba8unorm: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, 4],
             bgra8unorm: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, 4],
