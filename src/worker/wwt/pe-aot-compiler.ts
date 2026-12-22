@@ -1,5 +1,6 @@
 import type { PeAotWork } from "./pe-aot-progress";
-import { CONTROL_CELLS, HELPER_FAILED, HELPERS_ALLOWED } from "./pe-aot-thread-protocol";
+import { peAotHost, peAotThreadCounts } from "./pe-aot-thread-count";
+import type { PeAotHelperRequest, PeAotThreadError } from "./pe-aot-thread-protocol";
 import type { CodeWrites } from "./translator";
 
 interface PeAotTranslation {
@@ -18,7 +19,8 @@ export interface PeAotCompileRequest extends PeAotTranslation {
 }
 
 export interface PeAotWorkerRequest extends PeAotTranslation {
-    threads?: { module: WebAssembly.Module; count: number; control: Int32Array<SharedArrayBuffer> };
+    /** A port to each helping thread. */
+    threads?: { module: WebAssembly.Module; ports: MessagePort[] };
 }
 
 export interface PeAotCompileUpdate {
@@ -30,7 +32,8 @@ export interface PeAotCompileUpdate {
 export type PeAotCompileMessage =
     | PeAotCompileUpdate
     | { type: "done"; wasm: Uint8Array<ArrayBuffer> }
-    | { type: "error"; error: string };
+    /** `refused`: the compiler looked at the file and cannot translate it. */
+    | { type: "error"; error: string; refused?: boolean };
 
 // A cold linked translation is optional. Keep a pathological PE from delaying
 // guest entry indefinitely; demand translation remains available on ABI 11.
@@ -47,6 +50,8 @@ export class PeAotCompileSkippedError extends Error {
         super("Starting without foreground PE translation");
     }
 }
+
+class PeAotRefusedError extends Error {}
 
 const BACKGROUND_COMPILE_BUDGET_MS = 120_000;
 
@@ -66,93 +71,93 @@ interface CompileJob {
     yieldToGuest: () => void;
 }
 
-const FOREGROUND_THREADS = 12;
-const BACKGROUND_THREADS = 3;
 // A slow download must not take longer than what the threads save.
-const THREADED_LOAD_BUDGET_MS = 3000;
-// How long a translation whose helper trapped may take to say so itself.
-const FAILURE_GRACE_MS = 1000;
+const LOAD_BUDGET_MS_PER_MB = 500;
 
-/** Threads for a translation the player waits for, and for one beside the running program. */
-export function peAotThreads(): { foreground: number; background: number } {
-    if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) return { foreground: 1, background: 1 };
-    const cores = (globalThis as { __wwtPeAotThreads?: number }).__wwtPeAotThreads ?? globalThis.navigator?.hardwareConcurrency ?? 1;
-    return { foreground: Math.min(FOREGROUND_THREADS, cores), background: Math.min(BACKGROUND_THREADS, Math.max(1, cores >> 2)) };
+/** The threads that may help with a translation, once their compiler is loaded. */
+interface Helpers {
+    allowed: Int32Array<SharedArrayBuffer>;
+    module: Promise<WebAssembly.Module | undefined>;
 }
 
-/** Resolves when a helping thread has trapped, where the browser can tell. */
-async function helperFailure(control: Int32Array<SharedArrayBuffer>): Promise<void> {
-    const { waitAsync } = Atomics as unknown as { waitAsync?: (cells: Int32Array, index: number, value: number) => { value: unknown } };
-    if (!waitAsync) return new Promise(() => {});
-    await waitAsync(control, HELPER_FAILED, 0).value;
-}
-
-/** One worker's attempt at a translation. It has a control when threads may help, once their compiler is loaded. */
-function startWorker(translation: PeAotTranslation, control: Int32Array<SharedArrayBuffer> | undefined,
-    threaded: Promise<WebAssembly.Module | undefined> | undefined, onProgress: (update: PeAotCompileUpdate) => void): Omit<CompileJob, "yieldToGuest"> {
+/** One attempt at a translation, with workers of its own. */
+function startWorkers(translation: PeAotTranslation, helpers: Helpers | undefined,
+    onProgress: (update: PeAotCompileUpdate) => void): Omit<CompileJob, "yieldToGuest"> {
     const worker = new Worker(new URL("./pe-aot-compiler.worker.ts", import.meta.url), { type: "module" });
-    let cancel!: () => void;
-    let stopped = false;
+    const workers = [worker];
+    let stop!: () => void;
     const result = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
-        cancel = () => reject(new Error("PE translation cancelled"));
+        let stopped = false;
+        stop = () => {
+            if (stopped) return;
+            stopped = true;
+            for (const started of workers) {
+                started.onmessage = started.onerror = started.onmessageerror = null;
+                started.terminate();
+            }
+            reject(new Error("PE translation cancelled"));
+        };
+        // Not from the translation's worker: Chrome can keep a worker that ends together with its own
+        // workers, and with it the shared heap, until the page is closed. The heap does not pass
+        // through here either, where it would live until the next garbage collection.
+        const startHelper = (allowed: Helpers["allowed"]): MessagePort => {
+            const helper = new Worker(new URL("./pe-aot-thread.worker.ts", import.meta.url), { type: "module" });
+            const { port1, port2 } = new MessageChannel();
+            helper.onmessage = ({ data }: MessageEvent<PeAotThreadError>) => reject(new Error(data.error));
+            helper.postMessage({ port: port1, allowed } satisfies PeAotHelperRequest, [port1]);
+            workers.push(helper);
+            return port2;
+        };
         worker.onmessage = (event: MessageEvent<PeAotCompileMessage>) => {
             const message = event.data;
             switch (message.type) {
                 case "compiling": onProgress(message); break;
                 case "done": resolve(message.wasm); break;
-                case "error": reject(new Error(message.error)); break;
+                case "error": reject(message.refused ? new PeAotRefusedError(message.error) : new Error(message.error)); break;
             }
         };
         worker.onerror = event => reject(new Error(event.message || "PE translation worker failed"));
         worker.onmessageerror = () => reject(new Error("Could not read PE translation worker result"));
         // Keep the original bytes for the mapped-image verification before installation.
-        if (!control) {
+        if (!helpers) {
             worker.postMessage(translation satisfies PeAotWorkerRequest);
             return;
         }
-        void threaded!.then(module => {
+        void helpers.module.then(module => {
             if (stopped) return;
             // Fewer when the wait for this translation has ended meanwhile.
-            const threads = module && { module, count: Atomics.load(control, HELPERS_ALLOWED) + 1, control };
-            worker.postMessage({ ...translation, threads } satisfies PeAotWorkerRequest);
-        });
-        void helperFailure(control).then(() => {
-            if (!stopped) setTimeout(() => reject(new Error("A thread of the PE translation failed")), FAILURE_GRACE_MS);
+            const count = module ? Atomics.load(helpers.allowed, 0) : 0;
+            const ports = Array.from({ length: count }, () => startHelper(helpers.allowed));
+            const threads = module && count ? { module, ports } : undefined;
+            worker.postMessage({ ...translation, threads } satisfies PeAotWorkerRequest, ports);
         });
     });
-    const stop = () => {
-        if (stopped) return;
-        stopped = true;
-        worker.onmessage = worker.onerror = worker.onmessageerror = null;
-        worker.terminate();
-        cancel();
-        // Ends the wait for a failure.
-        if (control) Atomics.notify(control, HELPER_FAILED);
-    };
     void result.then(stop, stop);
     return { result, stop };
 }
 
 function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, waiting: boolean,
-    onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
-    const { foreground, background } = peAotThreads();
-    const count = waiting ? foreground : background;
+    onProgress: ((update: PeAotCompileUpdate) => void) | undefined, onThreadsFailed: () => void): CompileJob {
+    const forced = (globalThis as { __wwtPeAotThreads?: number }).__wwtPeAotThreads;
+    const counts = forced ? { waiting: forced, running: forced } : peAotThreadCounts(peAotHost(), translation.file.length);
+    const count = waiting ? counts.waiting : counts.running;
     const report = (update: PeAotCompileUpdate) => onProgress?.(update);
-    let control: Int32Array<SharedArrayBuffer> | undefined;
-    let threaded: Promise<WebAssembly.Module | undefined> | undefined;
+    let helpers: Helpers | undefined;
     if (loadThreaded && count > 1) {
-        control = new Int32Array(new SharedArrayBuffer(CONTROL_CELLS * 4));
-        control[HELPERS_ALLOWED] = count - 1;
-        const late = new Promise<undefined>(resolve => { setTimeout(resolve, THREADED_LOAD_BUDGET_MS); });
-        threaded = Promise.race([loadThreaded(), late]).catch(() => undefined);
+        const late = new Promise<undefined>(resolve => { setTimeout(resolve, translation.file.length / 2 ** 20 * LOAD_BUDGET_MS_PER_MB); });
+        helpers = {
+            allowed: new Int32Array(new SharedArrayBuffer(4)).fill(count - 1),
+            module: Promise.race([loadThreaded(), late]).catch(() => undefined),
+        };
     }
     let stopped = false;
-    let attempt = startWorker(translation, control, threaded, report);
+    let attempt = startWorkers(translation, helpers, report);
     const result = attempt.result.catch(async (error: unknown) => {
-        if (stopped || !await threaded || stopped) throw error;
+        if (stopped || error instanceof PeAotRefusedError || !await helpers?.module || stopped) throw error;
         // Threads take more memory and have stacks of their own: one thread may well succeed.
+        onThreadsFailed();
         console.warn(`[WWT AOT] translating again on one thread: ${String(error)}`);
-        attempt = startWorker(translation, undefined, undefined, report);
+        attempt = startWorkers(translation, undefined, report);
         return attempt.result;
     });
     return {
@@ -163,7 +168,7 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
         },
         yieldToGuest: () => {
             onProgress = undefined;
-            if (control) Atomics.store(control, HELPERS_ALLOWED, background - 1);
+            if (helpers) Atomics.store(helpers.allowed, 0, counts.running - 1);
         },
     };
 }
@@ -171,6 +176,13 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
 export class PeAotCompiler {
     private backgroundKey: string | undefined;
     private readonly active = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
+    // What stopped them, mostly a lack of memory, would stop them again with the next file.
+    private threadsFailed = false;
+
+    private start(request: PeAotCompileRequest, waiting: boolean, onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
+        const allowed = this.threadsFailed ? { ...request, loadThreaded: undefined } : request;
+        return startCompile(allowed, waiting, onProgress, () => { this.threadsFailed = true; });
+    }
 
     private keepInBackground(job: CompileJob, key: string, publish: NonNullable<CompileOptions["publish"]>,
         budgetMs: number): Promise<void> {
@@ -191,7 +203,7 @@ export class PeAotCompiler {
         if (skipSignal?.aborted) return Promise.reject(new PeAotCompileSkippedError());
         const existing = key === undefined ? undefined : this.active.get(key);
         if (existing) return existing;
-        const job = startCompile(request, true, onProgress);
+        const job = this.start(request, true, onProgress);
         const foreground = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
             const finishWaiting = () => {
                 clearTimeout(timer);
@@ -235,7 +247,7 @@ export class PeAotCompiler {
     refresh(request: PeAotCompileRequest, key: string,
         publish: NonNullable<CompileOptions["publish"]>, budgetMs = BACKGROUND_COMPILE_BUDGET_MS): Promise<void> | undefined {
         if (this.backgroundKey !== undefined || this.active.has(key)) return;
-        const job = startCompile(request, false);
+        const job = this.start(request, false);
         const defer = Promise.reject<Uint8Array<ArrayBuffer>>(new PeAotCompileTimeoutError(COLD_COMPILE_BUDGET_MS));
         void defer.catch(() => undefined);
         this.active.set(key, defer);

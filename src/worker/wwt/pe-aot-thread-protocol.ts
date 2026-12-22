@@ -1,9 +1,9 @@
-// Cells that the workers of a translation share with the one that asked for it.
-/** How many threads may help, now. */
-export const HELPERS_ALLOWED = 0;
-/** Not zero once a helping thread has trapped: the translation cannot finish. */
-export const HELPER_FAILED = 1;
-export const CONTROL_CELLS = 2;
+/** What makes a helping thread start, over the port to the translation's worker. */
+export interface PeAotHelperRequest {
+    port: MessagePort;
+    /** One cell: how many threads may help, now. */
+    allowed: Int32Array<SharedArrayBuffer>;
+}
 
 /** An instance of the threaded compiler and its own part of the shared memory. */
 export interface PeAotThreadStart {
@@ -13,9 +13,7 @@ export interface PeAotThreadStart {
     tls: number;
 }
 
-export interface PeAotHelperStart extends PeAotThreadStart {
-    control: Int32Array<SharedArrayBuffer>;
+/** Why a helping thread stopped. The translation cannot finish without it. */
+export interface PeAotThreadError {
+    error: string;
 }
-
-/** "ready" answers "wake". An error is why the thread stopped. */
-export type PeAotThreadMessage = "ready" | { error: string };

@@ -2,12 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { threadedCompilerLoader, WWT_ABI11_THREADS_SHA256 } from "../../src/worker/wwt/cpu-provider";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import {
-    PeAotCompiler, PeAotCompileSkippedError, peAotThreads,
+    PeAotCompiler, PeAotCompileSkippedError,
     type PeAotCompileMessage, type PeAotCompileRequest, type PeAotWorkerRequest,
 } from "../../src/worker/wwt/pe-aot-compiler";
 import type { PeAotWork } from "../../src/worker/wwt/pe-aot-progress";
+import type { PeAotHelperRequest } from "../../src/worker/wwt/pe-aot-thread-protocol";
+import { peAotHost, peAotThreadCounts } from "../../src/worker/wwt/pe-aot-thread-count";
 import { sha256Hex } from "../../src/worker/savestate/chunk-store";
-import { compileWorkerHandler } from "./helpers/pe-aot-compile-worker";
 import { peWithCalls } from "./helpers/pe-with-calls";
 import { threadedCompilerStub } from "./helpers/threaded-compiler-stub";
 
@@ -31,16 +32,23 @@ async function onOneThread({ module, file, profile }: PeAotCompileRequest): Prom
     return WwtCompiler.fromAbi11Module(module, "test").translatePe(file, profile, GUEST, false, false);
 }
 
-/** Runs real workers and keeps what this thread sent them. */
+/** Runs real workers. Tells what each translation was asked for, and how many workers were not terminated. */
 function watchWorkers() {
-    const seen: { worker: Worker; request?: PeAotWorkerRequest; terminated: boolean }[] = [];
+    const all: { request?: PeAotWorkerRequest | PeAotHelperRequest; terminated: boolean }[] = [];
+    const seen = {
+        translations: () => all.flatMap(({ request }) => request && "file" in request ? [1 + (request.threads?.ports.length ?? 0)] : []),
+        left: () => all.filter(({ terminated }) => !terminated).length,
+    };
     globalThis.Worker = class extends RealWorker {
-        private readonly entry: (typeof seen)[number];
+        private readonly entry: (typeof all)[number];
         constructor(url: string | URL, options?: WorkerOptions) {
             super(url, options);
-            seen.push(this.entry = { worker: this, terminated: false });
+            all.push(this.entry = { terminated: false });
         }
-        postMessage(message: PeAotWorkerRequest) { this.entry.request = message; super.postMessage(message); }
+        postMessage(message: PeAotWorkerRequest | PeAotHelperRequest, transfer: Transferable[] = []) {
+            this.entry.request = message;
+            super.postMessage(message, transfer);
+        }
         terminate() { this.entry.terminated = true; return super.terminate(); }
     } as unknown as typeof Worker;
     return seen;
@@ -88,7 +96,7 @@ describe("the threaded compiler is optional", () => {
         const seen = watchWorkers();
         const work = await request(async () => module);
         expect(await new PeAotCompiler().compile(work)).toEqual(await onOneThread(work));
-        expect(seen[0]!.request!.threads).toMatchObject({ module, count: 4 });
+        expect(seen.translations()).toEqual([4]);
     });
 
     test("nothing is loaded when only one thread can translate", async () => {
@@ -112,7 +120,18 @@ describe("a threaded translation that fails", () => {
         const seen = watchWorkers();
         const work = await request(async () => module);
         expect(await new PeAotCompiler().compile(work)).toEqual(await onOneThread(work));
-        expect(seen.map(({ request, terminated }) => [request!.threads?.count, terminated])).toEqual([[4, true], [undefined, true]]);
+        expect(seen.translations()).toEqual([4, 1]);
+        expect(seen.left()).toBe(0);
+    });
+
+    test("leaves the next files to one thread", async () => {
+        flags.__wwtPeAotThreads = 4;
+        const module = await WebAssembly.compile(threadedCompilerStub());
+        const seen = watchWorkers(), compiler = new PeAotCompiler();
+        const work = await request(async () => module);
+        await compiler.compile(work);
+        expect(await compiler.compile(work)).toEqual(await onOneThread(work));
+        expect(seen.translations()).toEqual([4, 1, 1]);
     });
 
     test("fails as on one thread when that fails too", async () => {
@@ -122,7 +141,8 @@ describe("a threaded translation that fails", () => {
         const work = { ...await request(async () => module), file: new Uint8Array(64) };
         const alone = await new PeAotCompiler().compile({ ...work, loadThreaded: undefined }).catch(String);
         expect(await new PeAotCompiler().compile(work).catch(String)).toBe(alone);
-        expect(seen.map(({ terminated }) => terminated)).toEqual([true, true, true]);
+        expect(seen.translations()).toEqual([1, 4, 1]);
+        expect(seen.left()).toBe(0);
     });
 
     test("does not run again after it was cancelled", async () => {
@@ -133,41 +153,8 @@ describe("a threaded translation that fails", () => {
         start.abort();
         await expect(pending).rejects.toBeInstanceOf(PeAotCompileSkippedError);
         await Bun.sleep(0);
-        expect(seen.map(({ terminated }) => terminated)).toEqual([true]);
-    });
-});
-
-describe("the translation's worker never terminates a helper", () => {
-    class Helper {
-        static started = 0;
-        static terminated = 0;
-        onmessage: ((event: { data: "ready" }) => void) | null = null;
-        constructor() { Helper.started++; }
-        postMessage(message: unknown) { if (message === "wake") queueMicrotask(() => this.onmessage!({ data: "ready" })); }
-        terminate() { Helper.terminated++; }
-    }
-    const scope = self as unknown as { postMessage(message: PeAotCompileMessage): void };
-
-    const endings: [string, Parameters<typeof threadedCompilerStub>[0], PeAotCompileMessage["type"]][] = [
-        ["the translation traps", { trap: true }, "error"],
-        ["it goes on alone", { maxPages: 16 }, "done"],
-    ];
-    test.each(endings)("when %s", async (_name, stub, type) => {
-        const { postMessage } = scope;
-        globalThis.Worker = Helper as unknown as typeof Worker;
-        Helper.started = Helper.terminated = 0;
-        const { loadThreaded: _, ...translation } = await request();
-        const module = await WebAssembly.compile(threadedCompilerStub(stub)), control = new Int32Array(new SharedArrayBuffer(8));
-        try {
-            const message = await new Promise<PeAotCompileMessage>(resolve => {
-                scope.postMessage = message => { if (message.type !== "compiling") resolve(message); };
-                compileWorkerHandler(new MessageEvent("message", { data: { ...translation, threads: { module, count: 4, control } } }));
-            });
-            expect(message.type).toBe(type);
-        } finally {
-            scope.postMessage = postMessage;
-        }
-        expect(Helper).toMatchObject({ started: 3, terminated: 0 });
+        expect(seen.translations().length).toBeLessThan(2);
+        expect(seen.left()).toBe(0);
     });
 });
 
@@ -175,43 +162,39 @@ describe("helping threads", () => {
     class IdleWorker {
         static readonly all: IdleWorker[] = [];
         onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
-        readonly requested: Promise<PeAotWorkerRequest>;
-        private give!: (request: PeAotWorkerRequest) => void;
+        readonly requested: Promise<unknown>;
+        private give!: (request: unknown) => void;
         constructor() { IdleWorker.all.push(this); this.requested = new Promise(resolve => { this.give = resolve; }); }
-        postMessage(message: PeAotWorkerRequest) { this.give(message); }
+        postMessage(message: unknown) { this.give(message); }
         terminate() {}
     }
 
     test("leave the processor to the program when it starts or runs already", async () => {
-        flags.__wwtPeAotThreads = 16;
-        const { foreground, background } = peAotThreads();
-        expect(foreground).toBeGreaterThan(background);
+        const concurrency = Object.getOwnPropertyDescriptor(navigator, "hardwareConcurrency");
+        Object.defineProperty(navigator, "hardwareConcurrency", { value: 16, configurable: true });
+        const file = new Uint8Array(1 << 20), { waiting, running } = peAotThreadCounts(peAotHost(), file.length);
+        expect(waiting).toBeGreaterThan(running);
         globalThis.Worker = IdleWorker as unknown as typeof Worker;
         IdleWorker.all.length = 0;
         const compiler = new PeAotCompiler(), start = new AbortController();
-        const work = await request(async () => ({}) as WebAssembly.Module);
+        const work = { ...await request(async () => ({}) as WebAssembly.Module), file };
         const publish = async () => {};
         const pending = compiler.compile(work, undefined, { key: "exe", skipSignal: start.signal, publish });
-        const { count, control } = (await IdleWorker.all[0]!.requested).threads!;
-        expect(count).toBe(foreground);
-        expect(control[0]).toBe(foreground - 1);
+        const helpers = async (worker: IdleWorker) => (await worker.requested as PeAotWorkerRequest).threads?.ports.length ?? 0;
+        expect(await helpers(IdleWorker.all[0]!)).toBe(waiting - 1);
+        const { allowed } = await IdleWorker.all[1]!.requested as PeAotHelperRequest;
+        expect(allowed[0]).toBe(waiting - 1);
         start.abort();
         await expect(pending).rejects.toBeInstanceOf(PeAotCompileSkippedError);
-        expect(control[0]).toBe(background - 1);
+        expect(allowed[0]).toBe(running - 1);
         IdleWorker.all[0]!.onmessage!({ data: { type: "done", wasm: new Uint8Array(0) } });
 
-        const next = new PeAotCompiler();
-        const refresh = next.refresh(work, "dll", publish);
-        expect((await IdleWorker.all[1]!.requested).threads!.count).toBe(background);
-        IdleWorker.all[1]!.onmessage!({ data: { type: "done", wasm: new Uint8Array(0) } });
+        const refresh = new PeAotCompiler().refresh(work, "dll", publish), worker = IdleWorker.all[waiting]!;
+        expect(await helpers(worker)).toBe(running - 1);
+        worker.onmessage!({ data: { type: "done", wasm: new Uint8Array(0) } });
         await refresh;
-    });
-
-    test("need more than one processor", () => {
-        flags.__wwtPeAotThreads = 1;
-        expect(peAotThreads()).toEqual({ foreground: 1, background: 1 });
-        flags.__wwtPeAotThreads = 2;
-        expect(peAotThreads()).toEqual({ foreground: 2, background: 1 });
+        if (concurrency) Object.defineProperty(navigator, "hardwareConcurrency", concurrency);
+        else delete (navigator as { hardwareConcurrency?: number }).hardwareConcurrency;
     });
 });
 

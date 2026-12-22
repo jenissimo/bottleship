@@ -38,7 +38,7 @@ const WASM_PAGE = 1 << 16;
 
 type TranslatePe = (file: number, length: number, profile: number, profileCount: number,
     optLevel: number, flags: number) => number;
-type PeProgressSink = (phase: number, completed: number, total: number) => void;
+export type PeProgressSink = (phase: number, completed: number, total: number) => void;
 
 interface TranslatorExports {
     memory: WebAssembly.Memory;
@@ -61,6 +61,7 @@ interface TranslatorExports {
 }
 
 export class WwtTranslationStackOverflow extends Error {}
+export class WwtPeRefused extends Error {}
 
 /**
  * What ABI 11 code does when it stores to a page that holds translated code: nothing, mark the
@@ -196,7 +197,7 @@ export class WwtCompiler {
             const wasm = this.invokeTranslation(() => withEdges
                 ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))
                 : translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
-            if (wasm.length === 0) throw new Error("WWT could not translate the linked PE");
+            if (wasm.length === 0) throw new WwtPeRefused("WWT could not translate the linked PE");
             return wasm;
         } finally {
             if (ex === this.wasm) {
