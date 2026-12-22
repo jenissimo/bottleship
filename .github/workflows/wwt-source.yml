@@ -47,3 +47,12 @@ jobs:
           python3 tools/build-wwt-cpu/build.py "$output"
           cmp "$output/wwt_abi11.wasm" public/wwt-provider/wwt_abi11.wasm
           cmp "$output/wwt_wasm.wasm" public/wwt-provider/wwt_wasm.wasm
+
+      - name: Rebuild and compare the compiler with threads
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          output="$RUNNER_TEMP/wwt-provider"
+          rustup component add rust-src
+          python3 tools/build-wwt-cpu/build-fast.py --threads "$output"
+          cmp "$output/wwt_abi11_threads.wasm" public/wwt-provider/wwt_abi11_threads.wasm
