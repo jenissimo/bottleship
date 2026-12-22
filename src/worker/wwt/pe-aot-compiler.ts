@@ -87,12 +87,10 @@ async function helperFailure(control: Int32Array<SharedArrayBuffer>): Promise<vo
     await waitAsync(control, HELPER_FAILED, 0).value;
 }
 
-function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, waiting: boolean,
-    onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
+/** One worker's attempt at a translation. It has a control when threads may help, once their compiler is loaded. */
+function startWorker(translation: PeAotTranslation, control: Int32Array<SharedArrayBuffer> | undefined,
+    threaded: Promise<WebAssembly.Module | undefined> | undefined, onProgress: (update: PeAotCompileUpdate) => void): Omit<CompileJob, "yieldToGuest"> {
     const worker = new Worker(new URL("./pe-aot-compiler.worker.ts", import.meta.url), { type: "module" });
-    const { foreground, background } = peAotThreads();
-    const count = waiting ? foreground : background;
-    const control = loadThreaded && count > 1 ? new Int32Array(new SharedArrayBuffer(CONTROL_CELLS * 4)) : undefined;
     let cancel!: () => void;
     let stopped = false;
     const result = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
@@ -100,7 +98,7 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
         worker.onmessage = (event: MessageEvent<PeAotCompileMessage>) => {
             const message = event.data;
             switch (message.type) {
-                case "compiling": onProgress?.(message); break;
+                case "compiling": onProgress(message); break;
                 case "done": resolve(message.wasm); break;
                 case "error": reject(new Error(message.error)); break;
             }
@@ -112,9 +110,7 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
             worker.postMessage(translation satisfies PeAotWorkerRequest);
             return;
         }
-        control[HELPERS_ALLOWED] = count - 1;
-        const late = new Promise<undefined>(resolve => { setTimeout(resolve, THREADED_LOAD_BUDGET_MS); });
-        void Promise.race([loadThreaded!(), late]).catch(() => undefined).then(module => {
+        void threaded!.then(module => {
             if (stopped) return;
             // Fewer when the wait for this translation has ended meanwhile.
             const threads = module && { module, count: Atomics.load(control, HELPERS_ALLOWED) + 1, control };
@@ -134,10 +130,42 @@ function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, wai
         if (control) Atomics.notify(control, HELPER_FAILED);
     };
     void result.then(stop, stop);
-    return { result, stop, yieldToGuest: () => {
-        onProgress = undefined;
-        if (control) Atomics.store(control, HELPERS_ALLOWED, background - 1);
-    } };
+    return { result, stop };
+}
+
+function startCompile({ loadThreaded, ...translation }: PeAotCompileRequest, waiting: boolean,
+    onProgress?: (update: PeAotCompileUpdate) => void): CompileJob {
+    const { foreground, background } = peAotThreads();
+    const count = waiting ? foreground : background;
+    const report = (update: PeAotCompileUpdate) => onProgress?.(update);
+    let control: Int32Array<SharedArrayBuffer> | undefined;
+    let threaded: Promise<WebAssembly.Module | undefined> | undefined;
+    if (loadThreaded && count > 1) {
+        control = new Int32Array(new SharedArrayBuffer(CONTROL_CELLS * 4));
+        control[HELPERS_ALLOWED] = count - 1;
+        const late = new Promise<undefined>(resolve => { setTimeout(resolve, THREADED_LOAD_BUDGET_MS); });
+        threaded = Promise.race([loadThreaded(), late]).catch(() => undefined);
+    }
+    let stopped = false;
+    let attempt = startWorker(translation, control, threaded, report);
+    const result = attempt.result.catch(async (error: unknown) => {
+        if (stopped || !await threaded || stopped) throw error;
+        // Threads take more memory and have stacks of their own: one thread may well succeed.
+        console.warn(`[WWT AOT] translating again on one thread: ${String(error)}`);
+        attempt = startWorker(translation, undefined, undefined, report);
+        return attempt.result;
+    });
+    return {
+        result,
+        stop: () => {
+            stopped = true;
+            attempt.stop();
+        },
+        yieldToGuest: () => {
+            onProgress = undefined;
+            if (control) Atomics.store(control, HELPERS_ALLOWED, background - 1);
+        },
+    };
 }
 
 export class PeAotCompiler {

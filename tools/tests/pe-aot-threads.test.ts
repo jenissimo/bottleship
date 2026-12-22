@@ -1,14 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { BottleShipMachine } from "../../src/worker/wwt/machine";
-import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { threadedCompilerLoader, WWT_ABI11_THREADS_SHA256 } from "../../src/worker/wwt/cpu-provider";
-import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import {
     PeAotCompiler, PeAotCompileSkippedError, peAotThreads,
     type PeAotCompileMessage, type PeAotCompileRequest, type PeAotWorkerRequest,
 } from "../../src/worker/wwt/pe-aot-compiler";
-import type { PeAotStatus, PeAotWork } from "../../src/worker/wwt/pe-aot-progress";
+import type { PeAotWork } from "../../src/worker/wwt/pe-aot-progress";
 import { sha256Hex } from "../../src/worker/savestate/chunk-store";
 import { compileWorkerHandler } from "./helpers/pe-aot-compile-worker";
 import { peWithCalls } from "./helpers/pe-with-calls";
@@ -103,45 +100,40 @@ describe("the threaded compiler is optional", () => {
     });
 });
 
-describe("a trap in a helping thread", () => {
-    for (const silent of [false, true]) {
-        test(`ends the translation ${silent ? "even when the translating thread is stuck" : "with that thread's error"}`, async () => {
-            flags.__wwtPeAotThreads = 4;
-            const module = await WebAssembly.compile(threadedCompilerStub({ silent }));
-            const seen = watchWorkers();
-            const pending = new PeAotCompiler().compile(await request(async () => module));
-            await expect(pending).rejects.toThrow(silent ? "A thread of the PE translation failed" : /unreachable/i);
-            expect(seen.map(({ terminated }) => terminated)).toEqual([true]);
-        });
-    }
-
-    test("leaves the program to demand translation", async () => {
+describe("a threaded translation that fails", () => {
+    const traps: [string, Parameters<typeof threadedCompilerStub>[0]][] = [
+        ["a helping thread traps", {}],
+        ["a helping thread traps and the translating one is stuck", { silent: true }],
+        ["the translating thread traps", { trap: true }],
+    ];
+    test.each(traps)("runs again on one thread when %s", async (_name, stub) => {
         flags.__wwtPeAotThreads = 4;
-        const ram = 4 << 20, base = 0x100000, entry = base + 0x1000;
-        const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await compilerBytes(), true), ram, 0x40000, 0);
-        await machine.init();
-        try {
-            const state = machine.nativeAlloc(4096, 4096);
-            const core = new WwtCpu(machine, ram, await installWwtHypercall(machine, ram, state, {
-                hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
-            }), state);
-            const module = await WebAssembly.compile(threadedCompilerStub());
-            machine.loadThreadedCompiler = async () => module;
-            const statuses: PeAotStatus[] = [];
-            core.beginPeAot = () => status => statuses.push(status);
-            const pe = peWithCalls(1);
-            core.mem8.set(pe, base);
-            core.mem8.set([0xb8, 42, 0, 0, 0, 0xf4], entry); // mov eax, 42; hlt
-            core.setCodePermissionReader(() => false);
-            core.registerCodeRange(base, base + 0x2000, false);
-            await core.registerPeImage("trap.exe", base, 0x2000, pe);
-            expect(statuses.at(-1)).toEqual({ phase: "fallback", reason: "error" });
-            core.instruction_pointer[0] = entry;
-            core.cycle();
-            expect(core.reg32[0]).toBe(42);
-        } finally {
-            machine.dispose();
-        }
+        const module = await WebAssembly.compile(threadedCompilerStub(stub));
+        const seen = watchWorkers();
+        const work = await request(async () => module);
+        expect(await new PeAotCompiler().compile(work)).toEqual(await onOneThread(work));
+        expect(seen.map(({ request, terminated }) => [request!.threads?.count, terminated])).toEqual([[4, true], [undefined, true]]);
+    });
+
+    test("fails as on one thread when that fails too", async () => {
+        flags.__wwtPeAotThreads = 4;
+        const module = await WebAssembly.compile(threadedCompilerStub());
+        const seen = watchWorkers();
+        const work = { ...await request(async () => module), file: new Uint8Array(64) };
+        const alone = await new PeAotCompiler().compile({ ...work, loadThreaded: undefined }).catch(String);
+        expect(await new PeAotCompiler().compile(work).catch(String)).toBe(alone);
+        expect(seen.map(({ terminated }) => terminated)).toEqual([true, true, true]);
+    });
+
+    test("does not run again after it was cancelled", async () => {
+        flags.__wwtPeAotThreads = 4;
+        const module = await WebAssembly.compile(threadedCompilerStub());
+        const seen = watchWorkers(), start = new AbortController();
+        const pending = new PeAotCompiler().compile(await request(async () => module), undefined, { skipSignal: start.signal });
+        start.abort();
+        await expect(pending).rejects.toBeInstanceOf(PeAotCompileSkippedError);
+        await Bun.sleep(0);
+        expect(seen.map(({ terminated }) => terminated)).toEqual([true]);
     });
 });
 
