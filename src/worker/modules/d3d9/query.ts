@@ -126,7 +126,7 @@ type QueryRecord = {
     remoteFlushed: boolean;
     /** The ship carrying this generation's END (`remote.shipped`). */
     remoteShipMark: number;
-    remotePolled: boolean;
+    remotePolledMark: number;
 };
 
 /**
@@ -381,7 +381,8 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
         if (query.remote.result(query.remoteToken) || remoteReadyOnShip(query)) return null;
         ledger.pending++;
         if (query.type === D3DQUERYTYPE_OCCLUSION) {
-            if (query.remotePolled && query.remote.shipped(query.remoteShipMark)) {
+            const mark = query.remote.shipMark();
+            if (query.remotePolledMark === mark && query.remote.shipped(query.remoteShipMark)) {
                 const system = System.getInstance();
                 if (system.scheduler) {
                     system.scheduler.requestYieldToHost(1, "queryWait");
@@ -391,7 +392,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
                     ledger.hostYields++;
                 }
             }
-            query.remotePolled = true;
+            query.remotePolledMark = mark;
         }
         return S_FALSE;
     }
@@ -504,7 +505,7 @@ function remoteEnd(query: QueryRecord, queryPtr: number): void {
     query.remoteToken = query.remote!.end(queryPtr, query.remoteToken, readyOnShip(query.type));
     query.remoteShipMark = query.remote!.shipMark();
     query.remoteFlushed = false;
-    query.remotePolled = false;
+    query.remotePolledMark = -1;
 }
 
 /** EVENT and TIMESTAMPDISJOINT fence submission only (their DATA is the front's record), so
@@ -577,7 +578,7 @@ function installQuery(
         remoteToken: 0,
         remoteFlushed: false,
         remoteShipMark: 0,
-        remotePolled: false,
+        remotePolledMark: -1,
     };
     if (manager) {
         const handle = manager.acquire(queryPtr, record);

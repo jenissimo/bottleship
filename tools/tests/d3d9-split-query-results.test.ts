@@ -269,6 +269,8 @@ describe("split D3D9 query results (render-worker arm)", () => {
             expect(yields).toEqual([]);
             ship();
             expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(yields).toEqual([]);
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
             expect(yields).toEqual([[1, "queryWait"]]);
             expect(exits).toBe(1);
             await worker.submitFrame(new Map([[q, 7n]]));
@@ -284,9 +286,42 @@ describe("split D3D9 query results (render-worker arm)", () => {
             expect(exits).toBe(1);
             expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
             expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+            expect(exits).toBe(1);
+            expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
             expect(exits).toBe(2);
             expect(worker.flushes).toBe(1);
             expect(getD3D9QueryLedger().hostYields).toBe(2);
+        } finally {
+            system.scheduler = saved;
+        }
+    });
+
+    test("polling pending OCCLUSION queries once per shipped frame never yields, a spin over them does", () => {
+        const system = System.getInstance() as unknown as { scheduler: unknown };
+        const saved = system.scheduler;
+        let exits = 0;
+        system.scheduler = { requestYieldToHost: () => undefined };
+        Object.assign(System.getInstance().process!, { v86: { cpu: { requestYield: () => { exits++; } } } });
+        try {
+            const qs = Array.from({ length: 8 }, (_, i) => createQuery(OCCLUSION, QUERY_OUT + i * 4));
+            for (const q of qs) {
+                call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+                call("IDirect3DQuery9_Issue", q, ISSUE_END);
+            }
+            ship();
+            const frames = (spin: boolean): number[] => {
+                const perFrame: number[] = [];
+                for (let frame = 0; frame < 4; frame++) {
+                    const before = exits;
+                    for (const q of qs) expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+                    perFrame.push(exits - before);
+                    if (!spin) ship();
+                }
+                return perFrame;
+            };
+            expect(frames(false)).toEqual([0, 0, 0, 0]);
+            expect(frames(true)).toEqual([0, 8, 8, 8]);
+            expect(getD3D9QueryLedger().hostYields).toBe(24);
         } finally {
             system.scheduler = saved;
         }
