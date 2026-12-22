@@ -1170,7 +1170,7 @@ export class PELoader {
                 return preferredBase;
             }
         }
-        return registry.allocateBase(sizeOfImage);
+        return registry.allocateBase(sizeOfImage, dllPath);
     }
 
     /**

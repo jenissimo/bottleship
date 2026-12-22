@@ -84,6 +84,9 @@ export class ModuleRegistry {
     private nextDllBase = DLL_BASE_START;
     /** VA returned by unregister(), first-fit reusable. See allocateBase. */
     private freeDllRanges: Array<{ base: number; size: number }> = [];
+    /** By path, where a rebased image was mapped last. Windows with ASLR also brings an image
+     *  it knows back to its base; here the code translated for a rebased image fits no other. */
+    private lastDllRanges = new Map<string, { base: number; size: number }>();
 
     /** A module is identified by the FILE it maps, so the key is the basename WITH its
      *  extension — a load through a full path and a later import of the bare name are the
@@ -259,42 +262,57 @@ export class ModuleRegistry {
     }
 
     /**
-     * Allocate base address for a new DLL
-     * Returns aligned address and updates internal pointer
+     * Allocate base address for a new DLL: where the image at `path` was last time, else the
+     * first free place that no other image is known to come back to, else the first free place.
      */
-    allocateBase(imageSize: number): number {
+    allocateBase(imageSize: number, path = ""): number {
         // Align image size to 64KB boundary
         const alignedSize = (imageSize + DLL_BASE_ALIGNMENT - 1) & ~(DLL_BASE_ALIGNMENT - 1);
+        const key = path.toLowerCase();
 
-        // Reuse VA an unloaded module gave back before taking new ground: the bucket is
-        // bounded now, and a title that cycles LoadLibrary/FreeLibrary on the same DLL —
-        // a real pattern this runtime supports — would otherwise exhaust it in ~100 cycles
-        // and then fail every later load.
-        for (let i = 0; i < this.freeDllRanges.length; i++) {
-            const r = this.freeDllRanges[i];
-            if (r.size < alignedSize) continue;
-            const reused = r.base;
-            if (r.size === alignedSize) this.freeDllRanges.splice(i, 1);
-            else { r.base += alignedSize; r.size -= alignedSize; }
-            Logger.log(LogCategory.SYSTEM,
-                `[ModuleRegistry] Reused base 0x${reused.toString(16)} for DLL (size=0x${imageSize.toString(16)})`);
-            return reused;
+        // VA an unloaded module gave back comes before new ground: the bucket is bounded, and
+        // a title that cycles LoadLibrary/FreeLibrary would otherwise exhaust it.
+        const free = [...this.freeDllRanges, { base: this.nextDllBase, size: DLL_BASE_LIMIT - this.nextDllBase }];
+        const last = key ? this.lastDllRanges.get(key) : undefined;
+        let base = last?.size === alignedSize && free.some(r => r.base <= last.base && last.base + alignedSize <= r.base + r.size)
+            ? last.base : undefined;
+        if (base === undefined) {
+            const known = [...this.lastDllRanges].filter(([k]) => k !== key).map(([, r]) => r).sort((a, b) => a.base - b.base);
+            for (const r of free) {
+                let at = r.base;
+                for (const k of known) if (at < k.base + k.size && k.base < at + alignedSize) at = k.base + k.size;
+                if (at + alignedSize <= r.base + r.size) { base = at; break; }
+            }
         }
-
-        const base = this.nextDllBase;
+        base ??= free.find(r => r.size >= alignedSize)?.base;
         // Running past the bucket would hand out SURFACE VA and corrupt texture pixels
         // instead of failing — a LoadLibrary failure is the honest outcome.
-        if (base + alignedSize > DLL_BASE_LIMIT) {
+        if (base === undefined) {
             throw new Error(
                 `ModuleRegistry: module VA exhausted (need 0x${alignedSize.toString(16)} at ` +
-                `0x${base.toString(16)}, limit 0x${DLL_BASE_LIMIT.toString(16)})`);
+                `0x${this.nextDllBase.toString(16)}, limit 0x${DLL_BASE_LIMIT.toString(16)})`);
         }
-        this.nextDllBase += alignedSize;
+        this.takeDllRange(base, alignedSize);
+        if (key) this.lastDllRanges.set(key, { base, size: alignedSize });
 
         Logger.log(LogCategory.SYSTEM,
             `[ModuleRegistry] Allocated base 0x${base.toString(16)} for DLL (size=0x${imageSize.toString(16)})`);
 
         return base;
+    }
+
+    /** Cut a free span out of the pool, or out of the ground above it. */
+    private takeDllRange(base: number, size: number): void {
+        const end = base + size;
+        if (base >= this.nextDllBase) {
+            if (base > this.nextDllBase) this.freeDllRanges.push({ base: this.nextDllBase, size: base - this.nextDllBase });
+            this.nextDllBase = end;
+            return;
+        }
+        const i = this.freeDllRanges.findIndex(r => r.base <= base && end <= r.base + r.size);
+        const r = this.freeDllRanges[i]!;
+        const rest = [{ base: r.base, size: base - r.base }, { base: end, size: r.base + r.size - end }];
+        this.freeDllRanges.splice(i, 1, ...rest.filter(part => part.size > 0));
     }
 
     /**
@@ -372,13 +390,19 @@ export class ModuleRegistry {
         return this.getByName(name) !== undefined;
     }
 
-    captureLayout(): { nextDllBase: number; freeDllRanges: Array<[number, number]> } {
-        return { nextDllBase: this.nextDllBase, freeDllRanges: this.freeDllRanges.map(r => [r.base, r.size]) };
+    captureLayout(): { nextDllBase: number; freeDllRanges: Array<[number, number]>; lastDllRanges: Array<[string, number, number]> } {
+        return {
+            nextDllBase: this.nextDllBase,
+            freeDllRanges: this.freeDllRanges.map(r => [r.base, r.size]),
+            lastDllRanges: [...this.lastDllRanges].map(([path, r]) => [path, r.base, r.size]),
+        };
     }
 
-    restoreLayout(nextDllBase: number, freeDllRanges: ReadonlyArray<readonly [number, number]>): void {
+    restoreLayout(nextDllBase: number, freeDllRanges: ReadonlyArray<readonly [number, number]>,
+        lastDllRanges: ReadonlyArray<readonly [string, number, number]>): void {
         this.nextDllBase = nextDllBase;
         this.freeDllRanges = freeDllRanges.map(([base, size]) => ({ base, size }));
+        this.lastDllRanges = new Map(lastDllRanges.map(([path, base, size]) => [path, { base, size }]));
         this.spanIndex = null;
     }
 
@@ -391,6 +415,7 @@ export class ModuleRegistry {
         this.spanIndex = null;
         this.nextDllBase = DLL_BASE_START;
         this.freeDllRanges = [];
+        this.lastDllRanges.clear();
         Logger.log(LogCategory.SYSTEM, '[ModuleRegistry] Reset');
     }
 

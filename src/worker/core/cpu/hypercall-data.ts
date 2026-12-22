@@ -10,6 +10,7 @@ import { TimeService } from '../../runtime/time';
 import { readRetiredInsns } from './cpu-views';
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
+import { EmulatorConfig, isSingleByteCodePage } from '../emulator-config-manager';
 import { EMU_MEMORY_SIZE } from './emulator-config';
 import { TARGET_INSN_PER_MS, TARGET_MIPS_PER_US } from '../scheduler/timing';
 import {
@@ -177,23 +178,21 @@ const HANDLER_RELEASE_MUTEX = 80;
 const HANDLER_WAIT_FOR_SINGLE_OBJECT = 81;
 const HANDLER_GET_CAPTURE = 82;
 const HANDLER_RESUME_THREAD = 83;
-
-/**
- * Inner-loop HLE handler-id band (128..=255) — engine compute kernels, kept
- * distinct from the WinAPI/CRT tiers (1..=127) so the dispatch byte names the
- * category. Keep in lockstep with the Rust match in `cpu/hypercall.rs`.
- */
-export const HANDLER_EAGL_SHADER_CONVERT = 128;
-// EAGL shader-parameter APPLY converter family (libs/eagl/apply-kernels.ts):
-export const HANDLER_EAGL_APPLY_REG_INT = 129;   // FUN_005c85c1 int→float, register layout
-export const HANDLER_EAGL_APPLY_REG_FLOAT = 130; // FUN_005c8303 float/copy+ftol, register layout
-export const HANDLER_EAGL_APPLY_PACKED = 131;    // FUN_005cad01 float/copy+ftol, packed layout
-// EAGL→D3D9 state-token dispatcher, hot classes 1/2/8 (libs/eagl/token-dispatch.ts).
-// Config block pointer at OFF_HC_EAGL_TOKEN_CFG_PTR.
-export const HANDLER_EAGL_TOKEN_DISPATCH = 132;
-// Batch boundaries (same cfg block, version 3):
-export const HANDLER_EAGL_COMMIT_CLUSTER = 133; // FUN_005d02d7 → FUN_005cf304 dirty-list walk
-export const HANDLER_EAGL_PASS_DRIVER = 134;    // FUN_005d01ec pass-commit element loop
+// Narrow string leaves of the WWT module
+const HANDLER_MBSLEN = 87;
+const HANDLER_MBSNBCNT = 88;
+const HANDLER_MBSNINC = 89;
+const HANDLER_MBSINC = 90;
+const HANDLER_STRNCMP = 91;
+const HANDLER_STRNCPY = 92;
+const HANDLER_STRCHR = 93;
+const HANDLER_STRRCHR = 94;
+/** v86 has no arm for these, and would answer such a call with an untouched EAX. */
+// @transient(constant handler-id set, never mutated)
+const WWT_ONLY_HANDLERS = new Set([
+    HANDLER_MBSLEN, HANDLER_MBSNBCNT, HANDLER_MBSNINC, HANDLER_MBSINC,
+    HANDLER_STRNCMP, HANDLER_STRNCPY, HANDLER_STRCHR, HANDLER_STRRCHR,
+]);
 
 // Arena slab control offsets (must match hypercall.rs)
 export const OFF_HC_SLAB_BASE = 0x1400;
@@ -228,7 +227,7 @@ const OFF_HC_SLAB_CTL_PTR = 0x1444;
  *  switch can force back to JS so a write trap can observe them. */
 const WASM_WRITE_HANDLERS = new Set<number>([
     HANDLER_WCSCPY, HANDLER_WCSCAT, HANDLER_WCSNCPY,
-    HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY,
+    HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY, HANDLER_STRNCPY,
 ]);
 
 /** Handlers that answer from a page CACHE of TEB state (LastError, the current thread's FLS
@@ -398,6 +397,45 @@ const HANDLER_MAP: Record<string, number> = {
     // Narrow ANSI string leaves — _strnicmp (count==0 → equal, NARROW convention), strstr, atoi/atol
     'msvcrt._strnicmp': HANDLER_STRNICMP,
     'crtdll._strnicmp': HANDLER_STRNICMP,
+    'msvcrt.strncmp': HANDLER_STRNCMP,
+    'crtdll.strncmp': HANDLER_STRNCMP,
+    'msvcrt.strncpy': HANDLER_STRNCPY,
+    'crtdll.strncpy': HANDLER_STRNCPY,
+    'msvcrt.strchr': HANDLER_STRCHR,
+    'crtdll.strchr': HANDLER_STRCHR,
+    'msvcrt.strrchr': HANDLER_STRRCHR,
+    'crtdll.strrchr': HANDLER_STRRCHR,
+    // A byte is a character here: see isMultibyteName.
+    'msvcrt._mbslen': HANDLER_MBSLEN,
+    'crtdll._mbslen': HANDLER_MBSLEN,
+    'msvcrt._mbsnbcnt': HANDLER_MBSNBCNT,
+    'crtdll._mbsnbcnt': HANDLER_MBSNBCNT,
+    'msvcrt._mbsnccnt': HANDLER_MBSNBCNT,
+    'crtdll._mbsnccnt': HANDLER_MBSNBCNT,
+    'msvcrt._mbsninc': HANDLER_MBSNINC,
+    'crtdll._mbsninc': HANDLER_MBSNINC,
+    'msvcrt._mbsinc': HANDLER_MBSINC,
+    'crtdll._mbsinc': HANDLER_MBSINC,
+    'msvcrt._mbscmp': HANDLER_STRCMP,
+    'crtdll._mbscmp': HANDLER_STRCMP,
+    'msvcrt._mbsicmp': HANDLER_STRICMP,
+    'crtdll._mbsicmp': HANDLER_STRICMP,
+    'msvcrt._mbsncmp': HANDLER_STRNCMP,
+    'crtdll._mbsncmp': HANDLER_STRNCMP,
+    'msvcrt._mbsnbcmp': HANDLER_STRNCMP,
+    'crtdll._mbsnbcmp': HANDLER_STRNCMP,
+    'msvcrt._mbsnbicmp': HANDLER_STRNICMP,
+    'crtdll._mbsnbicmp': HANDLER_STRNICMP,
+    'msvcrt._mbsncpy': HANDLER_STRNCPY,
+    'crtdll._mbsncpy': HANDLER_STRNCPY,
+    'msvcrt._mbsnbcpy': HANDLER_STRNCPY,
+    'crtdll._mbsnbcpy': HANDLER_STRNCPY,
+    'msvcrt._mbschr': HANDLER_STRCHR,
+    'crtdll._mbschr': HANDLER_STRCHR,
+    'msvcrt._mbsrchr': HANDLER_STRRCHR,
+    'crtdll._mbsrchr': HANDLER_STRRCHR,
+    'msvcrt._mbsstr': HANDLER_STRSTR,
+    'crtdll._mbsstr': HANDLER_STRSTR,
     'msvcrt.strstr': HANDLER_STRSTR,
     'crtdll.strstr': HANDLER_STRSTR,
     'msvcrt.atoi': HANDLER_ATOI,
@@ -429,6 +467,10 @@ for (const key of Object.keys(HANDLER_MAP)) {
         }
     }
 }
+
+/** The CRT names whose handler takes a byte for a character. Bound only while the ANSI code
+ *  page has no lead bytes; `_setmbcp` can change it. */
+const isMultibyteName = (functionName: string): boolean => functionName.startsWith("_mbs");
 
 /** QPF = 1 MHz (matches TimeService convention) */
 const PERF_FREQ = 1_000_000;
@@ -481,6 +523,7 @@ export function interpolatedClockCeilingUs(
 }
 
 export interface HypercallState {
+    /** [functionId, handlerId], and a 1 for a multibyte name. */
     registered: number[][];
     enabled: boolean;
     slabControlAddr: number;
@@ -575,6 +618,7 @@ export class HypercallDataManager {
     // Registration tracking — Map stores functionId → handlerId for dispatch table rebuild
     // after WASM memory buffer changes (e.g., v86.restart() zeroes HYPERCALL_PAGE statics)
     private registeredEntries = new Map<number, number>();
+    private readonly multibyteIds = new Set<number>();
     // Diagnostic: while true, the write-capable string/mem handlers are forced to their JS
     // fallbacks. Must be honoured by BOTH registerFunction and the dispatch-table rebuild,
     // or a WASM-buffer change would silently re-enable them mid-run and the write trap
@@ -679,7 +723,7 @@ export class HypercallDataManager {
         if (!view) throw new Error('hypercall page: no view');
         const page = (off: number, len: number) => new Uint8Array(view.buffer, this.hpBase + off, len).slice();
         return {
-            registered: [...this.registeredEntries],
+            registered: [...this.registeredEntries].map(([f, h]) => this.multibyteIds.has(f) ? [f, h, 1] : [f, h]),
             enabled: this.enabled,
             slabControlAddr: this.slabControlAddr,
             mutexMirrorAddr: this.mutexMirrorAddr,
@@ -701,6 +745,8 @@ export class HypercallDataManager {
         const view = this.view;
         if (!view) throw new Error('hypercall page: no view');
         this.registeredEntries = new Map(state.registered.map(([f, h]) => [f, h]));
+        this.multibyteIds.clear();
+        for (const [f, , multibyte] of state.registered) if (multibyte) this.multibyteIds.add(f!);
         this.slabControlAddr = state.slabControlAddr;
         this.mutexMirrorAddr = state.mutexMirrorAddr;
         this.eaglTokenCfgAddr = state.eaglTokenCfgAddr;
@@ -734,10 +780,7 @@ export class HypercallDataManager {
         this.view.setUint32(this.hpBase + OFF_HC_PERF_FREQ_HI, 0, true);
 
         // Dispatch table entries
-        for (const [functionId, handlerId] of this.registeredEntries) {
-            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
-                this.isSuppressed(handlerId) ? 0 : handlerId);
-        }
+        for (const [functionId, handlerId] of this.registeredEntries) this.publishHandler(functionId, handlerId);
 
         // Slab control-block pointer (the slab control fields themselves live in guest RAM,
         // which survives buffer changes; only this page-resident pointer must be re-published).
@@ -1186,14 +1229,15 @@ export class HypercallDataManager {
         // when the engine reports the ABI keeps such a build on its JS fallbacks.
         if (!this.backendSupportsHandler && BULK_MEMORY_HANDLERS.has(handlerId) && this.bulkMemoryAbi() !== BULK_MEMORY_ABI) return;
 
+        if (!this.backendSupportsHandler && WWT_ONLY_HANDLERS.has(handlerId)) return;
+
         this.refreshViews();
         if (!this.view) return;
 
-        // Write handler_id into dispatch_table[functionId]
-        const offset = this.hpBase + this.dispatchEntryOffset(functionId);
-        // Use setUint8 since dispatch table entries are single bytes
-        this.view.setUint8(offset, this.isSuppressed(handlerId) ? 0 : handlerId);
+        if (isMultibyteName(functionName.toLowerCase())) this.multibyteIds.add(functionId);
+        else this.multibyteIds.delete(functionId);
         this.registeredEntries.set(functionId, handlerId);
+        this.publishHandler(functionId, handlerId);
 
         Logger.verbose(LogCategory.SYSTEM,
             `[HYPERCALL] Registered ${key} (funcId=${functionId}) → handler ${handlerId}`);
@@ -1248,14 +1292,28 @@ export class HypercallDataManager {
         for (const [functionId, handlerId] of this.registeredEntries) {
             if (!writers.has(handlerId)) continue;
             affected.push(functionId);
-            if (this.view) {
-                this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), on ? handlerId : 0);
-            }
+            this.publishHandler(functionId, handlerId);
         }
         Logger.log(LogCategory.SYSTEM,
             `[HYPERCALL] WASM string/mem WRITERS ${on ? "enabled" : "DISABLED (JS fallback)"} ` +
             `for ${affected.length} functionIds`);
         return { enabled: on, affected };
+    }
+
+    /** Write the entry of the dispatch table, 0 for a call that JS has to answer. */
+    private publishHandler(functionId: number, handlerId: number): void {
+        const suppressed = this.isSuppressed(handlerId)
+            || (this.multibyteIds.has(functionId) && !isSingleByteCodePage(EmulatorConfig.getInstance().ansiCodePage));
+        this.view?.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), suppressed ? 0 : handlerId);
+    }
+
+    /** The ANSI code page changed. */
+    refreshMultibyteHandlers(): void {
+        if (!this.initialized) return;
+        this.refreshViews();
+        for (const functionId of this.multibyteIds) {
+            this.publishHandler(functionId, this.registeredEntries.get(functionId)!);
+        }
     }
 
     private isSuppressed(handlerId: number): boolean {
@@ -1272,9 +1330,7 @@ export class HypercallDataManager {
         this.refreshViews();
         if (!this.view || this.hpBase === 0) return;
         for (const [functionId, handlerId] of this.registeredEntries) {
-            if (!TEB_STUB_CACHE_HANDLERS.has(handlerId)) continue;
-            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId),
-                this.isSuppressed(handlerId) ? 0 : handlerId);
+            if (TEB_STUB_CACHE_HANDLERS.has(handlerId)) this.publishHandler(functionId, handlerId);
         }
     }
 
@@ -1291,6 +1347,7 @@ export class HypercallDataManager {
     unregisterRawHandler(functionId: number): void {
         if (functionId <= 0 || functionId >= HC_DISPATCH_LIMIT) return;
         this.registeredEntries.delete(functionId);
+        this.multibyteIds.delete(functionId);
         this.refreshViews();
         if (this.view) {
             this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), 0);

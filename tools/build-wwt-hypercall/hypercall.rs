@@ -154,11 +154,7 @@ impl Guest {
         if !self.span(addr, width, false) {
             return None;
         }
-        Some(if width == 1 {
-            byte(addr) as u32
-        } else {
-            read_unaligned(addr as *const u16) as u32
-        })
+        Some(unit_at(addr, width))
     }
 
     unsafe fn arg(self, n: u32) -> Option<u32> {
@@ -226,18 +222,74 @@ impl Guest {
         fold: bool,
         limit: u32,
     ) -> Option<u32> {
-        for i in 0..limit.min(SCAN_LIMIT) {
-            let mut a = self.unit(left.checked_add(i * width)?, width)?;
-            let mut b = self.unit(right.checked_add(i * width)?, width)?;
-            if fold {
-                a = ascii_lower(a);
-                b = ascii_lower(b);
+        let bound = limit.min(SCAN_LIMIT);
+        let mut i = 0;
+        while i < bound {
+            let left = left.checked_add(i * width)?;
+            let right = right.checked_add(i * width)?;
+            // Both strings stay in one checked page each.
+            let room = |addr: u32| (0x1000 - (addr & 0xfff)) / width;
+            let run = room(left).min(room(right)).min(bound - i);
+            // A misaligned UTF-16 unit crosses a page.
+            let units = run.max(1);
+            if !self.span(left, units * width, false) || !self.span(right, units * width, false) {
+                return None;
             }
-            if a != b || a == 0 {
-                return Some(a.wrapping_sub(b));
+            for at in 0..units {
+                let mut a = unit_at(left + at * width, width);
+                let mut b = unit_at(right + at * width, width);
+                if fold {
+                    a = ascii_lower(a);
+                    b = ascii_lower(b);
+                }
+                if a != b || a == 0 {
+                    return Some(a.wrapping_sub(b));
+                }
             }
+            i += units;
         }
         (limit <= SCAN_LIMIT).then_some(0)
+    }
+
+    /// The first `needle`, or with `last` the last one, of the string at
+    /// `start`. The terminator belongs to the string.
+    unsafe fn find(self, start: u32, width: u32, needle: u32, last: bool) -> Option<u32> {
+        if !last && needle != 0 {
+            // No page after the match may decide the answer.
+            let mut i = 0;
+            while i < SCAN_LIMIT {
+                let at = start.checked_add(i * width)?;
+                let units = ((0x1000 - (at & 0xfff)) / width).clamp(1, SCAN_LIMIT - i);
+                if !self.span(at, units * width, false) {
+                    return None;
+                }
+                for unit in 0..units {
+                    let ch = unit_at(at + unit * width, width);
+                    if ch == needle {
+                        return Some(at + unit * width);
+                    }
+                    if ch == 0 {
+                        return Some(0);
+                    }
+                }
+                i += units;
+            }
+            return None;
+        }
+        let length = self.length(start, width)?;
+        if needle == 0 {
+            return Some(start + length * width);
+        }
+        let found = (0..length).rev().find(|&i| unit_at(start + i * width, width) == needle);
+        Some(found.map_or(0, |i| start + i * width))
+    }
+}
+
+unsafe fn unit_at(addr: u32, width: u32) -> u32 {
+    if width == 1 {
+        byte(addr) as u32
+    } else {
+        read_unaligned(addr as *const u16) as u32
     }
 }
 
@@ -276,28 +328,36 @@ unsafe fn string_copy(guest: Guest, width: u32, append: bool) -> Option<u32> {
     Some(dst)
 }
 
-unsafe fn wcsncpy(guest: Guest) -> Option<u32> {
+unsafe fn counted_copy(guest: Guest, width: u32) -> Option<u32> {
     let dst = guest.arg(0)?;
     let src = guest.arg(1)?;
     let count = guest.arg(2)?;
     if dst == 0 || count == 0 {
         return Some(dst);
     }
-    if count > SCAN_LIMIT || !guest.span(dst, count * 2, true) {
+    if count > SCAN_LIMIT || !guest.span(dst, count * width, true) {
         return None;
     }
-    let chars = guest.length_up_to(src, 2, count)?;
+    let chars = guest.length_up_to(src, width, count)?;
     if chars > 0 {
-        copy(src as *const u8, dst as *mut u8, (chars * 2) as usize);
+        copy(src as *const u8, dst as *mut u8, (chars * width) as usize);
     }
     if chars < count {
         write_bytes(
-            (dst + chars * 2) as *mut u8,
+            (dst + chars * width) as *mut u8,
             0,
-            ((count - chars) * 2) as usize,
+            ((count - chars) * width) as usize,
         );
     }
     Some(dst)
+}
+
+/// `_mbsnbcnt` and `_mbsninc`. A byte is a character: the host binds the
+/// `_mbs*` names only while the code page has single bytes.
+unsafe fn counted_length(guest: Guest, start: u32) -> Option<u32> {
+    let count = guest.arg(1)?;
+    let length = guest.length_up_to(start, 1, count.min(SCAN_LIMIT))?;
+    (length < SCAN_LIMIT || count <= SCAN_LIMIT).then_some(length)
 }
 
 unsafe fn interlocked(guest: Guest, handler: u8) -> Option<u32> {
@@ -741,21 +801,10 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         ),
         55 => {
             let start = guest.arg(0)?;
-            let needle = guest.arg(1)? & 0xffff;
             if start == 0 {
                 return Some(0);
             }
-            for i in 0..SCAN_LIMIT {
-                let at = start.checked_add(i * 2)?;
-                let ch = guest.unit(at, 2)?;
-                if ch == needle {
-                    return Some(at);
-                }
-                if ch == 0 {
-                    return Some(0);
-                }
-            }
-            None
+            guest.find(start, 2, guest.arg(1)? & 0xffff, false)
         }
         56 | 57 | 62 | 84 | 85 => {
             let first = guest.arg(0)?;
@@ -848,7 +897,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
             )
         }
         76 => atoi(guest),
-        68 => wcsncpy(guest),
+        68 | 92 => counted_copy(guest, if id == 68 { 2 } else { 1 }),
         70 | 71 => heap_slab::dispatch(guest, page, id == 70),
         72 | 80 | 81 => synchronization_mirror(guest, page, id),
         73 => {
@@ -898,6 +947,28 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         128 => eagl_shader_constants(guest),
         129..=131 => eagl_apply::dispatch_apply(guest, id),
+        // _mbslen has no answer for NULL. The host reports it.
+        87 => guest.length(guest.arg(0)?, 1),
+        88 => counted_length(guest, guest.arg(0)?),
+        89 => {
+            let start = guest.arg(0)?;
+            if start == 0 {
+                return Some(0);
+            }
+            Some(start + counted_length(guest, start)?)
+        }
+        90 => {
+            let start = guest.arg(0)?;
+            Some(if start == 0 { 0 } else { start.wrapping_add(1) })
+        }
+        91 => guest.compare(
+            guest.arg(0)?,
+            guest.arg(1)?,
+            1,
+            false,
+            guest.arg(2)?,
+        ),
+        93 | 94 => guest.find(guest.arg(0)?, 1, guest.arg(1)? & 0xff, id == 94),
         132 => eagl_token::dispatch(guest, page),
         _ => None,
     }
@@ -910,7 +981,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=86 | 128..=132) as u32
+    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=94 | 128..=132) as u32
 }
 
 #[no_mangle]
