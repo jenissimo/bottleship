@@ -1,5 +1,6 @@
 """Export pinned WebWindows sources without changing the submodule checkout."""
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -15,6 +16,17 @@ def fast_revision():
     return subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", f"HEAD:{SUBMODULE}"], text=True
     ).strip()
+
+
+def std_source():
+    """The directory where rustc finds the source of std when the rust-src component is installed,
+    and the name rustc writes into panic messages when it is not. Builds map the first to the
+    second, so their output is the same with and without the component."""
+    def rustc(*args):
+        return subprocess.check_output(["rustc", *args], text=True)
+
+    commit = re.search(r"^commit-hash: (\w+)$", rustc("-vV"), re.MULTILINE)[1]
+    return Path(rustc("--print", "sysroot").strip()) / "lib/rustlib/src/rust", f"/rustc/{commit}"
 
 
 def export_source(revision, workspace, *paths):

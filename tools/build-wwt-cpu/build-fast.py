@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from source import CRATES_IO_INDEX, UPSTREAM_REVISION, export_source, fast_revision
+from source import CRATES_IO_INDEX, UPSTREAM_REVISION, export_source, fast_revision, std_source
 
 RUST_HOST = "x86_64-unknown-linux-gnu"
 RUST_COMMIT = "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4"
@@ -36,7 +36,9 @@ def main():
     vendor = args.vendor.resolve() if args.vendor else None
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
     registry = vendor or cargo_home / "registry/src" / CRATES_IO_INDEX
-    env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={registry}={CI_REGISTRY}")
+    std, std_name = std_source()
+    flags = [f"--remap-path-prefix={registry}={CI_REGISTRY}", f"--remap-path-prefix={std}={std_name}"]
+    env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     command = ["cargo", "build", "--locked", "-p", "wwt-wasm", "-p", "wwt-heap", "-p", "wwt-strings",
                "--target", "wasm32-unknown-unknown", "--profile", "release-wasm"]
     if args.offline or vendor:
