@@ -127,6 +127,7 @@ export class AddressSpace {
         this.invalidateRegionIndex();
         this.nextRegionId = 1;
         this.layoutBucketMap.clear();
+        this.growthRefusedAt.clear();
         this.ensureLowMemRegion(0x00100000);
     }
 
@@ -648,6 +649,18 @@ export class AddressSpace {
         return this.layoutBucketMap.get(kind) ?? null;
     }
 
+    /** Where each bucket's growth was last refused. A full bucket is refused on every allocation
+     *  that spills out of it, so only a new obstacle is worth a line. */
+    private readonly growthRefusedAt = new Map<RegionKind, number>();
+
+    private refuseGrowth(kind: RegionKind, at: number, reason: () => string): 0 {
+        if (this.growthRefusedAt.get(kind) !== at) {
+            this.growthRefusedAt.set(kind, at);
+            Logger.warn(LogCategory.SYSTEM, `expandLayoutBucket: ${reason()}`);
+        }
+        return 0;
+    }
+
     /**
      * Dynamically expand a layout bucket to accommodate larger allocations.
      * Returns the new size on success, or 0 if expansion failed.
@@ -669,9 +682,8 @@ export class AddressSpace {
 
         const maxMemorySize = this.getMemorySize();
         if (newEnd > maxMemorySize) {
-            Logger.warn(LogCategory.SYSTEM,
-                `expandLayoutBucket: expansion exceeds total memory (0x${newEnd.toString(16)} > 0x${maxMemorySize.toString(16)})`);
-            return 0;
+            return this.refuseGrowth(kind, maxMemorySize, () =>
+                `${kind} expansion exceeds total memory (0x${newEnd.toString(16)} > 0x${maxMemorySize.toString(16)})`);
         }
 
         // A layout bucket may not grow into the layout bucket above it. Every layout bucket
@@ -685,10 +697,9 @@ export class AddressSpace {
             }
         }
         if (newEnd > ceiling) {
-            Logger.warn(LogCategory.SYSTEM,
-                `expandLayoutBucket: ${kind} expansion blocked by the layout bucket at ` +
+            return this.refuseGrowth(kind, ceiling, () =>
+                `${kind} expansion blocked by the layout bucket at ` +
                 `0x${ceiling.toString(16)} (wanted 0x${newEnd.toString(16)})`);
-            return 0;
         }
 
         const conflicts = this.regions.filter(other =>
@@ -698,12 +709,10 @@ export class AddressSpace {
         );
 
         if (conflicts.length > 0) {
-            const conflictInfo = conflicts.map(c =>
-                `${c.kind}@0x${c.base.toString(16)}-0x${(c.base + c.size).toString(16)}`
-            ).join(", ");
-            Logger.warn(LogCategory.SYSTEM,
-                `expandLayoutBucket: ${kind} expansion blocked by: ${conflictInfo}`);
-            return 0;
+            return this.refuseGrowth(kind, conflicts[0]!.base, () =>
+                `${kind} expansion blocked by: ` + conflicts.map(c =>
+                    `${c.kind}@0x${c.base.toString(16)}-0x${(c.base + c.size).toString(16)}`
+                ).join(", "));
         }
 
         const oldSize = bucket.size;
@@ -749,13 +758,30 @@ export class AddressSpace {
      */
     findBlockingRegion(base: number, size: number): RegionEntry | null {
         const end = base + size;
-        return this.regions.find(r =>
-            !r.allowOverlap &&
-            r.owner !== 'Layout' &&
-            r.owner !== 'MemoryManager' &&
-            r.base < end &&
-            r.base + r.size > base
-        ) ?? null;
+        if (!this.idxBuilt) this.rebuildRegionIndex();
+        // Layout buckets are not in the lists searched here. Ids grow in registration order,
+        // so the smallest one is the first region.
+        let first: RegionEntry | null = null;
+        const consider = (r: RegionEntry): void => {
+            if (r.base >= end || r.base + r.size <= base || r.allowOverlap || r.owner === 'MemoryManager') return;
+            if (!first || r.id < first.id) first = r;
+        };
+        const recent = this.idxRecent;
+        for (let i = 0; i < recent.length; i++) consider(recent[i]);
+
+        const sorted = this.idxSorted;
+        const maxEnd = this.idxMaxEnd;
+        const removed = this.idxRemoved;
+        // Last entry that starts before `end`; everything after it starts too late to overlap.
+        let lo = 0, hi = sorted.length - 1, last = -1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (sorted[mid].base < end) { last = mid; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        for (let i = last; i >= 0 && maxEnd[i] > base; i--) {
+            if (removed.size === 0 || !removed.has(sorted[i].id)) consider(sorted[i]);
+        }
+        return first;
     }
 
     private overlaps(base1: number, size1: number, base2: number, size2: number): boolean {

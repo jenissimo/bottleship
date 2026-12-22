@@ -1040,11 +1040,6 @@ export class MemoryManager {
             const growthIncrement = 64 * 1024 * 1024;
             const newSize = Math.max(needed, bucket.limit - bucket.base + growthIncrement);
 
-            Logger.log(LogCategory.SYSTEM,
-                `[MemoryManager] Bucket overflow detected for ${bucketKind}: ` +
-                `need 0x${size.toString(16)} at 0x${alignedStart.toString(16)}, ` +
-                `limit 0x${bucket.limit.toString(16)}. Attempting expansion...`);
-
             const expandedSize = this.addressSpace.expandLayoutBucket(bucketKind, newSize);
             if (expandedSize === 0) {
                 // Last resort before OOM: any fitting hole (ignoring the size-class
@@ -1056,7 +1051,8 @@ export class MemoryManager {
 
             bucket.limit = bucket.base + expandedSize;
             Logger.log(LogCategory.SYSTEM,
-                `[MemoryManager] Bucket ${bucketKind} expanded successfully to 0x${bucket.limit.toString(16)}`);
+                `[MemoryManager] Bucket ${bucketKind} expanded to 0x${bucket.limit.toString(16)} ` +
+                `(needed 0x${size.toString(16)} at 0x${alignedStart.toString(16)})`);
         }
 
         const address = alignedStart;
