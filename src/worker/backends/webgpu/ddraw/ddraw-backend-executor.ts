@@ -567,7 +567,6 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
     constructor(private backend: WebGPUBackend) {
         if (backend.kind === "webgl2") {
-            this.debugFlags.forceCpuVertexPath = true;
             this.debugFlags.disableMegaBatch = true;
         }
         this.buildDeviceResources(backend.getDevice()!, backend.getQueue()!);
@@ -2631,7 +2630,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // So must a PRE-TRANSFORMED draw, for its own reason — see rhwPinnedDraws.
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
-        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
+        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || this.backend?.kind === "webgl2" || blendActive || preTransformed)
             ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
 
 
@@ -3031,6 +3030,10 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // version for immediate draws and bumps early for batched draws.
     }
 
+    get maxDirectVertexStride(): number {
+        return this.device.limits.maxVertexBufferArrayStride;
+    }
+
     canUseDirectVertexInput(primitiveType: number, indexIsUint32: boolean): boolean {
         return !this.drawObserver && !this.debugFlags.forceCpuVertexPath &&
             (primitiveType === D3DPT_TRIANGLELIST || (primitiveType === D3DPT_TRIANGLESTRIP && !indexIsUint32));
@@ -3104,7 +3107,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         // So must a PRE-TRANSFORMED draw, for its own reason — see rhwPinnedDraws.
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
-        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
+        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || this.backend?.kind === "webgl2" || blendActive || preTransformed)
             ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
 
 

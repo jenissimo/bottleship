@@ -284,6 +284,15 @@ describe.skipIf(!validator.available)("divergent TEXLDD complete WGSL validation
                 expect(linked.census.ps.unsupportedOps).toEqual([]);
                 const result = validateWgslOffline(linked.wgsl, validator);
                 expect(result.status, result.diagnostics ?? result.reason).toBe("passed");
+                const dynamic = linkProgram({ vs, ps, declElements: null, streamStride: 16,
+                    samplerStates: new Map([[0, {
+                        min: "linear", mag: "linear", mip: "linear", mipNone: false, addressU: "repeat",
+                        addressV: "repeat", mipLodBias: 0.125, uniformLodBias: true,
+                    }]]),
+                });
+                expect(dynamic.wgsl).toContain("psc.lodBias[0][0]");
+                const validated = validateWgslOffline(dynamic.wgsl, validator);
+                expect(validated.status, validated.diagnostics ?? validated.reason).toBe("passed");
             });
         }
     }
