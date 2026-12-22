@@ -38,7 +38,7 @@ export interface DirectVertexStreams {
 }
 
 export function makeDirectVertexLayout(
-    fvf: number, strides: readonly number[], copies?: readonly DeclStreamCopy[],
+    fvf: number, strides: readonly number[], copies?: readonly DeclStreamCopy[], maxStride = 2048,
 ): DirectVertexLayout | null {
     const uvCount = (fvf >>> 8) & 15;
     const supported = D3DFVF_POSITION_MASK | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | 0xf00;
@@ -61,7 +61,7 @@ export function makeDirectVertexLayout(
         const sourceOffset = copy?.srcOffset ?? cursor;
         const stride = strides[stream] ?? 0;
         if ((copies && (!copy || copy.size !== attribute.size || copy.slotSize !== attribute.size)) ||
-            stride <= 0 || stride > 2048 || (stride & 3) !== 0 ||
+            stride <= 0 || stride > Math.min(2048, maxStride) || (stride & 3) !== 0 ||
             sourceOffset < 0 || (sourceOffset & 3) !== 0 || sourceOffset + attribute.size > stride) return null;
         const field = `raw_${attribute.name}`;
         shaderParameters.push(`@location(${attribute.location}) ${field}: ${attribute.type}`);

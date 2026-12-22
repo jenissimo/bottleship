@@ -50,6 +50,8 @@ import { initReturnPtr } from '../../backends/webgpu/shared/dx-com-helpers';
 import { IID_IUNKNOWN, readD3D9GuidKey } from './object-contracts';
 import type { D3D9QueryManager } from './query-manager';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
+import { System } from '../../core/system';
+import { preemptionManager } from '../../core/cpu/preemption-manager';
 import type { SplitQueryChannel } from '../../render/split/remote-state';
 
 const D3D_OK = 0;
@@ -124,6 +126,7 @@ type QueryRecord = {
     remoteFlushed: boolean;
     /** The ship carrying this generation's END (`remote.shipped`). */
     remoteShipMark: number;
+    remotePolledMark: number;
 };
 
 /**
@@ -164,12 +167,13 @@ export interface D3D9QueryLedger {
     /** ...of which the interval spanned passes of different scales, so the conversion is
      *  one factor applied to a mixed count — an approximation, named rather than hidden. */
     sampleScaleMixed: number;
+    hostYields: number;
 }
 
 const ledger: D3D9QueryLedger = {
     created: 0, begin: 0, end: 0, ready: 0, pending: 0, notAvailable: 0,
     error: 0, missing: 0, lostOnRecycle: 0, lostOnDeviceLoss: 0,
-    measured: 0, synthesized: 0, sampleScaled: 0, sampleScaleMixed: 0,
+    measured: 0, synthesized: 0, sampleScaled: 0, sampleScaleMixed: 0, hostYields: 0,
 };
 
 export function getD3D9QueryLedger(): D3D9QueryLedger {
@@ -376,6 +380,20 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
     if (query.remote) {
         if (query.remote.result(query.remoteToken) || remoteReadyOnShip(query)) return null;
         ledger.pending++;
+        if (query.type === D3DQUERYTYPE_OCCLUSION) {
+            const mark = query.remote.shipMark();
+            if (query.remotePolledMark === mark && query.remote.shipped(query.remoteShipMark)) {
+                const system = System.getInstance();
+                if (system.scheduler) {
+                    system.scheduler.requestYieldToHost(1, "queryWait");
+                    preemptionManager.requestImmediateExit();
+                    const cpu = system.process?.v86?.cpu as { requestYield?: () => void } | undefined;
+                    cpu?.requestYield?.();
+                    ledger.hostYields++;
+                }
+            }
+            query.remotePolledMark = mark;
+        }
         return S_FALSE;
     }
     const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
@@ -487,6 +505,7 @@ function remoteEnd(query: QueryRecord, queryPtr: number): void {
     query.remoteToken = query.remote!.end(queryPtr, query.remoteToken, readyOnShip(query.type));
     query.remoteShipMark = query.remote!.shipMark();
     query.remoteFlushed = false;
+    query.remotePolledMark = -1;
 }
 
 /** EVENT and TIMESTAMPDISJOINT fence submission only (their DATA is the front's record), so
@@ -559,6 +578,7 @@ function installQuery(
         remoteToken: 0,
         remoteFlushed: false,
         remoteShipMark: 0,
+        remotePolledMark: -1,
     };
     if (manager) {
         const handle = manager.acquire(queryPtr, record);

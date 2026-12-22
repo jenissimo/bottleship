@@ -5,7 +5,21 @@ type GL = WebGL2RenderingContext;
 type BufferRange = { buffer: BufferResource; offset?: number; size?: number };
 type Resource = BufferRange | View | WebGLSampler;
 type GroupLayout = { entries?: GPUBindGroupLayoutEntry[] };
-type Group = { layout: GroupLayout; entries: { binding: number; resource: Resource }[] };
+type Group = {
+    layout: GroupLayout;
+    entries: { binding: number; resource: Resource }[];
+    plan?: ReturnType<typeof bindingPlan>;
+};
+
+function bindingPlan(group: Group) {
+    const keys = group.layout.entries?.filter(e => e.buffer?.hasDynamicOffset).map(e => e.binding) ?? [];
+    keys.sort((a, b) => a - b);
+    return {
+        bindings: new Map(group.entries.map(e => [e.binding, e.resource])),
+        dynamic: new Map(keys.map((key, index) => [key, index])),
+    };
+}
+
 type Slot = { buffer: BufferResource; offset: number };
 type Pass = {
     colorAttachments: ({ view: View; clearValue?: GPUColor; loadOp: GPULoadOp } | null)[];
@@ -14,6 +28,8 @@ type Pass = {
 export type Pipeline = GPURenderPipelineDescriptor & {
     linked?: ReturnType<typeof link>;
     streams?: ReturnType<typeof vertexStreams>;
+    unitsAssigned?: boolean;
+    layoutKey?: string;
     configureColor(): void;
     getBindGroupLayout(index: number): GroupLayout;
 };
@@ -209,19 +225,27 @@ export function recordPass(
     let pipeline: Pipeline;
     let applied: Pipeline | undefined;
     let appliedStencil = 0;
-    const inputs: Slot[] = [];
+    type ArrayState = { vao: WebGLVertexArrayObject; inputs: Slot[]; index?: BufferResource };
+    const arrays = new Map<string, ArrayState>();
+    let current: ArrayState | undefined;
     let index: Slot;
     let index32 = false;
     let stencil = 0;
     const slots: Slot[] = [];
-    const groups: { bindings: Map<number, Resource>; offsets: Map<number, number> }[] = [];
+    const groups: ReturnType<typeof bindingPlan>[] = [];
+    const dynamicOffsets: number[][] = [];
+    const uniforms: (Slot & { size: number })[] = [];
+    const textures: View["texture"][] = [];
+    const samplers: (WebGLSampler | null)[] = [];
+    let activeUnit = -1;
     let fb: WebGLFramebuffer | null;
-    let vao: WebGLVertexArrayObject | null;
+
     commands.push(() => {
         applied = undefined;
+        uniforms.length = textures.length = samplers.length = 0;
+        activeUnit = -1;
         fb = gl.createFramebuffer();
-        vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
+        current = undefined;
         gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.disable(gl.SCISSOR_TEST);
         gl.colorMask(true, true, true, true);
@@ -255,53 +279,120 @@ export function recordPass(
         if (depth?.depthLoadOp === "clear") gl.clearBufferfv(gl.DEPTH, 0, [depth.depthClearValue ?? 1]);
         if (depth?.stencilLoadOp === "clear") gl.clearBufferiv(gl.STENCIL, 0, [depth.stencilClearValue ?? 0]);
     });
+    let triangleCount = 0;
+    let triangleFirst = 0;
+    let nextOffset = 0;
+    function flushTriangles() {
+        if (!triangleCount) return;
+        gl.drawArraysInstanced(gl.TRIANGLES, triangleFirst, triangleCount, 1);
+        triangleCount = 0;
+    }
     function draw(count: number, instances = 1, first = 0, base = 0, start = 0, indexed = false) {
         commands.push(() => {
             const p = pipeline;
             const data = (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
+            const streams = (p.streams ??= vertexStreams(gl, p));
+            const stream = !indexed && instances === 1 && count > 0 && count % 3 === 0 &&
+                (p.primitive?.topology ?? "triangle-list") === "triangle-list" &&
+                !data.readsVertexId && streams.length === 1 ? streams[0] : null;
+            const stride = stream && !stream.perInstance ? stream.stride : 0;
+            const offset = stride && slots[0] ? slots[0].offset + stride * first : 0;
+            if (triangleCount) {
+                if (stride && slots[0]?.buffer === current!.inputs[0].buffer && offset === nextOffset) {
+                    triangleCount += count;
+                    nextOffset += stride * count;
+                    return;
+                }
+                flushTriangles();
+            }
             const changed = applied !== p;
             if (changed) gl.useProgram(data.program);
             if (changed || stencil !== appliedStencil) {
                 configure(gl, p, stencil);
                 appliedStencil = stencil;
             }
-            data.blocks.forEach(({ key: [group, id], size }, i) => {
+            for (let i = 0; i < data.blocks.length; i++) {
+                const { key: [group, id], size } = data.blocks[i];
                 const bound = groups[group];
                 const b = bound.bindings.get(id) as BufferRange;
-                const offset = (b.offset ?? 0) + (bound.offsets.get(id) ?? 0);
-                const handle = b.buffer.bind(gl.UNIFORM_BUFFER);
-                gl.bindBufferRange(gl.UNIFORM_BUFFER, i, handle, offset, size);
-            });
-            data.images.forEach(({ key: [group, id], sampler, location }, unit) => {
+                const dynamic = bound.dynamic.get(id);
+                const offset = (b.offset ?? 0) + (dynamic === undefined ? 0 : dynamicOffsets[group][dynamic] ?? 0);
+                const last = uniforms[i];
+                if (last && last.buffer === b.buffer && last.offset === offset && last.size === size) continue;
+                gl.bindBufferRange(gl.UNIFORM_BUFFER, i, b.buffer.ensureBuffer(), offset, size);
+                if (last) {
+                    last.buffer = b.buffer;
+                    last.offset = offset;
+                    last.size = size;
+                } else uniforms[i] = { buffer: b.buffer, offset, size };
+            }
+            for (let unit = 0; unit < data.images.length; unit++) {
+                const { key: [group, id], sampler, location } = data.images[unit];
                 const v = groups[group].bindings.get(id) as View;
                 const t = v.texture;
-                gl.activeTexture(gl.TEXTURE0 + unit);
-                gl.bindTexture(t.target, t.handle);
-                gl.texParameteri(t.target, gl.TEXTURE_BASE_LEVEL, v.mipLevel);
-                gl.texParameteri(
-                    t.target,
-                    gl.TEXTURE_MAX_LEVEL,
-                    v.levels ? v.mipLevel + v.levels - 1 : t.mipLevelCount - 1,
-                );
-                gl.bindSampler(unit, sampler ? (groups[sampler[0]].bindings.get(sampler[1]) as WebGLSampler) : null);
-                gl.uniform1i(location, unit);
-            });
-            const streams = (p.streams ??= vertexStreams(gl, p));
+                const max = v.levels ? v.mipLevel + v.levels - 1 : t.mipLevelCount - 1;
+                if (textures[unit] !== t || t.baseLevel !== v.mipLevel || t.maxLevel !== max) {
+                    if (activeUnit !== unit) {
+                        gl.activeTexture(gl.TEXTURE0 + unit);
+                        activeUnit = unit;
+                    }
+                    if (textures[unit] !== t) {
+                        gl.bindTexture(t.target, t.handle);
+                        textures[unit] = t;
+                    }
+                    if (t.baseLevel !== v.mipLevel) {
+                        gl.texParameteri(t.target, gl.TEXTURE_BASE_LEVEL, v.mipLevel);
+                        t.baseLevel = v.mipLevel;
+                    }
+                    if (t.maxLevel !== max) {
+                        gl.texParameteri(t.target, gl.TEXTURE_MAX_LEVEL, max);
+                        t.maxLevel = max;
+                    }
+                }
+                const filter = sampler ? groups[sampler[0]].bindings.get(sampler[1]) as WebGLSampler : null;
+                if (samplers[unit] !== filter) {
+                    gl.bindSampler(unit, filter);
+                    samplers[unit] = filter;
+                }
+                if (!p.unitsAssigned) gl.uniform1i(location, unit);
+            }
+            p.unitsAssigned = true;
+            if (changed) {
+                const key = p.layoutKey ??= JSON.stringify(streams);
+                let state = arrays.get(key);
+                if (!state) {
+                    const vao = gl.createVertexArray();
+                    if (!vao) throw new Error("WebGL2 vertex array allocation failed");
+                    state = { vao, inputs: [] };
+                    arrays.set(key, state);
+                }
+                if (state !== current) {
+                    gl.bindVertexArray(state.vao);
+                    current = state;
+                }
+            }
+            const inputs = current!.inputs;
+            let firstVertex = first;
             for (const stream of streams) {
                 if (!stream) continue;
                 const { slot, stride, perInstance, attributes } = stream;
                 const range = slots[slot];
                 if (!range) throw new Error("Missing WebGL2 vertex stream");
-                const offset = range.offset + stride * (perInstance ? start : base);
+                let offset = range.offset + stride * (perInstance ? start : base);
+                if (!indexed && !perInstance && streams.length === 1 && stride && !data.readsVertexId) {
+                    const skip = Math.floor(offset / stride);
+                    offset -= skip * stride;
+                    firstVertex += skip;
+                }
                 const last = inputs[slot];
-                if (!changed && last.buffer === range.buffer && last.offset === offset) continue;
+                if (last && last.buffer === range.buffer && last.offset === offset) continue;
                 if (last) {
                     last.buffer = range.buffer;
                     last.offset = offset;
                 } else inputs[slot] = { buffer: range.buffer, offset };
                 range.buffer.bind(gl.ARRAY_BUFFER);
                 for (const a of attributes) {
-                    if (changed) {
+                    if (!last) {
                         gl.enableVertexAttribArray(a.loc);
                         gl.vertexAttribDivisor(a.loc, perInstance ? 1 : 0);
                     }
@@ -318,7 +409,10 @@ export function recordPass(
                 "triangle-strip": gl.TRIANGLE_STRIP,
             }[p.primitive?.topology ?? "triangle-list"];
             if (indexed) {
-                index.buffer.bind(gl.ELEMENT_ARRAY_BUFFER);
+                if (current!.index !== index.buffer) {
+                    index.buffer.bind(gl.ELEMENT_ARRAY_BUFFER);
+                    current!.index = index.buffer;
+                }
                 gl.drawElementsInstanced(
                     mode,
                     count,
@@ -326,12 +420,17 @@ export function recordPass(
                     index.offset + first * (index32 ? 4 : 2),
                     instances,
                 );
-            } else gl.drawArraysInstanced(mode, first, count, instances);
+            } else if (stride) {
+                triangleFirst = firstVertex;
+                triangleCount = count;
+                nextOffset = offset + stride * count;
+            } else gl.drawArraysInstanced(mode, firstVertex, count, instances);
         });
     }
     return {
         setPipeline(p: Pipeline) {
             commands.push(() => {
+                flushTriangles();
                 pipeline = p;
             });
         },
@@ -347,37 +446,38 @@ export function recordPass(
             });
         },
         setBindGroup(i: number, group: Group, offsets: Iterable<number> = [], start = 0, length?: number) {
-            const dynamic = Array.from(offsets).slice(start, length == null ? undefined : start + length);
-            const map = new Map<number, number>();
-            const keys =
-                group.layout.entries
-                    ?.filter((e) => e.buffer?.hasDynamicOffset)
-                    .map((e) => e.binding)
-                    .sort((a, b) => a - b) ?? [];
-            keys.forEach((key, j) => map.set(key, dynamic[j]));
-            const bindings = new Map(group.entries.map((e) => [e.binding, e.resource]));
+            const plan = group.plan ??= bindingPlan(group);
+            const values = plan.dynamic.size ? Array.from(offsets).slice(start, length == null ? undefined : start + length) : [];
             commands.push(() => {
-                groups[i] = { bindings, offsets: map };
+                flushTriangles();
+                groups[i] = plan;
+                dynamicOffsets[i] = values;
             });
         },
         setViewport(x: number, y: number, w: number, h: number, min: number, max: number) {
             commands.push(() => {
+                flushTriangles();
                 gl.viewport(x, y, w, h);
                 gl.depthRange(min, max);
             });
         },
         setScissorRect(x: number, y: number, w: number, h: number) {
             commands.push(() => {
+                flushTriangles();
                 gl.enable(gl.SCISSOR_TEST);
                 gl.scissor(x, y, w, h);
             });
         },
         setBlendConstant(c: GPUColor) {
             const v = color(c);
-            commands.push(() => gl.blendColor(...v));
+            commands.push(() => {
+                flushTriangles();
+                gl.blendColor(...v);
+            });
         },
         setStencilReference(n: number) {
             commands.push(() => {
+                flushTriangles();
                 stencil = n;
             });
         },
@@ -389,8 +489,10 @@ export function recordPass(
         },
         end() {
             commands.push(() => {
+                flushTriangles();
                 gl.bindVertexArray(null);
-                gl.deleteVertexArray(vao);
+                for (const state of arrays.values()) gl.deleteVertexArray(state.vao);
+                arrays.clear();
                 gl.deleteFramebuffer(fb);
             });
         },

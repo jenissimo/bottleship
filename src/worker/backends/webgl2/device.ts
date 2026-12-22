@@ -275,6 +275,7 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
             maxStorageBuffersPerShaderStage: 0,
             maxStorageBufferBindingSize: 0,
             maxBufferSize: MAX_BUFFER_SIZE,
+            maxVertexBufferArrayStride: 255,
         },
         features: new Set(),
         createTexture: (d: GPUTextureDescriptor) => new Texture(gl, d),

@@ -209,6 +209,12 @@ describe("direct fixed-function vertex input", () => {
         expect(layout.shaderPrologue).toContain("let uv2 = uv1;");
     });
 
+    test("rejects oversized direct streams before selecting a WebGL2 pipeline", () => {
+        expect(makeDirectVertexLayout(2, [252], undefined, 255)).not.toBeNull();
+        expect(makeDirectVertexLayout(2, [256], undefined, 255)).toBeNull();
+        expect(makeDirectVertexLayout(2, [256])).not.toBeNull();
+    });
+
     test("keeps fixed-function shader body identical and reconstructs converter defaults", () => {
         const directVertex = makeDirectVertexLayout(2, [12])!;
         const config: ShaderConfig = {
