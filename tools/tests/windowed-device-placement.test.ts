@@ -272,6 +272,9 @@ test('the off-screen check builds no rectangle per Present and still sees a scre
         sys.emulatedDisplayMode = { width: 800, height: 600, bpp: 32, refreshRate: 60 };
         const SHRUNK = 0x51530;
         makeWindow(SHRUNK, 0, 100, 100, 640, 480);
+        // A change of window may run the host view policy, which reads the rectangle once.
+        publishPresentedClient(SHRUNK);
+        rectSpy.mockClear();
         for (let i = 0; i < 3; i++) publishPresentedClient(SHRUNK);
         expect(logs.filter(m => m.includes('reaches past the screen'))).toHaveLength(0);
         sys.emulatedDisplayMode = { width: 640, height: 480, bpp: 32, refreshRate: 60 };
