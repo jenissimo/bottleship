@@ -20,7 +20,7 @@ import type { SplitQueryResult } from "./remote-state";
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 
 /** `kinds`: the twin kinds to load before reporting ready (the API that started the worker). */
-interface InitMessage { type: "init"; flags: Record<string, unknown>; kinds: string[] }
+interface InitMessage { type: "init"; webgl2: boolean; flags: Record<string, unknown>; kinds: string[] }
 interface TwinMessage { type: "twin"; slot: number; kind: string; options: Record<string, unknown> }
 interface QueueMessage {
     type: "queue"; batch: number; bytes: ArrayBuffer; end: number; splitRecordId: number;
@@ -112,7 +112,8 @@ async function init(msg: InitMessage): Promise<void> {
     const backend = new WebGPUBackend();
     // Resized to the emulator worker's canvas by the first `target` message, before any queue.
     presentCanvas = new OffscreenCanvas(1024, 768);
-    await backend.initialize(presentCanvas);
+    if (msg.webgl2) await backend.initializeWebGL2(presentCanvas, true);
+    else await backend.initialize(presentCanvas);
     renderBackend = backend;
     System.getInstance().services.render.setBackend(backend);
     gpuSnapshot = () => [lifecycle.gpuDeviceLifecycle.status(), lifecycle.gpuDeviceLifecycle.generation()];

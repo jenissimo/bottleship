@@ -30,7 +30,8 @@ function provideConstants() {
     }
 }
 
-export async function createWebGL2Device(canvas: OffscreenCanvas) {
+export async function createWebGL2Device(display: OffscreenCanvas, handoff = false) {
+    const canvas = handoff ? new OffscreenCanvas(1, 1) : display;
     const contextGL = canvas.getContext("webgl2", {
         alpha: false,
         antialias: false,
@@ -264,6 +265,7 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
     }
     const scopes: GPUErrorFilter[] = [];
     const device = {
+        webglFrameContext: handoff ? context : undefined,
         queue,
         limits: {
             maxTextureDimension2D: gl.getParameter(gl.MAX_TEXTURE_SIZE),
@@ -309,5 +311,6 @@ export async function createWebGL2Device(canvas: OffscreenCanvas) {
             return code === gl.NO_ERROR ? null : new Error(`WebGL2 error 0x${code.toString(16)}`);
         },
     };
-    return { device: device as unknown as GPUDevice, context: context as unknown as GPUCanvasContext };
+    const surface = handoff ? { ...context, canvas: display } : context;
+    return { device: device as unknown as GPUDevice, context: surface as unknown as GPUCanvasContext };
 }
