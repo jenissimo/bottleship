@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
+import { peAotHost, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
 
 const LARGE = 4 << 20;
 const counts = (host: Partial<PeAotHost>, bytes = LARGE) => {
@@ -24,6 +24,12 @@ describe("threads of a PE translation", () => {
     test("a device known to have little memory keeps to one thread, an unknown one does not", () => {
         for (const memoryGB of [0.5, 2]) expect(counts({ memoryGB })).toEqual([1, 1]);
         for (const memoryGB of [4, 8, 32, undefined, NaN, "2"]) expect(counts({ memoryGB })).toEqual([8, 2]);
+    });
+
+    test("an iPhone does not report its memory and counts as a device with little", () => {
+        const safari = (system: string) => peAotHost({ hardwareConcurrency: 6, userAgent: `Mozilla/5.0 (${system}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15` });
+        expect(counts({ ...safari("iPhone; CPU iPhone OS 18_5 like Mac OS X"), sharedMemory: true })).toEqual([1, 1]);
+        expect(counts({ ...safari("Macintosh; Intel Mac OS X 10_15_7"), sharedMemory: true })).toEqual([6, 1]);
     });
 
     test("a small file is done before helpers would have started", () => {

@@ -15,17 +15,20 @@ export interface PeAotThreadCounts {
 
 // A smaller file takes one thread less time than loading the threaded compiler does.
 const FEWEST_BYTES = 128 << 10;
-// Threads take up to a tenth more memory, for every number of them.
+// Threads took 40 to 175 MB more, for files of 0.2 to 9 MB.
 const FEWEST_GB = 4;
 const MOST_WAITING = 8;
 const MOST_RUNNING = 3;
 
-export function peAotHost(): PeAotHost {
-    const { hardwareConcurrency, deviceMemory } = (globalThis.navigator ?? {}) as { hardwareConcurrency?: unknown; deviceMemory?: unknown };
+type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; userAgent?: string };
+
+export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {}): PeAotHost {
+    const { hardwareConcurrency, deviceMemory, userAgent = "" } = navigator;
     return {
         sharedMemory: typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated !== false,
         processors: hardwareConcurrency,
-        memoryGB: deviceMemory,
+        // Safari does not report it, and iOS closes a page that takes too much.
+        memoryGB: deviceMemory ?? (/iPhone|iPad|iPod/.test(userAgent) ? 1 : undefined),
     };
 }
 
