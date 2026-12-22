@@ -32,7 +32,7 @@ describe("launch progress", () => {
 });
 
 describe("compiler progress updates", () => {
-    const DISCOVER = 0, LIFT = 1, OPTIMIZE = 2, EMIT = 3;
+    const DISCOVER = 0, LIFT = 1, OPTIMIZE = 2, EMIT = 3, INLINE = 4;
     function record() {
         const sent: PeAotWork[] = [];
         let time = 0;
@@ -52,6 +52,18 @@ describe("compiler progress updates", () => {
         expect(peAotStageLabel(message(1, 1, "game.exe", { phase: "compiling", startedAt: 0, work: last }))).toBe("Inlining functions");
 
         at(13_000, EMIT, 0, 44944);
+        expect(sent.at(-1)).toEqual({ stage: "emit", completed: 0, total: 44944 });
+    });
+
+    test("shows how far inlining is when the compiler reports it", () => {
+        const { sent, at } = record();
+        at(0, OPTIMIZE, 44944, 44944);
+        at(1, INLINE, 0, 44944);
+        at(400, INLINE, 9000, 12000);
+        const last = sent.at(-1)!;
+        expect(last).toEqual({ stage: "inline", completed: 9000, total: 12000 });
+        expect(workPercent(last)).toBe(75);
+        at(401, EMIT, 0, 44944);
         expect(sent.at(-1)).toEqual({ stage: "emit", completed: 0, total: 44944 });
     });
 
