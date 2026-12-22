@@ -1,23 +1,53 @@
 import type { PeAotCompileRequest, PeAotCompileMessage } from "./pe-aot-compiler";
 import { WwtCompiler } from "./translator";
 import { createPeAotWorkReporter } from "./pe-aot-progress";
+import { PeAotThreads } from "./pe-aot-threads";
 
 const scope = self as unknown as {
     onmessage: ((event: MessageEvent<PeAotCompileRequest>) => void) | null;
     postMessage(message: PeAotCompileMessage, transfer?: Transferable[]): void;
 };
 
+function translate(request: PeAotCompileRequest, startedAt: number, helpers?: PeAotThreads): void {
+    const { module, threads, cacheId, file, profile, guestLimit, codeWrites, inlineProfile } = request;
+    const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
+    let compiler: WwtCompiler | undefined;
+    if (helpers) {
+        try {
+            compiler = WwtCompiler.fromAbi11Module(threads!.module, cacheId, progress.update);
+            helpers.join(compiler);
+            scope.postMessage({ type: "threads", limit: compiler.threadLimit });
+        } catch {
+            // Some hosts cannot reserve the address space of a shared heap this large.
+            helpers.stop();
+            compiler = undefined;
+        }
+    }
+    compiler ??= WwtCompiler.fromAbi11Module(module, cacheId, progress.update);
+    scope.postMessage({ type: "compiling", startedAt });
+    const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile);
+    progress.flush();
+    scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
+}
+
+const fail = (error: unknown) => scope.postMessage({ type: "error", error: String(error) });
+
 scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
+    const request = event.data;
+    const startedAt = performance.timeOrigin + performance.now();
+    if (request.threads) {
+        void PeAotThreads.start(request.threads.count - 1).then(async helpers => {
+            try {
+                translate(request, startedAt, helpers);
+            } catch (error) {
+                fail(helpers ? await helpers.explain(error) : error);
+            }
+        });
+        return;
+    }
     try {
-        const { module, cacheId, file, profile, guestLimit, codeWrites } = event.data;
-        const startedAt = performance.timeOrigin + performance.now();
-        const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
-        const compiler = WwtCompiler.fromAbi11Module(module, cacheId, progress.update);
-        scope.postMessage({ type: "compiling", startedAt });
-        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, event.data.inlineProfile);
-        progress.flush();
-        scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
+        translate(request, startedAt);
     } catch (error) {
-        scope.postMessage({ type: "error", error: String(error) });
+        fail(error);
     }
 };

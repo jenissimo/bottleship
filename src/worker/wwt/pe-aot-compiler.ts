@@ -3,6 +3,8 @@ import type { CodeWrites } from "./translator";
 
 export interface PeAotCompileRequest {
     module: WebAssembly.Module;
+    /** The same compiler built with threads, and how many to translate on. Its output is the same. */
+    threads?: { module: WebAssembly.Module; count: number };
     cacheId: string;
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
@@ -19,6 +21,8 @@ export interface PeAotCompileUpdate {
 
 export type PeAotCompileMessage =
     | PeAotCompileUpdate
+    /** Several threads translate. `limit` holds how many of them may help the worker, now and later. */
+    | { type: "threads"; limit: Int32Array }
     | { type: "done"; wasm: Uint8Array<ArrayBuffer> }
     | { type: "error"; error: string };
 
