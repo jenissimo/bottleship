@@ -68,6 +68,12 @@ export class BufferResource {
             this.write(offset, data);
         }
     }
+    consumeReadback(size: number) {
+        if (this.mapped || !this.readback || this.readback.byteLength !== size) return undefined;
+        const bytes = this.readback;
+        this.readback = undefined;
+        return bytes;
+    }
     write(offset: number, data: Uint8Array) {
         this.bind(this.gl.COPY_WRITE_BUFFER);
         this.gl.bufferSubData(this.gl.COPY_WRITE_BUFFER, offset, data);
