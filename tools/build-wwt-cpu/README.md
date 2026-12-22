@@ -28,6 +28,23 @@ Use Python 3.12 or newer and Rust 1.99.0 on x86-64 Linux for a byte-for-byte reb
 
 The fast build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares both rebuilt BottleShip providers with the checked-in binaries.
 
+### The fast compiler with threads
+
+`build-fast.py --threads` builds the source of `wwt_abi11.wasm` a second time as `wwt_abi11_threads.wasm`. Several workers can share one translation of a PE image in it. Its output is the same byte for byte, so cached translations do not depend on which of the two made them. The host loads it for such a translation when the browser offers shared memory and more than one processor. Everything else, including demand translation, uses `wwt_abi11.wasm`.
+
+```sh
+rustup component add rust-src --toolchain 1.99.0
+RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py --threads public/wwt-provider
+```
+
+Rust ships its standard library for Wasm without atomics, so this build compiles the library as well, from the `rust-src` component (`-Zbuild-std`). That option and the `atomics` target feature are unstable. The script sets `RUSTC_BOOTSTRAP=1` to make Rust 1.99.0 accept them, and refuses any other version. With `--vendor`, the directory also has to hold the dependencies of the standard library, in directories with version numbers:
+
+```sh
+RUSTC_BOOTSTRAP=1 cargo vendor --versioned-dirs --locked --sync "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml" DIRECTORY
+```
+
+Both files come from one revision. When it changes, rebuild both and update both SHA-256 values in `src/worker/wwt/cpu-provider.ts`.
+
 ## Translating a game ahead of execution
 
 Pass `?wwtAot=on` on the game URL to compile its linked PE32 images as they load. To select modules, use filenames separated by commas, for example `wwtAot=core.dll,engine.dll`. Compiled modules live in local OPFS. Their keys cover the actual relocated image, patched imports and native hooks, compiler binary, translation options and guest RAM configuration. Missing addresses use demand translation. The first run includes compilation and browser module installation. The next run reads the matching modules from disk.
