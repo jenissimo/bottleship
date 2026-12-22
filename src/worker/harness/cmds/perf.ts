@@ -1646,7 +1646,7 @@ export function registerPerfCommands(svc: HarnessService): void {
      * lengths (`__forcePresentInterval`): a thread whose instructions/frame stay put does
      * per-frame work; one whose instructions/SECOND stay put is time-driven (a fixed-step
      * sim, a timer callback, a mixer). `cpuMs` is wall time while the thread was current —
-     * it includes the thunks it called and idle spent parked while it was current.
+     * it includes the thunks it called, but not the time the engine was yielded or paused.
      */
     svc.register("threadWork", async (args) => {
         const opts = (args[0] ?? {}) as { ms?: number };

@@ -463,15 +463,18 @@ export class Scheduler {
     private threadRetiredInsns = new Map<number, number>();
     private threadInsnMark = -1;
 
-    /** Attribute wall time and retired instructions since the last mark to the outgoing current thread. */
-    private accumThreadCpu(): void {
+    /** Attribute wall time and retired instructions since the last mark to the outgoing current
+     *  thread. Wall time is charged only while the engine runs: a yielded or paused worker still
+     *  has a current thread, and that thread is not using it. So every stop and every restart
+     *  of the engine folds here first. */
+    public accumThreadCpu(running = !this.intentionalYield && !System.getInstance().isPaused): void {
         const now = performance.now();
         const cpu = this.getCpu();
         const insns = cpu ? readRetiredInsns(cpu) : -1;
         if (this.currentThreadId !== null) {
             const id = this.currentThreadId;
             const ran = this.bootstrapRan.get(id);
-            if (this.threadCpuMarkMs > 0) {
+            if (running && this.threadCpuMarkMs > 0) {
                 this.threadCpuMs.set(id, (this.threadCpuMs.get(id) ?? 0) + (now - this.threadCpuMarkMs));
                 if (ran) ran[0] += now - this.threadCpuMarkMs;
             }
@@ -6008,6 +6011,7 @@ export class Scheduler {
         if (ms <= 0) return;
         const yieldSource = source ?? this.pendingYieldSource;
         this.pendingYieldSource = "req";
+        this.accumThreadCpu();
         this.intentionalYield = true;
         const yieldStartMs = performance.now();
         // Use the INNER engine, not the V86 starter wrapper: starter.stop() registers a
@@ -6065,9 +6069,12 @@ export class Scheduler {
         // intentionalYield stayed true, the startScheduler restart backstop (gated on
         // !intentionalYield) and the heartbeat "v86 not running" warn are permanently
         // disabled → silent hang. A reYield re-sets it via the nested yieldToHost.
+        const yielded = this.intentionalYield;
         this.intentionalYield = false;
         const actual = performance.now() - yieldStartMs;
         try {
+            // A second yield's resume can find the engine already running again.
+            this.accumThreadCpu(yielded ? false : undefined);
             // A pause taken during the yield owns the CPU and resumeEmulator restarts it.
             // The engine was not running, so the pause had nothing to stop: restarting it
             // here runs the guest while paused.
