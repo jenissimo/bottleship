@@ -2873,7 +2873,6 @@ export class D3D9Device {
         this.syncSetterShadow('IDirect3DDevice9_SetVertexShader', 0, comPtr);
         this.currentPipelineKey = null; // invalidate pipeline cache
         this.currentPipelineId = null;
-        Logger.verbose(LogCategory.D3D9, `[D3D9] SetVertexShader(${handle})`);
         return 0;
     }
 
@@ -2913,7 +2912,6 @@ export class D3D9Device {
         this.syncSetterShadow('IDirect3DDevice9_SetPixelShader', 0, comPtr);
         this.currentPipelineKey = null;
         this.currentPipelineId = null;
-        Logger.verbose(LogCategory.D3D9, `[D3D9] SetPixelShader(${handle})`);
         return 0;
     }
 

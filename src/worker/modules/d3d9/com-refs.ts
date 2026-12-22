@@ -46,6 +46,10 @@ import { invalidateResourceId, resetResourceIds } from './resource-ids';
  */
 export const D3D9_COM_REFCOUNT_OFFSET = 4;
 
+/** A Surface9's third dword: the object whose count its references move (resource-registry's
+ *  SurfaceRegistry writes it, guest-surface-ref-stubs reads it). */
+export const D3D9_SURFACE_REF_OWNER_OFFSET = 8;
+
 // @participant(d3d9)
 const comRefCounts: Map<number, number> = new Map();
 // @transient(closures; each object is rebuilt with its own on restore)
@@ -175,7 +179,16 @@ function currentCount(key: number, mirrored: number): number {
     return (guestStorePinned || guestRefcountWanted()) ? guest : mirrored;
 }
 
-/** The ONE writer of the count, in whichever stores are live. */
+/**
+ * Move a pinned count. Guest code moves the same word between two calls, so the mirror is
+ * behind anyway and is left there; null (not pinned, or a word that cannot be reached) sends
+ * the caller to the two-store path, which counts the unreadable case.
+ */
+function movePinnedCount(key: number, delta: number): number | null {
+    return guestStorePinned ? Mem.addUint32(key + D3D9_COM_REFCOUNT_OFFSET, delta) : null;
+}
+
+/** The ONE writer of the count on the two-store path, in whichever stores are live. */
 function storeCount(key: number, next: number): void {
     comRefCounts.set(key, next);
     if (guestStoreLive) writeGuestCount(key, next);
@@ -284,9 +297,12 @@ export function addComRef(ptr: number): number | undefined {
     const key = ptr >>> 0;
     const mirrored = comRefCounts.get(key);
     if (mirrored === undefined) return undefined;
-    syncStorageMode();
-    const next = currentCount(key, mirrored) + 1;
-    storeCount(key, next);
+    let next = movePinnedCount(key, 1);
+    if (next === null) {
+        syncStorageMode();
+        next = currentCount(key, mirrored) + 1;
+        storeCount(key, next);
+    }
     if (parentDetached.size !== 0) reattachParent(key);
     return next;
 }
@@ -295,10 +311,15 @@ export function releaseComRef(ptr: number): number | undefined {
     const key = ptr >>> 0;
     const mirrored = comRefCounts.get(key);
     if (mirrored === undefined) return undefined;
-    syncStorageMode();
-    const next = currentCount(key, mirrored) - 1;
+    // Signed: a word already at zero must not read as a huge count.
+    let next = movePinnedCount(key, -1);
+    if (next !== null) next |= 0;
+    else {
+        syncStorageMode();
+        next = currentCount(key, mirrored) - 1;
+        if (next > 0) storeCount(key, next);
+    }
     if (next > 0) {
-        storeCount(key, next);
         // The guest AddRef stub can lift a count off zero without JS seeing it.
         if (parentDetached.size !== 0) reattachParent(key);
         return next;
@@ -409,7 +430,8 @@ export function d3d9BindingRefStats(): {
 } {
     let pendingDestruction = 0;
     for (const key of comBindingRefs.keys()) {
-        if (comRefCounts.get(key) === 0) pendingDestruction++;
+        const mirrored = comRefCounts.get(key);
+        if (mirrored !== undefined && effectiveCount(key, mirrored) === 0) pendingDestruction++;
     }
     return {
         internal: internalBindingRefsWanted(),

@@ -21,6 +21,7 @@ import { isDxExclusiveFormat } from '../../backends/webgpu/shared/dx-format-supp
 import { resetDeviceCursor } from '../../core/device-cursor';
 import { clearResourceContract, resetResourceContract } from './resource-contract';
 import { volumeTextureResources } from './volume-resources';
+import { D3D9_SURFACE_REF_OWNER_OFFSET } from './com-refs';
 import {
     vertexDeclComObjects,
     vertexShaderComObjects,
@@ -104,8 +105,30 @@ export function packSurfaceDesc(meta: SurfaceMeta): Uint32Array {
 
 // @participant(d3d9)
 export const textureMeta: Map<number, TextureMeta> = new Map();
+/**
+ * Every registered surface also tells the guest whose count its references move: a mip level or
+ * cube face its parent texture's (state.ts addD3D9ComRef), any other surface its own. The word
+ * is 0 for an unregistered surface, and the guest stubs then trap.
+ *
+ * `clear` writes nothing: it runs on a reset and on a savestate load, where the old addresses no
+ * longer hold these objects.
+ */
+class SurfaceRegistry extends Map<number, SurfaceMeta> {
+    override set(key: number, value: SurfaceMeta): this {
+        const parent = (value.texturePtr ?? 0) >>> 0;
+        Mem.writeUint32(key + D3D9_SURFACE_REF_OWNER_OFFSET, parent !== 0 ? parent : key);
+        return super.set(key, value);
+    }
+
+    override delete(key: number): boolean {
+        const had = super.delete(key);
+        if (had) Mem.writeUint32(key + D3D9_SURFACE_REF_OWNER_OFFSET, 0);
+        return had;
+    }
+}
+
 // @participant(d3d9)
-export const surfaceMeta: Map<number, SurfaceMeta> = new Map();
+export const surfaceMeta: Map<number, SurfaceMeta> = new SurfaceRegistry();
 // @participant(d3d9)
 export const vertexBufferMeta: Map<number, BufferMeta> = new Map();
 // @participant(d3d9)

@@ -238,6 +238,9 @@ export function writeShadowTrampoline(
  * JS handler's address-keyed registry increments the new object there too — and a freed
  * block not yet recycled takes a write that allocateComObject's zero-fill erases.
  *
+ * OWNER (`ownerField`): an object that keeps no count of its own names the one that does. The
+ * gate stays on `this`; the word it holds is ours, so the object it names is live while `this` is.
+ *
  * VERIFY MODE (`predictAddr !== 0`) mutates NOTHING: it computes the value the real stub
  * WOULD have returned, stores it at `predictAddr` (with a validity byte at `predictAddr+4`),
  * and falls through to the OUT trap so the JS handler still does the work and can compare.
@@ -250,6 +253,8 @@ export function writeIncRefStubTrampoline(
         fieldOffset: number;
         popBytes: number;
         expectVtableAddr: number;
+        /** `this[ownerField]` names the object whose count moves; 0 there traps. */
+        ownerField?: number;
         /** 0 = live stub; non-zero = non-mutating oracle writing its prediction here. */
         predictAddr?: number;
     },
@@ -258,6 +263,10 @@ export function writeIncRefStubTrampoline(
     const predictAddr = spec.predictAddr ?? 0;
     if (fieldOffset < 0 || fieldOffset > 0x7f) {
         throw new Error(`writeIncRefStubTrampoline: fieldOffset ${fieldOffset} needs a disp8`);
+    }
+    const ownerField = spec.ownerField;
+    if (ownerField !== undefined && (ownerField < 0 || ownerField > 0x7f)) {
+        throw new Error(`writeIncRefStubTrampoline: ownerField ${ownerField} needs a disp8`);
     }
     const CODE_SIZE = 96;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
@@ -282,6 +291,11 @@ export function writeIncRefStubTrampoline(
     w8(0x8B); w8(0x11);                                       // mov edx, [ecx]
     w8(0x3B); w8(0x15); w32(expectVtableAddr);                // cmp edx, [expectVtableAddr]
     w8(0x0F); w8(0x85); outPatch.push(off); w32(0);           // jne .out
+    if (ownerField !== undefined) {
+        w8(0x8B); w8(0x49); w8(ownerField);                   // mov ecx, [ecx+owner]
+        w8(0x85); w8(0xC9);                                   // test ecx, ecx
+        w8(0x0F); w8(0x84); outPatch.push(off); w32(0);       // jz .out
+    }
     if (predictAddr) {
         w8(0x8B); w8(0x51); w8(fieldOffset);                  // mov edx, [ecx+off]
         w8(0x42);                                             // inc edx
@@ -347,6 +361,8 @@ export function writeDecRefStubTrampoline(
         fieldOffset: number;
         popBytes: number;
         expectVtableAddr: number;
+        /** `this[ownerField]` names the object whose count moves; 0 there traps. */
+        ownerField?: number;
         /** 0 = live stub; non-zero = non-mutating oracle writing its prediction here. */
         predictAddr?: number;
     },
@@ -355,6 +371,10 @@ export function writeDecRefStubTrampoline(
     const predictAddr = spec.predictAddr ?? 0;
     if (fieldOffset < 0 || fieldOffset > 0x7f) {
         throw new Error(`writeDecRefStubTrampoline: fieldOffset ${fieldOffset} needs a disp8`);
+    }
+    const ownerField = spec.ownerField;
+    if (ownerField !== undefined && (ownerField < 0 || ownerField > 0x7f)) {
+        throw new Error(`writeDecRefStubTrampoline: ownerField ${ownerField} needs a disp8`);
     }
     const CODE_SIZE = 96;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
@@ -379,6 +399,11 @@ export function writeDecRefStubTrampoline(
     w8(0x8B); w8(0x11);                                       // mov edx, [ecx]
     w8(0x3B); w8(0x15); w32(expectVtableAddr);                // cmp edx, [expectVtableAddr]
     w8(0x0F); w8(0x85); outPatch.push(off); w32(0);           // jne .out
+    if (ownerField !== undefined) {
+        w8(0x8B); w8(0x49); w8(ownerField);                   // mov ecx, [ecx+owner]
+        w8(0x85); w8(0xC9);                                   // test ecx, ecx
+        w8(0x0F); w8(0x84); outPatch.push(off); w32(0);       // jz .out
+    }
     w8(0x8B); w8(0x51); w8(fieldOffset);                      // mov edx, [ecx+off]
     if (predictAddr) {
         w8(0x89); w8(0x15); w32(predictAddr);                 // mov [predict], edx (the raw count)
