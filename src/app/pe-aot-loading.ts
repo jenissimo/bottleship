@@ -30,6 +30,7 @@ export function peAotStageLabel(event: PeAotProgress): string {
             discover: "Decoding code",
             lift: "Translating functions",
             optimize: "Optimizing functions",
+            inline: "Inlining functions",
             emit: "Generating WebAssembly",
         }[event.work.stage] : "Translating to WebAssembly";
         case "output": return "Preparing compiled output";
