@@ -17,7 +17,7 @@ import { captureKernel32Memory, restoreKernel32Memory, type Kernel32MemoryState 
 import { pickSaved, savestateParticipants, schemaHash, stateKeys, type CaptureContext, type FieldPolicy } from './participant';
 import { WwtEmulator } from '../wwt/emulator';
 import { CPU_FIELDS, captureCpu, restoreCpu, type V86Cpu } from './participants/cpu';
-import { MODULE_IMAGES_SCHEMA, moduleImagesHooks } from './participants/module-images';
+import { MODULE_IMAGES_SCHEMA, moduleImagesHooks, type ModuleImagesState } from './participants/module-images';
 import { CaptureRefusal, objectCodecs } from './object-codecs';
 import { registerKernel32Participant } from '../modules/kernel32/savestate';
 import { captureFileMappings, restoreFileMappings, type FileMappingState } from '../modules/kernel32/file-io';
@@ -225,7 +225,13 @@ export function registerCoreParticipants(): void {
     });
     const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
     savestateParticipants.add({
-        id: 'module-images', version: 2, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
+        id: 'module-images', version: 3, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
+        migrations: {
+            2: {
+                schemaHash: '1bddd228a57c6e8c',
+                migrate: s => save({ ...as<ModuleImagesState>(s), lastDllRanges: [] }),
+            },
+        },
         capture: (ctx) => refusing('module images', () => moduleImages.capture(ctx)),
         verify: moduleImages.verify,
         restore: moduleImages.restore,

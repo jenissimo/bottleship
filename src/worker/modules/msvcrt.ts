@@ -1445,6 +1445,7 @@ export class Msvcrt implements IModule {
         }
 
         config.ansiCodePage = resolved;
+        hypercallDataManager.refreshMultibyteHandlers();
         const mbCurMax = Msvcrt.DBCS_CODE_PAGES.has(resolved) ? 2 : 1;
         Mem.writeUint32(this.mbCurMaxAddr, mbCurMax);
         Mem.writeUint32(this.lcCodepageAddr, resolved);
@@ -4225,15 +4226,11 @@ export function registerFastPathMsvcrtFunctions(dispatcher: HleDispatcher): void
 }
 
 /**
- * Read-only _mbs* helpers on the fast path, SBCS code page only.
- *
- * Empires: Dawn of the Modern World binds its whole process to HLE msvcrt (#116/#123), and
- * its loader's UWideString::copy calls _mbslen/_mbsnbcnt/_mbsninc/_mbscmp/_mbsinc about
- * 180K times a second while the game loads (apiCensus: ~1.8M calls in 10 s, none on the
- * fast path). A slow-path round trip for a call that does a few bytes of work is what kept
- * the screen black for 50-115 s. These mirror the crt-mb.ts handlers exactly under SBCS
- * (one byte = one character); under a DBCS page, or for a pointer the view cannot read,
- * they return null and the slow handler answers as before (including its errors).
+ * Read-only _mbs* helpers on the fast path, SBCS code page only. Text parsers call them per
+ * character. The WWT module answers most of these calls itself (hypercall-data.ts); these are
+ * for the ones it declines and for the other backend. They mirror the crt-mb.ts handlers
+ * exactly under SBCS (one byte = one character); under a DBCS page, or for a pointer the view
+ * cannot read, they return null and the slow handler answers (including its errors).
  */
 function registerFastPathMbsFunctions(dispatcher: HleDispatcher): void {
     const sbcs = (): boolean => !DBCS_PAGES_FOR_FAST_PATH.has(EmulatorConfig.getInstance().ansiCodePage);

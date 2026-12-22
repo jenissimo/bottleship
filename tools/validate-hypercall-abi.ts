@@ -42,7 +42,7 @@ const TS = "src/worker/core/cpu/hypercall-data.ts";
 const read = (file: string) => readFileSync(resolve(REPO, file), "utf8");
 const rust = read(RUST);
 const dispatchRust = LEGACY ? rust : read(WWT_DIR + "hypercall.rs");
-const ts = read(TS) + (LEGACY ? "" : "\n" + read("src/worker/core/cpu/hypercall-event-mirror.ts"));
+const ts = read(TS) + "\n" + read("src/worker/core/cpu/inner-loop-handler-ids.ts") + (LEGACY ? "" : "\n" + read("src/worker/core/cpu/hypercall-event-mirror.ts"));
 
 const num = (raw: string) => Number(raw.replaceAll("_", ""));
 
@@ -135,8 +135,10 @@ for (const [name, rv] of rOff) {
 // other IDs, so validate that list against both the source dispatch and the actual Wasm.
 let checkedHandlers = tsHandlers.size;
 if (LEGACY) {
+    // registerFunction keeps these from a backend that does not report its handlers.
+    const wwtOnly = /const WWT_ONLY_HANDLERS = new Set\(\[([\s\S]*?)\]\)/.exec(ts)?.[1]?.match(/HANDLER_\w+/g) ?? [];
     for (const [name, id] of tsHandlers) {
-        if (!isDispatched(id)) errors.push(`${name} = ${id}: no dispatch arm in ${RUST}`);
+        if (!isDispatched(id) && !wwtOnly.includes(name)) errors.push(`${name} = ${id}: no dispatch arm in ${RUST}`);
     }
 } else {
     const insertIds = (target: Set<number>, text: string) => {
