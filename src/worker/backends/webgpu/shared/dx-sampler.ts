@@ -67,6 +67,7 @@ export interface SamplerSpec {
     mipLodBias?: number;
     /** Raw D3DSAMP_MIPMAPLODBIAS bits, retained for deterministic pipeline keys. */
     mipLodBiasBits?: number;
+    uniformLodBias?: boolean;
     /** Explicit capability refusals. An omitted field means this spec is natively representable. */
     unsupportedFeatures?: readonly DxSamplerUnsupportedFeature[];
 }
@@ -115,7 +116,7 @@ export function dxSamplerShaderKey(spec: SamplerSpec): string {
         dxSamplerAddressKey(spec.addressV),
         dxSamplerAddressKey(spec.addressW),
         hex32(spec.borderColor),
-        hex32(spec.mipLodBiasBits),
+        spec.uniformLodBias ? "uniform" : hex32(spec.mipLodBiasBits),
     ].join("|");
 }
 

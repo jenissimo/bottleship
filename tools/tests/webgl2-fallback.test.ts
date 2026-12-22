@@ -131,3 +131,15 @@ test("complete pixel readbacks remain on the CPU until another command needs the
     expect([...gpu]).toEqual(Array(8).fill(5));
     b.destroy();
 });
+
+test("only transfer complete unmapped staging reads, once per copy", async () => {
+    const b = new BufferResource({} as WebGL2RenderingContext, { size: 12, usage: 9 });
+    const data = new Uint8Array(12).fill(42);
+    b.takePixels(0, data);
+    expect(b.consumeReadback(8)).toBeUndefined();
+    await b.mapAsync(1);
+    expect(b.consumeReadback(12)).toBeUndefined();
+    b.unmap();
+    expect(b.consumeReadback(12)).toBe(data);
+    expect(b.consumeReadback(12)).toBeUndefined();
+});

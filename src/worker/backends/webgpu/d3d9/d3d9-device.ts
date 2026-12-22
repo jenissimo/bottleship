@@ -11519,7 +11519,9 @@ export class D3D9Device {
         const states = new Map<number, SamplerSpec>();
         const add = (stage: number): void => {
             if (stage < 0 || stage >= D3D9_VERTEX_TEXTURE_SAMPLER_BASE + D3D9_VERTEX_TEXTURE_SAMPLER_COUNT) return;
-            states.set(stage, this.samplerSpecForStage(stage));
+            const spec = this.samplerSpecForStage(stage);
+            states.set(stage, ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && stage < PROG_BIND.MAX_TEX
+                && spec.mipLodBias && Number.isFinite(spec.mipLodBias) ? { ...spec, uniformLodBias: true } : spec);
         };
         if (ps) {
             for (const stage of ps.analysis.samplers) {
@@ -11832,14 +11834,20 @@ export class D3D9Device {
         // TEXTUREFACTOR, and eight FfpStage {a,b} records: 4 + 4 + 8*8 floats.
         const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
         const psBankLen = ps ? psCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
+        let biasStates: ReadonlyMap<number, SamplerSpec> | undefined;
+        if (ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && ps.analysis.samplers.size) {
+            const states = this.samplerShaderStatesResolved(vs, ps, 0).states;
+            for (const spec of states.values()) if (spec.uniformLodBias) { biasStates = states; break; }
+        }
         const psFogLen = ps ? 8 : 0;
+        const biasLen = biasStates ? 16 : 0;
         const psLen = ps
             ? (ps.analysis.usesLegacyBumpEnv
                 // The WGSL struct has at least c[0], followed by two vec4 bump records for
                 // every texture stage. Keep the appended state in the same per-draw snapshot
                 // as c# so changing D3DTSS values cannot reuse stale bind data.
                 ? psBankLen + FFP_MAX_STAGES * 2 * 4 + psFogLen
-                : psBankLen + psFogLen)
+                : psBankLen + psFogLen + biasLen)
             : 72 + FFP_STAGE_CONSTANT_FLOATS;
 
         // Zero-alloc capture: snapshot constants + bound views into a pooled, reused
@@ -11904,7 +11912,12 @@ export class D3D9Device {
             // Programmable PS fixed-function fog tail: color followed by
             // (start, end, density, effective mode). It is appended after any bump records,
             // matching PsUniforms, and included in the content hash below.
-            const fogAt = psLen - psFogLen;
+            const fogAt = psLen - psFogLen - biasLen;
+            if (biasStates) {
+                for (const [stage, spec] of biasStates) {
+                    if (spec.uniformLodBias) state.psConst[psLen - biasLen + stage] = spec.mipLodBias!;
+                }
+            }
             const fogColor = unpackD3dColor(this.stateTracker.getRenderState(D3DRS_FOGCOLOR) >>> 0, this.ffpFogColor);
             state.psConst[fogAt + 0] = fogColor.r;
             state.psConst[fogAt + 1] = fogColor.g;

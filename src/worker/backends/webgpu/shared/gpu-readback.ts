@@ -414,13 +414,15 @@ export async function readTextureRegion(
         }
         device.queue.submit([encoder.finish()]);
         textureReadbackCounters.roundTrips++;
-        await staging.buffer.mapAsync(GPUMapMode.READ, 0, size);
+        const buffer = staging.buffer as GPUBuffer & { consumeReadback?(size: number): Uint8Array | undefined };
+        const direct = buffer.consumeReadback?.(size);
+        await (direct ? undefined : buffer.mapAsync(GPUMapMode.READ, 0, size));
         if (gpuDeviceLifecycle.generation() !== generation || !gpuDeviceLifecycle.isUsable() ||
             (request.stillCurrent !== undefined && !request.stillCurrent())) {
             textureReadbackCounters.dropped++;
             return false;
         }
-        const rows = new Uint8Array(staging.buffer.getMappedRange(0, size));
+        const rows = direct ?? new Uint8Array(buffer.getMappedRange(0, size));
         if (!sink(rows, stride, rowBytes, region.height, texture.format)) {
             textureReadbackCounters.failed++;
             return false;

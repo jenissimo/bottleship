@@ -812,3 +812,11 @@ describe("alpha test", () => {
         expect(res.wgsl).toContain("discard");
     });
 });
+
+test("dynamic mip bias selects a constant component for level, gradient and implicit samples", () => {
+    const samplerSpec = sampleSpec({ mipLodBias: 0.125, uniformLodBias: true });
+    const args = { stage: 15, coordinate: "uv", samplerSpec };
+    expect(emitTextureSample(args)).toContain("textureSampleBias(tex15, samp15, uv, psc.lodBias[3][3])");
+    expect(emitTextureSample({ ...args, stage: 4, mode: "level", level: "level" })).toContain("((level) + psc.lodBias[1][0])");
+    expect(emitTextureSample({ ...args, stage: 1, mode: "grad", bias: "base" })).toContain("exp2(((base) + psc.lodBias[0][1]))");
+});

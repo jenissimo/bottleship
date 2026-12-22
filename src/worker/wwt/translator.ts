@@ -32,9 +32,6 @@ function canMapWasmTrap(): boolean {
 }
 
 const HEAP_LIMIT = 3.75 * 1024 ** 3;
-const HEAP_STEP = 64 << 20;
-const HEAP_MIN_STEP = 16 << 20;
-const HEAP_RESERVE_HEADROOM = 16 << 20;
 // At least the threaded compiler's own data and first stack.
 const SHARED_HEAP_INITIAL = 8 << 20;
 const WASM_PAGE = 1 << 16;
@@ -79,7 +76,6 @@ export class WwtCompiler {
     /** Built with threads: its heap is a shared memory, which other workers' instances can use too. */
     readonly threaded: boolean;
     private wasm: TranslatorExports;
-    private heapMark = Infinity;
 
     private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
         private readonly inlinePageWalk: boolean, readonly cacheId: string,
@@ -176,7 +172,6 @@ export class WwtCompiler {
         if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
             throw new Error("WWT compiler lacks the requested PE AOT policy");
         }
-        if (this.peProgress) this.reserveHeap(Math.max(HEAP_STEP, file.length * 4));
         const input = ex.wwt_alloc(file.length) >>> 0;
         const withEdges = this.supportsInlineProfile && inlineProfile?.length && inlineProfile.length % 8 === 0 &&
             inlineProfile.length <= MAX_INLINE_EDGES * 8 ? ex.wwt_translate_pe_with_inline_profile : undefined;
@@ -205,44 +200,16 @@ export class WwtCompiler {
         }
     }
 
-    // Rust's allocator grows linear memory by the bytes it needs right now. A whole-PE
-    // translation then calls memory.grow thousands of times, which in Chrome costs
-    // milliseconds each and stalls Wasm compilation in other workers. Keep a
-    // geometric reserve instead, taken as one allocation and released to the allocator.
-    private reserveHeap(bytes: number): void {
-        const ex = this.wasm;
-        const size = ex.memory.buffer.byteLength;
-        const length = Math.min(bytes, this.heapLimit - size - HEAP_RESERVE_HEADROOM);
-        if (length >= HEAP_MIN_STEP) {
-            try {
-                const at = ex.wwt_alloc(length) >>> 0;
-                if (at) ex.wwt_free(at, length);
-            } catch {
-                this.heapMark = this.heapLimit;
-                return;
-            }
-        }
-        this.checkHeapLimit();
-        this.heapMark = Math.min(ex.memory.buffer.byteLength, this.heapLimit);
-    }
-
     private checkHeapLimit(): void {
         if (this.wasm.memory.buffer.byteLength > this.heapLimit) {
             throw new Error(`PE translation exceeded ${this.heapLimit / 2 ** 20} MiB`);
         }
     }
 
-    private growHeap(): void {
-        const size = this.wasm.memory.buffer.byteLength;
-        if (size <= this.heapMark) return;
-        this.checkHeapLimit();
-        this.reserveHeap(Math.max(HEAP_STEP, size >>> 1));
-    }
-
     private instantiate(): TranslatorExports {
         const progress = this.peProgress;
         const imports = { bottleship: { pe_progress: progress
-            ? (phase: number, completed: number, total: number) => { this.growHeap(); progress(phase, completed, total); }
+            ? (phase: number, completed: number, total: number) => { this.checkHeapLimit(); progress(phase, completed, total); }
             : () => {},
             // Only helping threads ask, and theirs is in pe-aot-thread.worker.ts.
             pe_thread_limit: () => 0 } };
