@@ -1,3 +1,6 @@
+/** Instructions without a store to their own page after which a page no longer counts as self-modifying. */
+export const SMC_QUIET_INSNS = 1024;
+
 /**
  * Executes a small integer instruction subset on a hot self-modifying page.
  * Instruction bytes are fetched anew on every step. The caller owns paging,
@@ -29,6 +32,8 @@ export interface SmcPageResult {
     pc: number;
     flags: number;
     retired: number;
+    /** The code has stopped writing to its page. */
+    quiet: boolean;
     writtenPages: Set<number>;
 }
 
@@ -41,13 +46,18 @@ export function runSmcPage(
     let pc = entry;
     let next = pc;
     let retired = 0;
+    let lastRewrite = 0;
     const writtenPages = new Set<number>();
+    // A loop alternates between its own page and its data, so each has its own answer.
+    let ownPageWritable = false;
     let readablePage = -1;
     let writablePage = -1;
+    let writtenPage = -1;
 
     const accessDword = (address: number, write: boolean): boolean => {
         if (address + 4 > memory.byteLength || (address & 4095) > 4092) return false;
         const page = address & PAGE_MASK;
+        if (page === codePage) return !write || (ownPageWritable ||= canAccess(address, true));
         if (page === (write ? writablePage : readablePage)) return true;
         if (!canAccess(address, write)) return false;
         if (write) writablePage = page;
@@ -79,15 +89,21 @@ export function runSmcPage(
 
     const store = (address: number, value: number): void => {
         memory.setInt32(address, value, true);
-        writtenPages.add(address >>> 12);
+        const page = address & PAGE_MASK;
+        if (page === codePage) {
+            lastRewrite = retired;
+        } else if (page !== writtenPage) {
+            writtenPage = page;
+            writtenPages.add(page >>> 12);
+        }
     };
 
     if (entry < 0 || end > memory.byteLength || !canAccess(entry, false)) {
-        return { pc, flags, retired, writtenPages };
+        return { pc, flags, retired, quiet: false, writtenPages };
     }
 
     // Leave the maximum instruction length at the end of the page to the translator.
-    execute: while (retired < budget && pc >= codePage && pc + 15 <= end) {
+    execute: while (retired < budget && pc >= codePage && pc + 15 <= end && retired - lastRewrite < SMC_QUIET_INSNS) {
         next = pc + 1;
         const opcode = memory.getUint8(pc);
         if (opcode === 0x8b || opcode === 0x89 || opcode === 0x81 || opcode === 0x83) {
@@ -154,5 +170,6 @@ export function runSmcPage(
         pc = next >>> 0;
         retired++;
     }
-    return { pc, flags, retired, writtenPages };
+    if (ownPageWritable) writtenPages.add(codePage >>> 12);
+    return { pc, flags, retired, quiet: retired - lastRewrite >= SMC_QUIET_INSNS, writtenPages };
 }

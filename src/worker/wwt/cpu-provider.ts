@@ -61,7 +61,8 @@ export interface WwtMachine {
     onFault?: (cpu: number, code: number, eip: number, info: number) => number | undefined;
     onPreempt?: (cpu: number, eip: number) => boolean;
     onMmio?: (cpu: number, address: number, size: number, write: boolean) => number;
-    onHotSmc?: (cpu: number, eip: number) => boolean;
+    /** Runs a page that keeps rewriting itself. Returns where to go on, and whether the page still does. */
+    onHotSmc?: (cpu: number, eip: number) => { pc: number; hot: boolean };
     init(): Promise<void>;
     enableMmio(): boolean;
     newCpu(): number;

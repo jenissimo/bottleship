@@ -127,7 +127,7 @@ the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-du
 | Neverwinter Nights Diamond (GOG) | Walked in the opening room, opened inventory, spoke to Pavel and reloaded a new save. Combat untested ([#383](https://github.com/jenissimo/bottleship/pull/383)) | ✓ |
 | Pokémon Mahjong | Protected WWT, New Game. Cleared a pair and scored 20 points with shared-bank MIDI active ([#500](https://github.com/jenissimo/bottleship/pull/500)) | |
 | Sally.exe | Fast WWT, Not Perfect Act 1. Timer advanced and the character moved right | |
-| Sonic and Sonic 666 (fan games, local bundle names) | Hill Act 1 with Tails. Movement verified in Fast for `sonic` and Protected for `sonic-666` | |
+| Sonic and Sonic 666 (fan games, local bundle names) | Hill Act 1 with Tails. Movement verified in Fast for both, and in Protected for `sonic-666` | |
 | Spelunky Classic 1.1 | WWT, first level. Movement, pause and resume verified ([#507](https://github.com/jenissimo/bottleship/pull/507), [#535](https://github.com/jenissimo/bottleship/pull/535)) | |
 | Sudden Strike 2 | Map scrolling verified by keyboard and screen edges on an integration build ([#452](https://github.com/jenissimo/bottleship/pull/452)) | |
 | Unreal Tournament 2004 (demo) | Fast WWT, DM-Rankin deathmatch with eight bots ([#573](https://github.com/jenissimo/bottleship/pull/573)) | |
@@ -236,6 +236,7 @@ The December smoke runs used separate browser contexts and several development
 builds. In Fast WWT, GeneRally ran on `29ce9d856`, Mortal Kombat Project on
 `633ab5599`, and Sally.exe and Sonic on `4f858d288`. Motorama Preved and
 Sonic 666 used Protected on `633ab5599` and `4f858d288` respectively.
+Sonic 666 has since reached the same level in Fast ([#623](https://github.com/jenissimo/bottleship/pull/623)).
 For Serious Sam, the full game and demo needed copies with
 `emulator.wwtMode` set to `protected` on `4f858d288`. Try
 [`wwtMode=protected` in the URL](bundles.md) to test without repacking.

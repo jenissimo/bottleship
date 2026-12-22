@@ -17,7 +17,7 @@ import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
 import { WWT_WALL_QUANTUM_MS } from "./wall-clock";
-import { runSmcPage } from "./protected-smc";
+import { runSmcPage } from "./hot-smc";
 
 const PAGE = 0x1000;
 const ARITHMETIC_FLAGS = 0x8d5;
@@ -25,6 +25,8 @@ const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
 const SLICE_MS = 5;
 const DEFAULT_SLICE_BUDGET = 500_003;
+/** Between two looks at the clock. */
+const SMC_BATCH_INSNS = 16384;
 const FPU_STACK_EMPTY = 816;
 const FPU_STACK_TOP = 1032;
 const FPU_CONTROL = 1036;
@@ -293,7 +295,7 @@ export class WwtCpu {
         }
         machine.onFault = (cpu, code, eip, info) => this.handleFault(cpu, code, eip, info);
         machine.onPreempt = (cpu, eip) => this.preempt(cpu, eip);
-        if (!machine.wallClock && machine.abi.fault.SMC_RESUME !== undefined) {
+        if (machine.abi.fault.SMC_RESUME !== undefined) {
             machine.onHotSmc = (cpu, eip) => this.runHotSmc(cpu, eip);
         }
         machine.onMmio = (cpu, address, size, write) => {
@@ -764,34 +766,42 @@ export class WwtCpu {
         this.fpu_simd_dirty[0] = 1;
     }
 
-    private runHotSmc(cpu: number, entry: number): boolean {
-        const { abi } = this.machine;
+    /**
+     * Interprets a page that rewrites itself. A translation of such code lasts for one write.
+     * Going on in the interpreter until the slice ends, and again in the next one, keeps the
+     * translator out of a loop that decrypts megabytes.
+     */
+    private runHotSmc(cpu: number, entry: number): { pc: number; hot: boolean } {
+        const { abi, wallClock, yieldAddress } = this.machine;
         const A = abi.cpu;
-        const directory = this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
+        const directory = A.PAGE_DIRECTORY === undefined ? 0 : this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
         if ((directory && directory !== this.managedPageDirectory) || this.io.mmio.hasApertures ||
-            this.segment_offsets[1] !== 0 || this.segment_offsets[2] !== 0 || this.segment_offsets[3] !== 0) return false;
-        if (this.shouldYield()) return this.preempt(cpu, entry);
-
-        const retired = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
-        const remaining = (this.cpuWord(cpu, A.PREEMPT_AT) - retired) >>> 0;
-        if (remaining === 0 || remaining > 0x7fffffff) return this.preempt(cpu, entry);
+            this.segment_offsets[1] !== 0 || this.segment_offsets[2] !== 0 || this.segment_offsets[3] !== 0) return { pc: entry, hot: false };
         const firstReg = (cpu + A.GPR) >>> 2;
-        const result = runSmcPage(this.data, this.words.subarray(firstReg, firstReg + 8),
-            entry, this.machine.eflags(cpu), Math.min(remaining, 16384),
-            (address, write) => address >= abi.null_limit && address + 4 <= this.mem8.length &&
-                !(write && directory && address >= directory && address < directory + 1025 * PAGE) &&
-                this.translateAddress(address, write) === address);
-        if (!result.retired) return false;
-
-        for (const page of result.writtenPages) {
-            this.invalidateCode(page * PAGE, (page + 1) * PAGE);
+        const canAccess = (address: number, write: boolean) => address >= abi.null_limit && address + 4 <= this.mem8.length &&
+            !(write && directory && address >= directory && address < directory + 1025 * PAGE) &&
+            this.translateAddress(address, write) === address;
+        const counted = !wallClock && A.RETIRED_INSNS !== undefined;
+        for (let pc = entry; ;) {
+            if (this.shouldYield() && this.preempt(cpu, pc)) return { pc: yieldAddress, hot: true };
+            let budget = SMC_BATCH_INSNS;
+            const retired = counted ? this.cpuWord(cpu, A.RETIRED_INSNS!) >>> 0 : 0;
+            if (counted) {
+                const remaining = (this.cpuWord(cpu, A.PREEMPT_AT) - retired) >>> 0;
+                if ((remaining === 0 || remaining > 0x7fffffff) && this.preempt(cpu, pc)) return { pc: yieldAddress, hot: true };
+                budget = Math.min(remaining, budget);
+            }
+            const regs = this.words.subarray(firstReg, firstReg + 8);
+            const result = runSmcPage(this.data, regs, pc, this.machine.eflags(cpu), budget, canAccess);
+            if (!result.retired) return { pc, hot: true };
+            pc = result.pc;
+            for (const page of result.writtenPages) this.invalidateCode(page * PAGE, (page + 1) * PAGE);
+            if (counted) this.setCpuWord(cpu, A.RETIRED_INSNS!, retired + result.retired);
+            this.setCpuWord(cpu, A.FK, 0);
+            this.setCpuWord(cpu, A.FR, result.flags & ARITHMETIC_FLAGS);
+            this.setCpuWord(cpu, A.EIP, pc);
+            if (result.quiet || result.retired < budget) return { pc, hot: !result.quiet };
         }
-        this.setCpuWord(cpu, A.RETIRED_INSNS, retired + result.retired);
-        this.setCpuWord(cpu, A.FK, 0);
-        this.setCpuWord(cpu, A.FR, result.flags & ARITHMETIC_FLAGS);
-        this.setCpuWord(cpu, A.EIP, result.pc);
-        this.publishGuestState(cpu, result.pc);
-        return true;
     }
 
     private shouldYield(): boolean {
