@@ -22,10 +22,10 @@ assert.equal(compiler.abi.version, 11);
 
 async function sample(keep: boolean) {
     const machine = new BottleShipMachine(compiler, limit);
-    const flags = globalThis as { __wwtKeepStackCode?: boolean };
-    const prev = flags.__wwtKeepStackCode;
+    const flags = globalThis as { __wwtKeepStackCode?: boolean; __wwtKeepGuestStackCode?: boolean };
+    const { __wwtKeepStackCode, __wwtKeepGuestStackCode } = flags;
     try {
-        flags.__wwtKeepStackCode = keep;
+        flags.__wwtKeepStackCode = flags.__wwtKeepGuestStackCode = keep;
         await machine.init();
         const cpu = machine.newCpu(), { GPR, PREEMPT_AT } = machine.abi.cpu;
         const memory = new Uint8Array(machine.memory.buffer);
@@ -34,7 +34,8 @@ async function sample(keep: boolean) {
         memory.set(stub, trampoline);
         machine.registerTransientCode(trampoline, trampoline + stub.length);
         memory.set(loop, entry);
-        machine.canWriteCode = address => address === stack;
+        // Stores by writable code are checked at once, stores by read-only code only later.
+        machine.canWriteCode = address => address === stack || address === entry;
         words[esp / 4] = machine.stopAddress;
         // Static tick throughout. Any preemption or exception fails the run.
         words[(cpu + PREEMPT_AT) / 4] = 1000;
@@ -63,8 +64,7 @@ async function sample(keep: boolean) {
         assert.deepEqual([checks, evictions, reuses, stats.compiled - compiled], keep ? [pushes, 0, 0, 0] : [0, 1, 1, 0]);
         return { keep, ms, checks, evictions, reuses };
     } finally {
-        if (prev === undefined) delete flags.__wwtKeepStackCode;
-        else flags.__wwtKeepStackCode = prev;
+        Object.assign(flags, { __wwtKeepStackCode, __wwtKeepGuestStackCode });
         machine.dispose();
     }
 }

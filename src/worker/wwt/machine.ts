@@ -23,6 +23,8 @@ const STACK_WRITE_THRESHOLD = 32;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const STORE_MAP_WRITTEN = 8;
+/** New translations in a row for a page that rewrites itself before the host interprets it instead. */
+const HOT_SMC_HITS = 16;
 type WasmFn = (...args: number[]) => number;
 /** Links a PE again from the bytes it was first translated from, while `current` holds. */
 type RelinkImage = (current: () => boolean) => Promise<void>;
@@ -427,17 +429,14 @@ export class BottleShipMachine implements WwtMachine {
             this.invalidateTranslationPages(info >>> 0, (info >>> 0) + 1);
             return 0;
         }
-        if (fault === this.abi.fault.SMC_RESUME && this.onHotSmc) {
-            const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu;
-            const page = eip >>> 12;
-            const singlePage = this.words[(cpu + SMC_FIRST_PAGE) >>> 2] === page &&
-                this.words[(cpu + SMC_END_PAGE) >>> 2] === page + 1;
-            this.hotSmcHits = singlePage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
-            this.hotSmcPage = singlePage ? page : -1;
-        }
+        const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu, page = eip >>> 12;
+        const ownPage = fault === this.abi.fault.SMC_RESUME && this.words[(cpu + SMC_FIRST_PAGE) >>> 2] === page &&
+            this.words[(cpu + SMC_END_PAGE) >>> 2] === page + 1;
         const wroteCode = this.flushSmc(cpu, eip);
         if (fault === this.abi.fault.SMC_RESUME) {
             if (this.wallClock && !wroteCode) return 0;
+            this.hotSmcHits = ownPage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
+            this.hotSmcPage = ownPage ? page : -1;
             this.restartAfterSmc = eip >>> 0;
             return this.yieldAddress;
         }
@@ -729,6 +728,8 @@ export class BottleShipMachine implements WwtMachine {
         if (idle && (idle.codeWrites === "leave" || !idle.sourcePages.some(page => this.isWritableCodePage(page)))) {
             this.linkModule(idle, true);
             this.translationStats.relinked++;
+            // Code that switches between known variants has its translations.
+            this.hotSmcHits = 0;
             return this.lookup(address);
         }
         if (idle) this.releaseSlots(idle);
@@ -1140,6 +1141,12 @@ export class BottleShipMachine implements WwtMachine {
         const savedDepth = this.wallClock && depth !== undefined ? this.words[depthWord] : undefined;
         try {
             for (;;) {
+                if (this.hotSmcHits >= HOT_SMC_HITS && this.hotSmcPage === eip >>> 12 && this.onHotSmc) {
+                    const { pc, hot } = this.onHotSmc(cpu, eip);
+                    if (!hot) this.hotSmcHits = 0;
+                    if (pc === this.yieldAddress) return pc;
+                    eip = pc;
+                }
                 let result: number;
                 try {
                     result = this.kernelRun(cpu, eip) >>> 0;
@@ -1159,9 +1166,6 @@ export class BottleShipMachine implements WwtMachine {
                 const resume = this.restartAfterSmc;
                 if (resume === undefined) return result;
                 this.restartAfterSmc = undefined;
-                if (this.hotSmcHits >= 16 && this.hotSmcPage === resume >>> 12 && this.onHotSmc?.(cpu, resume)) {
-                    return this.yieldAddress;
-                }
                 eip = resume;
             }
         } finally {

@@ -56,7 +56,8 @@ summarize the changes by theme.
   share that work, which makes it almost four times faster again (#621). A DLL
   that a game loads again keeps its address and its translated code, and narrow string
   calls run in Wasm, so Empires: Dawn of the Modern World reaches its menu in 17 seconds
-  instead of 26 (#622).
+  instead of 26 (#622). Loops that rewrite their own instructions while they unpack data no longer
+  stall Fast mode (Sonic 666, #623).
 - Direct3D 9: guest code answers redundant setters across state blocks (#600), NOOVERWRITE
   buffer locks (#607), per-pass calls (#609) and surface references (#611). A pipeline
   library builds a title's pipelines before it asks for them (#602), and pipelines of one
