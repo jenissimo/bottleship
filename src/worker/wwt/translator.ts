@@ -1,5 +1,5 @@
 import type { WwtAbi } from "./cpu-provider";
-import type { PeAotThreadStart } from "./pe-aot-thread.worker";
+import type { PeAotThreadStart } from "./pe-aot-thread-protocol";
 import { MAX_INLINE_EDGES } from "./pe-profile";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_GUEST_MMIO = 1 << 5;
@@ -60,7 +60,6 @@ interface TranslatorExports {
     __tls_size?: WebAssembly.Global;
     __tls_align?: WebAssembly.Global;
     wwt_thread_new?(tlsSize: number, tlsAlign: number): number;
-    wwt_thread_limit?(): number;
 }
 
 export class WwtTranslationStackOverflow extends Error {}
@@ -118,11 +117,6 @@ export class WwtCompiler {
         const at = wwt_thread_new!(__tls_size!.value, __tls_align!.value) >>> 0;
         const [stackTop, tls] = new Uint32Array(memory.buffer, at, 2);
         return { module: this.module, memory, stackTop: stackTop!, tls: tls! };
-    }
-
-    /** The cell that says how many threads may help. Any worker can change it during a translation. */
-    get threadLimit(): Int32Array {
-        return new Int32Array(this.wasm.memory.buffer, this.wasm.wwt_thread_limit!() >>> 0, 1);
     }
 
     flags(guestLimit: number, guestMmio = false, codeWrites: CodeWrites = "ignore"): number {
@@ -249,7 +243,9 @@ export class WwtCompiler {
         const progress = this.peProgress;
         const imports = { bottleship: { pe_progress: progress
             ? (phase: number, completed: number, total: number) => { this.growHeap(); progress(phase, completed, total); }
-            : () => {} } };
+            : () => {},
+            // Only helping threads ask, and theirs is in pe-aot-thread.worker.ts.
+            pe_thread_limit: () => 0 } };
         if (!this.threaded) return new WebAssembly.Instance(this.module, imports).exports as unknown as TranslatorExports;
         const memory = new WebAssembly.Memory({ initial: SHARED_HEAP_INITIAL / WASM_PAGE,
             maximum: Math.floor(this.heapLimit / WASM_PAGE), shared: true });

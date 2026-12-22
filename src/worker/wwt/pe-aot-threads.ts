@@ -1,4 +1,4 @@
-import type { PeAotThreadMessage } from "./pe-aot-thread.worker";
+import type { PeAotHelperStart, PeAotThreadMessage } from "./pe-aot-thread-protocol";
 import type { WwtCompiler } from "./translator";
 
 const START_TIMEOUT_MS = 2000;
@@ -48,8 +48,8 @@ export class PeAotThreads {
     }
 
     /** Lets the workers help with the translations of `compiler`. */
-    join(compiler: WwtCompiler): void {
-        for (const worker of this.workers) worker.postMessage(compiler.newThread());
+    join(compiler: WwtCompiler, control: Int32Array<SharedArrayBuffer>): void {
+        for (const worker of this.workers) worker.postMessage({ ...compiler.newThread(), control } satisfies PeAotHelperStart);
     }
 
     /** `error` ended a translation. If a thread caused that, its own error says more. */

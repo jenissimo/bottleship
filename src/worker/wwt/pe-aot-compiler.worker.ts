@@ -1,22 +1,21 @@
-import type { PeAotCompileRequest, PeAotCompileMessage } from "./pe-aot-compiler";
+import type { PeAotCompileMessage, PeAotWorkerRequest } from "./pe-aot-compiler";
 import { WwtCompiler } from "./translator";
 import { createPeAotWorkReporter } from "./pe-aot-progress";
 import { PeAotThreads } from "./pe-aot-threads";
 
 const scope = self as unknown as {
-    onmessage: ((event: MessageEvent<PeAotCompileRequest>) => void) | null;
+    onmessage: ((event: MessageEvent<PeAotWorkerRequest>) => void) | null;
     postMessage(message: PeAotCompileMessage, transfer?: Transferable[]): void;
 };
 
-function translate(request: PeAotCompileRequest, startedAt: number, helpers?: PeAotThreads): void {
+function translate(request: PeAotWorkerRequest, startedAt: number, helpers?: PeAotThreads): void {
     const { module, threads, cacheId, file, profile, guestLimit, codeWrites, inlineProfile } = request;
     const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
     let compiler: WwtCompiler | undefined;
     if (helpers) {
         try {
             compiler = WwtCompiler.fromAbi11Module(threads!.module, cacheId, progress.update);
-            helpers.join(compiler);
-            scope.postMessage({ type: "threads", limit: compiler.threadLimit });
+            helpers.join(compiler, threads!.control);
         } catch {
             // Some hosts cannot reserve the address space of a shared heap this large.
             helpers.stop();
@@ -32,7 +31,7 @@ function translate(request: PeAotCompileRequest, startedAt: number, helpers?: Pe
 
 const fail = (error: unknown) => scope.postMessage({ type: "error", error: String(error) });
 
-scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
+scope.onmessage = (event: MessageEvent<PeAotWorkerRequest>) => {
     const request = event.data;
     const startedAt = performance.timeOrigin + performance.now();
     if (request.threads) {
@@ -41,6 +40,8 @@ scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
                 translate(request, startedAt, helpers);
             } catch (error) {
                 fail(helpers ? await helpers.explain(error) : error);
+            } finally {
+                helpers?.stop();
             }
         });
         return;
