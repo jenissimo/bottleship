@@ -644,6 +644,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         psConstantCount,
         hasPixelShader: ps !== null,
         usesLegacyBumpEnv: psA?.usesLegacyBumpEnv ?? false,
+        uniformLodBias: opts.samplerStates && Array.from(opts.samplerStates.values()).some(s => s.uniformLodBias),
         ffpStages: FFP_MAX_STAGES,
         vsConstantMode: opts.vsConstantMode,
     });
