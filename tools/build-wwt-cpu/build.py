@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from source import CRATES_IO_INDEX, PROTECTED_REVISION, export_source
+from source import CRATES_IO_INDEX, PROTECTED_REVISION, export_source, std_source
 
 
 def main():
@@ -32,7 +32,9 @@ def main():
         # Dependency paths end up in panic messages. Keep the local Cargo home out of the artifact.
         cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
         registry = vendor or cargo_home / "registry/src" / CRATES_IO_INDEX
-        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS=f"--remap-path-prefix={registry}=/cargo/registry")
+        std, std_name = std_source()
+        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join([
+            f"--remap-path-prefix={registry}=/cargo/registry", f"--remap-path-prefix={std}={std_name}"]))
         subprocess.run(command, cwd=workspace, env=env, check=True)
         output.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(target / "wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm", output / "wwt_wasm.wasm")

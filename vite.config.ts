@@ -47,6 +47,7 @@ function wwtCpuAssets(): Plugin {
       if (!wwtOnly) return;
       const files = [
         path.join(bundled, "wwt_abi11.wasm"),
+        path.join(bundled, "wwt_abi11_threads.wasm"),
         path.join(process.env.BS_WWT_PROVIDER_DIR ?? bundled, "wwt_wasm.wasm"),
       ];
       for (const source of files) {
