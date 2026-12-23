@@ -2,7 +2,7 @@
 
 **Affected:** the virtual-LAN relay servers in BottleShip 0.8.0: `packages/lan-rust` (the deployable server) and `packages/lan` (the TypeScript reference server, `bun run dev:lan`). The browser client and single-player games are not affected.
 
-**Fixed in:** #308 (on `develop`; it ships with the next release).
+**Fixed in:** BottleShip 0.9.0 (#308).
 
 A review of the relay against a hostile internet client found the issues below. A hostile client here is one that speaks Engine.IO/Socket.IO directly, forges `Origin` and opens many identities. No critical issue was confirmed. The relay forwards virtual-LAN traffic and does not validate any game's state, so cheating inside a game is out of scope (see "Limits" below).
 
