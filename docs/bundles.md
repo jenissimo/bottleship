@@ -218,9 +218,9 @@ The browser's installer and ZIP imports use the same readers:
 | Wise | Static `%MAINDIR%` file records backed by raw DEFLATE streams; stream CRCs and declared file extents are verified |
 | InstallShield 3 `data.z` | Directory/file tables and PKWARE DCL compression; decoded lengths are verified and empty directories retained |
 | VISE | ESIV static object tables with folder/file and shortcut records; word-swapped DEFLATE with 16-bit stored-block alignment, file CRCs and empty directories |
-| RAR4 / RAR SFX | Stored entries and non-solid version-29 LZ/PPMd blocks, including coding-table changes; header and file CRCs. Standard E8/E8E9, RGB, audio and delta filters; arbitrary VM programs are rejected |
+| RAR4 / RAR SFX | Stored entries and version-29 LZ/PPMd blocks, solid groups and Unicode names included; header and file CRCs. Standard E8/E8E9, RGB, audio and delta filters; arbitrary VM programs are rejected |
 
-RAR4 split volumes, solid groups, encryption, Unicode filename coding and other compression
+RAR4 split volumes, encryption, stored files inside a solid group and other compression
 versions are rejected explicitly. `bun tools/rar-extract.ts archive.rar output-dir` also
 detects RAR4 SFX files. RAR5 stored entries and stored multi-volume sets use the same
 command. For independent compressed RAR5 entries with codec version 0, pass `--rar50`.

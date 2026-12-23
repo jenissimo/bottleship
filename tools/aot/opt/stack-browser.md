@@ -25,38 +25,3 @@ node --test tools/aot/opt/stack-browser.test.mjs
 ```
 
 These tests exercise the acceptance gate with successful samples and deliberate output, counter, CPU state, identity, ownership and environment failures.
-
-## Recorded experiment: 2026-10-10
-
-The opt-in compiler pass lazily forwards read-only frame cells while preserving guest stores, fault boundaries and instruction accounting. A cache miss uses the original guarded or proved memory access. Slow helpers and possible physical-page alias stores invalidate cached values; frame-base changes invalidate their dependent cells. Diagnostic instrumentation of executed Wasm loads observed bias reads `64→1` and stride reads `8→1` for one complete K8 invocation. No stores were removed.
-
-Correctness passed: 78 Rust tests, 38 generated-Wasm conformance checks, 17 browser gate/lifetime/payload tests, the 38-rule publication verifier, the live-engine differential oracle, the 11-check exit matrix, typecheck and all 18 repository validation gates. Conformance includes physical aliases, partial overlapping stores, partial output before faults, cold TLB, page crossings, code-bearing writes, permissions, budget resumptions and a deliberately reversed alias-invalidation predicate. The disabled pass emitted the exact pre-feature baseline bytes.
-
-The final browser run used 10 rounds, one million warmup invocations, measured phases of two and four million invocations, fresh sample workers and rotated reversed pairs. All 50 samples passed correctness. Every hosted sample retired exactly `1,004,000,004` and `2,008,000,004` guest instructions in the two measured phases; the source reference returned exactly seven million calls including warmup. Full guest memory/CPU state and the independent 512-byte payload oracle agreed.
-
-**Performance attribution is withheld.** The identical-byte control's maximum paired deviation was 55.86%; semantic round 3 and identity round 8 failed steadiness. Fresh sample workers did not resolve the timing instability. The candidate's median paired throughput change was −14.43%, inside that noise floor. These raw medians cannot establish a causal speedup or slowdown:
-
-| Arm | Median ns/invocation | Full-range spread / median |
-| --- | ---: | ---: |
-| Shipping JIT | 264.82 | 2.91% |
-| Previous semantic AOT | 471.67 | 65.94% |
-| Identical semantic AOT control | 476.40 | 35.29% |
-| Stack forwarding | 557.11 | 3.82% |
-| Reconstructed scalar Emscripten | 11.13 | 25.41% |
-
-Environment: Windows, Ryzen 9 7900X3D (12 cores/24 threads), balanced power plan, stock Chrome 156, Emscripten 4.0.11. The owned dev process was canonically paused; the browser had one page. Runtime/config/workload/build hashes, raw phase values, order, occupancy probes and refusals remain in the local evidence directory:
-
-- [Final isolated run](../../../logs/stack-recompile/final.json), [shared-worker run rejected for noise](../../../logs/stack-recompile/noisy-shared-worker.json).
-- [Generated-Wasm conformance](../../../logs/stack-recompile/conformance.json), [repository gate output](../../../logs/stack-recompile/quality-gates.txt).
-- Earlier import/provenance refusals and correctness-only smoke runs are retained beside them; no samples were removed to obtain an accepted result.
-
-Artifact SHA-256 identities:
-
-```text
-engine    ce21a0e21e2e2c9cc0bae9acfdf4615daf22664a5a3b94e907aea139e9693fa6
-base/off  05e359c82755e6b9f7196756bc3be444c5e668cee3c5a818931fc3b7cb71e7c0
-candidate c00d7e3da0b3ec6a89adbabe3fad0ff9a4f272d9064f93fc2c9421c69c08b34b
-reference 4eceaf5e67393fd693b76fb1c74a42a08df67a90b39afa2e7bad68fece250677
-```
-
-The pass remains disabled by default. The next compiler hypothesis is a single entry guard proving frame/output disjointness, followed by stack values represented directly in SSA without per-store cache checks. Failure of that guard must retain the original guarded path and precise fault effects. This experiment supplies correctness machinery for that hypothesis; it establishes no game-level performance result.

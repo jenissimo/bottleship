@@ -10,11 +10,10 @@ Updated **2026-12-21** for the first WWT release. See [new reports since 0.8](#n
 Each result applies to the edition and checkpoint shown. Successful installer extraction
 alone does not establish gameplay.
 
-The ratings below include gameplay reports from the v86 backend. During the WWT
-migration, record the backend, game edition and furthest verified checkpoint when
-retesting a title. The [WWT release check](#wwt-release-check) records the current
-results for full games retested during the migration. The five-game smoke and the manual checklist use
-the same local bundles on WWT and v86. [Smoke instructions](harness.md#smokes-during-the-wwt-migration)
+Some ratings come from releases up to 0.8, which used the v86 CPU. Entries that name Fast or
+Protected WWT were checked on the current one. When you retest a title, record the CPU mode,
+game edition and furthest verified checkpoint. See the [WWT release check](#wwt-release-check)
+and the [smoke run instructions](harness.md#smoke-runs).
 
 **How to read the table**
 
@@ -248,21 +247,7 @@ complement the direct map launches below.
 
 ## WWT release check
 
-The first table is a **historical baseline**. Later builds fixed several failures
-shown here. See the retests below it for the latest verified scenes.
-
-On 2026-12-07, the same full-game WGB packages were retested in fresh Chrome
-158.0.8127.108 profiles on Windows with BottleShip [0.8.0](releases/0.8.md)
-(v86) and [develop at `e8eb6c61`](https://github.com/jenissimo/bottleship/commit/e8eb6c617bed5824ec6a30f2ca25846e3630c83e).
-Fast WWT is the default in that develop build. Protected WWT can be selected with
-`wwtMode=protected`.
-
-| Full-game bundle | BottleShip 0.8.0 (v86) | Develop, fast WWT | Develop, protected WWT |
-|------------------|-----------------------|-------------------|------------------------|
-| `harry-potter.wgb` | Main menu | Access violation before the splash, with `VirtualAlloc` the last recorded Win32 call | Main menu |
-| `homm3_full.wgb` (Heroes III 4.0) | Main menu | Exits during startup with `0xC0000094` | Same startup exit |
-| `unreal-gold.wgb` | Startup rendered | Access violation in self-modifying `Fire.dll` code | Startup stopped progressing after four presents |
-| `ut99-goty.wgb` | Main menu | Reaches the main menu in some runs. In others it exits with an access violation in self-modifying `Fire.dll` code | Main menu |
+These full games were retested with the current CPU before the 0.9 release.
 
 Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
 accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
@@ -270,10 +255,6 @@ Heroes III plays its opening videos on fast WWT, with nonzero intro audio output
 A separate run with the package option `skipVideo: true` started the Arrogance
 scenario and advanced to day 2. Miles reported `mp3/Dirt.mp3` playing during
 the scenario and the audio worklet recorded nonzero output.
-
-The table records the furthest checkpoint observed in each run, including
-reproduced startup failures. Main-menu results leave gameplay and LAN on WWT
-open for verification.
 
 Fast WWT code-write handling was retested in Chrome 158 with the same full-game
 bundles. The harness launched the named maps directly with the game command line.

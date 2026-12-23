@@ -123,7 +123,8 @@ WebSocket when possible, so it still works where WebSocket is blocked.
 - Several programs of one game in the same session (launchers, lobby clients) share
   one network identity.
 - Connecting to real Windows machines running DirectPlay 8 games, through a server
-  gateway that you configure explicitly.
+  gateway that you configure explicitly. Hosting a DirectPlay 8 game for one Windows player
+  is experimental ([setup and scope](../tools/lan-conformance/directplay8-com-host.md)).
 
 Games that have been played this way include Heroes of Might and Magic III, Worms
 Armageddon, Quake II, Serious Sam, Re-Volt and Cossacks. Compatibility differs per

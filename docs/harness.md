@@ -30,7 +30,7 @@ under disk pressure can remove saves together with cached bundles. `BS_CDP_PORT`
 selects the debug port when an isolated browser is needed. For example, in PowerShell:
 
 ```powershell
-$env:BS_CHROME_PROFILE = 'G:/BottleShip/harness/hl2-profile'
+$env:BS_CHROME_PROFILE = 'C:/BottleShip/hl2-profile'
 $env:BS_CDP_PORT = '9340'
 bun tools/harness.ts up
 ```
@@ -38,7 +38,7 @@ bun tools/harness.ts up
 An already-running browser keeps its existing profile; crash inspection uses
 `BS_CHROME_PROFILE` too.
 
-## Smokes during the WWT migration
+## Smoke runs
 
 For a manual pass, start the dev server with `BS_WGB_ROOTS` pointing to the folder
 of local games. Open `/?smoke`, launch a title and record the last screen or action
@@ -46,7 +46,7 @@ you verified. The in-game panel carries the verdict and note into the Markdown a
 JSON exports. A verdict recorded in the running game includes its observed CPU mode.
 Use `/?smoke&wwtMode=protected` to repeat a failure with the protected translator.
 
-To compare with v86, use the same checkout, WGB and browser version. Initialize
+To compare with the legacy v86 CPU, use the same checkout, WGB and browser version. Initialize
 `vendor/v86` at the revision pinned by the checkout. Run these commands in separate
 PowerShell terminals, each with the same `BS_WGB_ROOTS`:
 
@@ -239,7 +239,7 @@ adds up what the emulator itself holds. It exists for devices where no OS counte
 from the page — iOS kills the WebContent process at a per-process footprint limit (about 2 GB
 on current iPhones) that counts written (dirty) and compressed pages, not reserved ones.
 
-- `wasm`: size of the v86 linear memory and of the guest RAM window inside it. Reserved and
+- `wasm`: size of the CPU's linear memory and of the guest RAM window inside it. Reserved and
   committed by the engine, not necessarily touched.
 - `guestDirty`: guest pages that may hold non-zero bytes (`dirtyMB`), from the page map the
   lazy zeroing uses (`src/worker/core/memory/guest-page-dirty.ts`), plus how many bytes zeroing

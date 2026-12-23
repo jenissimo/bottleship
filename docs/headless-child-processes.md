@@ -57,10 +57,10 @@ these two rules.
 
 ## Isolation and filesystem contract
 
-Each child has its own v86 memory, loader, module registry, PEB/TEB, scheduler and heaps.
+Each child has its own CPU memory, loader, module registry, PEB/TEB, scheduler and heaps.
 Two images can therefore both occupy their preferred base without relocations or a parent
 memory swap. Terminating the worker releases its runtime allocations and file-object bridge.
-The normal loader still publishes executable bytes through the existing JIT invalidation path.
+The normal loader still publishes executable bytes through the existing code invalidation path.
 
 The child uses a synchronous SAB mailbox to call an allowlist of operations on the parent's
 VFS. Only the child worker blocks. The parent owns every backing file object and its cursor;

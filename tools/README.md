@@ -1,7 +1,7 @@
 # tools/
 
-Public dev/build tooling. Game-specific RE/debug one-offs live in
-[`internal/`](internal/README.md) and are not part of the supported surface.
+Public dev/build tooling. Game-specific one-offs in `internal/` are not part of the
+supported surface.
 
 ## Bundles (WGB)
 

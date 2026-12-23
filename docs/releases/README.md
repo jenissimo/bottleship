@@ -20,14 +20,6 @@ To prepare a release:
    publish a GitHub Release using the saved notes. The library's version link opens
    that tag's release page.
 
-### After the first WWT release
-
-- [ ] Review the [BottleShip compiler fork](https://github.com/jenissimo/WebWindows)
-  against [upstream WebWindows](https://github.com/Glavin001/WebWindows).
-  Submit all WebWindows fixes and optimizations as focused pull requests
-  with regression tests and benchmark results. Record the upstream PR links
-  here and account for any changes already merged upstream.
-
 The first numbered release, 0.7, covers changes merged into `main` from October 5
 through October 8, 2026. Release 0.8 covers changes merged after 0.7 through
 November 12, 2026, and release 0.9 covers changes merged after that through
