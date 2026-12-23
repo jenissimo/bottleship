@@ -3,7 +3,8 @@
 ## Prerequisites
 
 - [Bun](https://bun.sh/) (the toolchain — install, dev server, tests, scripts).
-- A browser with **WebGPU** (Chrome / Edge 113+) and **SharedArrayBuffer**. SAB requires the
+- A browser with **WebGPU** (Chrome / Edge 113+) and **SharedArrayBuffer**. WebGL2 works as a
+  fallback with fewer graphics features. SAB requires the
   page to be cross-origin isolated (COOP/COEP headers); the dev server and
   `deploy/server.ts` set these for you. `localhost` is a secure context, so no TLS cert is
   needed for local development.

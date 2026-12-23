@@ -45,7 +45,7 @@ bun run dev                                  # http://localhost:5174
 ```
 
 The default setup uses the shipped WWT backend. It requires [Bun](https://bun.sh/) and a
-WebGPU-capable browser (Chrome/Edge 113+). Most work is in TypeScript and needs no WASM rebuild.
+browser with WebGPU (Chrome/Edge 113+) or WebGL2. Most work is in TypeScript and needs no WASM rebuild.
 
 Initialize the optional v86 submodule for legacy development with
 `git submodule update --init --recursive vendor/v86`. Use `VITE_CPU_BACKEND=v86` to

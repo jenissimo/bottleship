@@ -19,9 +19,10 @@ our WebWindows fixes and optimizations upstream.
 uses our multiplayer server by default. Share a room link and use text
 chat or optional voice calls for up to six people.
 
-- **Graphics.** BottleShip can fall back to WebGL2 if WebGPU fails to start.
-  Direct3D 9 games spend less time in state changes, and graphics pipelines are
-  kept between launches so scenes hitch less. Fixes cover black screens in Red
+- **WebGPU is no longer required.** If it cannot start, BottleShip switches to
+  WebGL2 by itself.
+- **Graphics.** Direct3D 9 games spend less time in state changes, and graphics
+  pipelines are kept between launches so scenes hitch less. Fixes cover black screens in Red
   Alert 3, stale frames in The Longest Journey and frame pacing in the Need for
   Speed Underground demo.
 - **Compatibility.** The [main list](docs/compatibility.md#working) grew

@@ -4,15 +4,15 @@
 
 BottleShip runs real x86 Windows games in the browser — no OS image, no plugins, no
 server round-trip. It loads a game's PE executable directly and reimplements Windows
-itself (Win32, COM, DirectDraw / Direct3D 3–9, DirectSound) on top of WebGPU, WebAudio
-and OPFS.
+itself (Win32, COM, DirectDraw / Direct3D 3–9, DirectSound) on top of WebGPU or WebGL2,
+WebAudio and OPFS.
 
 [Play online](https://bottleship.happydog.games) · [Release 0.9](https://github.com/jenissimo/bottleship/releases/tag/v0.9.0) · [Compatibility](docs/compatibility.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
 
 <!-- TODO: hero.gif — a short montage (Max Payne / NFS Underground / StarCraft / Unreal) -->
 
 - Real x86 Windows executables — not source ports
-- DirectDraw & Direct3D 3–9 → WebGPU
+- DirectDraw & Direct3D 3–9 → WebGPU, or WebGL2 where WebGPU is unavailable
 - DirectSound & `waveOut` → WebAudio
 - Runs entirely on the client — no game streaming, no server-side execution
 
@@ -70,8 +70,8 @@ Games use the fast WebWindows ABI 11 compiler by default, with BottleShip’s fi
 
 ## Run locally
 
-Requirements: [Bun](https://bun.sh/), and a browser with WebGPU (Chrome / Edge 113+) and
-SharedArrayBuffer.
+Requirements: [Bun](https://bun.sh/), and a browser with SharedArrayBuffer and WebGPU
+(Chrome / Edge 113+) or WebGL2. WebGPU supports more graphics features.
 
 ```bash
 git clone https://github.com/jenissimo/bottleship
