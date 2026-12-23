@@ -11060,15 +11060,6 @@ export class D3D9Device {
             if (memoVerify) notePipelineMemoMismatch("bail:invalidTarget");
             return -1;
         }
-        const writesColor = ps?.analysis.writesColor ?? [true, false, false, false];
-        for (let i = 1; i < writesColor.length; i++) {
-            if (writesColor[i] && this.renderTargetIndices[i] === null) {
-                if (memoVerify) notePipelineMemoMismatch("bail:mrtTargetUnbound");
-                Logger.error(LogCategory.D3D9,
-                    `[D3D9] MRT: pixel shader writes oC${i}, but render target ${i} is not bound`);
-                return -1;
-            }
-        }
 
         const arenaBaseEligible = !!arenaSpec && ps !== null && isWasmPathEnabled()
             && d3d9WasmArena.isInitialized();
@@ -11189,7 +11180,9 @@ export class D3D9Device {
     ): number {
         const pair = this.beginShaderPair(vs, ps);
         try {
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes });
+            const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
+            const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
+            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, boundColorTargets });
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -11202,7 +11195,6 @@ export class D3D9Device {
                 throw new Error("D3D9 shader link exceeds WebGPU inter-stage interpolant budget");
             }
             const gpuDevice = this.backend.getDevice()!;
-            const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             if (!colorTargets) {
                 throw new Error(`unrepresentable color target state: blend=${computeBlendKey(this.getRS)} targets=${this.activeColorTargetKey()}`);
             }
@@ -11265,7 +11257,7 @@ export class D3D9Device {
                     vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
                     cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
                     projectedStages, ffpStageCount: hybridStages || undefined,
-                    pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
+                    pointSpriteEnable, clipPlanes, boundColorTargets, vsConstantMode: "instance-storage",
                 };
                 this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
                     // MegaBatch is an optional companion to the exact programmable pipeline.

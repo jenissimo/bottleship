@@ -39,12 +39,13 @@ const vsTokens = new Uint32Array([
     END,
 ]);
 
-function linkPixel(instructions: number[]): string {
+function linkPixel(instructions: number[], boundColorTargets?: number): string {
     return linkProgram({
         vs: compileVertexShader(vsTokens),
         ps: compilePixelShader(new Uint32Array([version(true, 3, 0), ...instructions, END])),
         declElements: positionDecl,
         streamStride: 12,
+        boundColorTargets,
     }).wgsl;
 }
 
@@ -83,6 +84,29 @@ describe("D3D9 SM3 MRT (W11)", () => {
         expect(wgsl).toContain("@location(3) color3: vec4<f32>");
         expect(wgsl).toContain("out.color3 = oC3;");
         expect(wgsl).not.toContain("@location(2) color2");
+    });
+
+    const mov = (type: number, num: number, constant: number) => [instr(Op.MOV, 2), dst(type, num), src(RegType.CONST, constant)];
+
+    test("a write to oC1 without a render target is ignored and oC0 still lands", () => {
+        const wgsl = linkPixel([...mov(RegType.COLOROUT, 0, 0), ...mov(RegType.COLOROUT, 1, 1)], 0b0001);
+
+        expect(wgsl).toContain("-> @location(0) vec4<f32>");
+        expect(wgsl).toContain("return oC0;");
+        expect(wgsl).not.toContain("color1");
+    });
+
+    test("only the outputs without a render target are dropped, next to a depth output", () => {
+        const wgsl = linkPixel([
+            ...mov(RegType.COLOROUT, 0, 0), ...mov(RegType.COLOROUT, 1, 1), ...mov(RegType.COLOROUT, 2, 2),
+            ...mov(RegType.DEPTHOUT, 0, 3),
+        ], 0b0101);
+
+        expect(wgsl).toContain("out.color = oC0;");
+        expect(wgsl).toContain("@location(2) color2: vec4<f32>");
+        expect(wgsl).toContain("out.color2 = oC2;");
+        expect(wgsl).toContain("@builtin(frag_depth)");
+        expect(wgsl).not.toContain("color1");
     });
 });
 
