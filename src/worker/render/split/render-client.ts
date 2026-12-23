@@ -1,5 +1,5 @@
 /**
- * The split engine's render worker, emulator-worker side (plan/d3d9-threaded/P2-PLAN.md, Stage B).
+ * The split engine's render worker, emulator-worker side.
  *
  * Front devices record into the WBUF queue as in the in-process split; at every fence the
  * queue's bytes go here instead of being executed, and the render worker replays them into its

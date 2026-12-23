@@ -237,8 +237,8 @@ export function fpuPush(v86: any, value: number): void {
 // The guest threads share ONE v86 FPU. Without saving/restoring the x87 state
 // across thread switches, a thread preempted MID-COMPUTATION (operands live on
 // the FPU stack) resumes with whatever the other threads left there — garbage
-// flows into dot products / transforms → UE1 BSP visibility flips → the random
-// one-frame surface flicker (HP hunt 2026-06-11), occasional NaN vertices, etc.
+// flows into dot products / transforms → UE1 BSP visibility flips → random
+// one-frame surface flicker, occasional NaN vertices, etc.
 //
 // Snapshot layout (134 bytes):
 //   [0..128)   fpu_st: 8 × F80 (16 bytes each) from WASM offset 1152

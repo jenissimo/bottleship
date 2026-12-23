@@ -1179,7 +1179,7 @@ const DTOR_STUB_HOME_SIZE = 36;
  *
  * NEVER place trampoline code near the catching frame's registration node — that
  * region is the frame's LIVE LOCALS; destructors and the funclet write them via
- * [EBP-x] and shred the code mid-flight (the historical Max Payne wild-EIP crash).
+ * [EBP-x] and shred the code mid-flight.
  *
  * Returns null when the window is not committed writable memory.
  */

@@ -1,6 +1,5 @@
 /**
- * transitionCost — what one control transfer costs inside COMPILED guest code, by slope
- * (plan/v86-perf/PLAN.md §2e R2b).
+ * transitionCost — what one control transfer costs inside COMPILED guest code, by slope.
  *
  * JIT modules are instantiated asynchronously (cpu.js codegen_finalize →
  * WebAssembly.instantiate), so a loop written and timed in the same harness turn never runs

@@ -6,8 +6,7 @@
  *
  * It qualifies under §3.8: a pure-compute leaf with no calls and no state beyond its one
  * argument is exactly the shape that section sanctions. It is kept for being byte-exact,
- * self-validating and free when idle — not for a measured speedup (see
- * plan/hle-lib-measurements.md).
+ * self-validating and free when idle — not for a measured speedup.
  *
  * THE FUNCTION (Core.dll static VA 0x1017ab80 .. 0x1017acab, cdecl, one argument,
  * `ret` with no immediate, ZERO calls in the body):

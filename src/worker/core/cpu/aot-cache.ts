@@ -223,9 +223,7 @@ interface AotVersion {
      * covers it. Without it a session whose allocator returned a different base would
      * replay modules that read the WRONG MEMORY: not a refusal, a silent corruption, which
      * is the one failure class content binding cannot catch (it hashes guest pages, not the
-     * wasm heap layout). plan/aot-compiler-design.md names this and says Stage A should be
-     * same-session capture->publish; persisting across sessions is only safe with the base
-     * in the key.
+     * wasm heap layout). Persisting across sessions is only safe with the base in the key.
      */
     mem8Base: number;
 }

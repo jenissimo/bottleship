@@ -1,8 +1,8 @@
 // The engine-side ABI an AOT unit is compiled against.
 //
 // Every address and mask here is normative and carries its source. They are transcribed, not
-// guessed: `plan/aot-module-contract.md` §3 (linear-memory ABI) and §5 (memory shapes), which
-// in turn cite `vendor/v86/src/rust/cpu/global_pointers.rs` and `cpu/cpu.rs`.
+// guessed, from `vendor/v86/src/rust/cpu/global_pointers.rs` and `cpu/cpu.rs`. "Contract" below
+// is the AOT module contract: §3 is the linear-memory ABI, §5 the memory shapes.
 
 /** vendor/v86/src/rust/cpu/global_pointers.rs (contract §3) */
 export const G = {

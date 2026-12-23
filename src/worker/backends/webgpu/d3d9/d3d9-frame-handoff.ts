@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off, render side (plan/d3d9-threaded/canvas-ownership.md, option c1).
+ * Threaded D3D9 frame hand-off, render side.
  *
  * The render side owns no screen. At Present it copies the complete backbuffer — physical
  * extent, BEFORE PostFx — into a private OffscreenCanvas and ships `transferToImageBitmap()` of

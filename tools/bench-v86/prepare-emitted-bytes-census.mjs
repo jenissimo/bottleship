@@ -1,12 +1,8 @@
 // Isolated CENSUS engine: how many bytes of emitted wasm the guest actually EXECUTES per second,
 // and what share of them each removable category contributes. Shipping source and Wasm untouched.
 //
-// WHY. Stage 0 of the x2 strategy names this instrument as the precondition for any further
-// codegen work, and it was never built: without it the guest bucket (33.6% of busy) cannot be
-// decomposed, and every codegen lever is a guess about where its bytes go. This session removed
-// millions of operations a second - 56% of dispatcher re-entries, 85% of D3D9 stage resolutions,
-// 285k allocations - for half a percent each, which is exactly the symptom of a profile whose
-// remaining mass is payload rather than overhead. This measures that directly.
+// WHY. Without it the guest bucket cannot be decomposed, and every codegen lever is a guess
+// about where its bytes go.
 //
 // The counter is emitted AFTER each instruction, once its body length is known, and adds that
 // length. Its own bytes are excluded (the length is read before it is emitted). Weighted by

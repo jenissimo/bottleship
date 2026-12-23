@@ -1,6 +1,6 @@
 /**
  * EAGL shader-constant converter kernel — correctness against the RE-verified
- * guest semantics (speed.dll FUN_005cbd17, disassembled 2026-07-10).
+ * guest semantics (speed.dll FUN_005cbd17).
  *
  * This is the offline validation gate for the direct-kernel production path
  * (the in-game trampoline round-trip is deferred; see ShadowSpec.validateInGame).

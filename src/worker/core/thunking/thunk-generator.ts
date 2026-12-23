@@ -187,8 +187,8 @@ export class ThunkGenerator {
     /**
      * Idempotently materialize the trap stub in guest memory. Without this the trap
      * address holds zeroes, and a call to a missing import slides through `add [eax],al`
-     * into the first real thunk stub — executing a random handler with foreign args
-     * (root cause of the BoD python15 .text corruption, 2026-06-12).
+     * into the first real thunk stub — executing a random handler with foreign args,
+     * which can overwrite guest code.
      */
     writeTrapStub(mem: Uint8Array): boolean {
         const addr = this.getTrapStubAddress();

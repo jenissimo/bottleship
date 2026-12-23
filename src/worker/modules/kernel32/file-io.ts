@@ -1448,8 +1448,8 @@ const fileIoModule = (() => {
                 }
                 // A short read that the guest does not check leaves its buffer holding whatever
                 // was there before — the header it then parses is stale stack/heap bytes. The
-                // per-extension probes above only cover the titles that already cost us a day,
-                // so keep a generic one: any file, rate-limited.
+                // per-extension probes above cover only known formats, so this one covers any
+                // file, rate-limited.
                 if (vfsHandle && bytesReadSync < nNumberOfBytesToRead && shortReadLogCount < 40) {
                     shortReadLogCount++;
                     Logger.warn(LogCategory.KERNEL32,

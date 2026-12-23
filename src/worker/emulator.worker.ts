@@ -3282,11 +3282,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         ...KERNEL32_VISTA_WARMUP_EXPORTS,
       ]);
 
-      // Registered unconditionally, like every other registrar below. These two used to be
-      // called as `if (kernel32.registerFastPathX)` off the Kernel32 MODULE CLASS, which
-      // never carried either symbol — so both tiers silently never existed, and a fast path
-      // added to sync.ts registered nothing at all. An `if (fn)` guard around a tier cannot
-      // report its own absence; a direct import fails at build time instead.
+      // Registered unconditionally, like every other registrar below: an `if (fn)` guard
+      // around a tier cannot report its own absence, a direct import fails at build time.
       registerFastPathTimeFunctions(process.dispatcher);
       registerFastPathSyncFunctions(process.dispatcher);
       winmm.registerFastPathTimerFunctions(process.dispatcher);

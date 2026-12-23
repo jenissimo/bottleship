@@ -44,8 +44,7 @@ back to it and a return that dispatches to a miss is what lets the JIT displace 
 instead of surfacing later as an unexplained `aot.alive=false`.
 
 Replaces the source of `AotUnit.bytes`. Everything else in the delivery channel — registration,
-content binding, versioning, persistence, multi-page units — already existed
-(`plan/aot-compiler-handoff.md` §0) and is untouched.
+content binding, versioning, persistence, multi-page units — is untouched.
 
 **Bounded exit (contract B7 / N18) is emitted and checked**, at both of the engine's sites: the
 module top inside `loop $main` (`jit.rs:3377-3389`) and every single-entry loop head, whose EIP low
@@ -53,10 +52,6 @@ bits are stored unconditionally first (`jit.rs:4131-4149`). `LOOP_COUNTER = 100_
 This is a preemption-**correctness** property here, not a throughput one: BottleShip's quantum is
 observed only *between* module entries (N30), so it is the only bound on preemption latency inside a
 unit — and a unit that never yields also flatters its own FPS window.
-
-Normative spec: `plan/aot-module-contract.md`. Chosen architecture and gates:
-`plan/aot-compiler-design.md`. Constraints bought with failed attempts:
-`plan/aot-compiler-handoff.md` §2.1/§3/§4.
 
 ```sh
 # 1. capture a compile job from a live reference run (design §S1)

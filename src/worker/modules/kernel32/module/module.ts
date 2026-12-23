@@ -1391,7 +1391,7 @@ function initModuleFunctions(): void {
             // reading the (now-changed) string and returns a stale export: e.g.
             // PlayerPawn.ConsoleCommand binds to StatLog.ExecuteSilentLogBatcher → bytecode derail
             // → "escaped to bootloader 0x7c07". Always read the string; the content-keyed
-            // getProcAddressCache below is the correct, safe cache. (UT99 boot crash, 2026-06-02.)
+            // getProcAddressCache below is the correct, safe cache.
             procName = Marshaler.readString(mem, lpProcName);
         }
 

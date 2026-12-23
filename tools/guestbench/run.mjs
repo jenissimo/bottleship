@@ -2,8 +2,8 @@
 /**
  * guestbench — run a synthetic guest fixture and print its ledgers.
  *
- * The roadmap requires a perf fixture per lever, with "фиксированная работа,
- * детерминированный checksum, без sleep и frame limiter", a SCALE knob to check the model
+ * A perf fixture per lever needs a fixed amount of work,
+ * a deterministic checksum, no sleep and no frame limiter, a SCALE knob to check the model
  * `ms = fixed + k x SCALE`, and the fixtures living IN this repository so two branches can
  * be compared. That is what this is.
  *

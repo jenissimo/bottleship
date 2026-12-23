@@ -6,7 +6,7 @@
 // branch is rip-relative), so they can be placed at any address without fixups.
 //
 // Provenance / why these two:
-//   BottleShip's trace2 per-page histogram (plan/nfsu-perf-next-10pct §8.3) names
+//   BottleShip's trace2 per-page histogram names
 //   the hot physical pages 0x5d3, 0x5d4, 0x672, 0x40c, 0x5cb. The guest is
 //   identity-mapped (CLAUDE.md §2) and Speed.exe has no ASLR (image base
 //   0x400000), so phys page P == VA P<<12 == file offset (P<<12)-0x400000+0x1000
@@ -127,7 +127,7 @@ export const KERNELS = {
     // mov / ALU / branch / memory core with nothing else in it: one memory read, one memory
     // write, a lazy-flag producer whose consumer is two instructions away, a setcc, and a
     // register-counted self-loop. 7 instructions, ONE basic block, 2 memory operands (29%),
-    // 1 branch (14%) — the shape plan/aot-compiler-handoff.md §1 names as NFSU's real hot code.
+    // 1 branch (14%) — the shape of NFSU's real hot code.
     //
     // 005d4f87  33d2      xor edx, edx
     // 005d4f89  391439    cmp [ecx+edi], edx        ; read source word

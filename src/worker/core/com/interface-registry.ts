@@ -1,8 +1,8 @@
 /**
- * Interface Registry - управление соответствием GUID -> Implementation Class
+ * Interface Registry - maps a GUID to its implementation class
  *
- * Позволяет автоматически создавать COM-объекты по IID и поддерживать
- * QueryInterface для всех зарегистрированных интерфейсов.
+ * Creates COM objects by IID and supports
+ * QueryInterface for every registered interface.
  */
 
 import { BaseComObject, ComObjectFactory } from './base-com-object';

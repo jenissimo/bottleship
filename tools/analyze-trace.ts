@@ -1515,7 +1515,7 @@ function diagnoseWwt(analysis: ThreadAnalysis): Warning[] {
  *
  * Conflating the two is how a plan gets sized off the wrong number, so this section reports
  * them apart and prints an explicit UNAVAILABLE rather than an empty table when the categories
- * were not recorded (tools/cdp-core.ts records them since 2026-09-02; older artifacts do not).
+ * were not recorded (traces from older versions of tools/cdp-core.ts lack them).
  */
 export function reportGpuProcess(events: TraceEvent[], threadNames: Map<string, string>, frames: number, scopedTo?: string): string {
   const GPU_THREADS = /^(CrGpuMain|VizCompositorThread|CompositorTileWorker|DrmThread|GpuWatchdog)/;

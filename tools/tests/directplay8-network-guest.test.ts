@@ -1563,8 +1563,7 @@ test("public native Peer TerminateSession waits for its local callback and fans 
         ram.set([0x74, 0, 0x71], 0x3500);
         const before = calls.length;
         const result = call("TerminateSession", [0x3500, 3, 0]) as ThunkResult;
-        // Primary RED: current native Host returns UNSUPPORTED instead of
-        // suspending the issuing guest call for its local TERMINATE callback.
+        // The issuing guest call is suspended for its local TERMINATE callback.
         expect(result.suspendedForCallback).toBe(true);
         expect(calls.length).toBe(before + 1);
         const local = calls.at(-1)!, ptr = local.args[2];

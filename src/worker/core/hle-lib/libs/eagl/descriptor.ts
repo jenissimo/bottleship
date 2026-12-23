@@ -100,13 +100,6 @@ const TOKEN_DISPATCH_PATTERN = hexPattern(
     '8bf18975fc8955e466c745f4ff00668955f6c645f8117508' +
     '8b430489450c8bf8833bff75038b5b648b036bc01c8b88');
 
-// ── The commit-cluster (FUN_005d02d7) and pass-driver (FUN_005d01ec) phase-3
-// batch hooks were built and correctness-validated but measured dead on NFSU
-// (commit cluster −8% from in-batch evaluator callbacks → adverse selection;
-// pass driver +0.1% on load-dense code the JIT already runs near native
-// speed), so they were removed. Only the single-crossing token dispatch
-// (handler 132) remains.
-
 /**
  * Shared ShadowSpec for the apply family. Outputs = the four by-ref cursor
  * cells + a conservative dst span (budget is measured in registers for the

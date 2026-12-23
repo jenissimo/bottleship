@@ -175,7 +175,7 @@ export function registerTimeCommands(svc: HarnessService): void {
 
     /** virtualTimeSources({sampleMs, stackEveryNth}) — WHO advanced the guest clock during the
      *  window, and by how much. `guestTime` says the rate is wrong; this says which of the
-     *  seven advance paths (plan/virtual-time.md §1.2) spent the milliseconds, so a wrong rate
+     *  seven advance paths spent the milliseconds, so a wrong rate
      *  becomes a named entry point rather than a number to reason about.
      *
      *  Self-checking: `creditedMs` (what the wrapped entry points were asked for) is

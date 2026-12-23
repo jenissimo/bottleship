@@ -1,7 +1,7 @@
 //! A minimal Wasm encoder, shaped by the module contract an AOT unit must satisfy.
 //!
-//! This is not a general Wasm library. It emits exactly the module shape `plan/aot-module-contract.md`
-//! §1–§2 pins down — one exported function `"f"` of type `(i32) -> ()`, imports from module `"e"`
+//! This is not a general Wasm library. It emits exactly the module shape the AOT module contract
+//! (§1–§2) pins down — one exported function `"f"` of type `(i32) -> ()`, imports from module `"e"`
 //! only, the memory import `e.m` with 64 pages — because a unit that is merely *valid* Wasm and not
 //! that shape is rejected at instantiation or, worse, entered and mis-dispatched.
 //!

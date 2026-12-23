@@ -7273,7 +7273,7 @@ export class ThunkDispatcher {
      * The one fault we cannot describe: ESP is outside guest memory, so the interrupt frame —
      * the only place the faulting EIP exists — is gone with it. The CPU then re-faults on the
      * same push forever, and the useful signal (which stack ran out, and how far past its end)
-     * used to be buried under thousands of identical lines with `report().faults` still empty.
+     * would be buried under thousands of identical lines.
      * Say it once, record it, and stop: nothing here is recoverable, so repeating is noise.
      */
     private _reportUnreadableFaultFrame(vecName: string, vector: number, esp: number, cpu: any): void {

@@ -3,10 +3,8 @@
  * S_time — the share of guest execution TIME that an AOT unit could cover.
  *
  * WHY THIS TOOL EXISTS
- * The AOT track's whole go/no-go is one number, and the number we have is the wrong one.
- * `plan/aot-compiler-handoff.md:44` reports S = 0.389, measured as a share of RETIRED
- * INSTRUCTIONS, on a PAUSED scene. End-to-end projections then substituted it as a share of
- * frame TIME. Those are different quantities: instructions differ in cost by an order of
+ * The share of RETIRED INSTRUCTIONS (S = 0.389 on a paused scene) is not the share of frame
+ * TIME: instructions differ in cost by an order of
  * magnitude, and the expensive ones (memory operands, indirect jumps, x87) are not
  * distributed evenly across pages.
  *
@@ -345,8 +343,8 @@ ENGINE BUCKET, BY WHAT AN AOT UNIT CAN DO WITH IT`);
     console.log(`  ABSORBABLE SHARE OF THE ENGINE BUCKET: ${coreSamples ? (100 * absorbable / coreSamples).toFixed(1) : "n/a"}% ` +
         `(${(100 * absorbable / guestTotal).toFixed(2)}% of guest execution)`);
 
-    console.log(`\nCOVERAGE CURVE (compare against the retired-instruction curve in`);
-    console.log(`plan/aot-compiler-handoff.md:44 — 8 pages 0.283 / 16 0.356 / 32 0.385 / 57 0.389)`);
+    console.log(`\nCOVERAGE CURVE (compare against the retired-instruction curve:`);
+    console.log(`8 pages 0.283 / 16 0.356 / 32 0.385 / 57 0.389)`);
     console.log(`  units   S_time conservative   S_time optimistic`);
     for (const row of report.curve)
         console.log(`  ${String(row.pages).padStart(5)}   ${row.sTimeConservative.toFixed(3).padStart(17)}   ${row.sTimeOptimistic.toFixed(3).padStart(17)}`);

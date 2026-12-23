@@ -1,6 +1,6 @@
 /**
  * The split call stream: a front device's API calls to its render twin, for every API profile
- * (types.ts; plan/d3d9-threaded/P2-PLAN.md for the design).
+ * (types.ts).
  *
  * The guest talks to the FRONT device exactly as before. Every API call it makes from outside
  * the device is also recorded, arguments serialized at call time, into the WBUF queue next to

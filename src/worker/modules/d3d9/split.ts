@@ -1,5 +1,5 @@
 /**
- * Split D3D9 — the D3D9 profile of the split engine (render/split/, plan/d3d9-threaded/P2-PLAN.md).
+ * Split D3D9 — the D3D9 profile of the split engine (render/split/).
  *
  * The engine records the front D3D9Device's API surface and replays it on the render twin; this
  * file says what that surface is: the recorded and delegated methods, the fences, the rewrites

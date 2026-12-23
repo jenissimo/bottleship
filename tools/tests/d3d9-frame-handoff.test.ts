@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off (plan/d3d9-threaded/canvas-ownership.md, c1), GPU-free.
+ * Threaded D3D9 frame hand-off, GPU-free.
  *
  * The render side ships a pre-PostFx bitmap plus plain meta; the emulator side imports it and
  * runs the one D3D9 composite. What must hold, and what each case below can catch failing:

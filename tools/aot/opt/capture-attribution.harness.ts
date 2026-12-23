@@ -51,7 +51,7 @@ const CORPUS = [
     { name: "k5", va: 0x00674b94, len: 27 },
 ] as const;
 /**
- * Pages the sampled channel named in the first in-race capture of 2026-09-05. They are armed
+ * Pages the sampled channel named in an in-race capture. They are armed
  * explicitly because v86's tier-2 page ENUMERATION reported 0 pages in that session, so the
  * census could not select the hot set on its own; naming them is the difference between a
  * census of 0.03% of guest work and one of 77%.
