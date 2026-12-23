@@ -21,9 +21,10 @@ test("ABI11 PE compiler reports work while preserving the translated Wasm", asyn
     expect(progress).toContainEqual([0, 281, 0]);
     expect(progress).toContainEqual([1, 64, 0]);
     expect(progress).toContainEqual([1, 141, 0]);
-    expect(progress).toContainEqual([2, 64, 141]);
+    // How the work after that is divided is up to the compiler.
+    expect(progress.some(([phase, done, total]) => phase === 2 && done > 0 && done < 141 && total === 141)).toBe(true);
     expect(progress).toContainEqual([2, 141, 141]);
-    expect(progress).toContainEqual([3, 64, 141]);
+    expect(progress.filter(([, done, total]) => total !== 0 && done > total)).toEqual([]);
     expect(progress.at(-1)).toEqual([3, 141, 141]);
 });
 

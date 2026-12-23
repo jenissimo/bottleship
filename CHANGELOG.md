@@ -53,7 +53,8 @@ summarize the changes by theme.
   write (#578). Shared code regions are lifted once (#568), and REP STOSW/STOSD fills use
   SIMD (#480). Profile-guided inlining is optional (#573). The first launch translates a
   game two to four times faster, with about half the memory (#620). Up to eight processors
-  share that work, which makes it almost four times faster again (#621). A DLL
+  share that work, which makes it almost four times faster again (#621). The compiler
+  finishes one function before it starts the next, which takes less than half the memory (#624). A DLL
   that a game loads again keeps its address and its translated code, and narrow string
   calls run in Wasm, so Empires: Dawn of the Modern World reaches its menu in 17 seconds
   instead of 26 (#622). Loops that rewrite their own instructions while they unpack data no longer
