@@ -6,7 +6,7 @@
 now run with **WebWindows (WWT)** by default.
 The new engine translates x86 code to WebAssembly ahead of time and on demand.
 A launch screen shows compilation progress and lets you start playing early.
-On our test PC, the [UT2004 Demo benchmark](docs/releases/0.9.md#how-the-two-versions-compare)
+On our test PC, the [UT2004 Demo benchmark](docs/releases/0.9.md)
 averaged 112–117 FPS with eight bots, up from 24–28 FPS in 0.8.0. Need for Speed
 Underground reaches its own 60 FPS limit, and the Half-Life 2 menu went from about
 10 to 70 FPS.
@@ -16,7 +16,7 @@ for the compiler behind this release. After launch, we plan to submit all
 our WebWindows fixes and optimizations upstream.
 
 **Play LAN games online with friends.** The [official BottleShip site](https://bottleship.happydog.games)
-will use our multiplayer server by default. Share a room link and use text
+uses our multiplayer server by default. Share a room link and use text
 chat or optional voice calls for up to six people.
 
 - **Graphics.** BottleShip can fall back to WebGL2 if WebGPU fails to start.
