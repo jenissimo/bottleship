@@ -13,6 +13,7 @@ import { System } from "../../core/system";
 import { TimerKind } from "../../core/scheduler/types";
 import { setTimerHandler } from "../../core/scheduler/timer-wheel";
 import { TimeService } from "../../runtime/time";
+import { EncodedAudioSession } from "../../core/audio/encoded-audio-session";
 import { videoEngine } from "../../../video/video-engine";
 import { VideoFrameViews } from "../../video/video-routing-types";
 import {
@@ -44,8 +45,6 @@ setTimerHandler(TimerKind.QUARTZ_VIDEO, (handle, _arg, wheelId) => {
 });
 
 export class FilterGraphObject extends BaseComObject {
-    private static nextAudioId = 0x51000000;
-
     state: FilterState = FilterState.STOPPED;
 
     // Video engine session
@@ -57,24 +56,13 @@ export class FilterGraphObject extends BaseComObject {
     private frameDecodeCount = 0;
     private videoRoutingOpen = false;
 
-    // Encoded audio session (MP3/Ogg/WAV) routed through the host AudioEngine.
-    audioId: number = 0;
-    audioBytes: Uint8Array | null = null;
+    private readonly audio = new EncodedAudioSession();
     midiSource: Uint8Array | null = null;
     private renderVersion = 0;
-    audioMimeType: string = "";
-    audioSampleRate: number = 44100;
-    audioDuration: number = 0;
-    audioCurrentPosition: number = 0;
     audioStopTime: number = 0;
     audioPrerollTime: number = 0;
-    audioRate: number = 1;
     audioVolume: number = 0; // DirectShow centibels, 0 = full volume
     audioBalance: number = 0; // DirectShow balance, -10000..10000
-    private audioHostActive = false;
-    private audioPlaying = false;
-    private audioStartMs = 0;
-    private audioPendingSeek = false;
 
     // IMediaSeeking time format. We only honour MEDIA_TIME (100ns) and FRAME; everything
     // is computed internally in seconds and converted on the boundary.
@@ -109,6 +97,22 @@ export class FilterGraphObject extends BaseComObject {
 
     constructor(vtableAddress: number) {
         super(IID_IGraphBuilder, vtableAddress);
+    }
+
+    get audioBytes(): Uint8Array | null {
+        return this.audio.bytes;
+    }
+
+    get audioSampleRate(): number {
+        return this.audio.sampleRate;
+    }
+
+    get audioDuration(): number {
+        return this.audio.duration;
+    }
+
+    get audioRate(): number {
+        return this.audio.rate;
     }
 
     /**
@@ -249,14 +253,8 @@ export class FilterGraphObject extends BaseComObject {
         this.videoFps = 0;
         this.videoFrameCount = 0;
         this.frameDecodeCount = 0;
-        this.stopAudio(true);
-        this.audioId = 0;
-        this.audioBytes = null;
+        this.audio.close();
         this.midiSource = null;
-        this.audioMimeType = "";
-        this.audioSampleRate = 44100;
-        this.audioDuration = 0;
-        this.audioCurrentPosition = 0;
         this.audioStopTime = 0;
         this.audioPrerollTime = 0;
         this.seekTimeFormat = TIME_FORMAT_MEDIA_TIME;
@@ -280,57 +278,29 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
-        this.stopAudio(true);
-        this.audioId = FilterGraphObject.nextAudioId++;
-        this.audioBytes = bytes;
-        this.audioMimeType = mimeType;
-        this.audioSampleRate = sampleRate > 0 ? sampleRate : 44100;
-        this.audioDuration = duration > 0 ? duration : 0;
-        this.audioCurrentPosition = 0;
+        this.audio.open(bytes, { mimeType, sampleRate, duration });
         this.audioStopTime = this.audioDuration;
         this.audioPrerollTime = 0;
-        this.audioHostActive = false;
-        this.audioPlaying = false;
-        this.audioStartMs = 0;
-        this.audioPendingSeek = false;
         this.state = FilterState.STOPPED;
     }
 
     setAudioVolume(volumeCentibels: number): void {
         this.audioVolume = Math.max(-10000, Math.min(0, volumeCentibels | 0));
-        this.postAudioUpdate();
+        this.audio.update({ volume: this.centibelToLinear(this.audioVolume) });
     }
 
     setAudioBalance(balance: number): void {
         this.audioBalance = Math.max(-10000, Math.min(10000, balance | 0));
-        this.postAudioUpdate();
+        this.audio.update({ pan: this.audioBalance / 10000 });
     }
 
     setAudioRate(rate: number): void {
         if (!Number.isFinite(rate) || rate <= 0) rate = 1;
-        this.updateAudioPositionFromClock();
-        this.audioRate = Math.max(0.01, Math.min(16, rate));
-        this.postAudioUpdate();
+        this.audio.update({ rate: Math.max(0.01, Math.min(16, rate)) });
     }
 
     seekAudio(seconds: number): void {
-        if (!Number.isFinite(seconds)) seconds = 0;
-        const clamped = this.clampAudioPosition(seconds);
-        this.audioCurrentPosition = clamped;
-        this.audioStartMs = performance.now();
-        if (this.audioId && this.audioHostActive) {
-            (self as any).postMessage({
-                type: "audio_seek",
-                payload: { id: this.audioId, timeMs: Math.floor(clamped * 1000) },
-            });
-            this.audioPendingSeek = false;
-        } else {
-            this.audioPendingSeek = clamped > 0;
-        }
-    }
-
-    getAudioCurrentPosition(): number {
-        return this.updateAudioPositionFromClock();
+        this.audio.seek(seconds);
     }
 
     /**
@@ -361,7 +331,7 @@ export class FilterGraphObject extends BaseComObject {
         if (this.audioBytes) {
             return this.state === FilterState.COMPLETED
                 ? this.getMediaDurationSeconds()
-                : this.getAudioCurrentPosition();
+                : this.audio.position;
         }
         if (this.engineHandle > 0) {
             const dur = this.getMediaDurationSeconds();
@@ -375,48 +345,27 @@ export class FilterGraphObject extends BaseComObject {
 
     /** Seek to an absolute position in seconds (audio only; video is a no-op). */
     seekMediaSeconds(seconds: number): void {
-        if (this.audioBytes) this.seekAudio(seconds);
+        if (this.audioBytes) this.audio.seek(seconds);
     }
 
     handleAudioStarted(id: number): void {
-        if (!this.audioId || id !== this.audioId) return;
-        this.audioHostActive = true;
-        this.audioPlaying = true;
-        this.audioStartMs = performance.now();
-        this.state = FilterState.RUNNING;
-        if (this.audioPendingSeek && this.audioCurrentPosition > 0) {
-            (self as any).postMessage({
-                type: "audio_seek",
-                payload: { id: this.audioId, timeMs: Math.floor(this.audioCurrentPosition * 1000) },
-            });
-            this.audioPendingSeek = false;
-        }
-        Logger.log(LogCategory.COM, `[Quartz] audio started id=${id}`);
+        if (this.audio.handleStarted(id)) Logger.log(LogCategory.COM, `[Quartz] audio started id=${id}`);
     }
 
     handleAudioEnded(id: number): void {
-        if (!this.audioId || id !== this.audioId) return;
-        this.audioCurrentPosition = this.audioDuration > 0 ? this.audioDuration : this.getAudioCurrentPosition();
-        this.audioHostActive = false;
-        this.audioPlaying = false;
-        this.audioStartMs = 0;
+        if (!this.audio.handleEnded(id)) return;
         this.markCompleted();
         Logger.log(LogCategory.COM, `[Quartz] audio ended id=${id}`);
     }
 
     handleAudioError(id: number, error: string): void {
-        if (!this.audioId || id !== this.audioId) return;
+        if (!this.audio.handleError(id)) return;
         Logger.warn(LogCategory.COM, `[Quartz] audio error id=${id}: ${error}`);
-        this.audioHostActive = false;
-        this.audioPlaying = false;
-        this.audioStartMs = 0;
         this.markCompleted();
     }
 
     handleAudioPosition(id: number, positionFrames: number): void {
-        if (!this.audioId || id !== this.audioId || this.audioSampleRate <= 0) return;
-        this.audioCurrentPosition = this.clampAudioPosition(positionFrames / this.audioSampleRate);
-        this.audioStartMs = performance.now();
+        this.audio.handlePosition(id, positionFrames);
     }
 
     /**
@@ -492,7 +441,10 @@ export class FilterGraphObject extends BaseComObject {
      */
     startPlayback(): void {
         if (this.audioBytes) {
-            this.startAudioPlayback();
+            // A rendered MIDI is a long PCM image: stream it, so that it starts at the seek target.
+            this.audio.play({ stream: this.midiSource !== null });
+            this.state = FilterState.RUNNING;
+            Logger.log(LogCategory.COM, `[Quartz] audio play bytes=${this.audioBytes.byteLength} rate=${this.audioRate}`);
             return;
         }
 
@@ -562,10 +514,7 @@ export class FilterGraphObject extends BaseComObject {
      * Stop playback.
      */
     stopPlayback(): void {
-        if (this.audioBytes || this.audioHostActive) {
-            this.stopAudio(true);
-            this.state = FilterState.STOPPED;
-        }
+        this.audio.stop(true);
 
         if (this.playbackTimer !== 0) {
             System.getInstance().scheduler?.timerWheel.cancel(this.playbackTimer);
@@ -578,10 +527,7 @@ export class FilterGraphObject extends BaseComObject {
     }
 
     pausePlayback(): void {
-        if (this.audioHostActive && this.audioPlaying && this.audioId) {
-            this.updateAudioPositionFromClock();
-            (self as any).postMessage({ type: "audio_pause", payload: { id: this.audioId } });
-            this.audioPlaying = false;
+        if (this.audio.pause()) {
             this.state = FilterState.PAUSED;
             return;
         }
@@ -621,96 +567,6 @@ export class FilterGraphObject extends BaseComObject {
         for (const r of resolvers) r();
     }
 
-    private startAudioPlayback(): void {
-        if (!this.audioBytes || !this.audioId) {
-            this.markCompleted();
-            return;
-        }
-
-        if (this.audioHostActive) {
-            if (!this.audioPlaying) {
-                this.audioStartMs = performance.now();
-                (self as any).postMessage({ type: "audio_resume", payload: { id: this.audioId } });
-                this.audioPlaying = true;
-            }
-            this.state = FilterState.RUNNING;
-            return;
-        }
-
-        const payloadData = this.audioBytes.slice();
-        const byteLength = payloadData.byteLength;
-        this.audioPendingSeek = !this.midiSource && this.audioCurrentPosition > 0;
-        this.audioHostActive = true;
-        this.audioPlaying = true;
-        this.audioStartMs = performance.now();
-        this.state = FilterState.RUNNING;
-
-        (self as any).postMessage({
-            type: "audio_play_encoded",
-            payload: {
-                id: this.audioId,
-                data: payloadData,
-                mimeType: this.audioMimeType || "application/octet-stream",
-                playbackRate: this.audioRate,
-                stream: this.midiSource !== null,
-                startOffsetMs: this.midiSource ? this.audioCurrentPosition * 1000 : undefined,
-                // handleAudioPosition divides by audioSampleRate, so the host must count
-                // in that rate; undeclared it counts in the device's instead.
-                positionRateHz: this.audioSampleRate > 0 ? this.audioSampleRate : undefined,
-                volume: this.centibelToLinear(this.audioVolume),
-                pan: this.audioBalance / 10000,
-                loopCount: 1,
-            },
-        } as any, [payloadData.buffer] as any);
-
-        Logger.log(LogCategory.COM,
-            `[Quartz] audio play id=${this.audioId} mime=${this.audioMimeType} ` +
-            `bytes=${byteLength} rate=${this.audioRate}`);
-    }
-
-    private stopAudio(resetPosition: boolean): void {
-        if (this.audioId && this.audioHostActive) {
-            (self as any).postMessage({ type: "audio_stop", payload: { id: this.audioId } });
-        }
-        this.audioHostActive = false;
-        this.audioPlaying = false;
-        this.audioStartMs = 0;
-        this.audioPendingSeek = false;
-        if (resetPosition) {
-            this.audioCurrentPosition = 0;
-        }
-    }
-
-    private postAudioUpdate(): void {
-        if (!this.audioId || !this.audioHostActive) return;
-        (self as any).postMessage({
-            type: "audio_update",
-            payload: {
-                id: this.audioId,
-                volume: this.centibelToLinear(this.audioVolume),
-                pan: this.audioBalance / 10000,
-                playbackRate: this.audioRate,
-            },
-        });
-    }
-
-    private updateAudioPositionFromClock(): number {
-        if (!this.audioPlaying || this.audioStartMs <= 0) {
-            return this.clampAudioPosition(this.audioCurrentPosition);
-        }
-        const now = performance.now();
-        const elapsedSeconds = Math.max(0, (now - this.audioStartMs) / 1000) * this.audioRate;
-        this.audioCurrentPosition = this.clampAudioPosition(this.audioCurrentPosition + elapsedSeconds);
-        this.audioStartMs = now;
-        return this.audioCurrentPosition;
-    }
-
-    private clampAudioPosition(seconds: number): number {
-        if (!Number.isFinite(seconds) || seconds < 0) return 0;
-        if (this.audioDuration > 0) return Math.min(seconds, this.audioDuration);
-        return seconds;
-    }
-
     private centibelToLinear(centibels: number): number {
         if (centibels <= -10000) return 0;
         if (centibels >= 0) return 1;
@@ -721,7 +577,6 @@ export class FilterGraphObject extends BaseComObject {
         this.renderVersion++;
         this.stopPlayback();
         this.resolveWaiters();
-        this.stopAudio(false);
         this.closeVideoRouting();
 
         if (this.engineHandle > 0) {
