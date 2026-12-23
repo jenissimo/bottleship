@@ -216,6 +216,8 @@ export interface LinkOptions {
     pointSpriteEnable?: boolean;
     /** Lower enabled D3D9 user clip planes from hidden VS constants to fragment discard. */
     clipPlanes?: boolean;
+    /** Bit n: render target n is bound; outputs without a target are dropped. Default: all. */
+    boundColorTargets?: number;
     /** Instance-indexed VS constant transport used by the exact MegaBatch variant. */
     vsConstantMode?: VsConstantMode;
     /** `vs` is SYNTHESIZED fixed-function vertex processing (a D3D8 declaration-only vertex
@@ -736,7 +738,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
                 clipW: "(in.pos).w",
                 specularAlpha: "in.fog",
             } : null,
-            psCensus, comparisonSamplers, volumeMask, opts.samplerStates, clipPlanes));
+            psCensus, comparisonSamplers, volumeMask, opts.samplerStates, clipPlanes, opts.boundColorTargets));
     } else {
         emitter.line(emitHybridFixedFunctionFragment(
             interpColors[0], interpColors[1], interpTexcoords, hybridStageCount, alphaTest,

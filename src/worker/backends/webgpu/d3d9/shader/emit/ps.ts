@@ -309,6 +309,8 @@ export function emitPsMain(
     samplerStates?: ReadonlyMap<number, SamplerSpec>,
     /** Emit programmable D3D9 user clip-plane tests at fragment invocation. */
     clipPlanes = false,
+    /** Bit n: render target n is bound. D3D9 ignores a write to oCn without one. */
+    boundColorTargets = 0xF,
 ): string {
     const ps1x = prog.major === 1;
     const writesColor: [boolean, boolean, boolean, boolean] = [
@@ -317,7 +319,9 @@ export function emitPsMain(
         a.writesColor?.[2] ?? false,
         a.writesColor?.[3] ?? false,
     ];
-    const extraColorOutputs = writesColor.slice(1).some(Boolean);
+    // An unbound oCn stays a local, so partial and repeated writes to it still compile.
+    const outputsColor = writesColor.map((written, i) => written && (i === 0 || (boundColorTargets >> i & 1) !== 0));
+    const extraColorOutputs = outputsColor.slice(1).some(Boolean);
     const needsOutputStruct = a.writesDepth || (!ps1x && extraColorOutputs);
     const maxConstIdx = Math.max(0, a.constantCount - 1);
     const blocks = structureProgram(prog);
@@ -559,7 +563,7 @@ export function emitPsMain(
         body.line("var out: PsOutput;");
         body.line(`out.color = ${outVar};`);
         for (let i = 1; i < writesColor.length; i++) {
-            if (writesColor[i]) body.line(`out.color${i} = oC${i};`);
+            if (outputsColor[i]) body.line(`out.color${i} = oC${i};`);
         }
         if (a.writesDepth) body.line("out.depth = oDepth;");
         body.line("return out;");
@@ -572,7 +576,7 @@ export function emitPsMain(
     const outputStruct = needsOutputStruct ? [
         "struct PsOutput {",
         "    @location(0) color: vec4<f32>,",
-        ...writesColor.slice(1).flatMap((written, i) => written
+        ...outputsColor.slice(1).flatMap((output, i) => output
             ? [`    @location(${i + 1}) color${i + 1}: vec4<f32>,`] : []),
         ...(a.writesDepth ? ["    @builtin(frag_depth) depth: f32,"] : []),
         "}",
