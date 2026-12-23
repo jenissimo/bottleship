@@ -1,5 +1,5 @@
 /**
- * Split engine contracts (plan/render-off-thread/D3D8-SPLIT-PLAN.md).
+ * Split engine contracts.
  *
  * One device class runs in two roles over one call stream: the guest-facing FRONT (state and
  * guest-visible effects, no GPU) and the render TWIN (GPU work, no guest-visible effects). The

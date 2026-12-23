@@ -1,8 +1,7 @@
 /**
- * Immutable native UDP36 efc93fea... / observed contract56c2b002...:
- * Primary plus measured PEEK/alias/SO_ERROR/output-validation controls.
+ * Receive provenance as captured on native Windows, with PEEK, alias, SO_ERROR and
+ * output-validation controls.
  * Virtual/wildcard source separation is a structural route nonregression control.
- * Unchanged runtime first RED must be captured by Root BEFORE implementation.
  */
 import {beforeEach,afterEach,expect,test} from "bun:test";
 import {WSA} from "../../src/worker/modules/wsa-network";

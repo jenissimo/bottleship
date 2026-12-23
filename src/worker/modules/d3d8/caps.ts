@@ -71,7 +71,7 @@ export function writeDeviceCaps8(pCaps: number, mem: Uint8Array): boolean {
         getD3D9WebGpuCapabilityLimits()?.maxTextureDimension2D ?? CONSERVATIVE_MAX_TEXTURE_DIMENSION_2D,
     );
 
-    // A/B kill switch: revert to the pre-2026-07-08 minimal caps (most fields 0).
+    // A/B kill switch: report minimal caps (most fields 0).
     // Set via harness `setWorkerFlag('__caps8Legacy', true)` BEFORE the game load —
     // engines read caps once at device init and pick render paths off them.
     if ((globalThis as Record<string, unknown>).__caps8Legacy) {

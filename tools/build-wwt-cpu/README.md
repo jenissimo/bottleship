@@ -1,6 +1,6 @@
 # BottleShip i386 compiler
 
-For a runnable comparison and the development measurements, see [Trying the WebWindows CPU backend](../../docs/wwt-preview.md).
+The [harness guide](../../docs/harness.md) has the commands for comparing CPU backends.
 
 Both CPU modes run PE code with BottleShip’s PE loader, Win32 HLE and graphics backends. The worker loads one compiler for the selected mode.
 
@@ -58,3 +58,25 @@ Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` 
 Fast mode translates code without write checks until the program runs code from a writable page, such as a generated function in the heap. From then on, stores in read-only code mark the code pages they change and continue. Code on writable pages looks for these marks when it is entered and after each call, and leaves after an instruction that changes a code page itself. Linked PE images are rebuilt with such stores in the background, and later launches start with the rebuilt module.
 
 Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select the protected compiler. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. The protected compiler defaults to paged access. The current x87 arithmetic uses binary64. Add, subtract, multiply, divide and square root follow the precision control: with 24-bit precision, which Direct3D selects, they round to 24 significand bits as the processor does. The compiler tests the precision before it rounds, so code that runs at 53 or 64 bits does no rounding work. Integer loads and register copies preserve all 64 bits for subsequent integer stores until the destination register is overwritten or used for arithmetic.
+
+## Testing profile-guided inlining
+
+Capture a V8 CPU profile of the emulator worker during gameplay. Save the
+result of `wwtJitStats()` from that same load as `stats.json`. The `peImages`
+field ties the sampled addresses to the loaded images and file digests.
+
+```sh
+bun tools/wwt-inline-profile.ts worker.cpuprofile stats.json > inline.json
+```
+
+Pass the parsed JSON as the worker flag `__wwtPeInlineProfile` before the next
+load. To study part of a capture, pass e.g. `--from 0.5 --to 1` to the tool.
+It ranks caller and callee RVAs in the same image by sampled callee self time.
+Pairs below 0.04% of the selected interval are omitted. The compiler accepts
+only verified direct calls. The profile is optional and independent of
+`__wwtPeProfile`, which supplies entry points.
+
+Warm each configuration separately. The ordered hints affect the compilation
+cache key for their image. Reset the worker flags before each fresh load and
+time with V8 profiling off. Compare against a run without the inline profile
+and check the guest workload and Present counters in both arms.

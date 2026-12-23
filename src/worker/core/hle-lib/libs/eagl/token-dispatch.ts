@@ -4,8 +4,7 @@
  * Target: NFSU retail `FUN_005c97cb` — the per-token commit switch that
  * translates an EAGL token node into IDirect3DDevice9 calls. In-race at max
  * settings the dispatcher's pages are 22.5% of ALL guest execution and the hook
- * removes 81% of that (measured, plan/experiments/e18 — an earlier "36.9%" in
- * this header was a share of watched hot pages, not of execution). Token-class census:
+ * removes 81% of that. Token-class census:
  * class 8 SetSamplerState 46.6%, class 1 SetRenderState 31.8%, class 2
  * SetTextureStageState 1.9% — the three pure-state-set classes = 80.4% of all
  * dispatches.

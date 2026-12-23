@@ -318,8 +318,8 @@ at all on the five hot pages. A retail corpus therefore cannot cover a slice.
    design would keep some of it, so a small part of any ratio is structural, not codegen.
 3. **Branches in the corpus are perfectly predictable.** Both arms benefit equally, but the
    absolute ns/iteration is optimistic for both.
-4. **The measurement protocol here is the spike's, not `plan/aot-compiler-handoff.md` §3.**
-   §3 governs the *in-game* verdict (in-race pause, ABBA within one session, wall-clock over a
+4. **The measurement protocol here is the spike's, not the in-game one.**
+   That one governs the *in-game* verdict (in-race pause, ABBA within one session, wall-clock over a
    fixed frame count). This stand answers a different question — equivalence, and a per-kernel
    ratio — and cannot substitute for it at gate 2d.
 5. Single machine, single V8. Ratios are ratios on this host, not portable constants.

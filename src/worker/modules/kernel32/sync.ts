@@ -1848,8 +1848,7 @@ const syncModule = (() => {
         // any thread blocked on this handle (e.g. a Galaxy/DirectSound mixer waiting on
         // its periodic clock) deadlocks → producer-consumer livelock. The timer wheel is
         // advanced in-band with guest execution (virtual time), so it fires deterministically
-        // regardless of how long the guest spins. Mirrors winmm timeSetEvent. (HP freeze,
-        // root-caused 2026-06-26.)
+        // regardless of how long the guest spins. Mirrors winmm timeSetEvent.
         const wheel = scheduler.timerWheel;
         if (timer.wheelId !== null) {
             wheel.cancel(timer.wheelId);

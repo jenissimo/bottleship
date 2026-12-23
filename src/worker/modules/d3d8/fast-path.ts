@@ -1,5 +1,5 @@
 /**
- * D3D8 FastPath registrations (Phase 1 of the D3D9-parity setter treatment).
+ * D3D8 FastPath registrations.
  *
  * Max Payne (and every in-game D3D8 title) drives the pipeline through D3D8 state
  * setters at ~240K calls/sec. Unlike the DDraw/D3D7 path (registerFastPathD3DFunctions,

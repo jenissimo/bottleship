@@ -1,4 +1,4 @@
-// A minimal wasm encoder shaped to the AOT module contract (plan/aot-module-contract.md §1-§2).
+// A minimal wasm encoder shaped to the AOT module contract (§1-§2).
 //
 // It is deliberately NOT a general wasm library: it emits exactly the module shape the
 // contract's A-checklist describes — N function imports from "e" in first-use order, then the

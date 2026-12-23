@@ -162,8 +162,7 @@ export function applyPatch(ctx: PatchContext, req: PatchRequest): PatchHandle | 
     // With a trampoline, bytes [prologueLen, overwriteBytes) would be clobbered
     // AND re-entered (the trampoline jumps back to target+prologueLen) — NOP-
     // padding there executes in place of real instructions and silently corrupts
-    // the original-call path (root-caused 2026-07-10: the EAGL converter's
-    // `mov eax,[ebp+8]` at +6 became NOPs → garbage EAX → #PF at +0x15).
+    // the original-call path (a `mov eax,[ebp+8]` at +6 becomes NOPs → garbage EAX).
     // Default to the bare 5-byte JMP when a trampoline exists; refuse explicit
     // requests that violate the invariant. Checked FIRST — nothing is mutated yet.
     const overwriteBytes = req.overwriteBytes ?? (req.prologueLen !== undefined ? 5 : 11);

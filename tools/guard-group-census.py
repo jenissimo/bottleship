@@ -19,7 +19,7 @@ behind one of those instructions; a TLB capacity flush inside the group does not
 identity translation it validated.
 
 Models (all weighted by exec count):
-  B0          the OLD census criterion (plan/perf-campaign; tools/bench-v86/prepare-guard-group-census.mjs):
+  B0          the OLD census criterion (tools/bench-v86/prepare-guard-group-census.mjs):
               pure modrm reads 8/16/32, base w/o index, flat, forward disp <= 64 B, group closed by
               any instruction that performs no such read and at every basic block. Calibration only.
   S           basic block, strict: any write to base/index ends the group.

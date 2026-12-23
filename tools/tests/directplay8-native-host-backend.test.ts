@@ -790,7 +790,7 @@ test("Host aggregates both authenticated nonHost C9 reports and sends CA only wh
   .map(row=>({to:row.to,words:coreWords(row.data)})).sort((a,b)=>a.to-b.to);
  const expected=[{to:1,words:[0xca,1,0]},{to:2,words:[0xca,1,0]}],observed:any[]=[];
  expect(await s.report(0,1)).toBe(0);observed.push(fanout());
- // First RED must be the unwanted one-peer echo while the other reporter is0.
+ // One report alone must not echo while the other reporter is still at 0.
  expect(observed[0]).toEqual([]);s.wire.length=0;
  expect(await s.report(1,2)).toBe(0);observed.push(fanout());expect(observed[1]).toEqual(expected);s.wire.length=0;
  // [MC-DPL8CS] 2.2.6: CA is sent when the oldest version ADVANCES past the last one

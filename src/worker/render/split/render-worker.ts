@@ -1,6 +1,6 @@
 import type { GammaRampData } from "../../core/gamma-service";
 /**
- * The split engine's render worker (plan/d3d9-threaded/P2-PLAN.md, Stage B).
+ * The split engine's render worker.
  *
  * Replays the fronts' queue — ring entries and recorded calls — into render twins on this
  * worker's one GPUDevice, each built by the twin kind its front's profile names

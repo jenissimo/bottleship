@@ -1,9 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * wat-blockmap — Track 2b Phase M0 (plan/2b-codegen-quality.md §Phase M).
- *
- * Per-BLOCK anatomy of a v86 JIT module dump (`.flat.wat` from __wasmDump → wasm2wat).
+ * wat-blockmap — per-block anatomy of a v86 JIT module dump (`.flat.wat` from __wasmDump → wasm2wat).
  * wat-anatomy.ts gives module-level op categories; this tool segments the module into
  * guest basic blocks (via the instruction-counter local bump that opens every block)
  * and classifies ops into MECHANISM buckets keyed on the global_pointers address map,

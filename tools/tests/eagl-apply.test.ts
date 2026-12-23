@@ -1,7 +1,7 @@
 /**
  * EAGL apply-converter kernels (FUN_005c85c1 / FUN_005c8303 / FUN_005cad01) —
  * correctness against reference implementations transcribed 1:1 from the
- * Ghidra decompilation (re decompile, NFSU retail speed.exe, 2026-07-10),
+ * Ghidra decompilation (re decompile, NFSU retail speed.exe),
  * independently of the kernels' shared engine.
  *
  * Covers: all modes per family, budget exhaustion mid-walk (sticky clamp),

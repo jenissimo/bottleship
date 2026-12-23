@@ -1,5 +1,5 @@
 /**
- * GPU→CPU readback memoisation (plan/surface-readback.md R-A).
+ * GPU→CPU readback memoisation.
  *
  * `needsCPUSync` is the ENTIRE readback trigger: every Lock of a surface the GPU wrote
  * last used to answer "yes" — including the Locks that follow a readback which already

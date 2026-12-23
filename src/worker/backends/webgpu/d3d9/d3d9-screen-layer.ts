@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off, emulator side (plan/d3d9-threaded/canvas-ownership.md, c1).
+ * Threaded D3D9 frame hand-off, emulator side.
  *
  * A frame arrives as an ImageBitmap of the pre-PostFx backbuffer (d3d9-frame-handoff.ts). This
  * layer imports it onto the emulator's device and runs the same canvas composite an in-worker

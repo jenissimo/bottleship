@@ -699,7 +699,7 @@ export class D3D9Device {
     /** Set when the parent interface is IDirect3D9Ex; Ex reset/pool rules follow the parent. */
     public isExtended = false;
     /**
-     * Split D3D9 (plan/d3d9-threaded/P2-PLAN.md). 'both' is the single device. 'front' is the
+     * Split D3D9 (modules/d3d9/split.ts). 'both' is the single device. 'front' is the
      * one the guest calls: every method runs as usual except GPU work. 'render' is its twin,
      * replaying the front's call stream: GPU work only, no guest-visible effect, no guest reads.
      */

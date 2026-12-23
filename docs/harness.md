@@ -52,11 +52,11 @@ PowerShell terminals, each with the same `BS_WGB_ROOTS`:
 
 ```powershell
 # Terminal 1, default WWT
-$env:BS_WGB_ROOTS = 'G:/WGB/running'
+$env:BS_WGB_ROOTS = 'C:/Games/wgb'
 bun run dev --host 127.0.0.1 --port 5186 --strictPort
 
 # Terminal 2, v86 control
-$env:BS_WGB_ROOTS = 'G:/WGB/running'
+$env:BS_WGB_ROOTS = 'C:/Games/wgb'
 $env:VITE_CPU_BACKEND = 'v86'
 bunx --bun vite --host 127.0.0.1 --port 5187 --strictPort
 ```
@@ -73,11 +73,11 @@ ratings.
 
 ```powershell
 $env:BS_CDP_PORT = '19905'
-$env:BS_CHROME_PROFILE = 'G:/WGB/tmp/chrome-compat'
-bun tools/harness/regression/wwt-smoke.ts wwt http://127.0.0.1:5186 G:/WGB/tmp/smoke
-bun tools/harness/regression/wwt-smoke.ts v86 http://127.0.0.1:5187 G:/WGB/tmp/smoke
+$env:BS_CHROME_PROFILE = 'C:/Temp/chrome-compat'
+bun tools/harness/regression/wwt-smoke.ts wwt http://127.0.0.1:5186 C:/Temp/smoke
+bun tools/harness/regression/wwt-smoke.ts v86 http://127.0.0.1:5187 C:/Temp/smoke
 # Append one or more IDs to select individual titles.
-bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 G:/WGB/tmp/smoke nfs-underground
+bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 C:/Temp/smoke nfs-underground
 ```
 
 ## Several games at once
