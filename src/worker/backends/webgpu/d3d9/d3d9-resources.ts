@@ -44,6 +44,10 @@ export class VertexBufferStore {
     // answer that: two disjoint locks produce a span covering the gap between them, and the
     // gap is exactly the surplus an upload-amplification census has to attribute.
     private lockedSinceUpload: Uint32Array;
+    // 0 until the buffer's first Unlock, which takes the whole guest allocation: D3D9 starts a
+    // buffer dirty in full, and SizeToLock narrows later updates only. Titles pass a short
+    // SizeToLock on the first fill and write past it.
+    private firstUnlockDone: Uint8Array;
     private generations: Uint16Array;
 
     // Handle mapping
@@ -64,6 +68,7 @@ export class VertexBufferStore {
         this.dirtyStarts = new Uint32Array(initialCapacity);
         this.dirtyEnds = new Uint32Array(initialCapacity);
         this.lockedSinceUpload = new Uint32Array(initialCapacity);
+        this.firstUnlockDone = new Uint8Array(initialCapacity);
         this.generations = new Uint16Array(initialCapacity);
     }
 
@@ -90,6 +95,7 @@ export class VertexBufferStore {
         this.dirtyFlags[index] = 1;
         this.dirtyStarts[index] = 0;
         this.dirtyEnds[index] = size;
+        this.firstUnlockDone[index] = 0;
 
         const gen = this.generations[index];
         const packed = (gen << 16) | index;
@@ -191,12 +197,14 @@ export class VertexBufferStore {
         const guestBase = this.guestPtrs[index];
         if (guestBase < 0) return -1;
         this.lockedPtrs[index] = guestBase + offset;
-        this.lockedSizes[index] = size;
-        this.lockedOffsets[index] = offset;
+        const whole = this.firstUnlockDone[index] === 0;
+        this.lockedSizes[index] = whole ? this.sizes[index]! : size;
+        this.lockedOffsets[index] = whole ? 0 : offset;
         return guestBase + offset;
     }
 
-    /** The current lock's [offset, size), or null when the buffer is not locked. */
+    /** The [offset, size) the current lock's Unlock takes (the whole buffer the first time), or
+     *  null when the buffer is not locked. */
     lockedRange(index: number): { offset: number; size: number } | null {
         if (this.guestPtrs[index] < 0 || this.lockedPtrs[index] === -1) return null;
         return { offset: this.lockedOffsets[index], size: this.lockedSizes[index] };
@@ -224,6 +232,7 @@ export class VertexBufferStore {
         this.lockedPtrs[index] = -1;
         this.lockedSizes[index] = 0;
         this.lockedOffsets[index] = 0;
+        this.firstUnlockDone[index] = 1;
         this.lockedSinceUpload[index] = (this.lockedSinceUpload[index] ?? 0) + size;
         if (this.dirtyFlags[index] && this.dirtyEnds[index] > this.dirtyStarts[index]) {
             this.dirtyStarts[index] = Math.min(this.dirtyStarts[index], offset);
@@ -328,6 +337,10 @@ export class VertexBufferStore {
         newLockedSince.set(this.lockedSinceUpload);
         this.lockedSinceUpload = newLockedSince;
 
+        const newFirstUnlockDone = new Uint8Array(newCapacity);
+        newFirstUnlockDone.set(this.firstUnlockDone);
+        this.firstUnlockDone = newFirstUnlockDone;
+
         const newGenerations = new Uint16Array(newCapacity);
         newGenerations.set(this.generations);
         this.generations = newGenerations;
@@ -393,6 +406,8 @@ export class IndexBufferStore {
     private dirtyEnds: Uint32Array;
     /** See VertexBufferStore.lockedSinceUpload. */
     private lockedSinceUpload: Uint32Array;
+    /** See VertexBufferStore.firstUnlockDone. */
+    private firstUnlockDone: Uint8Array;
     private generations: Uint16Array;
 
     private handleToIndex: Map<number, number> = new Map();
@@ -412,6 +427,7 @@ export class IndexBufferStore {
         this.dirtyStarts = new Uint32Array(initialCapacity);
         this.dirtyEnds = new Uint32Array(initialCapacity);
         this.lockedSinceUpload = new Uint32Array(initialCapacity);
+        this.firstUnlockDone = new Uint8Array(initialCapacity);
         this.generations = new Uint16Array(initialCapacity);
     }
 
@@ -438,6 +454,7 @@ export class IndexBufferStore {
         this.dirtyFlags[index] = 1;
         this.dirtyStarts[index] = 0;
         this.dirtyEnds[index] = size;
+        this.firstUnlockDone[index] = 0;
 
         const gen = this.generations[index];
         const packed = (gen << 16) | index;
@@ -528,12 +545,14 @@ export class IndexBufferStore {
         const guestBase = this.guestPtrs[index];
         if (guestBase < 0) return -1;
         this.lockedPtrs[index] = guestBase + offset;
-        this.lockedSizes[index] = size;
-        this.lockedOffsets[index] = offset;
+        const whole = this.firstUnlockDone[index] === 0;
+        this.lockedSizes[index] = whole ? this.sizes[index]! : size;
+        this.lockedOffsets[index] = whole ? 0 : offset;
         return guestBase + offset;
     }
 
-    /** The current lock's [offset, size), or null when the buffer is not locked. */
+    /** The [offset, size) the current lock's Unlock takes (the whole buffer the first time), or
+     *  null when the buffer is not locked. */
     lockedRange(index: number): { offset: number; size: number } | null {
         if (this.guestPtrs[index] < 0 || this.lockedPtrs[index] === -1) return null;
         return { offset: this.lockedOffsets[index], size: this.lockedSizes[index] };
@@ -561,6 +580,7 @@ export class IndexBufferStore {
         this.lockedPtrs[index] = -1;
         this.lockedSizes[index] = 0;
         this.lockedOffsets[index] = 0;
+        this.firstUnlockDone[index] = 1;
         this.lockedSinceUpload[index] = (this.lockedSinceUpload[index] ?? 0) + size;
         if (this.dirtyFlags[index] && this.dirtyEnds[index] > this.dirtyStarts[index]) {
             this.dirtyStarts[index] = Math.min(this.dirtyStarts[index], offset);
@@ -659,6 +679,10 @@ export class IndexBufferStore {
         const newLockedSince = new Uint32Array(newCapacity);
         newLockedSince.set(this.lockedSinceUpload);
         this.lockedSinceUpload = newLockedSince;
+
+        const newFirstUnlockDone = new Uint8Array(newCapacity);
+        newFirstUnlockDone.set(this.firstUnlockDone);
+        this.firstUnlockDone = newFirstUnlockDone;
 
         const newGenerations = new Uint16Array(newCapacity);
         newGenerations.set(this.generations);

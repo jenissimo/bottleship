@@ -131,14 +131,14 @@ export const D3D9_VERTEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>
     capacity: "derive", count: "derive", freeList: "derive", sizes: "save", fvfs: "save", pools: "save", data: "save",
     gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", guestPtrs: "save",
     dirtyFlags: "derive", dirtyStarts: "derive", dirtyEnds: "derive", lockedSinceUpload: "derive",
-    generations: "derive", handleToIndex: "derive",
+    firstUnlockDone: "derive", generations: "derive", handleToIndex: "derive",
 };
 
 export const D3D9_INDEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     capacity: "derive", count: "derive", freeList: "derive", sizes: "save", formats: "save", pools: "save", data: "save",
     gpuBuffers: "derive", lockedPtrs: "refuse", lockedSizes: "refuse", lockedOffsets: "refuse", guestPtrs: "save",
     dirtyFlags: "derive", dirtyStarts: "derive", dirtyEnds: "derive", lockedSinceUpload: "derive",
-    generations: "derive", handleToIndex: "derive",
+    firstUnlockDone: "derive", generations: "derive", handleToIndex: "derive",
 };
 
 export const D3D9_TEXTURE_STORE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
