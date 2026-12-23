@@ -5,7 +5,7 @@ it into the library header and Settings → About. The About panel also shows th
 build's Git commit, so builds within a release can be distinguished.
 
 Versions use `major.minor.patch`; Git tags use `v<version>`. The current release is
-**0.9** (`0.9.0`, tag `v0.9.0`). While BottleShip is below 1.0, feature milestones
+**0.9.1** (tag `v0.9.1`). While BottleShip is below 1.0, feature milestones
 increment the minor version and maintenance releases increment the patch version.
 
 To prepare a release:
@@ -26,6 +26,7 @@ November 12, 2026, and release 0.9 covers changes merged after that through
 December 23, 2026. GitHub provides source archives for each tagged snapshot;
 the live browser application remains at [bottleship.happydog.games](https://bottleship.happydog.games/).
 
+- [0.9.1 release notes](0.9.1.md)
 - [0.9 release notes](0.9.md)
 - [0.8 release notes](0.8.md)
 - [0.7 release notes](0.7.md)

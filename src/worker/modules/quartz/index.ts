@@ -20,8 +20,7 @@ import { SystemResourceProvider } from "../../core/resources/system-resource-pro
 import { System } from "../../core/system";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { videoEngine } from "../../../video/video-engine";
-import { BufferSource } from "@bottleship/formats/unpack/source";
-import { probeAudio, type AudioContainer } from "@bottleship/formats/audio";
+import { describeEncodedAudio, type EncodedAudioInfo } from "../../core/audio/encoded-audio-session";
 import { FilterGraphObject } from "./com-objects";
 import {
     IID_IGraphBuilder,
@@ -55,19 +54,6 @@ import {
     VFW_E_WRONG_STATE,
 } from "./constants";
 
-type DetectedAudio = {
-    mimeType: string;
-    sampleRate: number;
-    duration: number;
-};
-
-const MIME_BY_CONTAINER: Record<AudioContainer, string> = {
-    wav: "audio/wav",
-    mp3: "audio/mpeg",
-    ogg: "audio/ogg",
-    flac: "audio/flac",
-};
-
 /**
  * What RenderFile hands to the audio path, or null to let the video path try. Null is
  * the only route to markCompleted() on undecodable bytes, so an answer here must be one
@@ -75,15 +61,9 @@ const MIME_BY_CONTAINER: Record<AudioContainer, string> = {
  * whose header we cannot read at all has no rate to fall back on — claiming 44100 for
  * either leaves a game waiting on EC_COMPLETE forever.
  */
-export function detectRenderFileAudio(fileBytes: Uint8Array, path: string): DetectedAudio | null {
-    const probe = probeAudio(new BufferSource(fileBytes));
-    if (probe && (probe.format !== "wav" || probe.sampleRate > 0)) {
-        return {
-            mimeType: MIME_BY_CONTAINER[probe.format],
-            sampleRate: probe.sampleRate,
-            duration: probe.durationMs / 1000,
-        };
-    }
+export function detectRenderFileAudio(fileBytes: Uint8Array, path: string): EncodedAudioInfo | null {
+    const audio = describeEncodedAudio(fileBytes);
+    if (audio) return audio;
 
     // Header unreadable: the extension still names the decoder to hand it to, and
     // DirectShow answers "duration unknown" (0) rather than refusing to build a graph.
@@ -197,7 +177,7 @@ export class Quartz implements IModule {
         return ext === "mp3" || ext === "ogg" || ext === "wav" || ext === "mid" || ext === "midi" || ext === "rmi";
     }
 
-    private detectAudio(fileBytes: Uint8Array, path: string): DetectedAudio | null {
+    private detectAudio(fileBytes: Uint8Array, path: string): EncodedAudioInfo | null {
         return detectRenderFileAudio(fileBytes, path);
     }
 

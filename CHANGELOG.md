@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1 — 2026-12-23
+
+- **Smaller translated code.** The compiler produces about a third less WebAssembly
+  and needs a quarter less time for it. Half-Life 2's translated code went from
+  533–540 to 372 MiB. Frame rates stay the same. Each game is translated once more
+  at its first launch after the update.
+- **Music.** MP3 and WAV files that a game plays through MCI are no longer silent.
+- **Direct3D 9.** Scenes no longer lose what they draw into a texture while a
+  visibility test runs.
+
+[Release notes](docs/releases/0.9.1.md)
+
 ## 0.9 — 2026-12-23
 
 **This is BottleShip’s biggest performance release yet.** Windows games
