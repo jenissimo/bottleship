@@ -13,8 +13,20 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { encodeAnsi } from '../codepage-utils';
 
-// Parsed INI file: section name -> key -> value (all case-insensitive)
-type IniData = Map<string, Map<string, string>>;
+/**
+ * Parsed INI file. Lookups ignore case, so the maps are keyed by lower-cased names; every call
+ * that RETURNS a name hands out the file's own spelling, which callers match case-sensitively.
+ */
+interface IniData {
+    /** section -> key -> value */
+    values: Map<string, Map<string, string>>;
+    /** One name per header, in file order. */
+    sectionNames: string[];
+    /** section -> its entries ("Key=Value", or a bare line without '=') */
+    lines: Map<string, string[]>;
+}
+
+const emptyIni = (): IniData => ({ values: new Map(), sectionNames: [], lines: new Map() });
 
 // Cache: normalized file path -> parsed data
 // @transient(parsed INI files; the files live on the disk outside the snapshot and are read again)
@@ -81,14 +93,9 @@ function latin1ViewToBytes(text: string): Uint8Array {
     return Uint8Array.from(text, (ch) => CP1252_TO_BYTE.get(ch.charCodeAt(0)) ?? (ch.charCodeAt(0) & 0xff));
 }
 
-/** Each section's entries as written ("Key=Value", original case), for GetPrivateProfileSection. */
-// @transient(derived from the parsed INI data it is keyed by)
-const sectionLines = new WeakMap<IniData, Map<string, string[]>>();
-
 function parseIniContent(content: string): IniData {
-    const data: IniData = new Map();
-    const lines = new Map<string, string[]>();
-    sectionLines.set(data, lines);
+    const ini = emptyIni();
+    const { values: data, lines } = ini;
     let currentSection = ""; // keys before any section header go in empty-string section
 
     const stripOuterQuotes = (value: string): string => {
@@ -108,7 +115,9 @@ function parseIniContent(content: string): IniData {
         // Section header
         const sectionMatch = line.match(/^\[([^\]]*)\]$/);
         if (sectionMatch) {
-            currentSection = sectionMatch[1].trim().toLowerCase();
+            const name = sectionMatch[1].trim();
+            if (name) ini.sectionNames.push(name);
+            currentSection = name.toLowerCase();
             if (!data.has(currentSection)) {
                 data.set(currentSection, new Map());
             }
@@ -132,7 +141,7 @@ function parseIniContent(content: string): IniData {
         }
     }
 
-    return data;
+    return ini;
 }
 
 interface IniLookup {
@@ -159,14 +168,14 @@ function lookupIniData(fileName: string): IniLookup {
     if (!handle) {
         // Genuinely absent — negative-cache to avoid repeated index lookups.
         Logger.verbose(LogCategory.KERNEL32, `INI: file not found: "${fileName}"`);
-        iniCache.set(cacheKey, new Map());
+        iniCache.set(cacheKey, emptyIni());
         return { ini: null };
     }
 
     const fileSize = vfs.getFileSize(handle.path);
     if (fileSize <= 0) {
         // Genuinely empty file — negative-cache is correct.
-        iniCache.set(cacheKey, new Map());
+        iniCache.set(cacheKey, emptyIni());
         return { ini: null };
     }
 
@@ -185,7 +194,7 @@ function lookupIniData(fileName: string): IniLookup {
 function cacheParsedIni(cacheKey: string, fileName: string, data: Uint8Array): IniData {
     const text = new TextDecoder('latin1').decode(data);
     const parsed = parseIniContent(decodeProfileText(text));
-    Logger.log(LogCategory.KERNEL32, `INI: parsed "${fileName}" -> ${parsed.size} sections`);
+    Logger.log(LogCategory.KERNEL32, `INI: parsed "${fileName}" -> ${parsed.sectionNames.length} sections`);
     iniCache.set(cacheKey, parsed);
     iniText.set(cacheKey, text);
     return parsed;
@@ -420,9 +429,7 @@ function putProfileStruct(
  * Look up a value from INI data
  */
 function getIniValue(ini: IniData, section: string, key: string): string | undefined {
-    const sectionData = ini.get(section.toLowerCase());
-    if (!sectionData) return undefined;
-    return sectionData.get(key.toLowerCase());
+    return ini.values.get(section.toLowerCase())?.get(key.toLowerCase());
 }
 
 /**
@@ -436,37 +443,10 @@ function writeStringToBuffer(mem: Uint8Array, addr: number, value: string, bufSi
     return bytesToWrite;
 }
 
-/**
- * Enumerate all keys in a section, writing null-separated list with double-null terminator
- */
-function enumerateKeys(mem: Uint8Array, addr: number, bufSize: number, sectionData: Map<string, string>): number {
-    let pos = 0;
-    for (const key of sectionData.keys()) {
-        const encoded = encodeAnsi(key);
-        if (pos + encoded.length + 2 > bufSize) break; // need room for key + null + final null
-        mem.set(encoded, addr + pos);
-        pos += encoded.length;
-        mem[addr + pos++] = 0; // null separator
-    }
-    mem[addr + pos] = 0; // double-null terminator
-    return pos;
-}
-
-/**
- * Enumerate all section names, writing null-separated list with double-null terminator
- */
-function enumerateSections(mem: Uint8Array, addr: number, bufSize: number, ini: IniData): number {
-    let pos = 0;
-    for (const section of ini.keys()) {
-        if (!section) continue; // skip empty-string section
-        const encoded = encodeAnsi(section);
-        if (pos + encoded.length + 2 > bufSize) break;
-        mem.set(encoded, addr + pos);
-        pos += encoded.length;
-        mem[addr + pos++] = 0;
-    }
-    mem[addr + pos] = 0;
-    return pos;
+/** A section's key names; null when the file has no such section. */
+function keyNames(ini: IniData | null, section: string): string[] | null {
+    return ini?.lines.get(section.toLowerCase())?.filter((l) => l.includes('='))
+        .map((l) => l.slice(0, l.indexOf('='))) ?? null;
 }
 
 function writeWideStringToBuffer(addr: number, value: string, bufSizeChars: number): number {
@@ -483,55 +463,6 @@ function writeWideStringToBuffer(addr: number, value: string, bufSizeChars: numb
     return charsToWrite;
 }
 
-function enumerateKeysWide(addr: number, bufSizeChars: number, sectionData: Map<string, string>): number {
-    const size = bufSizeChars | 0;
-    if (addr === 0 || size <= 0) return 0;
-
-    let pos = 0;
-    for (const key of sectionData.keys()) {
-        if (pos + key.length + 2 > size) break; // key + separator + final null
-
-        for (let i = 0; i < key.length; i++) {
-            if (!Mem.writeUint16(addr + (pos + i) * 2, key.charCodeAt(i))) {
-                return pos;
-            }
-        }
-        pos += key.length;
-        if (!Mem.writeUint16(addr + pos * 2, 0)) {
-            return pos;
-        }
-        pos += 1;
-    }
-
-    Mem.writeUint16(addr + pos * 2, 0);
-    return pos;
-}
-
-function enumerateSectionsWide(addr: number, bufSizeChars: number, ini: IniData): number {
-    const size = bufSizeChars | 0;
-    if (addr === 0 || size <= 0) return 0;
-
-    let pos = 0;
-    for (const section of ini.keys()) {
-        if (!section) continue;
-        if (pos + section.length + 2 > size) break; // section + separator + final null
-
-        for (let i = 0; i < section.length; i++) {
-            if (!Mem.writeUint16(addr + (pos + i) * 2, section.charCodeAt(i))) {
-                return pos;
-            }
-        }
-        pos += section.length;
-        if (!Mem.writeUint16(addr + pos * 2, 0)) {
-            return pos;
-        }
-        pos += 1;
-    }
-
-    Mem.writeUint16(addr + pos * 2, 0);
-    return pos;
-}
-
 /**
  * Write entries as a double-NUL-terminated list of at most `size` units. On overflow the
  * last entry is cut at `size - 2` and the list is closed there (Wine PROFILE_GetSection;
@@ -540,6 +471,7 @@ function enumerateSectionsWide(addr: number, bufSizeChars: number, ini: IniData)
  */
 function writeMultiString(entries: readonly string[], size: number, put: (index: number, unit: number) => unknown,
     encode: (s: string) => ArrayLike<number>): number {
+    if (size === 1) { put(0, 0); return 0; }
     let pos = 0;
     for (const entry of entries) {
         const units = encode(entry);
@@ -555,9 +487,16 @@ function writeMultiString(entries: readonly string[], size: number, put: (index:
         put(pos++, 0);
     }
     put(pos, 0);
-    if (pos === 0 && size > 1) put(1, 0);
+    if (pos === 0) put(1, 0);
     return pos;
 }
+
+const writeListA = (buf: number, size: number, entries: readonly string[]): number =>
+    writeMultiString(entries, size >>> 0, (i, ch) => Mem.writeUint8(buf + i, ch), encodeAnsi);
+
+const writeListW = (buf: number, size: number, entries: readonly string[]): number =>
+    writeMultiString(entries, size >>> 0, (i, ch) => Mem.writeUint16(buf + i * 2, ch),
+        (s) => Uint16Array.from(s, (c) => c.charCodeAt(0)));
 
 export const exports: Record<string, ThunkImplementation> = {
     'GetPrivateProfileStringA': (ctx, mem, args) => {
@@ -583,18 +522,13 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         return withIniData(fileName, 24, (ini) => {
-            // lpAppName == NULL -> enumerate sections
-            if (!lpAppName) {
-                if (!ini) return writeStringToBuffer(mem, lpReturnedString, '', nSize);
-                return enumerateSections(mem, lpReturnedString, nSize, ini);
-            }
-
-            // lpKeyName == NULL -> enumerate keys in section
-            if (!lpKeyName) {
-                if (!ini) return writeStringToBuffer(mem, lpReturnedString, '', nSize);
-                const sectionData = ini.get(appName.toLowerCase());
-                if (!sectionData) return writeStringToBuffer(mem, lpReturnedString, '', nSize);
-                return enumerateKeys(mem, lpReturnedString, nSize, sectionData);
+            // NULL section: list the sections. NULL key: list the section's keys. Only when
+            // there is nothing to list from does the caller get its default string.
+            if (!lpAppName || !lpKeyName) {
+                const names = lpAppName ? keyNames(ini, appName) : ini?.sectionNames;
+                return names && (lpAppName || names.length)
+                    ? writeListA(lpReturnedString, nSize, names)
+                    : writeStringToBuffer(mem, lpReturnedString, defaultValue, nSize);
             }
 
             const value = ini ? getIniValue(ini, appName, keyName) : undefined;
@@ -763,16 +697,11 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         return withIniData(fileName, 24, (ini) => {
-            if (!lpAppName) {
-                if (!ini) return writeWideStringToBuffer(lpReturnedString, '', nSize);
-                return enumerateSectionsWide(lpReturnedString, nSize, ini);
-            }
-
-            if (!lpKeyName) {
-                if (!ini) return writeWideStringToBuffer(lpReturnedString, '', nSize);
-                const sectionData = ini.get(appName.toLowerCase());
-                if (!sectionData) return writeWideStringToBuffer(lpReturnedString, '', nSize);
-                return enumerateKeysWide(lpReturnedString, nSize, sectionData);
+            if (!lpAppName || !lpKeyName) {
+                const names = lpAppName ? keyNames(ini, appName) : ini?.sectionNames;
+                return names && (lpAppName || names.length)
+                    ? writeListW(lpReturnedString, nSize, names)
+                    : writeWideStringToBuffer(lpReturnedString, defaultValue, nSize);
             }
 
             const value = ini ? getIniValue(ini, appName, keyName) : undefined;
@@ -808,10 +737,7 @@ export const exports: Record<string, ThunkImplementation> = {
         if (!lpszReturnBuffer || nSize === 0) return 0;
         // Three arguments, so the async completion RETs 12 — not the 24 the six-argument
         // GetPrivateProfileString path above uses.
-        return withIniData(fileName, 12, (ini) => {
-            if (!ini) { Mem.writeUint8(lpszReturnBuffer, 0); return 0; }
-            return enumerateSections(mem, lpszReturnBuffer, nSize, ini);
-        });
+        return withIniData(fileName, 12, (ini) => writeListA(lpszReturnBuffer, nSize, ini?.sectionNames ?? []));
     },
 
     /**
@@ -827,11 +753,8 @@ export const exports: Record<string, ThunkImplementation> = {
         const nSize = args[2] >>> 0;
         const fileName = args[3] ? Marshaler.readString(mem, args[3]) : '';
         if (!buf || nSize === 0) return 0;
-        if (nSize === 1) { Mem.writeUint8(buf, 0); return 0; }
-        return withIniData(fileName, 16, (ini) => {
-            const entries = ini ? sectionLines.get(ini)?.get(section.trim().toLowerCase()) ?? [] : [];
-            return writeMultiString(entries, nSize, (i, ch) => Mem.writeUint8(buf + i, ch), (s) => encodeAnsi(s));
-        });
+        return withIniData(fileName, 16, (ini) =>
+            writeListA(buf, nSize, ini?.lines.get(section.trim().toLowerCase()) ?? []));
     },
 
     'GetPrivateProfileSectionW': (ctx, mem, args) => {
@@ -840,12 +763,8 @@ export const exports: Record<string, ThunkImplementation> = {
         const nSize = args[2] >>> 0;
         const fileName = args[3] ? Marshaler.readWideString(mem, args[3]) : '';
         if (!buf || nSize === 0) return 0;
-        if (nSize === 1) { Mem.writeUint16(buf, 0); return 0; }
-        return withIniData(fileName, 16, (ini) => {
-            const entries = ini ? sectionLines.get(ini)?.get(section.trim().toLowerCase()) ?? [] : [];
-            return writeMultiString(entries, nSize, (i, ch) => Mem.writeUint16(buf + i * 2, ch),
-                (s) => Uint16Array.from(s, (c) => c.charCodeAt(0)));
-        });
+        return withIniData(fileName, 16, (ini) =>
+            writeListW(buf, nSize, ini?.lines.get(section.trim().toLowerCase()) ?? []));
     },
 
     'GetPrivateProfileSectionNamesW': (ctx, mem, args) => {
@@ -857,10 +776,7 @@ export const exports: Record<string, ThunkImplementation> = {
             () => `GetPrivateProfileSectionNamesW(bufSize=${nSize}, file="${fileName}")`);
 
         if (!lpszReturnBuffer || nSize === 0) return 0;
-        return withIniData(fileName, 12, (ini) => {
-            if (!ini) { Mem.writeUint16(lpszReturnBuffer, 0); return 0; }
-            return enumerateSectionsWide(lpszReturnBuffer, nSize, ini);
-        });
+        return withIniData(fileName, 12, (ini) => writeListW(lpszReturnBuffer, nSize, ini?.sectionNames ?? []));
     },
 
     'GetProfileStringA': (ctx, mem, args) => {
