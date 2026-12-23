@@ -15,16 +15,17 @@ one. We'll acknowledge and work with you on a fix and coordinated disclosure.
 BottleShip executes **untrusted x86 guest code** (the games you load) entirely inside the
 browser. The relevant boundaries:
 
-- **The browser sandbox is the outer boundary.** Guest code runs in a Web Worker via the v86
-  WASM CPU; it has no direct access to the host machine, filesystem, or network beyond what
+- **The browser sandbox is the outer boundary.** Guest code is translated to WebAssembly and
+  runs in a Web Worker; it has no direct access to the host machine, filesystem, or network beyond what
   the page itself is granted.
-- **The emulator's memory model** (paged 4 GB address space, region permissions, copy-on-write
-  overlays) isolates guests from BottleShip's own JS/WASM state, and games from one another.
+- **WebAssembly limits what guest code can touch.** Translated code reaches only the emulator's
+  own WebAssembly memory. The default Fast mode does not enforce page permissions inside that
+  memory, so a faulty game can corrupt its own emulated process. Protected mode enforces them.
 - **Persistence** is scoped per game to an OPFS container; a game cannot read another game's
   save data or escape its overlay.
 
-Security-relevant bugs we care about include: a guest escaping its address-space/permission
-model to corrupt engine state, one game reading or writing another's container, or the
+Security-relevant bugs we care about include: a guest escaping the emulator's
+WebAssembly memory or reaching browser APIs that the emulator does not offer it, one game reading or writing another's container, or the
 COOP/COEP isolation being weakened such that SharedArrayBuffer-backed state leaks
 cross-origin.
 

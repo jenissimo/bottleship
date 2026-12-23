@@ -6,9 +6,22 @@ booting Windows. This document explains how the pieces fit together.
 
 ## Execution model
 
-The x86 CPU and a flat 4 GB address space are provided by [v86](https://github.com/copy/v86)
-(a fork, vendored as a submodule under `vendor/v86/`), compiled to WebAssembly and run inside
-a Web Worker so the main thread stays responsive.
+A compiler from [WebWindows](https://github.com/Glavin001/WebWindows) (WWT) translates the
+game's x86 code to WebAssembly, and the browser compiles that to native code. The game runs
+inside a Web Worker, so the main thread stays responsive.
+
+- **Before the game starts**, the eligible executable and DLLs are translated as whole linked
+  images. The results are cached in OPFS and reused on later launches.
+- **While it runs**, code that was not found ahead of time is translated on demand. Entry points
+  learned this way are added to the cached module for the next launch.
+
+There are two compilers. **Fast**, the default, gives the guest a flat RAM window without page
+permission checks. **Protected** goes through page tables, for games that rely on access
+violations. The host side is in `src/worker/wwt/`. The [compiler README](../tools/build-wwt-cpu/README.md)
+covers the build, caching and self-modifying code.
+
+The [v86](https://github.com/copy/v86) emulator was the CPU up to release 0.8. It remains as an
+optional build for comparisons (`VITE_CPU_BACKEND=v86`).
 
 A Windows executable is loaded the way Windows loads it — the PE is mapped, relocations and
 the import address table (IAT) are processed, TLS is set up — but instead of resolving imports
@@ -18,7 +31,7 @@ stub is a few bytes of x86 ending in an `OUT` to a reserved I/O port.
 ## Thunking: crossing from x86 into TypeScript
 
 When the guest calls an imported WinAPI function, it lands in the thunk stub and executes the
-`OUT`. v86 traps the port write and hands control to the **thunk dispatcher** in TypeScript:
+`OUT`. The CPU host catches the port write and hands control to the **thunk dispatcher** in TypeScript:
 
 1. The CPU is paused at a safe point.
 2. The guest register/stack context is marshalled into JS — arguments are read off the x86
@@ -36,7 +49,7 @@ the guest stack.
 ## The WASM hypercall layer
 
 Marshalling into JS for *every* WinAPI call is too slow for hot paths. BottleShip adds a tiered
-**hypercall** layer inside the WASM CPU: a compact `OUT`-based dispatch that services the
+**hypercall** layer in WebAssembly: a compact `OUT`-based dispatch that services the
 hottest, simplest APIs — time and tick counters, critical-section enter/leave and other sync
 primitives, FPU/math helpers, and string/memory operations — without ever entering JS. If a
 hypercall isn't handled at that tier, it falls through to the JS thunk. The JS implementations
@@ -45,7 +58,8 @@ a replacement.
 
 ## Graphics
 
-Legacy graphics are translated to **WebGPU/WGSL** in real time. The fixed-function pipeline and
+Legacy graphics are translated to **WebGPU/WGSL** in real time. When WebGPU cannot start, the same
+renderers run on **WebGL2**, with their WGSL shaders translated to GLSL. The fixed-function pipeline and
 Direct3D 3–9 render state (transforms, lighting, texture stages, blend/alpha/fog, etc.) are
 mapped onto WebGPU pipelines and shaders. Draw commands are batched to minimize WebGPU
 overhead, and pipelines and bind groups are aggressively cached. DirectDraw surfaces and GDI
@@ -62,13 +76,12 @@ real software mixer.
 
 ## Memory and storage
 
-- **Address space.** A paged 4 GB space with per-region permissions (read-execute,
-  read-write, no-access) enforced both at the JS accessor layer and at the CPU page level.
-  Guest page faults enforce guest permissions and decommit; file copy-on-write lives in
-  the VFS overlay. The thunk generator arena is mutable. HLE writes of executable bytes
-  use `writeGuestCode` / `invalidateGuestCode` in the same JS turn so v86 cannot execute
-  stale compiled blocks. Guest page faults cannot observe JS writes. New/changed HLE code
-  uses safe `Mem.read*/write*` accessors rather than raw memory indexing.
+- **Address space.** A 32-bit space with per-region permissions (read-execute, read-write,
+  no-access). The JS accessor layer always checks them. The CPU enforces them per page in
+  Protected mode only. File copy-on-write lives in the VFS overlay, not in paging. The thunk
+  generator arena is mutable. HLE writes of executable bytes use `writeGuestCode` /
+  `invalidateGuestCode` in the same JS turn, so the CPU cannot run stale translations. New and
+  changed HLE code uses the safe `Mem.read*/write*` accessors rather than raw memory indexing.
 - **Virtual file system.** Each game gets a copy-on-write **overlay** over a read-only ROM,
   backed by the Origin Private File System (OPFS). Persistent data (saves, config) is written
   through to OPFS; ephemeral data (caches, temp, unpacked assets) can be kept in memory and
@@ -87,7 +100,7 @@ Guest threads are driven by a cooperative + preemptive scheduler. The quantum is
 retired guest instructions, derived from the 16 ms client quantum and `TARGET_INSN_PER_MS`;
 it does not depend on how quickly the host executes those instructions.
 Every context switch saves and restores the full CPU state that the guest shares through the
-single v86 register file — including the x87 FPU stack, SSE (XMM/MXCSR), and lazily-computed
+single CPU register file — including the x87 FPU stack, SSE (XMM/MXCSR), and lazily-computed
 EFLAGS — so a thread preempted mid-computation resumes with exactly its own state. The thread's
 segment base (FS/TEB) is switched on every context switch. Getting any of this wrong produces
 rare, timing-dependent float/flag corruption, so context save-restore is centralized and
@@ -98,11 +111,11 @@ covered by characterization tests.
 - **Main thread** (`src/app/`, `src/harness/`) — the React UI, `OffscreenCanvas`, the
   AudioWorklet, input capture into a `SharedArrayBuffer`, and the main-thread half of the
   automation harness.
-- **Web Worker** (`src/worker/`) — the emulator: the v86 core, thunk dispatcher, scheduler,
+- **Web Worker** (`src/worker/`) — the emulator: the CPU host (`wwt/`), thunk dispatcher, scheduler,
   memory/address-space, the WinAPI module implementations (`modules/`), the WebGPU backends
   (`backends/webgpu/`), and the runtime (VFS, bundle loader, input, dialogs).
-- **D3D9 render worker** (`src/worker/render/`) — executes recorded D3D9 commands separately
-  from the CPU worker by default, and returns presented frames. Guest API/state ownership
+- **Render worker** (`src/worker/render/`) — executes recorded Direct3D 8 and 9 commands
+  separately from the CPU worker by default, and returns presented frames. Guest API/state ownership
   remains in the emulator worker; resources cross through the render transport.
 - **Wizard worker** — builds/inspects/finalizes packages while the library has no running
   emulator. Play first persists a configured WGB, then navigates to a game and launches it.

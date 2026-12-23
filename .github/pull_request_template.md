@@ -22,15 +22,11 @@ harness()...
 
 ## Quality gate
 
-- [ ] `bun tools/generate-index.ts`
-- [ ] `bun tools/validate-signatures.ts`
-- [ ] `bun tools/validate-struct-offsets.ts`
-- [ ] `bun run typecheck`
-- [ ] `bun test`
+- [ ] `bun run gate`
 
 ## Authorship
 
 AI-assisted contributions are welcome — see
-[docs/contributing-with-ai.md](docs/contributing-with-ai.md). By submitting you confirm you
+[docs/contributing-with-ai.md](https://github.com/jenissimo/bottleship/blob/main/docs/contributing-with-ai.md). By submitting you confirm you
 ran the loop yourself, read the diff, and stand behind it; no game files, decompiled
 binaries, or leaked source are included.

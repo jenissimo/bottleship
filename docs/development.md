@@ -122,15 +122,14 @@ policy and sound bank settings can coexist in the same deployment.
 
 ## Quality gate
 
-Run before sending a change — in this order:
+Run before sending a change:
 
 ```bash
-bun tools/generate-index.ts          # 1. regenerate module barrel indexes
-bun tools/validate-signatures.ts     # 2. WinAPI signature ⇆ implementation consistency
-bun tools/validate-struct-offsets.ts # 3. struct layout offsets match the ABI
-bun run typecheck                    # 4. TypeScript
-bun test                             # unit + smoke tests
+bun run gate
 ```
+
+It runs the same ordered list as CI: generated indexes, the validators, type checking and the
+tests. The shader checks need `naga` (`cargo install naga-cli --locked`). The first steps are:
 
 - **generate-index** — rebuilds the generated `index.ts` barrels for module directories.
   Custom hand-written indexes are detected and skipped.
@@ -150,19 +149,28 @@ bottleship/
 │       ├── emulator.worker.ts   # Web Worker entry point
 │       ├── core/                # CPU/scheduler, thunking, memory, HLE framework
 │       ├── modules/             # WinAPI module implementations
+│       ├── wwt/                 # CPU host for the WebWindows compiler
 │       ├── backends/webgpu/     # D3D/DDraw → WebGPU translation + post-FX
 │       └── runtime/             # VFS, bundle loader, input, dialogs
-├── packages/                    # standalone libraries (formats, repack)
+├── packages/                    # standalone libraries (formats, repack, LAN relay)
 ├── tools/                       # build, bundling, harness, RE, quality-gate scripts
 ├── public/                      # static assets (fonts, covers, prebuilt wasm, bios)
 ├── deploy/                      # production static server
-└── vendor/v86/                  # x86 emulator core (submodule)
+└── vendor/                      # optional submodules: WebWindows compiler fork, legacy v86
 ```
 
-## The v86 core
+## The CPU compiler
 
-`vendor/v86/` is a fork of [v86](https://github.com/copy/v86), vendored as a submodule
-(clone with `--recurse-submodules`). It is built to WebAssembly with
+The build uses the compiled providers in `public/wwt-provider/`, so you need no submodule or Rust
+toolchain. To change the compiler, initialize `vendor/webwindows` and follow the
+[compiler README](../tools/build-wwt-cpu/README.md).
+
+## The legacy v86 core
+
+This is only for comparing BottleShip with its previous CPU. `vendor/v86/` is a fork of
+[v86](https://github.com/copy/v86). Initialize it with
+`git submodule update --init --recursive vendor/v86` and build with `VITE_CPU_BACKEND=v86`.
+`bun run gate:legacy` checks it. The core is built to WebAssembly with
 `vendor/v86/build-wasm.sh`; the generated Rust files are produced by that script and are not
 checked in. From TypeScript, always access v86 properties with bracket notation
 (`this["prop"]`) — the Closure Compiler advanced pass renames dot-notation properties.

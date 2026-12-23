@@ -55,15 +55,14 @@ clang, and Node. See `vendor/v86/build-wasm.sh`.
 
 ## The quality gate (required before every PR)
 
-Run these in order; all must be green:
-
 ```bash
-bun tools/generate-index.ts          # regenerate module indexes
-bun tools/validate-signatures.ts     # WinAPI signatures vs reference data
-bun tools/validate-struct-offsets.ts # struct layout/offset checks
-bun run typecheck
-bun run test
+bun run gate
 ```
+
+This is the check that CI runs: generated indexes, the validators, type checking and the tests.
+It needs [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga-cli) for the shader checks
+(`cargo install naga-cli --locked`). While you work, `bun run typecheck` and `bun test <file>`
+give quicker answers.
 
 ## Project layout
 
@@ -72,9 +71,10 @@ bun run test
 | `src/worker/core/` | CPU/scheduler, thunk dispatcher, memory/address-space, HLE framework |
 | `src/worker/modules/` | WinAPI module implementations (kernel32, user32, gdi32, d3d9, dsound, …) |
 | `src/worker/backends/webgpu/` | DirectDraw/Direct3D → WebGPU translation + post-FX |
+| `src/worker/wwt/` | CPU host for the WebWindows compiler |
 | `src/worker/runtime/` | Virtual file system, bundle loader, input, dialogs |
 | `src/app/`, `src/harness/` | React host UI and the main-thread automation harness |
-| `packages/` | Standalone libraries (archive formats, repack) with no engine dependency |
+| `packages/` | Standalone libraries with no engine dependency: archive formats, repack, the LAN relay |
 | `tools/` | Build, bundling (`make-wgb`, `wgb`), the harness CLI, RE service, validators |
 | `vendor/v86/` | Optional legacy x86 emulator (Rust→WASM), a submodule |
 

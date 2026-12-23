@@ -33,7 +33,7 @@ Point your agent at the repo, tell it which game you're bringing up, and it has 
 it needs.
 
 ```bash
-git clone --recurse-submodules <repo-url> && cd bottleship && bun install
+git clone <repo-url> && cd bottleship && bun install
 bun tools/harness.ts up        # cold start: dev server + log server + browser
 # then, in your agent or by hand:
 #   harness().openWgb('/apps/external-wgb/mygame.wgb')
@@ -71,8 +71,7 @@ template):
 - **Proven, not promised.** Include the harness script (or verb sequence) that demonstrates
   the fix, plus its output. If your game is commercial, the script still belongs in the PR
   body — reviewers run it against their own copies; CI runs the freeware suite.
-- **Green quality gate** (`generate-index` → `validate-signatures` →
-  `validate-struct-offsets` → `typecheck` → `bun test`).
+- **Green quality gate** (`bun run gate`).
 
 ## Rules that keep this fun
 
