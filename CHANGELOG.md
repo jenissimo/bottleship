@@ -34,7 +34,9 @@ chat or optional voice calls for up to six people.
   cover music playback speed, MIDI, audio interruptions, mouse capture and
   joystick input. Games can launch at a chosen desktop size or use physical
   key positions.
-- **Bundles.** Publishers can ship signed, precompiled code in WGB files.
+- **Bundles.** WGB files can carry [layers](docs/wgb-layers.md) next to the original game.
+  The first kind holds signed, translated code. Layers for patches, mods and
+  localizations are planned.
   Games that need stricter memory handling can opt into Protected mode.
 
 Special thanks to **@desertking**, who led this release with **173 merged

@@ -139,7 +139,7 @@ BottleShip is free and open source. If it brought a game back to life for you, y
 - [Architecture](docs/architecture.md) — how the engine fits together
 - [Development & self-hosting](docs/development.md)
 - [Automation harness](docs/harness.md) — driving and observing games
-- [WGB layers](docs/wgb-layers.md) — shipping precompiled code in a bundle
+- [WGB layers](docs/wgb-layers.md) — translated code in a bundle, and the plan for patches and mods
 - [Child processes](docs/headless-child-processes.md) — games that start other programs
 - [Performance measurements](docs/performance.md)
 - [Contributing with coding agents](docs/contributing-with-ai.md)
