@@ -1,12 +1,14 @@
 // Host→worker audio bridge handlers. The host's AudioService posts playback
 // lifecycle events (ended/started/error/position) that are forwarded to the
-// owning audio modules (mss32/bass/galaxy/quartz).
+// owning audio modules (mss32/bass/galaxy/quartz/winmm MCI).
 import { System } from "../core/system";
 import { virtualCd } from "../core/audio/virtual-cd";
 import type { MSS32 } from "../modules/mss32";
 import type { Bass } from "../modules/bass";
 import type { Galaxy } from "../modules/galaxy";
 import type { Quartz } from "../modules/quartz";
+import type { WinMM } from "../modules/winmm";
+import type { WinmmMci } from "../modules/winmm-mci";
 
 /**
  * Host-side playback census, keyed by audio id. Encoded streams (MP3/OGG) play on
@@ -46,6 +48,11 @@ export function resetHostAudioStats(): void {
     hostAudioStats.clear();
 }
 
+function winmmMci(system: System): WinmmMci | null {
+    const winmm = system.process?.getModule("winmm") as WinMM | undefined;
+    return winmm?.getMci?.() ?? null;
+}
+
 /** Handles audio_* host messages. Returns true if the message was consumed. */
 export function handleAudioBridgeMessage(message: any): boolean {
   if (message?.type === "audio_ended") {
@@ -71,6 +78,7 @@ export function handleAudioBridgeMessage(message: any): boolean {
     if (quartz?.handleAudioEnded) {
       quartz.handleAudioEnded(id);
     }
+    winmmMci(system)?.handleAudioEnded(id);
     return true;
   }
 
@@ -87,6 +95,7 @@ export function handleAudioBridgeMessage(message: any): boolean {
     if (quartz?.handleAudioStarted) {
       quartz.handleAudioStarted(id);
     }
+    winmmMci(system)?.handleAudioStarted(id);
     return true;
   }
 
@@ -104,6 +113,7 @@ export function handleAudioBridgeMessage(message: any): boolean {
     if (quartz?.handleAudioError) {
       quartz.handleAudioError(id, error);
     }
+    winmmMci(system)?.handleAudioError(id, error);
     return true;
   }
 
@@ -128,6 +138,7 @@ export function handleAudioBridgeMessage(message: any): boolean {
     if (id && Number.isFinite(frames) && quartz?.handleAudioPosition) {
       quartz.handleAudioPosition(id, frames);
     }
+    if (id && Number.isFinite(frames)) winmmMci(system)?.handleAudioPosition(id, frames);
     return true;
   }
 

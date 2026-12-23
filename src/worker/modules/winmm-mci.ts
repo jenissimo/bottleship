@@ -2,7 +2,8 @@
  * winmm MCI (Media Control Interface) subsystem: mciGetDeviceIDA / mciSendCommandA /
  * mciSendStringA/W / mciGetErrorStringA, the MCI device registry (id + alias maps), the
  * AVI video playback engine (videoEngine decode, audio-preroll A/V sync, MM_MCINOTIFY
- * completion posting) and the `cdaudio` device, which is a thin adapter over the shared
+ * completion posting), audio files behind `mpegvideo` and `waveaudio` (the shared
+ * EncodedAudioSession) and the `cdaudio` device, which is a thin adapter over the shared
  * VirtualCdAudio drive. Host interface supplies guest-string helpers shared with the
  * rest of WinMM (PlaySound / waveOutGetErrorText).
  */
@@ -18,6 +19,7 @@ import { System } from "../core/system";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { videoEngine } from "../../video/video-engine";
 import { getAbsoluteWindowPosition, windows } from "./user32/shared-state";
+import { EncodedAudioSession, describeEncodedAudio, expandCompressedWave } from "../core/audio/encoded-audio-session";
 import { virtualCd, CD_FRAMES_PER_SECOND, type CdStopReason } from "../core/audio/virtual-cd";
 import {
     getCtrl,
@@ -46,7 +48,7 @@ const MCIERR_DUPLICATE_ALIAS = 289;
 const MCIERR_BAD_TIME_FORMAT = 293;
 const MCIERR_NULL_PARAMETER_BLOCK = 297;
 const MCIERR_FILE_NOT_FOUND = 275;
-const MCIERR_INVALID_FILE = 304;
+const MCIERR_INVALID_FILE = 296;
 const MCIERR_NO_INTEGER = 312;
 const MCIERR_SEQ_NOMIDIPRESENT = 343;
 
@@ -64,6 +66,7 @@ const MCI_STATUS = 0x0814;
 const MCI_WINDOW = 0x0841;
 const MCI_PUT = 0x0842;
 const MCI_RESUME = 0x0855;
+const MCI_SETAUDIO = 0x0873;
 
 // MCI flags
 const MCI_NOTIFY = 0x00000001;
@@ -82,6 +85,15 @@ const MCI_OPEN_TYPE = 0x00002000;
 const MCI_SEEK_TO_START = 0x00000100;
 const MCI_SEEK_TO_END = 0x00000200;
 const MCI_SET_TIME_FORMAT = 0x00000400;
+const MCI_SET_AUDIO = 0x00000800;
+const MCI_SET_ON = 0x00002000;
+const MCI_SET_OFF = 0x00004000;
+const MCI_DGV_PLAY_REPEAT = 0x00010000;
+const MCI_DGV_SETAUDIO_ITEM = 0x00800000;
+const MCI_DGV_SETAUDIO_VALUE = 0x01000000;
+const MCI_DGV_SETAUDIO_VOLUME = 0x00004002;
+/** Digital-video volume that plays the file at its recorded level. */
+const MCI_DGV_FULL_VOLUME = 1000;
 const MCI_STATUS_ITEM = 0x00000100;
 const MCI_STATUS_START = 0x00000200;
 const MCI_GETDEVCAPS_ITEM = 0x00000100;
@@ -102,6 +114,7 @@ const MCI_STATUS_TIME_FORMAT = 0x00000006;
 const MCI_STATUS_READY = 0x00000007;
 const MCI_STATUS_CURRENT_TRACK = 0x00000008;
 const MCI_CDA_STATUS_TYPE_TRACK = 0x00004001;
+const MCI_DGV_STATUS_VOLUME = 0x00004019;
 
 // MCI_GETDEVCAPS items
 const MCI_GETDEVCAPS_CAN_RECORD = 0x00000001;
@@ -128,12 +141,14 @@ const MCI_CDA_TRACK_AUDIO = MCI_CD_OFFSET + 0;
 const MCI_CDA_TRACK_OTHER = MCI_CD_OFFSET + 1;
 const MCI_DEVTYPE_CD_AUDIO = 516;
 const MCI_DEVTYPE_DIGITAL_VIDEO = 520;
+const MCI_DEVTYPE_WAVEFORM_AUDIO = 522;
 const MCI_DEVTYPE_SEQUENCER = 523;
 
 // MCI notification codes
 const MCI_NOTIFY_SUCCESSFUL = 1;
 const MCI_NOTIFY_SUPERSEDED = 2;
 const MCI_NOTIFY_ABORTED = 4;
+const MCI_NOTIFY_FAILURE = 8;
 const MCI_MODE_NOT_READY = 524;
 const MCI_MODE_STOP = 525;
 const MCI_MODE_PLAY = 526;
@@ -147,6 +162,22 @@ const MM_MCINOTIFY = 0x03B9;
 const MCI_SIMPLE_DEVICE_TYPES = new Set([
     "cdaudio", "videodisc", "vcr", "dat", "scanner", "sequencer", "other",
 ]);
+
+/** The [MCI Extensions] table Windows ships: the device type a file opens with when none is named. */
+// @transient(constant table)
+const MCI_EXTENSIONS: Readonly<Record<string, string>> = {
+    avi: "avivideo",
+    cda: "cdaudio",
+    mid: "sequencer", midi: "sequencer", rmi: "sequencer",
+    wav: "waveaudio",
+    aif: "mpegvideo", aifc: "mpegvideo", aiff: "mpegvideo", au: "mpegvideo", snd: "mpegvideo",
+    mp2: "mpegvideo", mp3: "mpegvideo", mpa: "mpegvideo", wma: "mpegvideo",
+    asf: "mpegvideo", m1v: "mpegvideo", mp2v: "mpegvideo", mpe: "mpegvideo", mpeg: "mpegvideo",
+    mpg: "mpegvideo", mpv2: "mpegvideo", wm: "mpegvideo", wmv: "mpegvideo",
+};
+
+/** Files of these types hold no picture, so content the audio path cannot use is an open error. */
+const MCI_AUDIO_FILE = /\.(?:aif|aifc|aiff|au|snd|mp1|mp2|mp3|mpa|wma|wav|ogg)$/;
 
 /** MCI_DEVTYPE_* → the device-type name MCI_OPEN_TYPE would have carried. */
 function mciDeviceTypeName(devType: number): string {
@@ -252,6 +283,28 @@ interface VideoPlay {
     waiting: boolean;
 }
 
+interface MciAudio {
+    session: EncodedAudioSession;
+    /** Window that the running PLAY still owes a notification, 0 when none. */
+    notifyHwnd: number;
+    /** The PLAY a caller waits on; replaced or cleared when that PLAY is over. */
+    play?: VideoPlay;
+    /** 0..MCI_DGV_FULL_VOLUME. */
+    volume: number;
+    muted: boolean;
+}
+
+interface MciAudioPlayRequest {
+    /** Milliseconds; null keeps the current position. */
+    from: number | null;
+    /** Milliseconds; null plays to the end. */
+    to: number | null;
+    repeat: boolean;
+    notify: boolean;
+    wait: boolean;
+    hwndCallback: number;
+}
+
 interface MCIDevice {
     id: number;
     name: string;
@@ -265,6 +318,8 @@ interface MCIDevice {
     cdNotifyRequested?: boolean;
     elementName?: string;
     deviceType?: string;
+    /** Set while the open element is an audio file. */
+    audio?: MciAudio;
     hwndWindow?: number;
     windowRect?: { x: number; y: number; w: number; h: number };
     notifyHwnd?: number;
@@ -394,6 +449,7 @@ export class WinmmMci {
     }
 
     private isMciVideoDevice(device: MCIDevice): boolean {
+        if (device.audio) return false;
         const type = this.normalizeMciText(device.deviceType);
         const name = this.normalizeMciText(device.name);
         const element = this.normalizeMciText(device.elementName);
@@ -413,9 +469,7 @@ export class WinmmMci {
     private inferMciDeviceType(name: string): string | undefined {
         const key = this.normalizeMciText(name);
         if (MCI_SIMPLE_DEVICE_TYPES.has(key)) return key;
-        if (key.endsWith(".avi")) return "avivideo";
-        if (key.endsWith(".mid") || key.endsWith(".midi") || key.endsWith(".rmi")) return "sequencer";
-        return undefined;
+        return MCI_EXTENSIONS[/\.([^./]+)$/.exec(key)?.[1] ?? ""];
     }
 
     /** Bring the drive online for a freshly opened cdaudio device. MCICDA's default
@@ -822,6 +876,10 @@ export class WinmmMci {
     }
 
     private stopMciPlayback(device: MCIDevice, reason: string): void {
+        if (device.audio) {
+            this.endAudioPlay(device, device.audio, MCI_NOTIFY_ABORTED, reason);
+            return;
+        }
         const hadPendingNotify = device.notifyTimer != null;
         const hwnd = this.resolveMciNotifyHwnd(device, 0);
         this.clearMciNotifyTimer(device);
@@ -1060,7 +1118,7 @@ export class WinmmMci {
         this.decodeMciVideoFrame(device.id);
     }
 
-    private waitForMciVideoCompletion(device: MCIDevice, play: VideoPlay): Promise<void> {
+    private waitForMciCompletion(device: MCIDevice, play: VideoPlay, current: () => VideoPlay | undefined): Promise<void> {
         const time = TimeService.getInstance();
         const { inputManager, windowManager } = System.getInstance();
         return new Promise((resolve) => {
@@ -1068,7 +1126,7 @@ export class WinmmMci {
             let lastKey = 0;
             let held = false;
             const poll = (): void => {
-                if (device.videoPlay !== play || device.mode !== 'playing') {
+                if (current() !== play || device.mode !== 'playing') {
                     play.waiting = false;
                     resolve();
                     return;
@@ -1174,7 +1232,7 @@ export class WinmmMci {
             this.completeMciVideoPlayback(device, 'error');
         });
         // Listen during an asynchronous open too. STOP or a new PLAY can supersede that open.
-        const ready = waitForCompletion ? this.waitForMciVideoCompletion(device, play) : opening;
+        const ready = waitForCompletion ? this.waitForMciCompletion(device, play, () => device.videoPlay) : opening;
         return ready.then(() => ({ value: MMSYSERR_NOERROR, stackCleanup }));
     }
 
@@ -1389,7 +1447,7 @@ export class WinmmMci {
         if ((flags & MCI_BREAK_OFF) && (flags & (MCI_BREAK_KEY | MCI_BREAK_HWND))) return MCIERR_FLAGS_NOT_COMPATIBLE;
         if ((flags & MCI_BREAK_KEY) && (key < 1 || key > 255)) return MCIERR_OUTOFRANGE;
         if (flags & MCI_TEST) {
-            return this.isMciVideoDevice(device) || device.deviceType === "vcr" ? MMSYSERR_NOERROR : MCIERR_UNSUPPORTED_FUNCTION;
+            return this.isMciVideoDevice(device) || device.audio || device.deviceType === "vcr" ? MMSYSERR_NOERROR : MCIERR_UNSUPPORTED_FUNCTION;
         }
         device.breakKey = flags & MCI_BREAK_OFF ? 0 : key;
         device.breakHwnd = flags & MCI_BREAK_HWND ? hwnd : undefined;
@@ -1446,11 +1504,325 @@ export class WinmmMci {
 
     /** Shared body of mciSendStringA/W; `emit` writes the command's return string.
      *  Video playback with MCI_WAIT parks the thunk, hence the ThunkResult union. */
+    // ==================== audio files (mpegvideo, waveaudio) ====================
+
+    private isMciWaveAudio(device: MCIDevice): boolean {
+        return this.normalizeMciText(device.deviceType) === "waveaudio";
+    }
+
+    private isMciMpegVideo(device: MCIDevice): boolean {
+        return this.normalizeMciText(device.deviceType) === "mpegvideo";
+    }
+
+    /** True when an open element can only be audio. `new` and the bare type name are recordings. */
+    private isMciAudioFile(device: MCIDevice): boolean {
+        const element = this.normalizeMciText(device.elementName);
+        if (this.isMciWaveAudio(device)) return element !== "" && element !== "new" && element !== "waveaudio";
+        return this.isMciMpegVideo(device) && MCI_AUDIO_FILE.test(element);
+    }
+
+    /**
+     * Bring a freshly created device online. An error has already removed the device.
+     * `outputAddress` receives the id when the file can only be read asynchronously.
+     */
+    private openMciElement(device: MCIDevice, outputAddress: number, allowAsync: boolean): number | Promise<ThunkResult> {
+        if (this.isMciSequencer(device)) {
+            return this.openMciFile(device, outputAddress, allowAsync, (bytes) => this.startSequencer(device, bytes));
+        }
+        if (this.isMciAudioFile(device)) {
+            return this.openMciFile(device, outputAddress, allowAsync, (bytes) => this.startAudio(device, bytes));
+        }
+        if (this.isMciCdAudioDevice(device)) {
+            this.openCdAudioDevice(device);
+            return MMSYSERR_NOERROR;
+        }
+        this.preloadMciVideoDevice(device);
+        // mpegvideo is DirectShow behind MCI: the content, not the name, says whether there is a picture.
+        if (this.isMciMpegVideo(device) && device.videoFileBytes
+            && this.startAudio(device, device.videoFileBytes) === MMSYSERR_NOERROR) {
+            device.videoFileBytes = undefined;
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    private startAudio(device: MCIDevice, bytes: Uint8Array): number {
+        const playable = expandCompressedWave(bytes);
+        const info = describeEncodedAudio(playable);
+        if (!info) return MCIERR_INVALID_FILE;
+        const session = new EncodedAudioSession();
+        session.open(playable, info);
+        device.audio = { session, notifyHwnd: 0, volume: MCI_DGV_FULL_VOLUME, muted: false };
+        device.timeFormatId = MCI_FORMAT_MILLISECONDS;
+        device.timeFormat = timeFormatName(MCI_FORMAT_MILLISECONDS);
+        Logger.log(LogCategory.SYSTEM,
+            `MCI audio open: ${this.describeMciDevice(device)} ${info.mimeType} ${info.sampleRate} Hz ${Math.round(info.duration * 1000)} ms`);
+        return MMSYSERR_NOERROR;
+    }
+
+    private audioPlay(device: MCIDevice, audio: MciAudio, request: MciAudioPlayRequest): number | Promise<ThunkResult> {
+        const { session } = audio;
+        const length = Math.round(session.duration * 1000);
+        const from = request.from ?? Math.round(session.position * 1000);
+        const end = request.to ?? length;
+        if (length > 0 && (from > length || end > length)) return MCIERR_OUTOFRANGE;
+        if (request.to !== null && from > end) return MCIERR_OUTOFRANGE;
+
+        this.endAudioPlay(device, audio, request.notify ? MCI_NOTIFY_SUPERSEDED : MCI_NOTIFY_ABORTED, "audio play replaced");
+        if (request.from !== null) session.seek(from / 1000);
+        audio.notifyHwnd = request.notify ? this.resolveMciNotifyHwnd(device, request.hwndCallback) : 0;
+        Logger.log(LogCategory.SYSTEM,
+            `MCI audio play: ${this.describeMciDevice(device)} ${from}..${end}ms repeat=${request.repeat ? 1 : 0} notify=${request.notify ? 1 : 0}`);
+        // PLAY starts at the current position, which after a natural end is the end: nothing is
+        // left to play and the command completes at once, as it does on Windows.
+        if (end > 0 && from >= end) {
+            this.endAudioPlay(device, audio, MCI_NOTIFY_SUCCESSFUL, "audio already at end");
+            return MMSYSERR_NOERROR;
+        }
+
+        const play: VideoPlay = { opening: false, waiting: request.wait };
+        audio.play = play;
+        device.mode = "playing";
+        session.play({
+            stream: true,
+            end: request.to !== null && end !== length ? end / 1000 : undefined,
+            loopFrom: request.repeat ? (request.from ?? 0) / 1000 : undefined,
+        });
+        if (!request.wait) return MMSYSERR_NOERROR;
+        return this.waitForMciCompletion(device, play, () => audio.play)
+            .then(() => ({ value: MMSYSERR_NOERROR, stackCleanup: 16 }));
+    }
+
+    /** The running PLAY is over: silence it where it stands and settle its notification. */
+    private endAudioPlay(device: MCIDevice, audio: MciAudio, status: number, reason: string): void {
+        const hwnd = audio.notifyHwnd;
+        audio.notifyHwnd = 0;
+        audio.play = undefined;
+        audio.session.stop(false);
+        device.mode = "stopped";
+        if (hwnd) this.postMciNotify(device, status, hwnd, reason);
+    }
+
+    /** `target` in milliseconds. */
+    private audioSeek(device: MCIDevice, audio: MciAudio, target: number): number {
+        const length = Math.round(audio.session.duration * 1000);
+        if (length > 0 && target > length) return MCIERR_OUTOFRANGE;
+        this.endAudioPlay(device, audio, MCI_NOTIFY_ABORTED, "audio seek");
+        audio.session.seek(target / 1000);
+        return MMSYSERR_NOERROR;
+    }
+
+    private audioPause(device: MCIDevice, audio: MciAudio): number {
+        if (audio.session.pause()) device.mode = "paused";
+        return MMSYSERR_NOERROR;
+    }
+
+    private audioResume(device: MCIDevice, audio: MciAudio): number {
+        if (device.mode === "paused") {
+            audio.session.play();
+            device.mode = "playing";
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    private audioSetLevel(audio: MciAudio, change: { volume?: number; muted?: boolean }): number {
+        if (change.volume !== undefined) {
+            if (change.volume > MCI_DGV_FULL_VOLUME) return MCIERR_OUTOFRANGE;
+            audio.volume = change.volume;
+        }
+        if (change.muted !== undefined) audio.muted = change.muted;
+        audio.session.update({ volume: audio.muted ? 0 : audio.volume / MCI_DGV_FULL_VOLUME });
+        return MMSYSERR_NOERROR;
+    }
+
+    private audioStatus(device: MCIDevice, audio: MciAudio, item: number, start: boolean): [number, number] {
+        switch (item) {
+            case MCI_STATUS_LENGTH: return [MMSYSERR_NOERROR, Math.round(audio.session.duration * 1000)];
+            case MCI_STATUS_POSITION: return [MMSYSERR_NOERROR, start ? 0 : Math.round(audio.session.position * 1000)];
+            case MCI_DGV_STATUS_VOLUME:
+                return this.isMciWaveAudio(device) ? [MCIERR_UNSUPPORTED_FUNCTION, 0] : [MMSYSERR_NOERROR, audio.volume];
+            default: return this.mciVideoStatusItem(device, item, start);
+        }
+    }
+
+    private audioGetDevCapsItem(device: MCIDevice, item: number): [number, number] {
+        if (this.isMciWaveAudio(device)) {
+            if (item === MCI_GETDEVCAPS_DEVICE_TYPE) return [MMSYSERR_NOERROR, MCI_DEVTYPE_WAVEFORM_AUDIO];
+            if (item === MCI_GETDEVCAPS_HAS_VIDEO) return [MMSYSERR_NOERROR, 0];
+        }
+        return this.mciVideoGetDevCapsItem(item);
+    }
+
+    /** mciSendCommand for an open audio file; null leaves the command to the code shared by all file devices. */
+    private handleAudioCommand(
+        device: MCIDevice, audio: MciAudio, uMsg: number, flags: number, dwParam: number,
+    ): number | Promise<ThunkResult> | null {
+        const field = (offset: number): number | null => (dwParam ? Mem.readUint32(dwParam + offset) : null);
+        switch (uMsg) {
+            case MCI_PLAY: {
+                const callback = flags & MCI_NOTIFY ? field(0) : 0;
+                const from = flags & MCI_FROM ? field(4) : null;
+                const to = flags & MCI_TO ? field(8) : null;
+                if (callback === null || (flags & MCI_FROM && from === null) || (flags & MCI_TO && to === null)) {
+                    return MCIERR_NULL_PARAMETER_BLOCK;
+                }
+                return this.audioPlay(device, audio, {
+                    from, to, hwndCallback: callback,
+                    repeat: this.isMciMpegVideo(device) && (flags & MCI_DGV_PLAY_REPEAT) !== 0,
+                    notify: (flags & MCI_NOTIFY) !== 0,
+                    wait: (flags & MCI_WAIT) !== 0,
+                });
+            }
+            case MCI_PAUSE: return this.audioPause(device, audio);
+            case MCI_RESUME: return this.audioResume(device, audio);
+            case MCI_SEEK: {
+                const target = flags & (MCI_SEEK_TO_START | MCI_SEEK_TO_END | MCI_TO);
+                if (!target) return MCIERR_MISSING_PARAMETER;
+                if (target & (target - 1)) return MCIERR_FLAGS_NOT_COMPATIBLE;
+                if (target === MCI_SEEK_TO_START) return this.audioSeek(device, audio, 0);
+                if (target === MCI_SEEK_TO_END) return this.audioSeek(device, audio, Math.round(audio.session.duration * 1000));
+                const to = field(4);
+                return to === null ? MCIERR_NULL_PARAMETER_BLOCK : this.audioSeek(device, audio, to);
+            }
+            case MCI_STATUS:
+            case MCI_GETDEVCAPS: {
+                if (!(flags & (uMsg === MCI_STATUS ? MCI_STATUS_ITEM : MCI_GETDEVCAPS_ITEM))) return MCIERR_MISSING_PARAMETER;
+                const item = field(8);
+                if (item === null) return MCIERR_NULL_PARAMETER_BLOCK;
+                const [error, value] = uMsg === MCI_STATUS
+                    ? this.audioStatus(device, audio, item, (flags & MCI_STATUS_START) !== 0)
+                    : this.audioGetDevCapsItem(device, item);
+                if (error === MMSYSERR_NOERROR) Mem.writeUint32(dwParam + 4, value);
+                return error;
+            }
+            case MCI_SET: {
+                if (flags & MCI_SET_TIME_FORMAT) {
+                    const format = field(4);
+                    if (format === null) return MCIERR_NULL_PARAMETER_BLOCK;
+                    if (format !== MCI_FORMAT_MILLISECONDS) return MCIERR_BAD_TIME_FORMAT;
+                }
+                if (flags & MCI_SET_AUDIO && flags & (MCI_SET_ON | MCI_SET_OFF)) {
+                    return this.audioSetLevel(audio, { muted: (flags & MCI_SET_OFF) !== 0 });
+                }
+                return MMSYSERR_NOERROR;
+            }
+            case MCI_SETAUDIO: {
+                if (this.isMciWaveAudio(device)) return MCIERR_UNSUPPORTED_FUNCTION;
+                if (flags & (MCI_SET_ON | MCI_SET_OFF)) {
+                    return this.audioSetLevel(audio, { muted: (flags & MCI_SET_OFF) !== 0 });
+                }
+                if (!(flags & MCI_DGV_SETAUDIO_ITEM) || !(flags & MCI_DGV_SETAUDIO_VALUE)) return MCIERR_MISSING_PARAMETER;
+                const item = field(4), value = field(8);
+                if (item === null || value === null) return MCIERR_NULL_PARAMETER_BLOCK;
+                return item === MCI_DGV_SETAUDIO_VOLUME ? this.audioSetLevel(audio, { volume: value }) : MCIERR_UNSUPPORTED_FUNCTION;
+            }
+            default: return null;
+        }
+    }
+
+    /** mciSendString counterpart of handleAudioCommand; null as there. */
+    private handleAudioString(
+        device: MCIDevice, audio: MciAudio, verb: string, lower: string[], hwndCallback: number, emit: (value: string) => void,
+    ): number | Promise<ThunkResult> | null {
+        /** Value after a keyword: null when the keyword is absent, NaN when no number follows it. */
+        const number = (word: string): number | null => {
+            const at = lower.indexOf(word, 2);
+            if (at < 0) return null;
+            return /^\d+$/.test(lower[at + 1] ?? "") ? parseInt(lower[at + 1]!, 10) : NaN;
+        };
+        switch (verb) {
+            case "play": {
+                const from = number("from"), to = number("to");
+                if (Number.isNaN(from) || Number.isNaN(to)) return MCIERR_BAD_INTEGER;
+                const repeat = lower.includes("repeat", 2);
+                if (repeat && !this.isMciMpegVideo(device)) return MCIERR_UNRECOGNIZED_KEYWORD;
+                return this.audioPlay(device, audio, {
+                    from, to, repeat, hwndCallback, notify: lower.includes("notify", 2), wait: lower.includes("wait", 2),
+                });
+            }
+            case "pause": return this.audioPause(device, audio);
+            case "resume": return this.audioResume(device, audio);
+            case "seek": {
+                const target = lower[lower.indexOf("to", 2) + 1];
+                if (!lower.includes("to", 2) || target === undefined) return MCIERR_MISSING_PARAMETER;
+                if (target === "start") return this.audioSeek(device, audio, 0);
+                if (target === "end") return this.audioSeek(device, audio, Math.round(audio.session.duration * 1000));
+                return /^\d+$/.test(target) ? this.audioSeek(device, audio, parseInt(target, 10)) : MCIERR_BAD_INTEGER;
+            }
+            case "status": {
+                const name = lower.slice(2).filter((t) => t !== "wait" && t !== "notify").join(" ") || "mode";
+                if (name === "mode") emit(device.mode);
+                else if (name === "ready" || name === "media present") emit("true");
+                else if (name === "time format") emit("milliseconds");
+                else if (name === "window handle") emit((device.hwndWindow ?? 0).toString());
+                else {
+                    const items: Record<string, number> = {
+                        "length": MCI_STATUS_LENGTH, "position": MCI_STATUS_POSITION, "start position": MCI_STATUS_POSITION,
+                        "number of tracks": MCI_STATUS_NUMBER_OF_TRACKS, "current track": MCI_STATUS_CURRENT_TRACK,
+                        "volume": MCI_DGV_STATUS_VOLUME,
+                    };
+                    const item = items[name];
+                    if (item === undefined) return MCIERR_UNSUPPORTED_FUNCTION;
+                    const [error, value] = this.audioStatus(device, audio, item, name === "start position");
+                    if (error !== MMSYSERR_NOERROR) return error;
+                    emit(String(value));
+                }
+                return MMSYSERR_NOERROR;
+            }
+            case "set": {
+                const format = lower.indexOf("time", 2);
+                if (format >= 0 && lower[format + 1] === "format"
+                    && timeFormatFromName(lower[format + 2] ?? "") !== MCI_FORMAT_MILLISECONDS) return MCIERR_BAD_TIME_FORMAT;
+                if (!lower.includes("audio", 2)) return null;
+                if (!lower.includes("on", 2) && !lower.includes("off", 2)) return MCIERR_MISSING_PARAMETER;
+                return this.audioSetLevel(audio, { muted: lower.includes("off", 2) });
+            }
+            case "setaudio": {
+                if (this.isMciWaveAudio(device)) return MCIERR_UNSUPPORTED_FUNCTION;
+                if (lower.includes("on", 2) || lower.includes("off", 2)) {
+                    return this.audioSetLevel(audio, { muted: lower.includes("off", 2) });
+                }
+                if (!lower.includes("volume", 2)) return MCIERR_UNSUPPORTED_FUNCTION;
+                const value = number("to");
+                if (value === null) return MCIERR_MISSING_PARAMETER;
+                return Number.isNaN(value) ? MCIERR_BAD_INTEGER : this.audioSetLevel(audio, { volume: value });
+            }
+            default: return null;
+        }
+    }
+
+    handleAudioStarted(id: number): void {
+        for (const device of this.mciDevices.values()) device.audio?.session.handleStarted(id);
+    }
+
+    handleAudioPosition(id: number, frames: number): void {
+        for (const device of this.mciDevices.values()) device.audio?.session.handlePosition(id, frames);
+    }
+
+    handleAudioEnded(id: number): void {
+        for (const device of this.mciDevices.values()) {
+            if (device.audio?.session.handleEnded(id)) {
+                this.endAudioPlay(device, device.audio, MCI_NOTIFY_SUCCESSFUL, "audio end");
+            }
+        }
+    }
+
+    handleAudioError(id: number, error: string): void {
+        for (const device of this.mciDevices.values()) {
+            if (!device.audio?.session.handleError(id)) continue;
+            Logger.warn(LogCategory.SYSTEM, `MCI audio failed: ${this.describeMciDevice(device)} ${error}`);
+            this.endAudioPlay(device, device.audio, MCI_NOTIFY_FAILURE, "audio failure");
+        }
+    }
+
+    // ==================== sequencer ====================
+
     private isMciSequencer(device: MCIDevice): boolean {
         return this.normalizeMciText(device.deviceType) === "sequencer";
     }
-    private openSequencer(
-        device: MCIDevice, outputAddress: number, allowAsync: boolean,
+
+    /** Reads the element and hands it to `start`; an error from either removes the device. */
+    private openMciFile(
+        device: MCIDevice, outputAddress: number, allowAsync: boolean, start: (bytes: Uint8Array) => number,
     ): number | Promise<ThunkResult> {
         const finish = (error: number): number => {
             if (error !== MMSYSERR_NOERROR && this.mciDevices.get(device.id) === device) {
@@ -1466,11 +1838,11 @@ export class WinmmMci {
         const path = this.resolveMciVideoVfsPath(device);
         if (!path) return finish(MCIERR_FILE_NOT_FOUND);
         const cached = this.readMciVideoFileSync(path);
-        if (cached) return finish(this.startSequencer(device, cached));
+        if (cached) return finish(start(cached));
         if (!allowAsync) return finish(MCIERR_FILE_NOT_FOUND);
 
         // A newly written overlay file may be visible before the synchronous reader
-        // can read it. Resolve the bytes before installing the sequencer or publishing its ID.
+        // can read it. Resolve the bytes before installing the player or publishing its ID.
         return this.readMciVideoFile(path).then(bytes => ({
             value: MCIERR_FILE_NOT_FOUND,
             stackCleanup: 16,
@@ -1478,7 +1850,7 @@ export class WinmmMci {
                 if (this.mciDevices.get(device.id) !== device) {
                     return { value: MCIERR_INVALID_DEVICE_ID };
                 }
-                const value = finish(bytes ? this.startSequencer(device, bytes) : MCIERR_FILE_NOT_FOUND);
+                const value = finish(bytes ? start(bytes) : MCIERR_FILE_NOT_FOUND);
                 return {
                     value,
                     deferredWrites: outputAddress ? [{
@@ -1694,7 +2066,7 @@ export class WinmmMci {
         command: string,
         hwndCallback: number,
         emit: (value: string) => void,
-        allowAsyncSequencerOpen = true,
+        allowAsyncOpen = true,
     ): number | ThunkResult | Promise<ThunkResult> {
         const raw = (command ?? "").trim();
         if (!raw) return MCIERR_MISSING_COMMAND_STRING;
@@ -1733,15 +2105,7 @@ export class WinmmMci {
                 ? this.normalizeMciText(tokens[typeIndex + 1])
                 : this.inferMciDeviceType(name);
             Logger.log(LogCategory.SYSTEM, `mciSendString open: ${this.describeMciDevice(device)}`);
-            if (this.isMciSequencer(device)) {
-                return this.openSequencer(device, 0, allowAsyncSequencerOpen);
-            }
-            if (this.isMciCdAudioDevice(device)) {
-                this.openCdAudioDevice(device);
-            } else {
-                this.preloadMciVideoDevice(device);
-            }
-            return MMSYSERR_NOERROR;
+            return this.openMciElement(device, 0, allowAsyncOpen);
         }
 
         if (verb === "close") {
@@ -1804,6 +2168,8 @@ export class WinmmMci {
                 Logger.log(LogCategory.SYSTEM, `mciSendString set break key: device=${device.alias}`);
                 return MMSYSERR_NOERROR;
             }
+            const answered = device.audio ? this.handleAudioString(device, device.audio, verb, lower, hwndCallback, emit) : null;
+            if (answered !== null) return answered;
             const tf = lower.indexOf("time");
             if (tf >= 0 && tf + 2 < tokens.length && lower[tf + 1] === "format") {
                 const format = timeFormatFromName(tokens[tf + 2]);
@@ -1834,6 +2200,8 @@ export class WinmmMci {
             if (this.isMciSequencer(device)) {
                 return this.handleSequencerString(device, verb, tokens, lower, hwndCallback, emit);
             }
+            const answered = device.audio ? this.handleAudioString(device, device.audio, verb, lower, hwndCallback, emit) : null;
+            if (answered !== null) return answered;
 
             if (verb === "play") {
                 return this.startMciPlayback(
@@ -1867,6 +2235,15 @@ export class WinmmMci {
                 Logger.log(LogCategory.SYSTEM, `mciSendString status: ${this.describeMciDevice(device)} item="${item}" -> "${out}"`);
             }
             return MMSYSERR_NOERROR;
+        }
+
+        if (verb === "setaudio") {
+            if (tokens.length < 2) return MCIERR_MISSING_STRING_ARGUMENT;
+            const device = this.findMciDevice(tokens[1]);
+            if (!device) return MCIERR_INVALID_DEVICE_NAME;
+            const lower = tokens.map((t) => t.toLowerCase());
+            const answered = device.audio ? this.handleAudioString(device, device.audio, verb, lower, hwndCallback, emit) : null;
+            return answered ?? MCIERR_UNRECOGNIZED_COMMAND;
         }
 
         if (verb === "window") {
@@ -2159,20 +2536,11 @@ export class WinmmMci {
                 }
                 Logger.log(LogCategory.SYSTEM,
                     `mciSendCommandA MCI_OPEN: ${this.describeMciDevice(device)}`);
-                if (this.isMciSequencer(device)) {
-                    const result = this.openSequencer(device, dwParam ? dwParam + 4 : 0, true);
-                    if (dwParam && typeof result === "number") {
-                        view.setUint32(dwParam + 4, result === MMSYSERR_NOERROR ? device.id : 0, true);
-                    }
-                    return result;
+                const result = this.openMciElement(device, dwParam ? dwParam + 4 : 0, true);
+                if (dwParam && typeof result === "number") {
+                    view.setUint32(dwParam + 4, result === MMSYSERR_NOERROR ? device.id : 0, true);
                 }
-                if (dwParam) view.setUint32(dwParam + 4, device.id, true);
-                if (this.isMciCdAudioDevice(device)) {
-                    this.openCdAudioDevice(device);
-                } else {
-                    this.preloadMciVideoDevice(device);
-                }
-                return MMSYSERR_NOERROR;
+                return result;
             }
 
             const device = deviceId !== 0 ? this.mciDevices.get(deviceId) : undefined;
@@ -2193,6 +2561,10 @@ export class WinmmMci {
             }
             if (device && this.isMciSequencer(device)) {
                 return this.handleSequencerCommand(device, uMsg, fdwCommand, dwParam, view);
+            }
+            if (device?.audio) {
+                const answered = this.handleAudioCommand(device, device.audio, uMsg, fdwCommand, dwParam);
+                if (answered !== null) return answered;
             }
 
             if (uMsg === MCI_WINDOW && device) {
@@ -2364,6 +2736,8 @@ export class WinmmMci {
                 [MCIERR_MISSING_PARAMETER]: "Missing parameter",
                 [MCIERR_UNSUPPORTED_FUNCTION]: "The device does not support this function.",
                 [MCIERR_DEVICE_NOT_READY]: "The device is not ready.",
+                [MCIERR_FILE_NOT_FOUND]: "Cannot find the specified file. Make sure the path and filename are correct.",
+                [MCIERR_INVALID_FILE]: "The specified file cannot be played on the specified MCI device. The file may be corrupt, or not in the correct format.",
                 [MCIERR_OUTOFRANGE]: "The specified parameter is out of range.",
                 [MCIERR_FLAGS_NOT_COMPATIBLE]: "The specified flags are incompatible.",
                 [MCIERR_NO_INTEGER]: "A required integer is missing.",
@@ -2390,6 +2764,7 @@ export class WinmmMci {
         for (const device of this.mciDevices.values()) {
             this.clearMciNotifyTimer(device);
             this.closeMciVideoHandle(device);
+            device.audio?.session.close();
         }
         this.mciDevices.clear();
         this.mciAliases.clear();
