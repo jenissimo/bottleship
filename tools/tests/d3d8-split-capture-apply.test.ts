@@ -66,6 +66,7 @@ describe("D3D8 front capture / twin apply", () => {
         const twinStorage = twin.vbData.get(VB)!.guestPtr;
         expect(twinStorage).not.toBe(frontPtr);
 
+        for (const a of [front, ref, twin]) { a.markBufferDirty("vb", VB, 0, 0, 256); a.unlockGeometryBuffer("vb", VB); }
         for (const a of [front, ref, twin]) a.markBufferDirty("vb", VB, 16, 64, 256);
         for (let i = 0; i < 64; i++) { mem[frontPtr + 16 + i] = i + 1; mem[refPtr + 16 + i] = i + 1; }
         expect(front.openGeometryWriteLocks).toBe(1);
@@ -86,6 +87,33 @@ describe("D3D8 front capture / twin apply", () => {
         const dirty = (a: D3D8DeviceAdapter) => (a as unknown as { vbDirty: Map<number, unknown> }).vbDirty.get(VB);
         expect(dirty(twin)).toEqual(dirty(ref));
     });
+
+    for (const kind of ["vb", "ib"] as const) {
+        test(`the first ${kind} fill takes the whole buffer, later locks their own range`, () => {
+            const front = adapter("front"), twin = adapter("render");
+            const [ptr] = both(front, twin, (a) => a.allocateResourceStorage(256));
+            for (const a of [front, twin]) {
+                if (kind === "vb") a.registerVertexBuffer(VB, ptr, 256, FVF_XYZ_DIFFUSE, 8, 1);
+                else a.registerIndexBuffer(VB, ptr, 256, 101, 8, 1);
+            }
+            const storage = (kind === "vb" ? twin.vbData : twin.ibData).get(VB)!.guestPtr;
+            const twinBytes = () => Array.from((twin as unknown as { bytes: D3D8TwinArena }).bytes.view().subarray(storage, storage + 256));
+            /** Lock(offset, size), the guest's writes, Unlock; returns what crossed to the twin. */
+            const fill = (offset: number, size: number, write: () => void) => {
+                for (const a of [front, twin]) a.markBufferDirty(kind, VB, offset, size, 256);
+                write();
+                const { start, bytes } = front.captureLockedGeometry(kind, VB)!;
+                twin.unlockGeometryBufferBytes(kind, VB, start, bytes.slice());
+                front.unlockGeometryBuffer(kind, VB);
+                return [start, bytes.length];
+            };
+
+            expect(fill(32, 8, () => { for (let i = 0; i < 256; i++) mem[ptr + i] = (i * 5 + 1) & 0xff; })).toEqual([0, 256]);
+            expect(twinBytes()).toEqual(Array.from(mem.subarray(ptr, ptr + 256)));
+            expect(fill(40, 8, () => mem.fill(0xee, ptr + 40, ptr + 48))).toEqual([40, 8]);
+            expect(twinBytes()).toEqual(Array.from(mem.subarray(ptr, ptr + 256)));
+        });
+    }
 
     test("a texture Unlock: the twin decodes the same texels into the same content version", () => {
         const front = adapter("front"), ref = adapter("both"), twin = adapter("render");
