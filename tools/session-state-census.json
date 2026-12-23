@@ -975,9 +975,6 @@
   "src/worker/modules/openal/spatial.ts": [
     "listenerViews"
   ],
-  "src/worker/modules/quartz/com-objects.ts": [
-    "static FilterGraphObject.nextAudioId"
-  ],
   "src/worker/modules/win32-text.ts": [
     "gdiMetricsCache",
     "metricProbeCtx"
