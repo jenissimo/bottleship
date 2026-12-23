@@ -6,6 +6,8 @@ import {ipv4Address,WsaFailure,WSA} from "../../src/worker/modules/wsa-network";
 import {getWsaNativeSocketTable,getWsaSocketTable,getWsaProcessState,makeSocketExports,WsaStartupCount} from "../../src/worker/modules/wsa-stub-shared";
 import {Mem} from "../../src/worker/core/memory/mem-accessor";
 import type {Process} from "../../src/worker/core/process";
+import {waitOn} from "./helpers/progress-wait";
+import {lanTraffic} from "./helpers/lan-progress";
 test("unrelated native handles do not create a provider or pretend to be socket resources",()=>{
     const owner={} as Process;
     for(const handle of [0,1,2,0x50000,0xffffffff,-1,NaN,1.5]){
@@ -80,7 +82,7 @@ test("extension APIs keep their physical streams after closing listener, target 
     let sequence=0;const pending=new Map<number,{resolve(value:any):void;reject(error:unknown):void;timer:ReturnType<typeof setTimeout>}>();
     worker.onmessage=({data})=>{const task=pending.get(data.id);if(!task)return;pending.delete(data.id);clearTimeout(task.timer);if(data.error)task.reject(Error(data.error));else task.resolve(data.result);};
     const request=(message:object,ports:MessagePort[]=[])=>new Promise<any>((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error("Extension worker timeout"));},7000);pending.set(id,{resolve,reject,timer});worker.postMessage({id,...message},ports);});
-    const waitUntil=async(predicate:()=>boolean|Promise<boolean>)=>{const deadline=Date.now()+5000;while(!await predicate()){if(Date.now()>deadline)throw Error("Extension readiness timeout");await new Promise(resolve=>setTimeout(resolve,2));}};
+    const waitUntil=waitOn(lanTraffic);
     const memory=new Uint8Array(8192);Mem.bind(()=>memory);const view=new DataView(memory.buffer),counter=new WsaStartupCount();counter.startup();
     let error=0;const api=makeSocketExports(table,value=>{error=value;},counter),call=(name:string,args:number[])=>api[name]({} as never,memory,args);
     let closed=false;

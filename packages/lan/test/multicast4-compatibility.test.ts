@@ -5,6 +5,8 @@ import {LanNetwork,type LanDatagram} from "../../../src/worker/net/lan-network";
 import {RelayLink} from "../../../src/worker/net/relay-link";
 import {RootNetworkNamespace,ChildProcessNetworkNamespace} from "../../../src/worker/core/network-namespace";
 import {PROTO_UDP,encodeDatagram,decodeDatagram} from "../../../src/worker/net/netplay-wire";
+import { relayClientAgent } from "./relay-client-agent";
+const relayAgent = relayClientAgent();
 class ControlWorker extends EventTarget{
  private ports:MessagePort[]=[];
  postMessage(m:any){const p=m.control;this.ports.push(p,m.network.port);p.onmessage=e=>{const v=e.data;if(["barrier","finish","shutdown"].includes(v.type))p.postMessage({type:v.type==="shutdown"?"shutdownDone":v.type==="finish"?"finished":"barrierDone",id:v.id});};p.start();}
@@ -14,7 +16,7 @@ test("a legacy ready without multicast capability preserves ordinary UDP and loc
  const http=createServer(),io=new Server(http,{transports:["websocket"]}),frames:Uint8Array[]=[];
  io.on("connection",socket=>{socket.on("frame",frame=>frames.push(new Uint8Array(frame)));const node=socket.handshake.auth.node as number[];socket.emit("ready",{version:1,node,ipv4:[10,...node.slice(3)]});});
  await new Promise<void>(ok=>http.listen(0,"127.0.0.1",ok));
- const network=new LanNetwork(Uint8Array.of(2,0,0,29,2,1)),received:LanDatagram[]=[],link=new RelayLink("http://127.0.0.1:"+(http.address() as {port:number}).port,"legacy",network,{transports:["websocket"]});
+ const network=new LanNetwork(Uint8Array.of(2,0,0,29,2,1)),received:LanDatagram[]=[],link=new RelayLink("http://127.0.0.1:"+(http.address() as {port:number}).port,"legacy",network,{transports:["websocket"],agent:relayAgent});
  network.attach(link);network.bind(6295,{deliver:dg=>received.push(dg)},PROTO_UDP);
  try{
   await link.ready;expect(network.udpMulticast4V1).toBeUndefined();

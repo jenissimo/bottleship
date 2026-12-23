@@ -103,7 +103,5 @@ The standalone server and native helper have their own tests under
 `tools/tests/lan-*.test.ts`. `lan-helper-pressure.test.ts` compiles a finite
 loopback peer and checks full TCP payload/record windows, native control results,
 receive-credit progress behind blocked sends, atomic write rejection, final
-stream hashes and reset with zero receive credit. The older
-`lan-helper-pressure.draft.ts` is retained as historical, unintegrated material;
-it is not itself passing evidence. RAW/UDP queue progress and exact Windows
+stream hashes and reset with zero receive credit. RAW/UDP queue progress and exact Windows
 out-of-line urgent marks remain separate gaps.

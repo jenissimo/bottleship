@@ -8,7 +8,9 @@
  * with an occlusion query, render into a texture under a larger depth-stencil, read their own
  * pixels back, and compare against CLOSED-FORM expectations (never a recorded baseline, so a
  * bug cannot be adopted as the reference). Each writes `RESULT: PASS` or a `RESULT: FAIL`
- * line naming the pixel, and exits 0/1 to match.
+ * line naming the pixel, and exits 0/1 to match — usually inside the wait below, which the
+ * exit then ends with `guestExited` rather than an error. The exit code must agree with
+ * the log: a PASS line from a demo that did not exit 0 never finished its own sequence.
  *
  * Sources live in C:\Projects\bottleship-demos\<name>\; bundles are STORE-only .wgb.
  * Prereqs: `bun tools/harness.ts up`, and the bundles present under DEMOS_DIR.
@@ -31,7 +33,13 @@ const RUN_SECONDS = Number(process.env.DEMO_SECS ?? 30);
 const failures: string[] = [];
 
 for (const demo of DEMOS) {
-    await harness().openWgb(`${DEMOS_DIR}/${demo.name}.wgb`).sleep(RUN_SECONDS * 1000).run();
+    const run: any = await harness().openWgb(`${DEMOS_DIR}/${demo.name}.wgb`).sleep(RUN_SECONDS * 1000).run();
+    if (!run.ok) {
+        failures.push(`${demo.name}: run failed at ${run.error?.cmd}: ${run.error?.message}`);
+        console.log(`${demo.name}: RUN FAILED (${run.error?.message})`);
+        continue;
+    }
+    const exitCode: number | null | undefined = run.guestExited?.exitCode;
 
     // The demo's own log, not our screenshot: it judged its pixels against the maths, and a
     // missing log is a FAILURE rather than a skip — "it never ran" must not read as "it passed".
@@ -45,13 +53,14 @@ for (const demo of DEMOS) {
 
     const text = Buffer.from(content, "base64").toString("latin1");
     const verdicts = text.split(/\r?\n/).filter((l) => l.startsWith("RESULT:"));
-    const passed = verdicts.length > 0 && verdicts.every((l) => l.startsWith("RESULT: PASS"));
-    console.log(`${demo.name} (${demo.what}): ${passed ? "PASS" : "FAIL"}`);
+    const passed = verdicts.length > 0 && verdicts.every((l) => l.startsWith("RESULT: PASS")) && exitCode === 0;
+    const exitText = exitCode === undefined ? `still running after ${RUN_SECONDS}s` : `exit ${exitCode}`;
+    console.log(`${demo.name} (${demo.what}): ${passed ? "PASS" : "FAIL"} (${exitText})`);
     if (!passed) {
         for (const line of verdicts.filter((l) => !l.startsWith("RESULT: PASS")).slice(0, 6)) {
             console.log(`    ${line}`);
         }
-        failures.push(`${demo.name}: ${verdicts.find((l) => !l.startsWith("RESULT: PASS")) ?? "no RESULT line"}`);
+        failures.push(`${demo.name}: ${verdicts.find((l) => !l.startsWith("RESULT: PASS")) ?? (verdicts.length ? exitText : "no RESULT line")}`);
     }
 }
 

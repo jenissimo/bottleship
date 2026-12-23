@@ -8,7 +8,6 @@
 import { WebGPUBackend } from "../webgpu-backend";
 import { pixelCenterOffsetPx } from '../pixel-center';
 import { DirectDrawSurfaceState, DirectDrawSurfaceObject, RenderSurface, isBitmapTexture, isRenderSurface } from "../../../modules/ddraw/com-objects";
-import { MEM_SURFACE_BASE, MEM_SURFACE_SIZE } from "../../../core/cpu/emulator-config";
 import { Logger, LogCategory, LogLevel } from "../../../core/logger";
 import { profiler } from "../../../core/profiler";
 import { System } from "../../../core/system";
@@ -31,14 +30,19 @@ import {
     getSurfaceFormatLayout,
 } from "../shared/texture-formats";
 import { fixupBoth } from "../shared/d3d-blend-factor";
+import { registerQueueWriteGuard, unregisterQueueWriteGuard, type QueueWriteGuard } from "../shared/queue-write-guard";
 import {
     markGpuSyncedFromCpu,
     setAuthorityCpu,
     setAuthorityGpu,
     surfaceSyncManager,
+    SurfaceSyncManager,
     needsRenderTargetUploadBeforeDraw,
     logSurfaceState,
 } from "../../../modules/ddraw/surface-sync";
+import { guestMemoryBytes, type GuestBytes } from "../../../core/memory/guest-bytes";
+import type { DDrawGeometryPacket } from "../../../modules/ddraw/d3d/transfer-census";
+import { ddrawPacketObservers } from "../../../modules/ddraw/packet-observer";
 import { pumpReadbackPrefetch, prefetchAfterFlip } from "../../../modules/ddraw/surface-readback-prefetch";
 import type { LockRect } from "../../../modules/ddraw/lock-flags";
 // Side-effect import: registers the surface-side device-loss observer. Loaded here because
@@ -160,6 +164,7 @@ import { RHW_PRETRANSFORMED, RHW_DEPTH_CLAMP } from "./types";
 import { RingBufferManager } from "./ring-buffer-manager";
 import { BindGroupManager, FFP_CLIP_PLANES_BYTES } from "./bind-group-manager";
 import { DepthManager } from "./depth-manager";
+import { getDepthTransfer } from "./depth-transfer";
 import { MipGenerator, mipLevelCountFor } from "./mip-generator";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { ShaderGenerator } from "./shader-generator";
@@ -168,14 +173,17 @@ import { ClearPipeline, clipClearRectsToViewport } from "./clear-pipeline";
 import { MsaaColorManager } from "./msaa-color-manager";
 import { ColorKeyBlitPipeline } from "./colorkey-blit-pipeline";
 import { VertexConverter, GPU_VERTEX_THRESHOLD, GpuVertexConversionResult, computeFvfStride, OUTPUT_VERTEX_BYTES, OUTPUT_VERTEX_U32S } from "./compute/vertex-converter";
+import { RetainedIndexRanges, RetainedVertexConversions,
+    type RetainedGeometryKey } from "./retained-geometry";
+import { directVertexBytes, ffpDirectVertexStats, type DirectVertexLayout, type DirectVertexStreams } from "./direct-vertex-input";
 import type { VertexBlendInput } from "./compute/vertex-converter";
+import { endVertexPrepass, finishDrawCommands, prepassEnabledForDraw, vertexPrepassEncoder } from "./compute/vertex-prepass";
 import { TextureConverter, applyTextureConverterDebugPaintCPU } from "../shared/texture-converter";
 import { FFPLightingState } from "../../../modules/ddraw/d3d/ffp-lighting";
 import { createDefaultMaterial } from "../../../modules/ddraw/d3d/types";
 
 const UNIFORM_SLOT_SIZE = DEFAULT_UNIFORM_BUFFER_CONFIG.slotSize;
 
-import { toPlainGuestMemory } from "../../../core/memory/guest-memory";
 import { sanitizeViewportInto, type SanitizedViewport } from "./types";
 import { dwordToFloat } from './dword-float';
 import { dwordToUnsignedLong } from '../shared/dword';
@@ -213,6 +221,8 @@ const D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR = 0x30000;
 
 /** Lanes per stage in the sampler-identity scratch below. */
 export const STAGE_SAMPLER_KEY_LANES = 4;
+// Successful end-of-frame or mid-frame submits that carry the FFP encoder.
+export const ffpEncoderSubmitStats = { count: 0 };
 
 /**
  * Write one stage's sampler identity for the bind-group fast paths. EVERY field
@@ -310,8 +320,7 @@ const BLANK_SCAN_BUDGET = 256 * 1024;
  * since CreateSurface handed out zeroed pages. The direct measurement behind the
  * "defer an empty texture" decision, which the mediated-write flags can only guess at.
  */
-function surfacePixelsAreBlank(state: DirectDrawSurfaceState): boolean {
-    const mem = System.getInstance().process?.getCurrentMemory();
+function surfacePixelsAreBlank(state: DirectDrawSurfaceState, mem: Uint8Array | null): boolean {
     if (!mem || !state.surfacePtr || state.width <= 0 || state.height <= 0) return true;
     const bytesPerPixel = Math.max(1, Math.floor(state.format.bpp / 8));
     const rowBytes = state.width * bytesPerPixel;
@@ -328,9 +337,20 @@ function surfacePixelsAreBlank(state: DirectDrawSurfaceState): boolean {
 /**
  * Main executor class for DirectDraw WebGPU rendering
  */
-export class DDrawWebGPUExecutor {
+/** Destroys textures parked until a submit; `list` is absent on executors built without it. */
+function destroyTextures(list: GPUTexture[] | undefined): void {
+    if (!list || list.length === 0) return;
+    for (const t of list) t.destroy();
+    list.length = 0;
+}
+
+export class DDrawWebGPUExecutor implements QueueWriteGuard {
     private device!: GPUDevice;
     private queue!: GPUQueue;
+    /** Where surface uploads read and readbacks land. The draw entry points take their
+     *  vertex/index bytes as a `memory` argument from the caller instead. */
+    private bytes: GuestBytes = guestMemoryBytes;
+    private surfaceSync: SurfaceSyncManager = surfaceSyncManager;
     private swapChainFormat!: GPUTextureFormat;
 
     // Modular components
@@ -374,6 +394,24 @@ export class DDrawWebGPUExecutor {
      * mapped to a sample count: NONE/unsupported→1, 4_SAMPLES→4). Device-global — folded into
      * the effective count at the next frame boundary. Does NOT change the count mid-frame.
      */
+    /** Point every surface upload/readback at `bytes` (a render twin's arena); guest memory
+     *  by default. */
+    setBytesSource(bytes: GuestBytes): void {
+        this.bytes = bytes;
+        this.surfaceSync = bytes === guestMemoryBytes ? surfaceSyncManager : new SurfaceSyncManager(bytes);
+    }
+
+    get bytesSource(): GuestBytes {
+        return this.bytes;
+    }
+
+    /** A vertex/index range a draw reads is there: the guest region map when the bytes are guest
+     *  memory (unchanged for DirectDraw), the view's bounds over an arena that has none. */
+    private rangeReadable(memory: Uint8Array, address: number, size: number, owned = false): boolean {
+        if (this.bytes.isGuestMemory && !owned) return isValidAddress(memory, address, size);
+        return address >= 0 && size >= 0 && address + size <= memory.length;
+    }
+
     setGuestRequestedMsaa(count: number): void {
         this.guestRequestedMsaa = normalizePortableWebGpuSampleCount(count);
     }
@@ -525,7 +563,12 @@ export class DDrawWebGPUExecutor {
     /** No device: every entry point below bails instead of dispatching onto dead handles. */
     private deviceLost = false;
 
+    private readonly megaBatchVertexRangeOff = (globalThis as { __ddrawMegaBatchVertexRangeOff?: unknown }).__ddrawMegaBatchVertexRangeOff === true;
+
     constructor(private backend: WebGPUBackend) {
+        if (backend.kind === "webgl2") {
+            this.debugFlags.disableMegaBatch = true;
+        }
         this.buildDeviceResources(backend.getDevice()!, backend.getQueue()!);
         // Debug handle: pure-D3D8 games have no ddraw module context to hang the
         // executor off, so dbg rstats/fstats fall back to this.
@@ -541,6 +584,7 @@ export class DDrawWebGPUExecutor {
             onDeviceLost: () => this.onDeviceLost(),
             onDeviceRecreated: (device) => this.onDeviceRecreated(device),
         });
+        registerQueueWriteGuard(this);
     }
 
     /** Everything this executor owns that is derived from the device, in one place. */
@@ -594,6 +638,9 @@ export class DDrawWebGPUExecutor {
      */
     private onDeviceLost(): void {
         this.deviceLost = true;
+        this.retainedVertexConversions?.reset(false);
+        this.retainedDirectStreams?.reset(false);
+        this.retainedIndexRanges?.reset();
         this.currentEncoder = null;
         this.currentRenderPass = null;
         this.currentBatch = null;
@@ -605,6 +652,11 @@ export class DDrawWebGPUExecutor {
         this.mipGenerator = null;
         this.sampleViewCache = new WeakMap();
         this.lastAppliedMsaa = -1;
+        this.blitPass = null;
+        this.blitPassView = null;
+        this.blitScratch = null;
+        this.blitScratchView = null;
+        this.blitScratchGarbage.length = 0;
     }
 
     private onDeviceRecreated(device: GPUDevice): void {
@@ -680,6 +732,7 @@ export class DDrawWebGPUExecutor {
         const pixel = this.debugFlags.forceMissingTextureMagenta
             ? new Uint8Array([255, 0, 255, 255])
             : new Uint8Array([255, 255, 255, 255]);
+        this.beforeQueueWrite(this.dummyTexture);
         this.queue.writeTexture(
             { texture: this.dummyTexture },
             pixel,
@@ -709,6 +762,62 @@ export class DDrawWebGPUExecutor {
     removeDepthForSurface(surfacePtr: number): void {
         this.depthManager.removeDepthForSurface(surfacePtr);
         this.msaaColorManager.removeForSurface(surfacePtr);
+    }
+
+    hasDepthAttachment(target: DirectDrawSurfaceState): boolean {
+        return this.depthManager.hasDepthForTarget(target);
+    }
+
+    /** A uniform attachment transfers as a clear value at any sample count; contents need one sample. */
+    private packetDepthReadable(target: DirectDrawSurfaceState, source: GPUTexture | number | undefined): boolean {
+        return typeof source === "number" || (source !== undefined &&
+            target.width * target.height * 4 + 4 <= this.device.limits.maxStorageBufferBindingSize);
+    }
+
+    canCapturePacketDepth(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.packetDepthReadable(target, this.depthManager.depthForTransfer(target));
+    }
+
+    canCapturePacketStencil(target: DirectDrawSurfaceState): boolean {
+        return !this.deviceLost && this.depthManager.stencilForTransfer(target) !== undefined;
+    }
+
+    capturePacketDepth(target: DirectDrawSurfaceState): number | Promise<Float32Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost) return;
+        this.flush();
+        const source = this.depthManager.depthForTransfer(target);
+        if (!this.packetDepthReadable(target, source)) return;
+        return typeof source === "object" ? getDepthTransfer(this.device).read(source) : source;
+    }
+
+    restorePacketDepth(target: DirectDrawSurfaceState, values: Float32Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw depth transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        this.depthManager.ensureDepthForTarget(target);
+        const attachment = this.depthManager.createDepthStencilAttachmentForTarget(target, "clear");
+        if (!attachment) throw new Error("DirectDraw depth transfer has no attachment");
+        getDepthTransfer(this.device).restore(attachment, this.depthManager.getDepthFormat(), target.width, values);
+    }
+
+    capturePacketStencil(target: DirectDrawSurfaceState): number | Promise<Uint8Array<ArrayBuffer>> | undefined {
+        if (this.deviceLost) return;
+        this.flush();
+        const source = this.depthManager.stencilForTransfer(target);
+        return typeof source === "object" ? getDepthTransfer(this.device).readStencil(source) : source;
+    }
+
+    restorePacketStencil(target: DirectDrawSurfaceState, values: Uint8Array): void {
+        if (this.deviceLost || this.effectiveMsaa() !== 1 || values.length !== target.width * target.height) {
+            throw new Error("DirectDraw stencil transfer does not match the render target");
+        }
+        this.flush();
+        this.syncMsaaSampleCount();
+        const texture = this.depthManager.acquireStencilForRestore(target);
+        if (!texture) throw new Error("DirectDraw stencil transfer has no attachment");
+        getDepthTransfer(this.device).restoreStencil(texture, values);
     }
 
     /** Depth format shared by FFP and programmable D3D8 draws (depth24plus-stencil8). */
@@ -798,8 +907,12 @@ export class DDrawWebGPUExecutor {
 
     destroy(): void {
         this.flush();
+        unregisterQueueWriteGuard(this);
         this.currentRenderTarget = null;
 
+        this.retainedVertexConversions.reset(true);
+        this.retainedDirectStreams.reset(true);
+        this.retainedIndexRanges.reset();
         this.vertexConverter.destroy();
         this.textureConverter.destroy();
         this.ringBufferManager.destroy();
@@ -813,6 +926,12 @@ export class DDrawWebGPUExecutor {
             this.dummyTexture = null;
             this.dummyTextureView = null;
         }
+        this.blitScratch?.destroy();
+        this.blitScratch = null;
+        this.blitScratchView = null;
+        destroyTextures(this.blitScratchGarbage);
+        this.blitPass = null;
+        this.blitPassView = null;
     }
 
     // ===== Debug API =====
@@ -826,12 +945,19 @@ export class DDrawWebGPUExecutor {
         skipNoRT: 0,           // target.gpuTextureView missing after prepareDraw
         skipBadRange: 0,       // vertex/index range invalid in guest memory
         skipRingOverflow: 0,   // vertex ring alloc overflow — DRAW DROPPED
+        skipScrub: 0,
+        skipIndexRebase: 0,
+        skipIndexOverflow: 0,
         skipNoData: 0,         // no converted vertex data
         gpuConvFallback: 0,    // GPU vertex conversion failed → CPU retry
         midFrameFlush: 0,      // ensureSpaceForDraw ring switch (flush mid-frame)
         passes: 0,             // render passes created
         batches: 0,            // megabatches flushed
+        encodedDrawCalls: 0,   // physical FFP pass.draw/drawIndexed calls, including immediate paths
+        mergedExtraDraws: 0,   // additional logical draws in successfully encoded legacy ranges
         batchedDraws: 0,       // draws inside flushed megabatches
+        megaDrawsEncoded: 0,   // non-indexed megabatch draws encoded into a pass
+        vertexRangeBinds: 0,   // non-indexed megabatches that bound one vertex range for all draws
         clears: 0,             // executor.clear() calls
         flushes: 0,            // full flush() calls
         nanVerts: 0,           // CPU-converted vertices with non-finite x/y/z/w (guest data bad?)
@@ -841,6 +967,11 @@ export class DDrawWebGPUExecutor {
         texHashDirty: 0,       // scans whose hash CHANGED → forced a re-upload
         texSyncs: 0,           // syncSurfaceFromMemory calls from the stage-texture path
         earlyTexSubmits: 0,    // mid-frame submits forced by a sampled texture being overwritten
+        queueWriteSubmits: 0,  // submits forced by a queue-level write to a texture recorded work uses
+        blitRingSubmits: 0,    // submits forced by a full colour-key uniform ring
+        blitSelfCopies: 0,     // src == dst blits that read a scratch copy of the source rect
+        blits: 0,              // colour-key/shader-copy blits encoded
+        blitPasses: 0,         // render passes those blits opened
     };
 
     /** Count non-finite positions in CPU-converted vertex data (diagnoses guest-side
@@ -917,6 +1048,7 @@ export class DDrawWebGPUExecutor {
             skipRingOverflow: s.skipRingOverflow - (p?.skipRingOverflow ?? 0),
             skipNoData: s.skipNoData - (p?.skipNoData ?? 0),
             midFrameFlush: s.midFrameFlush - (p?.midFrameFlush ?? 0),
+            blitRingSubmits: s.blitRingSubmits - (p?.blitRingSubmits ?? 0),
             batchedDraws: s.batchedDraws - (p?.batchedDraws ?? 0),
             clears: s.clears - (p?.clears ?? 0),
             passes: s.passes - (p?.passes ?? 0),
@@ -1287,6 +1419,7 @@ export class DDrawWebGPUExecutor {
             if (rects.length === 0) return;
         }
         const hasRects = rects && rects.length > 0;
+        ddrawPacketObservers.get(this)?.clear(target, flags, color, depth, viewport, rects, stencil);
         if (this.opLogArmed > 0) this.opLog(`CLEAR flags=${flags} rects=${rects?.length ?? 0} passOpen=${!!this.currentRenderPass} pendingBatch=${this.currentBatch ? (this.currentBatch.draws?.length ?? 0) : 0}`);
         // D3D semantics: Clear is constrained to the current viewport (∩ rects). A
         // partial viewport (e.g. cutscene letterbox bars cleared to black) must NOT
@@ -1369,6 +1502,7 @@ export class DDrawWebGPUExecutor {
             msaaColorView = this.msaaColorManager.getColorViewForTarget(target) ?? undefined;
         }
 
+        this.noteRecordedTexture(target.gpuTexture);
         this.clearPipeline.clear(
             this.currentEncoder,
             target.gpuTextureView!,
@@ -1441,9 +1575,8 @@ export class DDrawWebGPUExecutor {
                     state.gpuTextureFormat = format;
                     if (isRenderSurface(state)) {
                         state.lastUploadVersion = -1;
-                    }
-                    // Only mark stale when CPU already has pixel data (Load/Unlock/Blt).
-                    if (isRenderSurface(state)) {
+                        state.dirtyRegion = undefined;
+                        // Only mark stale when CPU already has pixel data (Load/Unlock/Blt).
                         if (state.surfaceEverWritten || state.everLocked || state.version > 0) {
                             state.gpuDirty = true;
                         }
@@ -1482,7 +1615,7 @@ export class DDrawWebGPUExecutor {
             // it with no further Lock, which leaves every flag false on a surface that is full of
             // art — deferring it for ever, so the scene samples black. Ask the memory instead:
             // CreateSurface hands out zeroed pages, so "still all zeros" is the real predicate.
-            if (surfacePixelsAreBlank(state)) {
+            if (surfacePixelsAreBlank(state, this.bytes.view())) {
                 state.gpuDirty = false;
                 Logger.verbose(LogCategory.DDRAW,
                     `syncSurfaceFromMemory: DEFER empty texture 0x${state.surfacePtr.toString(16)} ` +
@@ -1504,8 +1637,7 @@ export class DDrawWebGPUExecutor {
         if (((this as any)._syncDiagN ?? 0) < 10 && state.surfacePtr > 0 && state.width > 0) {
             (this as any)._syncDiagN = ((this as any)._syncDiagN ?? 0) + 1;
             (this as any)._syncDiagDone = ((this as any)._syncDiagN ?? 0) >= 10;
-            const system = System.getInstance();
-            const diagMem = system?.process?.getCurrentMemory();
+            const diagMem = this.bytes.view();
             const bytesPerPixel = Math.max(1, Math.floor(state.format.bpp / 8));
             const computedPitch = state.width * bytesPerPixel;
             const pitch = (state.pitch && state.pitch >= computedPitch) ? state.pitch : computedPitch;
@@ -1588,7 +1720,7 @@ export class DDrawWebGPUExecutor {
              dirty.right < state.width || dirty.bottom < state.height));
 
         // Skip GPU path if we have fresh RGBA data in rgbaScratch (use CPU path instead)
-        if (useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
+        if (this.backend?.kind !== "webgl2" && useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
             if (this.currentRenderPass) {
                 this.currentRenderPass.end();
                 this.currentRenderPass = null;
@@ -1616,9 +1748,8 @@ export class DDrawWebGPUExecutor {
 
             if (pixelCount >= 64 * 64) {
                 const system = System.getInstance();
-                const process = system?.process;
-                if (process) {
-                    const mem = process.getCurrentMemory();
+                const mem = this.bytes.view();
+                if (mem) {
                     // Get palette entries if needed
                     let paletteEntries: Uint32Array | undefined;
                     if (pf === PixelFormat.PALETTE8 && state.paletteHandle) {
@@ -1653,6 +1784,7 @@ export class DDrawWebGPUExecutor {
                         targetFormat, // Pass format (handles bgra8unorm swizzle in Compute Shader)
                         paletteEntries
                     );
+                    this.noteRecordedTexture(state.gpuTexture);
                     markGpuSyncedFromCpu(state);
                     if (isRenderSurface(state)) {
                         state.dirtyRegion = undefined;
@@ -1758,7 +1890,7 @@ export class DDrawWebGPUExecutor {
 
             let rgba: Uint8Array;
 
-            if (useTextureConverter) {
+            if (this.backend?.kind !== "webgl2" && useTextureConverter) {
                 const requiredBytes = s.width * s.height * 4;
                 const outBuffer =
                     s.rgbaScratch && s.rgbaScratch.length >= requiredBytes
@@ -1816,7 +1948,7 @@ export class DDrawWebGPUExecutor {
             return rgba;
         };
 
-        const didSync = surfaceSyncManager.syncToGPU(state, this.queue, {
+        const didSync = this.surfaceSync.syncToGPU(state, this.queue, {
             convertToRGBA,
             force: true,
             uploadToGPU: (queue: GPUQueue, texture: GPUTexture, rgbaData: Uint8Array, width: number, height: number, scratch?: Uint8Array) => {
@@ -1869,7 +2001,7 @@ export class DDrawWebGPUExecutor {
      */
     pumpLockReadbackPrefetch(): void {
         pumpReadbackPrefetch((state) =>
-            surfaceSyncManager.syncToCPU(state, this.device, this.queue, this.textureConverter, {
+            this.surfaceSync.syncToCPU(state, this.device, this.queue, this.textureConverter, {
                 fromPrefetch: true,
             })
         );
@@ -1886,10 +2018,10 @@ export class DDrawWebGPUExecutor {
             this.flush();
             this.ensureSurfaceGPUResources(state);
             const attemptedVersion = isRenderSurface(state) ? state.version : -1;
-            const synced = await surfaceSyncManager.syncToCPU(
+            const synced = await this.surfaceSync.syncToCPU(
                 state, this.device, this.queue, this.textureConverter, { box }
             );
-            if (synced || !surfaceSyncManager.needsCPUSync(state).needed) return;
+            if (synced || !this.surfaceSync.needsCPUSync(state).needed) return;
             // False can also mean an invalid pointer, active write lease, or a GPU
             // conversion failure. Only retry the race this loop is designed for.
             if (!isRenderSurface(state) || state.version === attemptedVersion) return;
@@ -1900,12 +2032,21 @@ export class DDrawWebGPUExecutor {
         }
     }
 
+    /** The texture a readback of `state` copies from, with every recorded write to it
+     *  submitted ahead of the copy. Null without a device. */
+    prepareSurfaceReadback(state: DirectDrawSurfaceState): GPUTexture | null {
+        if (this.deviceLost) return null;
+        this.flush();
+        this.ensureSurfaceGPUResources(state);
+        return state.gpuTexture ?? null;
+    }
+
     syncSurfaceToMemoryFromScratch(state: DirectDrawSurfaceState, mem?: Uint8Array): boolean {
-        const targetMem = mem ?? System.getInstance()?.process?.getCurrentMemory();
+        const targetMem = mem ?? this.bytes.view();
         if (!targetMem) {
             return false;
         }
-        return surfaceSyncManager.syncToCPUFromScratch(state, targetMem);
+        return this.surfaceSync.syncToCPUFromScratch(state, targetMem);
     }
 
     uploadImageData(state: DirectDrawSurfaceState, imageData: ImageData): void {
@@ -2087,6 +2228,7 @@ export class DDrawWebGPUExecutor {
                 }
             );
             this.queue.submit([encoder.finish()]);
+            ddrawPacketObservers.get(this)?.copy(src, dst);
         } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `copySurfaceGpuToGpu: Failed: ${e}`);
         }
@@ -2122,6 +2264,14 @@ export class DDrawWebGPUExecutor {
             return;
         }
 
+        // Draws prepared before this blit are encoded before it, and before its syncs.
+        if (this.currentBatch) this.flushBatch();
+        // So is a deferred clear of either surface: dropped, the destination would keep the
+        // previous frame outside the blit rect (and a later pass would clear over the blit);
+        // left pending, the blit would read a source the clear has not reached yet.
+        this.encodePendingClear(srcState);
+        this.encodePendingClear(dstState);
+
         // Sync source from CPU to GPU if needed
         // This ensures the source texture has the latest data before the blit
         if (surfaceSyncManager.needsGPUSync(srcState).needed) {
@@ -2137,36 +2287,19 @@ export class DDrawWebGPUExecutor {
             this.syncSurfaceFromMemory(dstState);
         }
 
-        // Consume any pending deferred clear for the destination surface.
-        // Without this, a prior D3D Clear stores needsColorClear=true, the Blt writes
-        // pixels to the GPU texture, then the next DrawPrimitive's ensureRenderPass()
-        // creates a render pass with loadOp:"clear" — overwriting the Blt result.
-        if (dstState.needsColorClear) {
-            dstState.needsColorClear = false;
-            dstState.clearColor = undefined;
-            this.surfacesNeedingClear.delete(dstState);
-        }
-
-        // End any active render pass
-        if (this.currentRenderPass) {
-            this.currentRenderPass.end();
-            this.currentRenderPass = null;
-            this.currentRenderTarget = null;
-        }
-
-        // Ensure encoder exists
-        if (!this.currentEncoder) {
-            this.currentEncoder = this.device.createCommandEncoder();
-        }
-
         // Decode colorkey to normalized RGBA based on source surface pixel format
         const srcFormat = detectPixelFormat(srcState.format);
         const colorKeyLow = decodeColorKeyToRGBA(colorKey.low, srcFormat);
         const colorKeyHigh = decodeColorKeyToRGBA(colorKey.high, srcFormat);
 
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect, colorKey);
+        this.ensureBlitSlot();
+        this.noteRecordedTexture(srcState.gpuTexture);
+        this.noteRecordedTexture(dstState.gpuTexture);
+        const srcView = this.blitSourceView(srcState, dstState, srcRect);
         // Perform the blit
-        this.colorKeyBlitPipeline.blit(this.currentEncoder, {
-            srcView: srcState.gpuTextureView,
+        this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
+            srcView,
             srcWidth: srcState.width,
             srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
@@ -2198,17 +2331,17 @@ export class DDrawWebGPUExecutor {
         srcRect: { left: number; top: number; right: number; bottom: number },
         dstRect: { left: number; top: number; right: number; bottom: number }
     ): void {
-        // DIAGNOSTIC: Detect potentially invalid surface pointers
-        // Valid surfaces have surfacePtr in the SURFACE region
-        const SURFACE_REGION_START = MEM_SURFACE_BASE;
-        const SURFACE_REGION_END = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
-        const srcInRange = srcState.surfacePtr >= SURFACE_REGION_START && srcState.surfacePtr < SURFACE_REGION_END;
-        const dstInRange = dstState.surfacePtr >= SURFACE_REGION_START && dstState.surfacePtr < SURFACE_REGION_END;
-
-        if (!srcInRange || !dstInRange) {
+        const memory = this.bytes?.view();
+        const hasBacking = (surface: DirectDrawSurfaceState): boolean =>
+            surface.surfaceType === "render_surface" ||
+            (!!memory && surface.surfacePtr > 0 &&
+                this.rangeReadable(memory, surface.surfacePtr, surface.pitch * surface.height));
+        const srcReadable = hasBacking(srcState);
+        const dstReadable = hasBacking(dstState);
+        if (!srcReadable || !dstReadable) {
             Logger.warn(LogCategory.DDRAW,
-                `blitWithShaderCopy: Suspicious surface pointer(s) - src=0x${srcState.surfacePtr.toString(16)} (valid=${srcInRange}) ` +
-                `dst=0x${dstState.surfacePtr.toString(16)} (valid=${dstInRange})`);
+                `blitWithShaderCopy: Suspicious surface pointer(s) - src=0x${srcState.surfacePtr.toString(16)} (valid=${srcReadable}) ` +
+                `dst=0x${dstState.surfacePtr.toString(16)} (valid=${dstReadable})`);
         }
 
         // Check if source texture was just created (no data uploaded yet)
@@ -2234,6 +2367,13 @@ export class DDrawWebGPUExecutor {
                 `width=${srcState.width} height=${srcState.height} caps=0x${srcState.caps.toString(16)}`);
         }
 
+        // Draws prepared before this blit are encoded before it, and before its syncs.
+        if (this.currentBatch) this.flushBatch();
+        // So is a deferred clear of either surface: dropped, the destination would keep the
+        // previous frame outside the blit rect (and a later pass would clear over the blit);
+        // left pending, the blit would read a source the clear has not reached yet.
+        this.encodePendingClear(srcState);
+        this.encodePendingClear(dstState);
         if (surfaceSyncManager.needsGPUSync(srcState).needed) {
             this.syncSurfaceFromMemory(srcState);
         }
@@ -2243,29 +2383,15 @@ export class DDrawWebGPUExecutor {
             this.syncSurfaceFromMemory(dstState);
         }
 
-        // Consume any pending deferred clear for the destination surface.
-        // Without this, a prior D3D Clear stores needsColorClear=true, the Blt writes
-        // pixels to the GPU texture, then the next DrawPrimitive's ensureRenderPass()
-        // creates a render pass with loadOp:"clear" — overwriting the Blt result.
-        if (dstState.needsColorClear) {
-            dstState.needsColorClear = false;
-            dstState.clearColor = undefined;
-            this.surfacesNeedingClear.delete(dstState);
-        }
-
-        if (this.currentRenderPass) {
-            this.currentRenderPass.end();
-            this.currentRenderPass = null;
-            this.currentRenderTarget = null;
-        }
-        if (!this.currentEncoder) {
-            this.currentEncoder = this.device.createCommandEncoder();
-        }
-
+        ddrawPacketObservers.get(this)?.blit(srcState, dstState, srcRect, dstRect);
+        this.ensureBlitSlot();
+        this.noteRecordedTexture(srcState.gpuTexture);
+        this.noteRecordedTexture(dstState.gpuTexture);
         // Dummy colorkey values; discard disabled by enableColorKey=false
         const zero = { r: 0, g: 0, b: 0, a: 0 };
-        this.colorKeyBlitPipeline.blit(this.currentEncoder, {
-            srcView: srcState.gpuTextureView,
+        const srcView = this.blitSourceView(srcState, dstState, srcRect);
+        this.colorKeyBlitPipeline.encode(this.openBlitPass(dstState), {
+            srcView,
             srcWidth: srcState.width,
             srcHeight: srcState.height,
             dstView: dstState.gpuTextureView,
@@ -2355,10 +2481,22 @@ export class DDrawWebGPUExecutor {
         return false;
     }
 
-    /**
-     * Ensure GPU vertex conversion has room in the global conversion buffer.
-     * If not, submit pending work first so converter can safely reuse offset 0.
-     */
+    private encoderForVertexConversion(fromD3D8: boolean): GPUCommandEncoder {
+        this.currentEncoder ??= this.device.createCommandEncoder();
+        if (prepassEnabledForDraw(fromD3D8)) {
+            return vertexPrepassEncoder(this.device, this.currentEncoder);
+        }
+        if (this.currentBatch) this.flushBatch();
+        if (this.currentRenderPass) {
+            this.currentRenderPass.end();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+            this.resetBindFastPath();
+        }
+        return this.currentEncoder;
+    }
+
+    /** Submit before the global output buffer rewinds over unsubmitted draws. */
     private ensureGpuVertexConversionBudget(requiredBytes: number): void {
         if (!this.vertexConverter.needsSubmitForBytes(requiredBytes)) return;
 
@@ -2421,7 +2559,7 @@ export class DDrawWebGPUExecutor {
         vertexType: number,
         verticesAddr: number,
         count: number,
-        memory: Uint8Array,
+        source: Uint8Array | DDrawGeometryPacket,
         viewport: Viewport,
         texture: DirectDrawSurfaceState | null = null,
         renderStates: Int32Array,
@@ -2438,16 +2576,22 @@ export class DDrawWebGPUExecutor {
         /** Fixed-function vertex blend (GPU skinning). When present, this draw is forced onto
          *  the CPU converter path so positions/normals are blended against the world-matrix
          *  palette (mvpMatrix/worldViewMatrix must already exclude world — see VertexBlendInput). */
-        vertexBlend?: VertexBlendInput | null
+        vertexBlend?: VertexBlendInput | null,
+        fromD3D8 = false
     ): void {
         this.lastDrawDiagnostics.valid = false;
         if (this.DEBUG_SKIP_RENDERING) return;
+        const owned = !(source instanceof Uint8Array);
+        const memory = owned ? source.bytes : source;
         if (this.drawObserver && this.drawObserver({
             indexed: false, primitiveType, vertexType, vertexCount: count, verticesAddr,
             target, texture, stageTextures: stageTextures ?? null, renderStates, textureStates, memory,
         })) return;
         this.renderStats.drawReq++;
-        if (this.scrubbedOut()) return;
+        if (this.scrubbedOut()) {
+            this.renderStats.skipScrub++;
+            return;
+        }
 
         // Point sprites: D3DPT_POINTLIST with a real size (per-vertex PSIZE, or POINTSIZE>1px)
         // or POINTSPRITEENABLE expands each point into a screen-aligned, camera-facing quad so
@@ -2458,7 +2602,7 @@ export class DDrawWebGPUExecutor {
             this.drawPointSprites(
                 target, vertexType, verticesAddr, count, memory, viewport, texture,
                 renderStates, textureStates, stageTextures ?? null, texMatrices ?? null,
-                lighting, sourceStride, mvpMatrix, worldViewMatrix ?? null
+                lighting, sourceStride, mvpMatrix, worldViewMatrix ?? null, owned
             );
             return;
         }
@@ -2486,7 +2630,7 @@ export class DDrawWebGPUExecutor {
         // So must a PRE-TRANSFORMED draw, for its own reason — see rhwPinnedDraws.
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
-        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
+        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || this.backend?.kind === "webgl2" || blendActive || preTransformed)
             ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
 
 
@@ -2543,7 +2687,9 @@ export class DDrawWebGPUExecutor {
             stageTextures ?? null,
             isBatchableHint,
             texMatrices,
-            lighting
+            lighting,
+            undefined,
+            fromD3D8,
         );
         maybeClampContainedUv(this, prepareResult, memory, verticesAddr, count, stride, vertexType);
         drawCostProfiler.add(DC.prepare, _tPrep);
@@ -2554,7 +2700,7 @@ export class DDrawWebGPUExecutor {
         }
 
         const vertexRange = count * stride;
-        if (!isValidAddress(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -2632,26 +2778,11 @@ export class DDrawWebGPUExecutor {
             // to prevent; count it whatever put it here, kill switch included.
             if (rhwPosition) this.rhwGpuConversions++;
             this.ensureGpuVertexConversionBudget(count * OUTPUT_VERTEX_BYTES);
-            // The compute converter cannot run inside a render pass, so the pass has to end
-            // here — and a batch must not outlive the pass it was opened for. Its draws are
-            // still unencoded; leaving them pending puts them in a pass opened LATER, after
-            // work the guest issued after them. Flush first, then close: same draw-order rule
-            // the texture-sync path already follows. The bind fast-path describes bindings
-            // that lived in the closed pass, so it goes too.
-            if (this.currentBatch) this.flushBatch();
-            if (this.currentRenderPass) {
-                this.currentRenderPass.end();
-                this.currentRenderPass = null;
-                this.currentRenderTarget = null;
-                this.resetBindFastPath();
-            }
-            if (!this.currentEncoder) {
-                this.currentEncoder = this.device.createCommandEncoder();
-            }
+            const conversionEncoder = this.encoderForVertexConversion(fromD3D8);
 
             useNativeTopology = primitiveType === D3DPT_TRIANGLESTRIP && count >= 3;
             gpuConversionResult = this.vertexConverter.convertToGpuBuffer(
-                this.currentEncoder!,
+                conversionEncoder,
                 memory,
                 verticesAddr,
                 count,
@@ -2749,16 +2880,12 @@ export class DDrawWebGPUExecutor {
                                      primitiveType === D3DPT_TRIANGLEFAN;
 
         // Get MegaBatch pipeline for comparison (cached, very fast lookup)
-        const megaBatchPipeline = megaBatchEnabled && isBatchablePrimitive
-            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
-                vertexType,
-                primitiveType,
-                this.ffpStages,
-                false,
-                renderStates,
-                texture
-            )
-            : null;
+        const megaBatchPipeline = isBatchableHint ? prepareResult.pipeline
+            : megaBatchEnabled && isBatchablePrimitive
+                ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                    vertexType, primitiveType, this.ffpStages, false, renderStates, texture, fromD3D8,
+                )
+                : null;
 
         // Normalize viewport once — used in canBatch check and in currentBatch creation below.
         const vpX = viewport.x || 0;
@@ -2882,6 +3009,7 @@ export class DDrawWebGPUExecutor {
                 // Pass size to setVertexBuffer to prevent reading beyond vertex data in ring buffer
                 this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
                 this.currentRenderPass!.draw(useNativeTopology ? count : drawCount);
+                this.renderStats.encodedDrawCalls++;
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM v=${useNativeTopology ? count : drawCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
                 setAuthorityGpu(target, true);
 
@@ -2902,6 +3030,15 @@ export class DDrawWebGPUExecutor {
         // version for immediate draws and bumps early for batched draws.
     }
 
+    get maxDirectVertexStride(): number {
+        return this.device.limits.maxVertexBufferArrayStride;
+    }
+
+    canUseDirectVertexInput(primitiveType: number, indexIsUint32: boolean): boolean {
+        return !this.drawObserver && !this.debugFlags.forceCpuVertexPath &&
+            (primitiveType === D3DPT_TRIANGLELIST || (primitiveType === D3DPT_TRIANGLESTRIP && !indexIsUint32));
+    }
+
     drawIndexedPrimitive(
         target: DirectDrawSurfaceState,
         primitiveType: number,
@@ -2910,7 +3047,7 @@ export class DDrawWebGPUExecutor {
         vCount: number,
         indicesAddr: number,
         iCount: number,
-        memory: Uint8Array,
+        source: Uint8Array | DDrawGeometryPacket,
         viewport: Viewport,
         texture: DirectDrawSurfaceState | null = null,
         renderStates: Int32Array,
@@ -2926,17 +3063,26 @@ export class DDrawWebGPUExecutor {
         /** Fixed-function vertex blend (GPU skinning). When present, this draw is forced onto
          *  the CPU converter path so positions/normals are blended against the world-matrix
          *  palette (mvpMatrix/worldViewMatrix must already exclude world — see VertexBlendInput). */
-        vertexBlend?: VertexBlendInput | null
+        vertexBlend?: VertexBlendInput | null,
+        retainedVertexKey?: string,
+        retainedIndexKey?: RetainedGeometryKey,
+        directStreams?: DirectVertexStreams,
+        fromD3D8 = false
     ): void {
         this.lastDrawDiagnostics.valid = false;
         if (this.DEBUG_SKIP_RENDERING) return;
+        const owned = !(source instanceof Uint8Array);
+        const memory = owned ? source.bytes : source;
         if (this.drawObserver && this.drawObserver({
             indexed: true, primitiveType, vertexType, vertexCount: vCount, verticesAddr,
             target, texture, stageTextures: stageTextures ?? null, renderStates, textureStates, memory,
         })) return;
         this.renderStats.drawReq++;
         this.renderStats.drawIndexedReq++;
-        if (this.scrubbedOut()) return;
+        if (this.scrubbedOut()) {
+            this.renderStats.skipScrub++;
+            return;
+        }
         // Per-stage texture transforms and camera-space texgen live only in the legacy
         // uniform slot (the MegaBatch storage slot has no matrix / World×View fields) —
         // either one vetoes the MegaBatch path. FFP lighting vetoes it too: the MegaBatch
@@ -2950,7 +3096,7 @@ export class DDrawWebGPUExecutor {
         // flushes prior draws on a value change) only when a plane is actually enabled.
         const clipPlaneEnable = renderStates[D3DRENDERSTATE_CLIPPLANEENABLE] | 0;
         if (clipPlaneEnable !== 0) this.ensureClipPlanesUploaded();
-        const megaBatchEnabled = !this.debugFlags.disableMegaBatch && !texXformActive &&
+        const megaBatchEnabled = !directStreams && !this.debugFlags.disableMegaBatch && !texXformActive &&
             !this.hasCameraSpaceTexgen(textureStates) &&
             !(renderStates[D3DRENDERSTATE_LIGHTING] | 0) &&
             clipPlaneEnable === 0;
@@ -2961,7 +3107,7 @@ export class DDrawWebGPUExecutor {
         // So must a PRE-TRANSFORMED draw, for its own reason — see rhwPinnedDraws.
         const rhwPosition = (vertexType & D3DFVF_POSITION_MASK) === D3DFVF_XYZRHW;
         const preTransformed = !this.debugFlags.disableRhwCpuPin && rhwPosition;
-        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || blendActive || preTransformed)
+        const gpuVertexThreshold = (this.debugFlags.forceCpuVertexPath || this.backend?.kind === "webgl2" || blendActive || preTransformed)
             ? Number.MAX_SAFE_INTEGER : GPU_VERTEX_THRESHOLD;
 
 
@@ -2982,10 +3128,10 @@ export class DDrawWebGPUExecutor {
         // in-bounds, so the size heuristic below can't detect it on its own.
         let isUint32Indices = indexIsUint32;
         let indexDataSize = iCount * (isUint32Indices ? 4 : 2);
-        if (!isValidAddress(memory, indicesAddr, indexDataSize)) {
+        if (!this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
             // Only probe the wider width when the caller didn't pin the format.
             const fallbackIndexSize = iCount * 4;
-            if (!indexIsUint32 && isValidAddress(memory, indicesAddr, fallbackIndexSize)) {
+            if (!indexIsUint32 && this.rangeReadable(memory, indicesAddr, fallbackIndexSize, owned)) {
                 isUint32Indices = true;
                 indexDataSize = fallbackIndexSize;
                 Logger.warn(
@@ -3007,9 +3153,10 @@ export class DDrawWebGPUExecutor {
         // vCount vertices (e.g. 65536) when indices may only reference ~500, causing
         // 100x+ overallocation and ring buffer overflow.
         
-        let minRawIdx = Number.MAX_SAFE_INTEGER;
-        let maxRawIdx = 0;
-        if (iCount > 0 && isValidAddress(memory, indicesAddr, indexDataSize)) {
+        const indexedBounds = retainedIndexKey === undefined ? undefined : this.retainedIndexRanges.findBounds(retainedIndexKey);
+        let minRawIdx = indexedBounds?.min ?? Number.MAX_SAFE_INTEGER;
+        let maxRawIdx = indexedBounds?.max ?? 0;
+        if (!indexedBounds && iCount > 0 && this.rangeReadable(memory, indicesAddr, indexDataSize, owned)) {
             // memory is a Uint8Array view into WASM linear memory with
             // byteOffset ~9.5MB. Must add memory.byteOffset when constructing
             // TypedArray views from memory.buffer.
@@ -3030,6 +3177,7 @@ export class DDrawWebGPUExecutor {
                     if (rawIdx > maxRawIdx) maxRawIdx = rawIdx;
                 }
             }
+            if (retainedIndexKey !== undefined) this.retainedIndexRanges.rememberBounds(retainedIndexKey, minRawIdx, maxRawIdx);
         }
         if (iCount > 0 && maxRawIdx >= vCount) {
             this.renderStats.skipBadRange++;
@@ -3070,7 +3218,8 @@ export class DDrawWebGPUExecutor {
         // land in globalVertexBuffer (VertexConverter), NOT the ring buffer.
         // Passing vertex bytes for GPU-path draws causes false overflow detection:
         // the ring buffer would flush and stall even though no ring-buffer space is needed.
-        const ringVertexBytes = effectiveVCount >= gpuVertexThreshold ? 0 : effectiveVertexBytes;
+        const directBytes = directStreams ? directVertexBytes(directStreams.layout, effectiveVCount) : 0;
+        const ringVertexBytes = directStreams ? directBytes : effectiveVCount >= gpuVertexThreshold ? 0 : effectiveVertexBytes;
         const storageBytes = megaBatchEnabled ? DEFAULT_STORAGE_BUFFER_CONFIG.slotSize : 0;
         this.ringBufferManager.ensureSpaceForDraw(ringVertexBytes, finalIndexSize, requiredUniformBytes, () => {
             this.renderStats.midFrameFlush++;
@@ -3104,9 +3253,11 @@ export class DDrawWebGPUExecutor {
             stageTextures ?? null,
             isBatchableHint,
             texMatrices,
-            lighting
+            lighting,
+            directStreams?.layout,
+            fromD3D8,
         );
-        maybeClampContainedUv(this, prepareResult, memory, sourceVerticesAddr, effectiveVCount, stride, vertexType);
+        if (!directStreams) maybeClampContainedUv(this, prepareResult, memory, sourceVerticesAddr, effectiveVCount, stride, vertexType);
         drawCostProfiler.add(DC.prepare, _tPrep);
 
         if (!target.gpuTextureView) {
@@ -3120,7 +3271,7 @@ export class DDrawWebGPUExecutor {
         }
 
         const vertexRange = effectiveVCount * stride;
-        if (!isValidAddress(memory, sourceVerticesAddr, vertexRange)) {
+        if (!directStreams && !this.rangeReadable(memory, sourceVerticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             Logger.warn(
                 LogCategory.SYSTEM,
@@ -3137,32 +3288,66 @@ export class DDrawWebGPUExecutor {
         const _tConv = drawCostProfiler.now();
         let convertedData: Uint8Array | null = null;
         let gpuConversionResult: GpuVertexConversionResult | null = null;
+        const directBindings: Array<{ buffer: GPUBuffer; offset: number; size: number }> | undefined = directStreams ? [] : undefined;
 
-        if (effectiveVCount >= gpuVertexThreshold) {
-            if (rhwPosition) this.rhwGpuConversions++;
-            this.ensureGpuVertexConversionBudget(effectiveVCount * OUTPUT_VERTEX_BYTES);
-            // GPU path requires ending current render pass
-            if (this.currentRenderPass) {
-                this.currentRenderPass.end();
-                this.currentRenderPass = null;
-                this.currentRenderTarget = null;
+        if (directStreams && directBindings) {
+            for (let slot = 0; slot < directStreams.layout.layouts.length; slot++) {
+                const sourceStride = directStreams.layout.layouts[slot].arrayStride;
+                const address = directStreams.addresses[slot] + appliedIndexBase * sourceStride;
+                const size = effectiveVCount * sourceStride;
+                const version = directStreams.versions?.[slot];
+                const key = version === undefined ? undefined : `${version}:${address}:${size}`;
+                const cached = key === undefined ? null : this.retainedDirectStreams.find(key, this.encoderEpoch, size);
+                if (cached) {
+                    directBindings.push(cached);
+                    continue;
+                }
+                const allocation = this.ringBufferManager.allocateVertexData(memory.subarray(address, address + size));
+                if (allocation.overflow) {
+                    this.renderStats.skipRingOverflow++;
+                    return;
+                }
+                const result = { buffer: allocation.buffer, offset: allocation.offset, size, stride: sourceStride, count: effectiveVCount };
+                directBindings.push(result);
+                ffpDirectVertexStats.stagedBytes += size;
+                if (key !== undefined) {
+                    this.currentEncoder ??= this.device.createCommandEncoder();
+                    this.retainedDirectStreams.remember(key, this.encoderEpoch, result, this.device, this.currentEncoder,
+                        (buffer, offset) => this.queue.writeBuffer(buffer, offset, memory.buffer, memory.byteOffset + address, size));
+                }
             }
-            if (!this.currentEncoder) {
-                this.currentEncoder = this.device.createCommandEncoder();
+        } else if (effectiveVCount >= gpuVertexThreshold) {
+            const retainedRange = retainedVertexKey === undefined ? undefined
+                : `${retainedVertexKey}:${sourceVerticesAddr}:${effectiveVCount}:${vertexType}:${stride}` +
+                  (rhwPosition ? `:${safeViewport.x}:${safeViewport.y}:${safeViewport.width}:${safeViewport.height}` : "");
+            if (retainedRange !== undefined) {
+                gpuConversionResult = this.retainedVertexConversions.find(retainedRange, this.encoderEpoch, vertexRange);
             }
-
-            gpuConversionResult = this.vertexConverter.convertToGpuBuffer(
-                this.currentEncoder!,
-                memory,
-                sourceVerticesAddr,
-                effectiveVCount,
-                vertexType,
-                safeViewport.width,
-                safeViewport.height,
-                stride,
-                safeViewport.x,
-                safeViewport.y
-            );
+            if (!gpuConversionResult) {
+                if (rhwPosition) this.rhwGpuConversions++;
+                this.ensureGpuVertexConversionBudget(effectiveVCount * OUTPUT_VERTEX_BYTES);
+                const conversionEncoder = this.encoderForVertexConversion(fromD3D8);
+                gpuConversionResult = this.vertexConverter.convertToGpuBuffer(
+                    conversionEncoder,
+                    memory,
+                    sourceVerticesAddr,
+                    effectiveVCount,
+                    vertexType,
+                    safeViewport.width,
+                    safeViewport.height,
+                    stride,
+                    safeViewport.x,
+                    safeViewport.y
+                );
+                if (retainedRange !== undefined && gpuConversionResult) {
+                    const converted = gpuConversionResult;
+                    this.retainedVertexConversions.remember(retainedRange, this.encoderEpoch, converted,
+                        this.device, this.currentEncoder!, (buffer, offset) => {
+                            endVertexPrepass(conversionEncoder);
+                            conversionEncoder.copyBufferToBuffer(converted.buffer, converted.offset, buffer, offset, converted.size);
+                        });
+                }
+            }
             if (!gpuConversionResult) {
                 this.renderStats.gpuConvFallback++;
                 Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: GPU conversion failed, falling back to CPU`);
@@ -3195,7 +3380,7 @@ export class DDrawWebGPUExecutor {
                 safeViewport.width,
                 safeViewport.height,
                 stride,
-                null,
+                vertexBlend ?? null,
                 safeViewport.x,
                 safeViewport.y
             );
@@ -3208,9 +3393,11 @@ export class DDrawWebGPUExecutor {
         let vBuffer: GPUBuffer;
         let vOffset: number;
         let vSize: number;
-        if (gpuConversionResult) {
-            // GPU path: result already contains buffer and offset from global vertex buffer
-            // No need to copy again - use directly
+        if (directBindings?.length) {
+            vBuffer = directBindings[0].buffer;
+            vOffset = directBindings[0].offset;
+            vSize = directBytes;
+        } else if (gpuConversionResult) {
             vBuffer = gpuConversionResult.buffer;
             vOffset = gpuConversionResult.offset;
             vSize = gpuConversionResult.size;
@@ -3241,117 +3428,133 @@ export class DDrawWebGPUExecutor {
         // Prepare index data
         // Handle indexed TRIANGLEFAN - expand indices to triangle-list
         const _tSIdx = drawCostProfiler.now();
-        let finalIndexCount = iCount;
+        const finalIndexCount = primitiveType === D3DPT_TRIANGLEFAN && iCount >= 3 ? (iCount - 2) * 3 : iCount;
         let indexFormat: GPUIndexFormat = "uint16";
         if (indexDataSize === iCount * 4) {
             indexFormat = "uint32";
         }
 
-        let expandedIndices: Uint8Array | null = null;
-        if (primitiveType === D3DPT_TRIANGLEFAN && iCount >= 3) {
-            // Expand indexed triangle fan to triangle list: for each triangle (0, i+1, i+2) create 3 indices
-            finalIndexCount = (iCount - 2) * 3;
-            const expandedIndexSize = finalIndexCount * (indexFormat === "uint32" ? 4 : 2);
-            const alignedExpandedSize = (expandedIndexSize + 3) & ~3;
-            expandedIndices = this.ensureScratchBuffer(alignedExpandedSize);
-            
-            // Read original indices
-            const originalIndices = memory.subarray(indicesAddr, indicesAddr + indexDataSize);
-            
-            if (indexFormat === "uint32") {
-                // 32-bit indices
-                const srcView = new Uint32Array(originalIndices.buffer, originalIndices.byteOffset, iCount);
-                const dstView = new Uint32Array(expandedIndices.buffer, expandedIndices.byteOffset, finalIndexCount);
-                
-                for (let i = 0; i < iCount - 2; i++) {
-                    const raw0 = srcView[0];      // Fan center (always first index)
-                    const raw1 = srcView[i + 1];
-                    const raw2 = srcView[i + 2];
-                    if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
-                        Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
-                        return;
-                    }
-                    const idx0 = raw0 - appliedIndexBase;
-                    const idx1 = raw1 - appliedIndexBase;
-                    const idx2 = raw2 - appliedIndexBase;
-                    const dstBase = i * 3;
-                    dstView[dstBase] = idx0;
-                    dstView[dstBase + 1] = idx1;
-                    dstView[dstBase + 2] = idx2;
-                }
-            } else {
-                // 16-bit indices
-                const srcView = new Uint16Array(originalIndices.buffer, originalIndices.byteOffset, iCount);
-                const dstView = new Uint16Array(expandedIndices.buffer, expandedIndices.byteOffset, finalIndexCount);
-                
-                for (let i = 0; i < iCount - 2; i++) {
-                    const raw0 = srcView[0];
-                    const raw1 = srcView[i + 1];
-                    const raw2 = srcView[i + 2];
-                    if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
-                        Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
-                        return;
-                    }
-                    const idx0 = raw0 - appliedIndexBase;
-                    const idx1 = raw1 - appliedIndexBase;
-                    const idx2 = raw2 - appliedIndexBase;
-                    if (idx0 > 0xFFFF || idx1 > 0xFFFF || idx2 > 0xFFFF) {
-                        Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: rebased uint16 index overflow`);
-                        return;
-                    }
-                    const dstBase = i * 3;
-                    dstView[dstBase] = idx0;
-                    dstView[dstBase + 1] = idx1;
-                    dstView[dstBase + 2] = idx2;
-                }
-            }
-        }
+        const alignedIndexSize = (finalIndexSize + 3) & ~3;
+        const indexUploadKey = retainedIndexKey === undefined ? undefined : retainedIndexKey + ':' + primitiveType;
+        const indexUpload = indexUploadKey === undefined ? undefined
+            : this.retainedIndexRanges.findUpload(indexUploadKey, this.encoderEpoch, alignedIndexSize);
+        let iBuffer: GPUBuffer;
+        let iOffset: number;
+        if (indexUpload) {
+            iBuffer = indexUpload.buffer;
+            iOffset = indexUpload.offset;
+        } else {
+            let expandedIndices: Uint8Array | null = null;
+            if (primitiveType === D3DPT_TRIANGLEFAN && iCount >= 3) {
+                // Expand indexed triangle fan to triangle list: for each triangle (0, i+1, i+2) create 3 indices
+                expandedIndices = this.ensureScratchBuffer(alignedIndexSize);
 
-        const indexScratch = expandedIndices || this.ensureScratchBuffer((indexDataSize + 3) & ~3);
-        if (!expandedIndices) {
-            if (appliedIndexBase === 0) {
-                indexScratch.set(memory.subarray(indicesAddr, indicesAddr + indexDataSize));
-            } else {
-                const srcOffset = memory.byteOffset + indicesAddr;
+                // Read original indices
+                const originalIndices = memory.subarray(indicesAddr, indicesAddr + indexDataSize);
+
                 if (indexFormat === "uint32") {
-                    const srcView = new DataView(memory.buffer, srcOffset, iCount * 4);
-                    const dstView = new DataView(indexScratch.buffer, indexScratch.byteOffset, indexScratch.byteLength);
-                    for (let i = 0; i < iCount; i++) {
-                        const raw = srcView.getUint32(i * 4, true);
-                        if (raw < appliedIndexBase) {
-                            Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
+                    // 32-bit indices
+                    const srcView = new Uint32Array(originalIndices.buffer, originalIndices.byteOffset, iCount);
+                    const dstView = new Uint32Array(expandedIndices.buffer, expandedIndices.byteOffset, finalIndexCount);
+
+                    for (let i = 0; i < iCount - 2; i++) {
+                        const raw0 = srcView[0];      // Fan center (always first index)
+                        const raw1 = srcView[i + 1];
+                        const raw2 = srcView[i + 2];
+                        if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
+                            this.renderStats.skipIndexRebase++;
+                            Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
                             return;
                         }
-                        dstView.setUint32(i * 4, (raw - appliedIndexBase) >>> 0, true);
+                        const idx0 = raw0 - appliedIndexBase;
+                        const idx1 = raw1 - appliedIndexBase;
+                        const idx2 = raw2 - appliedIndexBase;
+                        const dstBase = i * 3;
+                        dstView[dstBase] = idx0;
+                        dstView[dstBase + 1] = idx1;
+                        dstView[dstBase + 2] = idx2;
                     }
                 } else {
-                    const srcView = new DataView(memory.buffer, srcOffset, iCount * 2);
-                    const dstView = new DataView(indexScratch.buffer, indexScratch.byteOffset, indexScratch.byteLength);
-                    for (let i = 0; i < iCount; i++) {
-                        const raw = srcView.getUint16(i * 2, true);
-                        if (raw < appliedIndexBase) {
-                            Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
+                    // 16-bit indices
+                    const srcView = new Uint16Array(originalIndices.buffer, originalIndices.byteOffset, iCount);
+                    const dstView = new Uint16Array(expandedIndices.buffer, expandedIndices.byteOffset, finalIndexCount);
+
+                    for (let i = 0; i < iCount - 2; i++) {
+                        const raw0 = srcView[0];
+                        const raw1 = srcView[i + 1];
+                        const raw2 = srcView[i + 2];
+                        if (raw0 < appliedIndexBase || raw1 < appliedIndexBase || raw2 < appliedIndexBase) {
+                            this.renderStats.skipIndexRebase++;
+                            Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: triangle fan index rebase underflow (base=${appliedIndexBase})`);
                             return;
                         }
-                        const rebased = raw - appliedIndexBase;
-                        if (rebased > 0xFFFF) {
+                        const idx0 = raw0 - appliedIndexBase;
+                        const idx1 = raw1 - appliedIndexBase;
+                        const idx2 = raw2 - appliedIndexBase;
+                        if (idx0 > 0xFFFF || idx1 > 0xFFFF || idx2 > 0xFFFF) {
+                            this.renderStats.skipIndexRebase++;
                             Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: rebased uint16 index overflow`);
                             return;
                         }
-                        dstView.setUint16(i * 2, rebased, true);
+                        const dstBase = i * 3;
+                        dstView[dstBase] = idx0;
+                        dstView[dstBase + 1] = idx1;
+                        dstView[dstBase + 2] = idx2;
                     }
                 }
             }
-        }
-        const alignedIndexSize = expandedIndices ? expandedIndices.length : ((indexDataSize + 3) & ~3);
-        const indexAlloc = this.ringBufferManager.allocateIndexData(
-            indexScratch.subarray(0, alignedIndexSize)
-        );
-        if (indexAlloc.overflow) {
 
-            return; // Skip draw — index ring buffer full
+            const indexScratch = expandedIndices || this.ensureScratchBuffer((indexDataSize + 3) & ~3);
+            if (!expandedIndices) {
+                if (appliedIndexBase === 0) {
+                    indexScratch.set(memory.subarray(indicesAddr, indicesAddr + indexDataSize));
+                } else {
+                    const srcOffset = memory.byteOffset + indicesAddr;
+                    if (indexFormat === "uint32") {
+                        const srcView = new DataView(memory.buffer, srcOffset, iCount * 4);
+                        const dstView = new DataView(indexScratch.buffer, indexScratch.byteOffset, indexScratch.byteLength);
+                        for (let i = 0; i < iCount; i++) {
+                            const raw = srcView.getUint32(i * 4, true);
+                            if (raw < appliedIndexBase) {
+                                this.renderStats.skipIndexRebase++;
+                                Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
+                                return;
+                            }
+                            dstView.setUint32(i * 4, (raw - appliedIndexBase) >>> 0, true);
+                        }
+                    } else {
+                        const srcView = new DataView(memory.buffer, srcOffset, iCount * 2);
+                        const dstView = new DataView(indexScratch.buffer, indexScratch.byteOffset, indexScratch.byteLength);
+                        for (let i = 0; i < iCount; i++) {
+                            const raw = srcView.getUint16(i * 2, true);
+                            if (raw < appliedIndexBase) {
+                                this.renderStats.skipIndexRebase++;
+                                Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: index rebase underflow (base=${appliedIndexBase})`);
+                                return;
+                            }
+                            const rebased = raw - appliedIndexBase;
+                            if (rebased > 0xFFFF) {
+                                this.renderStats.skipIndexRebase++;
+                                Logger.warn(LogCategory.SYSTEM, `drawIndexedPrimitive: rebased uint16 index overflow`);
+                                return;
+                            }
+                            dstView.setUint16(i * 2, rebased, true);
+                        }
+                    }
+                }
+            }
+            const indexData = indexScratch.subarray(0, alignedIndexSize);
+            const indexAlloc = this.ringBufferManager.allocateIndexData(indexData);
+            if (indexAlloc.overflow) {
+                this.renderStats.skipIndexOverflow++;
+                return; // Skip draw — index ring buffer full
+            }
+            iBuffer = indexAlloc.buffer;
+            iOffset = indexAlloc.offset;
+            if (indexUploadKey !== undefined) {
+                this.retainedIndexRanges.rememberUpload(indexUploadKey, this.encoderEpoch, iBuffer, iOffset);
+            }
         }
-        const { buffer: iBuffer, offset: iOffset } = indexAlloc;
         drawCostProfiler.add(DC.s_idx, _tSIdx);
 
         // MegaBatch for indexed draws: same as drawPrimitive — per-draw uniforms in storage buffer,
@@ -3361,16 +3564,12 @@ export class DDrawWebGPUExecutor {
                                      primitiveType === D3DPT_TRIANGLEFAN;
 
         const _tSPipe = drawCostProfiler.now();
-        const megaBatchPipeline = megaBatchEnabled && isBatchablePrimitive
-            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
-                vertexType,
-                primitiveType,
-                this.ffpStages,
-                false,
-                renderStates,
-                texture
-            )
-            : null;
+        const megaBatchPipeline = isBatchableHint ? prepareResult.pipeline
+            : megaBatchEnabled && isBatchablePrimitive
+                ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                    vertexType, primitiveType, this.ffpStages, false, renderStates, texture, fromD3D8,
+                )
+                : null;
         drawCostProfiler.add(DC.s_pipe, _tSPipe);
 
         // Normalize viewport once — used in canBatch check and in currentBatch creation below.
@@ -3497,11 +3696,20 @@ export class DDrawWebGPUExecutor {
                 this.ensureRenderPass(target, viewport);
                 this.setupPipelineAndBindings(prepareResult);
 
-                // Pass size to setVertexBuffer to prevent reading beyond vertex data in ring buffer
-                this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
+                if (directBindings?.length) {
+                    for (let slot = 0; slot < directBindings.length; slot++) {
+                        const binding = directBindings[slot];
+                        this.currentRenderPass!.setVertexBuffer(slot, binding.buffer, binding.offset, binding.size);
+                    }
+                    ffpDirectVertexStats.draws++;
+                    ffpDirectVertexStats.streamBytes += directBytes;
+                } else {
+                    this.currentRenderPass!.setVertexBuffer(0, vBuffer, vOffset, vSize);
+                }
                 this.currentRenderPass!.setIndexBuffer(iBuffer, indexFormat, iOffset);
                 // Use finalIndexCount (expanded for triangle fan) instead of original iCount
                 this.currentRenderPass!.drawIndexed(finalIndexCount);
+                this.renderStats.encodedDrawCalls++;
                 if (this.opLogArmed > 0) this.opLog(`DRAW-IMM-IDX i=${finalIndexCount} v=${effectiveVCount} lit=${(renderStates[D3DRENDERSTATE_LIGHTING] | 0) !== 0} z=${renderStates[D3DRENDERSTATE_ZENABLE] | 0} zw=${renderStates[D3DRENDERSTATE_ZWRITEENABLE] | 0} vp=${viewport.x||0},${viewport.y||0},${viewport.width},${viewport.height},${viewport.minZ??0},${viewport.maxZ??1}`);
                 setAuthorityGpu(target, true);
 
@@ -3539,106 +3747,121 @@ export class DDrawWebGPUExecutor {
         // No device: submitting is a silent no-op anyway, and the recorded commands would be
         // built from handles that are already dead. Skip the whole frame instead.
         if (this.deviceLost) return;
-        this.renderStats.flushes++;
-        this.flushBatch();
-        // These publish this frame's staged uploads. A throw here — an oversize or
-        // misaligned writeBuffer — would otherwise skip the submit AND its teardown
-        // below, leaving currentEncoder alive with an open pass for every later frame
-        // to append to: one bad frame becomes every frame after it. Losing this frame's
-        // uploads is recoverable; losing the encoder is not.
+        if (this.flushing) return;
+        this.flushing = true;
         try {
-            this.vertexConverter.flushParams();
-            this.ringBufferManager.flushGeometry();
-            this.ringBufferManager.flushUniforms();
-            this.ringBufferManager.flushLights();
-            this.ringBufferManager.flushStorageBuffer();
-        } catch (e) {
-            recordGpuError("throw", "ddrawExecutor.flushUploads", String(e));
-            Logger.error(LogCategory.DDRAW, `[WEBGPU] flush() upload publish failed — frame's uploads dropped: ${e}`);
-        }
+            this.renderStats.flushes++;
+            this.flushBatch();
+            // An encoder whose uploads failed must be discarded and reset before the next frame.
+            let uploadsReady = false;
+            try {
+                this.vertexConverter.flushParams();
+                this.ringBufferManager.flushGeometry();
+                this.ringBufferManager.flushUniforms();
+                this.ringBufferManager.flushLights();
+                this.ringBufferManager.flushStorageBuffer();
+                uploadsReady = true;
+            } catch (e) {
+                recordGpuError("throw", "ddrawExecutor.flushUploads", String(e));
+                Logger.error(LogCategory.DDRAW, `[WEBGPU] flush() upload publish failed; encoder discarded: ${e}`);
+            }
 
-        if (drainDeferredClears && this.surfacesNeedingClear.size > 0) {
-            Logger.log(LogCategory.DDRAW,
-                `flush: processing ${this.surfacesNeedingClear.size} deferred clears (no draws consumed them)`);
-            // flushBatch() may leave a render pass open via ensureRenderPass().
-            // clearPipeline.clear() calls encoder.beginRenderPass() internally — encoder must be unlocked first.
+            if (drainDeferredClears && this.surfacesNeedingClear.size > 0) {
+                Logger.log(LogCategory.DDRAW,
+                    `flush: processing ${this.surfacesNeedingClear.size} deferred clears (no draws consumed them)`);
+                // flushBatch() may leave a render pass open via ensureRenderPass().
+                // clearPipeline.clear() calls encoder.beginRenderPass() internally — encoder must be unlocked first.
+                if (this.currentRenderPass) {
+                    this.currentRenderPass.end();
+                    this.currentRenderPass = null;
+                    this.currentRenderTarget = null;
+                }
+                if (!this.currentEncoder) {
+                    this.currentEncoder = this.device.createCommandEncoder();
+                }
+
+                for (const target of this.surfacesNeedingClear) {
+                    if (target.needsColorClear && target.clearColor !== undefined && target.gpuTextureView) {
+                        const colorFormat = this.resolveSurfaceTextureFormat(target);
+                    
+                        this.clearPipeline.clear(
+                            this.currentEncoder,
+                            target.gpuTextureView,
+                            target.width,
+                            target.height,
+                            this.depthManager.getDepthViewForTarget(target),
+                            {
+                                flags: D3DCLEAR_TARGET,
+                                color: target.clearColor,
+                                depth: 0,
+                                stencil: undefined,
+                                viewport: undefined,
+                                rects: undefined,
+                            },
+                            colorFormat,
+                            this.msaaColorManager.getColorViewForTarget(target) ?? undefined
+                        );
+
+                        target.needsColorClear = false;
+                        target.clearColor = undefined;
+                    }
+                }
+
+                this.surfacesNeedingClear.clear();
+            }
+        
             if (this.currentRenderPass) {
                 this.currentRenderPass.end();
                 this.currentRenderPass = null;
-                this.currentRenderTarget = null;
             }
-            if (!this.currentEncoder) {
-                this.currentEncoder = this.device.createCommandEncoder();
-            }
-
-            for (const target of this.surfacesNeedingClear) {
-                if (target.needsColorClear && target.clearColor !== undefined && target.gpuTextureView) {
-                    const colorFormat = this.resolveSurfaceTextureFormat(target);
-                    
-                    this.clearPipeline.clear(
-                        this.currentEncoder,
-                        target.gpuTextureView,
-                        target.width,
-                        target.height,
-                        this.depthManager.getDepthViewForTarget(target),
-                        {
-                            flags: D3DCLEAR_TARGET,
-                            color: target.clearColor,
-                            depth: 0,
-                            stencil: undefined,
-                            viewport: undefined,
-                            rects: undefined,
-                        },
-                        colorFormat,
-                        this.msaaColorManager.getColorViewForTarget(target) ?? undefined
-                    );
-
-                    target.needsColorClear = false;
-                    target.clearColor = undefined;
+            if (this.currentEncoder) {
+                const submittedEncoder = this.currentEncoder;
+                const submitStart = frameProfiler.startTimer();
+                let submitted = false;
+                try {
+                    if (uploadsReady) {
+                        this.queue.submit(finishDrawCommands(submittedEncoder));
+                        submitted = true;
+                        ffpEncoderSubmitStats.count++;
+                    }
+                } catch (e) {
+                    // The teardown below must run even on a throw. A finish()/submit() that throws
+                    // leaves the encoder already finished, so keeping it would hand every later
+                    // frame an unusable encoder — one bad frame becomes every frame after it.
+                    recordGpuError("throw", "ddrawExecutor.flush", String(e));
+                    Logger.error(LogCategory.DDRAW, `[WEBGPU] flush() submit failed — frame discarded: ${e}`);
+                } finally {
+                    // Queue submission or permanent abandonment releases this encoder only.
+                    this.retainedVertexConversions?.retire(submittedEncoder, submitted);
+                    this.retainedDirectStreams?.retire(submittedEncoder, submitted);
+                    this.clearPipeline.destroyPendingAfterSubmit(submittedEncoder);
                 }
+                frameProfiler.endTimer("gpu", submitStart);
+                this.currentEncoder = null;
+                this.encoderEpoch++;
+                this.colorKeyBlitPipeline.slotsSubmitted();
+                // Flush garbage list after submit to safely destroy unused depth textures
+                this.depthManager.flushGarbage();
+                this.msaaColorManager.flushGarbage();
+                // Destroy deferred TextureConverter buffers (resized mid-frame) so no "used while destroyed"
+                this.textureConverter.destroyPendingAfterSubmit();
+                destroyTextures(this.blitScratchGarbage);
+                // Destroy deferred VertexConverter buffers after submit to avoid "used while destroyed"
+                this.vertexConverter.destroyPendingAfterSubmit();
+                // Reuse global conversion buffer from offset 0 after each submit.
+                this.vertexConverter.startFrame();
             }
-
-            this.surfacesNeedingClear.clear();
+            this.currentRenderTarget = null;
+            this.resetBindFastPath();
+        } finally {
+            this.flushing = false;
         }
-        
-        if (this.currentRenderPass) {
-            this.currentRenderPass.end();
-            this.currentRenderPass = null;
-        }
-        if (this.currentEncoder) {
-            const submittedEncoder = this.currentEncoder;
-            const submitStart = frameProfiler.startTimer();
-            try {
-                this.queue.submit([this.currentEncoder.finish()]);
-            } catch (e) {
-                // The teardown below must run even on a throw. A finish()/submit() that throws
-                // leaves the encoder already finished, so keeping it would hand every later
-                // frame an unusable encoder — one bad frame becomes every frame after it.
-                recordGpuError("throw", "ddrawExecutor.flush", String(e));
-                Logger.error(LogCategory.DDRAW, `[WEBGPU] flush() submit failed — frame discarded: ${e}`);
-            } finally {
-                // Queue submission or permanent abandonment releases this encoder only.
-                this.clearPipeline.destroyPendingAfterSubmit(submittedEncoder);
-            }
-            frameProfiler.endTimer("gpu", submitStart);
-            this.currentEncoder = null;
-            this.encoderEpoch++;
-            // Flush garbage list after submit to safely destroy unused depth textures
-            this.depthManager.flushGarbage();
-            this.msaaColorManager.flushGarbage();
-            // Destroy deferred TextureConverter buffers (resized mid-frame) so no "used while destroyed"
-            this.textureConverter.destroyPendingAfterSubmit();
-            // Destroy deferred VertexConverter buffers after submit to avoid "used while destroyed"
-            this.vertexConverter.destroyPendingAfterSubmit();
-            // Reuse global conversion buffer from offset 0 after each submit.
-            this.vertexConverter.startFrame();
-        }
-        this.currentRenderTarget = null;
-        this.resetBindFastPath();
     }
 
     /** Retire clear uniforms when an external caller abandons a detached encoder. */
     discardPendingDraws(encoder: GPUCommandEncoder): void {
+        this.retainedVertexConversions?.retire(encoder, false);
+        this.retainedDirectStreams?.retire(encoder, false);
         this.clearPipeline.destroyPendingAfterSubmit(encoder);
     }
 
@@ -3647,10 +3870,13 @@ export class DDrawWebGPUExecutor {
      * Call after queue.submit() when using finalizePendingDraws().
      */
     postSubmitCleanup(submittedEncoder: GPUCommandEncoder): void {
+        this.retainedVertexConversions?.retire(submittedEncoder, true);
+        this.retainedDirectStreams?.retire(submittedEncoder, true);
         this.clearPipeline.destroyPendingAfterSubmit(submittedEncoder);
         this.depthManager.flushGarbage();
         this.msaaColorManager.flushGarbage();
         this.textureConverter.destroyPendingAfterSubmit();
+        destroyTextures(this.blitScratchGarbage);
         this.vertexConverter.destroyPendingAfterSubmit();
         this.vertexConverter.startFrame();
         this.depthManager.resetFrameDirtyFlags();
@@ -3717,6 +3943,8 @@ export class DDrawWebGPUExecutor {
 
         const encoder = this.currentEncoder;
         this.currentEncoder = null;
+        // The caller submits it right away, blits included.
+        this.colorKeyBlitPipeline.slotsSubmitted();
         // The caller submits this encoder (D3D8 single-submit present). Bump unconditionally:
         // if it was already null the frame boundary passed anyway, and a missed bump would let
         // a texture marked in frame N still match the epoch in frame N+1.
@@ -3785,7 +4013,7 @@ export class DDrawWebGPUExecutor {
      */
     prefetchRotatedForReadback(states: readonly DirectDrawSurfaceState[]): void {
         prefetchAfterFlip(states, (state) =>
-            surfaceSyncManager.syncToCPU(state, this.device, this.queue, this.textureConverter, {
+            this.surfaceSync.syncToCPU(state, this.device, this.queue, this.textureConverter, {
                 fromPrefetch: true,
             })
         );
@@ -3813,7 +4041,7 @@ export class DDrawWebGPUExecutor {
 
     // ===== Private Helpers =====
 
-    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState): void {
+    private ensureSurfaceGPUResources(state: DirectDrawSurfaceState, mipCount?: number): void {
         if (state.gpuTextureView) return;
 
         const device = this.backend.getDevice();
@@ -3869,6 +4097,7 @@ export class DDrawWebGPUExecutor {
         if (mipEligible && state.mipSublevels && state.mipSublevels.length > 0) {
             mipLevels = Math.min(mipLevels, 1 + state.mipSublevels.length);
         }
+        mipLevels = mipCount ?? mipLevels;
 
         // NOTE: Texture usage includes COPY_DST for TextureConverter.convertToTexture() which uses
         // copyBufferToTexture (not storage texture binding), so STORAGE_BINDING is not needed.
@@ -3888,6 +4117,7 @@ export class DDrawWebGPUExecutor {
         state.gpuTextureFormat = format;
         if (isRenderSurface(state)) {
             state.lastUploadVersion = -1;
+            state.dirtyRegion = undefined;
         }
 
         // Clear newly created texture to transparent black to prevent uninitialized GPU memory
@@ -3949,9 +4179,10 @@ export class DDrawWebGPUExecutor {
         const levels = state.gpuMipLevels ?? 1;
         if (!subs || subs.length === 0 || !state.gpuTexture || levels <= 1) return false;
         // Plain view: decodeSurfaceFormatToRgba8 below reads this per texel.
-        const mem = toPlainGuestMemory(System.getInstance()?.process?.getCurrentMemory());
+        const mem = this.bytes.view();
         if (!mem) return false;
 
+        this.beforeQueueWrite(state.gpuTexture);
         for (let i = 0; i < subs.length && i + 1 < levels; i++) {
             const sub = subs[i];
             if (!sub.surfacePtr) continue;
@@ -3984,6 +4215,155 @@ export class DDrawWebGPUExecutor {
      *  is the whole copy→draw→copy→draw hazard, and comparing this to a surface's
      *  sampledEncoderEpoch is how we detect it. */
     private encoderEpoch = 1;
+    private readonly retainedVertexConversions = new RetainedVertexConversions();
+    private readonly retainedDirectStreams = new RetainedVertexConversions(ffpDirectVertexStats, "persistent");
+    private readonly retainedIndexRanges = new RetainedIndexRanges();
+
+    /** The encoder epoch in which recorded (unsubmitted) work last read or wrote a texture.
+     *  Keyed by GPUTexture, not by surface, so a flip chain that rotates textures between
+     *  surfaces keeps the right answer. A submit advances the epoch, which clears every
+     *  entry at once. */
+    private readonly textureEpochs = new WeakMap<GPUTexture, number>();
+    /** Set while flush() runs: a write it causes itself (a texture synced while the batch is
+     *  encoded) keeps today's order and must not re-enter it. */
+    private flushing = false;
+
+    /** Record that the current encoder (or the pending batch) reads or writes `texture`. */
+    private noteRecordedTexture(texture: GPUTexture | undefined | null): void {
+        if (texture) this.textureEpochs.set(texture, this.encoderEpoch);
+    }
+
+    /** True when draws, blits or clears are recorded or batched but not yet submitted. */
+    hasRecordedWork(): boolean {
+        return this.currentEncoder !== null || this.currentBatch !== null;
+    }
+
+    /** Submit recorded work, if any; for code that submits an encoder of its own. */
+    flushPending(): void {
+        if (!this.flushing && this.hasRecordedWork()) this.flush(false);
+    }
+
+    /** A surface's deferred full clear, encoded now into the current encoder (no submit). */
+    private encodePendingClear(state: DirectDrawSurfaceState): void {
+        if (!state.needsColorClear) return;
+        if (state.clearColor !== undefined && state.gpuTextureView) {
+            if (this.currentRenderPass) {
+                this.currentRenderPass.end();
+                this.currentRenderPass = null;
+                this.currentRenderTarget = null;
+            }
+            if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+            this.clearPipeline.clear(
+                this.currentEncoder,
+                state.gpuTextureView,
+                state.width,
+                state.height,
+                this.depthManager.getDepthViewForTarget(state),
+                { flags: D3DCLEAR_TARGET, color: state.clearColor, depth: 0, stencil: undefined, viewport: undefined, rects: undefined },
+                this.resolveSurfaceTextureFormat(state),
+                this.msaaColorManager.getColorViewForTarget(state) ?? undefined,
+            );
+            this.noteRecordedTexture(state.gpuTexture);
+        }
+        state.needsColorClear = false;
+        state.clearColor = undefined;
+        this.surfacesNeedingClear.delete(state);
+    }
+
+    /** Scratch the source rect of a src == dst blit is copied into; replaced ones wait for a submit. */
+    private blitScratch: GPUTexture | null = null;
+    private blitScratchView: GPUTextureView | null = null;
+    private blitScratchGarbage: GPUTexture[] = [];
+
+    /**
+     * The view a blit samples. A blit whose source is its destination (a stretch or move
+     * within one surface) cannot sample the texture its pass renders to, so the source rect
+     * is copied into a reused scratch texture of the same size and format first, at the same
+     * coordinates, outside any pass. Windows defines an overlapping Blt as reading the source
+     * before writing, which the copy gives.
+     */
+    private blitSourceView(src: DirectDrawSurfaceState, dst: DirectDrawSurfaceState, rect: { left: number; top: number; right: number; bottom: number }): GPUTextureView {
+        if (src.gpuTexture !== dst.gpuTexture) return src.gpuTextureView!;
+        const tex = src.gpuTexture!;
+        if (!this.blitScratch || this.blitScratch.width !== tex.width || this.blitScratch.height !== tex.height
+            || this.blitScratch.format !== tex.format) {
+            if (this.blitScratch) this.blitScratchGarbage.push(this.blitScratch);
+            this.blitScratch = this.device.createTexture({
+                size: [tex.width, tex.height],
+                format: tex.format,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            this.blitScratchView = this.blitScratch.createView();
+        }
+        if (this.currentRenderPass) {
+            this.currentRenderPass.end();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+        }
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+        const left = Math.max(0, Math.min(rect.left, rect.right)), top = Math.max(0, Math.min(rect.top, rect.bottom));
+        const right = Math.min(tex.width, Math.max(rect.left, rect.right)), bottom = Math.min(tex.height, Math.max(rect.top, rect.bottom));
+        if (right > left && bottom > top) {
+            this.currentEncoder.copyTextureToTexture(
+                { texture: tex, origin: { x: left, y: top } },
+                { texture: this.blitScratch, origin: { x: left, y: top } },
+                { width: right - left, height: bottom - top },
+            );
+        }
+        this.renderStats.blitSelfCopies++;
+        return this.blitScratchView!;
+    }
+
+    /** The open pass, when it is a blit pass, and the destination view it writes. */
+    private blitPass: GPURenderPassEncoder | null = null;
+    private blitPassView: GPUTextureView | null = null;
+
+    /**
+     * The pass a blit onto `dst` is encoded into. Consecutive blits to one destination share
+     * one pass; anything else that opens or ends a pass (a draw, a clear, a sync, a submit)
+     * leaves currentRenderPass pointing elsewhere, so the next blit opens a new one. Pending
+     * deferred clears of source and destination were encoded by encodePendingClear before
+     * this (it ends the open pass), so a shared pass never needs a clear of its own.
+     */
+    private openBlitPass(dst: DirectDrawSurfaceState): GPURenderPassEncoder {
+        const view = dst.gpuTextureView!;
+        if (this.currentRenderPass !== null && this.currentRenderPass === this.blitPass
+            && this.blitPassView === view) {
+            this.renderStats.blits++;
+            return this.blitPass;
+        }
+        if (this.currentRenderPass) {
+            this.currentRenderPass.end();
+            this.currentRenderPass = null;
+            this.currentRenderTarget = null;
+        }
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+        const pass = this.colorKeyBlitPipeline.beginPass(this.currentEncoder, view);
+        this.currentRenderPass = pass;
+        this.blitPass = pass;
+        this.blitPassView = view;
+        this.renderStats.blitPasses++;
+        this.renderStats.blits++;
+        return pass;
+    }
+
+    /** The colour-key pipeline's uniform ring holds a bounded number of unsubmitted blits. */
+    private ensureBlitSlot(): void {
+        if (this.colorKeyBlitPipeline.hasFreeSlot()) return;
+        this.renderStats.blitRingSubmits++;
+        this.flush(false);
+        if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
+    }
+
+    /** QueueWriteGuard: a queue-level write to `texture` must not run ahead of recorded work that uses it. */
+    beforeQueueWrite(texture: GPUTexture): void {
+        // The bisecting switch turns off every early submit, this one included.
+        if (this.debugFlags.disableTextureOverwriteSubmit || !this.hasRecordedWork()) return;
+        if (this.textureEpochs.get(texture) !== this.encoderEpoch) return;
+        this.renderStats.queueWriteSubmits++;
+        if (this.opLogArmed > 0) this.opLog(`SUBMIT-BEFORE-WRITE epoch=${this.encoderEpoch}`);
+        this.flush(false);
+    }
 
     /** Samples per surface for the content hash. The scan runs once per surface per frame, so
      *  its cost is charged to every textured frame — a full sweep of every bound texture cost
@@ -3998,7 +4378,7 @@ export class DDrawWebGPUExecutor {
         // Plain view, not v86's Proxy: every raw `mem[i]` costs a trap + regex assert
         // (~25-40x), and this is a per-element loop. Borrowed locally — never held across
         // a yield, so a memory growth cannot detach it under us.
-        const mem = toPlainGuestMemory(System.getInstance()?.process?.getCurrentMemory());
+        const mem = this.bytes.view();
         if (!mem) return 0;
         const start = tex.surfacePtr >>> 0;
         const bytes = Math.max(0, tex.pitch * tex.height);
@@ -4030,7 +4410,7 @@ export class DDrawWebGPUExecutor {
             && tex.sampledContentVersion !== surfaceContentVersion(tex);
     }
 
-    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): void {
+    private prepareStageTexture(stage: number, tex: DirectDrawSurfaceState): boolean {
         const justCreated = !tex.gpuTextureView;
         this.ensureSurfaceGPUResources(tex);
         // If GPU texture was just created, force dirty to guarantee initial upload
@@ -4103,6 +4483,20 @@ export class DDrawWebGPUExecutor {
         // conservative can cost an extra submit; it can never miss one.
         tex.sampledEncoderEpoch = this.encoderEpoch;
         tex.sampledContentVersion = surfaceContentVersion(tex);
+        this.noteRecordedTexture(tex.gpuTexture);
+        return syncDecision.needed;
+    }
+
+    preparePacketTexture(state: DirectDrawSurfaceState): { refreshed: boolean; cpuHash?: number } | null {
+        if (this.deviceLost) return null;
+        const refreshed = this.prepareStageTexture(0, state);
+        return state.gpuTexture ? { refreshed, cpuHash: this.cpuContentHashes.get(state.surfacePtr >>> 0) } : null;
+    }
+
+    preparePacketMipChain(state: DirectDrawSurfaceState, count: number): GPUTexture | null {
+        if (this.deviceLost) return null;
+        this.ensureSurfaceGPUResources(state, count);
+        return state.gpuTexture ?? null;
     }
 
     /** Bit-cast a DWORD render state to its float value (POINTSIZE/SCALE are stored as floats). */
@@ -4167,15 +4561,19 @@ export class DDrawWebGPUExecutor {
         lighting: FFPLightingState | undefined,
         sourceStride: number | undefined,
         mvpMatrix: Float32Array | undefined,
-        worldViewMatrix: Float32Array | null
+        worldViewMatrix: Float32Array | null,
+        owned: boolean,
     ): void {
         if (this.DEBUG_SKIP_RENDERING) return;
-        if (count <= 0) return;
+        if (count <= 0) {
+            this.renderStats.skipNoData++;
+            return;
+        }
 
         const packedStride = computeFvfStride(vertexType);
         const stride = sourceStride && sourceStride > 0 ? Math.max(sourceStride, packedStride) : packedStride;
         const vertexRange = count * stride;
-        if (!isValidAddress(memory, verticesAddr, vertexRange)) {
+        if (!this.rangeReadable(memory, verticesAddr, vertexRange, owned)) {
             this.renderStats.skipBadRange++;
             return;
         }
@@ -4354,6 +4752,7 @@ export class DDrawWebGPUExecutor {
         this.setupPipelineAndBindings(prepareResult);
         this.currentRenderPass!.setVertexBuffer(0, alloc.buffer, alloc.offset, expSize);
         this.currentRenderPass!.draw(outCount);
+        this.renderStats.encodedDrawCalls++;
         if (this.opLogArmed > 0) this.opLog(`PSPRITE v=${outCount} pts=${count} sprite=${spriteEnable ? 1 : 0} scale=${scaleEnable ? 1 : 0}`);
         setAuthorityGpu(target, true);
     }
@@ -4370,7 +4769,9 @@ export class DDrawWebGPUExecutor {
         stageTextures: readonly (DirectDrawSurfaceState | null)[] | null,
         skipLegacyUniform?: boolean,
         texMatrices?: readonly (Float32Array | null)[] | null,
-        lighting?: FFPLightingState
+        lighting?: FFPLightingState,
+        directVertex?: DirectVertexLayout,
+        fromD3D8 = false,
     ): PrepareDrawResult {
         this.ensureSurfaceGPUResources(target);
 
@@ -4452,7 +4853,9 @@ export class DDrawWebGPUExecutor {
                 this.ffpStages,
                 false,
                 renderStates,
-                null
+                null,
+                undefined,
+                fromD3D8,
             );
             pr.sampledMask = 0;
             pr.stageCount = this.ffpStages.stageCount;
@@ -5016,14 +5419,13 @@ export class DDrawWebGPUExecutor {
         drawCostProfiler.add(DC.p_uni, _tPUni);
 
         const _tPPipe = drawCostProfiler.now();
-        const pipeline = this.pipelineFactory.getOrCreatePipeline(
-            vertexType,
-            primitiveType,
-            stages,
-            stages.missingMask !== 0,
-            renderStates,
-            texture
-        );
+        const pipeline = skipLegacyUniform
+            ? this.pipelineFactory.getOrCreateMegaBatchPipeline(
+                vertexType, primitiveType, stages, false, renderStates, texture, fromD3D8,
+            )
+            : this.pipelineFactory.getOrCreatePipeline(
+                vertexType, primitiveType, stages, stages.missingMask !== 0, renderStates, texture, directVertex, fromD3D8,
+            );
         drawCostProfiler.add(DC.p_pipe, _tPPipe);
 
         pr.uniformOffset = uniformOffset;
@@ -5091,6 +5493,7 @@ export class DDrawWebGPUExecutor {
             if (!this.currentEncoder) {
                 this.currentEncoder = this.device.createCommandEncoder();
             }
+            this.noteRecordedTexture(target.gpuTexture);
             
             const useClear = target.needsColorClear && target.clearColor !== undefined;
             const clearColor = useClear && target.clearColor !== undefined
@@ -5302,6 +5705,10 @@ export class DDrawWebGPUExecutor {
         stencilRef: number;
     } | null = null;
 
+    get pendingBatchDraws(): number {
+        return this.currentBatch?.draws.length ?? 0;
+    }
+
     /**
      * Flush accumulated batch to GPU.
      * MegaBatch mode: Each draw uses drawIndex as firstInstance to index storage buffer.
@@ -5377,24 +5784,66 @@ export class DDrawWebGPUExecutor {
                     totalVertexBytes += draw.vertexCount * batch.vertexSize;
                 }
             } else {
-                // MegaBatch non-indexed: each draw has unique drawIndex
-                for (const draw of batch.draws) {
+                // MegaBatch non-indexed: each draw has unique drawIndex. All draws of a batch
+                // share one vertex buffer, so one binding over the range that holds every draw's
+                // vertices serves them all, each starting at its firstVertex inside that range.
+                // That needs every offset to lie a whole number of vertices from the others and
+                // every draw to read only its own allocation; otherwise each draw binds its own
+                // range as before.
+                const stride = batch.vertexSize;
+                let rangeStart = -1, rangeEnd = 0, oneRange = !skipMinIdx && !this.megaBatchVertexRangeOff && stride > 0;
+                let anchor = 0;
+                if (oneRange) {
+                    for (const draw of batch.draws) {
+                        if (draw.vertexCount <= 0) continue;
+                        const off = draw.vertexBufferOffset ?? ((draw.firstVertex ?? 0) * stride);
+                        const size = draw.vertexBufferSize ?? (draw.vertexCount * stride);
+                        if (rangeStart < 0) { rangeStart = off; anchor = off; }
+                        if ((off - anchor) % stride !== 0 || draw.vertexCount * stride > size) { oneRange = false; break; }
+                        if (off < rangeStart) rangeStart = off;
+                        if (off + size > rangeEnd) rangeEnd = off + size;
+                    }
+                    if (rangeStart < 0) oneRange = false;
+                }
+                if (oneRange) {
+                    this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, rangeStart, rangeEnd - rangeStart);
+                    this.renderStats.vertexRangeBinds++;
+                }
+                const mergeTriangles = oneRange &&
+                    (batch.primitiveType === D3DPT_TRIANGLELIST || batch.primitiveType === D3DPT_TRIANGLEFAN);
+                for (let i = 0; i < batch.draws.length; i++) {
+                    const draw = batch.draws[i];
                     if (draw.vertexCount <= 0) continue;
                     if (skipMinIdx && draw.vertexCount >= skipMinIdx) { this.opLog(`SKIP-DRAW v=${draw.vertexCount}`); continue; }
 
-                    const vertexOffset = draw.vertexBufferOffset ?? ((draw.firstVertex ?? 0) * batch.vertexSize);
-                    const vertexSize = draw.vertexBufferSize ?? (draw.vertexCount * batch.vertexSize);
-
-                    this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset, vertexSize);
+                    const vertexOffset = draw.vertexBufferOffset ?? ((draw.firstVertex ?? 0) * stride);
+                    let count = draw.vertexCount;
+                    if (mergeTriangles && count % 3 === 0) {
+                        while (i + 1 < batch.draws.length) {
+                            const next = batch.draws[i + 1];
+                            if (next.drawIndex !== draw.drawIndex || next.vertexCount <= 0 || next.vertexCount % 3 !== 0 ||
+                                (next.vertexBufferOffset ?? next.firstVertex * stride) !== vertexOffset + count * stride) break;
+                            count += next.vertexCount;
+                            i++;
+                        }
+                    }
+                    let firstVertex = 0;
+                    if (oneRange) {
+                        firstVertex = (vertexOffset - rangeStart) / stride;
+                    } else {
+                        const vertexSize = draw.vertexBufferSize ?? (draw.vertexCount * stride);
+                        this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset, vertexSize);
+                    }
                     // firstInstance = drawIndex: shader indexes draws[] via @builtin(instance_index)
                     this.currentRenderPass!.draw(
-                        draw.vertexCount,
+                        count,
                         1,
-                        0,
+                        firstVertex,
                         draw.drawIndex ?? 0
                     );
+                    this.renderStats.megaDrawsEncoded++;
                     actualDrawCalls++;
-                    totalVertexBytes += draw.vertexCount * batch.vertexSize;
+                    totalVertexBytes += count * stride;
                 }
             }
         } else {
@@ -5443,6 +5892,7 @@ export class DDrawWebGPUExecutor {
                         startDraw.firstVertex ?? 0
                     );
                     actualDrawCalls++;
+                    this.renderStats.mergedExtraDraws += j - i - 1;
 
                     // Track vertex bytes for merged draws
                     for (let k = i; k < j; k++) {
@@ -5483,6 +5933,7 @@ export class DDrawWebGPUExecutor {
                     this.currentRenderPass!.setVertexBuffer(0, batch.vertexBuffer, vertexOffset);
                     this.currentRenderPass!.draw(mergedVertexCount);
                     actualDrawCalls++;
+                    this.renderStats.mergedExtraDraws += j - i - 1;
                     totalVertexBytes += mergedVertexCount * batch.vertexSize;
 
                     i = j;
@@ -5495,6 +5946,7 @@ export class DDrawWebGPUExecutor {
         // drawIndexedPrimitive double-bumps version for immediate draws and
         // bumps it early for batched draws before they flush to the GPU.
         if (actualDrawCalls > 0) {
+            this.renderStats.encodedDrawCalls += actualDrawCalls;
             setAuthorityGpu(batch.target, true);
         }
 

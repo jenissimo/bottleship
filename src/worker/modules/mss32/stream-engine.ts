@@ -24,7 +24,7 @@
  *
  * Scope: formats we decode ourselves (PCM and IMA ADPCM WAV). An MP3/OGG stream
  * is played by a host media element that takes the whole encoded image, so those
- * keep the whole-file path — see the sniff in both open functions.
+ * need a whole image only once playback begins.
  */
 
 import { Logger, LogCategory } from "../../core/logger";
@@ -33,17 +33,18 @@ import { System } from "../../core/system";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
 import { MSSContext } from "./context";
 import { MSSStream, MSSStreamSource } from "./types";
-import { getMemory, isMp3, isOgg, makeView, refreshStreamLenDone } from "./helpers";
+import { tryDeferMp3 } from "./deferred-mp3";
+import { getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshStreamLenDone, syncStreamRate } from "./helpers";
 import { ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import {
     AIL_FILE_SEEK_BEGIN, AIL_FILE_SEEK_END,
-    GuestCall, GuestCallChain, hasAppFileCallbacks, runGuestCallChain,
+    GuestCall, GuestCallChain, runGuestCallChain,
 } from "./app-file-io";
 import {
-    convertToFloat, countWavSampleFrames, scanWavChunks, WavChunkInfo,
+    convertToFloat, countWavSampleFrames, decodeStreamFile, scanWavChunks, WavChunkInfo,
 } from "./audio-decode";
 import {
-    appendStreamingRing, ensureStreamingRing, hasStreamingRing, resetStreamingRing,
+    appendStreamingRing, ensureStreamingRing, hasStreamingRing, releaseStreamRing, resetStreamingRing,
     startStreamingRing, streamingRingBytes, streamingRingFreeBytes,
 } from "./playback-engine";
 
@@ -113,43 +114,29 @@ function framesPerSourceBlock(info: WavChunkInfo): number {
 
 // ==================== Open ====================
 
-/**
- * Open `namePtr` through the app's file callbacks and, if it is a WAV we decode,
- * leave it OPEN with a primed ring. Returns true when the stream became
- * incremental; false means the caller should fall back to the whole-file read
- * (the sniff said MP3/OGG, or the header was unreadable).
- *
- * On a false return the app's handle has already been closed, and on a true one
- * it belongs to `stream.source` until close_stream.
- */
+/** WAV owns the open handle and scratch. A deferred MP3 keeps only the handle.
+ *  A complete encoded probe can be used after close. Only null requests a fresh read. */
 export function* openStreamSource(
     ctx: MSSContext,
     stream: MSSStream,
     namePtr: number,
     what: string,
-): Generator<GuestCall, boolean, number> {
-    if (!hasAppFileCallbacks(ctx)) return false;
-    const cb = ctx.fileCallbacks!;
-
+    cb: NonNullable<MSSContext["fileCallbacks"]>,
+): Generator<GuestCall, "incremental" | "deferred" | "failed" | Uint8Array | null, number> {
     const scratch = ctx.process.memory.alloc(4 + SCRATCH_BYTES);
     if (!scratch) {
         Logger.error(LogCategory.SYSTEM, `MSS32: stream engine: no guest memory for "${what}"`);
-        return false;
+        return null;
     }
-    const handleOut = scratch;
     const buffer = scratch + 4;
-
-    // Single exit: cleanup has to be able to YIELD (the app's close callback is
-    // guest code), and a `yield` inside a generator's `finally` runs during
-    // .return() — which is exactly how runGuestCallChain abandons a chain it
-    // could not start. Keep the teardown on the normal path instead.
-    let fileHandle = 0;
     let adopted = false;
-    let ok = false;
-
-    const opened = yield { fn: cb.open, args: [namePtr, handleOut], label: "open" };
-    if (opened) {
-        fileHandle = readU32(ctx, handleOut);
+    try {
+        const opened = yield { fn: cb.open, args: [namePtr, scratch], label: "open" };
+        if (!opened) {
+            Logger.warn(LogCategory.SYSTEM, `MSS32: app file callback could not open "${what}"`);
+            return null;
+        }
+        const fileHandle = readU32(ctx, scratch);
 
         const fileSize = (yield { fn: cb.seek, args: [fileHandle, 0, AIL_FILE_SEEK_END], label: "seek(end)" }) >>> 0;
         yield { fn: cb.seek, args: [fileHandle, 0, AIL_FILE_SEEK_BEGIN], label: "seek(begin)" };
@@ -159,6 +146,7 @@ export function* openStreamSource(
             ? (yield { fn: cb.read, args: [fileHandle, buffer, probeLen], label: "read(header)" }) >>> 0
             : 0;
 
+        let result: "failed" | Uint8Array | null = null;
         if (got === 0 || got > probeLen) {
             Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": header read returned ${got}/${probeLen}`);
         } else {
@@ -167,25 +155,33 @@ export function* openStreamSource(
                 Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": app read buffer out of range`);
             } else {
                 const head = mem.slice(buffer, buffer + got);
-                // Not ours to decode (MP3/OGG, or a WAV variant convertToFloat refuses)
-                // → leave `adopted` false and let the whole-file path re-open it.
                 const info = scanWavChunks(head);
                 if (info && isIncrementalWavFormat(info)) {
-                    adopted = adoptSource(ctx, stream, info, head,
-                        { kind: "app", fileHandle, scratch, vfsHandle: null }, fileSize, what);
-                    ok = adopted;
+                    try {
+                        adopted = adoptSource(ctx, stream, info, head,
+                            { kind: "app", fileHandle, scratch, vfsHandle: null }, fileSize, what);
+                        if (adopted) return "incremental";
+                    } catch (error) {
+                        // Priming can fail after ring registration. The probe still owns the handle.
+                        stream.source = null;
+                        releaseStreamRing(stream.id);
+                        Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": cannot prime WAV ring: ${error}`);
+                        result = "failed";
+                    }
+                } else if (got === fileSize && (isMp3(head) || isOgg(head))) {
+                    result = head;
+                } else if (!info && got === probeLen && got < fileSize && isMp3(head)
+                    && (yield* tryDeferMp3(ctx, stream, cb, fileHandle, fileSize, head, buffer))) {
+                    return "deferred";
                 }
             }
         }
-    } else {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: app file callback could not open "${what}"`);
+        // Abandoning a suspended chain runs finally, where no guest call can be issued.
+        yield { fn: cb.close, args: [fileHandle], label: "close" };
+        return result;
+    } finally {
+        if (!adopted) ctx.process.memory.free(scratch);
     }
-
-    if (!adopted) {
-        if (fileHandle) yield { fn: cb.close, args: [fileHandle], label: "close" };
-        ctx.process.memory.free(scratch);
-    }
-    return ok;
 }
 
 /**
@@ -219,13 +215,15 @@ function adoptSource(
     backing: SourceBacking,
     fileSize: number,
     what: string,
+    origin = 0,
+    limit = fileSize,
 ): boolean {
     // The declared data chunk can outrun the file (a truncated or streamed WAV);
     // trust the file, which is what a player reading forward would hit anyway.
-    const dataStart = info.dataChunkOffset;
+    const dataStart = origin + info.dataChunkOffset;
     const declaredSize = declaredDataChunkSize(head, info);
-    const declaredEnd = declaredSize > 0 ? dataStart + declaredSize : fileSize;
-    const dataEnd = Math.min(declaredEnd, fileSize);
+    const declaredEnd = declaredSize > 0 ? dataStart + declaredSize : limit;
+    const dataEnd = Math.min(declaredEnd, limit);
     if (dataEnd <= dataStart) {
         Logger.error(LogCategory.SYSTEM, `MSS32: stream "${what}": empty data chunk`);
         return false;
@@ -243,7 +241,7 @@ function adoptSource(
     // never managed that for ADPCM: it reported 4-bit samples and a compressed length
     // while advancing position at the decoded rate.
     stream.fileFormat = "wav";
-    stream.sampleRate = info.sampleRate;
+    syncStreamRate(ctx, stream, info.sampleRate);
     stream.channels = info.channels;
     stream.bitsPerSample = 16;
     stream.formatTag = 1;
@@ -263,7 +261,7 @@ function adoptSource(
         dataEnd,
         totalFrames,
         readOffset: dataStart,
-        cursor: head.length,
+        cursor: origin + head.length,
         framesDecoded: 0,
         busy: false,
         exhausted: false,
@@ -276,10 +274,10 @@ function adoptSource(
 
     // The header read already delivered the first slab of data — decode it rather
     // than seeking backwards over bytes we are holding.
-    if (head.length > dataStart) {
-        const usable = Math.floor((Math.min(head.length, dataEnd) - dataStart) / blockBytes) * blockBytes;
+    if (head.length > info.dataChunkOffset) {
+        const usable = Math.floor((Math.min(origin + head.length, dataEnd) - dataStart) / blockBytes) * blockBytes;
         if (usable > 0) {
-            pushDecoded(stream, head.subarray(dataStart, dataStart + usable));
+            pushDecoded(stream, head.subarray(info.dataChunkOffset, info.dataChunkOffset + usable));
             source.readOffset = dataStart + usable;
         }
     }
@@ -511,7 +509,7 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
         Logger.warn(LogCategory.SYSTEM, `MSS32: stream "${path}": header read failed: ${e}`);
         return false;
     }
-    if (!head || head.length === 0) return false;
+    if (ctx.streams.get(stream.handle) !== stream || !head || head.length === 0) return false;
 
     // Not ours to decode (MP3/OGG, or a WAV variant convertToFloat refuses) → the
     // whole-file path re-opens it and hands the encoded image to the host.
@@ -522,6 +520,53 @@ export async function openVfsStreamSource(ctx: MSSContext, stream: MSSStream, pa
         { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
 }
 
+export function openVfsStreamFromHandle(ctx: MSSContext, stream: MSSStream, id: number): boolean | Promise<boolean> {
+    const { fileSystem: fs, resourceProvider } = System.getInstance();
+    const file = resourceProvider.getFileHandle(id)?.vfsHandle as VfsFileHandle | undefined;
+    if (file?.kind !== "file") return false;
+
+    const origin = fs.tell(file);
+    const fileSize = fs.getFileSize(file.path);
+    if (!Number.isSafeInteger(origin) || origin < 0 || origin + 12 > fileSize) return false;
+
+    const handle = fs.duplicateHandle(file, origin);
+    const length = Math.min(HEADER_PROBE_BYTES, fileSize - origin);
+    const open = (head: Uint8Array | null): boolean | Promise<boolean> => {
+        if (ctx.streams.get(stream.handle) !== stream || !head || head.length < 12) return false;
+        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+        if (view.getUint32(0, true) !== 0x46464952 || view.getUint32(8, true) !== 0x45564157) return false;
+        const riffBytes = view.getUint32(4, true) + 8;
+        const info = scanWavChunks(head);
+        if (!info) return false;
+        if (!isIncrementalWavFormat(info)) {
+            const bytes = Math.min(riffBytes, fileSize - origin);
+            if (info.formatTag !== 0x55 || bytes > 96 * 1024 * 1024) return false;
+            const decode = (image: Uint8Array): boolean => {
+                if (ctx.streams.get(stream.handle) !== stream || image.length < bytes) return false;
+                stream.fileData = image;
+                stream.filename = file.path;
+                stream.embedded = { at: origin, length: bytes };
+                return decodeStreamFile(ctx, stream);
+            };
+            if (head.length >= bytes) return decode(head.subarray(0, bytes));
+            fs.setPosition(handle, origin, 0);
+            const image = fs.readSync(handle, bytes);
+            return image ? decode(image) : fs.read(handle, bytes).then(decode, () => false);
+        }
+        const adopted = adoptSource(ctx, stream, info, head,
+            { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle },
+            fileSize, file.path, origin, Math.min(origin + riffBytes, fileSize));
+        if (adopted) stream.filename = file.path;
+        return adopted;
+    };
+    try {
+        const head = fs.readSync(handle, length);
+        return head ? open(head) : fs.read(handle, length).then(open, () => false);
+    } catch {
+        return false;
+    }
+}
+
 /** What a stream file turned out to be, decided from its first bytes. */
 export type StreamSniff =
     /** Adopted: the source is installed and its ring already holds the header slab. */
@@ -530,6 +575,8 @@ export type StreamSniff =
     | "other-audio"
     /** Not audio at all — AIL_open_stream must FAIL, exactly as real Miles does. */
     | "not-audio"
+    /** No such file, or a directory: Miles cannot open it, so AIL_open_stream fails too. */
+    | "not-found"
     /** Could not be read without blocking; the caller falls back to the async open. */
     | "unknown";
 
@@ -551,7 +598,8 @@ export function sniffVfsStream(ctx: MSSContext, stream: MSSStream, path: string)
     } catch {
         return "unknown";
     }
-    if (!handle) return "unknown";
+    // A folder scan hands over "." and "..": a directory is never a stream.
+    if (!handle) return fs.fileExists(path) ? "unknown" : "not-found";
 
     const fileSize = fs.getFileSize(handle.path);
     if (fileSize <= 0) return "not-audio";
@@ -574,8 +622,14 @@ export function sniffVfsStream(ctx: MSSContext, stream: MSSStream, path: string)
             { kind: "vfs", fileHandle: 0, scratch: 0, vfsHandle: handle }, fileSize, path);
         if (adopted) return "incremental";
     }
-    if (info || isMp3(head) || isOgg(head)) return "other-audio";
-    return "not-audio";
+    if (!info && !isMp3(head) && !isOgg(head)) return "not-audio";
+    // A partial MP3 image can tell us the rate but its duration is not the file's duration.
+    const format = info ?? inspectEncodedAudio(head);
+    if (!format.sampleRate || !format.channels) return "unknown";
+    syncStreamRate(ctx, stream, format.sampleRate);
+    stream.channels = format.channels;
+    stream.blockAlign = format.channels * 2;
+    return "other-audio";
 }
 
 /**

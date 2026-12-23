@@ -1,7 +1,7 @@
 import { System } from '../core/system';
 import { Logger, LogCategory } from '../core/logger';
-import { OpfsChunkStore, sha256Hex } from './chunk-store';
-import { writeRamChunks } from './ram';
+import { OpfsPackDir, PackedChunkStore, sha256Hex } from './chunk-store';
+import { inLanes, STORE_LANES, writeRamChunks } from './ram';
 import { captureSession, checkSavestate, coverageRefusal, restoreSession, RestoreFailed, type SavestateTarget } from './session';
 import { CaptureRefusal } from './object-codecs';
 import type { ChunkStore } from './chunk-store';
@@ -146,7 +146,7 @@ const STORAGE_ROOT = ['bottleship', 'savestates'];
 
 const opfsStorage: SavestateStorage = {
     gameDir: (game) => OpfsDir.open([...STORAGE_ROOT, game]),
-    chunks: (game) => OpfsChunkStore.open([...STORAGE_ROOT, game, 'chunks']),
+    chunks: async (game) => PackedChunkStore.open(await OpfsPackDir.open([...STORAGE_ROOT, game, 'chunks'])),
 };
 
 export async function openGameStore(storage: SavestateStorage, game: string): Promise<SlotStore> {
@@ -167,8 +167,11 @@ export async function writePendingLoad(storage: SavestateStorage, game: string, 
 
 export async function requestLoadOnNextBoot(slot: string): Promise<void> {
     const game = gameDir();
-    if (!(await (await gameStore(game)).read(checkSlotName(slot)))) throw new Error(`savestate: slot ${slot} is empty`);
-    await writePendingLoad(opfsStorage, game, slot, Date.now());
+    checkSlotName(slot);
+    await withGameLock(game, async () => {
+        if (!(await (await gameStore(game)).read(slot))) throw new Error(`savestate: slot ${slot} is empty`);
+        await writePendingLoad(opfsStorage, game, slot, Date.now());
+    });
 }
 
 export type PendingLoadOutcome =
@@ -215,10 +218,12 @@ async function runPendingLoadLocked(input: PendingLoadInput): Promise<PendingLoa
     const state = await store.read(name);
     if (!state) throw new Error(`savestate: slot ${name} is empty`);
     const t0 = performance.now();
-    const check = checkSavestate(input.target, state);
+    const check = checkSavestate(input.target, state, input.participants);
     if (!check.ok) throw new Error(`savestate ${name} does not fit this boot: ${check.reasons.join('; ')}`);
     if (check.overlayChanged) Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name}: the game's files changed since it was taken`);
     await restoreSession(input.target, check.state, store.chunkStore, input.participants);
+    // The host view is derived, not saved: the restored windows and mode give it again.
+    System.getInstance().refreshHostView();
     return { kind: 'restored', name, ms: Math.round(performance.now() - t0), overlayChanged: check.overlayChanged };
 }
 
@@ -235,23 +240,48 @@ export function lastLoad(): LastLoad | null {
 export async function listSlots(): Promise<{ gameId: string; game: string; slots: SlotInfo[] }> {
     const game = gameDir();
     const t = target('');
-    const list = await (await gameStore(game)).list((state) => {
-        const reasons = incompatibilities(state.header.key, t.compatibilityKey());
+    const list = await withGameLock(game, async () => (await gameStore(game)).list((state) => {
+        const reasons = incompatibilities(state.header.key, t.compatibilityKey(),
+            (id, schema) => !!savestateParticipants.migrationFor(id, schema));
         if (state.header.gameId !== t.gameId()) reasons.unshift('other game');
         return reasons;
-    });
+    }));
     return { gameId: t.gameId(), game, slots: list };
+}
+
+/**
+ * Housekeeping before a save or a delete. A failure here leaves the store as readable as it
+ * was (nothing is removed that was not packed first), so it is reported and the operation goes on.
+ */
+async function sweepChunks(chunks: ChunkStore): Promise<void> {
+    try {
+        const swept = await chunks.sweep?.() as { skipped?: number } | undefined;
+        if (swept?.skipped) Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${swept.skipped} loose chunk file(s) could not be read and stay where they are`);
+    } catch (e) {
+        Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] housekeeping of the chunk store failed and is retried at the next save: ${e instanceof Error ? e.message : String(e)}`);
+    }
 }
 
 export async function deleteSlot(slot: string): Promise<{ removedChunks: number }> {
     const game = gameDir();
     checkSlotName(slot);
-    return withGameLock(game, async () => ({ removedChunks: await (await gameStore(game)).remove(slot) }));
+    return withGameLock(game, async () => {
+        const store = await gameStore(game);
+        await sweepChunks(store.chunkStore);
+        return { removedChunks: await store.remove(slot) };
+    });
 }
 
+/**
+ * `ms.paused` runs from the halt request to the guest's release, which happens once RAM is copied
+ * (`ms.ramCopy`); it starts with the wait for a safe point (`ms.halt`) and the participants'
+ * preparation (`ms.prepare`), and the rest of it is the captures listed in `captureMs`. `ms.ramHash` (hashing the copies), `ms.blobHash` (hashing the arrays participants
+ * handed over that no earlier save had hashed) and `ms.store` (compressing and writing) run after
+ * the release, while the guest is running again.
+ */
 export interface SaveReport {
     name: string; bytes: number; chunkBytes: number; chunkWrites: number;
-    ms: { paused: number; ramHash: number; store: number }; sections: Record<string, number>; captureMs: Record<string, number>; ram: unknown;
+    ms: { paused: number; halt: number; prepare: number; ramCopy: number; ramHash: number; blobHash: number; store: number }; sections: Record<string, number>; captureMs: Record<string, number>; ram: unknown;
 }
 
 export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, permanentBlockers: () => string[] = () => []): Promise<SaveReport> {
@@ -261,26 +291,36 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
     if (early) throw new CaptureRefusal(early);
     return withGameLock(game, async () => {
         const store = await gameStore(game);
+        await sweepChunks(store.chunkStore);
         const known = new Set(await store.chunkStore.list());
         const t = target(await overlayDigest());
         const t0 = performance.now();
         const safe = await halt();
+        const haltedAt = performance.now();
+        let resumedAt = 0;
+        const resume = (): void => {
+            if (resumedAt !== 0) return;
+            resumedAt = performance.now();
+            safe.release();
+        };
         let result;
         try {
-            result = await captureSession(t, known, () => safe.stillReady());
+            result = await captureSession(t, known, () => safe.stillReady(), undefined, resume);
         } finally {
-            safe.release();
+            resume();
         }
         const t1 = performance.now();
-        await writeRamChunks(result.pending, store.chunkStore);
+        const sizes = await writeRamChunks(result.pending, store.chunkStore);
+        const unsized = [...new Set([...result.manifest.chunks.map(([, hash]) => hash), ...result.blobs.map(([hash]) => hash)])].filter(hash => !sizes.has(hash));
+        await inLanes(unsized, 4 * STORE_LANES, async (hash) => { sizes.set(hash, await store.chunkStore.size(hash)); });
         let chunkBytes = 0;
-        for (const [, hash] of result.manifest.chunks) chunkBytes += await store.chunkStore.size(hash);
-        for (const [hash] of result.blobs) chunkBytes += await store.chunkStore.size(hash);
+        for (const [, hash] of result.manifest.chunks) chunkBytes += sizes.get(hash) ?? 0;
+        for (const [hash] of result.blobs) chunkBytes += sizes.get(hash) ?? 0;
         await store.save(name, result.bytes, chunkBytes);
         const t2 = performance.now();
         return {
             name, bytes: result.bytes.length, chunkBytes, chunkWrites: result.ram.written,
-            ms: { paused: Math.round(t1 - t0), ramHash: Math.round(result.ramHashMs), store: Math.round(t2 - t1) }, sections: result.sections, captureMs: result.captureMs, ram: result.ram,
+            ms: { paused: Math.round(resumedAt - t0), halt: Math.round(haltedAt - t0), prepare: Math.round(result.prepareMs), ramCopy: Math.round(result.ramCopyMs), ramHash: Math.round(result.ramHashMs), blobHash: Math.round(result.blobHashMs), store: Math.round(t2 - t1) }, sections: result.sections, captureMs: result.captureMs, ram: result.ram,
         };
     });
 }

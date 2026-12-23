@@ -1,3 +1,4 @@
+import { getGlyphOutline as getGlyphOutlineImpl, type GlyphOutlineResult } from './gdi-text';
 
 import { LruCache } from "../../core/collections/lru-cache";
 import { Logger, LogCategory } from "../../core/logger";
@@ -309,6 +310,17 @@ export class GDIContext {
     nextHgdiobj = 0x30000;
 
     hdcStates: Map<number, DcState> = new Map();
+
+    // @transient(reads the font-smoothing setting saved by user32-system)
+    private fontSmoothingPreference?: () => boolean;
+
+    setFontSmoothingPreference(readPreference: () => boolean): void {
+        this.fontSmoothingPreference = readPreference;
+    }
+
+    get fontSmoothingEnabled(): boolean {
+        return this.fontSmoothingPreference?.() ?? true;
+    }
 
     /** Current pen position per HDC (MoveToEx / LineTo). */
     private hdcCurrentPos = new Map<number, { x: number; y: number }>();
@@ -1281,6 +1293,7 @@ export class GDIContext {
         excludeRects?: readonly { x: number; y: number; w: number; h: number }[],
         retainForHwnd?: number,
         clipRect?: { x: number; y: number; w: number; h: number } | null,
+        paintBehindChildren = false,
     ): boolean {
         const state = this.hdcStates.get(hdc);
         const ctx = this.contexts.get(hdc);
@@ -1315,6 +1328,17 @@ export class GDIContext {
         }
         let paint = true;
         if (holes) {
+            // A child may paint before its parent and leave some pixels transparent.
+            // Backfill only those holes, without erasing an already painted page.
+            if (paintBehindChildren) {
+                const path = new Path2D();
+                for (const r of excludeRects!) path.rect(r.x, r.y, r.w, r.h);
+                this.overlayCtx.save();
+                this.overlayCtx.clip(path);
+                this.overlayCtx.globalCompositeOperation = 'destination-over';
+                this.overlayCtx.drawImage(canvas, 0, 0, width, height, absX, absY, width, height);
+                this.overlayCtx.restore();
+            }
             // Subtract the UNION of the child rects: stacking them even-odd would turn
             // the intersection of two OVERLAPPING siblings back into painted area.
             const keep = subtractRects({ x: absX, y: absY, w: width, h: height }, excludeRects!);
@@ -1600,6 +1624,8 @@ export class GDIContext {
             this.invalidateImageDataCache(bitmapDC!);
         }
         this.bitmapImageBitmapReady.delete(hbitmap);
+        // A decode still in flight is of the pixels just replaced; disowning it drops its result.
+        this.bitmapImageBitmapCache.delete(hbitmap);
         this.bitmapVersions.set(hbitmap, (this.bitmapVersions.get(hbitmap) || 0) + 1);
         return { data, width: fresh.width, height: fresh.height };
     }
@@ -1724,12 +1750,21 @@ export class GDIContext {
                     try {
                         const bitmapPromise = createImageBitmap(imageData);
                         this.bitmapImageBitmapCache.set(hbitmap, bitmapPromise);
+                        // The decode outlives this call, and the handle may not: a bitmap deleted
+                        // meanwhile has its slot reused, and a late result stored under the
+                        // handle would paint the NEXT bitmap with this one's pixels.
                         bitmapPromise.then((bm) => {
+                            if (this.bitmapImageBitmapCache.get(hbitmap) !== bitmapPromise) {
+                                bm.close();
+                                return;
+                            }
                             this.bitmapImageBitmapReady.set(hbitmap, bm);
                             this.bitmapImageBitmapCache.delete(hbitmap);
                         }).catch((e) => {
                             Logger.warn(LogCategory.GDI32, `createBitmapDC: Failed to cache ImageBitmap: ${e}`);
-                            this.bitmapImageBitmapCache.delete(hbitmap);
+                            if (this.bitmapImageBitmapCache.get(hbitmap) === bitmapPromise) {
+                                this.bitmapImageBitmapCache.delete(hbitmap);
+                            }
                         });
                     } catch (e) {
                         Logger.warn(LogCategory.GDI32, `createBitmapDC: createImageBitmap failed: ${e}`);
@@ -1842,6 +1877,15 @@ export class GDIContext {
         if (this.isStockObject(handle)) return true;
         const userObj = SystemResourceProvider.getInstance().getUserObject(handle);
         return !!userObj && userObj.type === 'BITMAP';
+    }
+
+    getDCObjectType(hdc: number): number {
+        const ctx = this.contexts.get(hdc);
+        if (!ctx) return 0;
+        const state = this.hdcStates.get(hdc);
+        return state?.hwnd || ctx.canvas === this.screenCanvas || ctx.canvas === this.overlayCanvas
+            ? 3 // OBJ_DC
+            : 10; // OBJ_MEMDC
     }
 
     /** Return the GDI object handle currently selected into hdc (GetCurrentObject). */
@@ -2382,12 +2426,26 @@ export class GDIContext {
         return this.ensureState(hdc).textAlign;
     }
 
+    getTextColor(hdc: number): number {
+        if (!this.contexts.has(hdc)) return 0xFFFFFFFF; // CLR_INVALID
+        return this.ensureState(hdc).textColorValue >>> 0;
+    }
+
+    getBkMode(hdc: number): number {
+        if (!this.contexts.has(hdc)) return 0;
+        return this.ensureState(hdc).bkMode;
+    }
+
     textOut(hdc: number, x: number, y: number, text: string): boolean {
         return textOutImpl(this, hdc, x, y, text);
     }
 
     drawText(hdc: number, text: string, rect?: { left: number; top: number; right: number; bottom: number }, format?: number): DrawTextLayout | null {
         return drawTextImpl(this, hdc, text, rect, format);
+    }
+
+    getGlyphOutline(hdc: number, char: string, uFormat: number, scale = 1): GlyphOutlineResult | null {
+        return getGlyphOutlineImpl(this, hdc, char, uFormat, scale);
     }
 
     private ensureState(hdc: number): {

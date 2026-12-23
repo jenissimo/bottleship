@@ -8,6 +8,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 function fixture(): { root: string; game: string; output: string } {
     const logs = resolve("logs"); mkdirSync(logs, { recursive: true });

@@ -7,19 +7,29 @@ import { MSSSample } from "./types";
 import {
     ensureDriverHandle, getBytesPerSecond, getMemory, makeView,
     setSampleStatus, updateSampleMemory, refreshSampleLenDone,
-    readFilenameArg, isEncodedFormat, MSS_SAMPLE_STRUCT_SIZE, isMp3,
+    readFilenameArg, isEncodedFormat, MSS_SAMPLE_STRUCT_SIZE, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS, isMp3,
     computeSampleVolumes, getPlaybackLengthBytes, writeSamplePosition,
 } from "./helpers";
 import {
     AILSOUNDINFO_SIZE, DIG_F_16BITS_MASK, DIG_F_ADPCM_MASK, DIG_F_STEREO_MASK,
-    convertToFloat, decodeAudioFile, readAilSoundInfo,
+    convertToFloat, decodeAudioFile, readAilSoundInfo, syncSampleRate,
 } from "./audio-decode";
 import { playSample, updateSamplePlayback, stopRingBuffer, resumeRingBuffer, seekRingBuffer, applySample3D } from "./playback-engine";
 import { System } from "../../core/system";
+import { armStreamingRing, releaseRingBuffer } from "./playback-engine";
+import { restartSampleBufferPlayback, updateSampleBufferPlayback } from "./sample-buffer-playback";
 import { i32ToFloat } from "../../../audio/audio-ring-buffer";
 import { ensureListener3D, writeListener3D } from "./spatial";
 import { decodeRawSampleImage } from "./raw-sample-cache";
 import { clampLevel, f32Arg, levelsToVolumePan, pan127ToPanLevel, panLevelToPan127, volumePanToLevels } from "./volume-levels";
+
+// Deferred notifications belong to the registration that observed consumption.
+// Reset/change must revoke them even if the guest later reuses the same function.
+function cancelPendingSampleEOB(ctx: MSSContext, handle: number): void {
+    for (let i = ctx.pendingEOBCallbacks.length - 1; i >= 0; i--) {
+        if (ctx.pendingEOBCallbacks[i]!.handle === handle) ctx.pendingEOBCallbacks.splice(i, 1);
+    }
+}
 
 const tagAt = (d: Uint8Array, o: number, tag: string): boolean => {
     if (d.length < o + tag.length) return false;
@@ -136,7 +146,6 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             volume: 127,
             pan: 64,
             playbackRate: 1.0,
-            playbackRateHz: 22050,
             loopCount: 1,
             isPlaying: false,
             isStopped: false,
@@ -158,8 +167,9 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         const handle = args[0];
         const sample = ctx.samples.get(handle);
         if (sample) {
-            // Stop playback
-            if (sample.isPlaying || sample.isStopped) {
+            // Stop playback and drop buffered PCM ownership before handle reuse.
+            if (sample.bufferPlayback) releaseRingBuffer(sample.id);
+            else if (sample.isPlaying || sample.isStopped) {
                 if (!stopRingBuffer(sample.id)) {
                     self.postMessage({ type: "audio_stop", payload: { id: sample.id } });
                 }
@@ -187,19 +197,24 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             return 1;
         }
 
-        // Stop current playback if active
-        if (sampleObj.isPlaying || sampleObj.isStopped) {
+        // A later ordinary sample must not inherit the old circular streaming ring.
+        if (sampleObj.bufferPlayback) releaseRingBuffer(sampleObj.id);
+        else if (sampleObj.isPlaying || sampleObj.isStopped) {
             if (!stopRingBuffer(sampleObj.id)) {
                 self.postMessage({ type: "audio_stop", payload: { id: sampleObj.id } });
             }
         }
 
+        cancelPendingSampleEOB(ctx, handle);
+
         // Reset runtime state to defaults
+        sampleObj.eobCallback = undefined;
+        sampleObj.bufferPlayback = undefined;
+        sampleObj.streamBuffers = undefined;
         sampleObj.volume = 127;
         sampleObj.pan = 64;
-        sampleObj.playbackRate = 1.0;
-        sampleObj.playbackRateHz = 22050;
-        resetSampleLoopState(sampleObj);
+        sampleObj.sampleRate = 22050;
+        resetSampleDefaults(sampleObj);
         sampleObj.isPlaying = false;
         sampleObj.isStopped = false;
         sampleObj.pendingStart = false;
@@ -229,6 +244,8 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             Logger.warn(LogCategory.SYSTEM, `MSS32: _AIL_start_sample@4: Invalid sample`);
             return 0;
         }
+
+        if (sampleObj.bufferPlayback) return restartSampleBufferPlayback(ctx, sampleObj);
 
         if (sampleObj.isStopped) {
             if (!resumeRingBuffer(sampleObj.id)) {
@@ -295,7 +312,10 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
         const sampleObj = ctx.samples.get(handle);
         if (sampleObj?.isPlaying) {
-            if (!stopRingBuffer(sampleObj.id)) {
+            if (sampleObj.bufferPlayback) {
+                updateSampleBufferPlayback(ctx, sampleObj);
+                armStreamingRing(ctx, sampleObj, false);
+            } else if (!stopRingBuffer(sampleObj.id)) {
                 self.postMessage({ type: "audio_pause", payload: { id: sampleObj.id } });
             }
             sampleObj.isPlaying = false;
@@ -471,15 +491,8 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         Logger.log(LogCategory.SYSTEM, `MSS32: _AIL_set_sample_playback_rate@8: handle=0x${args[0].toString(16)} rate=${args[1]}`);
         const s = ctx.samples.get(args[0]);
         if (!s) return 0;
-        const base = Math.max(1, s.sampleRate | 0);
-        const hz = Math.max(1, args[1] | 0);
-        s.playbackRateHz = hz;
-        s.playbackRate = hz / base;
-        const m = getMemory(ctx);
-        const view = new DataView(m.buffer, m.byteOffset, m.byteLength);
-        // Dual-write: legacy +0x34, real MSS32 +0x58
-        MemoryGuard.writeUint32(m, view, s.handle + 0x34, hz >>> 0, "MSS32:set_rate:legacy");
-        MemoryGuard.writeUint32(m, view, s.handle + 0x58, hz >>> 0, "MSS32:set_rate:real");
+        s.playbackRateHz = Math.max(1, args[1] | 0);
+        syncSampleRate(ctx, s);
         if (s.isPlaying) updateSamplePlayback(ctx, s);
         return 0;
     };
@@ -537,7 +550,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         // prior use of the voice persists, so every reused voice loops forever and
         // the pool saturates — i.e. every one-shot SFX loops. (mss.h SAMPLE.loop_count
         // doc: "1=one-shot, 0=indefinite".)
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
 
         if (filePtr) {
             const memSize = mem.byteLength;
@@ -602,7 +615,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             return 0;
         }
         // Auto-init the sample like real Miles (see _AIL_set_sample_file@12).
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
 
         if (fileName) {
             Logger.verbose(LogCategory.SYSTEM, `MSS32: Loading sample file: "${fileName}"`);
@@ -634,11 +647,6 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
     // leaves the voice allocated, "configured" into nothing, and silent while every status
     // the guest can read says PLAYING.
     //
-    // `format` is the DIG_F_* bitmask AIL_WAV_info emits (this module's own convention,
-    // and what _AIL_decompress_ADPCM@12 already reads); WAVE_FORMAT_IMA_ADPCM (17) is
-    // accepted too since it cannot collide with a DIG_F value (0..7). DIG_F says only
-    // "ADPCM or not" — which ADPCM flavour comes from the AIL_WAV_info that described
-    // this same buffer, exactly as decompress_ADPCM resolves it.
     const setSampleInfo: ThunkImplementation = (ctxThunk, mem, args) => {
         const handle = args[0];
         const infoPtr = args[1];
@@ -666,11 +674,11 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
             return 0;
         }
 
-        const isAdpcm = (info.format & DIG_F_ADPCM_MASK) !== 0 || info.format === 17;
+        const isAdpcm = (info.format & DIG_F_ADPCM_MASK) !== 0 || info.format === 17 || (info.format === 2 && info.bits === 4);
         const channels = info.channels > 0 ? info.channels : ((info.format & DIG_F_STEREO_MASK) ? 2 : 1);
         const bits = info.bits > 0 ? info.bits : (isAdpcm ? 4 : ((info.format & DIG_F_16BITS_MASK) ? 16 : 8));
         const formatTag = isAdpcm
-            ? (ctx.wavFormatByDataPtr.get(info.dataPtr) ?? 17)
+            ? (ctx.wavFormatByDataPtr.get(info.dataPtr) ?? (info.format === 2 ? 2 : 17))
             : (bits === 32 ? 3 : 1);
         // block_size describes an ADPCM block and is meaningless for PCM, where the frame
         // size is fixed by channels x bits. Apps leave it uninitialized on the PCM path —
@@ -682,14 +690,14 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
         // Real Miles auto-inits the sample here, same as set_sample_file — loop state goes
         // back to the one-shot default, or a reused voice inherits the last sound's looping.
-        resetSampleLoopState(sampleObj);
+        resetSampleDefaults(sampleObj);
         sampleObj.isStopped = false;
 
         sampleObj.fileData = mem.slice(info.dataPtr, info.dataPtr + info.dataLen);
         sampleObj.fileDataAllocated = false;
         sampleObj.fileDataAddress = info.dataPtr;
-        sampleObj.fileFormat = "wav";
-        sampleObj.sampleRate = info.rate > 0 ? info.rate : 22050;
+        sampleObj.fileFormat = "sample-info";
+        syncSampleRate(ctx, sampleObj, info.rate > 0 ? info.rate : 22050);
         sampleObj.channels = channels;
         sampleObj.bitsPerSample = bits;
         sampleObj.formatTag = formatTag;
@@ -911,6 +919,16 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         return count;
     };
 
+    exports["_AIL_register_EOB_callback@8"] = (ctxThunk, _mem, args) => {
+        const sample = ctx.samples.get(args[0] >>> 0);
+        if (!sample) return 0;
+        const previous = sample.eobCallback ?? 0;
+        const callback = args[1] >>> 0;
+        if (callback === 0 || callback !== previous) cancelPendingSampleEOB(ctx, sample.handle);
+        sample.eobCallback = callback;
+        return previous;
+    };
+
     // _AIL_register_EOS_callback@8(sample, EOS) -> previous callback.
     // The callback lives in the GUEST's sample struct at +0x4C, which is where
     // invokeEOSCallback reads it from — an app may set it either way, so the API
@@ -925,14 +943,11 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         return previous === 0xFFFFFFFF ? 0 : previous;
     };
 
-    // _AIL_sample_user_data@8(sample, index) -> value. The slot lives in the GUEST
-    // sample struct at +0x40 + index*4, which an app may write directly, so read it
-    // back from there rather than from our own copy.
     exports["_AIL_sample_user_data@8"] = (ctxThunk, mem, args) => {
         const sample = args[0] >>> 0;
         const index = args[1] | 0;
-        if (index < 0 || !ctx.samples.has(sample)) return 0;
-        const offset = sample + 0x40 + index * 4;
+        if (index < 0 || index >= MSS_SAMPLE_USER_DATA_SLOTS || !ctx.samples.has(sample)) return 0;
+        const offset = sample + MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
         if (!MemoryGuard.isValidRange(mem, offset, 4)) return 0;
         return new DataView(mem.buffer, mem.byteOffset, mem.byteLength).getUint32(offset, true);
     };
@@ -942,12 +957,13 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
         const sample = args[0];
         const index = args[1] | 0;
         const value = args[2] >>> 0;
+        if (index < 0 || index >= MSS_SAMPLE_USER_DATA_SLOTS) return 0;
         const sampleObj = ctx.samples.get(sample);
         if (!sampleObj) return 0;
         if (!sampleObj.userData) sampleObj.userData = [];
         sampleObj.userData[index] = value;
 
-        const offset = 0x40 + index * 4;
+        const offset = MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
         if (MemoryGuard.isValidRange(mem, sample + offset, 4)) {
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
             view.setUint32(sample + offset, value, true);
@@ -1224,15 +1240,10 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
 // ==================== Private helpers ====================
 
-/**
- * Reset a sample's loop state to the one-shot default (loop_count=1), mirroring how
- * real Miles AIL_set_sample_file auto-inits the sample for the new file. Called from
- * the set-file handlers so a stale loop_count left on a reused voice (e.g. a prior
- * looping sound, or a value set once at pool init) can't silently turn a one-shot
- * into an infinite loop. Genuinely looping sounds re-assert their count by calling
- * AIL_set_sample_loop_count AFTER set_file, exactly as on real Miles.
- */
-function resetSampleLoopState(sample: MSSSample): void {
+/** A new file or AILSOUNDINFO auto-initializes the voice. A raw address keeps the caller's rate. */
+function resetSampleDefaults(sample: MSSSample): void {
+    sample.playbackRateHz = undefined;
+    sample.playbackRate = 1;
     sample.loopCount = 1;
     sample.loopStartBytes = undefined;
     sample.loopEndBytes = undefined;
@@ -1259,9 +1270,9 @@ function initSampleStruct(view: DataView, handle: number, driverHandle: number):
     view.setUint32(handle + 0x08, SMP_DONE, true);       // status = SMP_DONE
     view.setUint32(handle + 0x28, 1, true);               // loopCount = 1
     view.setInt32(handle + 0x3C, -2, true);                // sentinel 0xFFFFFFFE
-    view.setUint32(handle + 0x40, 1, true);               // userData[0]
-    view.setUint32(handle + 0x44, 1, true);               // userData[1]
-    view.setUint32(handle + 0x48, 0, true);               // userData[2]
+    view.setUint32(handle + 0x40, 1, true);               // playback reset field
+    view.setUint32(handle + 0x44, 1, true);               // playback reset field
+    view.setUint32(handle + 0x48, 0, true);               // playback reset field
     view.setInt32(handle + 0x4C, -1, true);                // EOS callback = none
     view.setUint32(handle + 0x58, 22050, true);           // playbackRate = 22050 Hz
     view.setUint32(handle + 0x5C, 127, true);             // volume = max

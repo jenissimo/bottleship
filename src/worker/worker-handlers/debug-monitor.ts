@@ -344,7 +344,7 @@ export function handleDebugMonitorMessage(message: any): boolean {
     // D3D8 renders through the shared FFP executor; when there's no ddraw module
     // (d3d8-only title) the toggle must reach the adapter's own executor instance.
     for (const d3d8Device of d3d8Devices.values()) {
-      d3d8Device.renderer.setDebugToggle(toggle, enabled, value);
+      d3d8Device.setDebugToggle(toggle, enabled, value);
     }
 
     self.postMessage({ type: "gpu_debug_toggle", ok: true, toggle, enabled, value });

@@ -4,6 +4,7 @@
 import { type HleDispatcher, ThunkImplementation, FastPathImplementation } from '../../../core/thunking/thunk-dispatcher';
 import { TimeService } from '../../../runtime/time';
 import { fileTimeOf } from '../../../runtime/filesystem/file-time';
+import { publishFsChange, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_LAST_WRITE } from '../../../runtime/filesystem/fs-change';
 import { Logger, LogCategory } from '../../../core/logger';
 import { System } from '../../../core/system';
 import { WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION } from '../../../core/scheduler/types';
@@ -517,7 +518,12 @@ function initTimeFunctions(): void {
         Logger.verbose(LogCategory.KERNEL32,
             `SetFileTime(hFile=0x${hFile.toString(16)}, create=${lpCreationTime ? '0x' + lpCreationTime.toString(16) : 'NULL'}, access=${lpLastAccessTime ? '0x' + lpLastAccessTime.toString(16) : 'NULL'}, write=${lpLastWriteTime ? '0x' + lpLastWriteTime.toString(16) : 'NULL'})`);
 
-        // Stub: report success but don't actually change timestamps in VFS
+        // Timestamps are not stored; the change is still published, as NT reports it.
+        const fh = System.getInstance().resourceProvider.getFileHandle(hFile) as { vfsHandle?: { path: string } } | null;
+        if (fh?.vfsHandle) {
+            publishFsChange(fh.vfsHandle.path, (lpCreationTime ? FILE_NOTIFY_CHANGE_CREATION : 0)
+                | (lpLastAccessTime ? FILE_NOTIFY_CHANGE_LAST_ACCESS : 0) | (lpLastWriteTime ? FILE_NOTIFY_CHANGE_LAST_WRITE : 0));
+        }
         return 1; // TRUE
     };
 

@@ -6,10 +6,13 @@ export interface MSSSample {
     handle: number;
     fileData: Uint8Array | null;
     decodedData: Float32Array | null;
-    streamBuffers?: { ptr: number; size: number; inUse: boolean }[];
+    streamBuffers?: { ptr: number; size: number; inUse: boolean; endFrame?: number }[];
+    eobCallback?: number;
+    /** Live double-buffered input; capture refuses this pending host PCM state. */
+    bufferPlayback?: { submittedFrames: number; writtenFrames: number; pending: Array<{ data: Float32Array; at: number }>; chunks: Array<{ slot: number; data: Float32Array; endFrame: number }>; ending: boolean };
     userData?: number[];
     totalBytes?: number;
-    fileFormat?: "wav" | "mp3" | "ogg" | "raw" | "unknown";
+    fileFormat?: "sample-info" | "wav" | "mp3" | "ogg" | "raw" | "unknown";
     /** Last AIL_set_sample_type (format, flags); undefined until the app declares one. */
     sampleTypeFormat?: number;
     sampleTypeFlags?: number;
@@ -137,6 +140,7 @@ export interface MSSStream {
     fileData: Uint8Array | null;
     decodedData: Float32Array | null;
     filename: string | null;
+    embedded?: { at: number; length: number };
     fileFormat?: "wav" | "mp3" | "ogg" | "raw" | "unknown";
     sampleRate: number;
     channels: number;
@@ -151,6 +155,8 @@ export interface MSSStream {
     playbackRateHz?: number;
     loopCount: number;
     pcmBytes?: number;
+    remainingPasses?: number;
+    playbackGeneration?: number;
     streamDummyBuffer?: number; // Allocated dummy buffer for stream struct
     isPlaying: boolean;
     isPaused: boolean;
@@ -163,6 +169,9 @@ export interface MSSStream {
     encodedDurationMs?: number;
     /** Incremental source (one open handle + a ring), or null for a whole-file stream. */
     source?: MSSStreamSource | null;
+    /** An app archive entry cannot be reopened by VFS, even after callbacks are removed. */
+    viaAppCallbacks?: boolean;
+    deferredMp3?: import("./deferred-mp3").DeferredMp3;
 }
 
 // MIDI/XMIDI sequence handle (stub — no actual playback)

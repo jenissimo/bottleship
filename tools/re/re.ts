@@ -22,9 +22,10 @@
  *    loadSymbols(module, symbols) so breakOnSymbol('mod!Func') works.
  */
 
-import { existsSync, openSync } from "node:fs";
+import { existsSync, mkdirSync, openSync } from "node:fs";
 import { delimiter as PATH_DELIM, join } from "node:path";
 import { ensureReEnv } from "./bootstrap";
+import { reProjectRoot } from "./paths";
 
 // Overridable so the service-down path stays exercisable (point it at a dead port); the
 // default is what every caller and the spawned service use.
@@ -88,7 +89,7 @@ function localDoctor(): Record<string, unknown> {
         repoLocalGhidraDir: existsSync(join(repo, ".ghidra")),
         repoLocalJdkOrVenvDir: existsSync(join(repo, ".ghidra-home")),
         peDisasFallback: existsSync(join(repo, "tools", "pe-disas.py")),
-        projectRoot: process.env.BS_RE_PROJECT_ROOT || join(repo, "tmp", "ghidra_project"),
+        projectRoot: reProjectRoot(repo),
         serviceLog: join(repo, ".ghidra-home", "re-service.log"),
         hint: "run `bun tools/re/re.ts start <binary>`; it bootstraps Ghidra + JDK 21 + pyghidra if missing",
     };
@@ -105,10 +106,13 @@ async function startService(binary?: string): Promise<void> {
         // pyghidra python. Cross-platform — no powershell dependency on POSIX.
         const env = await ensureReEnv();
         const script = `${HERE}/re-service.py`;
+        const projectRoot = reProjectRoot(join(HERE, "..", ".."));
+        mkdirSync(projectRoot, { recursive: true });
         const childEnv: Record<string, string> = {
             ...(process.env as Record<string, string>),
             GHIDRA_INSTALL_DIR: env.ghidraDir,
             JAVA_HOME: env.javaHome,
+            BS_RE_PROJECT_ROOT: projectRoot,
             PATH: `${env.javaHome}/bin${PATH_DELIM}${process.env.PATH ?? ""}`,
         };
         // Detached so the warm service outlives this CLI process; stdio → log file.

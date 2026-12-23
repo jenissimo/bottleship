@@ -18,7 +18,9 @@ import { mat4Multiply } from "./opengl32/context";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
+/** @transient(scratch for one float64 conversion, written before every read) */
 const _dvBuf = new ArrayBuffer(8);
+/** @transient(view over the float64 scratch above) */
 const _dv = new DataView(_dvBuf);
 
 function readF64(args: number[], slot: number): number {
@@ -63,7 +65,10 @@ function mat4Ortho(
     out[15] = 1;
 }
 
+/** @transient(matrix scratch, fully written before each multiply) */
 const _tempMat = new Float32Array(16);
+// @transient(scratch output of gluPickMatrix, overwritten on every call)
+const _pickOut = new Float32Array(16);
 
 function multiplyCurrentMatrix(process: Process, temp: Float32Array): void {
     const gl32 = process.getModule("opengl32") as OpenGL32 | undefined;
@@ -117,8 +122,37 @@ const GLU_ERRORS: Record<number, string> = {
 
 // ---- Quadric state ----
 
+export interface GluQuadric {
+    normals: number;
+    texture: boolean;
+    orientation: number;
+    drawStyle: number;
+}
+
+export interface GluState {
+    nextQuadricId: number;
+    quadrics: Array<[number, GluQuadric]>;
+}
+
+/** @participant(opengl32) */
 let nextQuadricId = 1;
-const quadrics = new Map<number, { normals: number; texture: boolean; orientation: number; drawStyle: number }>();
+/** @participant(opengl32) */
+const quadrics = new Map<number, GluQuadric>();
+
+export function captureGluState(): GluState {
+    return {
+        nextQuadricId,
+        quadrics: [...quadrics].map(([id, q]) => [id, { normals: q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle }]),
+    };
+}
+
+export function restoreGluState(state: GluState): void {
+    quadrics.clear();
+    for (const [id, q] of state.quadrics) {
+        quadrics.set(id, { normals: q.normals, texture: q.texture, orientation: q.orientation, drawStyle: q.drawStyle });
+    }
+    nextQuadricId = state.nextQuadricId;
+}
 
 export class Glu32 implements IModule {
     name = "glu32";
@@ -127,6 +161,49 @@ export class Glu32 implements IModule {
     private gluStringPtr = 0;
 
     initialize(process: Process): void {
+        // GLU picking post-multiplies the current matrix by translation * scale.
+        // Arguments remain raw stdcall words, as for the other GLU double APIs.
+        this.exports["gluPickMatrix"] = (_ctx, _mem, args) => {
+            const x = readF64(args, 0), y = readF64(args, 2);
+            const width = readF64(args, 4), height = readF64(args, 6);
+            if (width <= 0 || height <= 0) return 0;
+            const gl = process.getModule("opengl32") as OpenGL32 | undefined;
+            const ctx = gl?.getContext();
+            if (!gl || !ctx) return 0;
+            if (ctx.immediateMode) { ctx.error = 0x0502 /* GL_INVALID_OPERATION */; return 0; }
+            const ptr = args[8] >>> 0, mem = process.getCurrentMemory();
+            if (!ptr || ptr + 16 > mem.byteLength) return 0;
+            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            const vx = view.getInt32(ptr, true), vy = view.getInt32(ptr + 4, true);
+            const vw = view.getInt32(ptr + 8, true), vh = view.getInt32(ptr + 12, true);
+            if (ctx.compilingList !== null && !ctx.replayingList) {
+                // GLU expands into GL matrix operations. Let the existing wrappers
+                // own scalar arguments and honor COMPILE / COMPILE_AND_EXECUTE;
+                // never retain the caller's viewport pointer in the display list.
+                const words = (x: number, y: number, z: number): number[] => {
+                    const out: number[] = [];
+                    for (const value of [x, y, z]) {
+                        _dv.setFloat64(0, value, true);
+                        out.push(_dv.getUint32(0, true), _dv.getUint32(4, true));
+                    }
+                    return out;
+                };
+                gl.exports["glTranslated"]!(_ctx, mem, words((vw + 2 * (vx - x)) / width, (vh + 2 * (vy - y)) / height, 0));
+                gl.exports["glScaled"]!(_ctx, mem, words(vw / width, vh / height, 1));
+                return 0;
+            }
+            _tempMat.fill(0);
+            _tempMat[0] = vw / width;
+            _tempMat[5] = vh / height;
+            _tempMat[10] = _tempMat[15] = 1;
+            _tempMat[12] = (vw + 2 * (vx - x)) / width;
+            _tempMat[13] = (vh + 2 * (vy - y)) / height;
+            const cur = ctx.currentMatrix();
+            mat4Multiply(_pickOut, cur, _tempMat);
+            cur.set(_pickOut);
+            return 0;
+        };
+
 
         // ==================== gluPerspective ====================
         // void gluPerspective(GLdouble fovy, GLdouble aspect, GLdouble zNear, GLdouble zFar)
@@ -531,6 +608,10 @@ export class Glu32 implements IModule {
     reset(): void {
         quadrics.clear();
         nextQuadricId = 1;
+        this.dropCachedStrings();
+    }
+
+    dropCachedStrings(): void {
         this.errorStringPtrs.clear();
         this.gluStringPtr = 0;
     }

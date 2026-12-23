@@ -1,5 +1,5 @@
 import { type DlsCollection, type DlsInstrument, type DlsWave, parseDls } from "@bottleship/formats/dmusic/dls";
-import { hasCompressedWaves, parseSoundFont } from "@bottleship/formats/dmusic/sf2";
+import { hasCompressedWaves, parseSoundFont, WAVE_FORMAT_OGG_VORBIS } from "@bottleship/formats/dmusic/sf2";
 import { DEPLOYMENT_CONFIG_URL, loadDeploymentConfig } from "../../../deployment-config";
 import { Logger, LogCategory } from "../logger";
 import { System } from "../system";
@@ -94,7 +94,7 @@ const decoding = new Map<DlsWave, Promise<void>>();
 function decodeWaves(collection: DlsCollection, indices: number[]): Promise<void> {
     const todo = indices.filter((index) => {
         const wave = collection.waves[index];
-        return wave && wave.formatTag !== 1 && !decoding.has(wave);
+        return wave?.formatTag === WAVE_FORMAT_OGG_VORBIS && !decoding.has(wave);
     });
     const waves = todo.map((index) => collection.waves[index]!);
     if (todo.length > 0) {
@@ -139,7 +139,7 @@ function decodeInstrument(collection: DlsCollection, inst: DlsInstrument, progre
     return pending;
 }
 
-async function decodeRest(collection: DlsCollection): Promise<void> {
+export async function ensureGmBankSamples(collection: DlsCollection): Promise<void> {
     for (const inst of collection.instruments) {
         await decodeInstrument(collection, inst, () => undefined);
     }
@@ -153,13 +153,13 @@ async function fromUrl(url: string): Promise<DlsCollection | null> {
     if (!parsed) throw new Error("not a SoundFont or DLS bank");
     if (hasCompressedWaves(parsed)) {
         if (!webCodecsVorbisPresent()) throw new Error("no Vorbis decoder in this browser");
-        const first = parsed.waves.findIndex((w) => w && w.formatTag !== 1);
+        const first = parsed.waves.findIndex((w) => w?.formatTag === WAVE_FORMAT_OGG_VORBIS);
         if (first >= 0) {
             await decodeWaves(parsed, [first]);
             if (!parsed.waves[first]) throw new Error("Vorbis decoding unsupported");
         }
         setWaveDecoder(decodeInstrument);
-        setTimeout(() => void decodeRest(parsed), BACKGROUND_DECODE_DELAY_MS);
+        setTimeout(() => void ensureGmBankSamples(parsed), BACKGROUND_DECODE_DELAY_MS);
     }
     return parsed;
 }

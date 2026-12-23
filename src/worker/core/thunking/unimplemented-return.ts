@@ -34,6 +34,12 @@ const VALUES: Record<UnimplementedReturn, number> = {
     mcierror: MCIERR_UNSUPPORTED_FUNCTION,
     win32Status: ERROR_CALL_NOT_IMPLEMENTED,
     ntstatus: 0xC0000002,
+    configret: 0x34,
+    win32NotConnected: 2250,
+    win32NoNetwork: 1222,
+    win32InvalidHandle: 6,
+    sspiInvalidHandle: 0x80090301,
+    sspiPackageNotFound: 0x80090305,
     unresolvable: 0,
 };
 

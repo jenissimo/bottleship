@@ -44,6 +44,7 @@ import type { HleReportEntry, HookedFunction, LibMatch, PatchHandle, ShadowHookS
 interface ManagerInit {
     dispatcher: ThunkDispatcher;
     thunkGenerator: ThunkGenerator;
+    disabledLibId?: string;
     /** Late-bound so we can grab a fresh cpu handle at patch time. */
     getCpu: () => any;
     getMemory: () => Uint8Array | null;
@@ -165,7 +166,8 @@ class LibHleManager {
         const cfg = EmulatorConfig.getInstance().hleLibs;
         if (!cfg.enable) return false;
 
-        let patched = this.replaceNativeLeaves(module, cfg.logOnly);
+        this.replaceNativeLeaves(module, cfg.logOnly);
+        let patched = false;
 
         const descriptors = libRegistry.getAll();
         if (descriptors.length === 0) {
@@ -178,6 +180,8 @@ class LibHleManager {
         Logger.log(LogCategory.SYSTEM, `[HLE-lib] onModuleLoaded ${module.name} base=0x${module.baseAddress.toString(16)} size=${module.size} sections=[${sectionSummary}]`);
 
         for (const desc of descriptors) {
+            if (desc.id === this.init.disabledLibId) continue;
+
             // Per-library opt-out.
             const libCfg = (cfg as any)[desc.id] as { enable?: boolean } | undefined;
             if (libCfg && libCfg.enable === false) continue;
@@ -217,20 +221,18 @@ class LibHleManager {
     }
 
     /** Kill switch for A/B: `setWorkerFlag('__noNativeLeaves', true)` before the image loads. */
-    private replaceNativeLeaves(module: LoadedPEModule, logOnly: boolean): boolean {
-        if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return false;
+    private replaceNativeLeaves(module: LoadedPEModule, logOnly: boolean): void {
+        if ((globalThis as { __noNativeLeaves?: boolean }).__noNativeLeaves === true) return;
         const image = this.init?.getMemory();
-        if (!image) return false;
+        if (!image) return;
         if (logOnly) {
             for (const s of findNativeLeaves(image, module)) {
                 Logger.log(LogCategory.SYSTEM, `[HLE-lib] logOnly=true — native leaf ${s.crt} ${s.name} @ 0x${s.address.toString(16)} NOT replaced`);
             }
-            return false;
+            return;
         }
-        const before = this.nativeLeafSites.length;
         this.nativeLeafSites.push(...applyNativeLeaves(image, module));
-        this.nativeLeafSites.push(...applyNativeSplices(image, module));
-        return this.nativeLeafSites.length > before;
+        this.nativeLeafSites.push(...applyNativeSplices(image, module, System.getInstance().process?.thunkMemoryManager?.stubAllocator));
     }
 
     getNativeLeafSites(): NativeLeafSite[] {

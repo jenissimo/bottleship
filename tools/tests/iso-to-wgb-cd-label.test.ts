@@ -9,6 +9,8 @@ import { join, resolve, sep } from "node:path";
 import { discLabelForCdPath } from "@bottleship/repack/disc-label";
 import { IsoImage, LAYOUT_ISO, readVolumeLabel } from "@bottleship/formats/iso";
 import { BufferSource } from "@bottleship/formats/unpack/source";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 /** Volume descriptors only: [sector, type, label bytes, joliet escape?]; 255 terminates. */
 function descriptors(...vds: Array<[number, number, Uint8Array, boolean?]>): IsoImage {

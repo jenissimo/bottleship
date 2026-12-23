@@ -10,8 +10,15 @@ import { setD3D9FloatCapabilityContract } from "./shared/float-format-policy";
 import { setD3D9VolumeCapabilityContract } from "./shared/volume-policy";
 import { setD3D9MsaaCapabilityContract } from "./d3d9/multisample";
 import { setD3D9WebGpuCapabilityLimits } from "./shared/webgpu-capability-limits";
-import { coversTarget, overlayDestRect, publishComputedPresentRect } from "./shared/present-geometry";
+import {
+    appendOverlayRectQuads, coversTarget, guestViewOnPlane, overlayDestRect, presentedClientPlacement, publishComputedPresentRect, wholePlaneView,
+} from "./shared/present-geometry";
+
 import { instrumentGpuDeviceCensus } from "./shared/gpu-memory-census";
+import { pipelineLibrary } from "./shared/pipeline-library";
+
+/** A placement with no area: nothing of the source is drawn. */
+const NOTHING: readonly [number, number, number, number] = [0, 0, 0, 0];
 
 /** Backoff between requestDevice attempts while recovering, in ms. The list also fixes how
  *  many attempts there are: a GPU that has not come back by ~4s is gone, and retrying past
@@ -22,7 +29,26 @@ const RECREATE_BACKOFF_MS = [0, 100, 250, 500, 1000, 2000];
 const OVERLAY_DEST_SCRATCH = new Float32Array(24);
 
 export class WebGPUBackend implements RenderBackend {
-    readonly kind = "webgpu";
+    static supports(backend: RenderBackend | null | undefined): backend is WebGPUBackend {
+        return backend?.kind === "webgpu" || backend?.kind === "webgl2";
+    }
+
+    private webgl2 = false;
+    get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
+
+    async initializeWebGL2(canvas: OffscreenCanvas, handoff = false): Promise<void> {
+        const { createWebGL2Device } = await import("../webgl2/device");
+        const { context, device } = await createWebGL2Device(canvas, handoff);
+        this.webgl2 = true;
+        this.context = context;
+        this.format = "rgba8unorm";
+        this.device = device;
+        this.queue = device.queue;
+        this.bcSupported = false;
+        this.configureContext();
+        this.createDeviceResources();
+    }
+
     private device: GPUDevice | null = null;
     private queue: GPUQueue | null = null;
     private context: GPUCanvasContext | null = null;
@@ -44,7 +70,9 @@ export class WebGPUBackend implements RenderBackend {
     /** Positioned quad for an overlay plane that does not cover the whole target. */
     private overlayDestVertexBuffer: GPUBuffer | null = null;
     /** The rect the quad above currently holds — it only moves on a resize/mode change. */
-    private overlayDestVertexRect = { x: -1, y: -1, w: -1, h: -1, outW: -1, outH: -1 };
+    private overlayDestVertexRect = { x: -1, y: -1, w: -1, h: -1, outW: -1, outH: -1, u0: 0, v0: 0, u1: 1, v1: 1 };
+    /** UV rectangle of a cropped screen-plane present, reused. */
+    private readonly screenPlaneUv: [number, number, number, number] = [0, 0, 1, 1];
     /** getCanvasSize result, reused: it is read several times per frame. */
     private canvasSize = { width: 0, height: 0 };
     
@@ -69,6 +97,7 @@ export class WebGPUBackend implements RenderBackend {
     // Unified present / post-process chain (gamma, user color grade, FXAA, scaling, post-FX).
     // Owns what the old per-backend gamma pipeline used to. Created in initialize().
     private postFx: PostFxChain | null = null;
+    private gammaLut: Float32Array | null = null;
 
 
     /** Set while a replacement device is being requested — the retry is single-flight. */
@@ -77,7 +106,7 @@ export class WebGPUBackend implements RenderBackend {
     private forcingLoss = false;
 
     async initialize(canvas: OffscreenCanvas): Promise<void> {
-        if (!("gpu" in navigator)) {
+        if (!navigator.gpu) {
             throw new Error("WebGPU unavailable: navigator.gpu is absent — this browser/worker does not expose the WebGPU API.");
         }
         const device = await this.requestDevice();
@@ -95,6 +124,12 @@ export class WebGPUBackend implements RenderBackend {
 
     /** Replace only the presentation surface: textures, pipelines and guest state survive. */
     attachCanvas(canvas: OffscreenCanvas): void {
+        if (this.webgl2) {
+            (this.context as GPUCanvasContext & { attach(target: OffscreenCanvas): void }).attach(canvas);
+            this.screenMirror?.destroy();
+            this.screenMirror = null;
+            return;
+        }
         const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
         if (!context || !this.device) throw new Error('Cannot attach child display without a WebGPU context/device');
         this.context?.unconfigure();
@@ -136,6 +171,7 @@ export class WebGPUBackend implements RenderBackend {
     private async adoptDevice(device: GPUDevice): Promise<void> {
         // Byte census for harness `footprint` (estimates; see gpu-memory-census.ts).
         instrumentGpuDeviceCensus(device);
+        pipelineLibrary.attach(device);
         this.device = device;
         this.bcSupported = device.features.has("texture-compression-bc");
         this.queue = device.queue;
@@ -189,6 +225,7 @@ export class WebGPUBackend implements RenderBackend {
         if (!this.device || !this.format) return;
         this.postFx = new PostFxChain(this.device, () => EmulatorConfig.getInstance().quality);
         this.postFx.setFormat(this.format);
+        this.postFx.updateGammaLut(this.gammaLut);
     }
 
     /**
@@ -210,7 +247,7 @@ export class WebGPUBackend implements RenderBackend {
         this.overlayVertexBuffer = null;
         this.overlayBindGroup = null;
         this.overlayDestVertexBuffer = null;
-        this.overlayDestVertexRect = { x: -1, y: -1, w: -1, h: -1, outW: -1, outH: -1 };
+        this.overlayDestVertexRect = { x: -1, y: -1, w: -1, h: -1, outW: -1, outH: -1, u0: 0, v0: 0, u1: 1, v1: 1 };
         this.rectsVertexBuffer = null;
         this.rectsVertexBufferCapacity = 0;
         this.statsTexture = null;
@@ -534,6 +571,7 @@ export class WebGPUBackend implements RenderBackend {
         target: GPUTextureView,
         encoder: GPUCommandEncoder,
         rects: Array<{ x: number; y: number; w: number; h: number }>,
+        wholePlane = false,
     ): void {
         if (!this.device || !this.queue || rects.length === 0) return;
 
@@ -544,9 +582,6 @@ export class WebGPUBackend implements RenderBackend {
         const { width: outW, height: outH } = this.getCanvasSize();
         if (outW <= 0 || outH <= 0) return;
         const dest = overlayDestRect(outW, outH);
-        const sx = dest.w / screenW;
-        const sy = dest.h / screenH;
-
         this.updateOverlayTexture(overlay);
         if (!this.overlayTextureView) return;
 
@@ -556,34 +591,9 @@ export class WebGPUBackend implements RenderBackend {
             this.overlayBindGroup = null;
         }
 
-        // Build one quad per rect: position in NDC, UV = same rect in overlay space.
         const verts: number[] = [];
-        for (const r of rects) {
-            // Clamp to overlay bounds
-            const x = Math.max(0, Math.min(r.x, screenW));
-            const y = Math.max(0, Math.min(r.y, screenH));
-            const x2 = Math.max(x, Math.min(r.x + r.w, screenW));
-            const y2 = Math.max(y, Math.min(r.y + r.h, screenH));
-            if (x2 - x <= 0 || y2 - y <= 0) continue;
-
-            const nx0 = ((dest.x + x * sx) / outW) * 2 - 1;
-            const nx1 = ((dest.x + x2 * sx) / outW) * 2 - 1;
-            const ny1 = 1 - ((dest.y + y * sy) / outH) * 2;   // top edge
-            const ny0 = 1 - ((dest.y + y2 * sy) / outH) * 2;  // bottom edge
-            const u0 = x / screenW;
-            const u1 = x2 / screenW;
-            const v0 = y / screenH;   // top
-            const v1 = y2 / screenH;  // bottom
-
-            verts.push(
-                nx0, ny0, u0, v1,
-                nx1, ny0, u1, v1,
-                nx1, ny1, u1, v0,
-                nx0, ny0, u0, v1,
-                nx1, ny1, u1, v0,
-                nx0, ny1, u0, v0,
-            );
-        }
+        appendOverlayRectQuads(verts, rects, screenW, screenH,
+            wholePlane ? wholePlaneView(screenW, screenH) : guestViewOnPlane(screenW, screenH), dest, outW, outH);
         if (verts.length === 0) return;
 
         const vertices = new Float32Array(verts);
@@ -698,14 +708,18 @@ export class WebGPUBackend implements RenderBackend {
      * are placed in the same content rect the presented frame went to — not stretched over the
      * whole host canvas, which is sized from the host container and is a different space.
      */
-    renderOverlay(target: GPUTextureView, encoder: GPUCommandEncoder): void {
+    renderOverlay(target: GPUTextureView, encoder: GPUCommandEncoder, wholePlane = false): void {
         if (!this.device || !this.overlayTextureView) {
             return;
         }
 
         const { width: outW, height: outH } = this.getCanvasSize();
         const dest = overlayDestRect(outW, outH);
-        const full = coversTarget(dest, outW, outH);
+        const planeW = this.overlayTexture?.width ?? 0, planeH = this.overlayTexture?.height ?? 0;
+        const view = wholePlane ? wholePlaneView(planeW, planeH) : guestViewOnPlane(planeW, planeH);
+        const full = coversTarget(dest, outW, outH) && view.whole;
+        const u0 = view.whole ? 0 : view.x / planeW, u1 = view.whole ? 1 : (view.x + view.w) / planeW;
+        const v0 = view.whole ? 0 : view.y / planeH, v1 = view.whole ? 1 : (view.y + view.h) / planeH;
 
         // Ensure pipeline exists (recreate if format changed)
         if (!this.overlayPipeline || this.overlayPipelineFormat !== this.format) {
@@ -735,14 +749,17 @@ export class WebGPUBackend implements RenderBackend {
             });
         }
         renderPass.setBindGroup(0, this.overlayBindGroup);
-        renderPass.setVertexBuffer(0, full ? this.getVertexBuffer() : this.getOverlayDestVertexBuffer(dest, outW, outH));
+        renderPass.setVertexBuffer(0, full
+            ? this.getVertexBuffer()
+            : this.getOverlayDestVertexBuffer(dest, outW, outH, u0, v0, u1, v1));
         renderPass.draw(6, 1, 0, 0);
         renderPass.end();
     }
 
-    /** A full-quad-UV quad positioned at `dest` (pixels) inside a `outW x outH` target. */
+    /** A quad positioned at `dest` (pixels) inside a `outW x outH` target, sampling the given UV rect. */
     private getOverlayDestVertexBuffer(
         dest: { x: number; y: number; w: number; h: number }, outW: number, outH: number,
+        u0: number, v0: number, u1: number, v1: number,
     ): GPUBuffer {
         const x0 = (dest.x / outW) * 2 - 1;
         const x1 = ((dest.x + dest.w) / outW) * 2 - 1;
@@ -750,16 +767,17 @@ export class WebGPUBackend implements RenderBackend {
         const y0 = 1 - ((dest.y + dest.h) / outH) * 2;
         const c = this.overlayDestVertexRect;
         if (this.overlayDestVertexBuffer && c.x === dest.x && c.y === dest.y &&
-            c.w === dest.w && c.h === dest.h && c.outW === outW && c.outH === outH) {
+            c.w === dest.w && c.h === dest.h && c.outW === outW && c.outH === outH &&
+            c.u0 === u0 && c.v0 === v0 && c.u1 === u1 && c.v1 === v1) {
             return this.overlayDestVertexBuffer;
         }
         const verts = OVERLAY_DEST_SCRATCH;
-        verts[0] = x0; verts[1] = y0; verts[2] = 0; verts[3] = 1;
-        verts[4] = x1; verts[5] = y0; verts[6] = 1; verts[7] = 1;
-        verts[8] = x1; verts[9] = y1; verts[10] = 1; verts[11] = 0;
-        verts[12] = x0; verts[13] = y0; verts[14] = 0; verts[15] = 1;
-        verts[16] = x1; verts[17] = y1; verts[18] = 1; verts[19] = 0;
-        verts[20] = x0; verts[21] = y1; verts[22] = 0; verts[23] = 0;
+        verts[0] = x0; verts[1] = y0; verts[2] = u0; verts[3] = v1;
+        verts[4] = x1; verts[5] = y0; verts[6] = u1; verts[7] = v1;
+        verts[8] = x1; verts[9] = y1; verts[10] = u1; verts[11] = v0;
+        verts[12] = x0; verts[13] = y0; verts[14] = u0; verts[15] = v1;
+        verts[16] = x1; verts[17] = y1; verts[18] = u1; verts[19] = v0;
+        verts[20] = x0; verts[21] = y1; verts[22] = u0; verts[23] = v0;
         if (!this.overlayDestVertexBuffer) {
             this.overlayDestVertexBuffer = this.device!.createBuffer({
                 size: verts.byteLength,
@@ -767,16 +785,18 @@ export class WebGPUBackend implements RenderBackend {
             });
         }
         this.queue!.writeBuffer(this.overlayDestVertexBuffer, 0, verts);
-        this.overlayDestVertexRect = { x: dest.x, y: dest.y, w: dest.w, h: dest.h, outW, outH };
+        const c2 = this.overlayDestVertexRect;
+        c2.x = dest.x; c2.y = dest.y; c2.w = dest.w; c2.h = dest.h; c2.outW = outW; c2.outH = outH;
+        c2.u0 = u0; c2.v0 = v0; c2.u1 = u1; c2.v1 = v1;
         return this.overlayDestVertexBuffer;
     }
 
     /**
      * Blit an external canvas onto a target texture view (Combined operation)
      */
-    blit(source: OffscreenCanvas, target: GPUTextureView, encoder: GPUCommandEncoder): void {
+    blit(source: OffscreenCanvas, target: GPUTextureView, encoder: GPUCommandEncoder, wholePlane = false): void {
         this.updateOverlayTexture(source);
-        this.renderOverlay(target, encoder);
+        this.renderOverlay(target, encoder, wholePlane);
     }
 
     /**
@@ -793,7 +813,13 @@ export class WebGPUBackend implements RenderBackend {
         viewportHeight?: number,
         clearColor?: GPUColor,
         useNearestFilter?: boolean,
-        present?: { srcW?: number; srcH?: number; outW?: number; outH?: number; toCanvas?: boolean }
+        present?: {
+            srcW?: number; srcH?: number; outW?: number; outH?: number; toCanvas?: boolean;
+            /** The source is an image of the whole guest screen: show the host view's part of it. */
+            screenPlane?: boolean;
+            /** The source is an image of a windowed device's client area: show it where that lies in the host view. */
+            clientPlane?: boolean;
+        }
     ): void {
         if (!this.device || !this.format) return;
         Logger.verbose(LogCategory.SYSTEM, `WebGPUBackend: drawTexture opaque=${opaque}`);
@@ -810,11 +836,31 @@ export class WebGPUBackend implements RenderBackend {
             // offscreen), and publishing from those made the rect alternate between two spaces.
             // Opt-in, and cross-checked against the canvas: a flag on a target that is not the
             // canvas publishes nothing, which degrades to the full-canvas fallback.
+            let srcW = present?.srcW, srcH = present?.srcH;
+            let sourceUv: readonly [number, number, number, number] | undefined;
+            let destPlace: readonly [number, number, number, number] | undefined;
+            if (present?.clientPlane) {
+                const placed = presentedClientPlacement();
+                if (!placed.whole) {
+                    srcW = placed.viewW; srcH = placed.viewH;
+                    destPlace = placed.empty ? NOTHING : placed.place;
+                    sourceUv = placed.uv;
+                }
+            } else if (present?.screenPlane && srcW && srcH) {
+                const view = guestViewOnPlane(srcW, srcH);
+                if (!view.whole) {
+                    const uv = this.screenPlaneUv;
+                    uv[0] = view.x / srcW; uv[1] = view.y / srcH;
+                    uv[2] = (view.x + view.w) / srcW; uv[3] = (view.y + view.h) / srcH;
+                    sourceUv = uv;
+                    srcW = view.w; srcH = view.h;
+                }
+            }
             if (present?.toCanvas) {
                 const canvas = this.getCanvasSize();
                 if (present.outW === canvas.width && present.outH === canvas.height) {
                     publishComputedPresentRect(
-                        present.srcW ?? 0, present.srcH ?? 0, canvas.width, canvas.height,
+                        srcW ?? 0, srcH ?? 0, canvas.width, canvas.height,
                         EmulatorConfig.getInstance().quality,
                     );
                 }
@@ -823,10 +869,12 @@ export class WebGPUBackend implements RenderBackend {
                 clearColor,
                 nearest: useNearestFilter,
                 viewport: useViewport ? { width: viewportWidth!, height: viewportHeight! } : undefined,
-                sourceWidth: present?.srcW,
-                sourceHeight: present?.srcH,
+                sourceWidth: srcW,
+                sourceHeight: srcH,
                 outputWidth: present?.outW,
                 outputHeight: present?.outH,
+                sourceUv,
+                destPlace,
             });
             return;
         }
@@ -920,9 +968,10 @@ export class WebGPUBackend implements RenderBackend {
             this.statsBindGroup = null;
         }
 
-        // Compute NDC coordinates for a 160×90 quad at top-right with 8px margin
-        const overlayW = 160;
-        const overlayH = 90;
+        // NDC quad at top-right with 8px margin, sized by the panel the overlay drew.
+        const overlayW = this.statsTexture?.width ?? 0;
+        const overlayH = this.statsTexture?.height ?? 0;
+        if (!overlayW || !overlayH) return;
         const marginX = 8;
         const marginY = 8;
 
@@ -1056,7 +1105,7 @@ export class WebGPUBackend implements RenderBackend {
      */
     updateGammaLUT(red: Float32Array, green: Float32Array, blue: Float32Array, isIdentity: boolean): void {
         if (isIdentity) {
-            this.postFx?.updateGammaLut(null);
+            this.clearGammaLUT();
             return;
         }
 
@@ -1071,7 +1120,7 @@ export class WebGPUBackend implements RenderBackend {
             Logger.warn(LogCategory.SYSTEM,
                 `[GAMMA] Degenerate all-zero ramp (max r/g/b=${maxR.toFixed(3)}/${maxG.toFixed(3)}/${maxB.toFixed(3)}); ` +
                 `suspected uninitialized guest brightness — passing through (faithful HW behavior would be a black screen).`);
-            this.postFx?.updateGammaLut(null);
+            this.clearGammaLUT();
             return;
         }
 
@@ -1087,9 +1136,15 @@ export class WebGPUBackend implements RenderBackend {
             if (!(v >= 0)) data[i] = 0;      // NaN or negative → 0
             else if (v > 1) data[i] = 1;
         }
+        this.gammaLut = data;
         this.postFx?.updateGammaLut(data);
         Logger.log(LogCategory.SYSTEM,
             `[GAMMA] ramp applied (r255=${maxR.toFixed(3)} g255=${maxG.toFixed(3)} b255=${maxB.toFixed(3)})`);
+    }
+
+    clearGammaLUT(): void {
+        this.gammaLut = null;
+        this.postFx?.updateGammaLut(null);
     }
 
     private getSampler(): GPUSampler {

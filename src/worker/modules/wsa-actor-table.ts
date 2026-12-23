@@ -1,18 +1,29 @@
-import { WsaSocketTable, WsaFailure, WsaOwnedSocketOutcomeUnknown, WsaUdpReceiveFailure, WSA, type WsaAddress, type WsaNativeIoLease, type WsaIoPurpose } from "./wsa-network";
+import { WsaSocketTable, WsaFailure, WsaOwnedSocketOutcomeUnknown, WsaUdpReceiveFailure, WSA, type WsaAddress, type WsaNativeIoLease, type WsaIoPurpose, type WsaEventTarget, type WsaEventNotifier, type WsaIdleDatagram, type WsaDatagramRestore } from "./wsa-network";
 import type { LanNetwork } from "../net/lan-network";
 import { TCP_SEGMENT } from "../net/netplay-wire";
 import { WSA_ACTOR_MAILBOX_BYTES, WSA_ACTOR_HEADER_BYTES, WSA_ACTOR_PENDING, WSA_ACTOR_DONE, WSA_ACTOR_ERROR, WSA_ACTOR_CANCELLED, WSA_ACTOR_EXECUTING,
-    actorRequestFits, decodeActorValue, copyActorUdpReceiveError, type WsaActorClientBoot, type WsaActorNotification, type WsaActorRoute } from "./wsa-actor-protocol";
+    actorRequestFits, actorAnswerHolds, actorAnswerKey, decodeActorValue, copyActorUdpReceiveError, type WsaActorClientBoot, type WsaActorNotification, type WsaActorRoute } from "./wsa-actor-protocol";
 type State = ReturnType<WsaSocketTable["get"]>;
 export interface WsaActorTable extends WsaSocketTable { duplicate(socket: number, targetPid: number): number; importDuplicate(reservedHandle: number): number; }
 const commands = new Set(["openForSavestate","advanceHandles","socket","socketOwned","acceptOwned","isValid","isConnected","nativeListenerSnapshot","nativeListenerCurrent","maxMessageSize","bind","closesocket","listen","cancelListen","acceptError","accept","adoptAccepted","disconnect","deferAccepted","rejectAccepted","connect","cancelConnect","send","sendto","receive","recv","recvfrom","shutdown","setHandleFlags","setOobInline","setKeepAlive","setNoDelay","setUdpConnReset","setV6Only","getMulticastOption","setMulticastOption","changeMulticastMembership","setNonBlocking","readable","writable","exceptional","atMark","bytesAvailable","enumEvents"]);
+/** A guest polling with an ever-changing length must not grow the answers without bound. */
+const ANSWER_LIMIT = 256;
 /** Each command is an immediate kernel operation; blocking guest calls wait on readiness after this returns. */
 export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorClientBoot | (()=>WsaActorClientBoot)): WsaActorTable {
     const local = new WsaSocketTable(network), listeners = new Set<() => void>(), notifications = new Map<number, (bit:number,error:number)=>void>();
     let generation = 0, nativeGeneration = 0, closed = false;
     let boot = typeof initialBoot === "function" ? initialBoot() : initialBoot;
     const changed = () => { for (const callback of [...listeners]) callback(); };
+    // Answers given at `answersRevision`, good while the actor's revision cell still holds it.
+    const answers = new Map<string, { error: number; value?: unknown }>();
+    let answersRevision = 0, revisionCell = new Int32Array(new SharedArrayBuffer(4)), cellAnnounced = false;
+    const remember = (key: string, answer: { error: number; value?: unknown }) => {
+        const revision = Atomics.load(header, 2);
+        if (revision !== answersRevision || answers.size >= ANSWER_LIMIT) { answers.clear(); answersRevision = revision; }
+        if (revision) answers.set(key, answer);
+    };
     const attach = (current:WsaActorClientBoot) => {
+        answers.clear(); answersRevision = 0; revisionCell = new Int32Array(new SharedArrayBuffer(4)); cellAnnounced = false;
         current.port.onmessage = ({ data }: MessageEvent<WsaActorNotification>) => {
             if(boot!==current)return;
             if (data?.type === "changed") changed();
@@ -42,9 +53,15 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
         renew();
         if (expectedBoot && expectedBoot !== boot) throw new WsaFailure(WSA.ENETDOWN);
         if (closed) throw new WsaFailure(WSA.ENETDOWN);
+        const key = (globalThis as { __noWsaAnswerReuse?: boolean }).__noWsaAnswerReuse ? undefined : actorAnswerKey(command, args, nativeHandleOnly);
+        if (key !== undefined && answersRevision && Atomics.load(revisionCell, 0) === answersRevision) {
+            const known = answers.get(key);
+            if (known?.error) throw new WsaFailure(known.error);
+            if (known) return known.value;
+        }
         if (!actorRequestFits(args)) throw new WsaFailure(WSA.EMSGSIZE);
-        Atomics.store(header, 1, 0); Atomics.store(header, 0, WSA_ACTOR_PENDING);
-        try { boot.port.postMessage({ type: "request", command, args, routes, mailbox, ...(nativeHandleOnly ? { nativeHandleOnly: true } : {}) }); }
+        Atomics.store(header, 2, 0); Atomics.store(header, 1, 0); Atomics.store(header, 0, WSA_ACTOR_PENDING);
+        try { boot.port.postMessage({ type: "request", command, args, routes, mailbox, ...(nativeHandleOnly ? { nativeHandleOnly: true } : {}), ...(cellAnnounced ? {} : { revisionCell: revisionCell.buffer }) }); cellAnnounced = true; }
         catch { closed = true; throw new WsaFailure(WSA.ENETDOWN); }
         const deadline = performance.now() + 5000;
         for (;;) {
@@ -70,12 +87,14 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
                                 { ip6: Uint8Array.from(from.address), scopeId: from.scopeId ?? 0, flowInfo: from.flowInfo ?? 0 }),
                         });
                     }
+                    if (key !== undefined && actorAnswerHolds(command, args, result.error)) remember(key, { error: result.error });
                     throw new WsaFailure(result.error);
                 }
                 if(ownedMutation && (!result || !Number.isInteger(result.handle) || result.handle<=0 ||
                     !Number.isInteger(result.object) || result.object<=0)) {
                     closed=true;throw new WsaOwnedSocketOutcomeUnknown(WSA.ENETDOWN);
                 }
+                if (key !== undefined && actorAnswerHolds(command, args, 0, result)) remember(key, { error: 0, value: result });
                 return result;
             }
             const remaining = deadline - performance.now();
@@ -168,9 +187,27 @@ export function createWsaActorTable(network: LanNetwork, initialBoot: WsaActorCl
         hasFileObject(objectId: number) { try { return !!call("hasFileObject", [objectId], [], true); } catch { return false; } },
         get, subscribe(callback:()=>void) { listeners.add(callback); return () => listeners.delete(callback); },
         reset() { try { if (!closed) call("reset", []); } catch { closed = true; /* A retired guest has already released its references. */ } finally { generation++; notifications.clear(); properties.clear(); nativeProperties.clear(); changed(); } },
-        configureEvents(socket:number, mask:number, notify?:(bit:number,error:number)=>void) {
+        configureEvents(socket:number, mask:number, notify?:(bit:number,error:number)=>void, target?:WsaEventTarget) {
             if (notify) notifications.set(socket, notify); else notifications.delete(socket);
-            call("configureEvents", [socket, mask]);
+            call("configureEvents", [socket, mask, notify ? target : undefined]);
+        },
+        restoreIdleDatagrams(items:WsaIdleDatagram[], notifierFor:(socket:number,target:WsaEventTarget)=>WsaEventNotifier):WsaDatagramRestore {
+            const created:number[]=[];
+            for (const item of items) {
+                try {
+                    const handle=call("restoreDatagram",[item]) as number;
+                    created.push(handle);
+                    if (item.config.events.target) notifications.set(handle, notifierFor(handle, item.config.events.target));
+                } catch (error) {
+                    for (const handle of created) {
+                        notifications.delete(handle); properties.delete(handle); nativeProperties.delete(handle);
+                        try { call("discardDatagram",[handle]); } catch { continue; }
+                    }
+                    return { failed: { handle: item?.handle, error: error instanceof WsaFailure ? error.code : WSA.ENOBUFS } };
+                }
+            }
+            changed();
+            return { failed: null };
         },
         duplicate(socket:number,targetPid:number) { return call("duplicate",[socket,targetPid]); },
         importDuplicate(reservedHandle:number) { return call("import",[reservedHandle]); },

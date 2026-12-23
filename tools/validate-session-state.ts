@@ -50,7 +50,7 @@
  *   participants, not census items):
  *   - Rust/WASM statics in v86 and in the AOT;
  *   - the AudioWorklet on the main thread;
- *   - the D3D9 render worker;
+ *   - the split render worker;
  *   - the io-worker.
  */
 

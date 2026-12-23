@@ -14,6 +14,9 @@ import {
     d3d9TextureStageSlot, isD3D9TextureStage, D3D9_TEXTURE_SLOT_COUNT,
 } from "../../src/worker/backends/webgpu/d3d9/d3d9-state-tracker";
 
+import { KeyedStateBlockRecorder } from "../../src/worker/backends/webgpu/shared/state-block-recorder";
+import { d3d8EntryKey, type D3D8StateBlockEntry } from "../../src/worker/backends/webgpu/d3d8/d3d8-state-block";
+
 describe("D3D9StateBlockRecorder", () => {
     test("captures DXVK pixel/vertex memberships without leaking ALL-only state", () => {
         const device = {
@@ -132,6 +135,38 @@ describe("D3D9StateBlockRecorder", () => {
         expect(entries[2]).toEqual({ op: "fvf", value: 0x112 });
     });
 
+    test("overlapping constant ranges are one range, and the later value wins", () => {
+        const recorder = new D3D9StateBlockRecorder();
+        const vectors = (...v: number[]) => new Float32Array(v.flatMap(x => [x, x, x, x]));
+        const record = (start: number, ...v: number[]) =>
+            recorder.record({ op: "vertexShaderConstantF", start, data: vectors(...v) });
+        recorder.begin();
+        record(0, 1, 2, 3, 4);
+        record(1, 5);
+        record(0, 1, 6, 3, 4);                                      // over c1 again
+        record(8, 7);                                               // touches nothing
+        record(3, 8, 9);                                            // overlaps the end
+        recorder.record({ op: "pixelShaderConstantF", start: 1, data: vectors(1) });
+        recorder.record({ op: "vertexShaderConstantB", start: 2, data: new Int32Array([1, 1]) });
+        recorder.record({ op: "vertexShaderConstantB", start: 3, data: new Int32Array([0, 1]) });
+        recorder.record({ op: "vertexShaderConstantB", start: 5, data: new Int32Array([1]) });
+        expect(recorder.end()).toEqual([
+            { op: "vertexShaderConstantF", start: 8, data: vectors(7) },
+            { op: "vertexShaderConstantF", start: 0, data: vectors(1, 6, 3, 8, 9) },
+            { op: "pixelShaderConstantF", start: 1, data: vectors(1) },
+            { op: "vertexShaderConstantB", start: 2, data: new Int32Array([1, 0, 1]) },
+            { op: "vertexShaderConstantB", start: 5, data: new Int32Array([1]) },
+        ]);
+    });
+
+    test("D3D8 merges its constant ranges the same way", () => {
+        const recorder = new KeyedStateBlockRecorder<D3D8StateBlockEntry>(d3d8EntryKey);
+        recorder.begin();
+        recorder.record({ op: "psConstant", start: 0, data: new Float32Array(8).fill(1) });
+        recorder.record({ op: "psConstant", start: 1, data: new Float32Array(4).fill(2) });
+        expect(recorder.end()).toEqual([{ op: "psConstant", start: 0, data: new Float32Array([1, 1, 1, 1, 2, 2, 2, 2]) }]);
+    });
+
     test("ignores records outside an active block", () => {
         const recorder = new D3D9StateBlockRecorder();
         recorder.record({ op: "renderState", state: 1, value: 2 });
@@ -153,7 +188,7 @@ describe("D3D9StateBlockRecorder", () => {
             setNPatchMode(value: number): number { segments = value; return 0; },
             getNPatchMode(): number { return segments; },
         };
-        applyStateBlockEntries(fake as never, entries, new Uint8Array());
+        applyStateBlockEntries(fake as never, entries);
         expect(segments).toBe(8);
 
         segments = 3;

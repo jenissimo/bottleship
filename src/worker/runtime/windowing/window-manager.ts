@@ -2,7 +2,7 @@
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import { MessageQueue } from './message-queue';
-import type { Message, MessageQueueState } from './message-queue';
+import type { Message, MessageQueueState, QuitSource } from './message-queue';
 import { pickSaved, type FieldPolicy } from '../../savestate/participant';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 
@@ -130,7 +130,11 @@ export class WindowManager {
 
     /** Optional point-based mouse routing override (user32 dialog-overlay registers it
      *  to prefer live native dialogs over a DDraw flip chain). Returns hwnd or 0. */
+    // Native menu tracking can target a window outside its client rectangle.
+    private nonClientMouseTargetResolver: ((screenX: number, screenY: number) => number) | null = null;
     private mouseTargetResolver: ((screenX: number, screenY: number) => number) | null = null;
+    private overlayFormResolver: ((screenX: number, screenY: number) => number) | null = null;
+    private overlayFormKeyResolver: (() => number) | null = null;
 
     /**
      * The parent → children sibling list, front to back. Win32 has ONE sibling order
@@ -144,6 +148,7 @@ export class WindowManager {
     private windowStateProvider: ((hwnd: number) => { visible: boolean; disabled: boolean } | undefined) | null = null;
     private activationObservers: ((hwnd: number) => void)[] = [];
     private foregroundQueueObservers: ForegroundQueueObserver[] = [];
+    private foregroundWindowObservers: (() => void)[] = [];
 
     constructor() { }
 
@@ -194,8 +199,17 @@ export class WindowManager {
         this.messageQueue.restoreState(s);
     }
 
+    registerNonClientMouseTargetResolver(resolver: (screenX: number, screenY: number) => number): void {
+        this.nonClientMouseTargetResolver = resolver;
+    }
+
     registerMouseTargetResolver(resolver: (screenX: number, screenY: number) => number): void {
         this.mouseTargetResolver = resolver;
+    }
+
+    registerOverlayFormResolver(resolver: (screenX: number, screenY: number) => number, keyResolver?: () => number): void {
+        this.overlayFormResolver = resolver;
+        this.overlayFormKeyResolver = keyResolver ?? null;
     }
 
     registerChildZOrderProvider(provider: (parentHwnd: number) => number[] | undefined): void {
@@ -233,6 +247,11 @@ export class WindowManager {
      * Observers are deduped by identity so a re-`initialize()` on a game switch cannot
      * grow a second copy of the same one.
      */
+    /** Called after the foreground WINDOW changed, also between windows of one thread. */
+    registerForegroundWindowObserver(observer: () => void): void {
+        if (!this.foregroundWindowObservers.includes(observer)) this.foregroundWindowObservers.push(observer);
+    }
+
     registerForegroundQueueObserver(observer: ForegroundQueueObserver): void {
         if (!this.foregroundQueueObservers.includes(observer)) this.foregroundQueueObservers.push(observer);
     }
@@ -250,6 +269,7 @@ export class WindowManager {
         const nextThreadId = next ? (this.windows.get(next)?.creatorThreadId ?? 0) : 0;
         this.foregroundHwnd = next;
         this.foregroundThreadId = nextThreadId;
+        if (prevHwnd !== next) for (const observer of this.foregroundWindowObservers) observer();
         if ((prevHwnd !== 0) === (next !== 0) && prevThreadId === nextThreadId) return;
         const prev = prevHwnd ? { hwnd: prevHwnd, threadId: prevThreadId } : null;
         const incoming = next ? { hwnd: next, threadId: nextThreadId } : null;
@@ -274,18 +294,30 @@ export class WindowManager {
      * before this is consulted.
      */
     getMouseTargetWindow(screenX: number, screenY: number): WindowObject | undefined {
-        const fromPoint = this.windowFromPoint(screenX, screenY);
-        if (fromPoint) {
-            const win = this.windows.get(fromPoint);
-            if (win) return win;
+        const nonClient = this.nonClientMouseTargetResolver?.(screenX, screenY) ?? 0;
+        if (nonClient) {
+            const target = this.windows.get(nonClient);
+            if (target?.visible && !this.isDisabled(target)) return target;
         }
-        // Fallback: dialog-overlay point router (Phase 5 will retire this).
+        const fromPoint = this.windowFromPoint(screenX, screenY);
+        const form = this.overlayFormResolver?.(screenX, screenY) ?? 0;
+        if (form && fromPoint !== form && !this.isDescendantOf(fromPoint, form)) {
+            const win = this.windows.get(form);
+            if (win && win.visible) {
+                return this.windows.get(this.descendToChildAtPoint(form, win.rect.x, win.rect.y, screenX, screenY)) ?? win;
+            }
+        }
+        const hit = fromPoint ? this.windows.get(fromPoint) : undefined;
+        if (hit && !this.isDisabled(hit)) return hit;
         const hwnd = this.mouseTargetResolver?.(screenX, screenY) ?? 0;
         if (hwnd) {
             const win = this.windows.get(hwnd);
-            if (win && win.visible) return win;
+            if (win && win.visible) {
+                const inner = this.windows.get(this.descendToChildAtPoint(hwnd, win.rect.x, win.rect.y, screenX, screenY));
+                return inner ?? win;
+            }
         }
-        return undefined;
+        return hit;
     }
 
     /**
@@ -697,6 +729,12 @@ export class WindowManager {
      * Falls back to the active window (and then the legacy topmost) when no focus is set.
      */
     getKeyboardTargetWindow(): WindowObject | undefined {
+        const form = this.overlayFormKeyResolver?.() ?? 0;
+        const formActive = form !== 0 && (this.activeHwnd === form || this.isDescendantOf(this.activeHwnd, form));
+        if (formActive && this.focusHwnd !== form && !this.isDescendantOf(this.focusHwnd, form)) {
+            const win = this.windows.get(form);
+            if (win && win.visible) return win;
+        }
         const focus = this.windows.get(this.focusHwnd);
         if (focus && focus.visible) return focus;
         const active = this.windows.get(this.activeHwnd);
@@ -809,6 +847,20 @@ export class WindowManager {
         this.removeFromZOrder(hwnd);
         const idx = this.zOrder.indexOf(ia >>> 0); // recompute (removeFromZOrder may shift)
         this.zOrder.splice(idx + 1, 0, hwnd);
+    }
+
+    /** Live list for synchronous queries. Use getZOrder() across callbacks. */
+    get desktopZOrder(): readonly number[] {
+        return this.zOrder;
+    }
+
+    /** Query the desktop sibling list without allocating a snapshot for each GetWindow call. */
+    getZOrderWindow(hwnd: number, relation: 'first' | 'last' | 'next' | 'prev'): number {
+        const idx = this.zOrder.indexOf(hwnd);
+        if (idx < 0) return 0;
+        const target = relation === 'first' ? 0 : relation === 'last' ? this.zOrder.length - 1
+            : relation === 'next' ? idx + 1 : idx - 1;
+        return this.zOrder[target] ?? 0;
     }
 
     /** Top-level Z-order snapshot, front→back (diagnostics / tests). */
@@ -941,6 +993,10 @@ export class WindowManager {
         this.messageQueue.setInputPollCallback(callback);
     }
 
+    setQuitSource(source: QuitSource | null): void {
+        this.messageQueue.setQuitSource(source);
+    }
+
     setKeyStateCallback(callback: (packed: Uint8Array, threadId: number) => void): void {
         this.messageQueue.setKeyStateCallback(callback);
     }
@@ -959,6 +1015,10 @@ export class WindowManager {
 
     restorePendingMouseMove(msg: Message): void {
         this.messageQueue.restorePendingMouseMove(msg);
+    }
+
+    setHitTest(msg: Message, hit: number): void {
+        this.messageQueue.setHitTest(msg, hit);
     }
 
     hasMessages(msgMin = 0, msgMax = 0, callerThreadId = 0): boolean {
@@ -993,7 +1053,17 @@ export class WindowManager {
         return this.messageQueue.hasWaiters();
     }
 
+    /** Threads blocking in GetMessage (waitForMessage) right now. */
+    messageWaiterThreadIds(): number[] {
+        return this.messageQueue.waiterThreadIds();
+    }
+
     // Legacy compatibility
+    /** See MessageQueue.takeNewMouseMove. */
+    takeNewMouseMove(callerThreadId: number): boolean {
+        return this.messageQueue.takeNewMouseMove(callerThreadId);
+    }
+
     hasPendingMoveSetCursor(msgMin = 0, msgMax = 0, callerThreadId = 0): boolean {
         return this.messageQueue.hasPendingMoveSetCursor(msgMin, msgMax, callerThreadId);
     }

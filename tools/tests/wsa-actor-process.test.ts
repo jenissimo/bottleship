@@ -5,8 +5,9 @@ import { createWsaActorTable } from "../../src/worker/modules/wsa-actor-table";
 import { ipv4Address, WSA } from "../../src/worker/modules/wsa-network";
 import { actorRequestFits } from "../../src/worker/modules/wsa-actor-protocol";
 import { waitOperation } from "../../src/worker/modules/wsa-network-api";
-const delay=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean){const deadline=Date.now()+5000;while(!check()){if(Date.now()>deadline)throw Error("Actor readiness timeout");await delay(5);}}
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
+const until = waitOn(lanTraffic);
 function process(host:RootNetworkNamespace,pid:number){
     const lease=host.createChild(pid),worker=new Worker(new URL("./fixtures/wsa-actor-process-worker.ts",import.meta.url).href,{type:"module"});let sequence=0,closed=false;
     const pending=new Map<number,{resolve(value:any):void,reject(error:unknown):void,timer:ReturnType<typeof setTimeout>}>();

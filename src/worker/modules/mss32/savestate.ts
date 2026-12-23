@@ -6,13 +6,13 @@ import { pickDefined, savestateParticipants, stateKeys, type FieldPolicy } from 
 import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import type { VfsFileHandle } from "../../runtime/filesystem/vfs";
-import type { MSSContext } from "./context";
+import type { MSSContext, MSSQuickAudio } from "./context";
 import type { MSSListener3D, MSSSample, MSSSequence, MSSStream, MSSStreamSource, MSSTimer, MSSWaveOut, RedbookHandle } from "./types";
 import { convertToFloat, decodeStreamFile, parseWav, DIG_F_ADPCM_MASK } from "./audio-decode";
 import { decodeRawSampleImage } from "./raw-sample-cache";
-import { getBytesPerSecond, isEncodedFormat } from "./helpers";
+import { getBytesPerSecond, isEncodedFormat, MSS_SAMPLE_USER_DATA_OFFSET, MSS_SAMPLE_USER_DATA_SLOTS } from "./helpers";
 import {
-    armStreamingRing, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
+    armStreamingRing, playStream, hasStreamingRing, incrementalStreamPosition, pcmRingDataBytes, pcmRingEnded, pcmRingPlayFrame,
     resetMssRingBuffers, restorePcmRing, streamingRingBytes, streamingRingFreeBytes,
 } from "./playback-engine";
 import { restoreStreamingSource, refillChainRunning } from "./stream-engine";
@@ -23,9 +23,9 @@ const DIG_PCM_SIGN = 0x0001;
 
 export const MSS_CONTEXT_FIELDS = {
     process: 'host',
-    samples: 'save', samplesById: 'derive', streams: 'save', streamsById: 'derive',
+    samples: 'save', samplesById: 'derive', streams: 'save', streamsById: 'derive', quickAudio: 'save',
     waveOuts: 'save', fileHandles: 'transient', redbookHandles: 'save', timers: 'save', sequences: 'save', ribProviders: 'save',
-    nextSampleId: 'save', nextStreamId: 'save', nextWaveOutId: 'save', nextFileHandleId: 'save', nextTimerId: 'save',
+    nextSampleId: 'save', nextStreamId: 'save', playbackGeneration: 'transient', nextWaveOutId: 'save', nextFileHandleId: 'save', nextTimerId: 'save',
     nextRedbookId: 'save', nextSequenceId: 'save',
     initialized: 'save', digitalDriverHandle: 'save', directSoundHwnd: 'save', driverDummyBuffer: 'save', driverWaveFormat: 'save',
     driverNoopStub: 'save', driverNoopTable: 'save', driverSampleArray: 'save', driverMaxSamples: 'save', driverOutputRate: 'save',
@@ -34,7 +34,7 @@ export const MSS_CONTEXT_FIELDS = {
     listener3D: 'save', listenerSab: 'host', speakerType3D: 'save', roomType3D: 'save', preferences: 'save',
     midiDriverHandle: 'save', midiMasterVolume: 'save', updateInterval: 'save', heartbeatTick: 'host', startupTime: 'derive',
     lastErrorPtr: 'save', lastErrorStr: 'save', memAllocatedByMss: 'save',
-    pendingTimerCallbacks: 'transient', pendingEOSCallbacks: 'transient', pendingStreamCallbacks: 'transient',
+    pendingTimerCallbacks: 'transient', pendingEOSCallbacks: 'transient', pendingEOBCallbacks: 'transient', pendingStreamCallbacks: 'transient',
     insideAilServe: 'transient', serveDepth: 'transient',
     wavFormatByDataPtr: 'save', fileCallbacks: 'save', memCallbacks: 'save',
     streamUserData: 'save', streamCallbacks: 'save', sequenceUserData: 'save', sequenceCallbacks: 'save', distanceFactor3D: 'save',
@@ -42,6 +42,7 @@ export const MSS_CONTEXT_FIELDS = {
 
 export const MSS_SAMPLE_FIELDS = {
     id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', streamBuffers: 'save', userData: 'save', totalBytes: 'save',
+    eobCallback: 'save', bufferPlayback: 'transient', // capture explicitly refuses live double-buffer state
     fileFormat: 'save', sampleTypeFormat: 'save', sampleTypeFlags: 'save', sampleRate: 'save', channels: 'save', bitsPerSample: 'save',
     formatTag: 'save', blockAlign: 'save', volume: 'save', pan: 'save', playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save',
     loopStartBytes: 'save', loopEndBytes: 'save', pcmBytes: 'save', isPlaying: 'save', isStopped: 'save', position: 'save',
@@ -52,11 +53,12 @@ export const MSS_SAMPLE_FIELDS = {
 } as const satisfies Record<keyof MSSSample, FieldPolicy>;
 
 export const MSS_STREAM_FIELDS = {
-    id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', filename: 'save', fileFormat: 'save', sampleRate: 'save',
+    id: 'save', handle: 'save', fileData: 'derive', decodedData: 'derive', filename: 'save', embedded: 'save', fileFormat: 'save', sampleRate: 'save',
     channels: 'save', bitsPerSample: 'save', formatTag: 'save', blockAlign: 'save', streamMemory: 'save', volume: 'save', pan: 'save',
-    playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', streamDummyBuffer: 'save', isPlaying: 'save',
+    playbackRate: 'save', playbackRateHz: 'save', loopCount: 'save', pcmBytes: 'save', remainingPasses: 'save', playbackGeneration: 'transient', streamDummyBuffer: 'save', isPlaying: 'save',
     isPaused: 'save', position: 'save', pendingStart: 'save', startTime: 'derive', lastAudioPositionTime: 'transient',
     lastAudioPositionBytes: 'transient', encodedDurationMs: 'save', source: 'derive',
+    viaAppCallbacks: 'transient', deferredMp3: 'transient', // capture refuses live archive handles
 } as const satisfies Record<keyof MSSStream, FieldPolicy>;
 
 export const MSS_STREAM_SOURCE_FIELDS = {
@@ -111,6 +113,7 @@ export interface MssSampleState {
 
 export interface MssStreamState {
     fields: StreamFields;
+    mp3?: { data: Uint8Array | string; length: number };
     loaded: boolean;
     source: SourceFields | null;
     playFrame: number;
@@ -118,6 +121,7 @@ export interface MssStreamState {
 }
 
 export interface MssState {
+    sampleUserDataOffset?: number;
     scalars: ContextScalars;
     startupAgeMs: number;
     heartbeat: number | null;
@@ -125,6 +129,7 @@ export interface MssState {
     provider3DNamePtrs: number[];
     listener3D: MSSListener3D | null;
     samples: MssSampleState[];
+    quickAudio: MSSQuickAudio[];
     streams: MssStreamState[];
     timers: TimerFields[];
     sequences: MSSSequence[];
@@ -145,13 +150,17 @@ export const MSS_SCHEMA = {
     context: MSS_CONTEXT_FIELDS, sample: MSS_SAMPLE_FIELDS, stream: MSS_STREAM_FIELDS, source: MSS_STREAM_SOURCE_FIELDS,
     timer: MSS_TIMER_FIELDS, sequence: MSS_SEQUENCE_FIELDS, redbook: MSS_REDBOOK_FIELDS, waveOut: MSS_WAVEOUT_FIELDS,
     state: stateKeys<MssState>({
-        scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
-        samples: true, streams: true, timers: true, sequences: true, redbook: true, waveOuts: true, ribProviders: true,
+        sampleUserDataOffset: true, scalars: true, startupAgeMs: true, heartbeat: true, preferences: true, provider3DNamePtrs: true, listener3D: true,
+        samples: true, quickAudio: true, streams: true, timers: true, sequences: true, redbook: true, waveOuts: true, ribProviders: true,
         memAllocatedByMss: true, wavFormatByDataPtr: true, fileCallbacks: true, memCallbacks: true, streamUserData: true,
         streamCallbacks: true, sequenceUserData: true, sequenceCallbacks: true,
     }),
+    quickState: stateKeys<MSSQuickAudio>({
+        handle: true, imageAddress: true, imageLength: true, sampleHandle: true,
+        sampleId: true, status: true, volume: true, pan: true,
+    }),
     sampleState: stateKeys<MssSampleState>({ fields: true, image: true, decode: true, decoded: true, playFrame: true, ended: true }),
-    streamState: stateKeys<MssStreamState>({ fields: true, loaded: true, source: true, playFrame: true, ended: true }),
+    streamState: stateKeys<MssStreamState>({ fields: true, mp3: true, loaded: true, source: true, playFrame: true, ended: true }),
 };
 
 const STREAM_READ_ACCESS = 0x80000000;
@@ -199,6 +208,7 @@ function elapsedStart(item: MSSSample | MSSStream): number {
 }
 
 function captureSample(s: MSSSample, mem: Uint8Array): MssSampleState {
+    if (s.bufferPlayback) throw new Error(`mss32: sample ${s.id} has live double-buffered input; try saving after releasing or reinitializing it`);
     const active = s.isPlaying || s.isStopped;
     if (active && isEncodedFormat(s.fileFormat)) {
         throw new Error(`mss32: sample ${s.id} plays ${s.fileFormat} data through the host decoder, which is not part of a v1 savestate`);
@@ -230,8 +240,18 @@ function captureSample(s: MSSSample, mem: Uint8Array): MssSampleState {
     return { fields: pickDefined(s, MSS_SAMPLE_FIELDS), image, decode, decoded, playFrame: s.isPlaying && !ended ? pcmRingPlayFrame(s.id) ?? 0 : 0, ended };
 }
 
-function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array): MSSSample {
+function restoreSample(ctx: MSSContext, st: MssSampleState, mem: Uint8Array, migrateUserData: boolean): MSSSample {
     const s: MSSSample = { ...st.fields, fileData: null, decodedData: null };
+    if (migrateUserData && s.userData) {
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        s.userData.forEach((value, index) => {
+            const at = s.handle + MSS_SAMPLE_USER_DATA_OFFSET + index * 4;
+            if (index < MSS_SAMPLE_USER_DATA_SLOTS && typeof value === "number" && MemoryGuard.isValidRange(mem, at, 4)) {
+                view.setUint32(at, value >>> 0, true);
+            }
+        });
+    }
+
     if (st.image) s.fileData = 'bytes' in st.image ? st.image.bytes : mem.slice(st.image.at, st.image.at + st.image.length);
     if (st.decode === 'saved') s.decodedData = st.decoded;
     else if (st.decode !== 'none' && s.fileData) {
@@ -249,13 +269,23 @@ function streamName(s: MSSStream): string {
     return s.filename ? `"${s.filename}"` : `${s.id} (memory image)`;
 }
 
-function captureStream(ctx: MSSContext, s: MSSStream): MssStreamState {
+function captureStream(ctx: MSSContext, s: MSSStream, blob?: (bytes: Uint8Array) => string): MssStreamState {
     const src = s.source ?? null;
+    if (!src && !s.fileData && s.viaAppCallbacks) {
+        throw new Error(`mss32: stream ${streamName(s)} holds an app file callback handle, which is not part of a v1 savestate`);
+    }
     if (src?.busy) throw new Error(`mss32: stream ${streamName(s)} is being refilled; try saving again`);
+    if (!src && !s.embedded && s.fileFormat === 'mp3' && s.fileData?.length && !s.decodedData?.length && !s.pendingStart) {
+        const bytes = s.fileData.slice();
+        return {
+            fields: pickDefined(s, MSS_STREAM_FIELDS), loaded: true, source: null, playFrame: 0, ended: false,
+            mp3: { data: blob ? blob(bytes) : bytes, length: bytes.length },
+        };
+    }
     if (!src && s.isPlaying && isEncodedFormat(s.fileFormat)) {
         throw new Error(`mss32: stream ${streamName(s)} plays ${s.fileFormat} data through the host decoder, which is not part of a v1 savestate`);
     }
-    if (!src && s.fileData && (!s.filename || ctx.fileCallbacks)) {
+    if (!src && s.fileData && (!s.filename || ctx.fileCallbacks || s.viaAppCallbacks)) {
         throw new Error(`mss32: stream ${streamName(s)} was read whole through the title's own file callbacks, which is not part of a v1 savestate`);
     }
     const fields = pickDefined(s, MSS_STREAM_FIELDS);
@@ -288,8 +318,16 @@ async function openStreamFile(s: MSSStream): Promise<VfsFileHandle> {
     return handle;
 }
 
-async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSStream> {
+async function restoreStream(ctx: MSSContext, st: MssStreamState, blob?: (key: string) => Uint8Array): Promise<MSSStream> {
     const s: MSSStream = { ...st.fields, fileData: null, decodedData: null, source: null };
+    if (st.mp3) {
+        const data = typeof st.mp3.data === 'string' ? blob?.(st.mp3.data) : st.mp3.data;
+        if (!st.loaded || st.source || s.embedded || s.pendingStart || s.fileFormat !== 'mp3' || !data?.length || data.length !== st.mp3.length) {
+            throw new Error('mss32: invalid MP3 stream image');
+        }
+        s.fileData = data.slice();
+        return s;
+    }
     if (st.source) {
         let vfsHandle: VfsFileHandle | null = null;
         if (st.source.kind === 'vfs') {
@@ -307,9 +345,21 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSSt
         const fs = System.getInstance().fileSystem;
         const handle = await openStreamFile(s);
         const size = fs.getFileSize(handle.path);
-        fs.setPosition(handle, 0, 0);
-        const data = fs.readSync(handle, size, "park-preferred") ?? await fs.read(handle, size);
+        const span = st.fields.embedded;
+        if (span && !(Number.isSafeInteger(span.at) && Number.isSafeInteger(span.length) && span.at >= 0 && span.length >= 12 && span.at + span.length <= size)) {
+            throw new Error(`mss32: stream file "${s.filename}" is ${size} bytes, the embedded audio at ${span.at}+${span.length} no longer fits`);
+        }
+        const from = span ? span.at : 0;
+        const length = span ? span.length : size;
+        fs.setPosition(handle, from, 0);
+        const data = fs.readSync(handle, length, "park-preferred") ?? await fs.read(handle, length);
         if (!data || data.length === 0) throw new Error(`mss32: stream file "${s.filename}" cannot be read again`);
+        if (span) {
+            const head = new DataView(data.buffer, data.byteOffset, data.byteLength);
+            if (data.length !== span.length || head.getUint32(0, true) !== 0x46464952 || head.getUint32(8, true) !== 0x45564157) {
+                throw new Error(`mss32: stream file "${s.filename}" no longer holds the embedded WAVE at ${span.at}`);
+            }
+        }
         s.fileData = data;
         s.pendingStart = false;
         if (!decodeStreamFile(ctx, s)) throw new Error(`mss32: stream file "${s.filename}" no longer decodes`);
@@ -320,9 +370,9 @@ async function restoreStream(ctx: MSSContext, st: MssStreamState): Promise<MSSSt
     return s;
 }
 
-export function captureMssSavestate(ctx: MSSContext): MssState {
+export function captureMssSavestate(ctx: MSSContext, blob?: (bytes: Uint8Array) => string): MssState {
     if (ctx.insideAilServe || ctx.serveDepth > 0) throw new Error('mss32: AIL_serve is running; try saving again');
-    const queued = ctx.pendingTimerCallbacks.length + ctx.pendingEOSCallbacks.length + ctx.pendingStreamCallbacks.length;
+    const queued = ctx.pendingTimerCallbacks.length + ctx.pendingEOSCallbacks.length + ctx.pendingEOBCallbacks.length + ctx.pendingStreamCallbacks.length;
     if (queued > 0) throw new Error(`mss32: ${queued} Miles callback(s) are queued for AIL_serve; try saving again`);
     if (refillChainRunning()) throw new Error('mss32: a stream refill is running through the title\'s file callbacks; try saving again');
     if (ctx.fileHandles.size > 0) {
@@ -339,6 +389,7 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
     const scalars = {} as Record<string, unknown>;
     for (const key of CONTEXT_SCALARS) scalars[key] = ctx[key];
     return {
+        sampleUserDataOffset: MSS_SAMPLE_USER_DATA_OFFSET,
         scalars: scalars as unknown as ContextScalars,
         startupAgeMs: ctx.startupTime ? performance.now() - ctx.startupTime : -1,
         heartbeat: ctx.updateInterval ?? null,
@@ -346,7 +397,8 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
         provider3DNamePtrs: [...ctx.provider3DNamePtrs],
         listener3D: ctx.listener3D ? { ...ctx.listener3D } : null,
         samples: [...ctx.samples.values()].map(s => captureSample(s, mem)),
-        streams: [...ctx.streams.values()].map(s => captureStream(ctx, s)),
+        quickAudio: [...ctx.quickAudio.values()].map(q => ({ ...q })),
+        streams: [...ctx.streams.values()].map(s => captureStream(ctx, s, blob)),
         timers: [...ctx.timers.values()].map(t => pickDefined(t, MSS_TIMER_FIELDS)),
         sequences: [...ctx.sequences.values()].map(q => ({ ...q })),
         redbook: [...ctx.redbookHandles.values()].map(rb => ({ id: rb.id, volume: rb.volume })),
@@ -366,7 +418,7 @@ export function captureMssSavestate(ctx: MSSContext): MssState {
     };
 }
 
-export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise<void> {
+export async function restoreMssSavestate(ctx: MSSContext, s: MssState, blob?: (key: string) => Uint8Array): Promise<void> {
     resetMssRingBuffers();
     Object.assign(ctx, s.scalars);
     ctx.startupTime = s.startupAgeMs < 0 ? 0 : performance.now() - s.startupAgeMs;
@@ -379,9 +431,11 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
         ensureListener3D(ctx);
         writeListener3D(ctx);
     }
+    ctx.quickAudio = new Map(s.quickAudio.map(q => [q.handle, { ...q }]));
     ctx.fileHandles.clear();
     ctx.pendingTimerCallbacks.length = 0;
     ctx.pendingEOSCallbacks.length = 0;
+    ctx.pendingEOBCallbacks.length = 0;
     ctx.pendingStreamCallbacks.length = 0;
     ctx.insideAilServe = false;
     ctx.serveDepth = 0;
@@ -409,29 +463,38 @@ export async function restoreMssSavestate(ctx: MSSContext, s: MssState): Promise
     ctx.samples = new Map();
     ctx.samplesById = new Map();
     for (const st of s.samples) {
-        const sample = restoreSample(ctx, st, mem);
+        const sample = restoreSample(ctx, st, mem, s.sampleUserDataOffset !== MSS_SAMPLE_USER_DATA_OFFSET);
         ctx.samples.set(sample.handle, sample);
         ctx.samplesById.set(sample.id, sample);
     }
     ctx.streams = new Map();
     ctx.streamsById = new Map();
     for (const st of s.streams) {
-        const stream = await restoreStream(ctx, st);
+        const stream = await restoreStream(ctx, st, blob);
         ctx.streams.set(stream.handle, stream);
         ctx.streamsById.set(stream.id, stream);
+    }
+    for (const stream of ctx.streams.values()) {
+        if (stream.fileFormat === 'mp3' && stream.fileData && stream.isPlaying && !stream.isPaused) playStream(ctx, stream);
     }
 }
 
 export function registerMssSavestate(ctx: MSSContext): () => void {
     return savestateParticipants.add({
-        id: 'mss32', version: 1, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
-        capture: () => {
+        id: 'mss32', version: 6, order: 76, covers: ['mss32'], schema: MSS_SCHEMA as unknown as SaveValue,
+        // The new stream fields describe live callbacks only and never enter a snapshot.
+        migrations: {
+            3: { schemaHash: '1ed07c699b5ae2a7', migrate: state => state },
+            4: { schemaHash: 'e800b1f2fcaa2fb0', migrate: state => state },
+            5: { schemaHash: 'bbf220ec95a19b44', migrate: state => state },
+        },
+        capture: capture => {
             try {
-                return captureMssSavestate(ctx) as unknown as SaveValue;
+                return captureMssSavestate(ctx, bytes => capture.blob(bytes)) as unknown as SaveValue;
             } catch (e) {
                 throw e instanceof CaptureRefusal ? e : new CaptureRefusal(e instanceof Error ? e.message : String(e));
             }
         },
-        restore: (saved) => restoreMssSavestate(ctx, saved as unknown as MssState),
+        restore: (saved, reader) => restoreMssSavestate(ctx, saved as unknown as MssState, key => reader.blob(key)),
     });
 }

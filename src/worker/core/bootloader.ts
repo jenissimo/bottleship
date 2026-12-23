@@ -2,6 +2,19 @@
 
 import { DllInitEntry } from './pe-loader';
 
+export const GDT_ADDRESS = 0x7e00;
+const IDT_ADDRESS = GDT_ADDRESS + 32;
+const IDT_SIZE = 256 * 8;
+const BOOT_HANDLER_SIZE = 25;
+const BOOT_HANDLERS_START = IDT_ADDRESS + IDT_SIZE;
+const UD_HANDLER_START = BOOT_HANDLERS_START + BOOT_HANDLER_SIZE;
+const GP_HANDLER_START = UD_HANDLER_START + BOOT_HANDLER_SIZE;
+const PF_HANDLER_START = GP_HANDLER_START + BOOT_HANDLER_SIZE;
+const DE_HANDLER_START = PF_HANDLER_START + 3 * BOOT_HANDLER_SIZE;
+const HANDLERS_END = DE_HANDLER_START + 4 * BOOT_HANDLER_SIZE;
+const HANDLER_LENGTH = createRecoverableFaultHandler(0, false).length;
+const DUMMY_ERROR_HANDLER_LENGTH = createRecoverableFaultHandler(0, true).length;
+
 /**
  * Marker ids for the deliberately-raised trap vectors. The low 16 bits of a 0xDEADxxxx id
  * are what the dispatcher switches on, and there 0x0003/0x0004 are already the bootloader's
@@ -10,12 +23,14 @@ import { DllInitEntry } from './pe-loader';
 export const TRAP_MARKER = {
     bp: 0xdead0103,   // vector 3, INT 3
     of: 0xdead0104,   // vector 4, INTO
+    br: 0xdead0105,   // vector 5, BOUND
 } as const;
 
 /** Vector each trap marker came from, for the dispatcher's NT-status mapping. */
 export const TRAP_MARKER_VECTOR: Record<number, number> = {
     [TRAP_MARKER.bp & 0xffff]: 3,
     [TRAP_MARKER.of & 0xffff]: 4,
+    [TRAP_MARKER.br & 0xffff]: 5,
 };
 
 // Creates a 16-bit real mode bootloader that switches to 32-bit protected mode
@@ -24,15 +39,12 @@ export const TRAP_MARKER_VECTOR: Record<number, number> = {
 export function createBootloader(
     peEntryPoint: number,
     stackPointer: number,
-    dllInits: DllInitEntry[] = []
-): { code: Uint8Array; loadAddress: number; startAddress: number } {
+    dllInits: DllInitEntry[] = [],
+    protectedModeDllTableAddress?: number,
+): { code: Uint8Array; loadAddress: number; startAddress: number; protectedEntry: number; gdtAddress: number; idtAddress: number; externalDllTable?: Uint8Array } {
     const loadAddress = 0x7c00;
     const gdtAddress = GDT_ADDRESS;
-    // IDT immediately after GDT (32 bytes for 4 entries)
-    const idtAddress = gdtAddress + 32; // 0x7E20
-    const idtSize = 256 * 8; // 2048 bytes
-    // Handlers after IDT
-    const handlersAddress = idtAddress + idtSize; // 0x8618
+    const idtAddress = IDT_ADDRESS;
 
     const code: number[] = [];
 
@@ -90,6 +102,8 @@ export function createBootloader(
     const lidtDispPos = code.length;
     code.push(0x00, 0x00, 0x00, 0x00);
 
+    // A CPU backend that installs protected-mode state directly enters here.
+    const protectedEntry = loadAddress + code.length;
     // (D) DEBUG: OUT 0xB077, 0xDEAD0003 "PM + IDT OK"
     code.push(0xb8, 0x03, 0x00, 0xad, 0xde);
     code.push(0xba, 0x77, 0xb0, 0x00, 0x00);
@@ -100,18 +114,20 @@ export function createBootloader(
     // We just ensure EM is clear, and MP/NE are set in CR0.
     code.push(0xfc); // CLD
 
-    // MOV EAX, CR0
-    code.push(0x0f, 0x20, 0xc0);
-    // AND EAX, 0xFFFFFFFB (Clear EM - Bit 2)
-    code.push(0x25, 0xfb, 0xff, 0xff, 0xff);
-    // OR EAX, 0x22 (Set MP - Bit 1, Set NE - Bit 5)
-    // NE is crucial for 32-bit FPU exception handling.
-    code.push(0x83, 0xc8, 0x22);
-    // MOV CR0, EAX
-    code.push(0x0f, 0x22, 0xc0);
+    if (protectedModeDllTableAddress === undefined) {
+        // MOV EAX, CR0
+        code.push(0x0f, 0x20, 0xc0);
+        // AND EAX, 0xFFFFFFFB (Clear EM - Bit 2)
+        code.push(0x25, 0xfb, 0xff, 0xff, 0xff);
+        // OR EAX, 0x22 (Set MP - Bit 1, Set NE - Bit 5)
+        // NE is crucial for 32-bit FPU exception handling.
+        code.push(0x83, 0xc8, 0x22);
+        // MOV CR0, EAX
+        code.push(0x0f, 0x22, 0xc0);
 
-    // FNINIT - Initialize FPU
-    code.push(0xdb, 0xe3);
+        // FNINIT - Initialize FPU
+        code.push(0xdb, 0xe3);
+    }
 
     // (F) DllMain Init Trampoline
     // Call DllMain(hModule, DLL_PROCESS_ATTACH=1, lpReserved=1) for each real DLL, walking a
@@ -168,7 +184,7 @@ export function createBootloader(
 
     // IDT Pointer (6 bytes)
     const idtrOffset = code.length;
-    const idtLimit = idtSize - 1;
+    const idtLimit = IDT_SIZE - 1;
     code.push(idtLimit & 0xff, (idtLimit >> 8) & 0xff);
     code.push(
         idtAddress & 0xff,
@@ -201,14 +217,14 @@ export function createBootloader(
     // --- Final Assembly ---
 
     // Calculate handler positions
-    const handlerSize = 25;
-    const hGenericOff = handlersAddress - loadAddress;
-    const hUdOff = hGenericOff + handlerSize;
-    const hGpOff = hUdOff + handlerSize;
-    const hPfOff = hGpOff + handlerSize;
+    const handlerSize = BOOT_HANDLER_SIZE;
+    const hGenericOff = BOOT_HANDLERS_START - loadAddress;
+    const hUdOff = UD_HANDLER_START - loadAddress;
+    const hGpOff = GP_HANDLER_START - loadAddress;
+    const hPfOff = PF_HANDLER_START - loadAddress;
     const hInt2eOff = hPfOff + handlerSize;
     const hInt80Off = hInt2eOff + handlerSize;
-    const hDeOff = hInt80Off + handlerSize; // #DE (Division Error) - recoverable
+    const hDeOff = DE_HANDLER_START - loadAddress; // #DE (divide error) - recoverable
     // Trap vectors a guest raises DELIBERATELY: INT 3 is how anti-debug code probes for a
     // debugger, INTO how compiled overflow checks report. Both must reach the guest's SEH
     // as EXCEPTION_BREAKPOINT / EXCEPTION_INT_OVERFLOW; the generic halt handler would
@@ -216,21 +232,25 @@ export function createBootloader(
     // handlers so PF_HALT_TARGET's slot arithmetic below stays valid.
     const hBpOff = hDeOff + handlerSize;    // #BP (INT 3) - recoverable
     const hOfOff = hBpOff + handlerSize;    // #OF (INTO)  - recoverable
+    const hBrOff = hOfOff + handlerSize;    // #BR (BOUND) - recoverable
 
-    const totalSize = 512 + 32 + idtSize + 1024;
+    const totalSize = 512 + 32 + IDT_SIZE + 1024;
     const finalBuffer = new Uint8Array(totalSize);
 
     if (code.length > 510) throw new Error(`Bootloader code is ${code.length} bytes; it must end before the boot signature`);
-    const dllTableOff = hOfOff + handlerSize;
-    if (dllTableOff + (dllInits.length + 1) * 8 > totalSize) {
+    const dllTableOff = hBrOff + handlerSize;
+    const externalDllTable = protectedModeDllTableAddress === undefined ? undefined : new Uint8Array((dllInits.length + 1) * 8);
+    if (!externalDllTable && dllTableOff + (dllInits.length + 1) * 8 > totalSize) {
         throw new Error(`Bootloader: ${dllInits.length} DllMain entries overflow the boot image`);
     }
-    const dllTableLinear = loadAddress + dllTableOff;
+    const dllTableLinear = protectedModeDllTableAddress ?? (loadAddress + dllTableOff);
     code[dllTablePos] = dllTableLinear & 0xff;
     code[dllTablePos + 1] = (dllTableLinear >> 8) & 0xff;
     code[dllTablePos + 2] = (dllTableLinear >> 16) & 0xff;
     code[dllTablePos + 3] = (dllTableLinear >> 24) & 0xff;
-    const tableView = new DataView(finalBuffer.buffer, dllTableOff, (dllInits.length + 1) * 8);
+    const tableView = externalDllTable
+        ? new DataView(externalDllTable.buffer)
+        : new DataView(finalBuffer.buffer, dllTableOff, (dllInits.length + 1) * 8);
     dllInits.forEach((dll, i) => {
         tableView.setUint32(i * 8, dll.baseAddress >>> 0, true);
         tableView.setUint32(i * 8 + 4, dll.entryPoint >>> 0, true);
@@ -263,13 +283,11 @@ export function createBootloader(
         createHaltHandlerBytes(0xdead0080, false),
         hInt80Off
     );
-    finalBuffer.set(
-        createRecoverableHandlerBytes(0xdead0000),
-        hDeOff
-    ); // #DE - recoverable via IRET
-    // A trap pushes no error code, so both share the #UD frame shape (dummy pushed).
+    // None of these pushes an error code, so they share the #UD frame shape (dummy pushed).
+    finalBuffer.set(createRecoverableFaultHandler(0xdead0000, true), hDeOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.bp, true), hBpOff);
     finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.of, true), hOfOff);
+    finalBuffer.set(createRecoverableFaultHandler(TRAP_MARKER.br, true), hBrOff);
 
     // Create and write IDT
     const idtBytes = createIDTBytes({
@@ -282,6 +300,7 @@ export function createBootloader(
         de: loadAddress + hDeOff,
         bp: loadAddress + hBpOff,
         of: loadAddress + hOfOff,
+        br: loadAddress + hBrOff,
     });
     finalBuffer.set(idtBytes, 512 + 32);
 
@@ -289,6 +308,10 @@ export function createBootloader(
         code: finalBuffer,
         loadAddress,
         startAddress: loadAddress,
+        protectedEntry,
+        gdtAddress,
+        idtAddress,
+        externalDllTable,
     };
 }
 
@@ -333,26 +356,6 @@ function createHaltHandlerBytes(
     // CLI; HLT; JMP $-1
     bytes.push(0xfa, 0xf4, 0xeb, 0xfe);
     return new Uint8Array(bytes);
-}
-
-/**
- * Creates a recoverable exception handler that uses IRET instead of HLT.
- * The thunk dispatcher can modify the interrupt frame on the stack to skip
- * the faulting instruction before IRET resumes execution.
- *
- * Handler: MOV EAX, thunkId; MOV EDX, 0xB077; OUT DX, EAX; IRET (12 bytes)
- */
-function createRecoverableHandlerBytes(thunkId: number): Uint8Array {
-    return new Uint8Array([
-        0xb8,                           // MOV EAX, imm32
-        thunkId & 0xff,
-        (thunkId >> 8) & 0xff,
-        (thunkId >> 16) & 0xff,
-        (thunkId >> 24) & 0xff,
-        0xba, 0x77, 0xb0, 0x00, 0x00,  // MOV EDX, 0xB077
-        0xef,                           // OUT DX, EAX
-        0xcf,                           // IRET
-    ]);
 }
 
 /**
@@ -427,10 +430,16 @@ function createRecoverablePfHandler(): Uint8Array {
 /**
  * Absolute address of the halt sequence (CLI;HLT;JMP$-1) inside the #PF handler.
  * Used by thunk dispatcher to redirect IRET on unrecoverable page faults.
- *
- * Layout: handlersAddress(0x8620) + 3*handlerSize(75) + haltOffset(19) = 0x867E
  */
-export const PF_HALT_TARGET = (0x7E00 + 32 + 256 * 8) + 3 * 25 + 19;
+export const PF_HALT_TARGET = PF_HANDLER_START + HANDLER_LENGTH;
+
+export function isRecoverableHandlerEip(eip: number): boolean {
+    if (eip >= HANDLERS_END || eip < UD_HANDLER_START) return false;
+    if (eip >= DE_HANDLER_START) return (eip - DE_HANDLER_START) % BOOT_HANDLER_SIZE < DUMMY_ERROR_HANDLER_LENGTH;
+    if (eip >= PF_HANDLER_START) return eip < PF_HALT_TARGET;
+    if (eip >= GP_HANDLER_START) return eip < GP_HANDLER_START + HANDLER_LENGTH;
+    return eip < UD_HANDLER_START + DUMMY_ERROR_HANDLER_LENGTH;
+}
 
 function setIDTEntry(
     view: DataView,
@@ -459,6 +468,7 @@ function createIDTBytes(addrs: {
     de: number;
     bp: number;
     of: number;
+    br: number;
 }): Uint8Array {
     const idt = new Uint8Array(256 * 8);
     const view = new DataView(idt.buffer);
@@ -470,6 +480,7 @@ function createIDTBytes(addrs: {
     setIDTEntry(view, 0, addrs.de);     // #DE - Division Error (recoverable)
     setIDTEntry(view, 3, addrs.bp);     // #BP - INT 3 (recoverable)
     setIDTEntry(view, 4, addrs.of);     // #OF - INTO (recoverable)
+    setIDTEntry(view, 5, addrs.br);     // #BR - BOUND (recoverable)
     setIDTEntry(view, 6, addrs.ud);
     setIDTEntry(view, 13, addrs.gp);
     setIDTEntry(view, 14, addrs.pf);
@@ -505,8 +516,6 @@ function createGDTBytes(): Uint8Array {
     return gdt;
 }
 
-/** Guest linear address of the GDT the bootloader lgdt's. */
-export const GDT_ADDRESS = 0x7e00;
 /** Entry 3 (selector 0x18) — the FS descriptor. Base fields live at +2/+3, +4 and +7. */
 export const GDT_FS_DESCRIPTOR_ADDRESS = GDT_ADDRESS + 3 * 8; // 0x7e18
 

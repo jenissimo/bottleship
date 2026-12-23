@@ -4,6 +4,7 @@ import { MidiRouter } from "../../src/worker/core/audio/midi-router";
 import { parseSmfSong } from "../../src/worker/core/audio/smf-events";
 import { SmfPlayer } from "../../src/worker/core/audio/smf-player";
 import { System } from "../../src/worker/core/system";
+import type { ThunkResult } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { TimeService } from "../../src/worker/runtime/time";
 import { WinmmMci } from "../../src/worker/modules/winmm-mci";
 import { MidiSynthOutput } from "../../src/worker/modules/winmm-midi-synth";
@@ -83,10 +84,10 @@ describe("MCI sequencer device", () => {
     let now = 5000;
     let returned = "";
 
-    const send = (command: string): number => {
+    const send = (command: string): number | Promise<ThunkResult> => {
         mem.fill(0, 0x100, 0x400);
         for (let i = 0; i < command.length; i++) mem[0x100 + i] = command.charCodeAt(i);
-        return (exports["mciSendStringA"] as unknown as (c: unknown, m: Uint8Array, a: number[]) => number)({}, mem, [0x100, 0x800, 128, 0x10077]);
+        return (exports["mciSendStringA"] as unknown as (c: unknown, m: Uint8Array, a: number[]) => number | Promise<ThunkResult>)({}, mem, [0x100, 0x800, 128, 0x10077]);
     };
 
     beforeEach(() => {
@@ -160,6 +161,51 @@ describe("MCI sequencer device", () => {
         expect(released).toBe(1);
         expect(ticker).toBeNull();
         expect(send("status music mode")).toBe(263);
+    });
+
+    test("open waits for an existing overlay MIDI when the synchronous reader cannot read it", async () => {
+        const vfs = System.getInstance().fileSystem;
+        vfs.readSync = () => null;
+        vfs.open = async () => ({}) as never;
+        vfs.read = async () => SONG;
+
+        const pending = send("open C:\\WINDOWS\\song.mid alias music");
+        expect(pending).toBeInstanceOf(Promise);
+        const result = await pending as ThunkResult;
+        expect(ticker).toBeNull();
+        expect(result.resumeOnOwner?.({ esp: 0, returnAddr: 0, mem })).toMatchObject({ value: 0 });
+        expect(send("play music")).toBe(0);
+        expect(send("status music mode")).toBe(0);
+        expect(returned).toBe("playing");
+        expect(send("close music")).toBe(0);
+        expect(released).toBe(1);
+    });
+
+    test("the asynchronous command interface publishes its device ID on the owner", async () => {
+        const vfs = System.getInstance().fileSystem;
+        vfs.readSync = () => null;
+        vfs.open = async () => ({}) as never;
+        vfs.read = async () => SONG;
+        const view = new DataView(mem.buffer);
+        const parameters = 0x900;
+        mem.set(new TextEncoder().encode("song.mid\0"), 0xb00);
+        view.setUint32(parameters + 12, 0xb00, true);
+        view.setUint32(parameters + 4, 0xfeed, true);
+
+        const open = exports["mciSendCommandA"] as unknown as (
+            context: unknown, memory: Uint8Array, args: number[]
+        ) => Promise<ThunkResult>;
+        const pending = open({}, mem, [0, 0x0803, 0x0200, parameters]);
+        expect(pending).toBeInstanceOf(Promise);
+        const result = await pending;
+        expect(view.getUint32(parameters + 4, true)).toBe(0xfeed);
+        const complete = result.resumeOnOwner?.({ esp: 0, returnAddr: 0, mem });
+        expect(complete).toMatchObject({
+            value: 0, deferredWrites: [{ address: parameters + 4, size: 4, value: expect.any(Number) }],
+        });
+        expect(send("status sequencer mode")).toBe(0);
+        expect(returned).toBe("stopped");
+        expect(send("close sequencer")).toBe(0);
     });
 
     test("a missing file or a non-MIDI file fails the open and leaves no device", () => {

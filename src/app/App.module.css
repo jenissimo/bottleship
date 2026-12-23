@@ -71,18 +71,18 @@
 }
 
 .app__warning {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-  padding: 10px 12px 10px 14px;
-  border-radius: 12px;
-  background: #2c1518;
-  border: 1px solid #5a2a30;
-  color: #f2b8be;
-  font-size: 13px;
-  line-height: 1.4;
+  position: absolute;
+  z-index: 12;
+  max-width: min(92%, 540px);
+  padding: 12px 18px;
+  border-radius: var(--r-md);
+  background: var(--surf-1);
+  border: 1px solid var(--line-coral);
+  color: var(--coral-soft);
+  font: var(--fs-base)/1.4 var(--font-body);
 }
+
+.app__warning p { margin: .25rem 0; }
 
 /* Fullscreen */
 .app--immersive .app__panel {
@@ -139,257 +139,93 @@
   display: none;
 }
 
-/* Emulator top bar */
+/* Game toolbar */
 .emu-topbar {
   display: flex;
   align-items: center;
-  height: 44px;
-  padding: 0 12px;
-  background: linear-gradient(180deg, var(--ink-800), var(--ink-900));
-  border-bottom: 1px solid var(--line-1);
-  flex-shrink: 0;
-  gap: 8px;
+  height: 50px;
+  flex: none;
+  padding: 0 14px;
+  gap: 14px;
+  background: linear-gradient(110deg, #10232c, var(--ink-800) 58%);
+  border-bottom: 1px solid var(--line-2);
   z-index: 10;
 }
 
 .emu-game-title {
   flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  justify-content: center;
   min-width: 0;
+  display: flex;
+  align-items: baseline;
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--line-3);
+  gap: .75rem;
 }
 
-.emu-game-name {
-  font-family: var(--font-display);
-  font-size: 0.92rem;
-  font-weight: 700;
-  color: var(--fg-1);
+.emu-game-name, .emu-game-subtitle, .emu-info-desc {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.emu-game-name {
+  font: 700 var(--fs-md)/1.3 var(--font-display);
+  letter-spacing: -.015em;
+  color: var(--fg-1);
+}
+
 .emu-game-subtitle {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--amber);
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  max-width: 38%;
 }
 
-.emu-topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.emu-topbar-actions .emu-topbar-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
+.emu-topbar-actions { display: flex; align-items: center; gap: 3px; }
 
 .emu-topbar-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: var(--r-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--fg-2);
-  font-family: var(--font-body);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  cursor: pointer;
-  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
-    border-color var(--t-fast) var(--ease);
-  white-space: nowrap;
-}
-
-.emu-topbar-btn:hover:not(:disabled) {
-  background: var(--surf-2);
-  border-color: var(--line-2);
-  color: var(--fg-1);
-}
-
-.emu-topbar-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.emu-btn-active {
-  background: var(--surf-cyan);
-  border-color: var(--cyan);
-  color: var(--cyan-soft);
-}
-
-.emu-back-btn {
-  color: var(--fg-3);
-}
-
-/* Download / startup progress overlay */
-.loading-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
-  background: radial-gradient(120% 120% at 50% 35%, #11161d 0%, #0a0d12 100%);
-  opacity: 1;
-  transition: opacity 0.42s var(--ease);
+  gap: .42rem;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 9px;
+  font: 600 var(--fs-sm)/1.1 var(--font-body);
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  color: #bfd3d9;
+  background: transparent;
+  text-decoration: none;
+  cursor: pointer;
 }
 
-.loading-overlay--done {
-  opacity: 0;
-  pointer-events: none;
+.emu-topbar-btn > svg { font-size: 18px; }
+.emu-topbar-btn:disabled { opacity: .46; cursor: not-allowed; }
+.emu-topbar-btn:hover:not(:disabled) { background: var(--surf-3); color: var(--fg-1); }
+.emu-topbar-btn:focus-visible, .emu-info-gog:focus-visible { outline: 2px solid var(--cyan-soft); outline-offset: 1px; }
+.emu-topbar-btn:is([aria-pressed="true"], [aria-expanded="true"]) {
+  background: var(--surf-cyan);
+  color: var(--cyan-soft);
+  border-color: var(--line-3);
+}
+.emu-topbar-btn[data-paused="true"] { background: var(--amber); color: var(--amber-ink); }
+.emu-topbar-btn[data-paused="true"]:hover:not(:disabled) { background: var(--amber-soft); color: var(--amber-ink); }
+
+@media (max-width: 880px) {
+  .emu-topbar { gap: 8px; padding: 0 8px; }
+  .emu-topbar-btn > span:not([class]), .emu-game-subtitle { display: none; }
+  .emu-game-title { padding-inline-start: 10px; }
+  .emu-topbar-btn { padding: 0 7px; }
 }
 
-.loading-overlay__cover {
-  position: absolute;
-  inset: 0;
-  background-size: cover;
-  background-position: center top;
-  filter: blur(40px) brightness(0.15) saturate(0.5);
-  transform: scale(1.15);
-  z-index: 0;
+@media (max-width: 560px), (max-height: 460px) {
+  .emu-topbar { height: 44px; padding-inline: 5px; gap: 4px; }
+  .emu-topbar-actions { gap: 0; }
+  .emu-topbar-btn { padding: 0 6px; min-width: 32px; }
+  .emu-game-title { padding-inline-start: 5px; border: 0; }
+  .emu-game-name { font-size: var(--fs-base); }
 }
-
-.loading-overlay__content {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  width: min(420px, 80%);
-  padding: 0 24px;
-}
-
-.loading-overlay__title {
-  font-family: var(--font-display);
-  font-size: 1.5rem;
-  font-weight: 700;
-  color: var(--fg-1);
-  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.9);
-  letter-spacing: -0.01em;
-}
-
-.loading-overlay__bar-wrap {
-  width: 100%;
-  height: 5px;
-  background: rgba(143, 230, 240, 0.14);
-  border-radius: var(--r-pill);
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.3);
-}
-
-.loading-overlay__bar {
-  height: 100%;
-  background: linear-gradient(90deg, var(--cyan), var(--amber));
-  border-radius: var(--r-pill);
-  transition: width var(--t) var(--ease);
-  min-width: 4px;
-  box-shadow: 0 0 12px rgba(246, 166, 35, 0.5);
-}
-
-.is-indeterminate .loading-overlay__bar {
-  width: 34%;
-  transition: none;
-  animation: loading-indeterminate 1.15s var(--ease) infinite;
-}
-
-@keyframes loading-indeterminate {
-  0% { transform: translateX(-115%); }
-  100% { transform: translateX(330%); }
-}
-
-.loading-overlay__label {
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--fg-2);
-  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
-.loading-overlay__steps {
-  display: flex;
-  align-items: flex-start;
-  list-style: none;
-  margin: 2px 0;
-  padding: 0;
-  width: 100%;
-}
-
-.loading-overlay__step {
-  position: relative;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 7px;
-}
-
-.loading-overlay__step:not(:first-child)::before {
-  content: "";
-  position: absolute;
-  top: 4px;
-  left: -50%;
-  right: 50%;
-  height: 2px;
-  background: rgba(143, 230, 240, 0.16);
-  z-index: 0;
-}
-
-.loading-overlay__step.is-done::before,
-.loading-overlay__step.is-active::before {
-  background: var(--cyan);
-}
-
-.loading-overlay__step-dot {
-  position: relative;
-  z-index: 1;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: rgba(143, 230, 240, 0.16);
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
-  transition: background var(--t) var(--ease), box-shadow var(--t) var(--ease);
-}
-
-.loading-overlay__step.is-done .loading-overlay__step-dot {
-  background: var(--cyan);
-}
-
-.loading-overlay__step.is-active .loading-overlay__step-dot {
-  background: var(--amber);
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35), 0 0 12px 2px rgba(246, 166, 35, 0.6);
-  animation: loading-step-pulse 1.1s var(--ease) infinite;
-}
-
-@keyframes loading-step-pulse {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.32); }
-}
-
-.loading-overlay__step-label {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--fg-2);
-  opacity: 0.5;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-  transition: opacity var(--t) var(--ease), color var(--t) var(--ease);
-}
-
-.loading-overlay__step.is-done .loading-overlay__step-label { opacity: 0.85; }
-.loading-overlay__step.is-active .loading-overlay__step-label { opacity: 1; color: var(--fg-1); }
 
 /* Cover placeholder */
 .emu-cover-placeholder {
@@ -402,78 +238,91 @@
   z-index: 0;
 }
 
-/* Info strip below canvas */
+/* Runtime status */
 .emu-info-strip {
-  flex-shrink: 0;
-  height: 40px;
-  background: var(--ink-1000);
-  border-top: 1px solid var(--line-1);
+  flex: none;
+  height: 34px;
   display: flex;
   align-items: center;
-  padding: 0 20px;
-  gap: 0;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  overflow: hidden;
-}
-
-.emu-info-name {
+  gap: 1.15rem;
+  padding: 0 18px;
+  border-top: 1px solid var(--line-1);
+  background: var(--ink-900);
   color: var(--fg-2);
+  font: var(--fs-xs)/1.25 var(--font-mono);
   white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.emu-info-subtitle {
-  color: var(--amber);
 }
 
 .emu-info-desc {
   flex: 1;
-  color: var(--fg-3);
+  color: var(--fg-2);
+  font: var(--fs-sm) var(--font-body);
   text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 0 24px;
 }
 
-.emu-info-hints {
-  color: var(--fg-4);
-  white-space: nowrap;
-  font-size: var(--fs-2xs);
-  flex-shrink: 0;
+.emu-status {
+  display: inline-flex;
+  align-items: center;
+  gap: .5em;
+  color: var(--cyan-soft);
+}
+
+.emu-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.emu-status[data-state="Playing"] { color: var(--mint); }
+.emu-status[data-state="Paused"] { color: var(--amber-soft); }
+.emu-status[data-state="Stopped"] { color: var(--fg-2); }
+.emu-status[data-state="Error"] { color: var(--coral-soft); }
+.emu-info-hints kbd {
+  padding: 1px 5px;
+  font: inherit;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  color: var(--fg-1);
 }
 
 .emu-info-gog {
-  color: var(--amber);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--amber-soft);
   white-space: nowrap;
-  font-size: var(--fs-2xs);
-  flex-shrink: 0;
-  margin-right: 16px;
+  font-size: var(--fs-sm);
   text-decoration: none;
-  opacity: 0.85;
 }
 
-.emu-info-gog:hover {
-  opacity: 1;
-  text-decoration: underline;
-}
+.emu-info-gog:hover { text-decoration: underline; }
 
 .gog-upgrade {
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--line-1);
-  background: var(--surf-amber);
-  font-size: 13px;
+  gap: 6px 16px;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--ink-800);
+  font-size: var(--fs-sm);
   flex-shrink: 0;
   flex-wrap: wrap;
 }
-.gog-upgrade > div { flex: 1; min-width: 220px; }
-.gog-upgrade small { display: block; color: var(--fg-2); margin-top: 4px; }
+.gog-upgrade > div { flex: 1; min-width: min(100%, 220px); }
+.gog-upgrade small { display: block; color: var(--fg-2); margin-top: 2px; font-size: var(--fs-xs); }
+.gog-upgrade .emu-topbar-btn { background: var(--surf-amber); color: var(--amber-soft); border-color: #f6a62355; }
+.gog-upgrade .emu-topbar-btn:hover:not(:disabled) { background: var(--amber); color: var(--amber-ink); }
 .app--immersive .gog-upgrade,
 .gog-upgrade--hidden { display: none; }
+
+@media (max-width: 720px) {
+  .emu-info-strip { padding-inline: 10px; justify-content: space-between; gap: 4px; }
+  .emu-info-hints, .emu-info-desc { display: none; }
+  .gog-upgrade { padding: 6px 10px; }
+  .gog-upgrade > div { flex-basis: 100%; }
+}
 
 /* Hide info strip in fullscreen */
 .app__panel:fullscreen ~ .emu-info-strip,
@@ -563,9 +412,4 @@
   .app {
     background-attachment: scroll;
   }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .loading-overlay__bar-wrap.is-indeterminate .loading-overlay__bar { animation: none; width: 60%; }
-  .loading-overlay__step.is-active .loading-overlay__step-dot { animation: none; }
 }

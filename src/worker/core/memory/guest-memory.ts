@@ -38,8 +38,10 @@ export function guestMemoryBorrowCount(): number {
 }
 
 let _borrowProbe: (() => void) | null = null;
-/** Diagnostic hook run on every borrow while set — how the threaded-D3D9 transport census
- *  names the sites that still read guest memory from inside a drain. */
+/** Diagnostic hook run on every borrow of guest memory while set — how the threaded-D3D9
+ *  transport census names the sites that still read guest memory from inside a drain. A
+ *  plain view over another buffer (a render twin's arena, a payload copy) handed to a
+ *  normalizing helper is not guest memory and does not fire it. */
 export function setGuestMemoryBorrowProbe(probe: (() => void) | null): void {
     _borrowProbe = probe;
 }
@@ -82,9 +84,13 @@ function isAttached(buffer: ArrayBufferLike | null, plain: Uint8Array): boolean 
     return detached === undefined ? plain.byteLength !== 0 : !detached;
 }
 
+function isGuestMemoryBorrow(raw: Uint8Array | null | undefined): boolean {
+    return !raw || !isRealView(raw) || raw.buffer === _lastBuffer;
+}
+
 export function toPlainGuestMemory<T extends Uint8Array | null | undefined>(raw: T): T {
     _borrows++;
-    if (_borrowProbe !== null) _borrowProbe();
+    if (_borrowProbe !== null && isGuestMemoryBorrow(raw)) _borrowProbe();
     if (_bypass) return raw;
     if (!raw) return raw;
     // FAST PATH — no proxy trap. Both property reads below are `get` traps (and

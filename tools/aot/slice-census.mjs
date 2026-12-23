@@ -5,8 +5,7 @@
 //
 // Method and its limit, stated up front: instruction boundaries come from a LINEAR sweep of
 // each page, so jump tables, alignment padding and constant pools decode as instructions and
-// inflate the "unsupported" side. plan/aot-compiler-design.md §1 calls exactly this out as a
-// contaminated measurement. It is reported anyway because the RANKING of what blocks the slice
+// inflate the "unsupported" side. It is reported anyway because the RANKING of what blocks the slice
 // is robust to that noise even when the absolute percentage is not — and the ranking is what
 // decides which slice to write next.
 
@@ -24,7 +23,7 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 const REPO = path.resolve(url.fileURLToPath(new URL(".", import.meta.url)), "../..");
 const exePath = path.resolve(args.exe || path.join(REPO, "tmp/nfsu/Speed.exe"));
-// trace2 per-page histogram, plan/nfsu-perf-next-10pct §8.3 (raw == virtual for this binary)
+// trace2 per-page histogram (raw == virtual for this binary)
 const pages = (args.pages || "5d3,5d4,672,40c,5cb").split(",").map((x) => parseInt(x, 16));
 const imageBase = Number(args["image-base"] ?? 0x400000);
 

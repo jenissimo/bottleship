@@ -363,9 +363,9 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
     exports['GrayStringW'] = () => 1;
     exports['DrawIcon'] = (ctx, mem, args) => {
         const hdc = args[0];
-        const hIcon = args[1];
-        const x = args[2] | 0;
-        const y = args[3] | 0;
+        const x = args[1] | 0;
+        const y = args[2] | 0;
+        const hIcon = args[3];
         return drawIconToHdc(hdc, hIcon, x, y, 0, 0) ? 1 : 0;
     };
     exports['DrawCaption'] = () => 1;
@@ -373,9 +373,9 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
     exports['DrawEdge'] = () => 1;
     exports['DrawIconEx'] = (ctx, mem, args) => {
         const hdc = args[0];
-        const hIcon = args[1];
-        const x = args[2] | 0;
-        const y = args[3] | 0;
+        const x = args[1] | 0;
+        const y = args[2] | 0;
+        const hIcon = args[3];
         const cx = args[4] | 0;
         const cy = args[5] | 0;
         return drawIconToHdc(hdc, hIcon, x, y, cx, cy) ? 1 : 0;

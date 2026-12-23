@@ -1,3 +1,4 @@
+import { Warning } from "@phosphor-icons/react";
 import React from "react";
 import type { WebGPUProbeResult } from "../browser-support";
 
@@ -65,13 +66,13 @@ export default function WebGPUErrorOverlay({
           alignItems: "center",
           justifyContent: "center",
           fontSize: "22px",
-        }}>⚠️</div>
+        }}><Warning size={24} aria-hidden /></div>
         <div>
           <h1 style={{ margin: 0, fontSize: "1.32rem", fontWeight: 700, color: "#ffe0cd", lineHeight: 1.15 }}>
             Can’t start graphics
           </h1>
           <div style={{ marginTop: "3px", fontSize: "0.82rem", color: "#9c8778", letterSpacing: ".02em" }}>
-            WebGPU didn’t initialize on this machine
+            Neither WebGPU nor WebGL2 could start
           </div>
         </div>
       </div>

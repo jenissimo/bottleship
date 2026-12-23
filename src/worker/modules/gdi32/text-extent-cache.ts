@@ -26,19 +26,31 @@ interface FontCache {
     cellHeight: number | undefined;
     baselineDrop: number | undefined;
     metrics: MeasuredTextMetrics | undefined;
+    corrections: Map<number, number>;
 }
 
 // @transient(text metrics measured again on demand)
 const caches = new Map<string, FontCache>();
 
+const MAX_EXTENT_ENTRIES = 1024;
+const MAX_EXTENT_FONTS = 64;
+const MAX_EXTENT_TEXT = 256;
+interface TextExtent { width: number; height: number }
+// @transient(host text measurements, bounded and rebuilt after font changes)
+const extents = new Map<string, Map<string, TextExtent>>();
+// @transient(host text cache occupancy)
+let extentEntries = 0;
+
 export function invalidateTextExtentCache(): void {
     caches.clear();
+    extents.clear();
+    extentEntries = 0;
 }
 
 function cacheFor(font: string): FontCache {
     let c = caches.get(font);
     if (!c) {
-        c = { advance: new Map(), kern: new Map(), cellHeight: undefined, baselineDrop: undefined, metrics: undefined };
+        c = { advance: new Map(), kern: new Map(), cellHeight: undefined, baselineDrop: undefined, metrics: undefined, corrections: new Map() };
         caches.set(font, c);
     }
     return c;
@@ -63,14 +75,18 @@ function kernOf(ctx: TextMeasurer, c: FontCache, a: number, b: number): number {
     return k;
 }
 
+export function fontCorrections(ctx: TextMeasurer): Map<number, number> {
+    return cacheFor(ctx.font).corrections;
+}
+
 /** out[i] = rounded width of text[0..i]; returns the full string's rounded width (0 for ""). */
-export function prefixWidths(ctx: TextMeasurer, text: string, out: number[]): number {
+export function prefixWidths(ctx: TextMeasurer, text: string, out: number[], deltas?: number[] | null): number {
     const c = cacheFor(ctx.font);
     let width = 0;
     let prev = -1;
     for (let i = 0; i < text.length; i++) {
         const code = text.charCodeAt(i);
-        width += advanceOf(ctx, c, code);
+        width += advanceOf(ctx, c, code) + (deltas?.[i] ?? 0);
         if (prev >= 0) width += kernOf(ctx, c, prev, code);
         out[i] = Math.round(width);
         prev = code;
@@ -148,4 +164,38 @@ export function measureTextMetricsCached(ctx: TextMeasurer, defaults: MeasuredTe
     }
     c.metrics = { ascent, descent, aveWidth, maxWidth };
     return c.metrics;
+}
+/** Whole-string measurements preserve shaping and ligatures that a sum of advances cannot. */
+export function measureWholeTextCached(ctx: TextMeasurer, text: string): TextExtent | null {
+    const canvas = ctx as TextMeasurer & Partial<Pick<CanvasRenderingContext2D,
+        'letterSpacing' | 'wordSpacing' | 'fontKerning' | 'fontStretch' | 'fontVariantCaps' | 'textRendering'>>;
+    const cacheable = text.length <= MAX_EXTENT_TEXT
+        && (!canvas.letterSpacing || canvas.letterSpacing === '0px')
+        && (!canvas.wordSpacing || canvas.wordSpacing === '0px')
+        && (!canvas.fontKerning || canvas.fontKerning === 'auto')
+        && (!canvas.fontStretch || canvas.fontStretch === 'normal')
+        && (!canvas.fontVariantCaps || canvas.fontVariantCaps === 'normal')
+        && (!canvas.textRendering || canvas.textRendering === 'auto');
+    let byText = cacheable ? extents.get(ctx.font) : undefined;
+    const cached = byText?.get(text);
+    if (cached) return cached;
+    let width: number, height = 16;
+    try {
+        const metrics = ctx.measureText(text);
+        width = Math.round(metrics.width);
+        if (metrics.fontBoundingBoxAscent !== undefined) {
+            height = Math.ceil(metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent!);
+        }
+    } catch { return null; }
+    const result = { width, height };
+    if (!cacheable) return result;
+    if (extentEntries >= MAX_EXTENT_ENTRIES || (!byText && extents.size >= MAX_EXTENT_FONTS)) {
+        extents.clear();
+        extentEntries = 0;
+        byText = undefined;
+    }
+    if (!byText) { byText = new Map(); extents.set(ctx.font, byText); }
+    byText.set(text, result);
+    extentEntries++;
+    return result;
 }

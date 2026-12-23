@@ -9,15 +9,17 @@
  */
 
 import { OpenGLFrameInput } from "./opengl-types";
+import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
 import { OpenGLPipelineConfig, pipelineConfigKey } from "./opengl-pipeline-factory";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
-import { readbackSourceRect, resolveReadback } from "./opengl-readback";
+import { colorSeedPixels, readbackSourceRect, resolveReadback } from "./opengl-readback";
+import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import { scissorRect, viewportRect } from "./opengl-render-space";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
 import {
-    GLCommandStream, GLDrawCommandType, GLTextureObject, VERT_FLOATS, VERT_FOG_DIST,
+    GLCommandStream, GLDrawCommandType, GLTextureObject, VERT_FLOATS, VERT_FOG_DIST, VERT_SECONDARY_COLOR,
     CMD_I32, CMD_F32, CI_TYPE,
     CI_MODE, CI_VERT_OFFSET, CI_VERT_COUNT, CI_FLAGS, CI_DEPTH_FUNC, CI_BLEND_SRC, CI_BLEND_DST,
     CI_ALPHA_FUNC, CI_CULL_FACE, CI_FRONT_FACE, CI_TEX_ID0, CI_TEX_ID1, CI_TEXENV0, CI_TEXENV1,
@@ -25,6 +27,8 @@ import {
     CI_STENCIL_FAIL, CI_STENCIL_ZFAIL, CI_STENCIL_ZPASS, CI_STENCIL_WRITE_MASK,
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
+    CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
+    CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
     CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
@@ -127,11 +131,12 @@ interface SelectedVertices {
     topology: OpenGLTopology;
 }
 
-const VERTEX_FLOAT_STRIDE = 13; // clip.xyzw + color.rgba + uv0.xy + uv1.xy + eye-space fog distance
+const VERTEX_FLOAT_STRIDE = 16; // clip.xyzw + color.rgba + uv0.xy + uv1.xy + fog distance + secondary.rgb
 const VERTEX_BYTE_STRIDE = VERTEX_FLOAT_STRIDE * 4;
 const UNIFORM_BLOCK_SIZE = 144;
 
 export class OpenGLBackendExecutor {
+    readonly gpuCopies = new WeakSet<GLTextureObject>();
     private readonly backend: WebGPUBackend;
 
     private offscreenTexture: GPUTexture | null = null;
@@ -140,6 +145,7 @@ export class OpenGLBackendExecutor {
     private depthView: GPUTextureView | null = null;
     private offscreenSize: { width: number; height: number } | null = null;
     private offscreenInitialized = false;
+    private offscreenBatchPending = false;
     /** Depth/stencil survives SwapBuffers exactly as GL's is: only glClear resets it.
      *  Quake-lineage engines run gl_ztrick — alternate frames swap the depth range and
      *  the compare function INSTEAD of clearing, so a per-frame clear drops every
@@ -162,6 +168,7 @@ export class OpenGLBackendExecutor {
     private offscreenGuestW = 0;
     private offscreenGuestH = 0;
     private targetFormat: GPUTextureFormat | null = null;
+    private colorSeed: { rgba: Uint8Array; width: number; height: number } | null = null;
 
     private shaderModule: GPUShaderModule | null = null;
     private bindGroupLayout: GPUBindGroupLayout | null = null;
@@ -169,6 +176,16 @@ export class OpenGLBackendExecutor {
     private readonly pipelineCache = new Map<string, GPURenderPipeline>();
 
     private readonly textureCache = new Map<number, CachedTexture>();
+    private copyTexBindGroupLayout: GPUBindGroupLayout | null = null;
+    private copyTexPipeline: GPURenderPipeline | null = null;
+    private copyTexSamplerLinear: GPUSampler | null = null;
+    private copyTexSamplerNearest: GPUSampler | null = null;
+    private copyTexUniformBuffer: GPUBuffer | null = null;
+    private copyTexUniformStaging = new Uint8Array(4096);
+    private copyTexUniformCursor = 0;
+    private copyTexBindGroup: GPUBindGroup | null = null;
+    private copyTexBindGroupView: GPUTextureView | null = null;
+    private copyTexBindGroupNearest = false;
     private readonly samplerCache = new Map<string, GPUSampler>();
     private readonly bindGroupCache = new Map<string, GPUBindGroup>();
 
@@ -217,6 +234,7 @@ export class OpenGLBackendExecutor {
                 this.pipelineLayout = null;
                 this.pipelineCache.clear();
                 this.textureCache.clear();
+                this.resetCopyTexResources();
                 this.samplerCache.clear();
                 this.bindGroupCache.clear();
                 this.whiteTexture = null;
@@ -278,14 +296,18 @@ export class OpenGLBackendExecutor {
         return Math.max(1, Math.min(scale, maxDim / guestW, maxDim / guestH));
     }
 
-    executeFrame(input: OpenGLFrameInput): void {
+    hasPendingPresentation(): boolean {
+        return this.offscreenBatchPending;
+    }
+
+    executeFrame(input: OpenGLFrameInput, audit?: GLWorkExecutorAudit, presentToCanvas = true): boolean {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
         if (!device || !queue || !context) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — device=${!!device} queue=${!!queue} context=${!!context}`);
-            return;
+            return false;
         }
 
         const canvas = context.canvas as OffscreenCanvas | undefined;
@@ -294,7 +316,7 @@ export class OpenGLBackendExecutor {
         if (screenW <= 0 || screenH <= 0) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — canvas ${screenW}x${screenH}`);
-            return;
+            return false;
         }
 
         const format = this.backend.getFormat() ?? "bgra8unorm";
@@ -306,7 +328,7 @@ export class OpenGLBackendExecutor {
         const [guestW, guestH] = this.getDrawableSize();
         if (guestW <= 0 || guestH <= 0) {
             Logger.warn(LogCategory.SYSTEM, `OpenGL executeFrame: early exit — drawable ${guestW}x${guestH}`);
-            return;
+            return false;
         }
         // The guest's drawable times ONE internal-scale scalar. Everything below that crosses
         // into the render target — viewport, scissor, the readback rect — multiplies by the
@@ -330,11 +352,14 @@ export class OpenGLBackendExecutor {
         if (!this.offscreenView || !this.depthView || !this.uniformBuffer || !this.vertexBuffer) {
             Logger.warn(LogCategory.SYSTEM,
                 `OpenGL executeFrame: early exit — offscreen=${!!this.offscreenView} depth=${!!this.depthView} uniform=${!!this.uniformBuffer} vertex=${!!this.vertexBuffer}`);
-            return;
+            return false;
         }
 
         this.uniformCursor = 0;
+        this.copyTexUniformCursor = 0;
         this.vertexUploadCursor = 0;
+
+        this.applyColorSeed(queue, renderW, renderH);
 
         const encoder = device.createCommandEncoder();
         let renderPass: GPURenderPassEncoder | null = null;
@@ -377,7 +402,25 @@ export class OpenGLBackendExecutor {
         const I = stream.i32;
         const F = stream.f32;
 
-        for (let c = 0; c < stream.count; c++) {
+        const changes = stream.redefinitions;
+        const textures = changes.length ? new Map(input.textures) : input.textures;
+        const replacements: (GLTextureObject | undefined)[] = [];
+        for (let j = changes.length - 1; j >= 0; j--) {
+            const { previous } = changes[j];
+            replacements[j] = textures.get(previous.id);
+            textures.set(previous.id, previous);
+        }
+        let change = 0;
+        for (let c = 0; c <= stream.count; c++) {
+            while (change < changes.length && changes[change].at === c) {
+                const id = changes[change].previous.id;
+                const next = replacements[change++];
+                if (next) textures.set(id, next);
+                else textures.delete(id);
+                this.textureCache.delete(id);
+                this.bindGroupCache.clear();
+            }
+            if (c === stream.count) break;
             const i = c * CMD_I32;
             const f = c * CMD_F32;
             switch (I[i + CI_TYPE]) {
@@ -416,8 +459,8 @@ export class OpenGLBackendExecutor {
                     const vertexOffset = this.uploadVertices(queue, prepared.data, prepared.byteLength);
                     if (vertexOffset < 0) break;
 
-                    const tex0 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID0]);
-                    const tex1 = this.resolveTexture(device, queue, input.textures, I[i + CI_TEX_ID1]);
+                    const tex0 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID0]);
+                    const tex1 = this.resolveTexture(device, queue, textures, I[i + CI_TEX_ID1]);
                     const useTex0 = !!tex0;
                     const useTex1 = !!tex1;
 
@@ -488,7 +531,13 @@ export class OpenGLBackendExecutor {
                     pass.setBindGroup(0, bindGroup, [uniformOffset]);
                     pass.setVertexBuffer(0, this.vertexBuffer!, vertexOffset, prepared.byteLength);
                     pass.draw(prepared.vertexCount, 1, 0, 0);
+                    if (audit) { audit.encodedDraws++; audit.encodedVertices += prepared.vertexCount; }
                     drawsIssued++;
+                    break;
+                }
+                case GLDrawCommandType.COPY_TEX_IMAGE: {
+                    endPass();
+                    this.encodeCopyTexImage(device, queue, encoder, textures, I, i, colorHasContent);
                     break;
                 }
                 case GLDrawCommandType.VIEWPORT:
@@ -500,11 +549,13 @@ export class OpenGLBackendExecutor {
 
         endPass();
 
+        this.flushCopyTexUniforms(queue);
+
         // Compatibility path:
         // some legacy GL apps update textures every frame but geometry command stream
         // may be missing due partial list/FFP emulation gaps. If no draws were issued,
         // present the most relevant GL texture directly to avoid a hard black screen.
-        if (drawsIssued === 0) {
+        if (presentToCanvas && drawsIssued === 0 && !this.offscreenBatchPending) {
             const fallbackTex = this.resolveFallbackPresentTexture(device, queue, input.textures);
             if (fallbackTex) {
                 const targetView = context.getCurrentTexture().createView();
@@ -521,13 +572,14 @@ export class OpenGLBackendExecutor {
                 );
                 this.compositeStatsOverlay(targetView, encoder);
                 queue.submit([encoder.finish()]);
+                if (audit) { audit.submissions++; audit.fallback = true; }
                 this.offscreenInitialized = false;
                 Logger.log(
                     LogCategory.SYSTEM,
                     `OpenGL fallback present: tex=${fallbackTex.id} ${fallbackTex.width}x${fallbackTex.height} draws=0 ` +
                     `cmds=${stream.count} [${this.summarizeCommands(stream)}]`,
                 );
-                return;
+                return true;
             }
         }
 
@@ -551,16 +603,21 @@ export class OpenGLBackendExecutor {
         this.offscreenInitialized = colorHasContent;
         this.depthStencilInitialized = depthStencilHasContent;
 
-        const targetView = context.getCurrentTexture().createView();
-        this.blitOffscreenToCanvas(targetView, encoder, screenW, screenH);
-        this.compositeStatsOverlay(targetView, encoder);
+        if (presentToCanvas) {
+            const targetView = context.getCurrentTexture().createView();
+            this.blitOffscreenToCanvas(targetView, encoder, screenW, screenH);
+            this.compositeStatsOverlay(targetView, encoder);
+        }
         queue.submit([encoder.finish()]);
+        this.offscreenBatchPending = !presentToCanvas;
+        if (audit) audit.submissions++;
 
         Logger.verbose(
             LogCategory.SYSTEM,
             `OpenGL frame: cmds=${stream.count} draws=${drawCount} drawable=${guestW}x${guestH} `
             + `render=${renderW}x${renderH} scale=${scale.toFixed(3)}`,
         );
+        return true;
     }
 
     /**
@@ -569,7 +626,7 @@ export class OpenGLBackendExecutor {
      * between browser composites (single blit, no geometry re-draw).
      */
     repaintLastFrame(): void {
-        if (!this.offscreenView || !this.offscreenInitialized) return;
+        if (!this.offscreenView || !this.offscreenInitialized || this.offscreenBatchPending) return;
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         const context = this.backend.getContext();
@@ -629,7 +686,20 @@ export class OpenGLBackendExecutor {
         this.backend.renderStatsOverlay(targetView, encoder);
     }
 
+    private resetCopyTexResources(): void {
+        this.copyTexUniformBuffer?.destroy();
+        this.copyTexUniformBuffer = null;
+        this.copyTexBindGroupLayout = null;
+        this.copyTexPipeline = null;
+        this.copyTexSamplerLinear = null;
+        this.copyTexSamplerNearest = null;
+        this.copyTexBindGroup = null;
+        this.copyTexBindGroupView = null;
+    }
+
     destroy(): void {
+        this.resetCopyTexResources();
+        releaseReadbackStaging(this);
         for (const tex of this.textureCache.values()) {
             tex.texture.destroy();
         }
@@ -669,6 +739,7 @@ export class OpenGLBackendExecutor {
         }
         this.offscreenSize = null;
         this.offscreenInitialized = false;
+        this.offscreenBatchPending = false;
         this.targetFormat = null;
 
         this.shaderModule = null;
@@ -757,20 +828,17 @@ export class OpenGLBackendExecutor {
      * `x/y/width/height` are GUEST drawable pixels and so is the image returned: the
      * internal render scale is ours, and opengl-readback.ts is what keeps it invisible here.
      *
-     * The source is the offscreen colour target, which holds the most recently EXECUTED
-     * frame: commands accumulate until present, so a read issued before SwapBuffers sees
-     * the previous frame. That is a one-frame lag, not undefined data — and the caller
-     * gets a real image either way.
+     * The source is the offscreen colour target. A guest read first submits any
+     * queued draws without swapping the canvas, so it sees the commands before it.
      *
      * Returns null when there is nothing rendered yet or the rect falls outside it; the
      * caller must then say so rather than leave the guest buffer untouched.
      */
     async readPixels(x: number, y: number, width: number, height: number): Promise<Uint8Array | null> {
         const device = this.backend.getDevice();
-        const queue = this.backend.getQueue();
         const texture = this.offscreenTexture;
         const size = this.offscreenSize;
-        if (!device || !queue || !texture || !size || !this.offscreenInitialized) return null;
+        if (!device || !texture || !size || !this.offscreenInitialized) return null;
         if (width <= 0 || height <= 0) return null;
         const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : size.width;
         const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : size.height;
@@ -778,30 +846,53 @@ export class OpenGLBackendExecutor {
 
         const scale = this.renderScale;
         const rect = readbackSourceRect(x, y, width, height, guestH, scale, size.width, size.height);
-        const bytesPerRow = (rect.width * 4 + 255) & ~255;
-        const staging = device.createBuffer({
-            size: bytesPerRow * rect.height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        let pixels: Uint8Array | null = null;
+        await readTextureRegion(device, {
+            owner: this, texture, region: rect,
+            stillCurrent: () => texture === this.offscreenTexture,
+        }, (rows, stride, _rowBytes, _height, format) => {
+            pixels = resolveReadback(rows, stride, rect, x, y, width, height, guestH, scale, format.startsWith("bgra"));
+            return true;
         });
-        try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                { texture, origin: { x: rect.x, y: rect.y, z: 0 } },
-                { buffer: staging, bytesPerRow, rowsPerImage: rect.height },
-                { width: rect.width, height: rect.height, depthOrArrayLayers: 1 },
-            );
-            queue.submit([encoder.finish()]);
-            await staging.mapAsync(GPUMapMode.READ);
-            const mapped = new Uint8Array(staging.getMappedRange());
-            const out = resolveReadback(
-                mapped, bytesPerRow, rect, x, y, width, height, guestH, scale,
-                this.targetFormat === "bgra8unorm",
-            );
-            staging.unmap();
-            return out;
-        } finally {
-            staging.destroy();
-        }
+        return pixels;
+    }
+
+    async readTexture(id: number): Promise<Uint8Array | null> {
+        const device = this.backend.getDevice();
+        const cached = this.textureCache.get(id);
+        if (!device || !cached) return null;
+        const { texture, width, height } = cached;
+        let result: Uint8Array | null = null;
+        await readTextureRegion(device, {
+            owner: this, texture, region: { x: 0, y: 0, width, height },
+            stillCurrent: () => this.textureCache.get(id) === cached,
+        }, (rows, stride, rowBytes) => {
+            result = new Uint8Array(rowBytes * height);
+            for (let y = 0; y < height; y++) {
+                result.set(rows.subarray(y * stride, y * stride + rowBytes), y * rowBytes);
+            }
+            return true;
+        });
+        return result;
+    }
+
+    seedColor(rgba: Uint8Array, width: number, height: number): void {
+        this.colorSeed = width > 0 && height > 0 && rgba.length === width * height * 4 ? { rgba, width, height } : null;
+    }
+
+    private applyColorSeed(queue: GPUQueue, renderW: number, renderH: number): void {
+        const seed = this.colorSeed;
+        if (!seed) return;
+        this.colorSeed = null;
+        const texture = this.offscreenTexture;
+        if (!texture) return;
+        queue.writeTexture(
+            { texture },
+            colorSeedPixels(seed.rgba, seed.width, seed.height, renderW, renderH, this.targetFormat === "bgra8unorm"),
+            { bytesPerRow: renderW * 4 },
+            { width: renderW, height: renderH, depthOrArrayLayers: 1 },
+        );
+        this.offscreenInitialized = true;
     }
 
     private pruneTextureCache(textures: Map<number, GLTextureObject>): void {
@@ -896,6 +987,7 @@ export class OpenGLBackendExecutor {
             this.vertexBuffer.destroy();
         }
         this.vertexBuffer = device.createBuffer({
+            label: "OpenGL vertex upload",
             size: nextSize,
             usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
         });
@@ -954,6 +1046,9 @@ export class OpenGLBackendExecutor {
             out[idx++] = src[si+13];    // s1
             out[idx++] = src[si+14];    // t1
             out[idx++] = src[si + VERT_FOG_DIST];
+            out[idx++] = this.clamp01(src[si + VERT_SECONDARY_COLOR]);
+            out[idx++] = this.clamp01(src[si + VERT_SECONDARY_COLOR + 1]);
+            out[idx++] = this.clamp01(src[si + VERT_SECONDARY_COLOR + 2]);
             si += VERT_FLOATS;
         }
 
@@ -1041,12 +1136,24 @@ export class OpenGLBackendExecutor {
     private resolveTexture(device: GPUDevice, queue: GPUQueue, textures: Map<number, GLTextureObject>, texId: number): CachedTexture | null {
         if (!texId) return null;
         const src = textures.get(texId);
-        if (!src || !src.data || src.width <= 0 || src.height <= 0) return null;
+        if (!src || src.width <= 0 || src.height <= 0) return null;
+
+        let cached = this.textureCache.get(texId);
+        if (!src.data) {
+            if (cached && cached.width === src.width && cached.height === src.height) {
+                cached.wrapS = src.wrapS;
+                cached.wrapT = src.wrapT;
+                cached.minFilter = src.minFilter;
+                cached.magFilter = src.magFilter;
+                cached.internalFormat = src.internalFormat;
+                return cached;
+            }
+            return null;
+        }
 
         const expectedBytes = src.width * src.height * 4;
         if (src.data.length < expectedBytes) return null;
 
-        let cached = this.textureCache.get(texId);
         const recreate = !cached || cached.width !== src.width || cached.height !== src.height;
         if (recreate) {
             if (cached) {
@@ -1055,7 +1162,7 @@ export class OpenGLBackendExecutor {
             const texture = device.createTexture({
                 size: { width: src.width, height: src.height, depthOrArrayLayers: 1 },
                 format: "rgba8unorm",
-                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
             });
             cached = {
                 id: texId,
@@ -1092,6 +1199,190 @@ export class OpenGLBackendExecutor {
         cached.magFilter = src.magFilter;
         cached.internalFormat = src.internalFormat;
         return cached;
+    }
+
+    private ensureCopyTexResources(device: GPUDevice): void {
+        if (!this.copyTexBindGroupLayout) {
+            this.copyTexBindGroupLayout = device.createBindGroupLayout({
+                entries: [
+                    { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 } },
+                    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+                    { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+                ],
+            });
+        }
+        if (!this.copyTexPipeline) {
+            const module = device.createShaderModule({
+                code: `
+struct CopyTexUniforms { uvRect: vec4<f32>, mode: u32 };
+@group(0) @binding(0) var<uniform> u: CopyTexUniforms;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var srcSampler: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32(vid & 1u) * 2.0 - 1.0;
+    let y = 1.0 - f32(vid >> 1u) * 2.0;
+    let uCoord = select(u.uvRect.x, u.uvRect.z, (vid & 1u) != 0u);
+    let vCoord = select(u.uvRect.y, u.uvRect.w, (vid >> 1u) != 0u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(uCoord, vCoord);
+    return out;
+}
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = textureSample(srcTex, srcSampler, uv);
+    switch u.mode {
+        case 1u: { return vec4<f32>(c.r, c.g, c.b, 1.0); }
+        case 2u: { return vec4<f32>(0.0, 0.0, 0.0, c.a); }
+        case 3u: { return vec4<f32>(c.r, c.r, c.r, 1.0); }
+        case 4u: { return vec4<f32>(c.r, c.r, c.r, c.a); }
+        case 5u: { return vec4<f32>(c.r, c.r, c.r, c.r); }
+        default: { return c; }
+    }
+}`,
+            });
+            this.copyTexPipeline = device.createRenderPipeline({
+                layout: device.createPipelineLayout({ bindGroupLayouts: [this.copyTexBindGroupLayout] }),
+                vertex: { module, entryPoint: "vs" },
+                fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+                primitive: { topology: "triangle-strip", cullMode: "none" },
+            });
+        }
+        if (!this.copyTexSamplerLinear) {
+            this.copyTexSamplerLinear = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+        }
+        if (!this.copyTexSamplerNearest) {
+            this.copyTexSamplerNearest = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+        }
+        if (!this.copyTexUniformBuffer) {
+            this.copyTexUniformBuffer = device.createBuffer({
+                size: this.copyTexUniformStaging.byteLength,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+            this.copyTexBindGroup = null;
+        }
+    }
+
+    private flushCopyTexUniforms(queue: GPUQueue): void {
+        const used = Math.min(this.copyTexUniformCursor, this.copyTexUniformBuffer?.size ?? 0);
+        if (used <= 0 || !this.copyTexUniformBuffer) return;
+        queue.writeBuffer(this.copyTexUniformBuffer, 0, this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset, used);
+    }
+
+    private encodeCopyTexImage(
+        device: GPUDevice,
+        queue: GPUQueue,
+        encoder: GPUCommandEncoder,
+        textures: Map<number, GLTextureObject>,
+        I: Int32Array,
+        i: number,
+        colorHasContent: boolean,
+    ): void {
+        const texId = I[i + CI_COPY_TEX_ID] >>> 0;
+        const replacing = I[i + CI_COPY_TEX_REPLACING] !== 0;
+        const internalFormat = I[i + CI_COPY_TEX_FORMAT] >>> 0;
+        const x = I[i + CI_COPY_TEX_X] | 0;
+        const y = I[i + CI_COPY_TEX_Y] | 0;
+        const width = I[i + CI_COPY_TEX_W] | 0;
+        const height = I[i + CI_COPY_TEX_H] | 0;
+        const dstX = I[i + CI_COPY_TEX_DST_X] | 0;
+        const dstY = I[i + CI_COPY_TEX_DST_Y] | 0;
+        const texW = I[i + CI_COPY_TEX_TEX_W] | 0;
+        const texH = I[i + CI_COPY_TEX_TEX_H] | 0;
+        if (texW <= 0 || texH <= 0) return;
+
+        const src = textures.get(texId);
+        let cached = replacing ? this.textureCache.get(texId) : (this.resolveTexture(device, queue, textures, texId) ?? this.textureCache.get(texId));
+        if (!cached || cached.width !== texW || cached.height !== texH) {
+            const texture = device.createTexture({
+                size: { width: texW, height: texH, depthOrArrayLayers: 1 },
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            });
+            cached = {
+                id: texId,
+                texture,
+                view: texture.createView(),
+                width: texW,
+                height: texH,
+                version: src?.gpuVersion ?? 0,
+                wrapS: src?.wrapS ?? GL_REPEAT,
+                wrapT: src?.wrapT ?? GL_REPEAT,
+                minFilter: src?.minFilter ?? GL_LINEAR,
+                magFilter: src?.magFilter ?? GL_LINEAR,
+                internalFormat,
+            };
+            this.textureCache.set(texId, cached);
+            this.bindGroupCache.clear();
+        } else if (replacing) {
+            cached.version = src?.gpuVersion ?? cached.version;
+            cached.internalFormat = internalFormat;
+        }
+        if (src) src.dirty = false;
+
+        const guestW = this.offscreenGuestW > 0 ? this.offscreenGuestW : (this.offscreenSize?.width ?? 0);
+        const guestH = this.offscreenGuestH > 0 ? this.offscreenGuestH : (this.offscreenSize?.height ?? 0);
+        const left = Math.max(x, 0);
+        const bottom = Math.max(y, 0);
+        const clippedW = Math.min(x + width, guestW) - left;
+        const clippedH = Math.min(y + height, guestH) - bottom;
+        const format = baseInternalFormat(internalFormat);
+        const canDraw = clippedW > 0 && clippedH > 0 && guestW > 0 && guestH > 0 && !!this.offscreenView && colorHasContent;
+        if (!replacing && !canDraw) return;
+
+        const pass = encoder.beginRenderPass({
+            colorAttachments: [{
+                view: cached.view,
+                loadOp: replacing ? "clear" : "load",
+                clearValue: { r: 0, g: 0, b: 0, a: format === BaseFormat.RGB || format === BaseFormat.LUMINANCE ? 1 : 0 },
+                storeOp: "store",
+            }],
+        });
+        if (canDraw) {
+            this.ensureCopyTexResources(device);
+            const offset = this.copyTexUniformCursor;
+            this.copyTexUniformCursor += 256;
+            if (this.copyTexUniformCursor > this.copyTexUniformStaging.byteLength) {
+                const grown = new Uint8Array(this.copyTexUniformStaging.byteLength * 2);
+                grown.set(this.copyTexUniformStaging);
+                this.copyTexUniformStaging = grown;
+                this.flushCopyTexUniforms(queue);
+                this.copyTexUniformBuffer = device.createBuffer({
+                    size: this.copyTexUniformStaging.byteLength,
+                    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                });
+                this.copyTexBindGroup = null;
+            }
+            const f32 = new Float32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
+            const u32 = new Uint32Array(this.copyTexUniformStaging.buffer, this.copyTexUniformStaging.byteOffset + offset, 8);
+            f32[0] = left / guestW;
+            f32[1] = (guestH - bottom) / guestH;
+            f32[2] = (left + clippedW) / guestW;
+            f32[3] = (guestH - (bottom + clippedH)) / guestH;
+            u32[4] = format;
+
+            const useNearest = this.renderScale === 1;
+            if (!this.copyTexBindGroup || this.copyTexBindGroupView !== this.offscreenView || this.copyTexBindGroupNearest !== useNearest) {
+                this.copyTexBindGroup = device.createBindGroup({
+                    layout: this.copyTexBindGroupLayout!,
+                    entries: [
+                        { binding: 0, resource: { buffer: this.copyTexUniformBuffer!, offset: 0, size: 32 } },
+                        { binding: 1, resource: this.offscreenView! },
+                        { binding: 2, resource: useNearest ? this.copyTexSamplerNearest! : this.copyTexSamplerLinear! },
+                    ],
+                });
+                this.copyTexBindGroupView = this.offscreenView!;
+                this.copyTexBindGroupNearest = useNearest;
+            }
+            const vx = (replacing ? 0 : dstX) + (left - x);
+            const vy = (replacing ? 0 : dstY) + (bottom - y);
+            pass.setPipeline(this.copyTexPipeline!);
+            pass.setBindGroup(0, this.copyTexBindGroup, [offset]);
+            pass.setViewport(vx, vy, clippedW, clippedH, 0, 1);
+            pass.setScissorRect(vx, vy, clippedW, clippedH);
+            pass.draw(4);
+        }
+        pass.end();
     }
 
     private resolveFallbackPresentTexture(
@@ -1263,6 +1554,7 @@ export class OpenGLBackendExecutor {
                         { shaderLocation: 2, offset: 32, format: "float32x2" },
                         { shaderLocation: 3, offset: 40, format: "float32x2" },
                         { shaderLocation: 4, offset: 48, format: "float32" },
+                        { shaderLocation: 5, offset: 52, format: "float32x3" },
                     ],
                 }],
             },
@@ -1597,6 +1889,7 @@ struct VertexIn {
     @location(2) uv0: vec2f,
     @location(3) uv1: vec2f,
     @location(4) fogDist: f32,
+    @location(5) secondary: vec3f,
 };
 
 struct VertexOut {
@@ -1605,6 +1898,7 @@ struct VertexOut {
     @location(1) uv0: vec2f,
     @location(2) uv1: vec2f,
     @location(3) fogCoord: f32,
+    @location(4) secondary: vec3f,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -1761,6 +2055,7 @@ fn vs_main(input: VertexIn) -> VertexOut {
     out.uv0 = input.uv0;
     out.uv1 = input.uv1;
     out.fogCoord = input.fogDist;
+    out.secondary = input.secondary;
     return out;
 }
 
@@ -1782,7 +2077,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4f {
                             uniforms.comb1Rgb, uniforms.comb1Alpha, uniforms.envColor1, uniforms.texFormat1);
     }
 
-    color = vec4f(clamp(color.rgb, vec3f(0.0), vec3f(1.0)), clamp(color.a, 0.0, 1.0));
+    // Separate specular bypasses every texture unit, then participates in fog.
+    // Its RGB must not alter the diffuse/texture alpha used by the alpha test.
+    color = vec4f(clamp(color.rgb + input.secondary, vec3f(0.0), vec3f(1.0)), clamp(color.a, 0.0, 1.0));
 
     if (uniforms.alphaTestEnabled != 0u && !alphaTestPass(color.a, uniforms.alphaRef, uniforms.alphaFunc)) {
         discard;

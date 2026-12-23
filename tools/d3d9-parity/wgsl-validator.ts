@@ -22,7 +22,8 @@ export interface WgslValidatorCapability {
 
 export interface WgslValidationResult {
     schema: 1;
-    status: "passed" | "rejected" | "skipped";
+    /** `incomplete`: the validator was killed or failed to start, so there is no verdict. */
+    status: "passed" | "rejected" | "skipped" | "incomplete";
     passed: boolean;
     reason: string;
     diagnostics?: string;
@@ -33,6 +34,7 @@ interface ValidatorRunnerResult {
     stdout: string;
     stderr: string;
     error?: string;
+    signal?: string | null;
 }
 
 interface ProbeOptions {
@@ -59,8 +61,15 @@ function runValidator(executable: string, sourcePath: string): ValidatorRunnerRe
         stdout: result.stdout ?? "",
         stderr: result.stderr ?? "",
         error: result.error?.message,
+        signal: result.signal,
     };
 }
+
+const exitOf = (result: ValidatorRunnerResult) =>
+    result.status !== null ? String(result.status) : `none: ${result.signal ?? result.error ?? "no exit status"}`;
+
+/** A proven default validator, keyed by what selects it; failures are not cached. */
+const provenDefault = new Map<string, WgslValidatorCapability>();
 
 function pathCandidates(names: string[]): string[] {
     const lookup = process.platform === "win32" ? "where.exe" : "which";
@@ -102,6 +111,15 @@ function unavailableCapability(
  * compiler wrapper with the wrong invocation into false evidence.
  */
 export function probeOfflineWgslValidator(options: ProbeOptions = {}): WgslValidatorCapability {
+    if (Object.keys(options).length === 0) {
+        // The binary cannot change mid-run; re-probing per test only multiplies child processes.
+        const key = [process.env.BS_WGSL_VALIDATOR, process.env.BS_REQUIRE_WGSL_VALIDATOR, process.env.PATH ?? process.env.Path].join("\0");
+        const proven = provenDefault.get(key);
+        if (proven) return proven;
+        const capability = probeOfflineWgslValidator({ environment: process.env });
+        if (capability.available) provenDefault.set(key, capability);
+        return capability;
+    }
     const environment = options.environment ?? process.env;
     const explicit = environment.BS_WGSL_VALIDATOR?.trim();
     const candidates = options.candidates ?? (options.searchPath === false ? [] : pathCandidates(["naga", "tint"]));
@@ -136,7 +154,7 @@ export function probeOfflineWgslValidator(options: ProbeOptions = {}): WgslValid
                     searched,
                 };
             }
-            failures.push(`${executable}: valid exit=${String(valid.status)}, invalid exit=${String(invalid.status)}`);
+            failures.push(`${executable}: valid exit=${exitOf(valid)}, invalid exit=${exitOf(invalid)}`);
         }
         return unavailableCapability(
             `offline WGSL validator candidates failed the semantic self-test; ${failures.join("; ")}`,
@@ -172,6 +190,15 @@ export function validateWgslOffline(
     try {
         const result = runner(capability.validator, sourcePath);
         const diagnostics = `${result.stdout}${result.stderr}`.trim();
+        if (result.status === null) {
+            return {
+                schema: 1,
+                status: "incomplete",
+                passed: false,
+                reason: `validator ${capability.validator} did not complete (exit ${exitOf(result)}); no verdict on the module`,
+                ...(diagnostics ? { diagnostics } : {}),
+            };
+        }
         if (result.status === 0) {
             return {
                 schema: 1,

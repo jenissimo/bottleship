@@ -46,6 +46,8 @@ const ALL: FnSpec[] = Object.values(FN);
 /** One applied operation, as the ordinary (slow) path would record it. */
 interface LedgerEntry { id: number; args: number[]; }
 
+type Fusion = 'off' | 'accept' | 'decline';
+
 interface Arm {
     /** Ledger of logical operations, in application order. */
     ledger: LedgerEntry[];
@@ -113,7 +115,8 @@ function emit(mem: Uint8Array, seq: FnSpec[]): { head: number; expected: LedgerE
 }
 
 /**
- * Run one drain.
+ * Each arm owns a dispatcher and a ring. Only the registrations and scratch storage
+ * are expensive to set up, so keep those across sequences within a test.
  *
  * `fusion`: 'off' registers no pair binding at all (the ordinary path, and the reference);
  * 'accept' fuses every eligible run; 'decline' declines on a deterministic schedule so the
@@ -121,14 +124,14 @@ function emit(mem: Uint8Array, seq: FnSpec[]): { head: number; expected: LedgerE
  * subsumes, so the three ledgers are directly comparable — which is the whole point: a
  * fusion that is correct is one nobody downstream can tell apart.
  */
-function runDrain(seq: FnSpec[], fusion: 'off' | 'accept' | 'decline', declineEvery = 1): Arm {
+function makeDrain(fusion: Fusion, declineEvery = 1) {
     const mem = new Uint8Array(0x20000);
+    const m32 = new Uint32Array(mem.buffer);
     const d = mkDispatcher(mem);
-    const ledger: LedgerEntry[] = [];
-    let fused = 0, declined = 0;
+    let ledger: LedgerEntry[];
+    let fused = 0, declined = 0, calls = 0;
 
     const readArgs = (dataPtr: number, argCount: number): number[] => {
-        const m32 = new Uint32Array(mem.buffer);
         const out: number[] = [];
         for (let a = 0; a < argCount; a++) out.push(m32[(dataPtr + a * 4) >> 2] >>> 0);
         return out;
@@ -141,7 +144,6 @@ function runDrain(seq: FnSpec[], fusion: 'off' | 'accept' | 'decline', declineEv
     }
 
     if (fusion !== 'off') {
-        let calls = 0;
         d.registerWriteBufferPairRun('fake', FN.CONST.name, 'fake', FN.DRAW.name,
             (_m8: Uint8Array, m32: Uint32Array, startPtr: number, endPtr: number, _pairs: number,
                 prefixConstPtr?: number, prefixDrawPtr?: number): boolean => {
@@ -169,9 +171,26 @@ function runDrain(seq: FnSpec[], fusion: 'off' | 'accept' | 'decline', declineEv
             });
     }
 
-    emit(mem, seq);
-    d.drainWriteBuffer();
-    return { ledger, tail: d.wbufTail, fused, declined };
+    return (seq: FnSpec[], seed?: number): Arm => {
+        ledger = [];
+        fused = declined = calls = 0;
+        mem.fill(0, RING_DATA, RING_DATA + RING_CAP);
+        const { expected } = emit(mem, seq);
+        d.drainWriteBuffer();
+        // No parked guest thread in this fixture. The dispatcher must reset both cursors itself.
+        const head = m32[RING_CTRL >> 2];
+        if (head !== 0 || d.wbufTail !== 0 || d.wbufFusedConsumerThrows !== 0 || !same(ledger, expected)) {
+            const label = seed === undefined ? 'fixture' : `seed ${seed}`;
+            throw new Error(
+                `${label} (${fusion}/${declineEvery}): head=${head}, tail=${d.wbufTail}, throws=${d.wbufFusedConsumerThrows}`
+                + `\n  producer: ${show(expected)}\n  applied:  ${show(ledger)}`);
+        }
+        return { ledger, tail: d.wbufTail, fused, declined };
+    };
+}
+
+function runDrain(seq: FnSpec[], fusion: Fusion, declineEvery = 1): Arm {
+    return makeDrain(fusion, declineEvery)(seq);
 }
 
 /** A deterministic LCG so a failure names a reproducible seed. */
@@ -231,15 +250,32 @@ describe('WBUF pair-run fusion — the ledger is identical however the run is co
         expect(declinedArm.tail).toBe(off.tail);
     });
 
-    it('600 random producer sequences agree across all three arms', () => {
+    it('starts each sequence with an independent ledger and decline schedule', () => {
+        const pairRun = [FN.CONST, FN.DRAW, FN.CONST, FN.DRAW];
+        const seq = [...pairRun, FN.OTHER_DRAW, ...pairRun, FN.OTHER_DRAW, ...pairRun];
+        const mixed = makeDrain('decline', 2);
+        const first = mixed(seq);
+        expect(first.fused).toBe(2);
+        expect(first.declined).toBe(1);
+        expect(mixed([FN.SET_A]).ledger).toHaveLength(1);
+        const replay = mixed(seq);
+        expect(replay.ledger).not.toBe(first.ledger);
+        expect(replay).toEqual(first);
+    });
+
+    it('600 random producer sequences agree across all four arms', () => {
+        const slow = makeDrain('off');
+        const accepting = makeDrain('accept');
+        const declining = makeDrain('decline');
+        const alternating = makeDrain('decline', 2);
         let sawFusion = 0, sawDecline = 0;
         for (let seed = 1; seed <= 600; seed++) {
             const len = 2 + (seed % 23);
             const seq = randomSequence(seed, len);
-            const off = runDrain(seq, 'off');
-            const accept = runDrain(seq, 'accept');
-            const decline = runDrain(seq, 'decline', 1);
-            const mixed = runDrain(seq, 'decline', 2);
+            const off = slow(seq, seed);
+            const accept = accepting(seq, seed);
+            const decline = declining(seq, seed);
+            const mixed = alternating(seq, seed);
             sawFusion += accept.fused;
             sawDecline += decline.declined + mixed.declined;
             for (const [name, arm] of [['accept', accept], ['decline', decline], ['mixed', mixed]] as const) {
@@ -256,7 +292,7 @@ describe('WBUF pair-run fusion — the ledger is identical however the run is co
         // measured nothing.
         expect(sawFusion).toBeGreaterThan(50);
         expect(sawDecline).toBeGreaterThan(50);
-    });
+    }, 30_000);
 
     it('a consumer that THROWS is a decline, not a hole in the ledger', () => {
         // The drain applies the prefix constant and setters before calling the consumer, so

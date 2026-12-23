@@ -108,6 +108,14 @@ describe("D3D9 MRT independent write masks", () => {
         }
     });
 
+    test("an attached target without a shader output preserves its contents", () => {
+        const getRS = renderState();
+        expect(buildColorTargetState("bgra8unorm", getRS, 1, false)).toEqual({
+            format: "bgra8unorm", writeMask: 0,
+        });
+        expect(buildColorTargetState("bgra8unorm", getRS, 1, true).writeMask).toBe(masks[1]);
+    });
+
     test("the blend cache key includes every target mask", () => {
         const baseline = computeBlendKey(renderState());
         for (const state of states) {

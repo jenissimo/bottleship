@@ -1,5 +1,12 @@
+import { ArrowRight } from "@phosphor-icons/react";
+import { EmulatorInfo, EmulatorToolbar, type Engine } from "./EmulatorBar";
+import { PerformanceHud } from "./PerformanceHud";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionWorker } from './session-worker';
+import { LaunchOverlay } from "./LaunchOverlay";
+import { updatePeAotLoadingStatus } from "./pe-aot-loading";
+import type { LaunchProgress } from "./launch-progress";
+import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
 import { AudioPauseSync } from "../audio/pause-sync";
 import { ChildSessionSurface } from './child-session-surface';
 import { hardwareKeyText, hardwareKeyVk } from "./hardware-key-vk";
@@ -35,12 +42,20 @@ import { installHarnessFacade } from "../harness/facade";
 import { getCachedGamepadMeta, initGamepadCache, readLiveGamepad, rescanGamepads } from "../gamepad-cache";
 import GameSelectScreen, { type GameEntry } from "../library/GameSelectScreen";
 import SettingsDrawer from "../settings/SettingsDrawer";
-import { loadNetworkConfig, networkInviteUrl, NETWORK_SETTINGS_KEY, type NetworkConfig, type NetworkStatus } from "../network-config";
+import {
+  loadNetworkConfig, networkInviteUrl, networkConfigForStorage, NETWORK_SETTINGS_KEY, DEFAULT_LAN_SERVER, networkSuggestion, networkFromLink,
+  networkConsentAutoFromLocation, loadRememberedConsent, saveRememberedConsent, normalizeNetworkConfig, generateRoomName, publicLoadUrl,
+  type NetworkConfig, type NetworkStatus, type RememberedConsent,
+} from "../network-config";
+import NetworkPanel, { NetworkIndicator } from "./NetworkPanel";
+import { RoomCommsClient } from "./room-comms-client";
+import { useHostModal } from "../harness/use-host-modal";
 import DevPanel from "./DevPanel";
 import ExitOverlay from "./ExitOverlay";
 import MessageBoxModal, { type MessageBoxRequest } from "../debug/MessageBoxModal";
 import type { GuestExitInfo } from "../guest-report";
 import { detectBrowserSupport, probeWebGPU, type WebGPUProbeResult } from "../browser-support";
+import { canPresentWithWebGL2 } from "../webgl2-support";
 import WebGPUErrorOverlay from "./WebGPUErrorOverlay";
 import WgbWizardModal from "../wizard/WgbWizardModal";
 import ManifestEditorModal from "../wizard/ManifestEditorModal";
@@ -70,7 +85,7 @@ import { INPUT_BUFFER_SIZE, INPUT_INDEX } from "../input/sab-layout";
 import { GuestCursorRenderer } from "./guest-cursor";
 import { inputDevice } from "../input/virtual-device";
 import { relativeIntent } from "../input/relative-intent";
-import { HostPointerTrack } from "../input/host-pointer-track";
+import { HostPointerTrack, wheelPointerTarget, type PointerSpace } from "../input/host-pointer-track";
 import { touchDriver } from "../input/touch/driver";
 import { TouchControlLayer, type TouchControlsHandle } from "./TouchControlLayer";
 import { TouchHud } from "./TouchHud";
@@ -85,6 +100,7 @@ import {
 } from "../input/pointer-kind";
 import { setHapticsEnabled } from "../input/haptics";
 import { TouchFirstRunHint } from "./TouchFirstRunHint";
+import { SlowExecutionHint, type PerfHint } from "./SlowExecutionHint";
 import type { HostAction } from "../input/bindings";
 
 async function writeOpfsFile(dir: FileSystemDirectoryHandle, name: string, blob: Blob): Promise<void> {
@@ -188,6 +204,15 @@ const PENDING_BUNDLE_KEY = "bs_pending_bundle";
 /** Chrome refuses requestPointerLock for ~1.25 s after a user-initiated exit; retries
  *  inside that window are silently rejected, so gate them rather than burn the gesture. */
 const POINTER_LOCK_EXIT_COOLDOWN_MS = 1300;
+/**
+ * How long a guest-driven "stop wanting relative mouse" has to hold before it actually
+ * releases Pointer Lock (see pointerLockReleaseTimerRef). Generous on purpose: the
+ * guest's own pointer renders from the same tracked absolute position whether or not
+ * the lock is held (guest-cursor.ts), so waiting here is invisible to the player — it
+ * only delays the real API round trip (and its banner) for a drop that turns out to be
+ * a momentary graze, not a committed interaction.
+ */
+const POINTER_LOCK_RELEASE_SUSTAIN_MS = 500;
 /** Bundle URL a pending re-exec must re-open once window.loadApp exists (dev/harness boots). */
 let reExecBundleUrl: string | null = null;
 let globalWorker: Worker | null = null;
@@ -231,35 +256,6 @@ function recordSample(
 }
 
 // Win32 MessageBox button tables + the dev-mode modal live in ./MessageBoxModal.tsx.
-
-// Launch overlay: coarse stage stepper (Engine → Fetch → Boot) + the detailed status line.
-// `index` is the stage a given worker phase belongs to; everything before it reads "done".
-const LOAD_STAGES = [
-  { id: "engine", label: "Engine" },
-  { id: "fetch", label: "Fetch" },
-  { id: "boot", label: "Boot" },
-] as const;
-function loadPhaseStageIndex(phase: string): number {
-  switch (phase) {
-    case "init": return 0;
-    case "downloading": case "caching": case "installing": case "loading": case "prefetch": return 1;
-    case "starting": case "booting": default: return 2;
-  }
-}
-function loadPhaseStatus(phase: string, gameName: string): string {
-  switch (phase) {
-    case "init": return "Booting emulator";
-    case "downloading": return "Downloading";
-    case "caching": return "Caching to disk";
-    case "installing": return "Installing";
-    case "prefetch": return "Preloading assets";
-    case "loading": return "Preparing";
-    case "starting": return "Starting";
-    case "booting": return `Starting ${gameName}`;
-    default: return "Loading";
-  }
-}
-
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -309,9 +305,7 @@ export default function App() {
   //          → starting → "booting" (PE loaded, guest running until its first frame).
   // `indeterminate` drives a shimmer bar when there is no measurable percent (boot phases).
   // `fadingOut` triggers the crossfade-out once the guest composites its first frame.
-  const [loadingProgress, setLoadingProgress] = useState<{
-    phase: string; percent: number; label?: string; indeterminate?: boolean; fadingOut?: boolean;
-  } | null>(null);
+  const [loadingProgress, setLoadingProgress] = useState<LaunchProgress | null>(null);
   /** Display name from the loaded WGB manifest (title || name). Used so ?game=dev&load=…
    *  doesn't keep saying "Dev" / "Starting Dev" once the bundle is known. */
   const [bundleDisplayName, setBundleDisplayName] = useState<string | null>(null);
@@ -377,14 +371,11 @@ export default function App() {
   const [profilerOpen, setProfilerOpen] = useState(false);
   const [debugGpuOpen, setDebugGpuOpen] = useState(false);
   const [frameAnalysisOpen, setFrameAnalysisOpen] = useState(false);
+  const [engine, setEngine] = useState<Engine>();
   const [statsOverlayEnabled, setStatsOverlayEnabled] = useState(false);
+  const [perfHint, setPerfHint] = useState<PerfHint | null>(null);
+  const dismissPerfHint = useCallback(() => setPerfHint(null), []);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
-  // AOT code cache. Recording is a
-  // two-step ritual whose failure mode is silent — a `stop` that never ran keeps nothing —
-  // so the panel shows the state rather than expecting it to be remembered.
-  const [aotRecording, setAotRecording] = useState(false);
-  const [aotAutoLoad, setAotAutoLoad] = useState(true);
-  const [aotStatus, setAotStatus] = useState<string>("");
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
 
   // Publish a dismisser for the prompt that is on screen. The harness's auto-answer is
@@ -409,14 +400,99 @@ export default function App() {
   const [network, setNetwork] = useState<NetworkConfig | null>(() => loadNetworkConfig());
   const networkRef = useRef(network);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus>({ state: "offline" });
+  const [roomComms] = useState(() => new RoomCommsClient(request =>
+    globalWorker?.postMessage({ type: "room_comms_send", request })));
+  useEffect(() => () => roomComms.reset(), [roomComms]);
   const handleNetworkChange = useCallback((config: NetworkConfig | null) => {
     networkRef.current = config;
     window.history.replaceState(null, "", networkInviteUrl(window.location.href, config));
     setNetwork(config);
     setNetworkStatus({ state: config ? "connecting" : "offline" });
-    try { localStorage.setItem(NETWORK_SETTINGS_KEY, JSON.stringify(config)); } catch { /* Storage may be unavailable. */ }
+    try { localStorage.setItem(NETWORK_SETTINGS_KEY, JSON.stringify(networkConfigForStorage(config))); } catch { /* Storage may be unavailable. */ }
     globalWorker?.postMessage({ type: "set_network", network: config });
   }, []);
+  // Network permission (worker/net/network-consent.ts). Nothing connects until the game
+  // first needs the relay and the user picked a room; the answer holds for this session.
+  const networkStatusRef = useRef(networkStatus);
+  const [consentRequest, setConsentRequest] = useState<{ id: number; worker: Worker | MessagePort } | null>(null);
+  const [networkPanelOpen, setNetworkPanelOpen] = useState(false);
+  const [networkTouched, setNetworkTouched] = useState(() => networkFromLink(window.location.search, window.location.hash));
+  const consentDecisionRef = useRef<"granted" | "denied" | null>(null);
+  /** A granted request is answered once the relay is actually up. */
+  const consentAnswerRef = useRef<{ id: number; worker: Worker | MessagePort; remember: RememberedConsent | null; auto: boolean } | null>(null);
+  const consentGameKeyRef = useRef<string | null>(null);
+  const answerConsent = useCallback((target: { id: number; worker: Worker | MessagePort }, granted: boolean) => {
+    target.worker.postMessage({ type: "network_consent_result", id: target.id, granted });
+  }, []);
+  /** Leave the relay without forgetting the saved server and room. */
+  const dropNetwork = useCallback(() => {
+    roomComms.reset();
+    globalWorker?.postMessage({ type: "set_network", network: null });
+    setNetworkStatus({ state: "offline" });
+  }, [roomComms]);
+  const handleConsentConnect = useCallback((config: NetworkConfig, remember: boolean) => {
+    const request = consentRequest;
+    const memory: RememberedConsent | null = remember ? { choice: "connect", serverUrl: config.serverUrl, room: config.room } : null;
+    if (request) consentAnswerRef.current = { ...request, remember: memory, auto: false };
+    else consentDecisionRef.current = "granted";
+    handleNetworkChange(config);
+  }, [consentRequest, handleNetworkChange]);
+  const handleConsentNotNow = useCallback((remember: boolean) => {
+    const request = consentRequest;
+    consentAnswerRef.current = null;
+    consentDecisionRef.current = "denied";
+    if (remember && consentGameKeyRef.current) saveRememberedConsent(consentGameKeyRef.current, { choice: "offline" });
+    if (networkStatusRef.current.state !== "offline") dropNetwork();
+    if (request) answerConsent(request, false);
+    setConsentRequest(null);
+  }, [consentRequest, answerConsent, dropNetwork]);
+  const handleConsentRequest = useCallback((id: number, target: Worker | MessagePort) => {
+    setNetworkTouched(true);
+    const request = { id, worker: target };
+    if (consentDecisionRef.current === "denied") { answerConsent(request, false); return; }
+    if (consentDecisionRef.current === "granted" && networkStatusRef.current.state === "connected") { answerConsent(request, true); return; }
+    const auto = networkConsentAutoFromLocation(window.location.search);
+    const remembered = !auto && consentGameKeyRef.current ? loadRememberedConsent(consentGameKeyRef.current) : null;
+    if (remembered?.choice === "offline") { consentDecisionRef.current = "denied"; answerConsent(request, false); return; }
+    let config: NetworkConfig | null = null;
+    try {
+      if (remembered?.choice === "connect") config = normalizeNetworkConfig({ serverUrl: remembered.serverUrl, room: remembered.room });
+      else if (auto) {
+        const hint = networkSuggestion(window.location.search, window.location.hash, networkRef.current);
+        config = networkRef.current ?? normalizeNetworkConfig({ serverUrl: hint.serverUrl, room: hint.room || generateRoomName(), ...(hint.invite ? { invite: hint.invite } : {}) });
+      }
+    } catch { config = null; }
+    if (config) {
+      consentAnswerRef.current = { ...request, remember: null, auto: true };
+      handleNetworkChange(config);
+      return;
+    }
+    if (auto) { consentDecisionRef.current = "denied"; answerConsent(request, false); return; }
+    setConsentRequest(request);
+  }, [answerConsent, handleNetworkChange]);
+  const handleNetworkState = useCallback((status: NetworkStatus) => {
+    networkStatusRef.current = status;
+    setNetworkStatus(status);
+    if (status.state !== "offline") setNetworkTouched(true);
+    const pending = consentAnswerRef.current;
+    // Connected from Settings counts as the answer, as it does in the worker.
+    if (!pending) { if (status.state === "connected") consentDecisionRef.current = "granted"; return; }
+    if (status.state === "connected") {
+      consentAnswerRef.current = null;
+      consentDecisionRef.current = "granted";
+      if (pending.remember && consentGameKeyRef.current) saveRememberedConsent(consentGameKeyRef.current, pending.remember);
+      answerConsent(pending, true);
+      setConsentRequest(null);
+    } else if (status.state === "error" && pending.auto) {
+      // Unattended: no one can fix the server, so the guest sees no network instead of a hang.
+      consentAnswerRef.current = null;
+      consentDecisionRef.current = "denied";
+      dropNetwork();
+      answerConsent(pending, false);
+    }
+  }, [answerConsent, dropNetwork]);
+  const consentHandlersRef = useRef({ handleConsentRequest, handleNetworkState });
+  consentHandlersRef.current = { handleConsentRequest, handleNetworkState };
   const [quality, setQuality] = useState<QualityConfig>(() => loadQuality());
   const qualityRef = useRef<QualityConfig>(quality);
   // Quality keys the ACTIVE graphics backend told us (via the set_quality ack) it does
@@ -459,13 +535,23 @@ export default function App() {
   }, []);
 
   const presentModeRef = useRef<PresentMode>(uiSettings.presentMode);
-  const guestResolutionRef = useRef({ width: 1024, height: 768 });
+  const guestResolutionRef = useRef({ x: 0, y: 0, width: 1024, height: 768 });
   // True once the guest has published its own resolution (the "app_resize" handler below).
   // Pointer mapping is ALWAYS in guest-resolution space (SetCursorPos, GetCursorPos, DirectInput
   // absolute axes are all guest-relative) — but guestResolutionRef starts at a 1024x768
   // PLACEHOLDER indistinguishable from a real 1024x768 guest mode, so a boot-time pointer
   // event before the first publish must fall back to the render size instead of trusting it.
   const guestResolutionKnownRef = useRef(false);
+  /** The part of the guest screen the canvas shows, in guest screen coordinates — the
+   *  space every pointer position is mapped into and clamped against. */
+  const pointerSpace = useCallback((): PointerSpace => {
+    if (!guestResolutionKnownRef.current) {
+      const backing = resolutionRef.current;
+      return { x: 0, y: 0, width: Math.max(1, backing.width), height: Math.max(1, backing.height) };
+    }
+    const view = guestResolutionRef.current;
+    return { x: view.x, y: view.y, width: Math.max(1, view.width), height: Math.max(1, view.height) };
+  }, []);
   // Current UI settings, readable from non-React callbacks (e.g. the audio-engine
   // creation path, which may run after the settings-apply effect has fired).
   const uiSettingsRef = useRef<UiSettings>(uiSettings);
@@ -565,14 +651,48 @@ export default function App() {
     };
   }, [gameIdFromUrl, selectedGame]);
   const gameDisplayName = bundleDisplayName ?? displayGame?.name ?? "Game";
+  // "Remember for this game" key and what a friend's link can carry (network-config.ts).
+  const consentGameKey = gameId ?? (displayGame && displayGame.id !== "dev" ? displayGame.id : null) ?? bundleDisplayName ?? null;
+  useEffect(() => { consentGameKeyRef.current = consentGameKey; }, [consentGameKey]);
+  const shareableGame = useMemo(() => ({
+    catalogId: selectedGame && selectedGame.id !== "dev" && !hasImportedBundle ? selectedGame.id : undefined,
+    publicLoadUrl: selectedGame?.id === "dev" && !hasImportedBundle
+      ? publicLoadUrl(new URLSearchParams(window.location.search).get("load"), window.location.origin) : undefined,
+  }), [selectedGame, hasImportedBundle]);
+  const networkDialogOpen = !!consentRequest || networkPanelOpen;
+  useHostModal("networkConsent", networkDialogOpen, { caption: consentRequest ? "Play over the network?" : "Network" });
+  // Harness: answer the permission prompt without clicking (`networkConsent` verb).
+  const networkConsentApiRef = useRef({ handleConsentConnect, handleConsentNotNow, consentRequest });
+  networkConsentApiRef.current = { handleConsentConnect, handleConsentNotNow, consentRequest };
+  useEffect(() => {
+    (window as any).__bsNetworkConsent = {
+      state: () => ({ waiting: !!networkConsentApiRef.current.consentRequest, decision: consentDecisionRef.current, status: networkStatusRef.current }),
+      answer: (choice: string, room?: string, serverUrl?: string) => {
+        const api = networkConsentApiRef.current;
+        if (!api.consentRequest) throw new Error("no network permission prompt is open");
+        if (choice === "offline") { api.handleConsentNotNow(false); return { answered: "offline" }; }
+        const hint = networkSuggestion(window.location.search, window.location.hash, networkRef.current);
+        const config = normalizeNetworkConfig({ serverUrl: serverUrl ?? hint.serverUrl, room: room ?? (choice === "join" ? hint.room : generateRoomName()) });
+        if (!config) throw new Error("no room");
+        api.handleConsentConnect(config, false);
+        return { answered: choice, room: config.room, serverUrl: config.serverUrl };
+      },
+    };
+    return () => { delete (window as any).__bsNetworkConsent; };
+  }, []);
   const browserSupport = useMemo(() => detectBrowserSupport(), []);
   // A deployment may admit only the browser it was rehearsed on (see deployment-config).
   // undefined = policy not loaded yet; null = allowed.
   const [policyBlock, setPolicyBlock] = useState<string | null | undefined>(undefined);
+  const physicalKeysRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     loadDeploymentConfig().then(
-      (cfg) => { if (!cancelled) setPolicyBlock(browserPolicyBlock(cfg, browserSupport.detectedBrowser)); },
+      (cfg) => {
+        if (cancelled) return;
+        physicalKeysRef.current = cfg.keyMap === "physical";
+        setPolicyBlock(browserPolicyBlock(cfg, browserSupport.detectedBrowser));
+      },
       () => { if (!cancelled) setPolicyBlock(null); },
     );
     return () => { cancelled = true; };
@@ -584,10 +704,6 @@ export default function App() {
     return `This browser is missing features required to run BottleShip: ${missing}. Detected browser: ${browserSupport.detectedBrowser}. Please use an up-to-date Google Chrome or Safari 26+.`;
   }, [browserSupport, policyBlock]);
 
-  // WebGPU is the whole render backend, but detectBrowserSupport() only checks that the API is
-  // *present*. The adapter can still fail to acquire (hardware accel off, GPU blocklisted, VM/RDP)
-  // — which otherwise degrades into a swallowed D3DERR at CreateDevice and a silent guest exit.
-  // Probe for real once up front and block with an explanatory overlay instead. null = probing.
   const [webgpuProbe, setWebgpuProbe] = useState<WebGPUProbeResult | null>(null);
   useEffect(() => {
     if (!browserSupport.supported) return;
@@ -600,10 +716,8 @@ export default function App() {
     return () => { cancelled = true; };
   }, [browserSupport.supported]);
 
-  // A failed WebGPU probe blocks launching everywhere. On the library we lock the grid
-  // (disableSelection) and float the same error card as a modal over it, so users learn up front
-  // instead of picking a game and hitting a dead end. (browser-unsupported keeps its own banner.)
-  const webgpuBlocked = webgpuProbe !== null && !webgpuProbe.ok;
+  const webgpuBlocked = useMemo(() => webgpuProbe !== null && !webgpuProbe.ok &&
+    webgpuProbe.stage !== "no-api" && !canPresentWithWebGL2(), [webgpuProbe]);
   // policyBlock === undefined means the deployment policy has not resolved yet — hold
   // launching until it has, or a restricted browser gets a game started before we know.
   const launchBlocked = !browserSupport.supported || webgpuBlocked || policyBlock !== null;
@@ -665,10 +779,8 @@ export default function App() {
     // saw a blocked launch would also be the last, and the game would never start.
   }, [launchBlocked, selectedGame, workerStatus]);
 
-  // Cover the worker/v86 boot phase too: before the worker posts "ready" there is no
-  // load_bundle progress yet, so without this the user stares at a bare canvas while
-  // v86.wasm + BIOS download and instantiate (often the slowest part of a cold start).
-  // Show an indeterminate "Booting emulator" overlay for any game that will auto-launch.
+  // Show an indeterminate "Booting emulator" overlay for games that auto-launch
+  // while the worker initializes the CPU backend. Bundle progress starts once the worker is ready.
   useEffect(() => {
     if (!browserSupport.supported || !displayGame) return;
     const params = new URLSearchParams(window.location.search);
@@ -703,6 +815,23 @@ export default function App() {
   // Right Ctrl deliberately released the lock — suppress auto re-acquire until the next
   // explicit re-engage gesture (a canvas click).
   const userReleasedLockRef = useRef(false);
+  /**
+   * Pending guest-driven release (updatePointerLockIntent's `else if`) — cancelled if
+   * intent returns before it fires. A title that toggles exclusive DirectInput
+   * acquisition on hover — unacquiring so a text-entry panel reads a normal caret
+   * cursor, reacquiring the instant the pointer leaves it — is faithful to real
+   * Windows, where that toggle is instantaneous and invisible. Pointer Lock is not:
+   * every engage shows the browser's own "press Esc to exit" banner. Requiring the
+   * drop to SUSTAIN past POINTER_LOCK_RELEASE_SUSTAIN_MS before acting on it costs
+   * nothing visible while it waits — guest-cursor.ts's renderer draws the guest's
+   * pointer from the same tracked absolute position regardless of lock state, and
+   * writePointer's locked branch still forwards button state, so a click lands
+   * correctly even if it arrives before the sustain timer fires. A steady back-and-
+   * forth graze across the panel's edge keeps re-arming this timer and so never once
+   * releases the lock; only an actual stop (or a deliberate Right-Ctrl/ESC, neither of
+   * which goes through this path) does.
+   */
+  const pointerLockReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Host F11 fullscreen — ref so the mount-stable input effect can call it. */
   const toggleFullscreenRef = useRef<() => void>(() => {});
   /** Reads the host pointer as motion whenever the guest has moved its own pointer out
@@ -715,6 +844,7 @@ export default function App() {
     // Pointer Lock nor meaningful movementX/Y, so it belongs on the touch transport.
     if (pointerSourceRef.current !== "mouse") return;
     const req = canvas.requestPointerLock as (opts?: { unadjustedMovement?: boolean }) => Promise<void> | void;
+    hostPointerTrackRef.current.markLockForSession();
     Promise.resolve(req.call(canvas, { unadjustedMovement: true })).catch(() => {
       // Options unsupported (older Chromium) — retry bare.
       Promise.resolve(canvas.requestPointerLock()).catch(() => {});
@@ -760,25 +890,51 @@ export default function App() {
   // Pointer Lock is the MOUSE transport for relative intent. Engaging always requires a
   // user gesture, so when not yet locked we only attempt an opportunistic acquire
   // (succeeds inside a gesture, otherwise armed for the next click via handlePointerDown).
-  // Releasing happens immediately when intent drops. The touch transport subscribes to
-  // the same store independently.
+  // Releasing waits for the drop to SUSTAIN (see pointerLockReleaseTimerRef) rather than
+  // acting on every momentary one. The touch transport subscribes to the same store
+  // independently.
   const updatePointerLockIntent = () => {
     const wants = relativeIntent.get();
     if (wants) {
+      if (pointerLockReleaseTimerRef.current) {
+        clearTimeout(pointerLockReleaseTimerRef.current);
+        pointerLockReleaseTimerRef.current = null;
+      }
       const c = canvasRef.current;
-      if (c && document.hasFocus() && !pointerLockedRef.current && !userReleasedLockRef.current) {
+      if (pointerLockedRef.current) {
+        // A new game can claim a lock that the browser has yet to release.
+        hostPointerTrackRef.current.markLockForSession();
+      } else if (c && document.hasFocus() && !userReleasedLockRef.current) {
         requestPointerLockSafe(c);
         armPointerLockGesture();
       }
     } else if (document.pointerLockElement) {
-      pointerLockCooldownRef.current = true;
-      document.exitPointerLock();
-      setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
-      disarmPointerLockGesture();
+      if (!pointerLockReleaseTimerRef.current) {
+        pointerLockReleaseTimerRef.current = setTimeout(() => {
+          pointerLockReleaseTimerRef.current = null;
+          if (relativeIntent.get() || !document.pointerLockElement) return;
+          pointerLockCooldownRef.current = true;
+          document.exitPointerLock();
+          setTimeout(() => { pointerLockCooldownRef.current = false; }, 32);
+          disarmPointerLockGesture();
+        }, POINTER_LOCK_RELEASE_SUSTAIN_MS);
+      }
     } else {
       disarmPointerLockGesture();
     }
   };
+
+  // The dialog is answered with the real pointer, so the guest's relative-mouse claim
+  // (and with it Pointer Lock) waits while one is up. updatePointerLockIntent reads only
+  // refs and the store, so whichever render's copy runs here does the same thing.
+  useEffect(() => {
+    relativeIntent.setHostHold(messageBox !== null);
+    updatePointerLockIntent();
+    return () => {
+      relativeIntent.setHostHold(false);
+      updatePointerLockIntent();
+    };
+  }, [messageBox]);
 
   const sabAvailable = typeof SharedArrayBuffer !== "undefined";
   const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated === true;
@@ -861,8 +1017,13 @@ export default function App() {
   // Settings-window handlers (shared by the library + in-game drawers).
   const handleToggleStatsOverlay = useCallback((enabled: boolean) => {
     setStatsOverlayEnabled(enabled);
-    globalWorker?.postMessage({ type: "toggle_stats_overlay", enabled });
   }, []);
+  // The library settings can change this before the game worker even exists.
+  useEffect(() => {
+    if (workerStatus === "ready") {
+      globalWorker?.postMessage({ type: "toggle_stats_overlay", enabled: statsOverlayEnabled, host: true });
+    }
+  }, [statsOverlayEnabled, workerStatus]);
   const handleToggleLogStreaming = useCallback((enabled: boolean) => {
     setLoggingEnabled(enabled);
     try {
@@ -954,10 +1115,7 @@ export default function App() {
         const rect = liveContentRect();
         if (!rect || rect.width <= 0 || rect.height <= 0) return null;
         const origin = panelRectRef.current;
-        const space =
-          guestResolutionKnownRef.current
-            ? guestResolutionRef.current
-            : resolutionRef.current;
+        const space = pointerSpace();
         return {
           left: rect.left,
           top: rect.top,
@@ -965,6 +1123,8 @@ export default function App() {
           height: rect.height,
           originLeft: origin?.left ?? 0,
           originTop: origin?.top ?? 0,
+          spaceLeft: space.x,
+          spaceTop: space.y,
           spaceWidth: space.width,
           spaceHeight: space.height,
         };
@@ -1030,11 +1190,7 @@ export default function App() {
     // against it. Established here, not on the first pointer event: a guest SetCursorPos
     // can arrive before the user has touched anything, and 1x1 bounds warp it to (0,0).
     const syncPointerBounds = () => {
-      const space =
-        guestResolutionKnownRef.current
-          ? guestResolutionRef.current
-          : resolutionRef.current;
-      inputDevice.setPointerBounds(Math.max(1, space.width), Math.max(1, space.height));
+      inputDevice.setPointerBounds(pointerSpace());
     };
     const captureRects = () => {
       measureRects();
@@ -1049,6 +1205,15 @@ export default function App() {
         { type: "module" }
       ));
 
+      const cpuQuery = new URLSearchParams(window.location.search);
+      if (cpuQuery.get("engine") === "wwt-hle" || cpuQuery.has("wwtMode") ||
+          cpuQuery.has("wwtMemory") || cpuQuery.has("wwtLinkage")) {
+        globalWorker.postMessage({
+          type: "set_cpu_backend", backend: "wwt", mode: cpuQuery.get("wwtMode"),
+          memory: cpuQuery.get("wwtMemory"), linkage: cpuQuery.get("wwtLinkage"),
+        });
+      }
+
       // Expose worker to console for debugging
       (window as any).worker = globalWorker;
 
@@ -1056,13 +1221,15 @@ export default function App() {
       // dumps it emits, and those must name the session's own directory — an agent sent
       // to logs/debug/ while its PNG went to logs/alpha/debug/ reads a sibling's evidence.
       globalWorker.postMessage({ type: "set_session", session: sessionFromLocation(window.location.search) });
-      globalWorker.postMessage({ type: "set_network", network: networkRef.current });
+      // The network stays down until the game needs it and the user agrees: no relay
+      // sees this page's address before that (see network-consent.ts).
+      globalWorker.postMessage({ type: "set_network_consent", mode: "ask" });
       const jitPolicy = resolveHostJitPolicy({
         userAgent: navigator.userAgent,
         maxTouchPoints: navigator.maxTouchPoints,
         search: window.location.search,
       });
-      globalWorker.postMessage({ type: "set_jit_policy", mode: jitPolicy.mode });
+      globalWorker.postMessage({ type: "set_jit_policy", mode: jitPolicy.mode, reason: jitPolicy.reason });
       if (jitPolicy.reason !== "default") console.info(`[bs] JIT ${jitPolicy.mode} (${jitPolicy.reason}); ?jit=1 forces it on`);
 
       // A self re-exec asked us to reload (see the "reexec" message). Hand the worker the
@@ -1104,6 +1271,18 @@ export default function App() {
         }
         if (Object.keys(merged).length) console.info("[bs] replayed debug flags:", merged);
       } catch { /* corrupt/no flags */ }
+      const linkage = cpuQuery.get("wwtLinkage");
+      if (linkage === "full" || linkage === "page-local") {
+        globalWorker.postMessage({type: "set_debug_flag", key: "__wwtPeAotLinkage", value: linkage});
+      }
+      const aot = cpuQuery.get("wwtAot")?.trim().toLowerCase();
+      if (aot) {
+        const modules = aot.split(",").map(name => name.trim()).filter(Boolean);
+        globalWorker.postMessage({
+          type: "set_debug_flag", key: "__wwtPeAot",
+          value: aot === "learn" || aot === "auto" ? aot : aot === "on" ? true : aot === "off" ? false : modules,
+        });
+      }
       (window as any).dbgFlag = (key: string, value: unknown, opts?: { scope?: "session" | "global" }) => {
         if (key === "__hostTools" && !session) {
           throw new Error("dbgFlag('__hostTools', ...): a ?bs=<session> URL is required");
@@ -1278,9 +1457,9 @@ export default function App() {
         }
       }
     };
-    audioEngine.onPosition = (id: number, positionFrames: number) => {
+    audioEngine.onPosition = (id, positionFrames, remainingPasses, generation) => {
       if (globalWorker) {
-        globalWorker.postMessage({ type: "audio_position", id, positionFrames });
+        globalWorker.postMessage({ type: "audio_position", id, positionFrames, remainingPasses, generation });
       }
     };
 
@@ -1324,8 +1503,17 @@ export default function App() {
 
     // 3. Setup Worker Message Handling
     worker.onmessage = (event: MessageEvent) => {
+      if (event.data?.type === "room_comms_update") {
+        roomComms.receive(event.data.update);
+        return;
+      }
       if (event.data?.type === "network_state") {
-        setNetworkStatus(event.data.status as NetworkStatus);
+        consentHandlersRef.current.handleNetworkState(event.data.status as NetworkStatus);
+        return;
+      }
+      if (event.data?.type === "network_consent_request") {
+        const target = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
+        consentHandlersRef.current.handleConsentRequest(Number(event.data.id) || 0, target);
         return;
       }
       if (event.data?.type === 'child_session') {
@@ -1338,6 +1526,7 @@ export default function App() {
       }
       if (event.data?.type === 'child_session_reset') {
         childSurface.clear();
+        if (event.data.freshLaunch) setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
         if (event.data.resumeParent) {
           audioEngine?.stopAll();
           setExitInfo(null); exitInfoRef.current = null;
@@ -1409,6 +1598,9 @@ export default function App() {
         setWorkerStatus("ready");
         // Log streaming to server is manual - use DebugLogViewer "Start Streaming" button
       }
+      if (event.data?.type === "cpu_backend_ready") {
+        setEngine(event.data.backend === "v86" ? "v86" : event.data.wwtMode);
+      }
       if (event.data?.type === "fpu_strict_state") {
         // Worker reports the effective FPU mode (manifest fpuStrict / persisted dbg toggle /
         // live button) so the toolbar reflects reality instead of its default.
@@ -1477,6 +1669,19 @@ export default function App() {
         setGameId(typeof event.data.gameId === "string" ? event.data.gameId : null);
         setManifestTouch((event.data.touch as ManifestTouch | null) ?? null);
       }
+      if (event.data?.type === "pe_aot_progress") {
+        if (exitInfoRef.current) return;
+        const progress = event.data as PeAotProgress;
+        setLoadingProgress(prev => {
+          if (!prev || prev.fadingOut) return prev;
+          const peAot = updatePeAotLoadingStatus(prev.peAot, progress);
+          // The last file progress message may still say "100%". Once PE loading
+          // begins, don't restore that stale bar on cache hit, timeout or skip.
+          if (progress.phase === "lookup" && prev.phase !== "booting") return { phase: "starting", peAot };
+          return { ...prev, peAot };
+        });
+        return;
+      }
       if (event.data?.type === "loading_progress") {
         const { phase, percent, label } = event.data;
         // Progress belonging to a load that already died is stale — a fresh load clears
@@ -1489,7 +1694,7 @@ export default function App() {
           // signals `first_present` (the real first flip). Hiding now exposes a black canvas
           // through CRT/DirectX/asset init.
           setIsLoadingApp(false);
-          setLoadingProgress({ phase: "booting", percent: 100, indeterminate: true });
+          setLoadingProgress(prev => ({ phase: "booting", percent: 0, indeterminate: true, peAot: prev?.peAot }));
           // Present mode resets with the presenter on each load — re-apply the saved preference.
           if (presentModeRef.current !== "off") {
             globalWorker?.postMessage({ type: "set_present_mode", mode: presentModeRef.current });
@@ -1498,15 +1703,19 @@ export default function App() {
           // load, so re-send the saved global pref after each load (like present mode).
           globalWorker?.postMessage({ type: "set_quality", quality: qualityRef.current });
         } else {
-          // Byte-counted phases (downloading/caching/installing) show a real bar; the rest
-          // (loading/starting) have no measurable progress → indeterminate shimmer.
-          const determinate = phase === "downloading" || phase === "caching" || phase === "installing" || phase === "prefetch";
-          setLoadingProgress({ phase, percent: percent ?? 0, label, indeterminate: !determinate });
+          setLoadingProgress(prev => ({
+            phase, percent, label, indeterminate: event.data.indeterminate, peAot: prev?.peAot,
+          }));
         }
+      }
+      if (event.data?.type === "perf_hint") {
+        const { jit, reason, mips } = event.data as PerfHint;
+        setPerfHint({ jit, reason, mips });
       }
       if (event.data?.type === "first_present") {
         // The guest composited its first real frame — crossfade the launch overlay out.
         setIsLoadingApp(false);
+        setPerfHint(null);
         setLoadingProgress((prev) => (prev ? { ...prev, fadingOut: true } : null));
         if (loadingFadeTimerRef.current !== null) window.clearTimeout(loadingFadeTimerRef.current);
         loadingFadeTimerRef.current = window.setTimeout(() => {
@@ -1528,7 +1737,7 @@ export default function App() {
           phase: phase === "installing" ? "installing" : phase,
           percent: pct,
           label: phase === "installing" ? `${doneMb} / ${totalMb} MB` : phase,
-          indeterminate: phase !== "installing",
+          indeterminate: phase !== "installing" || !(totalBytes > 0),
         });
         if (phase === "starting") {
           setLoadingProgress({ phase: "starting", percent: 100, label: "", indeterminate: true });
@@ -1719,16 +1928,19 @@ export default function App() {
         touchDriver.reset();
         assertVirtualPad();
         inputDevice.commit({ immediate: true });
+        hostPointerTrackRef.current.reset();
         relativeIntent.reset();
-        hostPointerTrackRef.current.lose();
-        hostPointerTrackRef.current.setConfine(null);
+        if (pointerLockReleaseTimerRef.current) {
+          clearTimeout(pointerLockReleaseTimerRef.current);
+          pointerLockReleaseTimerRef.current = null;
+        }
         updatePointerLockIntent();
       }
       if (event.data?.type === "set_cursor_pos") {
         // SetCursorPos moves the GUEST's cursor, so it applies whatever transport the host
         // happens to be using: Pointer Lock must not be observable by the guest, and gating
         // the warp on it would make a WinAPI contract depend on a host decision.
-        inputDevice.setPointerAbsolute(Number(event.data.x) | 0, Number(event.data.y) | 0);
+        inputDevice.warpPointer(Number(event.data.x) | 0, Number(event.data.y) | 0);
         inputDevice.commit({ immediate: true });
       }
       if (event.data?.type === "device_cursor_pos") {
@@ -1772,12 +1984,15 @@ export default function App() {
       if (event.data?.type === "app_resize") {
         const width = Math.max(1, Number(event.data.width) || 1);
         const height = Math.max(1, Number(event.data.height) || 1);
-        guestResolutionRef.current = { width, height };
+        // Where that width x height sits on the guest screen; absent means its origin.
+        const x = Number(event.data.x) || 0;
+        const y = Number(event.data.y) || 0;
+        guestResolutionRef.current = { x, y, width, height };
         guestResolutionKnownRef.current = true;
         setGuestResolution({ width, height });
-        // Expose for the harness UI-overlay tool (gridShot): maps guest pixels —
+        // Expose for the harness UI-overlay tool (gridShot): maps guest screen pixels —
         // the space clickAt() injects into — onto the on-screen canvas rect.
-        ((window as any).__BS__ ??= {}).guestResolution = { width, height };
+        ((window as any).__BS__ ??= {}).guestResolution = { x, y, width, height };
         if (canvas) {
           // No inline size: the canvas ATTRIBUTES already carry the guest resolution, so
           // width/height:auto resolve to it and max-*:100% fits it into the panel with
@@ -1901,10 +2116,7 @@ export default function App() {
     const detachTouch = panelRef.current
       ? touchDriver.attach(panelRef.current, {
           getCanvasRect: () => contentRectRef.current ?? canvas.getBoundingClientRect(),
-          getPointerSpace: () =>
-            guestResolutionKnownRef.current
-              ? guestResolutionRef.current
-              : resolutionRef.current,
+          getPointerSpace: pointerSpace,
           getSettings: () => uiSettingsRef.current,
           hitTest: (x, y, id, phase) => touchControlsRef.current?.hitTest(x, y, id, phase) ?? false,
         })
@@ -1936,13 +2148,10 @@ export default function App() {
         try { requestPointerLockSafe(canvas); } catch { /* not a valid gesture in this browser */ }
       }
 
-      const pointerSpace =
-        guestResolutionKnownRef.current
-          ? guestResolutionRef.current
-          : resolutionRef.current;
-      const width  = Math.max(1, pointerSpace.width);
-      const height = Math.max(1, pointerSpace.height);
-      inputDevice.setPointerBounds(width, height);
+      const space = pointerSpace();
+      const width  = space.width;
+      const height = space.height;
+      inputDevice.setPointerBounds(space);
       const rect = contentRectRef.current ?? canvas.getBoundingClientRect();
 
       // --- Pointer Lock mode: use relative movementX/Y, skip canvas bounds check ---
@@ -1958,8 +2167,7 @@ export default function App() {
         inputDevice.setButtonsMask(event.buttons, "hw-mouse");
         inputDevice.commit();
         recordSample(inputView, 0, 0, event.movementX, event.movementY);
-        // The lock supplies motion directly; nothing here tracks an absolute host
-        // position, so releasing it must re-seat rather than resume an old one.
+        // Relative motion cannot establish an absolute host baseline.
         hostPointerTrackRef.current.lose();
         return;
       }
@@ -1983,13 +2191,11 @@ export default function App() {
       // We map them to the virtual resolution [0..width/height]
       const scaleX = width / rect.width;
       const scaleY = height / rect.height;
-      const guest = clientToGuestPoint(rect, event.clientX, event.clientY, width, height);
+      const guest = clientToGuestPoint(rect, event.clientX, event.clientY, space);
       // SetCursorPos moved the guest's pointer and the physical one did not follow, so
       // the host position is stale by that warp — apply what it MOVED (see
       // HostPointerTrack). Identical to publishing `guest` while nothing has warped.
-      const target = hostPointerTrackRef.current.next(
-        guest, inputDevice.getCursor(), { x: width, y: height },
-      );
+      const target = hostPointerTrackRef.current.next(guest, inputDevice.getCursor(), space);
       inputDevice.setPointerAbsolute(target.x, target.y);
       inputDevice.setButtonsMask(event.buttons, "hw-mouse");
       const dinputDX = Math.round(event.movementX * scaleX);
@@ -2087,7 +2293,7 @@ export default function App() {
         void audioEngine?.resumeIfNotPaused();
       }
 
-      const vk = hardwareKeyVk(event.code, event.keyCode);
+      const vk = hardwareKeyVk(event.code, event.keyCode, physicalKeysRef.current);
       inputDevice.setKey(vk, state === 1, "hw-key", state === 1 ? hardwareKeyText(event) : undefined);
       inputDevice.commit();
       recordSample(inputView, vk, state);
@@ -2185,29 +2391,25 @@ export default function App() {
       const inputView = globalInputView;
       if (!inputView) return;
 
+      // Under Pointer Lock clientX/Y are frozen where the lock was taken: no hit test and
+      // no position from them (see wheelPointerTarget).
+      const locked = pointerLockedRef.current;
       const insideCanvas = event.clientX >= rect.left &&
         event.clientX <= rect.right &&
         event.clientY >= rect.top &&
         event.clientY <= rect.bottom;
-      if (!insideCanvas) return;
+      if (!locked && !insideCanvas) return;
 
-      const pointerSpace =
-        guestResolutionKnownRef.current
-          ? guestResolutionRef.current
-          : resolutionRef.current;
-      const width = Math.max(1, pointerSpace.width);
-      const height = Math.max(1, pointerSpace.height);
-
-      const scaleX = width / rect.width;
-      const scaleY = height / rect.height;
-      inputDevice.setPointerBounds(width, height);
+      const space = pointerSpace();
+      inputDevice.setPointerBounds(space);
       // Same host pointer as writePointer's, so the same track: a wheel notch must not
       // republish a stale absolute position over a pointer the guest has warped.
-      const wheelTarget = hostPointerTrackRef.current.next(
-        { x: (event.clientX - rect.left) * scaleX, y: (event.clientY - rect.top) * scaleY },
-        inputDevice.getCursor(), { x: width, y: height },
+      const wheelTarget = wheelPointerTarget(
+        locked, hostPointerTrackRef.current,
+        clientToGuestPoint(rect, event.clientX, event.clientY, space),
+        inputDevice.getCursor(), space,
       );
-      inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
+      if (wheelTarget) inputDevice.setPointerAbsolute(wheelTarget.x, wheelTarget.y);
       // Normalize deltaY to CSS pixel equivalent regardless of deltaMode:
       //   DOM_DELTA_PIXEL (0): use as-is (~100px per notch → InputManager * 1.2 ≈ 120 WHEEL_DELTA)
       //   DOM_DELTA_LINE  (1): ~33px per line; 3 lines/notch → 99px → * 1.2 ≈ 120
@@ -2239,18 +2441,29 @@ export default function App() {
     // Windows behavior where ShowCursor(FALSE) doesn't move the cursor. Seeding at screen
     // center would make LBUTTONUP jump to (width/2, height/2) mid-click (drag mismatch).
     const handlePointerLockChange = () => {
+      const wasLocked = pointerLockedRef.current;
       pointerLockedRef.current = document.pointerLockElement === canvas;
       syncCursorPresence();
-      if (pointerLockedRef.current) {
+      if (pointerLockedRef.current && !relativeIntent.get()) {
+        // The request was still pending when the guest dropped its claim (it hid the
+        // pointer for a moment around the click that asked), so nothing has released a
+        // lock that only now arrives. Without this it stays for good: the guest shows an
+        // absolute pointer and the player is steering it by motion.
+        updatePointerLockIntent();
+      } else if (pointerLockedRef.current) {
         disarmPointerLockGesture();
         // The device already holds the last absolute position, which is exactly the
         // seed we want; nothing to publish because the position has not changed.
       } else {
         // Lock was lost (commonly ESC, which is also Unreal's menu key — the browser
-        // force-exits lock on ESC). If the guest still wants relative mouse and the user did
-        // NOT deliberately release via Right Ctrl, arm a re-acquire. handlePointerDown
-        // re-requests on the next click (the reliable gesture); we also opportunistically
-        // attempt on the next pointermove via writePointer.
+        // force-exits lock on ESC). The next absolute-mode sample must resume from the
+        // guest's own cursor, not re-seat at the physical pointer's position — see
+        // HostPointerTrack.resumeFromLock.
+        if (wasLocked) hostPointerTrackRef.current.resumeFromLock();
+        // If the guest still wants relative mouse and the user did NOT deliberately
+        // release via Right Ctrl, arm a re-acquire. handlePointerDown re-requests on the
+        // next click (the reliable gesture); we also opportunistically attempt on the
+        // next pointermove via writePointer.
         if (relativeIntent.get() && !userReleasedLockRef.current) {
           // A browser-initiated exit rejects re-acquire for over a second, so the retry
           // cannot be a one-shot: arm the gesture listener as well, so the next trusted
@@ -2660,6 +2873,10 @@ export default function App() {
       // The armed capture-phase listener outlives this effect otherwise, and would keep
       // requesting lock against a stale canvasRef after unmount/remount.
       disarmPointerLockGesture();
+      if (pointerLockReleaseTimerRef.current) {
+        clearTimeout(pointerLockReleaseTimerRef.current);
+        pointerLockReleaseTimerRef.current = null;
+      }
       guestCursor.dispose();
       childSurface.dispose();
       // Keep loadApp exposed for buttons
@@ -2963,58 +3180,6 @@ export default function App() {
     }
   }, []);
 
-  /** One request/reply round-trip to the worker's aot_cmd channel. */
-  const aotCmd = useCallback((cmd: string, extra: Record<string, unknown> = {}) => {
-    return new Promise<any>((resolve) => {
-      if (!globalWorker) { resolve(null); return; }
-      const handler = (e: MessageEvent) => {
-        if (e.data?.type !== "aot_result" || e.data.cmd !== cmd) return;
-        globalWorker!.removeEventListener("message", handler);
-        resolve(e.data);
-      };
-      globalWorker.addEventListener("message", handler);
-      globalWorker.postMessage({ type: "aot_cmd", cmd, ...extra });
-    });
-  }, []);
-
-  const describeAot = useCallback((r: any): string => {
-    if (!r) return "no worker";
-    if (!r.ok) return `error: ${r.result}`;
-    const s = r.result ?? {};
-    if (s.saved) {
-      const saved = s.saved?.saved ?? s.saved?.error ?? "?";
-      return `saved ${saved} unit(s) from ${s.captured?.modules ?? 0} module(s)`;
-    }
-    const e = s.entered;
-    const rec = s.recording;
-    const parts: string[] = [];
-    if (rec?.armed) parts.push(`recording ${rec.modules} module(s)${rec.dropped ? `, ${rec.dropped} dropped` : ""}`);
-    if (s.units) parts.push(`${s.units} unit(s) loaded`);
-    if (e && e.units) parts.push(`${e.enteredUnits}/${e.alive} entered`);
-    return parts.join(" · ") || "idle";
-  }, []);
-
-  const handleAotRecord = useCallback(async () => {
-    const next = !aotRecording;
-    const r = await aotCmd(next ? "start" : "stop");
-    setAotRecording(next && !!r?.ok);
-    setAotStatus(describeAot(r));
-    // A stop that failed must not leave the button reading "recording": the whole point of
-    // showing state is that the ritual's silent failure becomes visible.
-    if (!next && r?.ok) setAotRecording(false);
-  }, [aotRecording, aotCmd, describeAot]);
-
-  const handleAotAutoLoad = useCallback(async () => {
-    const next = !aotAutoLoad;
-    const r = await aotCmd("autoload", { enabled: next });
-    setAotAutoLoad(next);
-    setAotStatus(describeAot(r));
-  }, [aotAutoLoad, aotCmd, describeAot]);
-
-  const handleAotStatus = useCallback(async () => {
-    setAotStatus(describeAot(await aotCmd("status")));
-  }, [aotCmd, describeAot]);
-
   const handleToggleFpuStrict = useCallback((strict: boolean) => {
     setFpuStrictEnabled(strict);
     globalWorker?.postMessage({ type: "set_fpu_strict", strict });
@@ -3249,7 +3414,7 @@ export default function App() {
     );
   }
 
-  if (webgpuProbe && !webgpuProbe.ok) {
+  if (webgpuProbe && webgpuBlocked) {
     return (
       <WebGPUErrorOverlay probe={webgpuProbe} detectedBrowser={browserSupport.detectedBrowser} variant="page" />
     );
@@ -3273,54 +3438,25 @@ export default function App() {
         if (e.dataTransfer.files.length > 0) handleDroppedFiles(e.dataTransfer.files);
       }}
     >
-      {/* Top bar */}
-      <header className={s["emu-topbar"]}>
-        <button className={cx(s, "emu-topbar-btn", "emu-back-btn")} onClick={() => window.location.assign("/")} title="Back to game selection">
-          ← Menu
-        </button>
-        <div className={s["emu-game-title"]}>
-          {(displayGame!.id !== "dev" || bundleDisplayName) && (
-            <>
-              <span className={s["emu-game-name"]}>{gameDisplayName}</span>
-              {!hasImportedBundle && displayGame!.id !== "dev" && displayGame!.subtitle && (
-                <span className={s["emu-game-subtitle"]}>{displayGame!.subtitle}</span>
-              )}
-            </>
-          )}
-        </div>
-        <div className={s["emu-topbar-actions"]}>
-          <button
-            className={cx(s, "emu-topbar-btn", isPaused && "emu-btn-active")}
-            onClick={togglePause}
-            disabled={workerStatus !== "ready" || isLoadingApp}
-            title={isPaused ? "Resume" : "Pause"}
-          >
-            {isPaused ? "▶" : "⏸"}
-          </button>
-          <button
-            className={cx(s, "emu-topbar-btn", isFullscreen && "emu-btn-active")}
-            onClick={toggleFullscreen}
-            title={isFullscreen ? "Exit fullscreen (F11)" : "Fullscreen (F11)"}
-          >
-            {isFullscreen ? (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path d="M5 1H1v4h1.5V2.5H5V1zM9 1v1.5h2.5V5H13V1H9zM1 9v4h4v-1.5H2.5V9H1zM11.5 11.5H9V13h4V9h-1.5v2.5z"/>
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path d="M1 5V1h4v1.5H2.5V5H1zM9 1h4v4h-1.5V2.5H9V1zM1 9h1.5v2.5H5V13H1V9zM11.5 11.5V9H13v4H9v-1.5h2.5z"/>
-              </svg>
-            )}
-          </button>
-          <button
-            className={cx(s, "emu-topbar-btn", devPanelOpen && "emu-btn-active")}
-            onClick={toggleDevPanel}
-            title="Developer tools"
-          >
-            ···
-          </button>
-        </div>
-      </header>
+      <EmulatorToolbar
+        engine={engine}
+        title={displayGame!.id === "dev" && !bundleDisplayName ? "Developer console" : gameDisplayName}
+        subtitle={!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.subtitle : undefined}
+        network={networkTouched && (
+          <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network}
+            roomComms={roomComms} onClick={() => setNetworkPanelOpen(true)} />
+        )}
+        paused={isPaused}
+        canPause={workerStatus === "ready" && !isLoadingApp}
+        fullscreen={isFullscreen}
+        stats={statsOverlayEnabled}
+        tools={devPanelOpen}
+        onPause={togglePause}
+        onFullscreen={toggleFullscreen}
+        onStats={() => handleToggleStatsOverlay(!statsOverlayEnabled)}
+        onTools={toggleDevPanel}
+        onSettings={() => setMainSettingsOpen(true)}
+      />
 
       {displayGame!.id !== "dev" && displayGame!.gogUrl && !hasImportedBundle && (
         <div className={cx(s, "gog-upgrade", isFullscreen && "gog-upgrade--hidden")}>
@@ -3328,7 +3464,7 @@ export default function App() {
             <small>Include setup.exe and every setup-*.bin part. Download your WGB or free cached files in Settings → Storage.</small>
           </div>
           <button className={s["emu-topbar-btn"]} disabled={isLoadingApp} onClick={() => installerInputRef.current?.click()}>Import full game</button>
-          <a className={s["emu-info-gog"]} href={displayGame!.gogUrl} target="_blank" rel="noopener noreferrer">Get it on GOG →</a>
+          <a className={s["emu-info-gog"]} href={displayGame!.gogUrl} target="_blank" rel="noopener noreferrer">Get it on GOG <ArrowRight size={14} aria-hidden /></a>
           <input ref={installerInputRef} type="file" accept=".exe,.bin" multiple hidden onChange={(e) => {
             if (e.target.files?.length) handleDroppedFiles(e.target.files);
             e.target.value = "";
@@ -3339,11 +3475,9 @@ export default function App() {
       {/* Dev panel */}
       {devPanelOpen && (
         <DevPanel
+          engine={engine}
           onLoadFile={handleDevLoadFile}
-          onOpenSettings={() => setMainSettingsOpen(true)}
           onCaptureFrame={() => (window as any).captureFrame?.()}
-          statsOverlayEnabled={statsOverlayEnabled}
-          onToggleStatsOverlay={handleToggleStatsOverlay}
           onOpenLogViewer={() => setLogViewerOpen(true)}
           onOpenProfiler={() => setProfilerOpen(true)}
           onOpenMemory={() => setMemoryPanelOpen(true)}
@@ -3356,12 +3490,6 @@ export default function App() {
           onOpenRegistryTool={() => setRegistryToolOpen(true)}
           fpuStrictEnabled={fpuStrictEnabled}
           onToggleFpuStrict={handleToggleFpuStrict}
-          aotRecording={aotRecording}
-          aotAutoLoad={aotAutoLoad}
-          aotStatus={aotStatus}
-          onAotRecord={handleAotRecord}
-          onAotAutoLoad={handleAotAutoLoad}
-          onAotStatus={handleAotStatus}
           loggingEnabled={loggingEnabled}
           onToggleLogging={toggleLogging}
         />
@@ -3401,6 +3529,10 @@ export default function App() {
           />
         )}
         {workerStatus === "ready" && <InputStatusOverlay status={inputStatus} />}
+        {workerStatus === "ready" && statsOverlayEnabled && engine && engine !== "v86"
+          && globalWorker && !errorMessage && !exitInfo && (
+          <PerformanceHud worker={globalWorker} mode={engine} />
+        )}
         {workerStatus === "ready" && showTouchHud && (
           <TouchHud
             onHostAction={handleHostAction}
@@ -3409,6 +3541,14 @@ export default function App() {
             moveKeys={activeLayout.moveKeys}
             onMoveKeys={activeLayout.chooseMoveKeys}
             edgeToEdge={immersive}
+          />
+        )}
+        {workerStatus === "ready" && perfHint && (
+          <SlowExecutionHint
+            hint={perfHint}
+            statsOverlayOn={statsOverlayEnabled}
+            onShowStats={() => handleToggleStatsOverlay(true)}
+            onDismiss={dismissPerfHint}
           />
         )}
         {workerStatus === "ready" && (
@@ -3420,44 +3560,14 @@ export default function App() {
         {/* The HUD's keyboard action only exists on this screen, so the sheet has to be
             mounted here too — not only in the library return. */}
         <VirtualKeyboardSheet open={oskOpen} onClose={() => setOskOpen(false)} />
-        {loadingProgress && !errorMessage && !exitInfo && (() => {
-          const activeStage = loadPhaseStageIndex(loadingProgress.phase);
-          const status = loadPhaseStatus(loadingProgress.phase, gameDisplayName);
-          return (
-            <div className={cx(s, "loading-overlay", loadingProgress.fadingOut && "loading-overlay--done")}>
-              {displayGame!.coverUrl && (
-                <div className={s["loading-overlay__cover"]} style={{ backgroundImage: `url(${displayGame!.coverUrl})` }} />
-              )}
-              <div className={s["loading-overlay__content"]}>
-                <div className={s["loading-overlay__title"]}>{gameDisplayName}</div>
-
-                <ol className={s["loading-overlay__steps"]} aria-hidden>
-                  {LOAD_STAGES.map((stage, i) => (
-                    <li
-                      key={stage.id}
-                      className={cx(s, "loading-overlay__step", i < activeStage ? "is-done" : i === activeStage ? "is-active" : false)}
-                    >
-                      <span className={s["loading-overlay__step-dot"]} />
-                      <span className={s["loading-overlay__step-label"]}>{stage.label}</span>
-                    </li>
-                  ))}
-                </ol>
-
-                <div className={cx(s, "loading-overlay__bar-wrap", loadingProgress.indeterminate && "is-indeterminate")}>
-                  <div
-                    className={s["loading-overlay__bar"]}
-                    style={loadingProgress.indeterminate ? undefined : { width: `${loadingProgress.percent}%` }}
-                  />
-                </div>
-
-                <div className={s["loading-overlay__label"]}>
-                  {status}
-                  {loadingProgress.label ? ` · ${loadingProgress.label}` : ""}
-                </div>
-              </div>
-            </div>
-          );
-        })()}
+        {loadingProgress && !errorMessage && !exitInfo && (
+          <LaunchOverlay
+            title={gameDisplayName}
+            cover={displayGame?.coverUrl}
+            progress={loadingProgress}
+            onSkipAot={() => globalWorker?.postMessage({ type: "skip_pe_aot" })}
+          />
+        )}
         {!sabAvailable || !isolated ? (
           <div className={s["app__warning"]}>
             <p>SharedArrayBuffer requires COOP/COEP headers and cross-origin isolation.</p>
@@ -3484,24 +3594,35 @@ export default function App() {
         )}
       </section>
 
-      {/* Info strip — catalog games always; destin mode once the WGB manifest name arrives. */}
       {(displayGame!.id !== "dev" || bundleDisplayName) && (
-        <div className={s["emu-info-strip"]}>
-          <span className={s["emu-info-name"]}>
-            {gameDisplayName}
-            {!hasImportedBundle && displayGame!.id !== "dev" && displayGame!.subtitle && (
-              <span className={s["emu-info-subtitle"]}>&nbsp;{displayGame!.subtitle}</span>
-            )}
-          </span>
-          <span className={s["emu-info-desc"]}>
-            {!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.description : ""}
-          </span>
-          <span className={s["emu-info-hints"]}>F11 · Fullscreen</span>
-        </div>
+        <EmulatorInfo
+          status={exitInfo ? "Stopped" : errorMessage ? "Error" : loadingProgress ? "Loading" : isPaused ? "Paused"
+            : workerStatus === "ready" ? "Playing" : "Ready"}
+          engine={engine}
+          resolution={guestResolutionKnownRef.current ? guestResolution : undefined}
+          description={!hasImportedBundle && displayGame!.id !== "dev" ? displayGame!.description : undefined}
+        />
       )}
 
       {messageBox && (
         <MessageBoxModal messageBox={messageBox} onClose={() => setMessageBox(null)} />
+      )}
+
+      {networkDialogOpen && (
+        <NetworkPanel
+          key={consentRequest ? `request-${consentRequest.id}` : "panel"}
+          mode={consentRequest ? "request" : "panel"}
+          suggestion={networkSuggestion(window.location.search, window.location.hash, network, DEFAULT_LAN_SERVER)}
+          network={network}
+          status={networkStatus}
+          game={shareableGame}
+          canRemember={!!consentRequest && !!consentGameKey}
+          roomComms={roomComms}
+          onConnect={handleConsentConnect}
+          onNotNow={handleConsentNotNow}
+          onDisconnect={() => { consentDecisionRef.current = "denied"; dropNetwork(); }}
+          onClose={() => setNetworkPanelOpen(false)}
+        />
       )}
 
       {settingsDrawer}

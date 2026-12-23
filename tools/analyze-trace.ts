@@ -3,10 +3,9 @@
 /**
  * Bottleship Chrome Trace Analyzer
  *
- * Analyzes Chrome DevTools performance traces from the emulator worker.
- * Correctly merges ProfileChunk events, computes self/total time,
- * classifies frames by category (wasm/js/idle/native), and annotates
- * known v86 WASM functions.
+ * Analyzes Chrome DevTools performance traces from the emulator worker, on either guest engine
+ * (WWT or v86; analyze-trace-engine.ts tells them apart per thread). Merges ProfileChunk events,
+ * computes self/total time per function, and buckets it by the lever that can move it.
  *
  * Usage:
  *   bun tools/analyze-trace.ts <file>           # basic analysis
@@ -19,22 +18,13 @@ import { basename, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 // ONE definition of the frame-time statistic, shared with the live worker profiler.
 import { frameTailFromSamples, type FrameTail } from "../src/worker/core/frame-time-distribution";
+import {
+  buildFrameModel, classifyFrame, detectEngine, extractModules, GAME_BUCKETS, guestLabel, NAMED_JIT_BLOCK,
+  OPT_OURS_BUCKETS, OPT_TAX_BUCKETS,
+  type CallFrame, type Category, type FrameModel, type GuestEngine, type ModuleRange, type OptBucket, type RawNode,
+} from "./analyze-trace-engine";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-
-interface CallFrame {
-  functionName: string;
-  url: string;
-  lineNumber: number;
-  columnNumber: number;
-}
-
-interface RawNode {
-  id: number;
-  callFrame: CallFrame;
-  children?: number[];
-  parent?: number;
-}
 
 interface CpuProfile {
   nodes?: RawNode[];
@@ -51,6 +41,8 @@ interface TraceEvent {
   ts: number;
   /** Duration of a complete ("X") slice, microseconds. Absent on other phases. */
   dur?: number;
+  /** CPU time the thread really got inside the slice, where the platform has a thread clock. */
+  tdur?: number;
   /** Comma-separated category list Chrome recorded the event under. */
   cat?: string;
   args?: {
@@ -77,9 +69,20 @@ interface NodeStats {
   totalUs: number;
 }
 
-type Category = "wasm" | "js" | "idle" | "native";
+/** One function, over every place it appears in the call tree. */
+interface FunctionStats {
+  frame: CallFrame;
+  /** Entry address of a compiled guest block, null for our own code. */
+  guest: number | null;
+  /** Bucket of the node holding most of the self time. */
+  bucket: OptBucket;
+  selfUs: number;
+  /** Inclusive time, with recursion counted once. */
+  totalUs: number;
+  nodeIds: number[];
+}
 
-interface ThreadAnalysis {
+export interface ThreadAnalysis {
   key: string;
   name: string;
   totalUs: number;
@@ -90,6 +93,10 @@ interface ThreadAnalysis {
   byCategory: Record<Category, number>;
   timelineUs: TimelineBucket[];
   profile: MergedProfile;
+  model: FrameModel;
+  functions: FunctionStats[];
+  /** What the OS says the thread did, against which the sampled idle share is checked. */
+  cpu?: ThreadCpu | null;
 }
 
 interface TimelineBucket {
@@ -156,6 +163,8 @@ let JIT_BLOCK_MAP: Map<number, string> | null = null;
 // Exact-EIP ranking carried in the same bottleship.hotblocks mark (set by
 // extractEmbeddedHotBlocks). Pinpoints the hot instruction within a JIT-block page.
 let EMBEDDED_TOP_EIPS: any[] | null = null;
+/** Loaded PE modules from the `bottleship.modules` mark; empty when the trace has none. */
+let MODULES: ModuleRange[] = [];
 
 interface JitBlockMapBuildStats {
   skipped: number;
@@ -344,17 +353,6 @@ function findJitBlockMapSidecar(tracePath: string): string | null {
   return null;
 }
 
-/** v86's named JIT block: `g<entry addr, 8 hex>@t<wasm table index>` (jit.rs, emitted when
- *  JIT_FUNCTION_NAMES is on). The ADDRESS is authoritative — table slots get recycled. */
-const NAMED_JIT_BLOCK = /^g([0-9a-f]{8})@t(\d+)$/;
-/** True for a compiled guest block under EITHER naming — anonymous `wasm-function[N]` from an
- *  artifact built without JIT_FUNCTION_NAMES, or the named form above. Every classifier that
- *  means "this frame is guest code" must go through here: matching one spelling made the other
- *  fall through to "other v86 core", which reads as a plausible number under the wrong label. */
-function isJitBlockName(name: string): boolean {
-  return /^wasm-function\[\d+\]$/.test(name) || NAMED_JIT_BLOCK.test(name);
-}
-
 function annotateWasm(name: string | undefined): string {
   if (!name) return "";
   for (const [pattern, label] of V86_ANNOTATIONS) {
@@ -377,22 +375,6 @@ function annotateWasm(name: string | undefined): string {
     return `JIT block (v86 compiled code) @ guest 0x${named[1]}`;
   }
   return "";
-}
-
-// ─── Frame Classification ────────────────────────────────────────────────────
-
-function classifyFrame(frame: CallFrame): Category {
-  const url = frame.url ?? "";
-  const name = frame.functionName ?? "";
-  // A SOURCE file whose name merely contains "wasm" is not wasm. `d3d9-wasm-arena.ts` is
-  // TypeScript that writes into a wasm arena, and calling it wasm moved its whole cost out
-  // of the JS bucket and into the emulator's — the roll-up then blamed v86 for our own
-  // recorder. Only a real wasm module (no source extension, or an actual .wasm url) counts.
-  const isSourceFile = /\.(ts|tsx|js|mjs|cjs|jsx)(\?|$)/.test(url);
-  if (!isSourceFile && url.includes("wasm")) return "wasm";
-  if (!name && !url) return "native";
-  if (name === "(idle)" || name === "(root)" || name === "(program)") return "idle";
-  return "js";
 }
 
 // ─── Trace Reading ────────────────────────────────────────────────────────────
@@ -736,11 +718,21 @@ function attributeRange(profile: MergedProfile, startTsUs: number, endTsUs: numb
 
 export function extractThreadNames(events: TraceEvent[]): Map<string, string> {
   const names = new Map<string, string>();
+  const roles = new Map<string, string>();
   for (const ev of events) {
+    const key = `${ev.pid}:${ev.tid}`;
     if (ev.ph === "M" && ev.name === "thread_name" && ev.args?.name) {
-      names.set(`${ev.pid}:${ev.tid}`, ev.args.name);
+      names.set(key, ev.args.name);
+    } else if (ev.name === "bottleship.thread") {
+      // harness threadMarks: which worker this is ("emulator", "split-render") — every worker
+      // is a "DedicatedWorker thread" otherwise.
+      const a = ev.args as { data?: { detail?: unknown }; detail?: unknown } | undefined;
+      const detail = a?.data?.detail ?? a?.detail;
+      const role = typeof detail === "string" ? detail.replace(/^"|"$/g, "") : null;
+      if (role) roles.set(key, role);
     }
   }
+  for (const [key, role] of roles) names.set(key, `${names.get(key) ?? "Thread"} [${role}]`);
   return names;
 }
 
@@ -998,6 +990,7 @@ export function analyzeThread(
 
   // Timeline buckets (2s = 2,000,000 µs)
   const timelineUs = buildTimeline(profile, TIMELINE_BUCKET_US);
+  const model = buildFrameModel(profile.nodes, parentMap);
 
   return {
     key,
@@ -1010,7 +1003,65 @@ export function analyzeThread(
     byCategory,
     timelineUs,
     profile,
+    model,
+    functions: aggregateFunctions(profile, statsMap, parentMap, model),
   };
+}
+
+/**
+ * Fold call-tree nodes into functions. A profile node is one PATH to a function, and translated
+ * guest code nests as deep as the guest does, so a per-node ranking splits a hot function into
+ * dozens of rows and ranks none of them where the function belongs.
+ */
+function aggregateFunctions(
+  profile: MergedProfile,
+  stats: Map<number, { selfUs: number; totalUs: number }>,
+  parentMap: Map<number, number>,
+  model: FrameModel
+): FunctionStats[] {
+  const keys = new Map<number, string>();
+  const keyOf = (id: number): string => {
+    let key = keys.get(id);
+    if (key === undefined) {
+      const guest = model.guestAddress(id);
+      const f = profile.nodes.get(id)?.callFrame;
+      // The url belongs in the key: `wasm-function[10]` repeats across modules.
+      key = guest !== null ? `x86:${guest}` : f ? `${f.functionName}|${f.url}|${f.lineNumber}|${f.columnNumber}` : "?";
+      keys.set(id, key);
+    }
+    return key;
+  };
+
+  const byKey = new Map<string, FunctionStats & { hottestUs: number }>();
+  for (const [id, st] of stats) {
+    const node = profile.nodes.get(id);
+    if (!node || (st.selfUs === 0 && st.totalUs === 0)) continue;
+    const key = keyOf(id);
+    let fn = byKey.get(key);
+    if (!fn) {
+      fn = {
+        frame: node.callFrame, guest: model.guestAddress(id), bucket: model.bucket(id),
+        selfUs: 0, totalUs: 0, nodeIds: [], hottestUs: -1,
+      };
+      byKey.set(key, fn);
+    }
+    fn.nodeIds.push(id);
+    fn.selfUs += st.selfUs;
+    if (st.selfUs > fn.hottestUs) {
+      fn.hottestUs = st.selfUs;
+      fn.frame = node.callFrame;
+      fn.bucket = model.bucket(id);
+    }
+    // Time under a recursive call is already inside the outer call's total.
+    let nested = false;
+    const seen = new Set<number>([id]);
+    for (let cur = parentMap.get(id); cur !== undefined && !seen.has(cur); cur = parentMap.get(cur)) {
+      seen.add(cur);
+      if (keyOf(cur) === key) { nested = true; break; }
+    }
+    if (!nested) fn.totalUs += st.totalUs;
+  }
+  return [...byKey.values()].sort((a, b) => b.selfUs - a.selfUs);
 }
 
 // ─── Caller Chains ────────────────────────────────────────────────────────────
@@ -1042,42 +1093,14 @@ function callerChain(
   return chain;
 }
 
-/**
- * Aggregate total time by immediate caller, keyed by THIS specific node id.
- * Walking parentMap once from the node — no sample iteration needed. We use
- * the per-node totalUs stats, splitting by direct children-of-caller time
- * via a reverse pass: for every sample whose leaf is nodeId, attribute dt
- * to its immediate meaningful ancestor.
- *
- * Using nodeId (not functionName) matters — names like "wasm-function[10]"
- * repeat across different JIT blocks / URLs as distinct nodes.
- */
-function aggregateCallersForLeaf(
-  leafNode: RawNode,
-  analysis: ThreadAnalysis
-): Map<string, number> {
+/** A function's self time, split by its nearest non-synthetic caller. */
+function aggregateCallers(fn: FunctionStats, analysis: ThreadAnalysis): Map<string, number> {
   const byCaller = new Map<string, number>();
-  const targetId = leafNode.id;
-
-  for (let i = 0; i < analysis.profile.samples.length; i++) {
-    if (analysis.profile.samples[i] !== targetId) continue;
-    const dt = analysis.profile.timeDeltas[i] ?? 0;
-
-    // Find immediate meaningful caller (skip synthetic)
-    let parent: number | undefined = analysis.parentMap.get(targetId);
-    let caller = "(entry / no stack)";
-    const visited = new Set<number>([targetId]);
-    while (parent !== undefined && !visited.has(parent)) {
-      visited.add(parent);
-      const pn = analysis.profile.nodes.get(parent);
-      const pname = pn?.callFrame.functionName;
-      if (pname && pname !== "(root)" && pname !== "(program)" && pname !== "(idle)" && pname !== "(garbage collector)") {
-        caller = pname;
-        break;
-      }
-      parent = analysis.parentMap.get(parent);
-    }
-    byCaller.set(caller, (byCaller.get(caller) ?? 0) + dt);
+  for (const id of fn.nodeIds) {
+    const selfUs = analysis.nodeStats.get(id)?.selfUs ?? 0;
+    if (selfUs === 0) continue;
+    const caller = callerChain(id, analysis.profile, analysis.parentMap, 1)[0] ?? "(entry / no stack)";
+    byCaller.set(caller, (byCaller.get(caller) ?? 0) + selfUs);
   }
   return byCaller;
 }
@@ -1252,6 +1275,17 @@ function pct(value: number, total: number): string {
   return `${((value / total) * 100).toFixed(1)}%`;
 }
 
+/** A share of a thread as ms per presented frame. Scaled by the mean frame interval instead of
+ *  divided by a mark count, because a thread's profile and the marks cover different windows. */
+function msPerFrame(us: number, totalUs: number, frameMs: number | null): string {
+  if (frameMs === null || totalUs === 0) return "-";
+  return ((us / totalUs) * frameMs).toFixed(2);
+}
+
+function engineName(engine: GuestEngine | null): string {
+  return engine === "wwt" ? "WWT" : engine === "v86" ? "v86" : "no guest code";
+}
+
 function fmtUs(us: number): string {
   if (us >= 1_000_000) return `${(us / 1_000_000).toFixed(1)}s`;
   if (us >= 1_000) return `${(us / 1_000).toFixed(1)}ms`;
@@ -1298,10 +1332,12 @@ function sumSelfUsMatching(
  * Per-thread pathology detection with thresholds drawn from
  * observed BottleShip pain points. Returns a flat list of warnings.
  */
-function diagnoseThread(analysis: ThreadAnalysis): Warning[] {
+function diagnoseThread(analysis: ThreadAnalysis, traceHasGuest: boolean): Warning[] {
   const warnings: Warning[] = [];
   const total = analysis.totalUs;
   if (total === 0) return warnings;
+  const engine = analysis.model.engine;
+  if (engine === "wwt") warnings.push(...diagnoseWwt(analysis));
 
   const pctOf = (us: number) => (us / total) * 100;
 
@@ -1398,8 +1434,9 @@ function diagnoseThread(analysis: ThreadAnalysis): Warning[] {
     });
   }
 
-  // 9. JS dispatch vs WASM balance — only on worker thread
-  if (classifyThreadRole(analysis.name) === "worker") {
+  // 9. JS dispatch vs WASM balance — only on the thread that runs the guest. A render worker is
+  // all JS by design and an I/O worker is all idle; neither says anything about the guest.
+  if (classifyThreadRole(analysis.name) === "worker" && (engine !== null || !traceHasGuest)) {
     const wasmPct = pctOf(analysis.byCategory.wasm);
     const jsPct = pctOf(analysis.byCategory.js);
     const idlePct = pctOf(analysis.byCategory.idle);
@@ -1415,7 +1452,7 @@ function diagnoseThread(analysis: ThreadAnalysis): Warning[] {
       warnings.push({
         severity: "info",
         title: `CPU-bound in guest: wasm ${wasmPct.toFixed(1)}%`,
-        detail: "Time is mostly in v86 WASM. JS/thunk overhead is NOT the problem — target v86 JIT / hypercall tier / game-side workload.",
+        detail: `Time is mostly in ${engineName(engine)} WASM. JS/thunk overhead is NOT the problem — target the compiled code / hypercall tier / game-side workload.`,
       });
     }
 
@@ -1429,6 +1466,38 @@ function diagnoseThread(analysis: ThreadAnalysis): Warning[] {
     }
   }
 
+  return warnings;
+}
+
+function diagnoseWwt(analysis: ThreadAnalysis): Warning[] {
+  const warnings: Warning[] = [];
+  const buckets = bucketTotals(analysis);
+  const busy = Math.max(1, analysis.totalUs - (buckets.get("idle") ?? 0));
+  const share = (b: OptBucket) => ((buckets.get(b) ?? 0) / busy) * 100;
+  const dispatch = share("dispatch (WWT kernel loop)");
+  if (dispatch > 6) {
+    warnings.push({
+      severity: dispatch > 15 ? "high" : "med",
+      title: `Dispatcher round trips: ${dispatch.toFixed(1)}% of busy`,
+      detail: "Translated code keeps returning to the kernel loop: indirect calls it could not link, or frames unwound by a slice end or an HLE call. `wwtJitStats` contract counters (unwinds, missAfterCall, thunkYields) say which.",
+    });
+  }
+  const translate = share("translator (on demand)");
+  if (translate > 3) {
+    warnings.push({
+      severity: translate > 10 ? "high" : "med",
+      title: `Translating during the window: ${translate.toFixed(1)}% of busy`,
+      detail: "Code was compiled while the trace ran. Either the scene was still warming up (record later), or pages keep being invalidated (self-modifying code, retranslation churn).",
+    });
+  }
+  const crossing = share("HLE crossing (guest <-> JS)");
+  if (crossing > 5) {
+    warnings.push({
+      severity: crossing > 12 ? "high" : "med",
+      title: `Guest <-> JS crossing: ${crossing.toFixed(1)}% of busy`,
+      detail: "Time in the fault/resume glue itself, before any handler runs. Move the hottest synchronous thunks to a hypercall, a guest-side stub or the write buffer.",
+    });
+  }
   return warnings;
 }
 
@@ -1446,7 +1515,7 @@ function diagnoseThread(analysis: ThreadAnalysis): Warning[] {
  *
  * Conflating the two is how a plan gets sized off the wrong number, so this section reports
  * them apart and prints an explicit UNAVAILABLE rather than an empty table when the categories
- * were not recorded (tools/cdp-core.ts records them since 2026-09-02; older artifacts do not).
+ * were not recorded (traces from older versions of tools/cdp-core.ts lack them).
  */
 export function reportGpuProcess(events: TraceEvent[], threadNames: Map<string, string>, frames: number, scopedTo?: string): string {
   const GPU_THREADS = /^(CrGpuMain|VizCompositorThread|CompositorTileWorker|DrmThread|GpuWatchdog)/;
@@ -1575,6 +1644,7 @@ export function reportWorkerTaskSources(events: TraceEvent[], threadNames: Map<s
 }
 
 function reportWarnings(analyses: ThreadAnalysis[]): string {
+  const traceHasGuest = analyses.some(a => a.model.engine !== null);
   const lines: string[] = [];
   lines.push(`\n${sep("═")}`);
   lines.push(`WARNINGS / AUTO-DIAGNOSTICS`);
@@ -1582,7 +1652,7 @@ function reportWarnings(analyses: ThreadAnalysis[]): string {
 
   let any = false;
   for (const a of analyses) {
-    const warns = diagnoseThread(a);
+    const warns = diagnoseThread(a, traceHasGuest);
     if (warns.length === 0) continue;
     any = true;
     lines.push(`\n[${classifyThreadRole(a.name)}] ${a.name}:`);
@@ -1802,6 +1872,7 @@ function reportTailComposition(
     return lines.join("\n");
   }
 
+  const model = buildFrameModel(workerProfile.nodes, buildParentMap(workerProfile.nodes));
   // One pass over samples, charging each to whichever band's frame window contains it.
   const acc = (band: RenderFrameInterval[]) => {
     const wins = band.slice().sort((a, b) => a.startTsUs - b.startTsUs);
@@ -1820,7 +1891,7 @@ function reportTailComposition(
       if (abs < wins[wi]!.startTsUs) continue;
       const node = workerProfile.nodes.get(workerProfile.samples[i]!);
       if (!node) continue;
-      const b = optBucket(node.callFrame);
+      const b = model.bucket(node.id);
       buckets.set(b, (buckets.get(b) ?? 0) + dt);
       sampledUs += dt;
     }
@@ -1952,7 +2023,8 @@ function reportThread(
   analysis: ThreadAnalysis,
   topN: number,
   label: string,
-  showTimeline: boolean
+  showTimeline: boolean,
+  frameMs: number | null
 ): string {
   const lines: string[] = [];
   const total = analysis.totalUs;
@@ -1969,46 +2041,49 @@ function reportThread(
   lines.push(`Category breakdown:  ${catLine}`);
   lines.push(`  (idle = V8 (idle)/(program)/(root); on a dynarec WASM module this is often JIT-boundary`);
   lines.push(`   sampling noise, NOT reclaimable slack — run with --idle-shape to check)`);
-  lines.push(`Total profiled: ${fmtUs(total)}  Samples: ${num(analysis.sampleCount)}  Unique nodes: ${num(analysis.nodes.length)}`);
+  lines.push(`Total profiled: ${fmtUs(total)}  Samples: ${num(analysis.sampleCount)}  Functions: ${num(analysis.functions.length)}`
+    + `  Guest engine: ${engineName(analysis.model.engine)}`);
 
   // Top N by self-time
   lines.push(`\nTop ${topN} functions by self-time:`);
   lines.push(
-    ` #   ${pad("Self%", 6, true)} ${pad("Total%", 7, true)}  ${pad("Cat", 4)}  ${pad("Function", 36)}  Location`
+    ` #   ${pad("Self%", 6, true)} ${pad("Total%", 7, true)} ${pad("ms/fr", 7, true)}  ${pad("Cat", 4)}  ${pad("Function", 36)}  Location`
   );
-  lines.push(` ${"-".repeat(95)}`);
+  lines.push(` ${"-".repeat(103)}`);
 
-  const shown = analysis.nodes.slice(0, topN);
+  const shown = analysis.functions.slice(0, topN);
   for (let i = 0; i < shown.length; i++) {
-    const ns = shown[i]!;
-    const cat = classifyFrame(ns.node.callFrame);
-    const selfPct = pct(ns.selfUs, total);
-    const totalPct = pct(ns.totalUs, total);
-    const name = ns.node.callFrame.functionName || "(anonymous)";
+    const fn = shown[i]!;
+    const cat = classifyFrame(fn.frame);
+    const selfPct = pct(fn.selfUs, total);
+    const totalPct = pct(fn.totalUs, total);
+    const name = fn.frame.functionName || "(anonymous)";
     const truncName = name.length > 36 ? name.slice(0, 33) + "..." : name;
 
     let loc = "";
-    const url = ns.node.callFrame.url ?? "";
-    if (url) {
+    const url = fn.frame.url ?? "";
+    if (fn.guest !== null) {
+      loc = guestLabel(fn.guest, MODULES);
+    } else if (url) {
       const file = basename(url.split("?")[0]!);
-      const ln = ns.node.callFrame.lineNumber;
+      const ln = fn.frame.lineNumber;
       loc = ln >= 0 ? `${file}:${ln}` : file;
     }
 
     lines.push(
-      ` ${pad(String(i + 1), 2, true)}  ${pad(selfPct, 6, true)}  ${pad(totalPct, 6, true)}  ${pad(cat, 4)}  ${pad(truncName, 36)}  ${loc}`
+      ` ${pad(String(i + 1), 2, true)}  ${pad(selfPct, 6, true)}  ${pad(totalPct, 6, true)} ${pad(msPerFrame(fn.selfUs, total, frameMs), 7, true)}  ${pad(cat, 4)}  ${pad(truncName, 36)}  ${loc}`
     );
 
     // Caller aggregation for top 10 only (keeps noise down)
     if (i < 10 && cat !== "idle") {
-      const callers = aggregateCallersForLeaf(ns.node, analysis);
+      const callers = aggregateCallers(fn, analysis);
       if (callers.size > 0) {
         const sorted = Array.from(callers.entries())
           .sort((a, b) => b[1] - a[1])
           .slice(0, 3);
         for (const [callerName, callerUs] of sorted) {
           const truncCaller = callerName.length > 48 ? callerName.slice(0, 45) + "..." : callerName;
-          lines.push(`       └─ ${pad(pct(callerUs, ns.selfUs), 6, true)} from ${truncCaller}`);
+          lines.push(`       └─ ${pad(pct(callerUs, fn.selfUs), 6, true)} from ${truncCaller}`);
         }
       }
     }
@@ -2044,39 +2119,210 @@ function reportThread(
 function reportWasm(analysis: ThreadAnalysis, topN: number): string {
   const lines: string[] = [];
   const total = analysis.totalUs;
-  const wasmUs = analysis.byCategory.wasm;
+  const engine = analysis.model.engine;
 
   lines.push(`\n${sep("═")}`);
-  lines.push(`WASM (v86) ANALYSIS`);
+  lines.push(`WASM ANALYSIS (${engineName(engine)})`);
   lines.push(sep("═"));
-
-  const wasmNodes = analysis.nodes.filter(
-    ns => classifyFrame(ns.node.callFrame) === "wasm"
-  );
-  const wasmSamples = wasmNodes.reduce((s, n) => s + n.selfUs, 0);
-
   lines.push(
-    `Total WASM: ${pct(wasmUs, total)} of all samples  (${fmtUs(wasmUs)} / ${fmtUs(total)})`
+    `Total WASM: ${pct(analysis.byCategory.wasm, total)} of all samples  (${fmtUs(analysis.byCategory.wasm)} / ${fmtUs(total)})`
   );
   lines.push(``);
-  lines.push(` #  ${pad("Samples", 9, true)}  ${pad("%", 5, true)}  Annotation / Function`);
+  lines.push(` #  ${pad("Self", 9, true)}    ${pad("%", 5, true)}  Annotation / Function`);
   lines.push(` ${"-".repeat(80)}`);
 
-  const shown = wasmNodes.slice(0, topN);
+  const shown = analysis.functions.filter(fn => classifyFrame(fn.frame) === "wasm").slice(0, topN);
   for (let i = 0; i < shown.length; i++) {
-    const ns = shown[i]!;
-    const name = ns.node.callFrame.functionName || "(anonymous)";
-    const annotation = annotateWasm(name);
-    const label = annotation ? `[${annotation}] ${name}` : name;
+    const fn = shown[i]!;
+    const name = fn.frame.functionName || "(anonymous)";
+    // annotateWasm knows v86's names only: on WWT an anonymous wasm function is never guest code.
+    const annotation = engine !== "wwt" ? annotateWasm(name)
+      : fn.guest !== null ? guestLabel(fn.guest, MODULES) : fn.bucket;
     lines.push(
-      ` ${pad(String(i + 1), 2, true)}  ${pad(num(Math.round(ns.selfUs / 1000)), 9, true)}ms  ${pad(pct(ns.selfUs, total), 5, true)}  ${label}`
+      ` ${pad(String(i + 1), 2, true)}  ${pad(num(Math.round(fn.selfUs / 1000)), 9, true)}ms  ${pad(pct(fn.selfUs, total), 5, true)}  ` +
+      (annotation ? `[${annotation}] ${name}` : name)
     );
   }
+  if (shown.length === 0) lines.push(`  (no WASM samples found)`);
+  return lines.join("\n");
+}
 
-  if (shown.length === 0) {
-    lines.push(`  (no WASM samples found)`);
+/**
+ * Guest code by the PROFILER's clock. Unlike the hot-block tables further down, which sample EIP
+ * at yield points, these rows are time: the entry address is part of the compiled function's name.
+ */
+function reportGuestCode(analysis: ThreadAnalysis, frameMs: number | null): string | null {
+  const guest = analysis.functions.filter(fn => fn.guest !== null);
+  if (guest.length === 0) return null;
+  const { model, totalUs: total } = analysis;
+  const guestUs = guest.reduce((sum, fn) => sum + fn.selfUs, 0);
+
+  const lines: string[] = [];
+  lines.push(`\n${sep("═")}`);
+  lines.push(`HOT GUEST FUNCTIONS (${analysis.name}, ${engineName(model.engine)})`);
+  lines.push(sep("═"));
+  lines.push(`Guest code: ${fmtUs(guestUs)} self = ${pct(guestUs, total)} of thread, ${msPerFrame(guestUs, total, frameMs)} ms/frame.`);
+  lines.push(model.engine === "wwt"
+    ? `  An address is a function's entry; callees the compiler inlined are charged to their caller.`
+    : `  An address is a compiled block's entry; one block can span several guest functions.`);
+  lines.push(` #  ${pad("self", 8, true)} ${pad("%guest", 7, true)} ${pad("ms/fr", 7, true)} ${pad("incl ms/fr", 11, true)}  ${pad("entry", 10)}  module+rva`);
+  lines.push(` ${"-".repeat(80)}`);
+  guest.slice(0, 25).forEach((fn, i) => {
+    lines.push(` ${pad(String(i + 1), 2, true)} ${pad(fmtUs(fn.selfUs), 8, true)} ${pad(pct(fn.selfUs, guestUs), 7, true)} `
+      + `${pad(msPerFrame(fn.selfUs, total, frameMs), 7, true)} ${pad(msPerFrame(fn.totalUs, total, frameMs), 11, true)}  `
+      + `${pad(`0x${fn.guest!.toString(16)}`, 10)}  ${guestLabel(fn.guest!, MODULES)}`);
+  });
+
+  // A flat profile hides in the per-function list; 64 KiB of image is usually one subsystem.
+  const regions = new Map<number, number>();
+  for (const fn of guest) regions.set(fn.guest! >>> 16, (regions.get(fn.guest! >>> 16) ?? 0) + fn.selfUs);
+  lines.push(``);
+  lines.push(`By 64 KiB of guest address space:`);
+  for (const [page, us] of [...regions].sort((a, b) => b[1] - a[1]).slice(0, 12)) {
+    const base = page * 0x10000;
+    lines.push(`   0x${pad(base.toString(16), 9)} ${pad(fmtUs(us), 8, true)} ${pad(pct(us, guestUs), 7, true)} `
+      + `${pad(msPerFrame(us, total, frameMs), 7, true)}  ${guestLabel(base, MODULES)}`);
   }
 
+  if (model.engine === "wwt") {
+    const kernelUs = bucketTotals(analysis).get("dispatch (WWT kernel loop)") ?? 0;
+    let shallowUs = 0;
+    for (const ns of analysis.nodes) {
+      if (ns.selfUs > 0 && model.guestAddress(ns.node.id) !== null && model.guestDepth(ns.node.id) === 1) shallowUs += ns.selfUs;
+    }
+    lines.push(``);
+    lines.push(`Kernel loop: ${msPerFrame(kernelUs, total, frameMs)} ms/frame of its own; ${pct(shallowUs, guestUs)} of guest time runs in functions it entered directly`);
+    lines.push(`  (no translated caller on the stack: a fresh slice, an unwound stack, or a target the caller could not link).`);
+    if (MODULES.length === 0) {
+      lines.push(`No bottleship.modules mark in this trace, so addresses have no module names. \`bun tools/harness.ts trace <sec>\` emits it.`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export interface BoundaryCensus {
+  drainUs: number; handlerUs: number; crossingUs: number; outsideUs: number; hypercallUs: number; stubUs: number;
+}
+
+/** Everything of ours on a guest thread, split by what a cheaper trap could and could not remove. */
+export function computeBoundary(analysis: ThreadAnalysis): BoundaryCensus {
+  const c: BoundaryCensus = { drainUs: 0, handlerUs: 0, crossingUs: 0, outsideUs: 0, hypercallUs: 0, stubUs: 0 };
+  for (const { node, selfUs } of analysis.nodes) {
+    if (selfUs <= 0) continue;
+    switch (analysis.model.bucket(node.id)) {
+      case "HLE crossing (guest <-> JS)":
+      case "OUT trap (our HLE boundary)": c.crossingUs += selfUs; break;
+      case "our HLE (wasm hypercalls)": c.hypercallUs += selfUs; break;
+      case "our guest-side stubs (x86)": c.stubUs += selfUs; break;
+      case "JS HLE + glue": {
+        const zone = analysis.model.zone(node.id);
+        if (zone === "drain") c.drainUs += selfUs;
+        else if (zone === "handler") c.handlerUs += selfUs;
+        else if (zone === "crossing") c.crossingUs += selfUs;
+        else c.outsideUs += selfUs;
+      }
+    }
+  }
+  return c;
+}
+
+function reportBoundary(analysis: ThreadAnalysis, frameMs: number | null): string | null {
+  if (analysis.model.engine === null) return null;
+  const c = computeBoundary(analysis);
+  const total = analysis.totalUs;
+  const busy = Math.max(1, total - (bucketTotals(analysis).get("idle") ?? 0));
+  const rows: Array<[string, number]> = [
+    ["batched work: write-buffer drain", c.drainUs],
+    ["synchronous handlers", c.handlerUs],
+    ["the crossing itself (trap, resume)", c.crossingUs],
+    ["wasm hypercalls", c.hypercallUs],
+    ["guest-side stubs (x86 we emit)", c.stubUs],
+    ["JS outside the guest (tick, present)", c.outsideUs],
+  ];
+  const lines: string[] = [];
+  lines.push(`\n${sep("═")}`);
+  lines.push(`HLE BOUNDARY (${analysis.name}) — is it the trap, or the work behind it?`);
+  lines.push(sep("═"));
+  lines.push(` ${pad("part", 38)} ${pad("self", 8, true)} ${pad("%busy", 7, true)} ${pad("ms/fr", 7, true)}`);
+  lines.push(` ${"-".repeat(64)}`);
+  for (const [name, us] of rows) {
+    lines.push(` ${pad(name, 38)} ${pad(fmtUs(us), 8, true)} ${pad(pct(us, busy), 7, true)} ${pad(msPerFrame(us, total, frameMs), 7, true)}`);
+  }
+  lines.push(`  Only the crossing row goes away with a free trap. State the compiler saves and reloads around`);
+  lines.push(`  each call is part of the translated code and is counted there.`);
+  return lines.join("\n");
+}
+
+export interface ThreadCpu {
+  /** CPU time of the thread's host tasks inside the profile window. */
+  cpuUs: number;
+  /** Part of `cpuUs` with no sampled function behind it. */
+  unplacedUs: number;
+}
+
+/**
+ * The thread's own CPU clock over the profile window. V8 reports `(idle)` whenever it cannot walk
+ * the stack, which freshly compiled wasm makes common, so sampled idle on a thread running guest
+ * code can be work. The scheduler's per-task CPU time does not have that blind spot.
+ */
+export function measureThreadCpu(events: readonly TraceEvent[], analysis: ThreadAnalysis): ThreadCpu | null {
+  const lo = analysis.profile.startTs;
+  const hi = lo + analysis.totalUs;
+  if (!Number.isFinite(lo) || hi <= lo) return null;
+  const tasks = events
+    .filter(ev => ev.ph === "X" && ev.name === "ThreadControllerImpl::RunTask" && (ev.dur ?? 0) > 0
+      && `${ev.pid}:${ev.tid}` === analysis.key && ev.ts < hi && ev.ts + ev.dur! > lo)
+    .sort((a, b) => a.ts - b.ts || b.dur! - a.dur!);
+  if (!tasks.some(ev => ev.tdur !== undefined)) return null;
+  let cpuUs = 0;
+  let end = -Infinity;
+  for (const ev of tasks) {
+    // A nested loop's tasks are already inside the outer one.
+    if (ev.ts < end) continue;
+    end = ev.ts + ev.dur!;
+    const inside = (Math.min(end, hi) - Math.max(ev.ts, lo)) / ev.dur!;
+    cpuUs += (ev.tdur ?? ev.dur!) * inside;
+  }
+  const sampledUs = analysis.totalUs - (bucketTotals(analysis).get("idle") ?? 0);
+  return { cpuUs, unplacedUs: Math.max(0, cpuUs - sampledUs) };
+}
+
+/** Which threads have room for the target rate. Threads run in parallel, so each is its own limit. */
+export function reportThreadBudget(analyses: ThreadAnalysis[], frameMs: number | null, targetFps: number): string | null {
+  if (frameMs === null) return null;
+  const budget = 1000 / targetFps;
+  const rows = analyses
+    .filter(a => a.totalUs > 0)
+    .map(a => {
+      const sampledUs = a.totalUs - (bucketTotals(a).get("idle") ?? 0);
+      return {
+        name: a.model.engine !== null ? `${a.name} (guest)` : a.name,
+        sampledMs: (sampledUs / a.totalUs) * frameMs,
+        busyMs: (Math.max(sampledUs, a.cpu?.cpuUs ?? 0) / a.totalUs) * frameMs,
+        clocked: !!a.cpu,
+      };
+    })
+    .filter(r => r.busyMs >= budget * 0.05)
+    .sort((a, b) => b.busyMs - a.busyMs);
+  if (rows.length === 0) return null;
+  const lines: string[] = [];
+  lines.push(`\n${sep("═")}`);
+  lines.push(`THREAD BUDGET AT ${targetFps} FPS (${budget.toFixed(2)} ms/frame; observed ${frameMs.toFixed(2)})`);
+  lines.push(sep("═"));
+  lines.push(` ${pad("thread", 44)} ${pad("busy ms/fr", 11, true)} ${pad("sampled", 8, true)} ${pad("budget", 7, true)}  verdict`);
+  lines.push(` ${"-".repeat(98)}`);
+  for (const r of rows) {
+    const ratio = r.busyMs / budget;
+    const verdict = ratio > 1
+      ? `OVER: needs -${(r.busyMs - budget).toFixed(1)} ms (-${((1 - 1 / ratio) * 100).toFixed(0)}%)`
+      : ratio > 0.85 ? "next limit" : "fits";
+    lines.push(` ${pad(r.name, 44)} ${pad(r.busyMs.toFixed(2), 11, true)} ${pad(r.sampledMs.toFixed(2), 8, true)} ${pad(`${(ratio * 100).toFixed(0)}%`, 7, true)}  ${verdict}`);
+  }
+  lines.push(rows.every(r => r.clocked)
+    ? `  busy = the thread's CPU clock over its host tasks; sampled = what the profiler could put a name on.`
+    : `  busy = CPU clock where the trace has one, sampled time otherwise (needs the \`toplevel\` category).`);
+  lines.push(`  Recorded under the profiler, which slows every thread: compare threads with each other, and take`);
+  lines.push(`  the frame rate itself from an untraced run.`);
   return lines.join("\n");
 }
 
@@ -2084,176 +2330,74 @@ function reportWasm(analysis: ThreadAnalysis, topN: number): string {
 // Buckets worker self-time by the lever that can actually move it:
 //   • GAME CODE          — guest's own x86 (only a better dynarec / static
 //                          recompilation / inner-loop hooking touches this)
-//   • v86 full-system tax — dispatch (main_loop), fpu/sse primitives, mmu,
-//                          interpreter, indirect-jump cache (patchable in v86)
+//   • engine tax          — v86: dispatch (main_loop), fpu/sse primitives, mmu,
+//                          interpreter, indirect-jump cache. WWT: the kernel loop,
+//                          flag helpers, on-demand translation
 //   • JS HLE + glue       — our TS WinAPI/graphics + v86 JS glue (movable to
 //                          the WASM hypercall tiers)
 
-type OptBucket =
-  | "GAME CODE (jit blocks)"
-  | "OUT trap (our HLE boundary)"
-  | "our HLE (wasm hypercalls)"
-  | "dispatch (main_loop)"
-  | "indirect-jump (jit cache)"
-  | "interpreter (non-JIT)"
-  | "fpu primitives"
-  | "sse primitives"
-  | "mmu / decode / irq"
-  | "other v86 core"
-  | "JS HLE + glue"
-  | "idle";
-
-/** Ours, wherever it runs. Separated from the v86 tax because the LEVER is different: our
- *  code is removable by us, the emulator's tax is not. Lumping the two told a reader of the
- *  NFSU race to "target v86 core first" when ~80% of that bucket was our own hypercalls,
- *  our own OUT trap and our own arena recorder. */
-const OPT_OURS_BUCKETS = new Set<OptBucket>([
-  "OUT trap (our HLE boundary)",
-  "our HLE (wasm hypercalls)",
-  "JS HLE + glue",
-]);
-
-const OPT_TAX_BUCKETS = new Set<OptBucket>([
-  "dispatch (main_loop)",
-  "indirect-jump (jit cache)",
-  "interpreter (non-JIT)",
-  "fpu primitives",
-  "sse primitives",
-  "mmu / decode / irq",
-  "other v86 core",
-]);
-
-function optBucket(frame: CallFrame): OptBucket {
-  const name = frame.functionName ?? "";
-  // Synthetic / idle frames.
-  if (name === "(idle)" || name === "(program)" || name === "(root)" || name === "(garbage collector)")
-    return "idle";
-  // v86 WASM sub-buckets keyed by name (robust even when the JIT-block url
-  // lacks a "wasm" substring, which classifyFrame relies on).
-  if (name === "main_loop") return "dispatch (main_loop)";
-  if (name.includes("jit_find_cache_entry")) return "indirect-jump (jit cache)";
-  if (name.includes("interpreter")) return "interpreter (non-JIT)";
-  if (/^(fpu_|f80_|f64_|f32_)/.test(name)) return "fpu primitives";
-  // v86 names its vector helpers after the OPCODE, never "sse_": instr_660FED (paddsw),
-  // instr_0F59 (mulps), instr_F30F10 (movss). The old /^sse_/ matched none of them, so every
-  // SSE/MMX helper fell through into "other v86 core" — a cutscene trace where four of them
-  // were 14.6% of all samples reported this bucket as 0.1%, which is how a real bottleneck
-  // got read as "not SSE". A 66/F2/F3-prefixed 0F helper is always a vector op; for the
-  // unprefixed form only the vector opcode ranges count (plain 0F is mostly Jcc/imul/bit ops).
-  if (/^sse_/.test(name)) return "sse primitives";
-  const vec = /^instr_(66|F2|F3)?0F([0-9A-F]{2})(_reg|_mem)?$/.exec(name);
-  if (vec) {
-    if (vec[1]) return "sse primitives";
-    const op = parseInt(vec[2], 16);
-    const isVector = (op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2f)
-      || (op >= 0x50 && op <= 0x77) || (op >= 0x7e && op <= 0x7f)
-      || (op >= 0xc2 && op <= 0xc6) || (op >= 0xd0 && op <= 0xff);
-    if (isVector) return "sse primitives";
+function bucketTotals(analysis: ThreadAnalysis): Map<OptBucket, number> {
+  const buckets = new Map<OptBucket, number>();
+  for (const ns of analysis.nodes) {
+    const b = analysis.model.bucket(ns.node.id);
+    buckets.set(b, (buckets.get(b) ?? 0) + ns.selfUs);
   }
-  // OUR OWN WinAPI boundary, not the emulator's cost. Every guest call into an HLE module
-  // leaves the JIT through `OUT dx,eax`; measured on NFSU that is ~30k traps per frame and
-  // 4.9% of busy. Bucketed apart because the lever is ours (a guest-side stub removes the
-  // crossing entirely) and because leaving it under "v86 core" told the reader to optimise
-  // the emulator for a cost the emulator does not impose.
-  if (name === "instr32_EF" || name === "instr16_EF"
-    || name.includes("io_port_write") || name.includes("io_port_read")
-    || name.includes("test_privileges_for_io")) {
-    return "OUT trap (our HLE boundary)";
-  }
-  // OUR HLE running inside the engine: the hypercall tiers (CLAUDE.md 3.7) and the EAGL
-  // token layer. These are v86-hosted but they are our code and our lever.
-  if (name.includes("hypercall")) return "our HLE (wasm hypercalls)";
-
-  // Rust name mangling: v0 (`_RNvNt…`) length-prefixes each path segment, so a helper reads
-  // as `…12safe_write32`, and the `startsWith` these tests used matched NONE of them. On the
-  // NFSU race that silently moved every guest read/write helper into "other v86 core".
-  if (
-    name.includes("tlb_") ||
-    name.includes("safe_read") ||
-    name.includes("safe_write") ||
-    name.includes("write32_no_mmap") ||
-    name.includes("read32s") ||
-    name.includes("do_task_switch") ||
-    name.includes("call_interrupt") ||
-    name.includes("modrm_resolve") ||
-    name.includes("translate_address")
-  )
-    return "mmu / decode / irq";
-  // A compiled guest block under BOTH namings: the anonymous `wasm-function[N]` of an
-  // artifact built without JIT_FUNCTION_NAMES, and the named `g<entry addr>@t<table idx>`
-  // v86 emits with it (jit.rs). Matching only the former silently reclassified every
-  // guest block as "other v86 core" — the roll-up then blamed the emulator core for the
-  // game's own scene traversal and pointed the reader at the opposite of the answer.
-  if (isJitBlockName(name)) return "GAME CODE (jit blocks)";
-  // Both manglings: v0 (`_RNvNt…`, current rustc) and the legacy v86 `_ZN3v86…`. Matching
-  // only the legacy one left every current Rust frame to fall through to classifyFrame.
-  if (name.startsWith("_ZN3v86") || name.startsWith("_RNv")) return "other v86 core";
-  // Everything else: lean on classifyFrame for the js / idle / native split.
-  const cat = classifyFrame(frame);
-  if (cat === "wasm") return "other v86 core";
-  if (cat === "idle") return "idle";
-  return "JS HLE + glue"; // js or native
+  return buckets;
 }
 
-function reportOptimizationBuckets(analysis: ThreadAnalysis): string {
+function reportOptimizationBuckets(analysis: ThreadAnalysis, frameMs: number | null): string {
   const total = analysis.totalUs;
   if (total === 0) return "";
 
-  const buckets = new Map<OptBucket, number>();
-  for (const ns of analysis.nodes) {
-    const b = optBucket(ns.node.callFrame);
-    buckets.set(b, (buckets.get(b) ?? 0) + ns.selfUs);
-  }
-
+  const engine = analysis.model.engine;
+  const buckets = bucketTotals(analysis);
   const idle = buckets.get("idle") ?? 0;
   const busy = Math.max(1, total - idle);
 
   const lines: string[] = [];
   lines.push(`\n${sep("═")}`);
-  lines.push(`OPTIMIZATION-TARGET ROLL-UP (${analysis.name})`);
+  lines.push(`OPTIMIZATION-TARGET ROLL-UP (${analysis.name}, ${engineName(engine)})`);
   lines.push(sep("═"));
   lines.push(`Self-time bucketed by the lever that can move it. %busy excludes idle.`);
-  lines.push(` ${pad("bucket", 28)} ${pad("self", 8, true)} ${pad("%total", 7, true)} ${pad("%busy", 7, true)}`);
-  lines.push(` ${"-".repeat(54)}`);
+  lines.push(` ${pad("bucket", 28)} ${pad("self", 8, true)} ${pad("%total", 7, true)} ${pad("%busy", 7, true)} ${pad("ms/fr", 7, true)}`);
+  lines.push(` ${"-".repeat(62)}`);
 
   const ordered = Array.from(buckets.entries()).sort((a, b) => b[1] - a[1]);
   for (const [b, us] of ordered) {
     const busyCol = b === "idle" ? "" : pct(us, busy);
-    lines.push(` ${pad(b, 28)} ${pad(fmtUs(us), 8, true)} ${pad(pct(us, total), 7, true)} ${pad(busyCol, 7, true)}`);
+    lines.push(` ${pad(b, 28)} ${pad(fmtUs(us), 8, true)} ${pad(pct(us, total), 7, true)} ${pad(busyCol, 7, true)} ${pad(msPerFrame(us, total, frameMs), 7, true)}`);
   }
+  const cpu = analysis.cpu;
+  if (cpu && cpu.unplacedUs > cpu.cpuUs * 0.05) {
+    lines.push(` CPU clock: ${msPerFrame(cpu.cpuUs, total, frameMs)} ms/frame on CPU (${pct(cpu.cpuUs, total)} of the window), so`
+      + ` ${msPerFrame(cpu.unplacedUs, total, frameMs)} ms/frame of the idle row is WORK the`);
+    lines.push(` sampler could not name (${pct(cpu.unplacedUs, cpu.cpuUs)} of the thread's CPU), not slack. The other rows are lower bounds by that much.`);
+  }
+  // Without guest code there is nothing to weigh ours against.
+  if (engine === null) return lines.join("\n");
 
-  let tax = 0;
-  let game = 0;
-  let hle = 0;
-  let ours = 0;
-  for (const [b, us] of buckets) {
-    if (OPT_OURS_BUCKETS.has(b)) ours += us;
-    if (OPT_TAX_BUCKETS.has(b)) tax += us;
-    else if (b === "GAME CODE (jit blocks)") game += us;
-    else if (b === "JS HLE + glue") hle += us;
-  }
+  const sumOf = (set: Set<OptBucket>) => ordered.reduce((sum, [b, us]) => sum + (set.has(b) ? us : 0), 0);
+  const game = sumOf(GAME_BUCKETS);
+  const tax = sumOf(OPT_TAX_BUCKETS);
+  const ours = sumOf(OPT_OURS_BUCKETS);
+  const hle = buckets.get("JS HLE + glue") ?? 0;
 
   lines.push(``);
   lines.push(`ROLL-UP (of busy time):`);
-  lines.push(`  game's own code      ${pad(pct(game, busy), 7, true)}  → better dynarec / static-recomp / inner-loop hooking`);
+  lines.push(`  game's own code      ${pad(pct(game, busy), 7, true)}  → ${engine === "wwt"
+    ? "better WWT codegen / inlining / inner-loop hooking"
+    : "better dynarec / static-recomp / inner-loop hooking"}`);
   // Name the DOMINANT sub-bucket inside the tax, because the generic advice points at the
-  // wrong lever when one sub-bucket owns it: a cutscene trace read "relaxed-FPU /
-  // block-chaining" while 36% of busy was scalar SSE helpers waiting to become v128 ops.
-  // The same set `tax` is summed from, so the hint can never name a bucket outside it.
-  const taxTop = [...buckets.entries()]
-    .filter(([b]) => OPT_TAX_BUCKETS.has(b))
-    .sort((a, b) => b[1] - a[1])[0];
+  // wrong lever when one sub-bucket owns it. `ordered` is sorted, so the first match is it.
+  const taxTop = ordered.find(([b]) => OPT_TAX_BUCKETS.has(b));
   const taxHint = taxTop && tax > 0 && taxTop[1] / tax >= 0.4
     ? `mostly ${taxTop[0]} (${pct(taxTop[1], busy)} of busy) — target that first`
-    : "relaxed-FPU / block-chaining / v86 JIT tuning";
-  lines.push(`  v86 full-system tax  ${pad(pct(tax, busy), 7, true)}  → ${taxHint}`);
-  lines.push(`  JS HLE + glue        ${pad(pct(hle, busy), 7, true)}  → WASM hypercall tiers`);
-  // The headline the other three rows do not give: how much of the frame is OURS at all —
-  // JS glue plus the wasm hypercalls plus the OUT trap. On a heavily-thunked title this is
-  // the majority of busy time, and it is the only part we can REMOVE rather than merely make
-  // faster. Reading the three rows above without it once produced "target v86 core first"
-  // on a frame where our own code was 56%.
-  lines.push(`  ── OURS in total      ${pad(pct(ours, busy), 7, true)}  → removable by us (JS glue + hypercalls + OUT trap),`
+    : engine === "wwt" ? "dispatcher round trips / translation churn" : "relaxed-FPU / block-chaining / v86 JIT tuning";
+  lines.push(`  ${pad(engine === "wwt" ? "WWT runtime" : "v86 full-system tax", 20)} ${pad(pct(tax, busy), 7, true)}  → ${taxHint}`);
+  lines.push(`  JS HLE + glue        ${pad(pct(hle, busy), 7, true)}  → WASM hypercall tiers, or off this thread`);
+  // How much of the frame is OURS at all: the only part we can REMOVE rather than merely make
+  // faster. On a heavily-thunked title it can be the majority of busy time.
+  lines.push(`  ── OURS in total     ${pad(pct(ours, busy), 7, true)}  → removable by us (JS glue + hypercalls + crossings + stubs + GC),`
     + ` unlike the game's own code`);
   return lines.join("\n");
 }
@@ -2279,7 +2423,7 @@ function classifyThreadRole(name: string): "worker" | "main" | "audio" | "other"
  * --idle-shape: distinguish REAL idle (reclaimable wait) from V8 sampling noise.
  *
  * The "idle" category lumps V8's synthetic (idle)/(program)/(root) nodes. For a
- * runtime-dynarec WASM module like v86, the sampler frequently can't attribute a
+ * runtime-generated WASM modules, the sampler frequently can't attribute a
  * sample landing at a JIT-block boundary / indirect-dispatch / JS↔wasm trampoline
  * and emits (idle) — this is EXECUTION, not slack. This mode measures the shape:
  *   - run-length histogram: real blocking wait = few long runs; JIT noise = many 1-5
@@ -2348,12 +2492,12 @@ function jsOwnerFileOf(f: CallFrame): string {
 export function computeDeferrable(analysis: ThreadAnalysis): DeferrableCensus {
   const totalUs = analysis.totalUs;
   const idleUs = analysis.nodes
-    .filter(ns => optBucket(ns.node.callFrame) === "idle")
+    .filter(ns => analysis.model.bucket(ns.node.id) === "idle")
     .reduce((a, ns) => a + ns.selfUs, 0);
   const busyUs = Math.max(1, totalUs - idleUs);
 
   // The bucket under study, by the same classifier the roll-up uses — so the two cannot drift.
-  const isJsBucket = (n: RawNode) => optBucket(n.callFrame) === "JS HLE + glue";
+  const isJsBucket = (n: RawNode) => analysis.model.bucket(n.id) === "JS HLE + glue";
   let bucketUs = 0;
   for (const ns of analysis.nodes) if (isJsBucket(ns.node)) bucketUs += ns.selfUs;
 
@@ -2423,7 +2567,7 @@ function reportJsOwners(analysis: ThreadAnalysis): void {
   }
   const census = computeDeferrable(analysis);
   const { idleUs, busyUs: busy, bucketUs } = census;
-  const isJsBucket = (n: RawNode) => optBucket(n.callFrame) === "JS HLE + glue";
+  const isJsBucket = (n: RawNode) => analysis.model.bucket(n.id) === "JS HLE + glue";
   if (bucketUs === 0) {
     console.log(`JS OWNERS: the "JS HLE + glue" bucket is empty on ${analysis.name} — no owners to name.`);
     return;
@@ -2673,7 +2817,7 @@ function printIdleShape(profile: MergedProfile, label: string): void {
     `${(longTimeFrac * 100).toFixed(0)}% (${fmtUs(longUs)}, ${pct(longUs, total)} of the thread) is in runs of 6+.`);
   if (longTimeFrac < 0.15) {
     console.log(`VERDICT: idle is dominated BY TIME by 1-5-sample runs bracketed by WASM/JIT frames`);
-    console.log(`  -> V8 sampling NOISE around v86's dynarec, NOT reclaimable slack.${minorWait}`);
+    console.log(`  -> V8 sampling NOISE around compiled guest code, NOT reclaimable slack.${minorWait}`);
     console.log(`  Do not plan async-present/readback to "reclaim" this number.`);
   } else {
     console.log(`VERDICT: ${(longTimeFrac * 100).toFixed(0)}% of idle TIME sits in runs of 6+ samples ` +
@@ -2698,9 +2842,13 @@ async function main() {
     console.log("  bun tools/analyze-trace.ts <file> --proxy            # fold v86 view() Proxy traps into their callers");
     console.log("  bun tools/analyze-trace.ts <file> --range 0-7s       # slice profile to time window");
     console.log("  bun tools/analyze-trace.ts <file> --budget-ms 33.34  # judge frames against the title's cadence");
+    console.log("  bun tools/analyze-trace.ts <file> --target-fps 60    # rate the THREAD BUDGET table is judged against");
+    console.log("  bun tools/analyze-trace.ts <file> --all-threads      # also print worker threads that sat idle");
     console.log("  bun tools/analyze-trace.ts <file> --map blocks.json  # annotate wasm-function[N] with guest addr");
     console.log("  bun tools/analyze-trace.ts <file> --no-auto-map      # skip hot-block sidecar discovery");
     console.log("");
+    console.log("The guest engine (WWT or v86) is detected per thread. WWT functions carry their guest address in");
+    console.log("their name; a bottleship.modules mark (emitted by `harness trace`) turns it into module+rva.");
     console.log("--proxy reports the share of worker time spent in v86's view() Proxy get/set/resolve, attributed to");
     console.log("the nearest caller outside v86's own JS. That share is measured from stack frames, not FPS, so it is");
     console.log("the scene-independent oracle for a Proxy-removal A/B.");
@@ -2730,6 +2878,16 @@ async function main() {
     const v = parseFloat(args[i + 1] ?? "");
     if (!(v > 0)) {
       console.error(`Invalid --budget-ms "${args[i + 1]}". Example: --budget-ms 33.34 (30fps)`);
+      process.exit(1);
+    }
+    return v;
+  })();
+  const targetFps = (() => {
+    const i = args.indexOf("--target-fps");
+    if (i < 0) return 60;
+    const v = parseFloat(args[i + 1] ?? "");
+    if (!(v > 0)) {
+      console.error(`Invalid --target-fps "${args[i + 1]}". Example: --target-fps 30`);
       process.exit(1);
     }
     return v;
@@ -2793,6 +2951,7 @@ async function main() {
 
   const threadNames = extractThreadNames(events);
   const profiles = mergeProfileChunks(events);
+  MODULES = extractModules(events);
 
   // Frames belong to the thread that emitted the mark; the series are built once, per thread,
   // on the presenting thread's budget, and everything downstream reads them from here.
@@ -2807,18 +2966,20 @@ async function main() {
       return i >= 0 ? (args[i + 1] ?? "worker").toLowerCase() : "worker";
     })();
     let chosen: { profile: MergedProfile; name: string } | null = null;
+    // "The worker" is the one running the guest. By sample count alone an idle helper worker wins.
+    const rank = (p: MergedProfile) => (detectEngine(p.nodes.values()) ? 1e12 : 0) + p.samples.length;
     for (const [key, profile] of profiles) {
       const name = threadNames.get(key) ?? `Thread ${key}`;
       const role = classifyThreadRole(name);
       if (role === wantThread || name.toLowerCase().includes(wantThread)) {
-        if (!chosen || profile.samples.length > chosen.profile.samples.length) chosen = { profile, name };
+        if (!chosen || rank(profile) > rank(chosen.profile)) chosen = { profile, name };
       }
     }
     if (!chosen) {
       // fall back to the largest profile
       for (const [key, profile] of profiles) {
         const name = threadNames.get(key) ?? `Thread ${key}`;
-        if (!chosen || profile.samples.length > chosen.profile.samples.length) chosen = { profile, name };
+        if (!chosen || rank(profile) > rank(chosen.profile)) chosen = { profile, name };
       }
     }
     if (chosen) printIdleShape(chosen.profile, chosen.name);
@@ -2842,7 +3003,9 @@ async function main() {
   for (const [key, profile] of profiles) {
     const name = threadNames.get(key) ?? `Thread ${key}`;
     const sliced = range ? sliceProfileByRange(profile, range.startUs, range.endUs) : profile;
-    analyses.push(analyzeThread(key, name, sliced));
+    const analysis = analyzeThread(key, name, sliced);
+    analysis.cpu = measureThreadCpu(events, analysis);
+    analyses.push(analysis);
   }
 
   // --range must scope the FRAME statistics too. A sliced report whose frame tail silently
@@ -2947,28 +3110,48 @@ async function main() {
     return classifyThreadRole(a.name) === threadFilter || a.name.toLowerCase().includes(threadFilter);
   };
 
+  // Frame statistics are per presenting thread; every worker's cost is quoted against its cadence.
+  const frameMs = renderFrames?.stats.ok ? renderFrames.stats.meanMs : null;
+  const namedFilter = threadFilter && !["worker", "main", "audio", "other"].includes(threadFilter);
+  const skipIdle = !namedFilter && !args.includes("--all-threads");
+  const skipped: string[] = [];
+
   const jsOwners = args.includes("--js-owners");
   const proxyRollup = args.includes("--proxy");
   for (const a of workerThreads) {
     if (!shouldShow(a)) continue;
-    console.log(reportThread(a, topN, `WORKER THREAD (${a.name})`, true));
-    console.log(reportWasm(a, topN));
-    console.log(reportOptimizationBuckets(a));
+    if (skipIdle && a.model.engine === null && a.byCategory.idle >= a.totalUs * 0.97) {
+      skipped.push(`${a.name} (${pct(a.byCategory.idle, a.totalUs)} idle)`);
+      continue;
+    }
+    console.log(reportThread(a, topN, `WORKER THREAD (${a.name})`, true, frameMs));
+    if (a.byCategory.wasm > 0) console.log(reportWasm(a, topN));
+    console.log(reportOptimizationBuckets(a, frameMs));
+    const boundary = reportBoundary(a, frameMs);
+    if (boundary) console.log(boundary);
+    const guestCode = reportGuestCode(a, frameMs);
+    if (guestCode) console.log(guestCode);
     if (jsOwners) reportJsOwners(a);
     if (proxyRollup) console.log(reportProxyRollup(a));
+  }
+  if (skipped.length > 0) {
+    console.log(`\nIdle worker threads not shown (--all-threads prints them): ${skipped.join(", ")}`);
   }
 
   for (const a of mainThreads) {
     if (!shouldShow(a)) continue;
     if (threadFilter && threadFilter !== "main") continue;
-    console.log(reportThread(a, topN, `MAIN THREAD (${a.name})`, false));
+    console.log(reportThread(a, topN, `MAIN THREAD (${a.name})`, false, frameMs));
   }
 
   for (const a of audioThreads) {
     if (!shouldShow(a)) continue;
     if (threadFilter && threadFilter !== "audio") continue;
-    console.log(reportThread(a, topN, `AUDIO WORKLET (${a.name})`, false));
+    console.log(reportThread(a, topN, `AUDIO WORKLET (${a.name})`, false, frameMs));
   }
+
+  const threadBudget = reportThreadBudget([...workerThreads, ...mainThreads], frameMs, targetFps);
+  if (threadBudget) console.log(threadBudget);
 
   const renderFrameReport = reportRenderFrames(flipSeries);
   if (renderFrameReport) {
@@ -3018,7 +3201,8 @@ async function main() {
 
   // NAMED CONDITION, not a scrolled-past warning: without the hotblocks mark (or a sidecar)
   // every wasm frame stays an opaque wasm-function[N] and guest attribution is unavailable.
-  if (!embeddedHotBlocks && !JIT_BLOCK_MAP) {
+  // WWT names every translated function after its guest address, so it has nothing to resolve.
+  if (!embeddedHotBlocks && !JIT_BLOCK_MAP && !analyses.some(a => a.model.engine === "wwt")) {
     console.log(`\n${sep("═")}`);
     console.log(`GUEST ATTRIBUTION: UNAVAILABLE (no bottleship.hotblocks mark in this trace)`);
     console.log(sep("═"));
@@ -3042,7 +3226,7 @@ async function main() {
   if (!threadFilter) {
     // Show timeline across all buckets for worker thread (if any)
     if (workerThreads.length > 0) {
-      const worker = workerThreads[0]!;
+      const worker = workerThreads.find(a => a.model.engine !== null) ?? workerThreads[0]!;
       if (worker.timelineUs.length > 0) {
         const tlines: string[] = [];
         tlines.push(`\n${sep("═")}`);

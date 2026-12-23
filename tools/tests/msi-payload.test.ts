@@ -6,6 +6,8 @@ import {decodeMsi1251} from '../../packages/formats/src/msi/codepage';
 import {MsiDatabase, msiFilePaths, readCompoundStreams, decodeMsiStreamName} from '@bottleship/formats/msi';
 import {extractMsiPayload} from '@bottleship/repack/msi-extract';
 import {extractInstallerFromFiles} from '@bottleship/repack/container-extract';
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 /** Fixture writer for small CFB documents: directory + FAT + miniFAT + root mini stream. */
 function compound(streams: Map<string, Uint8Array>): Uint8Array {

@@ -2,9 +2,10 @@ import { Logger, LogCategory } from "../../core/logger";
 import { MemoryGuard } from "../../core/memory/mem-guard";
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, probeAudioAt, type AudioProbe } from "@bottleship/formats/audio";
+import { decodeMsAdpcmBlock, MS_STANDARD_COEFS } from "../msacm32";
 import { MSSContext } from "./context";
 import { MSSSample, MSSStream } from "./types";
-import { applyEncodedPcmLength, inspectEncodedAudio, isMp3, isOgg, refreshSampleLenDone, refreshStreamLenDone } from "./helpers";
+import { applyEncodedPcmLength, getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshSampleLenDone, refreshStreamLenDone, syncStreamRate } from "./helpers";
 import { playSample, playStream } from "./playback-engine";
 
 // Decoded audio cache - avoids re-decoding same WAV files (significant perf win)
@@ -49,6 +50,26 @@ function addToCache(key: string, data: Float32Array, sampleRate: number, channel
     cacheBytes += dataBytes;
 }
 
+function mpegWavePayload(data: Uint8Array): { data: Uint8Array; durationMs?: number } | null {
+    const wave = probeAudio(new BufferSource(data));
+    if (wave?.format !== "wav" || wave.formatTag !== 0x55 ||
+        wave.dataStart <= 0 || wave.dataEnd <= wave.dataStart) return null;
+    const payload = data.subarray(wave.dataStart, wave.dataEnd);
+    if (!isMp3(payload)) return null;
+    return { data: payload, durationMs: wave.durationMs > 0 ? wave.durationMs : undefined };
+}
+
+/** A rate set while a named image is loading stays absolute when the decoder learns its source rate. */
+export function syncSampleRate(ctx: MSSContext, sample: MSSSample, sourceRate = sample.sampleRate): void {
+    sample.sampleRate = sourceRate;
+    const hz = sample.playbackRateHz ?? sourceRate;
+    sample.playbackRate = hz / Math.max(1, sourceRate);
+    const mem = getMemory(ctx);
+    const view = makeView(mem);
+    MemoryGuard.writeUint32(mem, view, sample.handle + 0x34, hz >>> 0, "MSS32:set_rate:legacy");
+    MemoryGuard.writeUint32(mem, view, sample.handle + 0x58, hz >>> 0, "MSS32:set_rate:real");
+}
+
 /**
  * Decode audio file from memory (WAV or MP3).
  * @param formatHint Optional filename/extension hint (e.g. ".mp3", "frontend.mp3") from file_suffix arg.
@@ -64,6 +85,9 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     sample.pcmBytes = undefined;
     sample.encodedDurationMs = undefined;
 
+    const embeddedMpeg = mpegWavePayload(sample.fileData);
+    if (embeddedMpeg) sample.fileData = embeddedMpeg.data;
+
     const hintLower = formatHint?.toLowerCase() ?? '';
     const forceMp3 = hintLower.endsWith('.mp3') || hintLower === 'mp3';
     const forceOgg = hintLower.endsWith('.ogg') || hintLower === 'ogg';
@@ -72,11 +96,11 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         const info = inspectEncodedAudio(sample.fileData, "mp3");
         sample.fileFormat = "mp3";
         sample.decodedData = null;
-        sample.sampleRate = info.sampleRate ?? 44100;
+        syncSampleRate(ctx, sample, info.sampleRate ?? 44100);
         sample.channels = info.channels ?? 2;
         sample.bitsPerSample = 16;
         sample.blockAlign = sample.channels * 2;
-        sample.encodedDurationMs = info.durationMs;
+        sample.encodedDurationMs = embeddedMpeg?.durationMs ?? info.durationMs;
         applyEncodedPcmLength(ctx, sample);
 
         Logger.verbose(LogCategory.SYSTEM, "MSS32: Detected MP3 file, deferring decode to main thread");
@@ -90,7 +114,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         const info = inspectEncodedAudio(sample.fileData, "ogg");
         sample.fileFormat = "ogg";
         sample.decodedData = null;
-        sample.sampleRate = info.sampleRate ?? 44100;
+        syncSampleRate(ctx, sample, info.sampleRate ?? 44100);
         sample.channels = info.channels ?? 2;
         sample.bitsPerSample = 16;
         sample.blockAlign = sample.channels * 2;
@@ -109,7 +133,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     if (cached) {
         sample.fileFormat = "wav";
         sample.decodedData = cached.data;
-        sample.sampleRate = cached.sampleRate;
+        syncSampleRate(ctx, sample, cached.sampleRate);
         sample.channels = cached.channels;
         sample.pcmBytes = (cached.data.length / cached.channels) * 2;
         sample.bitsPerSample = 16;
@@ -128,7 +152,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
         sample.fileFormat = "wav";
         sample.pcmBytes = parsed.data.byteLength;
         sample.decodedData = convertToFloat(parsed.data, parsed.channels, parsed.bitsPerSample, parsed.formatTag, parsed.blockAlign);
-        sample.sampleRate = parsed.sampleRate;
+        syncSampleRate(ctx, sample, parsed.sampleRate);
         sample.channels = parsed.channels;
         sample.bitsPerSample = parsed.bitsPerSample;
         sample.formatTag = parsed.formatTag;
@@ -149,6 +173,18 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
     Logger.warn(LogCategory.SYSTEM, "MSS32: Unsupported audio format");
 }
 
+/** Publish the same guest-visible length and rate for a probe and a complete image. */
+export function describeMp3Stream(ctx: MSSContext, stream: MSSStream, info: ReturnType<typeof inspectEncodedAudio>): void {
+    stream.fileFormat = "mp3";
+    stream.decodedData = null;
+    syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
+    stream.channels = info.channels ?? 2;
+    stream.bitsPerSample = 16;
+    stream.blockAlign = stream.channels * 2;
+    stream.encodedDurationMs = info.durationMs;
+    applyEncodedPcmLength(ctx, stream);
+}
+
 /**
  * Decode audio for a stream, using cache.
  * Returns true if file was decoded/cached successfully.
@@ -158,17 +194,13 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
 
     stream.pcmBytes = undefined;
     stream.encodedDurationMs = undefined;
+    const embeddedMpeg = mpegWavePayload(stream.fileData);
+    if (embeddedMpeg) stream.fileData = embeddedMpeg.data;
 
     if (isMp3(stream.fileData)) {
         const info = inspectEncodedAudio(stream.fileData, "mp3");
-        stream.fileFormat = "mp3";
-        stream.decodedData = null;
-        stream.sampleRate = info.sampleRate ?? 44100;
-        stream.channels = info.channels ?? 2;
-        stream.bitsPerSample = 16;
-        stream.blockAlign = stream.channels * 2;
-        stream.encodedDurationMs = info.durationMs;
-        applyEncodedPcmLength(ctx, stream);
+        info.durationMs = embeddedMpeg?.durationMs ?? info.durationMs;
+        describeMp3Stream(ctx, stream, info);
         Logger.log(LogCategory.SYSTEM, `MSS32: Stream loaded as MP3: "${stream.filename}"`);
         if (stream.pendingStart) {
             playStream(ctx, stream);
@@ -180,7 +212,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         const info = inspectEncodedAudio(stream.fileData, "ogg");
         stream.fileFormat = "ogg";
         stream.decodedData = null;
-        stream.sampleRate = info.sampleRate ?? 44100;
+        syncStreamRate(ctx, stream, info.sampleRate ?? 44100);
         stream.channels = info.channels ?? 2;
         stream.bitsPerSample = 16;
         stream.blockAlign = stream.channels * 2;
@@ -198,7 +230,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
     if (cached) {
         stream.fileFormat = "wav";
         stream.decodedData = cached.data;
-        stream.sampleRate = cached.sampleRate;
+        syncStreamRate(ctx, stream, cached.sampleRate);
         stream.channels = cached.channels;
         stream.pcmBytes = (cached.data.length / cached.channels) * 2;
         stream.bitsPerSample = 16;
@@ -217,7 +249,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
         stream.fileFormat = "wav";
         stream.pcmBytes = parsed.data.byteLength;
         stream.decodedData = convertToFloat(parsed.data, parsed.channels, parsed.bitsPerSample, parsed.formatTag, parsed.blockAlign);
-        stream.sampleRate = parsed.sampleRate;
+        syncStreamRate(ctx, stream, parsed.sampleRate);
         stream.channels = parsed.channels;
         stream.bitsPerSample = parsed.bitsPerSample;
         stream.formatTag = parsed.formatTag;
@@ -372,76 +404,23 @@ export function decodeImaAdpcmToS16(data: Uint8Array, channels: number, blockAli
     return out;
 }
 
+/**
+ * MS ADPCM, block by block, through msacm32's decoder. Miles hands us no coefficient table,
+ * so the standard one every MS ADPCM encoder writes is used.
+ */
 function decodeMsAdpcmToS16(data: Uint8Array, channels: number, blockAlign: number): Int16Array {
-    const adapt = [
-        230, 230, 230, 230, 307, 409, 512, 614,
-        768, 614, 512, 409, 307, 230, 230, 230,
-    ];
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const samples: number[] = [];
-
-    const decodeNibble = (nibble: number, predictor: number, delta: number, sample1: number, sample2: number) => {
-        const signed = (nibble & 8) ? (nibble - 16) : nibble;
-        let v = ((sample1 * adapt[predictor]) + (sample2 * (64 - adapt[predictor]))) / 64;
-        v += signed * delta;
-        v = Math.max(-32768, Math.min(32767, Math.round(v)));
-        return v | 0;
-    };
-
-    if (channels === 1) {
-        for (let off = 0; off + blockAlign <= data.length; off += blockAlign) {
-            const predictor = data[off];
-            let delta = view.getInt16(off + 2, true);
-            let s1 = view.getInt16(off + 4, true);
-            let s2 = view.getInt16(off + 6, true);
-            samples.push(s2, s1);
-            let prev = s1;
-            let cur = s2;
-            for (let i = 8; i < blockAlign; i++) {
-                const byte = data[off + i];
-                for (const nibble of [byte & 0x0f, (byte >> 4) & 0x0f]) {
-                    const next = decodeNibble(nibble, predictor, delta, cur, prev);
-                    samples.push(next);
-                    prev = cur;
-                    cur = next;
-                    delta = Math.max(16, Math.min(32767, (adapt[nibble] * delta) >> 8));
-                }
-            }
-        }
-    } else {
-        // Stereo MS ADPCM: interleaved L/R blocks (7-byte header per channel)
-        for (let off = 0; off + blockAlign <= data.length; off += blockAlign) {
-            const lPred = data[off];
-            const rPred = data[off + 1];
-            let lDelta = view.getInt16(off + 2, true);
-            let rDelta = view.getInt16(off + 4, true);
-            let l1 = view.getInt16(off + 6, true);
-            let r1 = view.getInt16(off + 8, true);
-            let l2 = view.getInt16(off + 10, true);
-            let r2 = view.getInt16(off + 12, true);
-            samples.push(l2, r2, l1, r1);
-            let lPrev = l1;
-            let lCur = l2;
-            let rPrev = r1;
-            let rCur = r2;
-            for (let i = 14; i < blockAlign; i++) {
-                const byte = data[off + i];
-                const ln = byte & 0x0f;
-                const rn = (byte >> 4) & 0x0f;
-                const lNext = decodeNibble(ln, lPred, lDelta, lCur, lPrev);
-                const rNext = decodeNibble(rn, rPred, rDelta, rCur, rPrev);
-                samples.push(lNext, rNext);
-                lPrev = lCur;
-                lCur = lNext;
-                rPrev = rCur;
-                rCur = rNext;
-                lDelta = Math.max(16, Math.min(32767, (adapt[ln] * lDelta) >> 8));
-                rDelta = Math.max(16, Math.min(32767, (adapt[rn] * rDelta) >> 8));
-            }
-        }
+    if ((channels !== 1 && channels !== 2) || !Number.isInteger(blockAlign) || blockAlign < 7 * channels) return new Int16Array(0);
+    // 7 header bytes per channel, two samples per remaining byte, plus the header's two.
+    const perBlock = Math.floor(((blockAlign - 7 * channels) * 2) / channels) + 2;
+    const out = new Int16Array(Math.ceil(data.length / blockAlign) * perBlock * channels);
+    let frames = 0;
+    for (let at = 0; at < data.length; at += blockAlign) {
+        const got = decodeMsAdpcmBlock(data, at, Math.min(blockAlign, data.length - at), channels,
+            MS_STANDARD_COEFS, perBlock, out, frames * channels);
+        if (got <= 0) break;
+        frames += got;
     }
-
-    return Int16Array.from(samples);
+    return out.slice(0, frames * channels);
 }
 
 export function writeAilSoundInfo(
@@ -539,6 +518,9 @@ export function parseWav(data: Uint8Array): { data: Uint8Array; channels: number
  * Convert audio data to Float32Array
  */
 export function convertToFloat(data: Uint8Array, channels: number, bitsPerSample: number, formatTag: number, blockAlign: number): Float32Array {
+    if (formatTag === 2) {
+        return Float32Array.from(decodeMsAdpcmToS16(data, channels, Math.min(blockAlign, data.length)), value => value / 32768);
+    }
     // Format tag 17 = IMA ADPCM - decode to PCM first
     if (formatTag === 17) {
         return decodeImaAdpcm(data, channels, blockAlign);

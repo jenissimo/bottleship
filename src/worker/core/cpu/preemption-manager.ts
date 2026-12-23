@@ -13,6 +13,7 @@ const OFF_CYCLE_LIMIT = 0x000;
 
 export class PreemptionManager {
     private hpBase = 0;
+    private cycleBudgetBase = 0;
     private wasmMemory: ArrayBuffer | null = null;
     private view: DataView | null = null;
     /** WebAssembly.Memory — .buffer changes on grow, but the object itself is stable. */
@@ -69,6 +70,7 @@ export class PreemptionManager {
     /** Dynamic dispatch wave, default ON. Both paths respect the
      *  budget/in_hlt guard so async-park is honored. Kill-switches:
      *  setRetChaining/setRetSpeculation(false) or dbg.jitRetChain/jitRetSpec(false). */
+    private blockChainingEnabled = true;        // config idx 4 (host-jit-policy notail forces 0)
     private retChainingEnabled = true;          // config idx 12
     private retSpeculationEnabled = true;       // config idx 13
 
@@ -221,6 +223,14 @@ export class PreemptionManager {
     }
     isPushRunCoalescingEnabled(): boolean { return this.pushRunCoalescingEnabled; }
 
+    setBlockChaining(on: boolean): void {
+        this.blockChainingEnabled = on;
+        const ex = this.wasmExports;
+        this.applyJitConfig(ex, 4, on ? 1 : 0);
+        if (ex?.jit_clear_cache_js) ex.jit_clear_cache_js();
+    }
+    isBlockChainingEnabled(): boolean { return this.blockChainingEnabled; }
+
     setRetChaining(on: boolean): void {
         this.retChainingEnabled = on;
         const ex = this.wasmExports;
@@ -256,10 +266,16 @@ export class PreemptionManager {
 
     initialize(cpu: any): void {
         this.wasmExports = cpu.wm?.exports;
-        if (!this.wasmExports?.get_hypercall_page_ptr) {
+        this.initialized = false;
+        this.hpBase = this.wasmExports?.get_hypercall_page_ptr?.() ?? 0;
+        this.cycleBudgetBase = this.hpBase || this.wasmExports?.get_cycle_budget_ptr?.() || 0;
+        if (this.cycleBudgetBase === 0) return;
+        if (this.hpBase === 0) {
+            this.refreshViews(cpu);
+            this.setCycleLimit(PreemptionManager.SINGLE_THREAD_LIMIT);
+            this.initialized = true;
             return;
         }
-        this.hpBase = this.wasmExports.get_hypercall_page_ptr();
         this.refreshViews(cpu);
         this.setCycleLimit(PreemptionManager.SINGLE_THREAD_LIMIT);
 
@@ -306,9 +322,10 @@ export class PreemptionManager {
             // Dynamic-dispatch wave (idx 12/13) — default ON, re-applied per init (wasm
             // codegen defaults are OFF). Applied at boot = cold cache, so the implied
             // recompile is free (no mid-run cache clear).
+            this.applyJitConfig(this.wasmExports, 4, this.blockChainingEnabled ? 1 : 0);
             this.applyJitConfig(this.wasmExports, 12, this.retChainingEnabled ? 1 : 0);
             this.applyJitConfig(this.wasmExports, 13, this.retSpeculationEnabled ? 1 : 0);
-            console.log(`[PERF] dynamic dispatch: retChain=${this.retChainingEnabled ? "on" : "off"} retSpec=${this.retSpeculationEnabled ? "on" : "off"}`);
+            console.log(`[PERF] dynamic dispatch: blockChain=${this.blockChainingEnabled ? "on" : "off"} retChain=${this.retChainingEnabled ? "on" : "off"} retSpec=${this.retSpeculationEnabled ? "on" : "off"}`);
 
             // Hotness tiering (idx 15) — re-applied every init; the TS field is the
             // authority (wasm statics reset per game load).
@@ -406,10 +423,10 @@ export class PreemptionManager {
             if (!this.view) return;
         }
         try {
-            this.view.setUint32(this.hpBase + OFF_CYCLE_LIMIT, limit, true);
+            this.view.setUint32(this.cycleBudgetBase + OFF_CYCLE_LIMIT, limit, true);
         } catch {
             this.refreshViews();
-            this.view?.setUint32(this.hpBase + OFF_CYCLE_LIMIT, limit, true);
+            this.view?.setUint32(this.cycleBudgetBase + OFF_CYCLE_LIMIT, limit, true);
         }
     }
 
@@ -500,13 +517,13 @@ export class PreemptionManager {
      *  was missed after an async-park requestImmediateExit → v86 retires 0 instructions
      *  while is_running() stays true (silent freeze). */
     getCycleLimit(): number {
-        if (this.hpBase === 0) return -1;
+        if (this.cycleBudgetBase === 0) return -1;
         if (!this.view || !this.wasmMemory || this.wasmMemory.byteLength === 0) {
             this.refreshViews();
             if (!this.view) return -1;
         }
         try {
-            return this.view.getUint32(this.hpBase + OFF_CYCLE_LIMIT, true) >>> 0;
+            return this.view.getUint32(this.cycleBudgetBase + OFF_CYCLE_LIMIT, true) >>> 0;
         } catch {
             return -1;
         }

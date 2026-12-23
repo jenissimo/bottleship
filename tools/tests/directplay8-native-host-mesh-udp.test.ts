@@ -8,9 +8,11 @@ import {NativeReceiveWindow} from "../../src/worker/modules/dpnet/native-wire/re
 import {DN,decodeNativeProtocolFrame} from "../../src/worker/modules/dpnet/native-wire/frame-codec";
 import {decodeNativeCoreConnectInfo} from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import {decodeNativeCoreOperation} from "../../src/worker/modules/dpnet/native-wire/core-operations";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const node=Uint8Array.of(2,0,0,0,0,30);
 const app={flags:0,maxPlayers:3,players:1,instance:"f0".repeat(16),application:"a1".repeat(16),name:"mesh",password:null,reserved:new Uint8Array(),applicationData:new Uint8Array()};
-const until=async(predicate:()=>boolean)=>{const end=Date.now()+1500;while(!predicate()){if(Date.now()>end)throw Error("Real UDP mesh progress deadline");await Bun.sleep(1);}};
+const until = waitOn(lanTraffic);
 async function bind(socket:Socket,port=0){await new Promise<void>((resolve,reject)=>{socket.once("error",reject);socket.bind(port,"127.0.0.1",()=>{socket.removeListener("error",reject);resolve();});});return socket.address().port;}
 async function close(socket:Socket){await new Promise<void>(resolve=>{try{socket.close(()=>resolve());}catch{resolve();}});}
 test("Host and two Core peers exchange six directions on real UDP with one source port each, then retain their surviving pair",async()=>{

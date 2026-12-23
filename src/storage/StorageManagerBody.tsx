@@ -1,5 +1,5 @@
 import React from "react";
-import { DownloadSimple, Trash, UploadSimple } from "@phosphor-icons/react";
+import { Check, DownloadSimple, Trash, UploadSimple } from "@phosphor-icons/react";
 import {
   type CachedBundleInfo,
   type GameStorageInfo,
@@ -67,7 +67,7 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
             </span>
             <span style={{ marginLeft: "auto", color: "var(--fg-2)" }}>
               {formatBytes(estimate.usageBytes)} / {formatBytes(estimate.quotaBytes)} ·{" "}
-              {estimate.persisted ? "persistent ✓" : "not persistent"}
+              {estimate.persisted ? <>persistent <Check size={14} aria-hidden /></> : "not persistent"}
             </span>
           </div>
           {!estimate.persisted && (
@@ -115,6 +115,8 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
                         return;
                       }
                       downloadBlob(asBlobPart(bytes), `${g.containerDir}-saves.zip`, "application/zip");
+                    } catch (error) {
+                      alert(error instanceof Error ? error.message : String(error));
                     } finally {
                       setBusy(false);
                     }
@@ -130,7 +132,7 @@ export default function StorageManagerBody({ active }: { active: boolean }): Rea
                     if (!confirm(`Import saves into "${g.containerDir}"? Existing files with the same names are overwritten.`)) return;
                     setBusy(true);
                     try {
-                      const n = await importGameContainer(g.containerDir, new Uint8Array(await file.arrayBuffer()));
+                      const n = await importGameContainer(g.containerDir, file);
                       alert(`Imported ${n} file${n === 1 ? "" : "s"}.`);
                       await refresh();
                     } catch (err) {

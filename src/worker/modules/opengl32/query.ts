@@ -1,8 +1,9 @@
+import { baseInternalFormat, BaseFormat } from "./texture";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { OpenGLContext, boundTextureStorageId } from "./context";
 import {
-    GL_NO_ERROR, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
+    GL_NO_ERROR, GL_INVALID_OPERATION, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_UNITS, GL_MAX_MODELVIEW_STACK_DEPTH,
     GL_MAX_PROJECTION_STACK_DEPTH, GL_MAX_TEXTURE_STACK_DEPTH, GL_MAX_LIGHTS,
     GL_MAX_CLIP_PLANES, GL_MAX_VIEWPORT_DIMS, GL_MAX_ATTRIB_STACK_DEPTH,
@@ -61,6 +62,7 @@ const GL_ACCUM_GREEN_BITS = 0x0D59;
 const GL_ACCUM_BLUE_BITS = 0x0D5A;
 const GL_ACCUM_ALPHA_BITS = 0x0D5B;
 
+/** @transient(log-once memo, not guest state) */
 const queryWarned = new Set<string>();
 function warnOnceQuery(message: string): void {
     if (queryWarned.has(message)) return;
@@ -125,6 +127,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 str = [
                     "GL_ARB_multitexture",
                     "GL_EXT_compiled_vertex_array",
+                    "GL_EXT_draw_range_elements",
                     "GL_ARB_texture_env_add",
                     "GL_EXT_texture_env_add",
                     "GL_ARB_texture_env_combine",
@@ -436,10 +439,11 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             // We decompress on upload and store RGBA8, so the component sizes a caller
             // sees are the ones it will actually sample.
             case GL_TEXTURE_RED_SIZE: case GL_TEXTURE_GREEN_SIZE:
-            case GL_TEXTURE_BLUE_SIZE: case GL_TEXTURE_ALPHA_SIZE: return present ? 8 : 0;
+            case GL_TEXTURE_BLUE_SIZE: return present ? 8 : 0;
+            case GL_TEXTURE_ALPHA_SIZE: return present && baseInternalFormat(internalFormat) !== BaseFormat.RGB ? 8 : 0;
             case GL_TEXTURE_LUMINANCE_SIZE: case GL_TEXTURE_INTENSITY_SIZE: return 0;
             case GL_TEXTURE_COMPRESSED: return GL_FALSE;
-            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE: return width * height * 4;
+            case GL_TEXTURE_COMPRESSED_IMAGE_SIZE: ctx.error = GL_INVALID_OPERATION; return null;
             default: return null;
         }
     }

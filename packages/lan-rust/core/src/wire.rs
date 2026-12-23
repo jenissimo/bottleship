@@ -357,6 +357,7 @@ impl TcpHostRequest {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundEvent {
+    RoomComms(crate::server::RoomCommsRequest),
     Multicast4 {
         datagram: Multicast4Datagram,
         generation: Option<u32>,
@@ -401,6 +402,39 @@ pub enum InboundEvent {
         id: u32,
     },
 }
+/// Count all application messages before decoding, including unknown and malformed
+/// events. Streaming JSON measurement avoids allocating a second attacker-sized tree.
+pub fn message_size(name: &str, args: &[Arg]) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0=self.0.saturating_add(b.len());Ok(b.len())}
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let mut count=Count(name.len()+2);
+    for arg in args {
+        match arg {
+            Arg::Binary(b)=>count.0=count.0.saturating_add(b.len()),
+            Arg::Json(v)=>{let _=serde_json::to_writer(&mut count,v);}
+        }
+        count.0=count.0.saturating_add(1);
+    }
+    count.0
+}
+impl InboundEvent {
+    /// Direct core callers use the same admission point; frame envelopes are exact.
+    pub fn rate_size(&self)->usize {
+        match self {
+            Self::RoomComms(request) => request.rate_size(),
+            Self::Frame{datagram,..}=>12+datagram.payload.len(),
+            Self::Multicast4{datagram,..}=>MULTICAST4_DGRAM_HEADER+datagram.datagram.payload.len(),
+            Self::Resolve{request,..}=>64+request.host.len(),
+            Self::OpenTcpHost{request,..}=>128+request.listener_id.len(),
+            Self::OpenUdpHost{request,..}=>128+request.listener_id.len(),
+            Self::LeaseUdpPeer{..}=>128,
+            _=>32,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     Fatal(WireError),
@@ -419,6 +453,8 @@ pub fn decode_event(name: &str, args: &[Arg]) -> Result<InboundEvent, DecodeErro
     let j = |i| args.get(i).and_then(json_arg);
     let id = || j(0).and_then(|v| positive(v, u32::MAX));
     match name {
+        "roomComms" if args.len() == 1 => j(0).and_then(crate::server::RoomCommsRequest::decode)
+            .map(InboundEvent::RoomComms).ok_or(Ignore),
         "frame" => {
             if args.is_empty() || args.len() > 2 {
                 return Err(fail());

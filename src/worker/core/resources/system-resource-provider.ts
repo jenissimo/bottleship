@@ -1,11 +1,11 @@
 /**
- * System Resource Provider - унифицированная система управления ресурсами
+ * System Resource Provider - unified management of system resources
  *
- * Заменяет HandleTable, предоставляет:
- * - Типизированные таблицы ресурсов
- * - Generation counters для защиты от use-after-free
- * - Специализированное управление COM-объектами
- * - Единый AddRef/Release механизм
+ * It provides:
+ * - typed resource tables
+ * - generation counters against use-after-free
+ * - dedicated handling of COM objects
+ * - one AddRef/Release mechanism
  */
 
 import { ResourceTable } from '../resource-table';
@@ -29,6 +29,14 @@ export const HANDLE_FLAG_PROTECT_FROM_CLOSE = 2;
 export const IO_COMPLETION_ALL_ACCESS = 0x001f0003;
 export const IO_COMPLETION_MODIFY_STATE = 2;
 export interface HandleAttributes { readonly grantedAccess: number; readonly flags: number; }
+
+export interface DirectoryFileHandle {
+    readonly kind: "directory-file";
+    readonly path: string;
+    readonly access: number;
+    readonly overlapped: boolean;
+    ioSignaled: boolean;
+}
 export interface ExternalHandleProvider {
     get(handle: number): HandleAttributes | undefined;
     set(handle: number, attributes: HandleAttributes): boolean;
@@ -60,7 +68,7 @@ export interface ResourceHandle {
 }
 
 /**
- * System Resource Provider - центральный менеджер всех системных ресурсов
+ * System Resource Provider - the central manager of all system resources
  */
 export function describeComObject(obj: unknown): string {
     const o = obj as { iid?: unknown; vtableAddress?: unknown } | null;
@@ -69,10 +77,14 @@ export function describeComObject(obj: unknown): string {
     return vtable ? `[${comVtableLabel(vtable)} of ${comVtableOwner(vtable)}, iid ${iid}]` : `[iid ${iid}]`;
 }
 
+const KERNEL_HANDLE_BASE = 0x30000;
+const KERNEL_HANDLE_END = 0x40000;
+const KERNEL_HANDLE_SLOTS = (KERNEL_HANDLE_END - KERNEL_HANDLE_BASE) >> 2;
+
 export class SystemResourceProvider {
     private static instance: SystemResourceProvider;
 
-    // Типизированные таблицы ресурсов
+    // Typed resource tables
     private comObjects: ResourceTable<BaseComObject> = new ResourceTable();
     private gdiObjects: ResourceTable<any> = new ResourceTable();
     private kernelObjects: ResourceTable<any> = new ResourceTable();
@@ -381,12 +393,15 @@ export class SystemResourceProvider {
      * Register a kernel object (file handles, etc.)
      */
     registerKernelObject(obj: any, attributes?: HandleAttributes): number {
-        // Values a process inherited at creation are already taken in its table (see
-        // registerKernelObjectAt); a fresh object gets the next value nobody holds.
-        while (this.kernelObjects.getByHandle(this.nextKernelHandle) !== null) this.nextKernelHandle += 4;
-        const handle = this.nextKernelHandle;
-        if (handle >= 0x40000) {
-            Logger.error(LogCategory.RESOURCE, `Kernel handle range exhausted! handle=0x${handle.toString(16)}`);
+        // A fresh object gets the next value nobody holds (values a process inherited at
+        // creation are already taken, see registerKernelObjectAt). Values of closed handles
+        // come back round, as on NT: the range holds 16384 live handles, and a title that
+        // opens and closes one per frame or per file walks past its end in minutes. Past
+        // 0x3FFFF a value lands in the USER range and every later lookup of it fails.
+        const handle = this.nextFreeKernelHandle();
+        if (handle === 0) {
+            Logger.error(LogCategory.RESOURCE, `Kernel handle table full: ${KERNEL_HANDLE_SLOTS} handles open`);
+            return 0;
         }
         this.kernelObjects.create(handle, obj);
         this.handleAttributes.set(handle, attributes ?? {
@@ -395,10 +410,20 @@ export class SystemResourceProvider {
         if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
             this.kernelObjectReferences.set(obj, (this.kernelObjectReferences.get(obj) ?? 0) + 1);
         }
-        this.nextKernelHandle += 4;
+        this.nextKernelHandle = handle + 4;
 
         Logger.verbose(LogCategory.RESOURCE, `Registered kernel object handle=0x${handle.toString(16)}`);
         return handle;
+    }
+
+    /** The next unused kernel handle value at or after the cursor, wrapping once; 0 = all in use. */
+    private nextFreeKernelHandle(): number {
+        let h = this.nextKernelHandle >>> 0;
+        for (let n = 0; n < KERNEL_HANDLE_SLOTS; n++, h += 4) {
+            if (h < KERNEL_HANDLE_BASE || h >= KERNEL_HANDLE_END) h = KERNEL_HANDLE_BASE;
+            if (this.kernelObjects.getByHandle(h) === null) return h;
+        }
+        return 0;
     }
 
     /**
@@ -576,7 +601,13 @@ export class SystemResourceProvider {
      * Get a file handle object
      */
     getFileHandle(handle: number): any {
-        return this.fileHandles.getByHandle(handle);
+        const file = this.fileHandles.getByHandle(handle);
+        return file?.kind === "directory-file" ? null : file;
+    }
+
+    getDirectoryHandle(handle: number): DirectoryFileHandle | null {
+        const file = this.fileHandles.getByHandle(handle);
+        return file?.kind === "directory-file" ? file : null;
     }
 
     /**

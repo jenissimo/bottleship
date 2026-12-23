@@ -1,9 +1,14 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
 import { newCaptureRun } from "../../src/worker/savestate/session";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
 import { createInputExports, type User32InputState } from "../../src/worker/modules/user32/input";
+import { preserveSavestateParticipants } from "./helpers/scoped-process-state";
+
+preserveSavestateParticipants();
+afterAll(() => System.getInstance().inputManager.reset());
 
 const DNS_REGISTER = 0x0001;
 const APPCMD_CLIENTONLY = 0x10;
@@ -136,12 +141,12 @@ describe("user32 DDE in the user32-input participant", () => {
     test("every saved DDE field reaches the capture and survives a restore", () => {
         used();
         const base = structuredClone(capture());
-        const values: Omit<User32InputState, "windowProperties" | "heldKeys" | "heldButtons"> = {
+        const values: Omit<User32InputState, "windowProperties" | "heldKeys" | "heldButtons" | "cursor"> = {
             nextDdeInstance: 9, nextDdeStringHandle: 12, nextDdeConv: 5,
             ddeStrings: [[7, "Other"]], ddeServices: [["other", [4, 6]]], ddeLastError: [[4, DMLERR_DLL_USAGE]], ddeClientOnly: [6],
             ddeInstances: [4, 6], ddeConversations: [0xd0000003, 0xd0000004],
         };
-        expect(Object.keys({ ...values, windowProperties: [], heldKeys: [], heldButtons: 0 }).sort()).toEqual(Object.keys(base).sort());
+        expect(Object.keys({ ...values, windowProperties: [], heldKeys: [], heldButtons: 0, cursor: 0 }).sort()).toEqual(Object.keys(base).sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof User32InputState, unknown]>) {
             expect({ field, same: bytes(value) === bytes(base[field]) }).toEqual({ field, same: false });
             session();

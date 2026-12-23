@@ -25,6 +25,8 @@ import { GlideContext, GlideLfbSurfaceState } from "./context";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
 import { captureGlideFrame } from "./frame-capture";
+import type { GlideFrameInput } from "../../backends/webgpu/glide/glide-types";
+import { PresentPipeline } from "../../render/split/present-pipeline";
 
 /**
  * One LFB pixel as an RGBA8 little-endian word (r | g<<8 | b<<16 | a<<24) — the
@@ -263,6 +265,8 @@ export class GlidePresenter implements RenderActive {
 
     private prevPresentTime = 0;
 
+    private readonly pipeline = new PresentPipeline();
+
     constructor(private readonly context: GlideContext) {}
 
     getCounters(): Record<string, number> {
@@ -290,12 +294,66 @@ export class GlidePresenter implements RenderActive {
         return (await this.context.executor?.captureFrame()) ?? null;
     }
 
-    presentFrame(swapInterval: number): boolean {
+    private frameInput(lfbPixels?: Uint8Array): GlideFrameInput {
+        const ctx = this.context;
+        return {
+            stream: ctx.stream,
+            width: ctx.width,
+            height: ctx.height,
+            clearColor: ctx.pendingClearColor,
+            clearDepth: ctx.pendingClearDepth,
+            alphaRef: ctx.runtime.alphaReference,
+            constantColor: ctx.runtime.constantColorValue,
+            chromaKeyEnabled: ctx.runtime.chromaKeyMode !== 0,
+            chromaKey: ctx.runtime.chromaKeyValue,
+            fogTable: ctx.runtime.fogTable,
+            gammaCorrection: ctx.runtime.gammaValue,
+            lfbPixels,
+            lfbPitch: ctx.width * 4,
+            lfbVersion: ctx.lfbContentVersion,
+            // A write after the last draw post-processes the frame already rendered.
+            lfbAfterDraws: ctx.lfbReadThisFrame && ctx.lfbWriteMark >= 0 && ctx.lfbWriteMark >= ctx.stream.commandCount,
+        };
+    }
+
+    async readBackBuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        const ctx = this.context;
+        const executor = ctx.executor;
+        if (!ctx.winOpen || !executor) return null;
+        const lfb = surfaceToRgba(ctx);
+        const pixels = lfb?.surface.dirty ? lfb.pixels : undefined;
+        if (ctx.stream.commandCount || pixels) {
+            const submitted = executor.executeFrame(this.frameInput(pixels), false);
+            if (submitted === false) return null;
+            ctx.stream.reset();
+            ctx.lfbWriteMark = -1;
+            if (pixels && lfb) lfb.surface.dirty = false;
+            const read = executor.readBackFramebuffer();
+            if (!(submitted instanceof Promise)) return read;
+            const [ok, resultPixels] = await Promise.all([submitted, read]);
+            return ok ? resultPixels : null;
+        }
+        return executor.readBackFramebuffer();
+    }
+
+    presentFrame(swapInterval: number): boolean | Promise<boolean> {
+        const previous = this.pipeline.previous();
+        return previous ? previous.then(() => this.presentFrameNow(swapInterval)) : this.presentFrameNow(swapInterval);
+    }
+
+    /** Resolves once every submitted frame reached the screen (or failed). */
+    presentsSettled(): Promise<void> {
+        return this.pipeline.previous() ?? Promise.resolve();
+    }
+
+    private presentFrameNow(swapInterval: number): boolean {
         if (!this.context.winOpen || !this.context.executor) {
             return false;
         }
 
-        const lfb = surfaceToRgba(this.context);
+        const candidate = surfaceToRgba(this.context);
+        const pending = this.context.executor.hasPendingPresentation();
+        const lfb = pending && !candidate?.surface.dirty ? null : candidate;
         const lfbPixels = lfb?.pixels;
         const vertexCount = this.context.stream.getVertexCount();
         const commandCount = this.context.stream.commandCount;
@@ -311,7 +369,7 @@ export class GlidePresenter implements RenderActive {
 
         // Do not overwrite the current output with an empty/black frame when Glide has no actual content.
         // This commonly happens during cutscenes where video is presented by another pipeline.
-        if (!lfb && vertexCount === 0 && (commandCount === 0 || hasOnlyClearCommands)) {
+        if (!pending && !lfb && vertexCount === 0 && (commandCount === 0 || hasOnlyClearCommands)) {
             if (this.context.frameSnapshot.frameId < 240 || ((this.context.frameSnapshot.frameId & 63) === 0)) {
                 Logger.log(
                     LogCategory.SYSTEM,
@@ -359,44 +417,26 @@ export class GlidePresenter implements RenderActive {
         }
 
         const frameInput = {
-            stream: this.context.stream,
-            width: this.context.width,
-            height: this.context.height,
-            clearColor: this.context.pendingClearColor,
-            clearDepth: this.context.pendingClearDepth,
-            alphaRef: this.context.runtime.alphaReference,
-            constantColor: this.context.runtime.constantColorValue,
-            chromaKeyEnabled: this.context.runtime.chromaKeyMode !== 0,
-            chromaKey: this.context.runtime.chromaKeyValue,
-            fogTable: this.context.runtime.fogTable,
-            gammaCorrection: this.context.runtime.gammaValue,
-            lfbPixels,
-            lfbPitch: this.context.width * 4,
-            lfbVersion: this.context.lfbContentVersion,
-            // A write that landed after the last draw is a post-process over the finished
-            // frame, not the background it started from.
-            lfbAfterDraws:
-                this.context.lfbReadThisFrame &&
-                this.context.lfbWriteMark >= 0 &&
-                this.context.lfbWriteMark >= this.context.stream.commandCount,
+            ...this.frameInput(lfbPixels),
             videoOverlayCanvas,
             gdiOverlayCanvas,
             gdiOverlayRects,
         };
         captureGlideFrame(this.context.frameSnapshot.frameId, frameInput);
-        this.context.executor.executeFrame(frameInput);
-
-        if (videoOverlayCanvas) {
-            notifyVideoPlaneComposited(videoPlan);
+        const executor = this.context.executor;
+        const submitted = executor.executeFrame(frameInput);
+        const presented = () => {
+            if (videoOverlayCanvas) notifyVideoPlaneComposited(videoPlan);
+            if (system.gdiContext.isOverlayDirty()) system.gdiContext.clearOverlayDirty();
+            const pipelineStats = executor.getPipelineCacheStats();
+            this.context.frameSnapshot.frameCounters.cacheHits = pipelineStats.hits;
+            this.context.frameSnapshot.frameCounters.cacheMisses = pipelineStats.misses;
+        };
+        if (submitted instanceof Promise) system.services.render.notifyGuestPresent();
+        else {
+            presented();
+            system.services.render.notifyPresent("glide");
         }
-        if (system.gdiContext.isOverlayDirty()) {
-            system.gdiContext.clearOverlayDirty();
-        }
-        system.services.render.notifyPresent("glide");
-
-        const pipelineStats = this.context.executor.getPipelineCacheStats();
-        this.context.frameSnapshot.frameCounters.cacheHits = pipelineStats.hits;
-        this.context.frameSnapshot.frameCounters.cacheMisses = pipelineStats.misses;
 
         this.context.stream.reset();
         this.context.lfbWriteMark = -1;
@@ -417,6 +457,13 @@ export class GlidePresenter implements RenderActive {
         this.counters.draws = this.context.frameSnapshot.drawCalls;
         this.markFrameMetrics();
         this.dumpDiagnosticsIfDue();
+        if (submitted instanceof Promise) this.pipeline.track(submitted.then(ok => {
+            if (!ok || this.context.executor !== executor) return;
+            presented();
+            system.services.render.notifyCanvasPresent("glide");
+        }, error => {
+            Logger.error(LogCategory.SYSTEM, `Glide remote present: ${String(error)}`);
+        }));
         return true;
     }
 

@@ -2,3 +2,6 @@
 	path = vendor/v86
 	url = https://github.com/jenissimo/v86.git
 	branch = bottleship
+[submodule "webwindows"]
+	path = vendor/webwindows
+	url = https://github.com/jenissimo/WebWindows.git

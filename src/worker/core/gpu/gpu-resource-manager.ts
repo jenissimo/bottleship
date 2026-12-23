@@ -1,5 +1,6 @@
 import { Logger, LogCategory } from "../logger";
 import { returnGPUTextureToPool, clearGPUTexturePool } from "../../modules/ddraw/gpu-texture-utils";
+import { retireDDrawBacking } from "../../modules/ddraw/packet-observer";
 import { registerGpuDeviceObserver } from "./gpu-device-lifecycle";
 
 /**
@@ -28,6 +29,7 @@ export class GpuResourceManager {
      * The texture will be recycled/destroyed at the end of the next frame presentation.
      */
     enqueueForDestruction(texture: GPUTexture): void {
+        retireDDrawBacking(texture);
         this.pendingDestruction.push(texture);
     }
 

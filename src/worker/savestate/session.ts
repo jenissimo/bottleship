@@ -1,12 +1,12 @@
 import { savestateParticipants, uncoveredModules, type CaptureContext, type CpuOverride, type ParticipantRegistry } from './participant';
-import { restoreRam, snapshotRam, validateRamManifest, type RamCaptureStats, type RamManifest, type RamPatch } from './ram';
+import { copyRam, hashRamCopy, restoreRam, validateRamManifest, type RamCaptureStats, type RamManifest, type RamPatch } from './ram';
 import type { ChunkStore } from './chunk-store';
 import {
-    decodeSavestate, encodeSavestate, incompatibilities, type CompatibilityKey, type Savestate,
+    decodeSavestate, encodeSavestateSections, incompatibilities, type CompatibilityKey, type Savestate,
 } from './container';
-import { encodeValue, type SaveValue } from './value-codec';
+import { encodeValue, type EncodedValue, type SaveValue } from './value-codec';
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from './object-codecs';
-import { BLOBS, loadBlobs, missingBlobs, savedBlobs, type BlobList } from './blobs';
+import { BLOBS, BLOB_HASH_LANES, PendingBlobs, loadBlobs, missingBlobs, savedBlobs, type BlobList } from './blobs';
 
 const OBJECTS = '$objects';
 
@@ -24,8 +24,12 @@ export interface CaptureRun extends CaptureContext {
     readonly ramPatches: readonly RamPatch[];
 }
 
-export function newCaptureRun(): CaptureRun {
-    const graph = newObjectGraph();
+/**
+ * With `pending`, an array that was never hashed gets a stand-in name and is hashed later (see
+ * PendingBlobs); without it every blob is named on the spot.
+ */
+export function newCaptureRun(pending?: PendingBlobs): CaptureRun {
+    const graph = newObjectGraph(pending);
     const ramPatches: RamPatch[] = [];
     let cpu: CpuOverride | null = null;
     return {
@@ -51,7 +55,10 @@ export interface CaptureResult {
     ram: RamCaptureStats;
     sections: Record<string, number>;
     captureMs: Record<string, number>;
+    ramCopyMs: number;
     ramHashMs: number;
+    blobHashMs: number;
+    prepareMs: number;
 }
 
 export function coverageRefusal(target: Pick<SavestateTarget, 'touchedModules'>, participants: ParticipantRegistry = savestateParticipants): string | null {
@@ -62,46 +69,59 @@ export function coverageRefusal(target: Pick<SavestateTarget, 'touchedModules'>,
 export async function captureSession(
     target: SavestateTarget, known: ReadonlySet<string>, stillReady: () => void = () => undefined,
     participants: ParticipantRegistry = savestateParticipants,
+    captured: () => void = () => undefined,
 ): Promise<CaptureResult> {
     const refusal = coverageRefusal(target, participants);
     if (refusal) throw new CaptureRefusal(refusal);
+    const p0 = performance.now();
     for (const p of participants.all()) await p.prepare?.();
+    const prepareMs = performance.now() - p0;
     stillReady();
-    const sections = new Map<string, SaveValue>();
+    const sections = new Map<string, EncodedValue>();
     const sizes: Record<string, number> = {};
     const captureMs: Record<string, number> = {};
-    const run = newCaptureRun();
+    const later = new PendingBlobs();
+    const run = newCaptureRun(later);
     for (const p of participants.all()) {
         const started = performance.now();
         const value = p.capture(run);
         captureMs[p.id] = Math.round((performance.now() - started) * 10) / 10;
-        sections.set(p.id, value);
         const enc = encodeValue(value);
+        sections.set(p.id, enc);
         sizes[p.id] = enc.json.length + enc.blobs.reduce((n, b) => n + b.length, 0);
     }
-    sections.set(OBJECTS, run.objects as unknown as SaveValue);
-    const blobs: BlobList = [...run.blobs].map(([hash, bytes]) => [hash, bytes.byteLength] as [string, number]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
-    if (blobs.length > 0) sections.set(BLOBS, blobs);
+    sections.set(OBJECTS, encodeValue(run.objects as unknown as SaveValue));
     const t0 = performance.now();
-    const snap = snapshotRam(target.guestMemory(), known, run.ramPatches);
-    const ramHashMs = performance.now() - t0;
-    for (const [hash, bytes] of run.blobs) if (!known.has(hash)) snap.pending.set(hash, bytes);
+    const copy = copyRam(target.guestMemory(), known, run.ramPatches);
+    const t1 = performance.now();
     stillReady();
-    const state: Savestate = {
-        header: {
-            key: target.compatibilityKey(), overlay: target.overlayState(),
-            createdAt: Date.now(), gameId: target.gameId(), ram: snap.manifest,
-        },
-        sections,
-    };
-    return { bytes: encodeSavestate(state), manifest: snap.manifest, pending: snap.pending, blobs, ram: snap.stats, sections: sizes, captureMs, ramHashMs };
+    const header = { key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId() };
+    captured();
+    const snap = await hashRamCopy(copy, known);
+    const ramHashMs = performance.now() - t1;
+    const t2 = performance.now();
+    const held = new Map(run.blobs);
+    if (later.size > 0) {
+        for (const [hash, bytes] of await later.hash(BLOB_HASH_LANES)) if (!held.has(hash)) held.set(hash, bytes);
+        for (const [name, enc] of sections) {
+            enc.json = later.resolve(enc.json, name);
+            if (name in sizes) sizes[name] = enc.json.length + enc.blobs.reduce((n, b) => n + b.length, 0);
+        }
+    }
+    const blobHashMs = performance.now() - t2;
+    const blobs: BlobList = [...held].map(([hash, bytes]) => [hash, bytes.byteLength] as [string, number]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    if (blobs.length > 0) sections.set(BLOBS, encodeValue(blobs));
+    for (const [hash, bytes] of held) if (!known.has(hash)) snap.pending.set(hash, bytes);
+    return { bytes: encodeSavestateSections({ ...header, ram: snap.manifest }, sections), manifest: snap.manifest, pending: snap.pending, blobs, ram: snap.stats, sections: sizes, captureMs, ramCopyMs: t1 - t0, ramHashMs, blobHashMs, prepareMs };
 }
 
 export interface LoadCheck { ok: boolean; reasons: string[]; overlayChanged: boolean; state: Savestate }
 
-export function checkSavestate(target: SavestateTarget, bytes: Uint8Array): LoadCheck {
+export function checkSavestate(
+    target: SavestateTarget, bytes: Uint8Array, participants: ParticipantRegistry = savestateParticipants,
+): LoadCheck {
     const state = decodeSavestate(bytes);
-    const reasons = incompatibilities(state.header.key, target.compatibilityKey());
+    const reasons = incompatibilities(state.header.key, target.compatibilityKey(), (id, schema) => !!participants.migrationFor(id, schema));
     if (state.header.gameId !== target.gameId()) reasons.unshift(`snapshot is for ${state.header.gameId}`);
     return { ok: reasons.length === 0, reasons, overlayChanged: state.header.overlay !== target.overlayState(), state };
 }
@@ -133,12 +153,18 @@ export async function restoreSession(
     if (missingBlob.length > 0) throw new Error(`savestate: ${missingBlob.length} blob(s) are missing, e.g. ${missingBlob[0]}`);
     const blobs = await loadBlobs(list, store);
     const blob = restoreObjectGraph([], blobs).blob;
+    const sections = new Map(state.sections);
     for (const p of participants.all()) {
-        const value = state.sections.get(p.id);
-        if (value !== undefined) await p.verify?.(value, blob);
+        const value = sections.get(p.id);
+        if (value === undefined) continue;
+        const saved = state.header.key.participants[p.id];
+        const migration = saved && participants.migrationFor(p.id, saved);
+        const migrated = migration ? migration.migrate(value) : value;
+        sections.set(p.id, migrated);
+        await p.verify?.(migrated, blob);
     }
     try {
-        await restoreWritten(target, state, store, participants, blobs);
+        await restoreWritten(target, { ...state, sections }, store, participants, blobs);
     } catch (e) {
         throw new RestoreFailed(e instanceof Error ? e.message : String(e));
     }

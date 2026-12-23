@@ -12,7 +12,8 @@ import { Logger, LogCategory } from '../../core/logger';
 import { clearResourceRegistry } from './resource-registry';
 import { publishTexture9Vtable } from './guest-addref-stub';
 import { publishTexture9ReleaseVtable } from './guest-release-stub';
-import { clearVolumeResources } from './volume-resources';
+import { publishSurface9Vtable } from './guest-surface-ref-stubs';
+import { clearVolumeResources, dropVolumeResourcesForRestore } from './volume-resources';
 import { resetResourceContract } from './resource-contract';
 import type { D3D9StateBlockData } from '../../backends/webgpu/d3d9/d3d9-state-block';
 import { clearD3D9ComObjectRegistries } from '../../backends/webgpu/d3d9/d3d9-com-objects';
@@ -21,7 +22,8 @@ import { resetQueryState } from './query';
 import { resetD3D9Perf, getD3D9PerfSnapshot, type D3D9PerfSnapshot } from './d3d9-perf';
 import { d3d9WasmArena } from '../../backends/webgpu/d3d9/d3d9-wasm-arena';
 import { allocateComObject, freeComObject } from '../../core/com/com-memory';
-import { drainComFinalizers, trackComObject } from './com-refs';
+import { drainComFinalizers, dropComRefsForRestore, trackComObject } from './com-refs';
+import { claimRestoredComBlock, registerComVtableOwner } from '../../core/com/com-memory';
 
 export {
     addComRef,
@@ -33,6 +35,7 @@ export {
 } from './com-refs';
 
 // Shared vtables - created once and reused
+// @participant(d3d9)
 let vtables: Record<string, VTableInfo> | null = null;
 
 /**
@@ -83,6 +86,7 @@ class DeviceRegistry extends Map<number, D3D9Device> {
     }
 }
 
+// @participant(d3d9)
 export const devices = new DeviceRegistry();
 
 /**
@@ -94,22 +98,42 @@ export const devices = new DeviceRegistry();
 export const D3D9EX_SHADOWED_SETTERS: Readonly<Record<string, string>> = Object.freeze({
     IDirect3DDevice9_SetRenderState: 'IDirect3DDevice9Ex_SetRenderState',
     IDirect3DDevice9_SetSamplerState: 'IDirect3DDevice9Ex_SetSamplerState',
+    IDirect3DDevice9_SetTextureStageState: 'IDirect3DDevice9Ex_SetTextureStageState',
+    IDirect3DDevice9_SetVertexShaderConstantF: 'IDirect3DDevice9Ex_SetVertexShaderConstantF',
+    IDirect3DDevice9_SetPixelShaderConstantF: 'IDirect3DDevice9Ex_SetPixelShaderConstantF',
     IDirect3DDevice9_SetTexture: 'IDirect3DDevice9Ex_SetTexture',
     IDirect3DDevice9_SetVertexShader: 'IDirect3DDevice9Ex_SetVertexShader',
     IDirect3DDevice9_SetPixelShader: 'IDirect3DDevice9Ex_SetPixelShader',
 });
+
+/** Float registers of the shader-constant shadows: the whole hardware banks. */
+export const D3D9_VS_SHADOW_REGISTERS = 256;
+export const D3D9_PS_SHADOW_REGISTERS = 224;
+
+/** SetTextureStageState's shadow slot is (Stage << 6) | Type: eight fixed-function stages, and
+ *  types up to D3DTSS_CONSTANT (32). The trampoline's key parts spell the same fold. */
+export const D3D9_TSS_SHADOW_STAGES = 8;
+export const D3D9_TSS_SHADOW_TYPES = 33;
+export const D3D9_TSS_SHADOW_SLOTS = D3D9_TSS_SHADOW_STAGES << 6;
+/** -1 = outside the shadowed range. */
+export function textureStageShadowSlot(stage: number, type: number): number {
+    return stage >= 0 && stage < D3D9_TSS_SHADOW_STAGES && type >= 0 && type < D3D9_TSS_SHADOW_TYPES
+        ? (stage << 6) | type : -1;
+}
 
 /**
  * Split D3D9 (modules/d3d9/split.ts): while the render twin replays the call stream, the
  * registries the ring handlers read answer with the twin's objects — the same handler code
  * then drives the twin. Outside a replay they are the front's, as always.
  */
+// @transient(nonzero only while a split twin replays; capture refuses a split device)
 let splitReplayDepth = 0;
 export function beginD3D9SplitReplay(): void { splitReplayDepth++; }
 export function endD3D9SplitReplay(): void { splitReplayDepth--; }
 export function isD3D9SplitReplay(): boolean { return splitReplayDepth !== 0; }
 
 /** The render twin's state blocks, by COM pointer (registered through the call stream). */
+// @transient(filled only by a split twin; capture refuses a split device)
 export const twinStateBlocks: Map<number, D3D9StateBlockData> = new Map();
 
 class StateBlockRegistry extends Map<number, D3D9StateBlockData> {
@@ -119,6 +143,7 @@ class StateBlockRegistry extends Map<number, D3D9StateBlockData> {
 }
 
 // Parent relationship for IDirect3DDevice9::GetDirect3D
+// @participant(d3d9)
 export const deviceToD3D9: Map<number, number> = new Map();
 
 /**
@@ -154,9 +179,11 @@ export const deviceBackBufferInfo: Map<number, {
 }> = new Map();
 
 // Shared resource registry - maps COM object pointer to its parent D3D9Device
+// @participant(d3d9)
 export const resourceToDevice: Map<number, D3D9Device> = new Map();
 
 // State block COM objects → captured/replayed state data
+// @participant(d3d9)
 export const stateBlocks: Map<number, D3D9StateBlockData> = new StateBlockRegistry();
 
 /**
@@ -166,6 +193,7 @@ export const stateBlocks: Map<number, D3D9StateBlockData> = new StateBlockRegist
  * Clip status is pure app-visible bookkeeping in D3D9 (it only ever reports what
  * ProcessVertices found), so store-and-return IS the faithful implementation.
  */
+// @participant(d3d9)
 export const deviceClipStatus: Map<number, { clipUnion: number; clipIntersection: number }> = new Map();
 
 /**
@@ -186,6 +214,64 @@ export function createComObject(vtableAddress: number): number {
     return objPtr;
 }
 
+export function adoptComObject(objPtr: number): void {
+    const process = System.getInstance().process;
+    if (!process) throw new Error('Process not initialized');
+    claimRestoredComBlock(objPtr);
+    trackComObject(objPtr, () => freeComObject(process.memory, objPtr));
+}
+
+/**
+ * Tell the guest AddRef/Release stubs which vtables are live. They only trust a `this` whose vptr
+ * is exactly that vtable, so this is what turns them on, and what turns them off once `vtables`
+ * is gone: a stub with no published vtable traps.
+ */
+function publishGuestRefStubVtables(): void {
+    const texture = vtables?.['IDirect3DTexture9']?.address ?? 0;
+    publishTexture9Vtable(texture);
+    publishTexture9ReleaseVtable(texture);
+    publishSurface9Vtable(vtables?.['IDirect3DSurface9']?.address ?? 0);
+}
+
+export function captureVTables(): Array<[string, number, number]> | null {
+    return vtables ? Object.entries(vtables).map(([name, v]) => [name, v.address, v.size] as [string, number, number]) : null;
+}
+
+export function restoreVTables(list: Array<[string, number, number]> | null): void {
+    if (!list) {
+        vtables = null;
+        publishGuestRefStubVtables();
+        return;
+    }
+    vtables = {};
+    for (const [name, address, size] of list) {
+        vtables[name] = { address, size };
+        registerComVtableOwner(address, d3d9Module.name, name);
+    }
+    publishGuestRefStubVtables();
+}
+
+export function dropD3D9RegistriesForRestore(): D3D9Device[] {
+    const old = new Set<D3D9Device>(devices.values());
+    for (const device of resourceToDevice.values()) old.add(device);
+    dropComRefsForRestore();
+    devices.clear();
+    deviceToD3D9.clear();
+    deviceCreationParams.clear();
+    deviceBackBufferInfo.clear();
+    resourceToDevice.clear();
+    stateBlocks.clear();
+    twinStateBlocks.clear();
+    deviceClipStatus.clear();
+    d3d9WasmArena.resetBlockSlots();
+    clearD3D9ComObjectRegistries();
+    clearResourceRegistry();
+    dropVolumeResourcesForRestore();
+    resetShaderValidators();
+    resetQueryState();
+    return [...old];
+}
+
 /**
  * Get or create D3D9 vtables (singleton)
  */
@@ -197,11 +283,7 @@ export function getVTables(): Record<string, VTableInfo> {
             throw new Error('Process not initialized');
         }
         vtables = createVTablesFromDescriptor(process, d3d9Module);
-        // The guest-side AddRef/Release stubs only trust a `this` whose vptr is this exact vtable;
-        // publishing it here is what turns the stub on, and clearing it (below, on reset) is
-        // what turns it off — a stub with no published vtable simply traps as it always did.
-        publishTexture9Vtable(vtables['IDirect3DTexture9']?.address ?? 0);
-        publishTexture9ReleaseVtable(vtables['IDirect3DTexture9']?.address ?? 0);
+        publishGuestRefStubVtables();
         Logger.verbose(LogCategory.D3D9, 'Created D3D9 vtables (shared)');
     }
     return vtables;
@@ -223,8 +305,7 @@ export function resetD3D9SharedState(): void {
     drainComFinalizers();
     resetD3D9Perf();
     vtables = null;
-    publishTexture9Vtable(0);
-    publishTexture9ReleaseVtable(0);
+    publishGuestRefStubVtables();
     devices.clear();
     deviceToD3D9.clear();
     deviceCreationParams.clear();
@@ -261,6 +342,7 @@ export function resetD3D9SharedState(): void {
  * the two never coincide — but the upload itself is observable, and needs to know nothing
  * about the game.
  */
+// @transient(monotonic upload count that a video sink compares between its own reads)
 let d3d9TextureUploads = 0;
 
 export function noteD3D9TextureUpload(): void {

@@ -27,8 +27,11 @@ const TRACKED = new Set([WM_DESTROY, WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_
 
 const SW_HIDE = 0;
 const SW_SHOWNORMAL = 1;
+const SW_SHOWNA = 8;
 const WS_OVERLAPPEDWINDOW = 0x00CF0000;
 const WS_VISIBLE = 0x10000000;
+const WS_CHILD = 0x40000000;
+const WS_POPUP = 0x80000000;
 
 const WNDPROC = 0x00401000;
 const WNDCLASS = 0x11000;
@@ -117,9 +120,9 @@ function drain(): void {
     for (let guard = 0; pending.length && guard < 256; guard++) pending.shift()!();
 }
 
-function create(style: number): number {
+function create(style: number, parent = 0): number {
     const r = createWindowExports()['CreateWindowExA']!({ esp: ESP } as never, mem,
-        [0, CLASS_NAME, 0, style >>> 0, 10, 20, 400, 300, 0, 0, 0x400000, 0] as never) as { value: number } | number;
+        [0, CLASS_NAME, 0, style >>> 0, 10, 20, 400, 300, parent, 0, 0x400000, 0] as never) as { value: number } | number;
     const hwnd = typeof r === 'number' ? r : r.value;
     created.push(hwnd);
     drain();
@@ -176,10 +179,10 @@ test('a window rebuilt after destroying the active one: one FALSE then one TRUE 
     // The rebuilt window is announced as a real application activation, then activated.
     const last = trace(mark).filter(([, hwnd]) => hwnd === win);
     expect(last).toEqual([
-        ['posted', win, WM_ACTIVATEAPP, 1, 0],
-        ['posted', win, WM_NCACTIVATE, 1, 0],
-        ['posted', win, WM_ACTIVATE, 1, 0],
-        ['posted', win, WM_SETFOCUS, 0, 0],
+        ['sent', win, WM_ACTIVATEAPP, 1, 0],
+        ['sent', win, WM_NCACTIVATE, 1, 0],
+        ['sent', win, WM_ACTIVATE, 1, 0],
+        ['sent', win, WM_SETFOCUS, 0, 0],
     ]);
 });
 
@@ -199,10 +202,10 @@ test('splash destroyed, then the main window of the same thread is shown: main i
     show(main, SW_SHOWNORMAL);
     expect(wm.getActiveHwnd()).toBe(main);
     expect(trace(shown)).toEqual([
-        ['posted', main, WM_ACTIVATEAPP, 1, 0],
-        ['posted', main, WM_NCACTIVATE, 1, 0],
-        ['posted', main, WM_ACTIVATE, 1, 0],
-        ['posted', main, WM_SETFOCUS, 0, 0],
+        ['sent', main, WM_ACTIVATEAPP, 1, 0],
+        ['sent', main, WM_NCACTIVATE, 1, 0],
+        ['sent', main, WM_ACTIVATE, 1, 0],
+        ['sent', main, WM_SETFOCUS, 0, 0],
     ]);
 });
 
@@ -216,6 +219,73 @@ test('a visible window that takes over the activation keeps it inside the app: n
     expect(appActivations(mark)).toEqual([]);
 });
 
+test('showing an owned popup reactivates all top-level windows of its thread, including its hidden owner', () => {
+    const wm = System.getInstance().windowManager;
+    const owner = create(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    const popup = create(WS_POPUP, owner);
+    const child = create(WS_CHILD, owner);
+    const other = create(WS_OVERLAPPEDWINDOW);
+    wm.getWindow(other)!.creatorThreadId = wm.getWindowOwnerThread(owner) + 1;
+    expect(wm.getWindow(child)!.parent).toBe(owner);
+    expect(wm.getWindow(popup)!.parent).toBe(owner);
+    const hideMark = log.length;
+    show(owner, SW_HIDE);
+    expect(wm.getActiveHwnd()).toBe(0);
+    expect(trace(hideMark).filter(([, , msg]) => msg === WM_ACTIVATEAPP)).toEqual([
+        ['sent', popup, WM_ACTIVATEAPP, 0, 0],
+        ['sent', owner, WM_ACTIVATEAPP, 0, 0],
+    ]);
+    const showMark = log.length;
+    show(popup, SW_SHOWNORMAL);
+    expect(wm.getActiveHwnd()).toBe(popup);
+    expect(trace(showMark)).toEqual([
+        ['sent', popup, WM_ACTIVATEAPP, 1, 0],
+        ['sent', owner, WM_ACTIVATEAPP, 1, 0],
+        ['sent', popup, WM_NCACTIVATE, 1, 0],
+        ['sent', popup, WM_ACTIVATE, 1, 0],
+        ['sent', popup, WM_SETFOCUS, 0, 0],
+    ]);
+});
+
+test('creating the first visible top-level window activates existing hidden windows on the same thread', () => {
+    const hidden = create(WS_OVERLAPPEDWINDOW);
+    const mark = log.length;
+    const main = create(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    expect(trace(mark).filter(([, , msg]) => msg === WM_ACTIVATEAPP)).toEqual([
+        ['sent', main, WM_ACTIVATEAPP, 1, 0],
+        ['sent', hidden, WM_ACTIVATEAPP, 1, 0],
+    ]);
+});
+
+test('the queued activation path also notifies hidden windows exactly once', () => {
+    const hidden = create(WS_OVERLAPPEDWINDOW);
+    const main = create(WS_OVERLAPPEDWINDOW);
+    show(main, SW_SHOWNA);
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
+    const mark = log.length;
+    const api = createWindowExports();
+    api.SetActiveWindow!({ esp: ESP } as never, mem, [main]);
+    api.SetActiveWindow!({ esp: ESP } as never, mem, [main]);
+    expect(trace(mark)).toEqual([
+        ['posted', main, WM_ACTIVATEAPP, 1, 0],
+        ['posted', hidden, WM_ACTIVATEAPP, 1, 0],
+        ['posted', main, WM_NCACTIVATE, 1, 0],
+        ['posted', main, WM_ACTIVATE, 1, 0],
+        ['posted', main, WM_SETFOCUS, 0, 0],
+    ]);
+});
+
+test('showing a second window on the active thread does not broadcast WM_ACTIVATEAPP', () => {
+    const wm = System.getInstance().windowManager;
+    const first = create(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    const second = create(WS_OVERLAPPEDWINDOW);
+    expect(wm.getActiveHwnd()).toBe(first);
+    const mark = log.length;
+    show(second, SW_SHOWNORMAL);
+    expect(wm.getActiveHwnd()).toBe(second);
+    expect(appActivations(mark)).toEqual([]);
+});
+
 test('hiding the only active window deactivates the app; showing it again reactivates it once', () => {
     const wm = System.getInstance().windowManager;
     const main = create(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
@@ -223,10 +293,10 @@ test('hiding the only active window deactivates the app; showing it again reacti
     show(main, SW_HIDE);
     expect(wm.getActiveHwnd()).toBe(0);
     expect(trace(mark)).toEqual([
-        ['posted', main, WM_NCACTIVATE, 0, 0],
-        ['posted', main, WM_ACTIVATE, 0, 0],
-        ['posted', main, WM_ACTIVATEAPP, 0, 0],
-        ['posted', main, WM_KILLFOCUS, 0, 0],
+        ['sent', main, WM_NCACTIVATE, 0, 0],
+        ['sent', main, WM_ACTIVATE, 0, 0],
+        ['sent', main, WM_ACTIVATEAPP, 0, 0],
+        ['sent', main, WM_KILLFOCUS, 0, 0],
     ]);
     show(main, SW_SHOWNORMAL);
     expect(wm.getActiveHwnd()).toBe(main);

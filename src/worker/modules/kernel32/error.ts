@@ -11,6 +11,7 @@ import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { encodeAnsi } from '../codepage-utils';
 import { expandMessage, FORMAT_MESSAGE_MAX_WIDTH_MASK } from './format-message';
+import { debugOutputRing } from '../../core/diagnostics/debug-output-ring';
 
 export const exports: Record<string, ThunkImplementation> = (() => {
     const exports: Record<string, ThunkImplementation> = {};
@@ -166,6 +167,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             ? view.getUint32(ctx.esp, true) >>> 0
             : 0;
         Logger.warn(LogCategory.KERNEL32, `OutputDebugStringA(ret=0x${callerRet.toString(16)}): "${text}"`);
+        debugOutputRing.push(text);
         return 0;
     };
 
@@ -173,6 +175,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         const lpOutputString = args[0] >>> 0;
         const text = lpOutputString ? Marshaler.readStringW(mem, lpOutputString) : '';
         Logger.warn(LogCategory.KERNEL32, `OutputDebugStringW: "${text}"`);
+        debugOutputRing.push(text);
         return 0;
     };
 

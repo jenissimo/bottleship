@@ -1,16 +1,9 @@
 import { WgbCache } from "../../runtime/filesystem/wgb-cache";
 /**
- * ioReport — the streamed-bundle I/O instruments (plan/streamed-io-architecture.md,
- * stage 0).
+ * ioReport — the streamed-bundle I/O instruments.
  *
- * The numbers this replaces were not wrong by a little: `waits` counted "entered the
- * wait loop" (a value that can never fall below `requests`) under a name that reads
- * as "blocked", and the I/O worker's `cacheServes` counted "every covering chunk had
- * fully landed" under a label saying "answered with zero cold fetch" — so a request
- * riding on a prefetch that was still in flight, the common case, scored as a miss.
- * Stages 1-3 are steered by these, so each one here is named for what it counts and
- * carries enough neighbours to be cross-checked (the chunk outcomes must sum to
- * chunksNeeded; waitMs must sit just below a profiler's self-time in `request`).
+ * Each counter is named for what it counts and carries enough neighbours to be
+ * cross-checked (the chunk outcomes must sum to chunksNeeded; waitMs must sit just below a profiler's self-time in `request`).
  *
  * `armed` is load-bearing: a bundle loaded from OPFS or a blob never creates a
  * SabIoSource, so a zero row means "nothing was counting", not "no I/O happened".

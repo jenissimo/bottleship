@@ -34,5 +34,7 @@ export const versionModule: ModuleDescriptor = {
         makeFunc("GetFileVersionInfoSizeW", 2),
         makeFunc("GetFileVersionInfoSizeExA", 3),
         makeFunc("GetFileVersionInfoSizeExW", 3),
+        makeFunc("VerInstallFileA", 8),
+        makeFunc("VerInstallFileW", 8),
     ],
 };

@@ -1,4 +1,4 @@
-import { decodeValue, encodeValue, type SaveValue } from './value-codec';
+import { decodeValue, encodeValue, type EncodedValue, type SaveValue } from './value-codec';
 import { validateRamManifest, type RamManifest } from './ram';
 
 export const CONTAINER_MAGIC = 0x56535342;
@@ -68,8 +68,7 @@ class Reader {
     get done(): boolean { return this.off === this.buf.byteLength; }
 }
 
-function writeValue(w: Writer, value: SaveValue): void {
-    const { json, blobs } = encodeValue(value);
+function writeEncoded(w: Writer, { json, blobs }: EncodedValue): void {
     w.text(json);
     w.u32(blobs.length);
     for (const b of blobs) w.blob(b);
@@ -84,14 +83,25 @@ function readValue(r: Reader): SaveValue {
 }
 
 export function encodeSavestate(state: Savestate): Uint8Array {
+    const sections = new Map<string, EncodedValue>();
+    for (const [name, value] of state.sections) sections.set(name, encodeValue(value));
+    return encodeSavestateSections(state.header, sections);
+}
+
+/**
+ * Writes a container from sections that are already encoded. A capture encodes each section
+ * while the guest is halted, because a section value may still share arrays and records with
+ * the running state; the container itself is put together after the guest has resumed.
+ */
+export function encodeSavestateSections(header: SavestateHeader, sections: ReadonlyMap<string, EncodedValue>): Uint8Array {
     const w = new Writer();
     w.u32(CONTAINER_MAGIC);
     w.u32(CONTAINER_VERSION);
-    writeValue(w, state.header as unknown as SaveValue);
-    w.u32(state.sections.size);
-    for (const [name, value] of state.sections) {
+    writeEncoded(w, encodeValue(header as unknown as SaveValue));
+    w.u32(sections.size);
+    for (const [name, value] of sections) {
         w.text(name);
-        writeValue(w, value);
+        writeEncoded(w, value);
     }
     return w.finish();
 }
@@ -143,7 +153,10 @@ export function decodeSavestate(bytes: Uint8Array): Savestate {
     }
 }
 
-export function incompatibilities(saved: CompatibilityKey, current: CompatibilityKey): string[] {
+export function incompatibilities(
+    saved: CompatibilityKey, current: CompatibilityKey,
+    canMigrate: (id: string, saved: ParticipantSchema) => boolean = () => false,
+): string[] {
     const out: string[] = [];
     for (const field of ['buildSha', 'contentHash', 'configHash', 'bootLayout'] as const) {
         if (saved[field] !== current[field]) out.push(`${field} differs`);
@@ -151,8 +164,9 @@ export function incompatibilities(saved: CompatibilityKey, current: Compatibilit
     for (const [name, then] of Object.entries(saved.participants)) {
         const now = Object.prototype.hasOwnProperty.call(current.participants, name) ? current.participants[name] : undefined;
         if (now === undefined) out.push(`participant ${name} is unknown to this build`);
-        else if (now.version !== then.version) out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
-        else if (now.schemaHash !== then.schemaHash) out.push(`participant ${name} has a different schema`);
+        else if (now.version !== then.version) {
+            if (!canMigrate(name, then)) out.push(`participant ${name} is v${now.version}, snapshot has v${then.version}`);
+        } else if (now.schemaHash !== then.schemaHash) out.push(`participant ${name} has a different schema`);
     }
     for (const name of Object.keys(current.participants)) {
         if (!Object.prototype.hasOwnProperty.call(saved.participants, name)) out.push(`participant ${name} is missing from the snapshot`);

@@ -39,6 +39,7 @@
 import type { HarnessService } from "../service";
 import type { X86Context, ThunkImplementation, ThunkResult } from "../../core/thunking/thunk-dispatcher";
 import { System } from "../../core/system";
+import { d3d9ReadbackCounters } from "../../modules/d3d9/lock-stats";
 import {
     MUTATIONS, decodeXrgb, swapRb,
     type Mutation, type ConformanceCheck,
@@ -316,6 +317,59 @@ async function assertRenderTargetLock(
     }
 }
 
+async function assertCleanReadback(s: Scene, device: number, rt: number, out: ConformanceCheck[]): Promise<void> {
+    const source = "LockRect must observe every write and reuse the shadow only between writes";
+    const pixel = () => s.lockedPixel(rt, 0, D3DLOCK_READONLY);
+    const steps: Array<{ name: string; rgb: number; write?: () => Promise<unknown> }> = [
+        { name: "fullClear", rgb: BLUE, write: () => s.clearTo(device, rt, BLUE) },
+        { name: "unchanged", rgb: BLUE },
+        { name: "rectClear", rgb: WHITE, write: () => s.must("IDirect3DDevice9_Clear", [
+            device, 1, s.rect(0, 0, 8, 8), D3DCLEAR_TARGET, argb(WHITE), 0x3f800000, 0,
+        ]) },
+        { name: "partialColorFill", rgb: GREEN, write: () => s.must("IDirect3DDevice9_ColorFill", [
+            device, rt, s.rect(0, 0, 8, 8), argb(GREEN),
+        ]) },
+        { name: "fullColorFill", rgb: WHITE, write: () =>
+            s.must("IDirect3DDevice9_ColorFill", [device, rt, 0, argb(WHITE)]) },
+        { name: "stretchRect", rgb: BLUE, write: async () => {
+            const src = await s.createRenderTarget(device);
+            await s.clearTo(device, src, BLUE);
+            await s.must("IDirect3DDevice9_StretchRect", [device, src, 0, rt, 0, 0]);
+        } },
+    ];
+    for (const { name, rgb, write } of steps) {
+        const rowName = `cleanReadback.${name}`;
+        try {
+            await write?.();
+            const before = d3d9ReadbackCounters.lockReadbacksSkipped;
+            const sample = await pixel();
+            const skipped = d3d9ReadbackCounters.lockReadbacksSkipped - before;
+            out.push(colourRow(rowName, source, rgb, sample));
+            out.push({
+                name: `${rowName}.skips`, source,
+                expected: write ? "0" : "1", observed: String(skipped), pass: skipped === (write ? 0 : 1),
+            });
+        } catch (e) {
+            out.push(setupFailure(rowName, source, e));
+        }
+    }
+}
+
+async function assertLiveBackbuffer(s: Scene, device: number, sys: number, out: ConformanceCheck[]): Promise<void> {
+    const name = "rtdata.liveBackbuffer";
+    try {
+        const ptr = s.alloc(4);
+        await s.must("IDirect3DDevice9_GetBackBuffer", [device, 0, 0, 0, ptr]);
+        const backbuffer = s.u32(ptr);
+        await s.clearTo(device, backbuffer, GREEN);
+        await s.must("IDirect3DDevice9_Present", [device, 0, 0, 0, 0]);
+        await s.clearTo(device, backbuffer, BLUE);
+        out.push(colourRow(name, GRTD, BLUE, await s.readBackPixel(device, backbuffer, sys, 0, 0)));
+    } catch (e) {
+        out.push(setupFailure(name, GRTD, e));
+    }
+}
+
 /**
  * A 1x1 lock at (x,y) must address THAT pixel. The surface is painted with a per-pixel
  * gradient first: over one flat colour this assertion cannot fail however wrong pBits is,
@@ -377,7 +431,10 @@ async function assertLockFlags(
 
 const ARENA_BYTES = 0x10000;
 
-export async function runD3D9Conformance(opts: { mutate?: Mutation | null } = {}): Promise<ConformanceResult> {
+export async function runD3D9Conformance(opts: {
+    mutate?: Mutation | null;
+    cleanLockReadback?: boolean;
+} = {}): Promise<ConformanceResult> {
     const mutation = opts.mutate ?? null;
     if (mutation && !(mutation in MUTATIONS)) {
         throw new Error(`d3d9Conformance: unknown mutation '${mutation}' (have: ${Object.keys(MUTATIONS).join(", ")})`);
@@ -396,14 +453,23 @@ export async function runD3D9Conformance(opts: { mutate?: Mutation | null } = {}
 
     const flags = globalThis as {
         __noD3D9LockReadback?: boolean;
+        __d3d9SkipCleanLockReadback?: boolean;
+        __d3d9Split?: boolean;
         __d3d9LockDiscardWholeSurface?: boolean;
         __noD3D9LockFlags?: boolean;
     };
     const saved = {
         readback: flags.__noD3D9LockReadback,
+        cleanLockReadback: flags.__d3d9SkipCleanLockReadback,
+        split: flags.__d3d9Split,
         discard: flags.__d3d9LockDiscardWholeSurface,
         lockFlags: flags.__noD3D9LockFlags,
     };
+    if (opts.cleanLockReadback) {
+        flags.__d3d9SkipCleanLockReadback = true;
+        // The GPU readback counters are local to the worker that runs the executor.
+        flags.__d3d9Split = false;
+    }
     if (mutation === "no-lock-readback") flags.__noD3D9LockReadback = true;
     if (mutation === "discard-whole-surface") flags.__d3d9LockDiscardWholeSurface = true;
     if (mutation === "ignore-lock-flags") flags.__noD3D9LockFlags = true;
@@ -438,6 +504,10 @@ export async function runD3D9Conformance(opts: { mutate?: Mutation | null } = {}
         await assertRenderTargetLock(s, device, rt, checks);
         await assertSubRectLock(s, sys, checks);
         await assertLockFlags(s, device, rt, sys, checks);
+        if (opts.cleanLockReadback) {
+            await assertCleanReadback(s, device, rt, checks);
+            await assertLiveBackbuffer(s, device, sys, checks);
+        }
 
         const failed = checks.filter((c) => !c.pass).length;
         return {
@@ -460,6 +530,8 @@ export async function runD3D9Conformance(opts: { mutate?: Mutation | null } = {}
         };
     } finally {
         flags.__noD3D9LockReadback = saved.readback;
+        flags.__d3d9SkipCleanLockReadback = saved.cleanLockReadback;
+        flags.__d3d9Split = saved.split;
         flags.__d3d9LockDiscardWholeSurface = saved.discard;
         flags.__noD3D9LockFlags = saved.lockFlags;
         process.memory.free(arena);
@@ -467,9 +539,9 @@ export async function runD3D9Conformance(opts: { mutate?: Mutation | null } = {}
 }
 
 export function registerD3D9ConformanceCommands(svc: HarnessService): void {
-    /** d3d9Conformance({mutate}) — the D3D9 lock/readback assertions. No bundle required. */
+    /** d3d9Conformance({mutate, cleanLockReadback}) — requires a live emulator process. */
     svc.register("d3d9Conformance", async (args) =>
-        runD3D9Conformance((args[0] ?? {}) as { mutate?: Mutation | null }));
+        runD3D9Conformance((args[0] ?? {}) as Parameters<typeof runD3D9Conformance>[0]));
 
     /** d3d9ConformanceMutations() — the roster, so the scenario need not hardcode it. */
     svc.register("d3d9ConformanceMutations", () =>

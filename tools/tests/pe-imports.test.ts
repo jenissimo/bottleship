@@ -6,6 +6,9 @@
 // parser is pinned without checking a binary into the repo.
 
 import { describe, it, expect } from "bun:test";
+import { APIRegistry } from "../../src/worker/core/api-registry";
+import { PELoader } from "../../src/worker/core/pe-loader";
+import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import {
     readPeHeaders, parsePeImports, parsePeExports, countIatCallSites,
     detectPacker, importsLookHidden, rvaToFileOffset, isPeImage,
@@ -288,5 +291,68 @@ describe("opacity signals", () => {
         const many = { dlls: [{ dll: "a.dll", delayLoad: false, entries: new Array(30).fill({ iatRva: 0 }) }],
                        bound: false, truncated: false };
         expect(importsLookHidden(many)).toBe(false);
+    });
+});
+
+describe("long PE symbol names", () => {
+    const shared = "?getIterator@Container@@QAE?AV" + "NestedType@".repeat(75);
+    const first = shared + "First@@";
+    const second = shared + "Second@@";
+
+    it("preserves distinct names in both the file and mapped import tables", () => {
+        const image = buildPe({
+            dirs: { 1: { rva: R.descriptors, size: 40 } },
+            blobs: [
+                { rva: R.descriptors, bytes: [
+                    ...u32(R.ilt), ...u32(0), ...u32(0), ...u32(R.dllName), ...u32(R.iat),
+                ] },
+                { rva: R.ilt, bytes: [...u32(0x1600), ...u32(0x1b00), ...u32(0)] },
+                { rva: R.dllName, bytes: cstr("helper.dll") },
+                { rva: 0x1600, bytes: hintName(0, first) },
+                { rva: 0x1b00, bytes: hintName(0, second) },
+            ],
+        });
+        expect(parsePeImports(image).dlls[0].entries.map(entry => entry.name)).toEqual([first, second]);
+
+        const base = 0x4000;
+        const memory = new Uint8Array(0x10000);
+        memory.set(image.subarray(SEC_RAW), base + SEC_RVA);
+        const loader = new PELoader(() => memory, new ThunkGenerator(), APIRegistry.getInstance());
+        const reader = loader as unknown as {
+            parseImportTable(base: number, table: number, size: number): Array<{ name?: string }>;
+        };
+        expect(reader.parseImportTable(base, R.ilt, SEC_RVA + SEC_SIZE)).toEqual([{ name: first }, { name: second }]);
+    });
+
+    it("preserves a full exported name in the on-disk export inventory", () => {
+        const image = buildPe({
+            dirs: { 0: { rva: R.exportDir, size: 0x200 } },
+            blobs: [
+                { rva: R.exportDir, bytes: [
+                    ...u32(0), ...u32(0), ...u32(0), ...u32(R.exportDllName),
+                    ...u32(1), ...u32(1), ...u32(1),
+                    ...u32(R.exportFuncs), ...u32(R.exportNames), ...u32(R.exportOrds),
+                ] },
+                { rva: R.exportFuncs, bytes: u32(R.code) },
+                { rva: R.exportNames, bytes: u32(0x1b00) },
+                { rva: R.exportDllName, bytes: cstr("helper.dll") },
+                { rva: 0x1b00, bytes: cstr(second) },
+            ],
+        });
+        expect(parsePeExports(image).addresses.get(second)).toBe(R.code);
+    });
+
+    it("does not accept an import name that terminates across the mapped image boundary", () => {
+        const base = 0x4000;
+        const size = 0x1000;
+        const memory = new Uint8Array(0x10000);
+        const view = new DataView(memory.buffer);
+        view.setUint32(base + 0x100, size - 5, true);
+        memory.set([65, 66, 67, 68], base + size - 3);
+        const loader = new PELoader(() => memory, new ThunkGenerator(), APIRegistry.getInstance());
+        const reader = loader as unknown as {
+            parseImportTable(base: number, table: number, size: number): Array<{ name?: string }>;
+        };
+        expect(reader.parseImportTable(base, 0x100, size)).toEqual([{}]);
     });
 });

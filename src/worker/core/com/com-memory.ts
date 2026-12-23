@@ -31,6 +31,15 @@ export function registerComVtableOwner(vtableAddr: number, moduleName: string, i
     if (ifaceName) vtableLabel.set(vtableAddr >>> 0, ifaceName);
 }
 
+/** Test hook: the returned function puts the owner tables back as they are now. */
+export function snapshotComVtableOwners(): () => void {
+    const owners = new Map(vtableOwner), labels = new Map(vtableLabel);
+    return () => {
+        vtableOwner.clear(); for (const [k, v] of owners) vtableOwner.set(k, v);
+        vtableLabel.clear(); for (const [k, v] of labels) vtableLabel.set(k, v);
+    };
+}
+
 export function comVtableOwner(vtableAddr: number): string {
     return vtableOwner.get(vtableAddr >>> 0) ?? "unknown";
 }
@@ -152,6 +161,11 @@ class OwnerBlockPool {
         return addr;
     }
 
+    remove(addr: number): void {
+        const at = this.blocks.indexOf(addr >>> 0, this.head);
+        if (at >= 0) this.blocks.splice(at, 1);
+    }
+
     get size(): number { return this.blocks.length - this.head; }
 }
 
@@ -183,6 +197,13 @@ function poolFor(owner: string): OwnerBlockPool {
     let p = ownerPools.get(owner);
     if (!p) { p = new OwnerBlockPool(); ownerPools.set(owner, p); }
     return p;
+}
+
+export function claimRestoredComBlock(objAddr: number): void {
+    const blockAddr = (objAddr - COM_GUARD_SIZE) >>> 0;
+    freeBlocks.delete(blockAddr);
+    for (const pool of ownerPools.values()) pool.remove(blockAddr);
+    releasedBlocks.delete(objAddr >>> 0);
 }
 
 /** Diagnostics: free-block count per owning module. */

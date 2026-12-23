@@ -7,6 +7,8 @@
  * returnByValue / MCP evaluate_script" contract.
  */
 
+import type { GuestExitOutcome } from "../worker/harness/rpc";
+
 /** One recorded step in a fluent chain. `args` is JSON-serializable; predicate
  *  functions are pre-stringified into a {__fn:string} marker by the builder. */
 export interface HarnessStep {
@@ -51,4 +53,7 @@ export interface HarnessRunResult {
     error?: { message: string; code?: string; atStep: number; cmd: string };
     /** Auto-captured fault-grade snapshot when a step aborted the run. */
     faultSnapshot?: unknown;
+    /** Set when the guest exited cleanly during the run: a wait it ended resolved with this
+     *  outcome, so a scenario asserts on `guestExited.exitCode` rather than on an error. */
+    guestExited?: GuestExitOutcome;
 }

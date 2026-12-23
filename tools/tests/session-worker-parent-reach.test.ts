@@ -39,6 +39,27 @@ function rig() {
     return { root, rootMessages, childMessages, output, endpoint, channel, fromRoot, promote };
 }
 
+test('performance settings follow the foreground and restore the parent CPU mode', async () => {
+    const r = rig();
+    try {
+        const backend = { type: 'cpu_backend_ready', backend: 'wwt', wwtMode: 'fast' };
+        const toggle = { type: 'toggle_stats_overlay', enabled: true, host: true };
+        r.fromRoot(backend);
+        r.endpoint.postMessage(toggle);
+        r.promote();
+        await until(() => r.childMessages.some(m => m.type === toggle.type));
+        expect(r.childMessages).toContainEqual(toggle);
+        const disable = { ...toggle, enabled: false };
+        r.endpoint.postMessage(disable);
+        await until(() => r.childMessages.some(m => m.enabled === false));
+        expect(r.rootMessages).toContainEqual(disable);
+        const before = r.output.length;
+        r.channel.port2.postMessage({ type: 'process_exit', exitCode: 0 });
+        await until(() => r.output.some(m => m.type === 'child_session_reset'));
+        expect(r.output.slice(before)).toContainEqual(backend);
+    } finally { r.endpoint.terminate(); r.channel.port2.close(); }
+});
+
 test('returning to a live parent restores current shared audio buffers and its title', async () => {
     const r = rig();
     try {
@@ -55,6 +76,40 @@ test('returning to a live parent restores current shared audio buffers and its t
         expect(restored.some(m => m.type === 'audio_register' && m.payload.id === 1)).toBe(false);
         expect(restored).toContainEqual({ type: 'audio_register', payload: { id: 2, sab } });
         expect(restored).toContainEqual({ type: 'window_title', title: 'Parent', visible: true });
+    } finally { r.endpoint.terminate(); r.channel.port2.close(); }
+});
+
+test('returning to a live parent restores its pointer space and present rect, not the child\'s', async () => {
+    const r = rig();
+    try {
+        const parentSize = { type: 'app_resize', width: 640, height: 480 };
+        const parentRect = { type: 'present_rect', x: 0, y: 0, w: 640, h: 480, outW: 640, outH: 480 };
+        r.fromRoot({ type: 'app_resize', width: 320, height: 200 });
+        r.fromRoot(parentSize);
+        r.fromRoot(parentRect);
+        r.promote();
+        r.channel.port2.postMessage({ type: 'app_resize', width: 1024, height: 768 });
+        r.channel.port2.postMessage({ type: 'present_rect', x: 0, y: 96, w: 1024, h: 576, outW: 1024, outH: 768 });
+        await until(() => r.output.some(m => m.type === 'present_rect' && m.w === 1024));
+        const before = r.output.length;
+        r.channel.port2.postMessage({ type: 'process_exit', exitCode: 0 });
+        await until(() => r.output.some(m => m.type === 'child_session_reset'));
+        const restored = r.output.slice(before);
+        expect(restored.filter(m => m.type === 'app_resize')).toEqual([parentSize]);
+        expect(restored.filter(m => m.type === 'present_rect')).toEqual([parentRect]);
+    } finally { r.endpoint.terminate(); r.channel.port2.close(); }
+});
+
+test('a parent that has itself exited gets no geometry replay', async () => {
+    const r = rig();
+    try {
+        r.fromRoot({ type: 'app_resize', width: 640, height: 480 });
+        r.promote();
+        r.fromRoot({ type: 'process_exit', exitCode: 0 });
+        const before = r.output.length;
+        r.channel.port2.postMessage({ type: 'process_exit', exitCode: 0 });
+        await until(() => r.output.some(m => m.type === 'child_session_reset'));
+        expect(r.output.slice(before).some(m => m.type === 'app_resize')).toBe(false);
     } finally { r.endpoint.terminate(); r.channel.port2.close(); }
 });
 

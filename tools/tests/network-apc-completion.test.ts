@@ -18,7 +18,7 @@ function setup(alertable: boolean, suspended = false) {
         context: createInitialContext(0x401000, 0x280000),
         stackBase: 0x200000, stackTop: 0x300000, stackSize: 0x100000,
         waitInfo: { reason: WaitReason.SLEEP, handles: [], waitAll: false, timeoutTimerId: 0, alertable, csAddress: 0 },
-        suspendCount: suspended ? 1 : 0, apcQueue: [], lastError: 0, tebAddress: 0, kernelPinCount: 0,
+        suspendCount: suspended ? 1 : 0, tlsValues: new Map(), apcQueue: [], lastError: 0, tebAddress: 0, kernelPinCount: 0,
     } as unknown as Thread;
     const handlers = new Map<string, Function>();
     const generator = new ThunkGenerator();
@@ -27,7 +27,7 @@ function setup(alertable: boolean, suspended = false) {
         addressSpace: { validateRange: (address: number, size: number) => address >= 0 && address + size <= ram.length },
         dispatcher: { callbackManager: {}, register: (_dll: string, name: string, fn: Function) => handlers.set(name, fn) } };
     (s as any).threads.set(t.id, t);
-    return { s, t, ram, handlers };
+    return { s, t, ram, handlers, generator };
 }
 describe('network asynchronous completion and owner APC', () => {
     test('blocking and async parks preserve the WASM last error across another thread completion', () => {
@@ -67,6 +67,39 @@ describe('network asynchronous completion and owner APC', () => {
         expect(t.context?.eax).toBe(WAIT_IO_COMPLETION);
         expect(new DataView(ram.buffer).getUint32(0x27fffc, true)).toBe(0x401000);
         expect(t.apcQueue[0]).toMatchObject({ kind: ApcKind.WSA_COMPLETION, arg3: 0x20 });
+    });
+    test('restoring a dispatched APC binds its saved thunk in the fresh dispatcher', () => {
+        const original = setup(true);
+        expect(original.s.queueWsaCompletionApc(original.t.id, 0x402000, 0, 7, 0x410000, 0x20)).toBe(true);
+        const snapshot = original.s.captureState(() => { throw new Error('unexpected kernel object'); });
+
+        const restored = setup(true);
+        restored.generator.restoreState(original.generator.captureState());
+        restored.s.restoreState(snapshot, () => { throw new Error('unexpected kernel object'); });
+        const calls: unknown[][] = [];
+        let finish: (() => number | null) | undefined;
+        const scheduler = restored.s as unknown as {
+            currentThreadId: number;
+            process: { dispatcher: { callbackManager: unknown } };
+        };
+        scheduler.currentThreadId = original.t.id;
+        const owner = restored.s.getCurrentThread();
+        expect(owner?.context?.eip).toBe(snapshot.apcDispatchStub);
+        scheduler.process.dispatcher.callbackManager = {
+            saveSuspendedThunkContext: () => 9,
+            invokeCallback: (routine: number, args: number[], cleanup: number, continuation: () => number | null) => {
+                calls.push([routine, args, cleanup]);
+                finish = continuation;
+                return { callbackId: 11 };
+            },
+        };
+
+        const dispatch = restored.handlers.get('DispatchAlertedApcs');
+        expect(dispatch).toBeDefined();
+        expect(dispatch?.({ esp: owner?.context?.esp })?.suspendedForCallback).toBe(true);
+        expect(calls).toEqual([[0x402000, [0, 7, 0x410000, 0x20], 16]]);
+        expect(finish?.()).toBe(WAIT_IO_COMPLETION);
+        expect(owner?.apcQueue).toHaveLength(0);
     });
     test('nonalertable owner stays parked; suspended alertable owner is readied only on ResumeThread', () => {
         for (const suspended of [false, true]) {

@@ -15,6 +15,8 @@ import type { Process } from "../process";
 import type { ThunkResult } from "../thunking/thunk-dispatcher";
 import { Mem } from "../memory/mem-accessor";
 import type { DllInitEntry } from "../pe-loader";
+import type { GuestCall } from "../thunking/guest-routine";
+import { resolveHleExportAddress } from "../thunking/export-resolver";
 
 const S_OK = 0x00000000;
 const REGDB_E_CLASSNOTREG = 0x80040154;
@@ -114,8 +116,74 @@ export function resolveInprocDllPath(clsidNormalized: string): string | null {
     return resolveInprocServerPath(clsidNormalized) ?? resolveRomFallbackPath(clsidNormalized);
 }
 
+/** Resolve a valid immediate TreatAs target for native in-process activation. */
+function resolveTreatAsClass(clsid: string): string {
+    const store = System.getInstance().registry;
+    const key = store?.open("HKEY_CLASSES_ROOT", `CLSID\\{${normalizeGuid(clsid)}}\\TreatAs`);
+    const value = key ? store.getValue(key, "") : null;
+    if (!value) return normalizeGuid(clsid);
+    const text = value.type === "REG_SZ" ? String(value.data).trim() : "";
+    const guid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    if (!new RegExp(`^(?:${guid}|\\{${guid}\\})$`, "i").test(text)) {
+        return normalizeGuid(clsid);
+    }
+    return normalizeGuid(text);
+}
+
+/**
+ * Native activation as part of an existing guest routine. LoadLibraryW already
+ * handles DllMain callbacks when its caller is a live callback return stub.
+ */
+export function* createNativeInprocInRoutine(
+    process: Process, clsid: string, riid: number, ppv: number,
+): Generator<GuestCall, number | null, number> {
+    const target = resolveTreatAsClass(clsid);
+    const dllPath = resolveInprocDllPath(target);
+    if (!dllPath) return target === normalizeGuid(clsid) ? null : REGDB_E_CLASSNOTREG;
+    const moduleName = dllPath.split(/[/\\]/).pop() ?? dllPath;
+    const loadLibrary = resolveHleExportAddress(process.dispatcher, "kernel32", "LoadLibraryW");
+    const pathOffset = 36;
+    const pathBytes = new Uint8Array((dllPath.length + 1) * 2);
+    const pathView = new DataView(pathBytes.buffer);
+    for (let index = 0; index < dllPath.length; index++) {
+        pathView.setUint16(index * 2, dllPath.charCodeAt(index), true);
+    }
+    const scratch = process.memory.alloc(pathOffset + pathBytes.length, "THUNK_DATA");
+    try {
+        if (!process.moduleRegistry.getByName(moduleName)) {
+            if (!loadLibrary) return REGDB_E_CLASSNOTREG;
+            Mem.writeBytes(scratch + pathOffset, pathBytes);
+            const loaded = yield { fn: loadLibrary, args: [scratch + pathOffset], tag: "inproc.LoadLibraryW" };
+            if (!loaded) return REGDB_E_CLASSNOTREG;
+        }
+
+        const getClassObject = process.moduleRegistry.getExportAddress(moduleName, "DllGetClassObject");
+        if (!getClassObject) return REGDB_E_CLASSNOTREG;
+        const iidFactory = scratch + 16;
+        const factoryOut = scratch + 32;
+        Mem.writeBytes(scratch, guidToBytes(target));
+        Mem.writeBytes(iidFactory, guidToBytes(IID_CLASSFACTORY_NORMALIZED));
+        Mem.writeUint32(factoryOut, 0);
+        const factoryHr = yield { fn: getClassObject, args: [scratch, iidFactory, factoryOut], tag: "inproc.DllGetClassObject" };
+        if ((factoryHr | 0) < 0) return factoryHr;
+        const factory = Mem.readUint32(factoryOut) ?? 0;
+        if (!factory) return 0x80004005;
+        const memory = process.getCurrentMemory();
+        const release = readGuestVtblSlot(memory, factory, 2);
+        const create = readGuestVtblSlot(memory, factory, 3);
+        const result = create
+            ? yield { fn: create, args: [factory, 0, riid, ppv], tag: "inproc.CreateInstance" }
+            : 0x80004005;
+        if (release) yield { fn: release, args: [factory], tag: "inproc.ReleaseFactory" };
+        return result;
+    } finally {
+        process.memory.free(scratch);
+    }
+}
+
 function readGuestVtblSlot(mem: Uint8Array, objPtr: number, slot: number): number {
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    if (objPtr > mem.length - 4) return 0;
     const vtable = view.getUint32(objPtr, true) >>> 0;
     if (!vtable || vtable + (slot + 1) * 4 > mem.length) return 0;
     return view.getUint32(vtable + slot * 4, true) >>> 0;
@@ -131,8 +199,10 @@ function runDllMainChain(
     dllPath: string,
     dllGetClassObject: number,
 ): ThunkResult | null {
+    // Each queued DLL_PROCESS_ATTACH holds the loader for other threads until it returned or
+    // will not run; settleDllInits marks the rest on every path that does not run them.
     const callbackManager = process.dispatcher.callbackManager;
-    if (!callbackManager) return null;
+    if (!callbackManager) { settleDllInits(dllInits, 0); return null; }
 
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     // Prefer the return address pinned by tryInprocCoCreateInstance (captured before any async
@@ -143,10 +213,11 @@ function runDllMainChain(
         stackCleanup,
         "inproc-DllMain",
     );
-    if (!frameId) return null;
+    if (!frameId) { settleDllInits(dllInits, 0); return null; }
 
     let initIndex = 0;
     const chainDllMain = (_ret: number): number | null => {
+        settleDllInits(dllInits, initIndex, initIndex + 1);
         initIndex++;
         if (initIndex < dllInits.length) {
             const next = dllInits[initIndex]!;
@@ -181,6 +252,7 @@ function runDllMainChain(
         "inproc-DllMain",
         frameId,
     );
+    if (callbackId === 0) settleDllInits(dllInits, 0);
 
     return {
         value: S_OK,
@@ -188,6 +260,12 @@ function runDllMainChain(
         callbackId,
         stackCleanup,
     };
+}
+
+/** DllMain(DLL_PROCESS_ATTACH) of dllInits[from..to) returned or will not run. */
+function settleDllInits(dllInits: DllInitEntry[], from: number, to = dllInits.length): void {
+    const notify = System.getInstance().scheduler?.dllNotify;
+    for (let i = from; i < Math.min(to, dllInits.length); i++) notify?.noteDllAttached(dllInits[i]!.baseAddress);
 }
 
 /** Continue an in-flight suspended thunk; DllMain completeThunk returns null to stay suspended. */
@@ -200,14 +278,19 @@ function beginGuestCreateChain(
     dllPath: string,
     dllGetClassObject: number,
 ): { callbackId: number } {
-    const scratch = process.memory.alloc(32, "THUNK_DATA");
+    const scratch = process.memory.alloc(48, "THUNK_DATA");
     const iidClassFactoryPtr = scratch;
     const pFactoryOut = scratch + 16;
+    const pClassId = scratch + 32;
 
     const iidBytes = guidToBytes(IID_CLASSFACTORY_NORMALIZED);
     if (Mem.writeBytes(iidClassFactoryPtr, iidBytes) !== 16) {
         process.memory.free(scratch);
         throw new Error("inproc: failed to write IClassFactory IID");
+    }
+    if (Mem.writeBytes(pClassId, guidToBytes(args.clsidNormalized)) !== 16) {
+        process.memory.free(scratch);
+        throw new Error("inproc: failed to write activation CLSID");
     }
     Mem.writeUint32(pFactoryOut, 0);
 
@@ -286,7 +369,7 @@ function beginGuestCreateChain(
 
     return callbackManager.invokeCallback(
         dllGetClassObject,
-        [args.rclsid, iidClassFactoryPtr, pFactoryOut],
+        [pClassId, iidClassFactoryPtr, pFactoryOut],
         12,
         afterGetClassObject,
         false,
@@ -388,8 +471,17 @@ export function tryInprocCoCreateInstance(
     mem: Uint8Array,
     args: InprocCoCreateArgs,
 ): ThunkResult | Promise<ThunkResult | null> | null {
+    const resolved = resolveTreatAsClass(args.clsidNormalized);
+    const redirected = resolved !== normalizeGuid(args.clsidNormalized);
+    args = { ...args, clsidNormalized: resolved };
+    // A failed redirect must not activate the original class via the HLE fallback.
+    const activationResult = (result: ThunkResult | null): ThunkResult | null => {
+        if (result !== null || !redirected) return result;
+        if (args.ppv) Mem.writeUint32(args.ppv, 0);
+        return { value: REGDB_E_CLASSNOTREG, stackCleanup: COCREATEINSTANCE_STACK_CLEANUP };
+    };
     const dllPath = resolveInprocDllPath(args.clsidNormalized);
-    if (!dllPath) return null;
+    if (!dllPath) return activationResult(null);
 
     const moduleName = dllPath.split(/[/\\]/).pop() ?? dllPath;
     const existing = process.moduleRegistry.getByName(moduleName);
@@ -397,14 +489,14 @@ export function tryInprocCoCreateInstance(
         const getClassObject = process.moduleRegistry.getExportAddress(existing.name, "DllGetClassObject");
         if (!getClassObject) {
             Logger.warn(LogCategory.COM, `inproc: ${dllPath} loaded but no DllGetClassObject`);
-            return null;
+            return activationResult(null);
         }
         // Sync path: the DLL is already loaded, no async park happens — [ctx.esp] still holds the real
         // guest return address. startGuestCreateChain reads it (returnAddr undefined → [ESP]).
-        return startGuestCreateChain(process, ctx, mem, args, dllPath, getClassObject);
+        return activationResult(startGuestCreateChain(process, ctx, mem, args, dllPath, getClassObject));
     }
 
-    return loadDllThenCreate(process, args, dllPath);
+    return loadDllThenCreate(process, args, dllPath).then(activationResult);
 }
 
 /**
@@ -439,11 +531,14 @@ async function loadDllThenCreate(
     const getClassObject = process.moduleRegistry.getExportAddress(module.name, "DllGetClassObject");
     if (!getClassObject) {
         Logger.warn(LogCategory.COM, `inproc: ${dllPath} has no DllGetClassObject export`);
+        settleDllInits(dllInits, 0);
         return null;
     }
 
     return {
         value: S_OK,
+        // Carried so the dispatcher holds this completion while another thread has the loader.
+        dllInits: dllInits.length > 0 ? dllInits : undefined,
         startCallbackChain: ({ esp, returnAddr, mem }) => {
             // Runs at the dispatcher's safe apply point: thread RUNNING, CPU live. ctx carries the genuine
             // guest return (returnAddr) so the chain's suspended frame records the real caller. Returns

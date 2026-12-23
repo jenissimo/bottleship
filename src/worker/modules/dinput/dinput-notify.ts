@@ -41,9 +41,14 @@ export class DInputNotifyRegistry {
         if (device.acquired) return DIERR_ACQUIRED;
 
         device.notifyEvent = hEvent >>> 0;
+        this.restoreEventNotification(device);
+        return DI_OK;
+    }
+
+    /** Rebind an existing handle, including on a device restored while acquired. */
+    restoreEventNotification(device: NotifiableDevice): void {
         if (device.notifyEvent) this.armed.add(device);
         else this.armed.delete(device);
-        return DI_OK;
     }
 
     /** Device teardown (final Release): stop walking it. */

@@ -1297,8 +1297,8 @@ export class RingBufferManager {
         // RING INDEX, which aliases every ringBufferCount frames — a stale cached
         // offset from the previous lap of this buffer would be handed to a draw while
         // this frame's allocations march from 0 toward (and over) that slot, rewriting
-        // it before the draw's pass executes → wrong uniforms for one frame → the
-        // random one-frame surface flicker (HP hunt 2026-06-11).
+        // it before the draw's pass executes → wrong uniforms for one frame, seen
+        // as a random surface flicker.
         this.lastUniformOffset = -1;
         this.lastUniformFrame = -1;
         this.lastDrawUniformIndex = -1;

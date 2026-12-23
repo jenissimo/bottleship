@@ -4,12 +4,13 @@
 
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
+import { resolveWindowedBackBufferExtent } from '../../runtime/windowing/fullscreen-window';
 import { System } from '../../core/system';
 import { WebGPUBackend } from '../../backends/webgpu/webgpu-backend';
 import { FFPRenderer } from '../../backends/webgpu/shared';
 import { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { getVTables, createComObject, devices, deviceCreationParams, deviceWindowed, resourceToDevice } from './shared-state';
-import { bindAutoDepthStencil, resizeFullscreenDeviceWindow } from './device-lifecycle';
+import { bindAutoDepthStencil, publishCreateDeviceHostView, resizeFullscreenDeviceWindow } from './device-lifecycle';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import {
     checkD3D8DeviceFormat,
@@ -28,6 +29,11 @@ import {
 import { registerLossTrackedDevice } from '../../core/gpu/gpu-device-loss-contract';
 import { D3DERR_NOTAVAILABLE } from '../../backends/webgpu/shared/dx-format-support';
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
+import { D3D8TwinArena } from '../../backends/webgpu/d3d8/d3d8-twin-arena';
+import type { SplitDispatcher } from '../../render/split/types';
+import { attachD3D8Split, d3d8SplitWanted, splitBindD3D8DevicePointer, splitFrontExecutor } from './split';
+import { acquireD3D8RenderClient, d3d8SplitWorkerWanted } from '../../render/d3d8-render-client';
+import type { RenderHandlerSource } from '../../render/split/render-client';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -268,6 +274,11 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
             // Read presentation parameters
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+            // A windowed device may leave a back-buffer dimension zero: the client area of
+            // the device window (hDeviceWindow @ +24, else the focus window; Windowed @ +28).
+            resolveWindowedBackBufferExtent(
+                mem, pPresParams, (view.getUint32(pPresParams + 24, true) || hFocusWindow) >>> 0,
+                view.getUint32(pPresParams + 28, true) === 0, 'D3D8 CreateDevice', LogCategory.SYSTEM);
             const bbWidth = view.getUint32(pPresParams + 0, true) || 800;
             const bbHeight = view.getUint32(pPresParams + 4, true) || 600;
 
@@ -277,26 +288,39 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
             // Get or create WebGPU backend
             let backend = system.services.render.getBackend() as WebGPUBackend | null;
-            if (!backend || backend.kind !== 'webgpu') {
+            if (!WebGPUBackend.supports(backend)) {
                 backend = new WebGPUBackend();
                 await backend.initialize(process.canvas);
                 system.services.render.setBackend(backend);
             }
 
-            // Get or create FFP renderer (shared with DDraw)
-            let renderer: InstanceType<typeof FFPRenderer>;
-            const ddrawModule = process.getModule?.("ddraw") as any;
-            const existingExecutor = ddrawModule?.context?.executor;
-            if (existingExecutor) {
-                renderer = existingExecutor;
-                Logger.log(LogCategory.SYSTEM, 'D3D8: sharing DDraw executor');
+            // Split D3D8: the device the guest calls never touches the GPU; a render twin with
+            // its own executor and arena replays everything it is asked, from here on.
+            const dispatcher = process.dispatcher as unknown as SplitDispatcher | undefined;
+            let device: D3D8DeviceAdapter;
+            const remote = d3d8SplitWanted() && dispatcher && d3d8SplitWorkerWanted()
+                ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;
+            if (d3d8SplitWanted() && dispatcher && (backend.kind !== "webgl2" || remote)) {
+                device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
+                if (!remote || !attachD3D8Split(device, null, dispatcher, remote)) {
+                    const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
+                    twin.useTwinArena(new D3D8TwinArena());
+                    attachD3D8Split(device, twin, dispatcher);
+                }
             } else {
-                renderer = new FFPRenderer(backend);
-                Logger.log(LogCategory.SYSTEM, 'D3D8: created new FFPRenderer');
+                // Get or create FFP renderer (shared with DDraw)
+                let renderer: InstanceType<typeof FFPRenderer>;
+                const ddrawModule = process.getModule?.("ddraw") as any;
+                const existingExecutor = ddrawModule?.context?.executor;
+                if (existingExecutor) {
+                    renderer = existingExecutor;
+                    Logger.log(LogCategory.SYSTEM, 'D3D8: sharing DDraw executor');
+                } else {
+                    renderer = new FFPRenderer(backend);
+                    Logger.log(LogCategory.SYSTEM, 'D3D8: created new FFPRenderer');
+                }
+                device = new D3D8DeviceAdapter(renderer, bbWidth, bbHeight, backend);
             }
-
-            // Create D3D8 device adapter
-            const device = new D3D8DeviceAdapter(renderer, bbWidth, bbHeight, backend);
 
             // Honor the requested back-buffer MSAA (D3DPRESENT_PARAMETERS.MultiSampleType @ +16):
             // fold it into the executor's effective sample count so in-engine AA works.
@@ -312,9 +336,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
             // Resize canvas to match backbuffer (like DDraw SetDisplayMode does). Only a
             // FULLSCREEN device is a mode-set — a windowed backbuffer lives inside the
             // desktop and must not become SM_CXSCREEN. (Windowed @ +28 in d3d8.)
-            system.requestHostResize(bbWidth, bbHeight, {
-                modeSet: view.getUint32(pPresParams + 28, true) === 0,
-            });
+            publishCreateDeviceHostView(view, pPresParams, bbWidth, bbHeight);
 
             // FULLSCREEN device: also resize the focus/device window's tracked client rect to
             // the back-buffer size, like real D3D8 does. Apps GetClientRect() the now-fullscreen
@@ -337,11 +359,13 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
             const devicePtr = createComObject(vtableAddr);
             devices.set(devicePtr, device);
+            splitBindD3D8DevicePointer(device, devicePtr);
             registerLossTrackedDevice(devicePtr);
             // The cursor kind depends on it, and a device that never Resets would otherwise
             // be read as fullscreen.
             deviceWindowed.set(devicePtr, !!windowedFlag);
             device.setWindowed(!!windowedFlag);
+            device.setPresentWindow(view.getUint32(pPresParams + 24, true) || hFocusWindow);
             // Remembered for GetCreationParameters (faithful echo of the game's own flags).
             deviceCreationParams.set(devicePtr, {
                 adapter: Adapter,

@@ -461,7 +461,7 @@ export function refreshStreamStateEntry(device: StreamStateDevice, entry: Stream
     }
 }
 
-export function applyStateBlockEntries(device: D3D9Device, entries: StateBlockEntry[], mem: Uint8Array): void {
+export function applyStateBlockEntries(device: D3D9Device, entries: StateBlockEntry[]): void {
     for (const entry of entries) {
         switch (entry.op) {
             case "renderState":
@@ -513,7 +513,7 @@ export function applyStateBlockEntries(device: D3D9Device, entries: StateBlockEn
                 break;
             }
             case "vertexShaderConstantF":
-                device.setVertexShaderConstantFFromArray(entry.start, entry.data, mem);
+                device.setVertexShaderConstantFFromArray(entry.start, entry.data);
                 break;
             case "vertexShaderConstantI":
                 device.setVertexShaderConstantIFromArray(entry.start, entry.data);
@@ -522,7 +522,7 @@ export function applyStateBlockEntries(device: D3D9Device, entries: StateBlockEn
                 device.setVertexShaderConstantBFromArray(entry.start, entry.data);
                 break;
             case "pixelShaderConstantF":
-                device.setPixelShaderConstantFFromArray(entry.start, entry.data, mem);
+                device.setPixelShaderConstantFFromArray(entry.start, entry.data);
                 break;
             case "pixelShaderConstantI":
                 device.setPixelShaderConstantIFromArray(entry.start, entry.data);

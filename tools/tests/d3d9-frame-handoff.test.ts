@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off (plan/d3d9-threaded/canvas-ownership.md, c1), GPU-free.
+ * Threaded D3D9 frame hand-off, GPU-free.
  *
  * The render side ships a pre-PostFx bitmap plus plain meta; the emulator side imports it and
  * runs the one D3D9 composite. What must hold, and what each case below can catch failing:
@@ -21,10 +21,9 @@ import {
 import { D3D9BackendExecutor } from "../../src/worker/backends/webgpu/d3d9/d3d9-backend-executor";
 import type { OverlayCompositePlan } from "../../src/worker/modules/user32/dialog-overlay";
 import type { VideoPlanePlan } from "../../src/worker/video/video-routing-types";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
 
-(globalThis as { GPUTextureUsage?: Record<string, number> }).GPUTextureUsage ??= {
-    COPY_SRC: 0x01, COPY_DST: 0x02, TEXTURE_BINDING: 0x04, STORAGE_BINDING: 0x08, RENDER_ATTACHMENT: 0x10,
-};
+useWebGpuFlags("GPUTextureUsage");
 
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -190,7 +189,7 @@ describe("presentD3D9FrameToCanvas — the one composite route", () => {
         const args = f.log.drawTexture[0]!;
         expect(args[0]).toBe(src);
         expect(args[3]).toBe(true); // opaque: the PostFx chain
-        expect(args[8]).toEqual({ srcW: 1280, srcH: 960, outW: 1600, outH: 1200, toCanvas: true });
+        expect(args[8]).toEqual({ srcW: 1280, srcH: 960, outW: 1600, outH: 1200, toCanvas: true, clientPlane: true });
     });
 
     test("an empty rect list composites no GDI; no rect list composites all of it", () => {
@@ -343,7 +342,9 @@ describe("D3D9ScreenLayer — the emulator side of the boundary", () => {
 
 function fakeCanvasFactory(opts: { noContext?: boolean; unconfigureOnTransfer?: boolean; failure?: Error } = {}) {
     const log = { configures: [] as Any[], transfers: 0, created: 0, copies: [] as Any[] };
-    let current: Any = { id: 0 };
+    // A canvas texture; createView is hidden from toEqual so copies compare by id.
+    const canvasTexture = (id: number): Any => Object.defineProperty({ id }, "createView", { value: () => ({ of: "canvas", id }) });
+    let current: Any = canvasTexture(0);
     let configured = false;
     const factory = (w: number, h: number): OffscreenCanvas => {
         log.created++;
@@ -354,7 +355,7 @@ function fakeCanvasFactory(opts: { noContext?: boolean; unconfigureOnTransfer?: 
                 log.transfers++;
                 if (opts.unconfigureOnTransfer) configured = false;
                 const b = bitmap(canvas.width, canvas.height);
-                current = { id: current.id + 1 };
+                current = canvasTexture(current.id + 1);
                 return b;
             },
         };
@@ -368,13 +369,86 @@ function fakeCanvasFactory(opts: { noContext?: boolean; unconfigureOnTransfer?: 
         };
         return canvas as OffscreenCanvas;
     };
+    const passes: Any[] = [];
     const encoder = {
         copyTextureToTexture: (src: Any, dst: Any, size: Any) => log.copies.push({ src, dst, size }),
+        beginRenderPass: (desc: Any) => {
+            const pass: Any = { desc, draws: [] as number[], pipeline: null, ended: false };
+            passes.push(pass);
+            return {
+                setPipeline: (p: Any) => { pass.pipeline = p; },
+                setBindGroup: () => {},
+                draw: (n: number) => pass.draws.push(n),
+                end: () => { pass.ended = true; },
+            };
+        },
     } as unknown as GPUCommandEncoder;
+    (log as Any).passes = passes;
     return { factory, log, encoder, current: () => current };
 }
 
 describe("D3D9FrameVehicle — the render side of the boundary", () => {
+    function gpuDevice() {
+        const made = { textures: [] as Any[], pipelines: [] as Any[] };
+        const device = {
+            createTexture: (d: Any) => { const tex = { width: d.size.width, height: d.size.height, format: d.format, sampleCount: 1, createView: () => ({ of: "resolve" }), destroy() {} }; made.textures.push(tex); return tex; },
+            createShaderModule: () => ({}),
+            createRenderPipeline: (d: Any) => { const p = { desc: d, getBindGroupLayout: () => ({}) }; made.pipelines.push(p); return p; },
+            createBindGroup: () => ({}),
+        } as unknown as GPUDevice;
+        return { device, made };
+    }
+
+    test("the split WebGL2 device supplies its own bitmap surface", () => {
+        const c = fakeCanvasFactory();
+        const canvas = c.factory(1, 1);
+        const context = Object.assign(canvas.getContext("webgpu")!, { canvas });
+        const device = Object.assign(gpuDevice().device, { webglFrameContext: context });
+        const vehicle = new D3D9FrameVehicle(() => { throw Error("unexpected WebGPU canvas"); });
+        for (const width of [64, 128]) {
+            const source = { width, height: 32, format: "rgba8unorm" } as GPUTexture;
+            expect(vehicle.encode(device, source.format, c.encoder, source)).toBe(true);
+            expect(vehicle.transfer()?.width).toBe(width);
+            expect(vehicle.transfer()).toBeNull();
+        }
+        expect(c.log.created).toBe(1);
+        expect(c.log.transfers).toBe(2);
+    });
+
+    test("a multisampled source is resolved into one sample, then copied", () => {
+        const c = fakeCanvasFactory();
+        const { device, made } = gpuDevice();
+        const v = new D3D9FrameVehicle(c.factory);
+        const source = { width: 64, height: 32, sampleCount: 4, format: "bgra8unorm", createView: () => ({ of: "msaa" }) } as unknown as GPUTexture;
+        expect(v.encode(device, "bgra8unorm", c.encoder, source)).toBe(true);
+        const passes = (c.log as Any).passes as Any[];
+        expect(passes).toHaveLength(1);
+        expect(passes[0].desc.colorAttachments[0]).toMatchObject({ view: { of: "msaa" }, resolveTarget: { of: "resolve" } });
+        expect(c.log.copies).toHaveLength(1);
+        expect(c.log.copies[0].src.texture).toBe(made.textures[0]);
+        // The same extent reuses the resolve texture.
+        v.transfer();
+        v.encode(device, "bgra8unorm", c.encoder, source);
+        expect(made.textures).toHaveLength(1);
+    });
+
+    test("a format the canvas cannot carry is drawn into it, with one pipeline per format", () => {
+        const c = fakeCanvasFactory();
+        const { device, made } = gpuDevice();
+        const v = new D3D9FrameVehicle(c.factory);
+        const source = { width: 64, height: 32, sampleCount: 1, format: "rgb10a2unorm", createView: () => ({ of: "src" }) } as unknown as GPUTexture;
+        expect(v.encode(device, "bgra8unorm", c.encoder, source)).toBe(true);
+        const passes = (c.log as Any).passes as Any[];
+        expect(c.log.copies).toHaveLength(0);
+        expect(passes).toHaveLength(1);
+        expect(passes[0].draws).toEqual([3]);
+        expect(passes[0].ended).toBe(true);
+        expect(made.pipelines[0].desc.fragment.targets).toEqual([{ format: "bgra8unorm" }]);
+        v.transfer();
+        v.encode(device, "bgra8unorm", c.encoder, source);
+        expect(made.pipelines).toHaveLength(1);
+    });
+
     const deviceA = { name: "A" } as unknown as GPUDevice;
     const deviceB = { name: "B" } as unknown as GPUDevice;
 

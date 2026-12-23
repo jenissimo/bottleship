@@ -6,9 +6,11 @@ import {
     finishSamplePlayback, setSampleStatus, writeSamplePosition,
     setStreamStatus, writeStreamPosition,
     isEncodedFormat, encodedMimeType,
-    getDigitalMasterVolume,
+    getDigitalMasterVolume, getMemory,
 } from "./helpers";
 import { invokeEOSCallback } from "./callbacks";
+import { updateSampleBufferPlayback } from "./sample-buffer-playback";
+import { serviceQuickAudio } from "./quick";
 import {
     createAudioRingBuffer,
     writeRingData,
@@ -23,6 +25,8 @@ import {
     CTRL_PAN,
     CTRL_FREQUENCY,
     CTRL_DATA_LENGTH,
+    CTRL_CHANNELS,
+    CTRL_SAMPLE_RATE,
     CTRL_BITS_PER_SAMPLE,
     CTRL_BLOCK_ALIGN,
     STATE_PLAYING,
@@ -61,9 +65,13 @@ const RING_CURSOR_STALE_MS = 250;
 function ensureRingBuffer(id: number, channels: number, sampleRate: number, bitsPerSample: number, dataBytes: number): SharedArrayBuffer {
     const entry = ringBuffers.get(id);
     if (entry) {
-        // Reuse if big enough, otherwise release and reallocate
-        if (entry.sab.byteLength >= CTRL_BLOCK_BYTES + dataBytes) {
-            return entry.sab;
+        // The worklet reads interleaved frames using the format registered with the ring.
+        // A queued stop also belongs to the old voice and may already be in flight.
+        const { sab } = entry;
+        if (!entry.streaming && sab.byteLength >= CTRL_BLOCK_BYTES + dataBytes
+            && getCtrl(sab, CTRL_CHANNELS) === channels && getCtrl(sab, CTRL_SAMPLE_RATE) === sampleRate
+            && getCtrl(sab, CTRL_BITS_PER_SAMPLE) === bitsPerSample && !getCtrl(sab, CTRL_STOP_REQUESTED)) {
+            return sab;
         }
         releaseRingBuffer(id);
     }
@@ -80,7 +88,7 @@ function ensureRingBuffer(id: number, channels: number, sampleRate: number, bits
     return sab;
 }
 
-function releaseRingBuffer(id: number): void {
+export function releaseRingBuffer(id: number): void {
     const entry = ringBuffers.get(id);
     if (entry) {
         if (entry.registered) {
@@ -100,12 +108,12 @@ function releaseRingBuffer(id: number): void {
 // would read as a completely empty one.
 
 /** Float32 frames the worklet plays from; the guest's own block align is unrelated. */
-function ringFrameBytes(stream: MSSStream): number {
+function ringFrameBytes(stream: MSSStream | MSSSample): number {
     return Math.max(1, stream.channels) * 4;
 }
 
 /** (Re)create a stream's streaming ring. `ringBytes` is rounded down to whole frames. */
-export function ensureStreamingRing(stream: MSSStream, ringBytes: number): SharedArrayBuffer {
+export function ensureStreamingRing(stream: MSSStream | MSSSample, ringBytes: number): SharedArrayBuffer {
     releaseRingBuffer(stream.id);
 
     const frameBytes = ringFrameBytes(stream);
@@ -130,7 +138,7 @@ export function ensureStreamingRing(stream: MSSStream, ringBytes: number): Share
 }
 
 /** Bytes the producer may write right now (one frame of headroom is never offered). */
-export function streamingRingFreeBytes(stream: MSSStream): number {
+export function streamingRingFreeBytes(stream: MSSStream | MSSSample): number {
     const entry = ringBuffers.get(stream.id);
     if (!entry?.streaming) return 0;
     const ringBytes = getCtrl(entry.sab, CTRL_DATA_LENGTH);
@@ -143,7 +151,7 @@ export function streamingRingFreeBytes(stream: MSSStream): number {
 }
 
 /** Total ring capacity in bytes, or 0 when the stream has no streaming ring. */
-export function streamingRingBytes(stream: MSSStream): number {
+export function streamingRingBytes(stream: MSSStream | MSSSample): number {
     const entry = ringBuffers.get(stream.id);
     if (!entry?.streaming) return 0;
     return getCtrl(entry.sab, CTRL_DATA_LENGTH);
@@ -154,7 +162,7 @@ export function streamingRingBytes(stream: MSSStream): number {
  * FLOATS consumed, so the caller can keep the remainder for the next refill
  * rather than dropping it (a dropped tail is an inaudible click, not an error).
  */
-export function appendStreamingRing(stream: MSSStream, floats: Float32Array, fromFloat = 0): number {
+export function appendStreamingRing(stream: MSSStream | MSSSample, floats: Float32Array, fromFloat = 0): number {
     const entry = ringBuffers.get(stream.id);
     if (!entry?.streaming) return 0;
     const ringBytes = getCtrl(entry.sab, CTRL_DATA_LENGTH);
@@ -195,7 +203,7 @@ export function streamingRingPlayCursor(stream: MSSStream): number {
     return getCtrl(entry.sab, CTRL_PLAY_CURSOR);
 }
 
-export function armStreamingRing(ctx: MSSContext, stream: MSSStream, playing: boolean): void {
+export function armStreamingRing(ctx: MSSContext, stream: MSSStream | MSSSample, playing: boolean): void {
     const entry = ringBuffers.get(stream.id);
     if (!entry?.streaming) return;
     const sab = entry.sab;
@@ -298,6 +306,9 @@ export function describeRing(id: number): Record<string, number | boolean> | nul
     return {
         streaming: !!entry.streaming,
         ringBytes,
+        channels: getCtrl(sab, CTRL_CHANNELS),
+        sampleRate: getCtrl(sab, CTRL_SAMPLE_RATE),
+        blockAlign: getCtrl(sab, CTRL_BLOCK_ALIGN),
         playCursor: play,
         writeCursor: write,
         used: ringBytes > 0 ? (write - play + ringBytes) % ringBytes : 0,
@@ -462,6 +473,8 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
     if (ring?.copied !== sample.decodedData) {
         const dst = new Uint8Array(sab, CTRL_BLOCK_BYTES, dataBytes);
         dst.set(new Uint8Array(sample.decodedData.buffer, sample.decodedData.byteOffset, dataBytes));
+        // The worklet's reset takes its starting frame from the existing byte cursor.
+        setCtrl(sab, CTRL_PLAY_CURSOR, 0);
         if (ring) ring.copied = sample.decodedData;
     }
 
@@ -732,6 +745,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
             const volume = mixedVolume127(ctx, stream.volume) / 127.0;
             const pan = (stream.pan - 64) / 63;
             const payloadData = stream.fileData.slice();
+            stream.playbackGeneration = ++ctx.playbackGeneration;
 
             self.postMessage({
                 type: "audio_play_encoded",
@@ -750,7 +764,8 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
                     positionRateHz: stream.sampleRate,
                     volume: volume,
                     pan: pan,
-                    loopCount: stream.loopCount,
+                    loopCount: stream.remainingPasses ?? stream.loopCount,
+                    generation: stream.playbackGeneration,
                     startOffsetMs: startMs,
                     // A Miles loop replays the whole stream, not the resume point.
                     loopRestartMs: 0,
@@ -808,7 +823,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
     Logger.log(LogCategory.SYSTEM, `MSS32: Stream playback started (id=${stream.id})`);
 }
 
-export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
+export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream, resetLoops = false): void {
     const entry = ringBuffers.get(stream.id);
     if (entry) {
         setCtrl(entry.sab, CTRL_VOLUME, volumeToCentibels(mixedVolume127(ctx, stream.volume)));
@@ -820,7 +835,7 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
         // A streaming ring's loop mode is the ring's, not the stream's: the engine
         // decides when the SOURCE ends, and a worklet told "play once" would stop
         // dead the first time the write cursor wrapped.
-        if (!entry.streaming) {
+        if (resetLoops && !entry.streaming) {
             setCtrl(entry.sab, CTRL_LOOP_MODE, loopCountToMode(stream.loopCount));
         }
         return;
@@ -835,15 +850,20 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
         volume: number;
         pan: number;
         playbackRate: number;
-        loopCount: number;
+        loopCount?: number;
+        generation?: number;
         playbackRateHz?: number;
     } = {
         id: stream.id,
         volume: volume,
         pan: pan,
         playbackRate: stream.playbackRate,
-        loopCount: stream.loopCount
     };
+    if (resetLoops) {
+        stream.playbackGeneration = ++ctx.playbackGeneration;
+        payload.generation = stream.playbackGeneration;
+        payload.loopCount = stream.loopCount;
+    }
 
     if (stream.playbackRateHz && !isEncodedFormat(stream.fileFormat)) {
         payload.playbackRateHz = stream.playbackRateHz;
@@ -857,6 +877,37 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
 
 // ==================== Position Tracking (Heartbeat) ====================
 
+export function refreshLiveSampleImage(ctx: MSSContext, sample: MSSSample): number {
+    const image = sample.fileData;
+    const decoded = sample.decodedData;
+    const at = sample.fileDataAddress ?? 0;
+    if (!image || !decoded || !at || sample.fileDataAllocated || sample.fileFormat !== "sample-info" || sample.formatTag !== 1) return 0;
+    const width = sample.bitsPerSample >> 3;
+    if ((width !== 1 && width !== 2) || sample.blockAlign !== width * Math.max(1, sample.channels)) return 0;
+    const entry = ringBuffers.get(sample.id);
+    if (!entry || entry.streaming || entry.copied !== decoded) return 0;
+    const bytes = decoded.length * width;
+    if (bytes > image.length || CTRL_BLOCK_BYTES + decoded.byteLength > entry.sab.byteLength) return 0;
+    const mem = getMemory(ctx);
+    if (!mem || at + bytes > mem.length) return 0;
+    let lo = -1, hi = -1;
+    for (let i = 0; i < bytes; i++) {
+        if (mem[at + i] !== image[i]) { if (lo < 0) lo = i; hi = i; }
+    }
+    if (lo < 0) return 0;
+    lo -= lo % width;
+    hi = Math.min(bytes, hi - (hi % width) + width);
+    image.set(mem.subarray(at + lo, at + hi), lo);
+    for (let b = lo; b < hi; b += width) {
+        decoded[b / width] = width === 2
+            ? (((image[b] | (image[b + 1] << 8)) << 16) >> 16) / 32768
+            : (image[b] - 128) / 128;
+    }
+    const first = lo / width, last = hi / width;
+    new Float32Array(entry.sab, CTRL_BLOCK_BYTES + first * 4, last - first).set(decoded.subarray(first, last));
+    return hi - lo;
+}
+
 /**
  * Update emulator memory state to reflect current playback positions.
  * Called periodically (20Hz) to keep guest memory synchronized.
@@ -867,6 +918,11 @@ export function updateEmulatorState(ctx: MSSContext): void {
     for (const sample of ctx.samples.values()) {
         if (!sample.fileData) continue;
 
+        if (sample.bufferPlayback) {
+            updateSampleBufferPlayback(ctx, sample);
+            continue;
+        }
+
         tryKickPendingSampleStart(ctx, sample);
 
         if (!sample.isPlaying || !sample.startTime) continue;
@@ -874,6 +930,7 @@ export function updateEmulatorState(ctx: MSSContext): void {
         // Try reading position from ring buffer first
         const rbEntry = ringBuffers.get(sample.id);
         if (rbEntry && !isEncodedFormat(sample.fileFormat)) {
+            refreshLiveSampleImage(ctx, sample);
             const playCursor = getCtrl(rbEntry.sab, CTRL_PLAY_CURSOR);
             const blockAlign = getCtrl(rbEntry.sab, CTRL_BLOCK_ALIGN);
             const newPos = blockAlign > 0 ? Math.floor(playCursor / blockAlign) * (sample.bitsPerSample >> 3 || 2) * sample.channels : playCursor;
@@ -968,6 +1025,8 @@ export function updateEmulatorState(ctx: MSSContext): void {
             }
         }
     }
+
+    serviceQuickAudio(ctx);
 
     // Update streams position tracking
     for (const stream of ctx.streams.values()) {

@@ -12,6 +12,8 @@ import {
     F_INSTRUMENT_DRUMS, F_RGN_OPTION_SELFNONEXCLUSIVE,
     type DlsCollection, type DlsConnection, type DlsInstrument, type DlsRegion, type DlsWave,
 } from "@bottleship/formats/dmusic/dls";
+import { WAVE_FORMAT_OGG_VORBIS } from "@bottleship/formats/dmusic/sf2";
+import { decodeWaveChunks } from "./wave";
 
 /** Frames between envelope/LFO updates; gains ramp linearly across one. */
 const CONTROL_BLOCK = 32;
@@ -116,7 +118,8 @@ function decodeWave(wave: DlsWave): Float32Array {
     const channels = Math.max(1, wave.channels);
     const data = wave.data;
     if (wave.formatTag !== 1) {
-        samples = new Float32Array(0);
+        const decoded = wave.format && decodeWaveChunks(wave.format, data);
+        samples = decoded ? decoded.left.subarray(0, decoded.frames) : new Float32Array(0);
     } else if (wave.bitsPerSample === 8) {
         samples = new Float32Array(Math.floor(data.length / channels));
         for (let i = 0; i < samples.length; i++) samples[i] = (data[i * channels]! - 128) / 128;
@@ -143,11 +146,8 @@ export function setWaveDecoder(decoder: WaveDecoder | null): void {
     waveDecoder = decoder;
 }
 
-function hasUndecodedWaves(collection: DlsCollection, inst: DlsInstrument): boolean {
-    return inst.regions.some((r) => {
-        const wave = collection.waves[r.waveIndex];
-        return wave !== null && wave !== undefined && wave.formatTag !== 1;
-    });
+function hasVorbisWaves(collection: DlsCollection, inst: DlsInstrument): boolean {
+    return inst.regions.some((r) => collection.waves[r.waveIndex]?.formatTag === WAVE_FORMAT_OGG_VORBIS);
 }
 
 function prepareInstrument(collection: DlsCollection, inst: DlsInstrument): PreparedInstrument {
@@ -386,7 +386,7 @@ export class DlsSynth {
         ch.collection = collection;
         ch.patch = patch;
         ch.pendingDecode = null;
-        if (inst && collection && waveDecoder && hasUndecodedWaves(collection, inst)) {
+        if (inst && collection && waveDecoder && hasVorbisWaves(collection, inst)) {
             const token = {};
             ch.pendingDecode = token;
             const refresh = (): void => {

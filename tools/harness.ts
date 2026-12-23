@@ -61,6 +61,7 @@ import { readdirSync } from "node:fs";
 import { readCanvasGeometry } from "./cdp-geometry";
 import { watchWorkerHealth, formatWorkerHealth } from "./cdp-worker-health";
 import { listCrashes, formatCrash } from "./cdp-crashes";
+import { watchConsole } from "./cdp-console";
 import { DEFAULT_TRACE_CATEGORIES } from "./cdp-core";
 import { applyDevice, tap, touchDrag, longPress, twoFingerTap, pinch, touchTimeline, pageShot, type TimelineFinger } from "./cdp-touch";
 import { hostClick, hostMove } from "./cdp-mouse";
@@ -239,6 +240,7 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         const sub = await runPageSteps(session, steps.slice(start, i));
         result.steps.push(...(sub.steps ?? []));
         Object.assign(result.named, sub.named ?? {});
+        if (sub.guestExited && !result.guestExited) result.guestExited = sub.guestExited;
         if (!sub.ok) {
             result.ok = false;
             // The page numbers steps within its batch; re-base onto the whole chain.
@@ -254,7 +256,8 @@ async function execViaCdp(steps: HarnessStep[]): Promise<HarnessRunResult> {
         // replaced the first's evidence.
         const file = artifact(`logs/harness/run-${process.pid}-${++_journalSeq}.harness.ts`);
         await Bun.write(file, runResultToJournal(steps, result));
-        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep})`);
+        const exit = result.guestExited ? `, guest exited code=${result.guestExited.exitCode}` : "";
+        console.log(`[harness] journal -> ${file} (${result.ok ? "ok" : "FAILED at step " + result.error?.atStep}${exit})`);
     } catch { /* logs/ may not exist; non-fatal */ }
     return result;
 }
@@ -643,7 +646,7 @@ async function cmdGridShot(out: string, stepArg?: string): Promise<void> {
     const geo = await readCanvasGeometry(session);
     const inject = `(() => {
         const r = ${JSON.stringify(geo.rect)}, sx = ${geo.scale.x}, sy = ${geo.scale.y};
-        const gw = ${geo.guest.w}, gh = ${geo.guest.h}, dpr = ${geo.dpr};
+        const gw = ${geo.guest.w}, gh = ${geo.guest.h}, ox = ${geo.guest.x}, oy = ${geo.guest.y}, dpr = ${geo.dpr};
         const old = document.getElementById('__bs_grid_overlay'); if (old) old.remove();
         const niceStep = (n) => { const t = n / 12; for (const s of [10,20,25,50,100,200,250,500]) if (s >= t) return s; return 1000; };
         const stp = ${step} > 0 ? ${step} : niceStep(Math.max(gw, gh));
@@ -652,21 +655,21 @@ async function cmdGridShot(out: string, stepArg?: string): Promise<void> {
         ov.width = Math.round(r.w*dpr); ov.height = Math.round(r.h*dpr);
         const c = ov.getContext('2d'); c.scale(dpr, dpr);
         c.font = '11px monospace'; c.textBaseline = 'top'; c.lineWidth = 1;
-        for (let gx=0; gx<=gw; gx+=stp) { const px=gx*sx; c.strokeStyle='rgba(0,234,255,0.30)'; c.beginPath(); c.moveTo(px,0); c.lineTo(px,r.h); c.stroke();
+        for (let gx=Math.ceil(ox/stp)*stp; gx<=ox+gw; gx+=stp) { const px=(gx-ox)*sx; c.strokeStyle='rgba(0,234,255,0.30)'; c.beginPath(); c.moveTo(px,0); c.lineTo(px,r.h); c.stroke();
             c.fillStyle='rgba(0,0,0,0.6)'; c.fillRect(px+1,0,String(gx).length*7+2,12); c.fillStyle='#0ef'; c.fillText(String(gx), px+2, 1); }
-        for (let gy=0; gy<=gh; gy+=stp) { const py=gy*sy; c.strokeStyle='rgba(0,234,255,0.30)'; c.beginPath(); c.moveTo(0,py); c.lineTo(r.w,py); c.stroke();
+        for (let gy=Math.ceil(oy/stp)*stp; gy<=oy+gh; gy+=stp) { const py=(gy-oy)*sy; c.strokeStyle='rgba(0,234,255,0.30)'; c.beginPath(); c.moveTo(0,py); c.lineTo(r.w,py); c.stroke();
             c.fillStyle='rgba(0,0,0,0.6)'; c.fillRect(0,py+1,String(gy).length*7+2,12); c.fillStyle='#0ef'; c.fillText(String(gy), 1, py+2); }
         let controls = [];
         // dialogs() may be async (RPC) → only use a synchronously-available array.
         try { const d = window.__BS__.harness.dialogs && window.__BS__.harness.dialogs(); if (Array.isArray(d)) controls = d; } catch (e) {}
         for (const ctl of controls) {
             if (!ctl || typeof ctl.x !== 'number') continue;
-            const x=ctl.x*sx, y=ctl.y*sy, w=(ctl.w||0)*sx, h=(ctl.h||0)*sy;
+            const x=(ctl.x-ox)*sx, y=(ctl.y-oy)*sy, w=(ctl.w||0)*sx, h=(ctl.h||0)*sy;
             c.strokeStyle='rgba(255,210,0,0.9)'; c.strokeRect(x,y,w,h);
             const cx=(ctl.cx!=null?ctl.cx:ctl.x+(ctl.w||0)/2), cy=(ctl.cy!=null?ctl.cy:ctl.y+(ctl.h||0)/2);
             const lbl=(ctl.text||ctl.cls||'')+' ('+Math.round(cx)+','+Math.round(cy)+')';
             c.fillStyle='rgba(0,0,0,0.7)'; c.fillRect(x, y-12, c.measureText(lbl).width+4, 12); c.fillStyle='#fd0'; c.fillText(lbl, x+2, y-12);
-            c.fillStyle='#fd0'; c.beginPath(); c.arc(cx*sx, cy*sy, 3, 0, 7); c.fill();
+            c.fillStyle='#fd0'; c.beginPath(); c.arc((cx-ox)*sx, (cy-oy)*sy, 3, 0, 7); c.fill();
         }
         document.body.appendChild(ov);
         return { ok:true, step:stp, controls:controls.length };
@@ -683,7 +686,7 @@ async function cmdGridShot(out: string, stepArg?: string): Promise<void> {
     const file = out || artifact("logs/harness-gridshot.png");
     await Bun.write(file, Buffer.from(shot.result?.data ?? "", "base64"));
     await pageEval(session, "(()=>{const o=document.getElementById('__bs_grid_overlay');if(o)o.remove();return 1})()", { timeoutMs: 5000 }).catch(() => {});
-    console.log(`gridShot -> ${file}  guest=${geo.guest.w}x${geo.guest.h} step=${meta.step}px controls=${meta.controls}`);
+    console.log(`gridShot -> ${file}  guest=${geo.guest.w}x${geo.guest.h}@${geo.guest.x},${geo.guest.y} step=${meta.step}px controls=${meta.controls}`);
     console.log(`  read a feature's (x,y) off the grid (GUEST pixels), then: bun tools/harness.ts clickAt <x> <y>`);
 }
 
@@ -762,7 +765,11 @@ async function cmdTrace(secondsArg?: string, out?: string, ...rest: string[]): P
                 );
             }
             : undefined,
-        during: noMark ? undefined : async () => {
+        during: async () => {
+            // Names the emulator and split-render workers in the trace (analyze-trace --thread split-render).
+            await execViaCdp([{ cmd: "threadMarks", args: [], opts: { timeoutMs: 10_000 } } as unknown as HarnessStep])
+                .catch((e) => console.warn(`  threadMarks failed (workers stay unnamed in the trace): ${e}`));
+            if (noMark) return;
             try {
                 // Raced, because the page-batch budget has a 300 s floor: when the worker is
                 // dead this hook otherwise blocks for five minutes INSIDE the recording
@@ -946,6 +953,27 @@ async function cmdRegress(rest: string[]): Promise<void> {
     }
 }
 
+/** `console [sec] [--all] [--raw]` — the browser console of the page and the emulator worker over
+ *  a window (errors/warnings/exceptions; `--all` adds log/info), deduplicated by template.
+ *  `--raw` streams full messages as NDJSON with the original CDP timestamp in epoch ms.
+ *  Runtime.enable replays what the console already buffered, so earlier messages show too. */
+async function cmdConsole(args: string[]): Promise<void> {
+    const seconds = Number(args.find((a) => !a.startsWith("--")) ?? 5);
+    const levels = args.includes("--all")
+        ? new Set(["error", "warning", "assert", "log", "info", "debug"])
+        : undefined;
+    const session = await ensureSession();
+    if (args.includes("--raw")) {
+        await watchConsole(session, seconds, { levels, onRaw: event => console.log(JSON.stringify(event)) });
+        return;
+    }
+    const r = await watchConsole(session, seconds, { levels });
+    console.log(`console: ${r.total} message(s), ${r.templates.length} distinct, over ${seconds}s (+ buffered)`);
+    for (const t of r.templates.slice(0, 40)) {
+        console.log(`${String(t.count).padStart(6)}  [${t.realm}/${t.level}] ${t.sample.replace(/\s+/g, " ").slice(0, 400)}${t.where ? `  @ ${t.where}` : ""}`);
+    }
+}
+
 /** reload — hard-reload the page (replaces cdp-reload; HMR is off, so reload to pick up worker edits). */
 async function cmdReload(): Promise<void> {
     const session = await ensureSession();
@@ -1011,9 +1039,10 @@ async function main(): Promise<void> {
         case "workers": await cmdWorkers(rest); break;
         case "crashes": await cmdCrashes(rest); break;
         case "reload": await cmdReload(); break;
+        case "console": await cmdConsole(rest); break;
         case "regress": await cmdRegress(rest); break;
         case undefined:
-            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|crashes [minutes]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
+            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
             process.exit(0);
             break;
         // Any other token is dispatched as a harness RPC command (report, stubs, backtrace,

@@ -19,6 +19,7 @@
  */
 import fs from "fs";
 import path from "path";
+import type { DeploymentConfig } from "../src/deployment-config";
 import type { WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 
 interface StandGame {
@@ -41,6 +42,8 @@ interface StandConfig {
     allowedBrowsers?: string[];
     /** Copy shown to a visitor on a browser this stand does not admit. */
     blockedMessage?: string;
+    /** Override the build’s General MIDI bank URLs. An empty list disables shared banks. */
+    soundFonts?: string[];
     /** Default for every game: download bundles to OPFS before starting (no on-demand
      *  streaming). Worth it wherever range round-trips cost real latency. Per-game
      *  `preload` overrides it. */
@@ -103,13 +106,18 @@ const catalog = config.games.map((g) => {
 
 fs.writeFileSync(path.join(distOut, "games-catalog.json"), JSON.stringify(catalog, null, 2) + "\n");
 
-// Deployment policy (src/deployment-config.ts). Only written when the stand asks for one —
-// the public build ships no such file and stays capability-gated.
-if (config.allowedBrowsers?.length) {
-    fs.writeFileSync(
-        path.join(distOut, "deployment.json"),
-        JSON.stringify({ allowedBrowsers: config.allowedBrowsers, blockedMessage: config.blockedMessage }, null, 2) + "\n",
-    );
+// Apply stand overrides to the deployment settings copied from the build.
+if (config.allowedBrowsers?.length || config.soundFonts !== undefined) {
+    const deploymentPath = path.join(distOut, "deployment.json");
+    const deployment: DeploymentConfig = fs.existsSync(deploymentPath)
+        ? JSON.parse(fs.readFileSync(deploymentPath, "utf8"))
+        : {};
+    if (config.allowedBrowsers?.length) {
+        deployment.allowedBrowsers = config.allowedBrowsers;
+        deployment.blockedMessage = config.blockedMessage;
+    }
+    if (config.soundFonts !== undefined) deployment.soundFonts = config.soundFonts;
+    fs.writeFileSync(deploymentPath, JSON.stringify(deployment, null, 2) + "\n");
 }
 fs.copyFileSync(path.join(REPO, "deploy", "server.ts"), path.join(out, "server.ts"));
 fs.copyFileSync(path.join(REPO, "deploy", "wgb-etag.ts"), path.join(out, "wgb-etag.ts"));

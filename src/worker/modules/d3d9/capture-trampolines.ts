@@ -1,5 +1,5 @@
 // Guest-side WBUF-ring trampoline emitters for high-volume D3D9 setter/draw paths:
-// value-shadow skip, owner-disarm scalar, struct-capture and DrawPrimitiveUP capture.
+// value-shadow skip, state-block shadow copy, struct-capture and DrawPrimitiveUP capture.
 // Codegen primitives are module-agnostic; registrations are the D3D9 device wave.
 // Byte layout pinned by tools/tests/thunk-stub-emitters.test.ts.
 // Caller: thunk-dispatcher's register*WriteBufferFunction family, passing
@@ -7,6 +7,12 @@
 
 import { Logger, LogCategory } from '../../core/logger';
 import { stubsPreserveEflags, type StubAllocator } from '../../core/thunking/thunk-memory-manager';
+
+/** this, Offset, Size, ppData, Flags. */
+export const MAPPED_LOCK_ARGS = 5;
+
+/** "Unknown" in a shadow slot: the next set of that slot passes through. */
+export const SHADOW_SENTINEL = 0x80000000;
 
 /**
  * Describes a high-volume, idempotent stdcall setter that a module wants to short-circuit in
@@ -44,8 +50,10 @@ export interface ShadowTrampolineSpec {
  * Coherence invariant the caller must uphold (the only way to behave wrong): the shadow must
  * NEVER report equality when the real state differs. The shadow starts at a SENTINEL so the
  * first set of every slot passes through; the caller re-seeds/invalidates it on any external
- * state reset. The single-owner fast path (lastOwnerGlobal) routes any other/unknown owner
- * straight to the ring-write (no shadow), keeping it generic and safe for multi-owner cases.
+ * state reset. Every 32-bit pattern is a legal state value, the sentinel included, so a set
+ * of the sentinel value itself is never skipped. The single-owner fast path (lastOwnerGlobal)
+ * routes any other/unknown owner straight to the ring-write (no shadow), keeping it generic and
+ * safe for multi-owner cases.
  *
  * On entry the setter's OUT-trap stub prologue has already run `mov eax, funcId`, so
  * EAX = funcId and the stdcall args are on the stack at [ESP+4..]. The caller points the
@@ -57,6 +65,9 @@ export interface ShadowTrampolineSpec {
  * @param lastOwnerGlobal guest-RAM addr of a shared u32 holding the "active owner" pointer
  *        (e.g. the bound COM device `this`); the caller owns/seeds it. Args matched against it
  *        come from stdcall arg 0. Pass 0 to disable the owner gate (always shadow).
+ * @param liveTable data region of a table already in use for this setter, with the same
+ *        slotCount: the new code compares against it as it stands. Slot addresses then survive a
+ *        re-registration, which state-block shadow lists depend on. 0 allocates a fresh table.
  */
 export function writeShadowTrampoline(
     allocator: StubAllocator,
@@ -66,27 +77,27 @@ export function writeShadowTrampoline(
     capacity: number,
     lastOwnerGlobal: number,
     spec: ShadowTrampolineSpec,
+    liveTable = 0,
 ): {
     trampAddr: number; shadowBase: number; slotCount: number; sentinel: number;
     skipCounterAddr: number;
     dataRegionBase: number; dataRegionEnd: number;
     codeRegionBase: number; codeRegionEnd: number;
 } {
-    const SENTINEL = 0x80000000; // "never set" marker; caller overwrites with seeded defaults
     const { argCount, valueArgIndex, slotCount, keyParts } = spec;
 
     // --- shadow table in guest RAM (THUNK_DATA, rw): [+0]=u32 skip counter, [+4..]=slots ---
     // The skip is invisible to JS by design (the trampoline RETs in guest code), so the
     // trampoline bumps this counter on each skip — the only direct A/B signal of the win.
     const DATA_SIZE = 4 + slotCount * 4;
-    const dataRegionBase = allocator.alloc(DATA_SIZE, 'THUNK_DATA', 'rw');
+    const dataRegionBase = liveTable || allocator.alloc(DATA_SIZE, 'THUNK_DATA', 'rw');
     const skipCounterAddr = dataRegionBase;
     const shadowBase = dataRegionBase + 4;
-    {
+    if (!liveTable) {
         const m = getMemory();
         const d = new DataView(m.buffer, m.byteOffset, m.byteLength);
         d.setUint32(skipCounterAddr, 0, true);
-        for (let i = 0; i < slotCount; i++) d.setUint32(shadowBase + i * 4, SENTINEL, true);
+        for (let i = 0; i < slotCount; i++) d.setUint32(shadowBase + i * 4, SHADOW_SENTINEL, true);
     }
 
     // --- code region (THUNK_CODE, rx) ---
@@ -175,8 +186,11 @@ export function writeShadowTrampoline(
     if (pf) w8(0x9D);
     w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);
 
-    // .skip: inc [skipCounter]; pop ecx; pop ebx; pop edx; xor eax,eax; [popfd]; ret retPop
+    // .skip: cmp ecx,SENTINEL; je .ringwrite; inc [skipCounter]; pop ecx; pop ebx; pop edx;
+    //        xor eax,eax; [popfd]; ret retPop
     const skipAddr = off;
+    w8(0x81); w8(0xF9); w32(SHADOW_SENTINEL);
+    w8(0x0F); w8(0x84); ringPatch.push(off); w32(0);
     w8(0xFF); w8(0x05); w32(skipCounterAddr);  // inc dword [skipCounterAddr]
     w8(0x59); w8(0x5B); w8(0x5A);
     w8(0x31); w8(0xC0);
@@ -194,13 +208,14 @@ export function writeShadowTrampoline(
     for (const p of ringPatch) dv.setInt32(p, ringAddr - (p + 4), true);
     dv.setInt32(skipPatch, skipAddr - (skipPatch + 4), true);
     dv.setInt32(ovfPatch, ovfAddr - (ovfPatch + 4), true);
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeShadowTrampoline: code overflow');
 
     Logger.log(LogCategory.SYSTEM,
         `Shadow trampoline emitted: 0x${trampStart.toString(16)} ` +
         `(argCount=${argCount} valueArg=${valueArgIndex} slots=${slotCount} shadow@0x${shadowBase.toString(16)})`);
 
     return {
-        trampAddr: trampStart, shadowBase, slotCount, sentinel: SENTINEL,
+        trampAddr: trampStart, shadowBase, slotCount, sentinel: SHADOW_SENTINEL,
         skipCounterAddr,
         dataRegionBase, dataRegionEnd: dataRegionBase + DATA_SIZE,
         codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE,
@@ -223,6 +238,9 @@ export function writeShadowTrampoline(
  * JS handler's address-keyed registry increments the new object there too — and a freed
  * block not yet recycled takes a write that allocateComObject's zero-fill erases.
  *
+ * OWNER (`ownerField`): an object that keeps no count of its own names the one that does. The
+ * gate stays on `this`; the word it holds is ours, so the object it names is live while `this` is.
+ *
  * VERIFY MODE (`predictAddr !== 0`) mutates NOTHING: it computes the value the real stub
  * WOULD have returned, stores it at `predictAddr` (with a validity byte at `predictAddr+4`),
  * and falls through to the OUT trap so the JS handler still does the work and can compare.
@@ -235,6 +253,8 @@ export function writeIncRefStubTrampoline(
         fieldOffset: number;
         popBytes: number;
         expectVtableAddr: number;
+        /** `this[ownerField]` names the object whose count moves; 0 there traps. */
+        ownerField?: number;
         /** 0 = live stub; non-zero = non-mutating oracle writing its prediction here. */
         predictAddr?: number;
     },
@@ -243,6 +263,10 @@ export function writeIncRefStubTrampoline(
     const predictAddr = spec.predictAddr ?? 0;
     if (fieldOffset < 0 || fieldOffset > 0x7f) {
         throw new Error(`writeIncRefStubTrampoline: fieldOffset ${fieldOffset} needs a disp8`);
+    }
+    const ownerField = spec.ownerField;
+    if (ownerField !== undefined && (ownerField < 0 || ownerField > 0x7f)) {
+        throw new Error(`writeIncRefStubTrampoline: ownerField ${ownerField} needs a disp8`);
     }
     const CODE_SIZE = 96;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
@@ -267,6 +291,11 @@ export function writeIncRefStubTrampoline(
     w8(0x8B); w8(0x11);                                       // mov edx, [ecx]
     w8(0x3B); w8(0x15); w32(expectVtableAddr);                // cmp edx, [expectVtableAddr]
     w8(0x0F); w8(0x85); outPatch.push(off); w32(0);           // jne .out
+    if (ownerField !== undefined) {
+        w8(0x8B); w8(0x49); w8(ownerField);                   // mov ecx, [ecx+owner]
+        w8(0x85); w8(0xC9);                                   // test ecx, ecx
+        w8(0x0F); w8(0x84); outPatch.push(off); w32(0);       // jz .out
+    }
     if (predictAddr) {
         w8(0x8B); w8(0x51); w8(fieldOffset);                  // mov edx, [ecx+off]
         w8(0x42);                                             // inc edx
@@ -332,6 +361,8 @@ export function writeDecRefStubTrampoline(
         fieldOffset: number;
         popBytes: number;
         expectVtableAddr: number;
+        /** `this[ownerField]` names the object whose count moves; 0 there traps. */
+        ownerField?: number;
         /** 0 = live stub; non-zero = non-mutating oracle writing its prediction here. */
         predictAddr?: number;
     },
@@ -340,6 +371,10 @@ export function writeDecRefStubTrampoline(
     const predictAddr = spec.predictAddr ?? 0;
     if (fieldOffset < 0 || fieldOffset > 0x7f) {
         throw new Error(`writeDecRefStubTrampoline: fieldOffset ${fieldOffset} needs a disp8`);
+    }
+    const ownerField = spec.ownerField;
+    if (ownerField !== undefined && (ownerField < 0 || ownerField > 0x7f)) {
+        throw new Error(`writeDecRefStubTrampoline: ownerField ${ownerField} needs a disp8`);
     }
     const CODE_SIZE = 96;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
@@ -364,6 +399,11 @@ export function writeDecRefStubTrampoline(
     w8(0x8B); w8(0x11);                                       // mov edx, [ecx]
     w8(0x3B); w8(0x15); w32(expectVtableAddr);                // cmp edx, [expectVtableAddr]
     w8(0x0F); w8(0x85); outPatch.push(off); w32(0);           // jne .out
+    if (ownerField !== undefined) {
+        w8(0x8B); w8(0x49); w8(ownerField);                   // mov ecx, [ecx+owner]
+        w8(0x85); w8(0xC9);                                   // test ecx, ecx
+        w8(0x0F); w8(0x84); outPatch.push(off); w32(0);       // jz .out
+    }
     w8(0x8B); w8(0x51); w8(fieldOffset);                      // mov edx, [ecx+off]
     if (predictAddr) {
         w8(0x89); w8(0x15); w32(predictAddr);                 // mov [predict], edx (the raw count)
@@ -402,79 +442,271 @@ export function writeDecRefStubTrampoline(
     return { trampAddr, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 
+/** "Unknown" in a constant slot. Its own marker, because the scalar one is -0.0, which a title
+ *  puts in matrices all the time; this one is a signalling NaN. */
+export const CONSTANT_SHADOW_SENTINEL = 0x7fa5c3e1;
+
 /**
- * GENERIC scalar WBUF trampoline that additionally DISARMS the setter-shadow owner gate
- * (one `mov dword [ownerGlobal], 0`) before writing its ring entry. For ring-deferred
- * operations that WRITE state the shadow tables mirror (the canonical case: D3D9
- * IDirect3DStateBlock9_Apply): with the owner zeroed, every subsequent shadowed setter
- * takes its owner-mismatch path straight to the ring (correct program order, no
- * stale-shadow skip) until the operation's DRAIN handler re-arms the owner
- * (dispatcher.setShadowOwner) after syncing the shadows. The overflow path falls back
- * to the OUT trap — the operation then runs synchronously at the trap (drain-first),
- * so no disarm is needed there and none is emitted on that path.
+ * Value shadow for Set*ShaderConstantF(this, StartRegister, pConstantData, Vector4fCount): a
+ * call whose registers all hold the incoming bits returns in guest code; any other one updates
+ * the table and writes the ordinary shader-constant ring entry (funcId, this, start, count,
+ * float bits captured at the call).
  *
- * Same entry contract as writeWriteBufTrampolines (EAX = funcId, stdcall args at
- * [ESP+4..]); scalar args only.
+ * The table covers the first `registers` registers. A call past them does not touch it and goes
+ * to the ring; one that straddles the end takes the OUT trap, where JS writes the covered part
+ * back. So do an empty call, one of more than 256 registers, and a full ring.
+ *
+ * Coherence and `liveTable` are those of writeShadowTrampoline; the table layout is the same
+ * (skip counter, then one dword per slot), so shadow lists can name its slots.
  */
-export function writeOwnerDisarmScalarTrampoline(
+export function writeConstantShadowTrampoline(
     allocator: StubAllocator,
     getMemory: () => Uint8Array,
     ctrlAddr: number,
     dataBase: number,
     capacity: number,
-    argCount: number,
     ownerGlobalAddr: number,
+    registers: number,
+    liveTable = 0,
+): {
+    trampAddr: number; shadowBase: number; slotCount: number; sentinel: number; skipCounterAddr: number;
+    codeRegionBase: number; codeRegionEnd: number;
+} {
+    const slotCount = registers * 4;
+    const skipCounterAddr = liveTable || allocator.alloc(4 + slotCount * 4, 'THUNK_DATA', 'rw');
+    const shadowBase = skipCounterAddr + 4;
+    const CODE_SIZE = 448;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    if (!liveTable) {
+        dv.setUint32(skipCounterAddr, 0, true);
+        for (let i = 0; i < slotCount; i++) dv.setUint32(shadowBase + i * 4, CONSTANT_SHADOW_SENTINEL, true);
+    }
+
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // funcId, ebx, edi, esi [+ flags] + retAddr
+    const THIS = 20 + pf, START = 24 + pf, DATA = 28 + pf, COUNT = 32 + pf;
+    const toOut: number[] = [], toRing: number[] = [], toChanged: number[] = [];
+    const jcc = (cc: number, sites: number[]) => { w8(0x0F); w8(cc); sites.push(off); w32(0); };
+    const land = (sites: number[]) => { for (const p of sites) dv.setInt32(p, off - (p + 4), true); };
+    const leave = (skipFuncId: boolean) => {
+        if (skipFuncId) { w8(0x83); w8(0xC4); w8(4); }        // add esp, 4 (funcId)
+        else w8(0x58);                                        // pop eax (funcId)
+        w8(0x5B); w8(0x5F); w8(0x5E);                         // pop ebx,edi,esi
+    };
+    const retOk = () => {
+        leave(true);
+        w8(0xBA); w32(0xB077);                                // mov edx, 0xB077
+        w8(0x31); w8(0xC0);                                   // xor eax, eax
+        if (pf) w8(0x9D);                                     // popfd
+        w8(0xC2); w8(16); w8(0);                              // ret 16
+    };
+    /** Ring entry for ECX = register count; `table` also writes the copied dwords through EBX. */
+    const ringWrite = (table: boolean) => {
+        w8(0x8B); w8(0x15); w32(ctrlAddr);                    // mov edx, [ctrlAddr]
+        w8(0x89); w8(0xC8);                                   // mov eax, ecx
+        w8(0xC1); w8(0xE0); w8(4);                            // shl eax, 4
+        w8(0x83); w8(0xC0); w8(16);                           // add eax, 16 (entry bytes)
+        w8(0x01); w8(0xD0);                                   // add eax, edx
+        w8(0x3D); w32(capacity);                              // cmp eax, capacity
+        jcc(0x87, toOut);                                     // ja .out
+        w8(0xBF); w32(dataBase);                              // mov edi, dataBase
+        w8(0x01); w8(0xD7);                                   // add edi, edx
+        w8(0xA3); w32(ctrlAddr);                              // mov [ctrlAddr], eax
+        w8(0x8B); w8(0x04); w8(0x24);                         // mov eax, [esp] (funcId)
+        w8(0x89); w8(0x07);                                   // mov [edi], eax
+        w8(0x8B); w8(0x44); w8(0x24); w8(THIS);               // mov eax, [esp+this]
+        w8(0x89); w8(0x47); w8(4);                            // mov [edi+4], eax
+        w8(0x8B); w8(0x44); w8(0x24); w8(START);              // mov eax, [esp+start]
+        w8(0x89); w8(0x47); w8(8);                            // mov [edi+8], eax
+        w8(0x89); w8(0x4F); w8(12);                           // mov [edi+12], ecx
+        w8(0x8B); w8(0x74); w8(0x24); w8(DATA);               // mov esi, [esp+data]
+        w8(0xC1); w8(0xE1); w8(2);                            // shl ecx, 2 (dwords)
+        const copy = off;                                     // .copy: ecx counts down, 1-based
+        w8(0x8B); w8(0x44); w8(0x8E); w8(0xFC);               // mov eax, [esi+ecx*4-4]
+        w8(0x89); w8(0x44); w8(0x8F); w8(12);                 // mov [edi+ecx*4+12], eax
+        if (table) { w8(0x89); w8(0x44); w8(0x8B); w8(0xFC); } // mov [ebx+ecx*4-4], eax
+        w8(0x49);                                             // dec ecx
+        w8(0x75); w8(copy - (off + 1));                       // jnz .copy
+        retOk();
+    };
+
+    const trampAddr = off;
+    if (pf) w8(0x9C);                                         // pushfd
+    w8(0x56); w8(0x57); w8(0x53); w8(0x50);                   // push esi,edi,ebx,eax
+    w8(0x8B); w8(0x4C); w8(0x24); w8(COUNT);                  // mov ecx, [esp+count]
+    w8(0x8D); w8(0x41); w8(0xFF);                             // lea eax, [ecx-1]
+    w8(0x3D); w32(256);                                       // cmp eax, 256
+    jcc(0x83, toOut);                                         // jae .out (0 or more than 256)
+    w8(0x8B); w8(0x5C); w8(0x24); w8(START);                  // mov ebx, [esp+start]
+    w8(0x81); w8(0xFB); w32(registers);                       // cmp ebx, registers
+    jcc(0x83, toRing);                                        // jae .ring
+    w8(0x8D); w8(0x04); w8(0x0B);                             // lea eax, [ebx+ecx]
+    w8(0x3D); w32(registers);                                 // cmp eax, registers
+    jcc(0x87, toOut);                                         // ja .out (straddles the table)
+    w8(0x8B); w8(0x44); w8(0x24); w8(THIS);                   // mov eax, [esp+this]
+    w8(0x3B); w8(0x05); w32(ownerGlobalAddr);                 // cmp eax, [ownerGlobal]
+    jcc(0x85, toRing);                                        // jne .ring
+    w8(0xC1); w8(0xE3); w8(4);                                // shl ebx, 4
+    w8(0x81); w8(0xC3); w32(shadowBase);                      // add ebx, shadowBase
+    w8(0x8B); w8(0x74); w8(0x24); w8(DATA);                   // mov esi, [esp+data]
+    w8(0xC1); w8(0xE1); w8(2);                                // shl ecx, 2 (dwords)
+    const compare = off;                                      // .compare: ecx counts down, 1-based
+    w8(0x8B); w8(0x44); w8(0x8E); w8(0xFC);                   // mov eax, [esi+ecx*4-4]
+    w8(0x3B); w8(0x44); w8(0x8B); w8(0xFC);                   // cmp eax, [ebx+ecx*4-4]
+    jcc(0x85, toChanged);                                     // jne .changed
+    w8(0x3D); w32(CONSTANT_SHADOW_SENTINEL);                  // cmp eax, SENTINEL
+    jcc(0x84, toChanged);                                     // je .changed
+    w8(0x49);                                                 // dec ecx
+    w8(0x75); w8(compare - (off + 1));                        // jnz .compare
+    w8(0xFF); w8(0x05); w32(skipCounterAddr);                 // inc dword [skipCounter]
+    retOk();
+
+    land(toChanged);                                          // .changed:
+    w8(0x8B); w8(0x4C); w8(0x24); w8(COUNT);                  // mov ecx, [esp+count]
+    ringWrite(true);
+    land(toRing);                                             // .ring: (ecx = count)
+    ringWrite(false);
+
+    land(toOut);                                              // .out: OUT-trap fallback
+    leave(false);
+    if (pf) w8(0x9D);                                         // popfd
+    w8(0xBA); w32(0xB077);                                    // mov edx, 0xB077
+    w8(0xEF);                                                 // out dx, eax (EAX = funcId)
+    w8(0xC2); w8(16); w8(0);                                  // ret 16
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeConstantShadowTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM,
+        `Constant shadow trampoline emitted: 0x${trampAddr.toString(16)} (registers=${registers} shadow@0x${shadowBase.toString(16)})`);
+    return {
+        trampAddr, shadowBase, slotCount, sentinel: CONSTANT_SHADOW_SENTINEL, skipCounterAddr,
+        codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE,
+    };
+}
+
+/**
+ * A shadow list: the shadow-table slots one object saves and restores, in guest memory.
+ *   +0  owner the list may be used under (the owner gate's value), or SHADOW_LIST_STALE
+ *   +4  pair count
+ *   +8  pairs of { slot address, saved value }
+ */
+export const SHADOW_LIST_HEADER = 8;
+/** Never an owner pointer and never the closed gate (0), so it matches no gate value. */
+export const SHADOW_LIST_STALE = 1;
+
+/**
+ * WBUF trampoline for a one-argument stdcall method (`this`) whose ring-deferred work READS
+ * ('save') or WRITES ('restore') state that the setter shadows mirror; the canonical pair is
+ * IDirect3DStateBlock9 Capture and Apply. The shadows are compared at CALL time, so the saved
+ * values have to reach the tables before the guest's next setter, not when the ring drains:
+ * the trampoline copies between the tables and the shadow list at `[this + listField]`, then
+ * writes the ordinary ring entry that performs the operation.
+ *
+ * The copy runs only while the owner gate holds the list's owner. Otherwise the tables do not
+ * mirror this object's owner at this point of the ring:
+ *  - 'save' marks the list stale, so the object is not restored from it until JS refreshes it;
+ *  - 'restore' closes the gate, which routes every later setter to the ring until the drain has
+ *    applied the operation and reopens the gate. An object without a list takes the same path.
+ *
+ * Entry contract as in writeWriteBufTrampolines. A full ring falls back to the OUT trap, where
+ * the operation runs in JS after the drain and writes the tables itself.
+ */
+export function writeShadowListTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+    spec: { mode: 'save' | 'restore'; listField: number; ownerGlobalAddr: number },
 ): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
-    const CODE_SIZE = 128;
+    const { mode, listField, ownerGlobalAddr } = spec;
+    if (listField < 0 || listField > 0x7f) {
+        throw new Error(`writeShadowListTrampoline: listField ${listField} needs a disp8`);
+    }
+    const CODE_SIZE = 160;
     const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
     const mem = getMemory();
     const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     let off = codeRegionBase;
     const w8 = (v: number) => { mem[off++] = v & 0xFF; };
     const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
-    const capacityLimit = capacity - 36;
-    const bytesToPop = argCount * 4;
+    const rel8 = (at: number, target: number) => { mem[at] = (target - (at + 1)) & 0xFF; };
     const pf = stubsPreserveEflags() ? 4 : 0;
+    const thisDisp = 20 + pf; // 4 pushes [+ flags] + retAddr
+    const noList: number[] = [];
 
     const trampAddr = off;
-    // [pushfd]; push edx; push ebx
-    if (pf) w8(0x9C);
-    w8(0x52); w8(0x53);
-    // mov edx, [ctrlAddr]; cmp edx, capacityLimit; jge .overflow
-    w8(0x8B); w8(0x15); w32(ctrlAddr);
-    w8(0x81); w8(0xFA); w32(capacityLimit);
-    w8(0x0F); w8(0x8D); const jgePatchOff = off; w32(0);
-    // mov dword [ownerGlobalAddr], 0 — disarm shadow skipping until drain re-arms
-    w8(0xC7); w8(0x05); w32(ownerGlobalAddr); w32(0);
-    // mov ebx, dataBase; add ebx, edx; mov [ebx], eax (funcId)
-    w8(0xBB); w32(dataBase);
-    w8(0x03); w8(0xDA);
-    w8(0x89); w8(0x03);
-    for (let i = 0; i < argCount; i++) {
-        // mov eax, [esp + 12 + pf + i*4]; mov [ebx + (i+1)*4], eax
-        w8(0x8B); w8(0x44); w8(0x24); w8(12 + pf + i * 4);
-        w8(0x89); w8(0x43); w8((i + 1) * 4);
+    if (pf) w8(0x9C);                                         // pushfd
+    w8(0x52); w8(0x53); w8(0x51); w8(0x56);                   // push edx,ebx,ecx,esi
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                        // mov edx, [ctrlAddr]
+    w8(0x81); w8(0xFA); w32(capacity - 36);                   // cmp edx, capacityLimit
+    w8(0x0F); w8(0x8D); const ovfPatch = off; w32(0);         // jge .overflow
+    w8(0x8B); w8(0x74); w8(0x24); w8(thisDisp);               // mov esi, [esp+this]
+    w8(0x85); w8(0xF6);                                       // test esi, esi
+    w8(0x74); noList.push(off); w8(0);                        // jz .nolist
+    w8(0x8B); w8(0x76); w8(listField);                        // mov esi, [esi+listField]
+    w8(0x85); w8(0xF6);                                       // test esi, esi
+    w8(0x74); noList.push(off); w8(0);                        // jz .nolist
+    w8(0x8B); w8(0x0E);                                       // mov ecx, [esi] (list owner)
+    w8(0x3B); w8(0x0D); w32(ownerGlobalAddr);                 // cmp ecx, [ownerGlobal]
+    w8(0x75); const foreignPatch = off; w8(0);                // jne .foreign
+    w8(0x8B); w8(0x4E); w8(0x04);                             // mov ecx, [esi+4] (pair count)
+    w8(0x85); w8(0xC9);                                       // test ecx, ecx
+    w8(0x74); const emptyPatch = off; w8(0);                  // jz .ringwrite
+    const loopAddr = off;                                     // .pair: ecx counts down, 1-based
+    w8(0x8B); w8(0x1C); w8(0xCE);                             // mov ebx, [esi+ecx*8] (slot address)
+    if (mode === 'save') {
+        w8(0x8B); w8(0x13);                                   // mov edx, [ebx]
+        w8(0x89); w8(0x54); w8(0xCE); w8(0x04);               // mov [esi+ecx*8+4], edx
+    } else {
+        w8(0x8B); w8(0x54); w8(0xCE); w8(0x04);               // mov edx, [esi+ecx*8+4]
+        w8(0x89); w8(0x13);                                   // mov [ebx], edx
     }
-    // add dword [ctrlAddr], stride
-    w8(0x83); w8(0x05); w32(ctrlAddr); w8((argCount + 1) * 4);
-    // pop ebx; pop edx; mov edx,0xB077; xor eax,eax; [popfd]; ret N
-    w8(0x5B); w8(0x5A);
-    w8(0xBA); w32(0xB077);
-    w8(0x31); w8(0xC0);
-    if (pf) w8(0x9D);
-    w8(0xC2); w8(bytesToPop & 0xFF); w8((bytesToPop >> 8) & 0xFF);
-    // .overflow: pop ebx; pop edx; [popfd]; mov edx,0xB077; out dx,eax; ret N
-    const overflowAddr = off;
-    w8(0x5B); w8(0x5A);
-    if (pf) w8(0x9D);
-    w8(0xBA); w32(0xB077);
-    w8(0xEF);
-    w8(0xC2); w8(bytesToPop & 0xFF); w8((bytesToPop >> 8) & 0xFF);
-    dv.setInt32(jgePatchOff, overflowAddr - (jgePatchOff + 4), true);
+    w8(0x49);                                                 // dec ecx
+    w8(0x75); rel8(off, loopAddr); off++;                     // jnz .pair
+    w8(0xEB); const copiedPatch = off; w8(0);                 // jmp .ringwrite
 
+    let joins: number[];
+    if (mode === 'save') {
+        rel8(foreignPatch, off);                              // .foreign:
+        w8(0xC7); w8(0x06); w32(SHADOW_LIST_STALE);           // mov dword [esi], STALE
+        joins = noList;                                       // .nolist = .ringwrite
+    } else {
+        rel8(foreignPatch, off);                              // .foreign: .nolist:
+        for (const p of noList) rel8(p, off);
+        w8(0xC7); w8(0x05); w32(ownerGlobalAddr); w32(0);     // mov dword [ownerGlobal], 0
+        joins = [];
+    }
+
+    for (const p of [emptyPatch, copiedPatch, ...joins]) rel8(p, off); // .ringwrite:
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                        // mov edx, [ctrlAddr]
+    w8(0xBB); w32(dataBase);                                  // mov ebx, dataBase
+    w8(0x03); w8(0xDA);                                       // add ebx, edx
+    w8(0x89); w8(0x03);                                       // mov [ebx], eax (funcId)
+    w8(0x8B); w8(0x44); w8(0x24); w8(thisDisp);               // mov eax, [esp+this]
+    w8(0x89); w8(0x43); w8(0x04);                             // mov [ebx+4], eax
+    w8(0x83); w8(0x05); w32(ctrlAddr); w8(8);                 // add dword [ctrlAddr], 8
+    w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);                   // pop esi,ecx,ebx,edx
+    w8(0xBA); w32(0xB077);                                    // mov edx, 0xB077
+    w8(0x31); w8(0xC0);                                       // xor eax, eax
+    if (pf) w8(0x9D);                                         // popfd
+    w8(0xC2); w8(4); w8(0);                                   // ret 4
+
+    dv.setInt32(ovfPatch, off - (ovfPatch + 4), true);        // .overflow: OUT-trap fallback
+    w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);                                                 // out dx, eax (EAX = funcId)
+    w8(0xC2); w8(4); w8(0);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeShadowListTrampoline: code overflow');
     Logger.log(LogCategory.SYSTEM,
-        `Owner-disarm WBUF trampoline emitted: 0x${trampAddr.toString(16)} ` +
-        `(argCount=${argCount} owner@0x${ownerGlobalAddr.toString(16)})`);
+        `Shadow-list WBUF trampoline (${mode}) emitted: 0x${trampAddr.toString(16)} ` +
+        `(list@+${listField} owner@0x${ownerGlobalAddr.toString(16)})`);
     return { trampAddr, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 
@@ -564,6 +796,117 @@ export function writeStructCaptureTrampoline(
     Logger.log(LogCategory.SYSTEM,
         `StructCapture trampoline: 0x${trampStart.toString(16)} (args=${argCount} ptrIdx=${ptrArgIndex} payload=${payloadDwords}dw stride=${strideBytes})`);
     return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
+/** Where a mapped-lock trampoline finds its answer and which locks it may give. */
+export interface MappedLockSpec {
+    /** Object field holding the guest address of the storage. */
+    baseField: number;
+    /** Object field holding the storage size in bytes; 0 = not published, so every lock traps. */
+    sizeField: number;
+    /** Flags a lock must carry to be answered here: the promise not to touch bytes in use. */
+    needFlags: number;
+    /** Flags that send a lock to the trap even so. */
+    trapFlags: number;
+}
+
+/**
+ * GENERIC guest-side answer for a stdcall `Lock(this, Offset, Size, ppData, Flags)` on a
+ * resource whose storage is one guest allocation for its whole life: the pointer is
+ * `base + Offset`, which the guest can compute itself. The call then goes into the ring, so the
+ * module's bookkeeping runs at the next drain, in order with the setters and draws around it.
+ *
+ * Only a lock that promises not to overwrite bytes in use may skip the trap. For every other
+ * one the trap's drain is what lets the work already in the ring read the old bytes before the
+ * caller writes new ones; that is also why the matching Unlock may ride the ring after ANY lock.
+ *
+ * A range that does not fit, a null `this` or `ppData`, and a full ring take the OUT trap, whose
+ * handler owns the errors. The pointer is stored BEFORE the ring entry is written: a fault on
+ * `ppData` then leaves no entry behind.
+ *
+ * The returned code region must be scheduler-registered non-preemptible by the caller.
+ */
+export function writeMappedLockTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+    spec: MappedLockSpec,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const { baseField, sizeField, needFlags, trapFlags } = spec;
+    if ([baseField, sizeField].some(f => f < 4 || f > 0x7c || (f & 3) !== 0) || baseField === sizeField
+        || needFlags === 0 || (needFlags & trapFlags) !== 0) {
+        throw new Error(`writeMappedLockTrampoline: bad spec ${JSON.stringify(spec)}`);
+    }
+    const CODE_SIZE = 224;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+
+    const ARGS = MAPPED_LOCK_ARGS;
+    const stride = (ARGS + 1) * 4;
+    const retPop = ARGS * 4;
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // 3 pushes (edx,ebx,ecx) [+ flags] + retAddr: stdcall arg i at [esp+16+pf+4i].
+    const argDisp = (i: number) => 16 + pf + i * 4;
+    const outPatch: number[] = [];
+    const jccOut = (cc: number) => { w8(0x0F); w8(cc); outPatch.push(off); w32(0); };
+
+    const trampAddr = off;
+    if (pf) w8(0x9C);                                            // pushfd
+    w8(0x52); w8(0x53); w8(0x51);                                // push edx,ebx,ecx
+    w8(0x8B); w8(0x4C); w8(0x24); w8(argDisp(4));                // mov ecx, [esp+Flags]
+    w8(0x81); w8(0xE1); w32(needFlags | trapFlags);              // and ecx, need|trap
+    w8(0x81); w8(0xF9); w32(needFlags);                          // cmp ecx, need
+    jccOut(0x85);                                                // jne .out
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                           // mov edx, [ctrlAddr]
+    w8(0x81); w8(0xFA); w32(capacity - stride);                  // cmp edx, capacity-stride
+    jccOut(0x8D);                                                // jge .out
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(0));                // mov ebx, [esp+this]
+    w8(0x85); w8(0xDB);                                          // test ebx, ebx
+    jccOut(0x84);                                                // jz .out
+    w8(0x8B); w8(0x4B); w8(sizeField);                           // mov ecx, [ebx+size]
+    w8(0x2B); w8(0x4C); w8(0x24); w8(argDisp(1));                // sub ecx, [esp+Offset]
+    jccOut(0x86);                                                // jbe .out  (nothing past Offset)
+    w8(0x39); w8(0x4C); w8(0x24); w8(argDisp(2));                // cmp [esp+Size], ecx
+    jccOut(0x87);                                                // ja .out
+    w8(0x8B); w8(0x4B); w8(baseField);                           // mov ecx, [ebx+base]
+    w8(0x03); w8(0x4C); w8(0x24); w8(argDisp(1));                // add ecx, [esp+Offset]
+    w8(0x8B); w8(0x5C); w8(0x24); w8(argDisp(3));                // mov ebx, [esp+ppData]
+    w8(0x85); w8(0xDB);                                          // test ebx, ebx
+    jccOut(0x84);                                                // jz .out
+    w8(0x89); w8(0x0B);                                          // mov [ebx], ecx
+    w8(0xBB); w32(dataBase);                                     // mov ebx, dataBase
+    w8(0x03); w8(0xDA);                                          // add ebx, edx
+    w8(0x89); w8(0x03);                                          // mov [ebx], eax (funcId)
+    for (let i = 0; i < ARGS; i++) {
+        w8(0x8B); w8(0x4C); w8(0x24); w8(argDisp(i));            // mov ecx, [esp+arg i]
+        w8(0x89); w8(0x4B); w8((i + 1) * 4);                     // mov [ebx+(i+1)*4], ecx
+    }
+    w8(0x83); w8(0x05); w32(ctrlAddr); w8(stride);               // add dword [ctrlAddr], stride
+    w8(0x59); w8(0x5B); w8(0x5A);                                // pop ecx,ebx,edx
+    w8(0xBA); w32(0xB077);                                       // mov edx, 0xB077
+    w8(0x31); w8(0xC0);                                          // xor eax, eax
+    if (pf) w8(0x9D);                                            // popfd
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);       // ret retPop
+
+    const outAddr = off;                                         // .out: OUT-trap fallback
+    w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);                                                    // out dx, eax (EAX = funcId)
+    w8(0xC2); w8(retPop & 0xFF); w8((retPop >> 8) & 0xFF);
+    for (const p of outPatch) dv.setInt32(p, outAddr - (p + 4), true);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeMappedLockTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM,
+        `MappedLock trampoline: 0x${trampAddr.toString(16)} (base@+${baseField} size@+${sizeField} ` +
+        `need=0x${needFlags.toString(16)} trap=0x${trapFlags.toString(16)})`);
+    return { trampAddr, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }
 
 /**
@@ -787,5 +1130,107 @@ export function writeUpDrawCaptureTrampoline(
 
     if (off > codeRegionBase + CODE_SIZE) throw new Error('writeUpDrawCaptureTrampoline: code overflow');
     Logger.log(LogCategory.SYSTEM, `UpDrawCapture trampoline: 0x${trampStart.toString(16)}`);
+    return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
+}
+
+/** The size rule of a counted capture: `Count` units of `unitDwords`, inside a bank of `limit` units. */
+export interface CountedCaptureSpec { unitDwords: 1 | 4; limit: number }
+
+/**
+ * GENERIC capture-at-call WBUF trampoline for a stdcall `Set(this, Start, pData, Count)` that
+ * writes `Count` units of a register bank (the integer and boolean shader constants). Ring entry
+ * (variable stride): [funcId][this][Start][pData][Count][byteCount][payload...], the
+ * WBUF_ARG_UP_DRAW layout.
+ *
+ * Answers only what the handler always accepts: 0 < Count, Start + Count <= limit, a pointer
+ * inside RAM. Everything else, and a full ring, takes the OUT trap, whose handler owns the
+ * errors. Register the code region non-preemptible (same rule as the captures above).
+ */
+export function writeCountedCaptureTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    ctrlAddr: number,
+    dataBase: number,
+    capacity: number,
+    spec: CountedCaptureSpec,
+): { trampAddr: number; codeRegionBase: number; codeRegionEnd: number } {
+    const { unitDwords, limit } = spec;
+    if ((unitDwords !== 1 && unitDwords !== 4) || !Number.isInteger(limit) || limit < 1 || limit > 256) {
+        throw new Error(`writeCountedCaptureTrampoline: bad spec ${JSON.stringify(spec)}`);
+    }
+    const CODE_SIZE = 256;
+    const codeRegionBase = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+    let off = codeRegionBase;
+    const w8 = (v: number) => { mem[off++] = v & 0xFF; };
+    const w32 = (v: number) => { dv.setUint32(off, v >>> 0, true); off += 4; };
+    const ramLimit = mem.length >>> 0;
+    const ovfPatch: number[] = [];
+    const pf = stubsPreserveEflags() ? 4 : 0;
+    // 5 pushes [+ flags] + retAddr: this, Start, pData, Count from [esp+24+pf].
+    const argDisp = (i: number) => 24 + pf + i * 4;
+    const START = argDisp(1), P_DATA = argDisp(2), COUNT = argDisp(3);
+
+    const trampStart = off;
+    if (pf) w8(0x9C);                                       // pushfd
+    w8(0x52); w8(0x53); w8(0x51); w8(0x56); w8(0x57);       // push edx,ebx,ecx,esi,edi
+    w8(0x89); w8(0xC7);                                     // mov edi, eax (funcId)
+    w8(0x8B); w8(0x4C); w8(0x24); w8(COUNT);                // mov ecx, [esp+Count]
+    w8(0x85); w8(0xC9);                                     // test ecx, ecx
+    w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
+    w8(0x81); w8(0xF9); w32(limit);                         // cmp ecx, limit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x8B); w8(0x44); w8(0x24); w8(START);                // mov eax, [esp+Start]
+    w8(0x3D); w32(limit);                                   // cmp eax, limit (kills add wrap)
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x01); w8(0xC8);                                     // add eax, ecx
+    w8(0x3D); w32(limit);                                   // cmp eax, limit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0xC1); w8(0xE1); w8(unitDwords === 4 ? 4 : 2);       // shl ecx, n (byteCount)
+    w8(0x8B); w8(0x74); w8(0x24); w8(P_DATA);               // mov esi, [esp+pData]
+    w8(0x85); w8(0xF6);                                     // test esi, esi
+    w8(0x0F); w8(0x84); ovfPatch.push(off); w32(0);         // jz .ovf
+    w8(0x81); w8(0xFE); w32(ramLimit);                      // cmp esi, ramLimit (kills lea wrap)
+    w8(0x0F); w8(0x83); ovfPatch.push(off); w32(0);         // jae .ovf
+    w8(0x8D); w8(0x04); w8(0x0E);                           // lea eax, [esi+ecx] (end)
+    w8(0x3D); w32(ramLimit);                                // cmp eax, ramLimit
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0x8B); w8(0x15); w32(ctrlAddr);                      // mov edx, [ctrlAddr]
+    w8(0x8D); w8(0x44); w8(0x0A); w8(24);                   // lea eax, [edx+ecx+24]
+    w8(0x3D); w32(capacity);                                // cmp eax, capacity
+    w8(0x0F); w8(0x87); ovfPatch.push(off); w32(0);         // ja .ovf
+    w8(0xBB); w32(dataBase);                                // mov ebx, dataBase
+    w8(0x03); w8(0xDA);                                     // add ebx, edx
+    w8(0x89); w8(0x3B);                                     // mov [ebx], edi (funcId)
+    for (let i = 0; i < 4; i++) {
+        w8(0x8B); w8(0x44); w8(0x24); w8(argDisp(i));       // mov eax, [esp+disp]
+        w8(0x89); w8(0x43); w8((i + 1) * 4);                // mov [ebx+(i+1)*4], eax
+    }
+    w8(0x89); w8(0x4B); w8(20);                             // mov [ebx+20], ecx (byteCount)
+    w8(0x8D); w8(0x7B); w8(24);                             // lea edi, [ebx+24]
+    w8(0xC1); w8(0xE9); w8(2);                              // shr ecx, 2
+    w8(0xF3); w8(0xA5);                                     // rep movsd
+    w8(0x8B); w8(0x43); w8(20);                             // mov eax, [ebx+20]
+    w8(0x83); w8(0xC0); w8(24);                             // add eax, 24
+    w8(0x01); w8(0x05); w32(ctrlAddr);                      // add [ctrlAddr], eax
+    w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);       // pops
+    w8(0xBA); w32(0xB077);
+    w8(0x31); w8(0xC0);                                     // xor eax, eax
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xC2); w8(16); w8(0);                                // ret 16
+
+    const ovfAddr = off;                                    // .ovf: OUT-trap fallback
+    w8(0x89); w8(0xF8);                                     // mov eax, edi
+    w8(0x5F); w8(0x5E); w8(0x59); w8(0x5B); w8(0x5A);
+    if (pf) w8(0x9D);                                       // popfd
+    w8(0xBA); w32(0xB077);
+    w8(0xEF);
+    w8(0xC2); w8(16); w8(0);
+    for (const p of ovfPatch) dv.setInt32(p, ovfAddr - (p + 4), true);
+
+    if (off > codeRegionBase + CODE_SIZE) throw new Error('writeCountedCaptureTrampoline: code overflow');
+    Logger.log(LogCategory.SYSTEM,
+        `CountedCapture trampoline: 0x${trampStart.toString(16)} (unit=${unitDwords}dw limit=${limit})`);
     return { trampAddr: trampStart, codeRegionBase, codeRegionEnd: codeRegionBase + CODE_SIZE };
 }

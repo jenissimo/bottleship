@@ -10,6 +10,7 @@ import type { NamedObjectSpec } from '../modules/kernel32/named-objects';
 import type { GuestImagePatch } from './system';
 import type { HostJitMode } from '../../utils/host-jit-policy';
 import type { ProcessStartupInfo } from './process-startup-info';
+import { ChildWorkerPreload } from './child-worker-preload';
 
 export interface ChildProcessPreparation { imagePatches?: GuestImagePatch[]; }
 
@@ -112,6 +113,14 @@ export interface ChildBoot extends ChildProcessRequest {
     namedObjects?: NamedObjectSpec[];
     /** The parent's host JIT mode: the page that decided it is not this worker's. */
     jitMode?: HostJitMode;
+    cpuBackend?: 'v86' | 'wwt';
+    wwtFlatRam?: boolean;
+    wwtMode?: import("../wwt/mode").WwtMode;
+    /** Why the page chose it, so the child labels its own JIT mode the same way. */
+    jitReason?: 'default' | 'query' | 'ios-webkit-27' | 'mobile';
+    /** The debug flags the parent applied, applied before the child boots: the host replays
+     *  its own copy only once the child takes the screen, after the guest has started. */
+    debugFlags?: Record<string, unknown>;
 }
 
 export interface ChildProcessRecord extends ChildProcessRequest {
@@ -120,6 +129,8 @@ export interface ChildProcessRecord extends ChildProcessRequest {
     exitCode?: number;
     error?: string;
     backend?: 'worker' | 'host';
+    /** This child got a fresh worker whose module load had started before the request. */
+    workerPreloaded?: boolean;
     needsSession?: string;
     fileMutations?: number;
     mutationPaths?: string[];
@@ -183,11 +194,13 @@ export class ChildNeedsSession extends Error {
 
 export const childProcessHistory: ChildProcessRecord[] = [];
 const active = new Set<ChildProcessTask>();
+// @transient(unbooted worker, discarded at the process reset boundary)
+const childWorkers = new ChildWorkerPreload();
 let nextChildBootId = 1;
 const unfinished = new Set<ChildProcessRecord>();
 let publishSession: ((port: MessagePort, record: ChildProcessRecord) => void) | undefined;
 let sessionFinished: (() => void) | undefined;
-let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode'>) | undefined;
+let bootContext: (() => Pick<ChildBoot, 'config' | 'registry' | 'namedObjects' | 'jitMode' | 'jitReason' | 'cpuBackend' | 'wwtFlatRam' | 'wwtMode' | 'debugFlags'>) | undefined;
 export function setChildBootContext(provider: typeof bootContext): void { bootContext = provider; }
 
 /** Applies a child's registry write to THIS process's store — the registry is system-wide,
@@ -234,6 +247,7 @@ export function pendingChildHandoff(): ChildProcessRecord | null {
 
 /** Stops execution immediately; await the result before replacing/resetting the shared VFS. */
 export function stopChildProcesses(keepSession = false): Promise<void> {
+    childWorkers.reset();
     const tasks = [...active].filter(task => !keepSession || !task.record.session);
     for (const task of tasks) task.cancel();
     unfinished.clear();
@@ -331,7 +345,7 @@ export function startChildExecution(
 }
 
 export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessRequest,
-    createWorker: () => Worker = () => new Worker(self.location.href, { type: 'module', name: 'guest-child' }),
+    createWorker?: () => Worker,
     onSessionRequest?: (record: ChildProcessRecord) => boolean,
 ): ChildProcessTask {
     const inherited = bootContext?.();
@@ -391,7 +405,8 @@ export function startChildProcess(vfs: VirtualFileSystem, request: ChildProcessR
             if (paths.length < 16 && !paths.includes(path)) paths.push(path);
         });
         const identity = childProcessIdentity(request.processId);
-        const child = createWorker();
+        const child = createWorker ? createWorker() : childWorkers.acquire(vfs, context.record,
+            active.size === 1 && !request.startSuspended && !context.record.session);
         const ipc = createChildProcessIpc(identity.pid);
         let network;
         try { network = createChildNetworkNamespace(identity.pid); }

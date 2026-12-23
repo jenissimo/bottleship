@@ -1,6 +1,6 @@
 /** Host socket objects outlive individual guest descriptors and issuing processes. */
-import { WsaSocketTable, WsaFailure, WSA, describeWsaSocket, type WsaIoPurpose } from "./wsa-network";
-import type { WsaActorIdentity, WsaActorNotification } from "./wsa-actor-protocol";
+import { WsaSocketTable, WsaFailure, WSA, describeWsaSocket, validWsaEventTarget, type WsaIoPurpose, type WsaIdleDatagram } from "./wsa-network";
+import { actorAnswerHolds, type WsaActorIdentity, type WsaActorNotification } from "./wsa-actor-protocol";
 import type { UdpHostLease } from "../net/udp-host-lease-rpc";
 type State = ReturnType<WsaSocketTable["get"]>;
 type Cache = Partial<State>;
@@ -23,8 +23,15 @@ export class WsaActorKernel {
     private ended = new Set<string>();
     private identityKey(identity:WsaActorIdentity):string{return identity.pid+":"+identity.slot+":"+identity.epoch;}
     private selected = new Map<number, Alias>();
+    /** Moves with every change of socket state (see actorAnswerHolds); never 0. */
+    revision = 1;
+    onRevision?: (revision: number) => void;
     constructor(readonly table: WsaSocketTable) {
-        table.subscribe(() => { for (const context of this.processes.values()) if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" }); });
+        table.subscribe(() => { this.revise(); for (const context of this.processes.values()) if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" }); });
+    }
+    private revise(): void {
+        this.revision = this.revision === 0x7fffffff ? 1 : this.revision + 1;
+        this.onRevision?.(this.revision);
     }
     register(identity: WsaActorIdentity): void {
         if (!Number.isInteger(identity.pid) || identity.pid <= 0 || !Number.isInteger(identity.slot) || identity.slot < 0 || !Number.isInteger(identity.epoch) || identity.epoch <= 0) fail(WSA.EINVAL);
@@ -52,15 +59,18 @@ export class WsaActorKernel {
         context.nativeIo.clear();
         for (const id of [...context.udpHosts.keys()]) this.retireUdpHost(context,id);
         for (const alias of [...context.aliases.values()]) this.release(alias, abortive);
+        this.revise();
     }
     private alias(context: Context, id: number): Alias {
         const alias = context.aliases.get(id >>> 0);
         if (!alias || !this.table.isValid(alias.physical)) fail(WSA.ENOTSOCK);
         return alias;
     }
-    private reserve(context: Context, physical: number, cache?: Cache, imported = true): number {
-        if (context.aliases.size >= 4096 || this.nextHandle > 0x7fffffff) fail(WSA.ENOBUFS);
-        const id = this.nextHandle++, state = this.table.get(physical), values: Cache = {};
+    private reserve(context: Context, physical: number, cache?: Cache, imported = true, requested?: number): number {
+        if (context.aliases.size >= 4096 || (requested === undefined && this.nextHandle > 0x7fffffff)) fail(WSA.ENOBUFS);
+        if (requested !== undefined && (!Number.isInteger(requested) || requested < 0x10000000 || requested > 0x7fffffff ||
+            [...this.processes.values()].some(other => other.aliases.has(requested)))) fail(WSA.EINVAL);
+        const id = requested ?? this.nextHandle++, state = this.table.get(physical), values: Cache = {};
         for (const key of cached) (values as any)[key] = cache && Object.hasOwn(cache, key) ? cache[key] : state[key];
         const alias: Alias = { id, physical, owner: context, cache: values, imported, handleFlags: 1, listenOperations: new Map() };
         context.aliases.set(id, alias);
@@ -86,6 +96,19 @@ export class WsaActorKernel {
             this.table.closesocket(alias.physical);
         }
     }
+    private forwardEvents(alias: Alias): (bit: number, error: number) => void {
+        return (bit, error) => {
+            this.revise(); // The guest may poll as soon as the event reaches it.
+            const owner = this.selected.get(alias.physical); if (owner) owner.owner.notify?.({ type: "event", socket: owner.id, bit, error });
+        };
+    }
+    private aliasRefusal(alias: Alias): string | undefined {
+        if ((this.references.get(alias.physical)?.size ?? 0) !== 1) return "is shared by more than one descriptor";
+        for (const context of this.processes.values()) for (const op of context.udpHosts.values()) if (op.alias === alias) return "has a native UDP host";
+        if (alias.listenOperations.size) return "is listening";
+        if (this.table.get(alias.physical).eventMask && this.selected.get(alias.physical) !== alias) return "has an event selection";
+        return undefined;
+    }
     private snapshot(alias: Alias): State {
         const output: any = {};
         for (const [key, value] of Object.entries(this.table.get(alias.physical))) if (!omitted.has(key)) output[key] = value;
@@ -93,6 +116,17 @@ export class WsaActorKernel {
         return structuredClone(output);
     }
     execute(identity: WsaActorIdentity, command: string, args: unknown[], nativeHandleOnly = false): unknown {
+        let unchanged = false;
+        try {
+            const result = this.perform(identity, command, args, nativeHandleOnly);
+            unchanged = actorAnswerHolds(command, args, 0, result);
+            return result;
+        } catch (error) {
+            unchanged = error instanceof WsaFailure && actorAnswerHolds(command, args, error.code);
+            throw error;
+        } finally { if (!unchanged) this.revise(); }
+    }
+    private perform(identity: WsaActorIdentity, command: string, args: unknown[], nativeHandleOnly: boolean): unknown {
         const context = this.context(identity);
         if (nativeHandleOnly && !["get", "isValid", "send", "receive", "readable", "writable", "closesocket", "setHandleFlags", "fileObjectId", "hasFileObject", "acquireNativeIo", "nativeIo", "releaseNativeIo"].includes(command)) fail(WSA.EINVAL);
         if (command === "startUdpHost") {
@@ -213,10 +247,40 @@ export class WsaActorKernel {
         if (command === "reset") { for (const alias of [...context.aliases.values()]) if(alias.imported)this.release(alias); return null; }
         if (command === "openForSavestate") {
             const hex = (value: number) => "0x" + (value >>> 0).toString(16);
-            const open = [...context.aliases.values()].map(alias => this.table.isValid(alias.physical)
-                ? describeWsaSocket(alias.id, this.table.get(alias.physical)) : `socket ${hex(alias.id)} (stale)`);
+            const open: string[] = [], idle: WsaIdleDatagram[] = [];
+            for (const alias of context.aliases.values()) {
+                if (!this.table.isValid(alias.physical)) { open.push(`socket ${hex(alias.id)} (stale)`); continue; }
+                const state = this.table.get(alias.physical), refusal = this.aliasRefusal(alias);
+                const found = refusal ? { refusal } : this.table.inspectDatagram(alias.physical);
+                if ("refusal" in found) { open.push(`${describeWsaSocket(alias.id, state)}: ${found.refusal}`); continue; }
+                const options = found.config.options as unknown as Record<string, unknown>;
+                for (const key of cached) {
+                    const value = alias.cache[key];
+                    if (value === undefined) continue;
+                    if (key in options) options[key] = value;
+                    else if (key === "overlapped") found.config.overlapped = value as boolean;
+                }
+                idle.push({ handle: alias.id, handleFlags: alias.handleFlags, config: found.config });
+            }
             for (const lease of context.nativeIo.values()) open.push(`${lease.purpose} operation on socket ${hex(lease.id)}`);
-            return { count: open.length, open: open.slice(0, 8), nextHandle: this.nextHandle };
+            return { count: open.length, open: open.slice(0, 8), nextHandle: this.nextHandle, idle };
+        }
+        if (command === "restoreDatagram") {
+            const item = args[0] as WsaIdleDatagram;
+            if (!item || typeof item !== "object" || !Number.isInteger(item.handle) || !Number.isInteger(item.handleFlags) || (item.handleFlags & ~3)) fail(WSA.EINVAL);
+            const physical = this.table.restoreDatagram(item.config);
+            try {
+                const alias = context.aliases.get(this.reserve(context, physical, undefined, true, item.handle))!;
+                alias.handleFlags = item.handleFlags;
+                const state = this.table.get(physical);
+                if (state.eventMask) { this.selected.set(physical, alias); state.notify = this.forwardEvents(alias); }
+                return alias.id;
+            } catch (error) { this.table.closesocket(physical); throw error; }
+        }
+        if (command === "discardDatagram") {
+            const alias = this.alias(context, args[0] as number);
+            alias.handleFlags = 1; this.release(alias); context.notify?.({ type: "changed" });
+            return null;
         }
         if (command === "advanceHandles") {
             const next = args[0] as number;
@@ -266,10 +330,9 @@ export class WsaActorKernel {
             this.release(alias); context.notify?.({ type: "changed" }); return 0;
         }
         if (command === "configureEvents") {
+            if (args[2] !== undefined && args[2] !== null && !validWsaEventTarget(args[2])) fail(WSA.EINVAL);
             this.selected.set(alias.physical, alias);
-            this.table.configureEvents(alias.physical, args[1] as number, (bit, error) => {
-                const owner = this.selected.get(alias.physical); if (owner) owner.owner.notify?.({ type: "event", socket: owner.id, bit, error });
-            }); return null;
+            this.table.configureEvents(alias.physical, args[1] as number, this.forwardEvents(alias), args[2] ?? undefined); return null;
         }
         if (!operations.has(command)) fail(WSA.EINVAL);
         const listenOperation = command === "listen" ? (args[3] === undefined ? -alias.id : args[3]) : undefined;

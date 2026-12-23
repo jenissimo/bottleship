@@ -86,15 +86,29 @@ function crossesApplicationBoundary(newHwnd: number, prevHwnd: number): boolean 
     return !newHwnd || !prevHwnd;
 }
 
+/** WM_ACTIVATEAPP belongs to all top-level windows of the thread, including
+ *  hidden owners. Only WM_ACTIVATE and focus target one particular window. */
+function forEachAppWindow(hwnd: number, visit: (target: number) => void): void {
+    const wm = System.getInstance().windowManager;
+    const owner = wm.getWindow(hwnd);
+    if (!owner) return visit(hwnd);
+    if (owner.style & WS_CHILD) return;
+    const thread = wm.getWindowOwnerThread(hwnd);
+    wm.forEachTopLevel(win => {
+        if (wm.getWindowOwnerThread(win.hwnd) === thread) visit(win.hwnd);
+    });
+}
+
+function appendAppActivation(steps: ActivationStep[], hwnd: number, proc: number, active: boolean): void {
+    forEachAppWindow(hwnd, target => {
+        const wndProc = target === hwnd ? proc : resolveWndProc(target);
+        if (wndProc) steps.push({ hwnd: target, wndProc, msg: WM_ACTIVATEAPP, wParam: active ? 1 : 0, lParam: 0 });
+    });
+}
+
 /** First activation on a hwnd that is already active but never received WM_ACTIVATE. */
 export function buildInitialActivationSteps(hwnd: number, wndProc: number): ActivationStep[] {
-    if (!hwnd || !wndProc) return [];
-    return [
-        { hwnd, wndProc, msg: WM_ACTIVATEAPP, wParam: 1, lParam: 0 },
-        { hwnd, wndProc, msg: WM_NCACTIVATE, wParam: 1, lParam: 0 },
-        { hwnd, wndProc, msg: WM_ACTIVATE, wParam: WA_ACTIVE, lParam: 0 },
-        { hwnd, wndProc, msg: WM_SETFOCUS, wParam: 0, lParam: 0 },
-    ];
+    return buildActivationSteps(hwnd, wndProc, 0);
 }
 
 /**
@@ -118,12 +132,12 @@ export function buildActivationSteps(
         steps.push({ hwnd: prevHwnd, wndProc: prevProc, msg: WM_NCACTIVATE, wParam: 0, lParam: newHwnd >>> 0 });
         steps.push({ hwnd: prevHwnd, wndProc: prevProc, msg: WM_ACTIVATE, wParam: WA_INACTIVE, lParam: newHwnd >>> 0 });
         if (appBoundary) {
-            steps.push({ hwnd: prevHwnd, wndProc: prevProc, msg: WM_ACTIVATEAPP, wParam: 0, lParam: 0 });
+            appendAppActivation(steps, prevHwnd, prevProc, false);
         }
     }
     if (newHwnd && newWndProc) {
         if (appBoundary) {
-            steps.push({ hwnd: newHwnd, wndProc: newWndProc, msg: WM_ACTIVATEAPP, wParam: 1, lParam: 0 });
+            appendAppActivation(steps, newHwnd, newWndProc, true);
         }
         steps.push({ hwnd: newHwnd, wndProc: newWndProc, msg: WM_NCACTIVATE, wParam: 1, lParam: prevHwnd >>> 0 });
         steps.push({ hwnd: newHwnd, wndProc: newWndProc, msg: WM_ACTIVATE, wParam: WA_ACTIVE, lParam: prevHwnd >>> 0 });
@@ -166,7 +180,7 @@ export function needsActivationDelivery(hwnd: number): boolean {
 }
 
 export function isDialogInitInProgress(hwnd: number): boolean {
-    return windows.get(hwnd)?.dialogInitInProgress === true;
+    return !!windows.get(hwnd)?.dialogInitInProgress;
 }
 
 export function isCreateInProgress(hwnd: number): boolean {
@@ -190,17 +204,21 @@ export function postActivationTransition(newHwnd: number, prevHwnd: number): voi
     if (deactivating) {
         wm.postMessage(prevHwnd, WM_NCACTIVATE, 0, newHwnd >>> 0);
         wm.postMessage(prevHwnd, WM_ACTIVATE, WA_INACTIVE, newHwnd >>> 0);
-        if (appBoundary) wm.postMessage(prevHwnd, WM_ACTIVATEAPP, 0, 0);
+        if (appBoundary) forEachAppWindow(prevHwnd, target => wm.postMessage(target, WM_ACTIVATEAPP, 0, 0));
         markPendingActivation(prevHwnd);
     }
-    if (newHwnd) {
-        if (appBoundary) wm.postMessage(newHwnd, WM_ACTIVATEAPP, 1, 0);
+    // SetActiveWindow can restore a still-initializing owner from a nested dialog.
+    // The slot changes now, but the owner owes its full first activation on return.
+    const init = windows.get(newHwnd)?.dialogInitInProgress;
+    const deliverIncoming = newHwnd && init !== 'modeless' && init !== 'activate';
+    if (deliverIncoming) {
+        if (appBoundary) forEachAppWindow(newHwnd, target => wm.postMessage(target, WM_ACTIVATEAPP, 1, 0));
         wm.postMessage(newHwnd, WM_NCACTIVATE, 1, prevHwnd >>> 0);
         postActivation(newHwnd, WA_ACTIVE, prevHwnd >>> 0);
     }
     // Focus moves after activation has settled (Wine input.c:2094).
     if (deactivating) wm.postMessage(prevHwnd, WM_KILLFOCUS, newHwnd >>> 0, 0);
-    if (newHwnd) {
+    if (deliverIncoming) {
         wm.postMessage(newHwnd, WM_SETFOCUS, prevHwnd >>> 0, 0);
         // Queued counts as delivered for the needsActivationDelivery gate. Without this,
         // a guest that calls SetForegroundWindow/SetFocus from its WM_ACTIVATE handler
@@ -232,7 +250,7 @@ export function postActivationTransition(newHwnd: number, prevHwnd: number): voi
  * slots and returns the steps in Win32 order, for the caller to send (destroy) or post
  * (hide) while hwnd still exists.
  */
-export function deactivateWithoutSuccessor(hwnd: number): ActivationStep[] {
+export function deactivateWithoutSuccessor(hwnd: number, deferStateChange = false): ActivationStep[] {
     const wm = System.getInstance().windowManager;
     if (!hwnd || wm.getActiveHwnd() !== hwnd) return [];
     const successor = wm.getZOrder().some(candidate => {
@@ -248,21 +266,21 @@ export function deactivateWithoutSuccessor(hwnd: number): ActivationStep[] {
     if (successor) return [];
 
     const prevFocus = wm.getFocusHwnd();
-    const thread = wm.getWindowOwnerThread(hwnd);
     const steps: ActivationStep[] = [];
     const step = (target: number, msg: number, wParam: number, lParam: number): void => {
         steps.push({ hwnd: target, wndProc: resolveWndProc(target), msg, wParam, lParam });
     };
     step(hwnd, WM_NCACTIVATE, 0, 0);
     step(hwnd, WM_ACTIVATE, WA_INACTIVE, 0);
-    wm.forEachTopLevel((win) => {
-        if (win.creatorThreadId === thread) step(win.hwnd, WM_ACTIVATEAPP, 0, 0);
-    });
-    wm.clearActiveWindow(hwnd);
-    if (prevFocus && wm.getFocusHwnd() === 0 && wm.getWindow(prevFocus)) {
+    forEachAppWindow(hwnd, target => step(target, WM_ACTIVATEAPP, 0, 0));
+    if (!deferStateChange) wm.clearActiveWindow(hwnd);
+    const losingFocus = deferStateChange
+        ? prevFocus === hwnd || wm.getTopLevelAncestor(prevFocus) === hwnd
+        : wm.getFocusHwnd() === 0;
+    if (prevFocus && losingFocus && wm.getWindow(prevFocus)) {
         step(prevFocus, WM_KILLFOCUS, 0, 0);
     }
-    markPendingActivation(hwnd);
+    if (!deferStateChange) markPendingActivation(hwnd);
     Logger.verbose(LogCategory.USER32,
         `deactivateWithoutSuccessor: 0x${hwnd.toString(16)} leaves, nothing takes activation`);
     return steps;
@@ -270,13 +288,7 @@ export function deactivateWithoutSuccessor(hwnd: number): ActivationStep[] {
 
 /** First visible top-level window at CreateWindow time (no previous active hwnd). */
 export function postInitialActivationMessages(hwnd: number): void {
-    if (!hwnd) return;
-    const wm = System.getInstance().windowManager;
-    wm.postMessage(hwnd, WM_ACTIVATEAPP, 1, 0);
-    wm.postMessage(hwnd, WM_NCACTIVATE, 1, 0);
-    postActivation(hwnd, WA_ACTIVE, 0);
-    wm.postMessage(hwnd, WM_SETFOCUS, 0, 0);
-    markActivationDelivered(hwnd); // queued counts as delivered (see postActivationTransition)
+    postActivationTransition(hwnd, 0);
 }
 
 /**
@@ -293,7 +305,7 @@ export function resolveForegroundTargets(hwnd: number): { topLevel: number; focu
     if (!cur) return { topLevel: hwnd, focusHwnd: hwnd };
     if ((cur.style & WS_CHILD) === 0) return { topLevel: hwnd, focusHwnd: hwnd };
     let top = hwnd;
-    while (cur?.parent) {
+    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent) {
         top = cur.parent;
         cur = wm.getWindow(top);
     }

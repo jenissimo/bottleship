@@ -9,9 +9,11 @@ import { Logger, LogCategory } from "../../core/logger";
 import { drawTextPrefixOptions, fillTextWithMnemonic, parseMnemonicText } from "../win32-text";
 import { refreshCanvasFromDibSectionRect, writeBackDibSectionRect } from "./bitmap-resolve";
 import type { GDIContext } from './context';
-import { fontBaselineDrop } from './text-extent-cache';
+import { fontBaselineDrop, fontCellHeight } from './text-extent-cache';
+import { correctionTotal, installedAdvanceCorrections, installedTopShift } from './installed-text';
 
 const NONANTIALIASED_QUALITY = 3;
+const ANTIALIASED_QUALITY = 4;
 
 // SetTextAlign flags (wingdi.h)
 const TA_UPDATECP = 0x01;
@@ -20,12 +22,9 @@ const TA_CENTER = 0x06;
 const TA_BOTTOM = 0x08;
 const TA_BASELINE = 0x18;
 
-/** Honor LOGFONT quality: DEFAULT/DRAFT/PROOF do not turn font smoothing off.
- *  Only NONANTIALIASED_QUALITY explicitly requests a hard-edged 1-bit glyph. */
-function wantsAliasedText(state: { fontQuality: number }): boolean {
-    // DEFAULT/DRAFT/PROOF quality guide font matching; they do not disable the
-    // system font smoother. Only NONANTIALIASED_QUALITY requests a 1-bit glyph.
-    return state.fontQuality === NONANTIALIASED_QUALITY;
+function wantsAliasedText(state: { fontQuality: number }, gdi: GDIContext): boolean {
+    return state.fontQuality === NONANTIALIASED_QUALITY ||
+        state.fontQuality < ANTIALIASED_QUALITY && gdi.fontSmoothingEnabled === false;
 }
 
 // @transient(host scratch canvas)
@@ -93,10 +92,158 @@ function fillTextGdi(
     state: { fontQuality: number; fontSize: number; textColorValue: number },
     text: string,
     x: number,
-    y: number
+    y: number,
+    aliased: boolean,
 ): void {
-    if (wantsAliasedText(state)) fillTextAliased(ctx, state, text, x, y);
+    if (aliased) fillTextAliased(ctx, state, text, x, y);
     else ctx.fillText(text, x, y);
+}
+
+// GetGlyphOutline's uFormat (wingdi.h GGO_*). The low nibble is one mode value (not a mask);
+const GGO_METRICS = 0x0000;
+const GGO_BITMAP = 0x0001;
+const GGO_GRAY2_BITMAP = 0x0004;
+const GGO_GRAY4_BITMAP = 0x0005;
+const GGO_GRAY8_BITMAP = 0x0006;
+const GGO_MODE_MASK = 0x0f;
+
+// GGO_NATIVE (0x0002) and GGO_BEZIER (0x0003) both ask for a true vector outline (a
+// POLYGONHEADER/POLYCURVE record); this emulator doesn't parse font outline tables, so it
+// can only produce the metrics/bitmap formats below. Anything else (including a future mode
+// value) is equally unsupported — whitelist rather than exclude the two known vector modes.
+// @transient(immutable supported glyph formats)
+const SUPPORTED_GGO_FORMATS = new Set([GGO_METRICS, GGO_BITMAP, GGO_GRAY2_BITMAP, GGO_GRAY4_BITMAP, GGO_GRAY8_BITMAP]);
+
+export interface GlyphOutlineResult {
+    blackBoxX: number;
+    blackBoxY: number;
+    originX: number;
+    originY: number;
+    cellIncX: number;
+    cellIncY: number;
+    /** Row-padded raster in the caller's requested GGO_* format; null for GGO_METRICS. */
+    bitmap: Uint8Array | null;
+}
+
+// @transient(host glyph scratch canvas)
+let glyphScratch: OffscreenCanvas | null = null;
+// @transient(host glyph scratch context)
+let glyphScratchCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+function ensureGlyphScratch(w: number, h: number): OffscreenCanvasRenderingContext2D | null {
+    if (!glyphScratch || glyphScratch.width < w || glyphScratch.height < h) {
+        glyphScratch = new OffscreenCanvas(Math.max(w, glyphScratch?.width ?? 0), Math.max(h, glyphScratch?.height ?? 0));
+        glyphScratchCtx = glyphScratch.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D | null;
+    }
+    return glyphScratchCtx;
+}
+
+/** One scanline's byte count for `width` pixels at `bitsPerPixel`, padded to a DWORD —
+ *  the row layout every GGO_* raster (and DIB scanlines) share. */
+function ggoRowStride(bitsPerPixel: number, width: number): number {
+    return ((width * bitsPerPixel + 31) >> 5) << 2;
+}
+
+/** Rasterize the selected font into DWORD-aligned GGO bitmap rows; unsupported modes fail. */
+export function getGlyphOutline(
+    gdi: GDIContext,
+    hdc: number,
+    char: string,
+    uFormat: number,
+    scale = 1,
+): GlyphOutlineResult | null {
+    const baseFormat = uFormat & GGO_MODE_MASK;
+    if (!SUPPORTED_GGO_FORMATS.has(baseFormat)) return null;
+
+    const state = gdi.hdcStates.get(hdc);
+    const logicalFont = state?.font ?? (gdi.getMeasureContext(hdc)?.font || '16px sans-serif');
+    const fontSize = Math.max(1, Math.round((state?.fontSize ?? 16) * scale));
+    const fontString = scale === 1 ? logicalFont : logicalFont.replace(/\d+(?:\.\d+)?px/, `${fontSize}px`);
+
+    const pad = 2;
+    const measureScratch = ensureGlyphScratch(Math.ceil(fontSize * 2) + pad * 2, Math.ceil(fontSize * 2) + pad * 2);
+    if (!measureScratch) return null;
+    measureScratch.font = fontString;
+    measureScratch.textBaseline = 'alphabetic';
+    measureScratch.textAlign = 'left';
+
+    const metrics = measureScratch.measureText(char);
+    const abLeft = metrics.actualBoundingBoxLeft ?? 0;
+    const abRight = metrics.actualBoundingBoxRight ?? 0;
+    const abAscent = metrics.actualBoundingBoxAscent ?? fontSize * 0.8;
+    const abDescent = metrics.actualBoundingBoxDescent ?? 0;
+
+    // Round each ink edge outward (away from the pen origin) to the integer grid, and derive
+    // both GLYPHMETRICS and the pen placement below from these SAME edges — rounding the box
+    // and the origin separately let them disagree by a pixel on fractional Canvas bounds
+    // (e.g. abLeft=0.4/abRight=5.4 independently rounds to origin 0/width 6, which doesn't
+    // enclose the ink; floor/ceil of the same edges gives origin -1/width 7, which does).
+    // A glyph with no ink (e.g. space) has every actualBoundingBox* at 0, so all four edges
+    // land on 0 too — a genuine zero-sized black box, not an invented 1x1 one.
+    const leftEdge = Math.floor(-abLeft) || 0; // normalize -0 (abLeft===0) to 0
+    const rightEdge = Math.ceil(abRight);
+    const topEdge = Math.ceil(abAscent);
+    const bottomEdge = Math.ceil(abDescent);
+
+    const result: GlyphOutlineResult = {
+        blackBoxX: rightEdge - leftEdge,
+        blackBoxY: topEdge + bottomEdge,
+        originX: leftEdge,
+        originY: topEdge,
+        cellIncX: Math.round(metrics.width),
+        cellIncY: 0,
+        bitmap: null,
+    };
+    if (baseFormat === GGO_METRICS) return result;
+
+    // No ink: an empty raster is the correct answer (and matches native GDI's zero required
+    // buffer size for a space), not a call to getImageData on a zero-area crop.
+    if (result.blackBoxX === 0 || result.blackBoxY === 0) {
+        result.bitmap = new Uint8Array(0);
+        return result;
+    }
+
+    // The font-size estimate above just seeds the scratch canvas; re-request it at the
+    // box this glyph actually measured (a wide 'W' or a deep descender can exceed it).
+    const w = result.blackBoxX + pad * 2;
+    const h = result.blackBoxY + pad * 2;
+    const s = ensureGlyphScratch(w, h);
+    if (!s) return null; // a bitmap was requested and couldn't be built: fail, don't claim success
+    s.clearRect(0, 0, s.canvas.width, s.canvas.height);
+    s.font = fontString;
+    s.textBaseline = 'alphabetic';
+    s.textAlign = 'left';
+    s.fillStyle = '#fff';
+    // Placing the pen so (leftEdge, topEdge) lands exactly at pixel (pad, pad) makes the crop
+    // below a fixed rect — no re-measuring the rendered pixels to find where the glyph landed.
+    s.fillText(char, pad - leftEdge, pad + topEdge);
+
+    let coverage: Uint8ClampedArray;
+    try {
+        coverage = s.getImageData(pad, pad, result.blackBoxX, result.blackBoxY).data;
+    } catch {
+        return null; // couldn't read back the rasterized glyph: fail, don't claim success
+    }
+
+    const bpp = baseFormat === GGO_BITMAP ? 1 : 8;
+    const levels = baseFormat === GGO_GRAY2_BITMAP ? 4 : baseFormat === GGO_GRAY4_BITMAP ? 16 : 64; // GGO_GRAY8_BITMAP
+    const stride = ggoRowStride(bpp, result.blackBoxX);
+    const bitmap = new Uint8Array(stride * result.blackBoxY);
+
+    for (let y = 0; y < result.blackBoxY; y++) {
+        const rowBase = y * stride;
+        for (let x = 0; x < result.blackBoxX; x++) {
+            const alpha = coverage[(y * result.blackBoxX + x) * 4 + 3]!;
+            if (baseFormat === GGO_BITMAP) {
+                if (alpha >= 128) bitmap[rowBase + (x >> 3)] |= 0x80 >> (x & 7);
+            } else {
+                bitmap[rowBase + x] = Math.round((alpha / 255) * levels);
+            }
+        }
+    }
+
+    result.bitmap = bitmap;
+    return result;
 }
 
 export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text: string): boolean {
@@ -129,6 +276,31 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
 
     // Single measure shared by alignment, OPAQUE fill, DIB sync and dirty rect.
     const metrics = ctx.measureText(text);
+    const face = () => gdi.getSelectedFontFace(hdc);
+    const deltas = installedAdvanceCorrections(ctx, face, state.fontSize, text);
+    const textWidth = metrics.width + correctionTotal(deltas);
+    const drawRun = (target: OffscreenCanvasRenderingContext2D, px: number, py: number, plain: (t: string, x: number, y: number) => void): void => {
+        if (!deltas) { plain(text, px, py); return; }
+        let shift = 0, start = 0, previous = '';
+        const flush = (end: number) => {
+            if (start === end) return;
+            const run = text.slice(start, end);
+            if (previous) shift += target.measureText(previous + run).width - target.measureText(run).width;
+            plain(run, px + shift, py);
+            previous = run;
+            start = end;
+        };
+        for (const { index, segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
+            const end = index + segment.length;
+            let delta = 0;
+            for (let i = index; i < end; i++) delta += deltas[i]!;
+            if (!delta) continue;
+            flush(index);
+            flush(end);
+            shift += delta;
+        }
+        flush(text.length);
+    };
 
     // SetTextAlign: resolve TA_* flags to a left/top origin up front so the OPAQUE
     // fill, aliased path, DIB sync and dirty-rect code below all share one space.
@@ -142,16 +314,18 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     if (align !== 0) {
         const refY = y;
         const hAlign = align & TA_CENTER;
-        if (hAlign === TA_CENTER) x -= metrics.width / 2;
-        else if (hAlign === TA_RIGHT) x -= metrics.width;
+        if (hAlign === TA_CENTER) x -= textWidth / 2;
+        else if (hAlign === TA_RIGHT) x -= textWidth;
         const vAlign = align & TA_BASELINE;
         // The reference point is the alphabetic baseline. `metrics` was measured with
         // textBaseline 'top', where fontBoundingBoxAscent is the sliver above the em box,
         // not the ascent: using it left the text a whole ascent too low.
         if (vAlign === TA_BASELINE) y -= fontBaselineDrop(ctx) ?? state.fontSize * 0.8;
         else if (vAlign === TA_BOTTOM) y -= state.fontSize;
-        if (updateCp) gdi.setCurrentPosition(hdc, x + metrics.width, refY);
+        if (updateCp) gdi.setCurrentPosition(hdc, x + textWidth, refY);
     }
+    const glyphY = (align & TA_BASELINE) === 0 ? y + installedTopShift(ctx, face) : y;
+    const cellHeight = Math.max(state.fontSize * 1.7, fontCellHeight(ctx) ?? 0);
 
     // Apply rotation if escapement is set
     // lfEscapement is in tenths of degrees (0.1 degree units)
@@ -164,12 +338,13 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
     // The rect mirrored into a DIB section afterwards is wider than the glyphs (rotated
     // glyphs land anywhere in the swept circle), so it first takes the section's current
     // bits: the app paints them directly, and the canvas only knows what it last saw.
-    const reach = hasRotation ? Math.max(metrics.width, state.fontSize * 1.7) + 4 : 0;
+    const reach = hasRotation ? Math.max(textWidth, state.fontSize * 1.7) + 4 : 0;
     const back = hasRotation
         ? gdi.clipCopyRect(hdc, x - reach, y - reach, reach * 2, reach * 2)
-        : gdi.clipCopyRect(hdc, x - 2, y - 2, metrics.width + 4, state.fontSize * 1.7 + 4);
+        : gdi.clipCopyRect(hdc, x - 2, y - 2, textWidth + 4, cellHeight + glyphY - y + 4);
     if (back) refreshCanvasFromDibSectionRect(gdi, hdc, state.hBitmap, ctx, back.x, back.y, back.w, back.h);
 
+    const aliased = wantsAliasedText(state, gdi);
     const clipped = gdi.beginClipOn(hdc, ctx);
 
     if (hasRotation) {
@@ -187,7 +362,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             // Use cached font size to avoid regex parsing
             ctx.fillStyle = state.bkColor;
             state.appliedFillStyle = state.bkColor; // Mark fillStyle as changed
-            ctx.fillRect(0, 0, metrics.width, state.fontSize);
+            ctx.fillRect(0, 0, textWidth, state.fontSize);
 
             // Restore text color
             ctx.fillStyle = state.textColor;
@@ -195,7 +370,7 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
         }
 
         // Draw text at origin (0, 0) after rotation
-        ctx.fillText(text, 0, 0);
+        drawRun(ctx, 0, glyphY - y, (t, px, py) => fillTextGdi(ctx, state, t, px, py, aliased));
 
         // Restore transform manually (doesn't reset font/fillStyle)
         ctx.setTransform(savedTransform);
@@ -209,22 +384,22 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
             // Use cached font size to avoid regex parsing
             ctx.fillStyle = state.bkColor;
             state.appliedFillStyle = state.bkColor;
-            ctx.fillRect(x, y, metrics.width, state.fontSize);
+            ctx.fillRect(x, y, textWidth, state.fontSize);
 
             // Restore text color
             ctx.fillStyle = state.textColor;
             state.appliedFillStyle = state.textColor;
         }
 
-        fillTextGdi(ctx, state, text, x, y);
+        drawRun(ctx, x, glyphY, (t, px, py) => fillTextGdi(ctx, state, t, px, py, aliased));
         if (clipped) ctx.restore();
         if (back) writeBackDibSectionRect(state.hBitmap, ctx, back.x, back.y, back.w, back.h);
     }
 
     // Mark as dirty for ReleaseDC optimization
     // Approximate text bounds for dirty rect tracking
-    const width = metrics.width;
-    const height = state.fontSize * 1.5; // Safe margin
+    const width = textWidth;
+    const height = Math.max(state.fontSize * 1.5, cellHeight + glyphY - y);
 
     if (state.textEscapement !== 0) {
         // Rotated text: use bounding box
@@ -261,19 +436,19 @@ export function textOut(gdi: GDIContext, hdc: number, x: number, y: number, text
                 if (state.bkMode === 2) {
                     const metrics = bitmapCtx.measureText(text);
                     bitmapCtx.fillStyle = state.bkColor;
-                    bitmapCtx.fillRect(0, 0, metrics.width, state.fontSize);
+                    bitmapCtx.fillRect(0, 0, textWidth, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                bitmapCtx.fillText(text, 0, 0);
+                drawRun(bitmapCtx, 0, glyphY - y, (t, px, py) => fillTextGdi(bitmapCtx, state, t, px, py, aliased));
                 bitmapCtx.restore();
             } else {
                 if (state.bkMode === 2) {
                     const metrics = bitmapCtx.measureText(text);
                     bitmapCtx.fillStyle = state.bkColor;
-                    bitmapCtx.fillRect(x, y, metrics.width, state.fontSize);
+                    bitmapCtx.fillRect(x, y, textWidth, state.fontSize);
                     bitmapCtx.fillStyle = state.textColor;
                 }
-                fillTextGdi(bitmapCtx, state, text, x, y);
+                drawRun(bitmapCtx, x, glyphY, (t, px, py) => fillTextGdi(bitmapCtx, state, t, px, py, aliased));
             }
             if (mirrorClipped) bitmapCtx.restore();
         }
@@ -434,11 +609,10 @@ function drawLaidOutLine(
     x: number,
     y: number,
     opts: ReturnType<typeof drawTextPrefixOptions>,
+    aliased: boolean,
 ): void {
-    // DrawText and TextOut share the selected LOGFONT quality: explicitly
-    // non-antialiased fonts use the binary mask, all other qualities use smoothing.
     if (opts.drawText !== false && line.text) {
-        fillTextGdi(ctx, state, line.text, x, y);
+        fillTextGdi(ctx, state, line.text, x, y, aliased);
     }
 
     if (line.underline < 0 || !opts.drawUnderline) return;
@@ -479,6 +653,7 @@ export function drawText(
     const calcOnly = (f & DT_CALCRECT) !== 0;
     const wordBreak = (f & DT_WORDBREAK) !== 0 && !singleLine;
     const prefixOptions = drawTextPrefixOptions(format);
+    const aliased = wantsAliasedText(state, gdi);
 
     // Font must be applied before anything is measured.
     if (state.appliedFont !== state.font) {
@@ -593,7 +768,7 @@ export function drawText(
             target.fillStyle = state.textColor;
         }
         for (let i = 0; i < lines.length; i++) {
-            drawLaidOutLine(target, state, lines[i], originX, originY + i * advance, prefixOptions);
+            drawLaidOutLine(target, state, lines[i], originX, originY + i * advance, prefixOptions, aliased);
         }
         if (clipped) target.restore();
         if (dcClipped) (target as OffscreenCanvasRenderingContext2D).restore();

@@ -24,6 +24,8 @@ export const d3d9ReadbackCounters = {
     getRenderTargetData: 0,
     /** Of `downloads`, the ones a LockRect of a renderable image asked for. */
     lockReadbacks: 0,
+    /** Locks served from a confirmed current CPU shadow. */
+    lockReadbacksSkipped: 0,
     /** Locks that copied the CPU copy into the guest buffer (no GPU involved). */
     publishes: 0,
     reset(): void {
@@ -31,6 +33,7 @@ export const d3d9ReadbackCounters = {
         this.downloadedPixels = 0;
         this.getRenderTargetData = 0;
         this.lockReadbacks = 0;
+        this.lockReadbacksSkipped = 0;
         this.publishes = 0;
     },
 };

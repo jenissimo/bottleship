@@ -7,8 +7,8 @@
  *
  * Memory ownership:
  *   JS copies file bytes into WASM heap via decoder_alloc() / decoder_free(),
- *   then passes the pointer to decoder_open().  decoder_open() owns the data
- *   from that point; the original JS-side copy may be released.
+ *   then passes the pointer to decoder_open().  The decoder takes ownership
+ *   on success only. JS frees the input on failure.
  *
  *   BGRA output lives in an internal per-session buffer; JS reads it via
  *   decoder_get_frame_rgba_ptr() as a zero-copy view into WASM linear memory.
@@ -33,7 +33,8 @@
 #include <libswresample/swresample.h>
 
 /* ── Tunables ─────────────────────────────────────────────────────────────── */
-#define MAX_HANDLES        8
+/* Animated backgrounds can keep both scenes' sprite streams live during a transition. */
+#define MAX_HANDLES        64
 #define AVIO_BUF_SIZE      32768
 /* PCM S16 ring buffer per session: power-of-two for safe masking.
  * 262144 bytes = ~1.5 sec of 44100 Hz stereo S16. */
@@ -337,7 +338,7 @@ void decoder_close(int32_t handle);
 /**
  * Open a video file from an in-memory buffer already in WASM heap.
  * Returns a session handle (0..MAX_HANDLES-1), or -1 on failure.
- * The caller should NOT free `data` after this call; decoder_close() does so.
+ * On success decoder_close() frees the input. On failure the caller retains it.
  */
 int32_t decoder_open(const uint8_t *data, int32_t size) {
     ensure_initialized();
@@ -493,6 +494,7 @@ int32_t decoder_open(const uint8_t *data, int32_t size) {
     return handle;
 
 fail:
+    s->input_data = NULL; /* Failed opens leave the input with the caller. */
     decoder_close(handle);
     return -1;
 }

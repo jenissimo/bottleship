@@ -192,7 +192,6 @@ describe("user32 module state", () => {
             ['list view', () => getOrCreateListViewState(control.handle), 'list view controls'],
             ['tab', () => getOrCreateTabState(control.handle), 'tab controls'],
             ['rich edit', () => setRichEditContent(control, 'x', []), 'rich edit controls'],
-            ['edit', () => setEditControlText(control, 'x'), 'edit controls'],
         ];
         expect(() => captureUser32State()).not.toThrow();
         for (const [, arm, message] of cases) {
@@ -202,6 +201,20 @@ describe("user32 module state", () => {
             resetListViewStatesForTests();
             expect(() => captureUser32State()).not.toThrow();
         }
+    });
+
+    test("an edit control no longer refuses: its state is part of the user32 capture and comes back through it", () => {
+        resetUser32Stores();
+        const control = windowInfo(0x20061, { isSystemControl: true });
+        windows.set(control.handle, control);
+        setEditControlText(control, 'x');
+        const saved = structuredClone(captureUser32State());
+        expect(saved.editControls.map(([hwnd]) => hwnd)).toEqual([control.handle]);
+        purgeControlState(control.handle);
+        expect(captureUser32State().editControls).toEqual([]);
+        restoreUser32State(saved);
+        expect(captureUser32State().editControls).toEqual(saved.editControls);
+        purgeControlState(control.handle);
     });
 
     test("the participant turns a refusal into a CaptureRefusal", () => {
@@ -245,6 +258,31 @@ describe("user32 export factories", () => {
         } finally {
             for (const e of wheel.captureState().entries) wheel.cancel(e[0]!);
         }
+    });
+
+    test("registered messages preserve distinct atoms and share names with clipboard formats", () => {
+        flag.__savestates = true;
+        const before = createSystemExports();
+        const ctx = {} as never;
+        const mem = new Uint8Array(0x1000);
+        const encoder = new TextEncoder();
+        encoder.encodeInto("Allegro execute\0", mem.subarray(0x100));
+        encoder.encodeInto("Allegro focus\0", mem.subarray(0x140));
+        const upper = "ALLEGRO EXECUTE";
+        const wide = new DataView(mem.buffer);
+        for (let i = 0; i < upper.length; i++) wide.setUint16(0x200 + i * 2, upper.charCodeAt(i), true);
+
+        const execute = before.RegisterWindowMessageA!(ctx, mem, [0x100]);
+        const focus = before.RegisterWindowMessageA!(ctx, mem, [0x140]);
+        expect(execute).toBeGreaterThanOrEqual(0xc000);
+        expect(focus).not.toBe(execute);
+        expect(before.RegisterClipboardFormatW!(ctx, mem, [0x200])).toBe(execute);
+        const saved = participant("user32-system").capture(newCaptureRun());
+
+        const after = createSystemExports();
+        participant("user32-system").restore(structuredClone(saved), { object: () => null });
+        expect(after.RegisterWindowMessageW!(ctx, mem, [0x200])).toBe(execute);
+        expect(after.RegisterWindowMessageA!(ctx, mem, [0x140])).toBe(focus);
     });
 
     test("window properties and SPI settings round-trip; a DDE instance does not refuse", () => {

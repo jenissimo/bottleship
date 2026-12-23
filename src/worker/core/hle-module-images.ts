@@ -298,7 +298,7 @@ export function materializeHleModuleImages(process: any): void {
     const extra = registry.getModuleNames()
         .map(n => n.toLowerCase())
         .filter(n => !(n in HLE_IMAGE_SLOT))
-        .sort();
+        .sort((a, b) => a === 'd3dxof' ? (b === 'd3dxof' ? 0 : 1) : b === 'd3dxof' ? -1 : (a < b ? -1 : a > b ? 1 : 0));
     let nextSlot = HLE_IMAGE_FIRST_FREE_SLOT;
     const planned: Array<{ name: string; slot: number }> = [];
     for (const [name, slot] of Object.entries(HLE_IMAGE_SLOT)) {
@@ -319,7 +319,7 @@ export function materializeHleModuleImages(process: any): void {
     for (const { name, slot } of planned) {
         const base = hleImageBaseForSlot(slot);
         const descriptor = registry.getModules().find(m => m.name.toLowerCase() === name);
-        const declared = (descriptor?.functions ?? []).map(f => f.name);
+        const declared = (descriptor?.functions ?? []).map(f => ({ name: f.name, ordinal: f.ordinal }));
 
         // Size FIRST. allocateStubAt REGISTERS each stub at its address, so building a slot
         // the image cannot fit would leave live stub registrations pointing into memory that
@@ -374,7 +374,7 @@ export function materializeHleModuleImages(process: any): void {
                 const { code } = alias ?? generator.allocateStubAt(
                     address, name, fn.name, args, fn.callingConvention, cleanup,
                 );
-                exports.push({ name: fn.name, code });
+                exports.push({ name: fn.name, code, ordinal: fn.ordinal });
             } catch (e) {
                 Logger.verbose(LogCategory.SYSTEM, `[HleImages] ${name}:${fn.name} not stubbable — ${e}`);
             }

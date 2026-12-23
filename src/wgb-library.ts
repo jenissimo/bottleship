@@ -1,4 +1,5 @@
 import { ZipArchive, BlobSource } from "@bottleship/formats/zip";
+import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
 import { asBlobPart } from "./dom-buffer";
 
 /** A bring-your-own bundle the user has added — lives in OPFS bottleship/wgb-cache/. */
@@ -24,16 +25,17 @@ export interface ManifestOverride {
   emulator?: Record<string, unknown>;
 }
 
+const MAX_COVER_BYTES = 16 * 1024 * 1024;
 const OVERRIDES_FILE = "_manifest-overrides.json";
 
 /** Read manifest.json from a .wgb without loading the whole file (tail + entry only). */
 async function readManifest(file: File): Promise<Record<string, any> | null> {
   try {
-    const archive = new ZipArchive(new BlobSource(file));
+    const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
     await archive.init();
     const entry = archive.getEntry("manifest.json");
     if (!entry) return null;
-    return JSON.parse(new TextDecoder().decode(await archive.readEntry(entry)));
+    return JSON.parse(new TextDecoder().decode(await archive.readEntry(entry, MAX_WGB_MANIFEST_BYTES)));
   } catch {
     return null; // not a readable wgb / locked by a running game
   }
@@ -52,11 +54,11 @@ async function readCardMeta(
   file: File,
 ): Promise<{ manifest: Record<string, any> | null; coverUrl?: string }> {
   try {
-    const archive = new ZipArchive(new BlobSource(file));
+    const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
     await archive.init();
     const entry = archive.getEntry("manifest.json");
     if (!entry) return { manifest: null };
-    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(entry)));
+    const manifest = JSON.parse(new TextDecoder().decode(await archive.readEntry(entry, MAX_WGB_MANIFEST_BYTES)));
 
     const cover = typeof manifest?.meta?.cover === "string" ? manifest.meta.cover : undefined;
     if (!cover) return { manifest };
@@ -69,8 +71,8 @@ async function readCardMeta(
     const rom = typeof manifest?.rom === "string" ? manifest.rom : "rom";
     const coverEntry =
       archive.getEntry(cover) ?? archive.getEntry(`${rom}/${cover}`.replace(/\/+/g, "/"));
-    if (!coverEntry) return { manifest };
-    const url = URL.createObjectURL(new Blob([asBlobPart(await archive.readEntry(coverEntry))]));
+    if (!coverEntry || coverEntry.uncompressedSize > MAX_COVER_BYTES) return { manifest };
+    const url = URL.createObjectURL(new Blob([asBlobPart(await archive.readEntry(coverEntry, MAX_COVER_BYTES))]));
     coverUrlCache.set(key, { stamp, url });
     return { manifest, coverUrl: url };
   } catch {

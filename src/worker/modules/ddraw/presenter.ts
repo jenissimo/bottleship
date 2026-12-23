@@ -24,6 +24,9 @@ import {
 import { DDSCAPS_TEXTURE } from "./constants";
 import { ensureGpuTextureForBlt } from "./surface-blt-flip";
 import type { DDrawContext } from "./context";
+import { ddrawWorkerCaptures } from "./worker-capture";
+import { retireDDrawBacking } from "./packet-observer";
+import { isDDrawExclusiveFullscreen } from "./gdi-visibility";
 import { getOverlayCompositePlan } from "../user32/dialog-overlay";
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from "../../video/video-plane-policy";
 import { markGpuSyncedFromCpu, surfaceSyncManager } from "./surface-sync";
@@ -31,9 +34,9 @@ import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { onFrameEnd as frameCaptureOnFrameEnd } from "./frame-capture";
 import { statsOverlay } from "../../core/stats-overlay";
 import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
+import { beforeQueueWrite } from "../../backends/webgpu/shared/queue-write-guard";
+import { readTextureRegion, releaseReadbackStaging } from "../../backends/webgpu/shared/gpu-readback";
 
-const FLIP_HOLD_MAX_MS = 100;
-const FLIP_HOLD_FLIP_INTERVALS = 1.5;
 const LOCK_HOLD_MAX_MS = 50;
 const REFRESH_BACKSTOP_MS = 50;
 
@@ -50,6 +53,17 @@ const defaultPresentClock: PresentClock = {
     setTimer: (callback, ms) => { const id = setTimeout(callback, ms); return () => clearTimeout(id); },
 };
 
+/**
+ * Where the primary's frame goes on the canvas: source (guest) and output (canvas) sizes for the
+ * post-fx chain's scaling, and whether the primary is a screen plane that shows only the host
+ * view. Exclusive DirectDraw owns the whole screen whatever its window is, so it is never cropped.
+ */
+export function primaryPresentGeometry(
+    srcW: number, srcH: number, outW: number, outH: number, ddrawContext: Parameters<typeof isDDrawExclusiveFullscreen>[0],
+): { srcW: number; srcH: number; outW: number; outH: number; toCanvas: true; screenPlane: boolean } {
+    return { srcW, srcH, outW, outH, toCanvas: true, screenPlane: !isDDrawExclusiveFullscreen(ddrawContext) };
+}
+
 export class DDrawPresenter implements RenderActive {
     private process: Process;
     private canvas: OffscreenCanvas | null = null;
@@ -63,17 +77,18 @@ export class DDrawPresenter implements RenderActive {
     private lastPresentTime = 0;
     private pendingSurface: DirectDrawSurfaceState | null = null;
     private pendingOptions: { throttle?: boolean; flip?: boolean } | null = null;
+    /** Pixels of the pending implicit present, copied when the guest committed them. */
+    private pendingCommit: Uint8Array | null = null;
+    private commitBuffers: [Uint8Array | null, Uint8Array | null] = [null, null];
+    private commitInFlight: Uint8Array | null = null;
     private pendingResolvers: Array<{ resolve: () => void, reject: (reason?: unknown) => void }> = [];
     private pumpRunning = false;
     private pumpQueued = false;
     presentClock: PresentClock = defaultPresentClock;
     private latchedSince = -1;
     private lockedSince = -1;
-    holdUntilFlip: () => boolean = () => EmulatorConfig.getInstance().ddrawHoldPresentsUntilFlip;
     private refreshUnregister: (() => void) | null = null;
     private backstopCancel: (() => void) | null = null;
-    private lastFlipAt = -Infinity;
-    private flipIntervalMs = 0;
 
     // Phase-blend present mode (C). When enabled, guest Flips only SNAPSHOT into the interpolator;
     // a per-rAF callback (blendFrameUnreg) re-presents mix(prev,new,phase) at full refresh so a
@@ -143,6 +158,9 @@ export class DDrawPresenter implements RenderActive {
         }
         this.pendingSurface = null;
         this.pendingOptions = null;
+        this.pendingCommit = null;
+        this.commitBuffers = [null, null];
+        this.commitInFlight = null;
         this.pumpRunning = false;
 
         // Tear down phase-blend (interpolator holds device-bound GPU textures + an rAF callback).
@@ -215,38 +233,30 @@ export class DDrawPresenter implements RenderActive {
             format,
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
-        const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-        const readback = device.createBuffer({
-            size: bytesPerRow * height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
         try {
             const encoder = device.createCommandEncoder();
             backend!.drawTexture(src.view, target.createView(), encoder, true, undefined, undefined, undefined, undefined,
                 { srcW: width, srcH: height, outW: width, outH: height });
-            encoder.copyTextureToBuffer(
-                { texture: target },
-                { buffer: readback, bytesPerRow },
-                { width, height, depthOrArrayLayers: 1 },
-            );
             queue.submit([encoder.finish()]);
-            await queue.onSubmittedWorkDone();
-            await readback.mapAsync(GPUMapMode.READ);
 
-            const mapped = new Uint8Array(readback.getMappedRange());
             const pixels = new Uint8ClampedArray(width * height * 4);
             const swapRB = format === "bgra8unorm";
-            for (let y = 0; y < height; y++) {
-                let s = y * bytesPerRow;
-                let d = y * width * 4;
-                for (let x = 0; x < width; x++, s += 4, d += 4) {
-                    pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
-                    pixels[d + 1] = mapped[s + 1]!;
-                    pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
-                    pixels[d + 3] = 255;
+            const landed = await readTextureRegion(device, {
+                owner: target, texture: target, region: { x: 0, y: 0, width, height },
+            }, (mapped, stride) => {
+                for (let y = 0; y < height; y++) {
+                    let s = y * stride;
+                    let d = y * width * 4;
+                    for (let x = 0; x < width; x++, s += 4, d += 4) {
+                        pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
+                        pixels[d + 1] = mapped[s + 1]!;
+                        pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
+                        pixels[d + 3] = 255;
+                    }
                 }
-            }
-            readback.unmap();
+                return true;
+            });
+            if (!landed) throw new Error("readback did not land");
 
             const canvas = new OffscreenCanvas(width, height);
             const ctx = canvas.getContext("2d");
@@ -257,21 +267,13 @@ export class DDrawPresenter implements RenderActive {
             Logger.warn(LogCategory.SYSTEM, `DDrawPresenter.captureFrame: GPU readback failed — ${(err as Error).message}`);
             return null;
         } finally {
-            readback.destroy();
+            releaseReadbackStaging(target);
             target.destroy();
         }
     }
 
-    async present(surface: DirectDrawSurfaceState, _mem: Uint8Array, options: { throttle?: boolean; frameAlreadyMarked?: boolean; flip?: boolean; snapshotTextureView?: GPUTextureView } = {}): Promise<void> {
+    async present(surface: DirectDrawSurfaceState, _mem: Uint8Array, options: { throttle?: boolean; frameAlreadyMarked?: boolean; flip?: boolean; snapshotTextureView?: GPUTextureView; commit?: boolean; palette?: boolean } = {}): Promise<void> {
         this.presentCallCount++;
-        const now = this.presentClock.now();
-        if (options.flip) {
-            if (this.lastFlipAt > -Infinity) {
-                const interval = now - this.lastFlipAt;
-                this.flipIntervalMs = this.flipIntervalMs > 0 ? this.flipIntervalMs * 0.75 + interval * 0.25 : interval;
-            }
-            this.lastFlipAt = now;
-        }
         return new Promise<void>((resolve, reject) => {
             if (this.pendingSurface || this.pendingResolvers.length > 0) {
                 const supersededResolvers = this.pendingResolvers.splice(0);
@@ -281,8 +283,12 @@ export class DDrawPresenter implements RenderActive {
             }
 
             const supersededFlip = this.pendingSurface !== null && this.pendingOptions?.flip === true;
+            const keepCommit = options.palette === true && this.pendingSurface === surface && this.pendingCommit !== null;
             this.pendingSurface = surface;
             this.pendingOptions = supersededFlip && !options.flip ? { ...options, flip: true } : options;
+            this.pendingCommit = options.commit === true && !this.pendingOptions.flip && options.throttle === true
+                ? this.copyCommittedPixels(surface)
+                : keepCommit && !this.pendingOptions.flip ? this.pendingCommit : null;
             this.pendingResolvers.push({ resolve, reject });
             if (this.pendingOptions.flip) {
                 this.releaseRefreshLatch();
@@ -298,14 +304,8 @@ export class DDrawPresenter implements RenderActive {
      * - Flip draws at once; a Flip superseded while a draw is in flight stays a Flip.
      * - An explicit present (throttle off) draws when the current guest slice returns, so
      *   presents within one slice collapse into one draw.
-     * - An implicit present (Unlock/Blt/palette of the primary) is latched: the latest state
-     *   is drawn at the next refresh, once per refresh. A primary that is locked is held for
-     *   at most LOCK_HOLD_MAX_MS from when it was first seen locked; one that stays locked
-     *   is a continuous scanout writer and is drawn once per refresh after that.
-     * - Opt-in (manifest emulator.ddrawHoldPresentsUntilFlip): for a guest that Flips, the
-     *   latch waits for its next Flip, at most FLIP_HOLD_FLIP_INTERVALS of its Flip interval
-     *   (capped at FLIP_HOLD_MAX_MS), then draws the held state. Worst-case added latency of
-     *   an implicit present after a Flip: FLIP_HOLD_MAX_MS plus one refresh.
+     * - An implicit present from Unlock, Blt or BltFast draws the pixels copied at that call,
+     *   so a guest that keeps writing the front outside any lock is not sampled mid-pass.
      */
     private schedulePump(implicit: boolean): void {
         if (!implicit) {
@@ -324,18 +324,15 @@ export class DDrawPresenter implements RenderActive {
         this.armBackstop();
     }
 
-    private flipHoldMs(): number {
-        if (this.lastFlipAt === -Infinity || !this.holdUntilFlip()) return 0;
-        if (this.flipIntervalMs <= 0) return FLIP_HOLD_MAX_MS;
-        return Math.min(FLIP_HOLD_MAX_MS, this.flipIntervalMs * FLIP_HOLD_FLIP_INTERVALS);
-    }
-
     private implicitReady(now: number): boolean {
-        if (now - this.lastFlipAt < this.flipHoldMs()) return false;
         const locked = (this.pendingSurface as { activeLeaseId?: number } | null)?.activeLeaseId !== undefined;
-        if (!locked) { this.lockedSince = -1; return true; }
+        if (!locked || this.pendingCommit !== null) { this.lockedSince = -1; return true; }
         if (this.lockedSince < 0) this.lockedSince = this.latchedSince;
         return now - this.lockedSince >= LOCK_HOLD_MAX_MS;
+    }
+
+    hasPendingCommit(surface: DirectDrawSurfaceState): boolean {
+        return this.pendingSurface === surface && this.pendingCommit !== null;
     }
 
     private onRefresh(): void {
@@ -349,7 +346,7 @@ export class DDrawPresenter implements RenderActive {
     }
 
     private armBackstop(): void {
-        this.backstopCancel?.();
+        if (this.backstopCancel) return;
         this.backstopCancel = this.presentClock.setTimer(() => {
             this.backstopCancel = null;
             if (!this.pendingIsImplicit()) return;
@@ -360,6 +357,32 @@ export class DDrawPresenter implements RenderActive {
                 this.armBackstop();
             }
         }, REFRESH_BACKSTOP_MS);
+    }
+
+    /**
+     * An implicit present from Unlock, Blt or BltFast of the primary is a commit point: the
+     * guest has handed the surface back, and its pixels are what the screen shows until the
+     * next commit. The latch draws at the next refresh, so it keeps a copy of them; a guest
+     * that keeps writing the front outside any lock (a cached pointer after Flip) would
+     * otherwise be sampled half-way through at the refresh. Only a surface whose pixels the
+     * draw uploads from guest memory is copied, into one of two reused buffers: the one a
+     * draw is reading and the one the pending frame holds. A buffer can be longer than the
+     * surface; the pixels start at offset 0.
+     */
+    private copyCommittedPixels(surface: DirectDrawSurfaceState): Uint8Array | null {
+        if (!isRenderSurface(surface) || !surface.gpuDirty || !surface.surfacePtr) return null;
+        const bytes = surface.pitch * surface.height;
+        const mem = this.process.getCurrentMemory();
+        const start = surface.surfacePtr >>> 0;
+        if (bytes <= 0 || start + bytes > mem.length) return null;
+        const slot = this.commitBuffers[0] !== null && this.commitBuffers[0] === this.commitInFlight ? 1 : 0;
+        let buf = this.commitBuffers[slot];
+        if (!buf || buf.length < bytes) {
+            buf = new Uint8Array(bytes);
+            this.commitBuffers[slot] = buf;
+        }
+        buf.set(mem.subarray(start, start + bytes));
+        return buf;
     }
 
     private pendingIsImplicit(): boolean {
@@ -381,14 +404,17 @@ export class DDrawPresenter implements RenderActive {
             while (true) {
                 const frame = this.dequeuePendingFrame();
                 if (!frame) break;
-                const { surface, options, resolvers } = frame;
+                const { surface, options, resolvers, commit } = frame;
 
+                this.commitInFlight = commit;
                 try {
-                    await this.drawFrame(surface, options);
+                    await this.drawFrame(surface, options, commit);
                     for (const resolver of resolvers) resolver.resolve();
                 } catch (err) {
                     for (const resolver of resolvers) resolver.reject(err);
                     throw err;
+                } finally {
+                    this.commitInFlight = null;
                 }
             }
         } finally {
@@ -404,13 +430,15 @@ export class DDrawPresenter implements RenderActive {
         if (!this.pendingSurface) return null;
         const surface = this.pendingSurface;
         const options = this.pendingOptions;
+        const commit = this.pendingCommit;
         const resolvers = this.pendingResolvers.splice(0);
         this.pendingSurface = null;
         this.pendingOptions = null;
-        return { surface, options, resolvers };
+        this.pendingCommit = null;
+        return { surface, options, resolvers, commit };
     }
 
-    private async drawFrame(surface: DirectDrawSurfaceState, options?: { throttle?: boolean; frameAlreadyMarked?: boolean; snapshotTextureView?: GPUTextureView } | null): Promise<void> {
+    private async drawFrame(surface: DirectDrawSurfaceState, options?: { throttle?: boolean; frameAlreadyMarked?: boolean; snapshotTextureView?: GPUTextureView } | null, commit: Uint8Array | null = null): Promise<void> {
         let mem = this.process.getCurrentMemory();
         profiler.start("present");
         const presentStart = frameProfiler.startTimer();
@@ -473,7 +501,7 @@ export class DDrawPresenter implements RenderActive {
                     `${surface.width}x${surface.height} bpp=${surface.format.bpp} gpuDirty=${isRenderSurface(surface) ? (surface as any).gpuDirty : '?'} ` +
                     `gpuTex=${!!surface.gpuTexture} gpuTexView=${!!surface.gpuTextureView} backend=${backend?.kind ?? 'none'}`);
             }
-            if (backend?.kind === "webgpu") {
+            if (WebGPUBackend.supports(backend)) {
                 const webgpu = backend as WebGPUBackend;
                 const device = webgpu.getDevice();
                 const queue = webgpu.getQueue();
@@ -503,19 +531,32 @@ export class DDrawPresenter implements RenderActive {
                         // Uploading from CPU would overwrite valid GPU pixels with stale/empty memory.
                         if (surface.gpuDirty) {
                             profiler.start("present:rgb565Upload");
-                            this.uploadRGB565SurfaceToGPU(surface, mem, device, queue);
+                            this.uploadRGB565SurfaceToGPU(surface, commit ?? mem, device, queue, commit ? 0 : surface.surfacePtr);
                             profiler.end("present:rgb565Upload");
                         }
                     } else if (isPalette8) {
                         if (surface.gpuDirty) {
                             profiler.start("present:palette8Upload");
-                            this.uploadPalette8SurfaceToGPU(surface, mem, device, queue);
+                            this.uploadPalette8SurfaceToGPU(surface, commit ?? mem, device, queue, commit ? 0 : surface.surfacePtr);
                             profiler.end("present:palette8Upload");
                         }
                     } else if (isRenderSurface(surface) && !surface.gpuTexture && awaitsTextureAfterRestore(surface)) {
                         const ddrawContext = (system.process?.getModule("ddraw") as { context?: DDrawContext } | undefined)?.context;
                         if (ddrawContext && ensureGpuTextureForBlt(surface, ddrawContext, mem, webgpu.getFormat() ?? "bgra8unorm")) {
                             textureCreatedAfterRestore(surface);
+                        }
+                    } else if (isRenderSurface(surface) && surface.mode === "CPU" && !surface.gpuTexture && !presentTextureView) {
+                        const format = webgpu.getFormat() ?? "bgra8unorm";
+                        const result = createGPUTexture(device, queue, surface.width, surface.height,
+                            GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
+                            GPUTextureUsage.RENDER_ATTACHMENT, format);
+                        if (result) {
+                            surface.gpuTexture = result.texture;
+                            surface.gpuTextureView = result.view;
+                            surface.gpuTextureFormat = format;
+                            surface.gpuDirty = true;
+                            surface.lastUploadVersion = -1;
+                            surface.dirtyRegion = undefined;
                         }
                     }
 
@@ -531,7 +572,7 @@ export class DDrawPresenter implements RenderActive {
                         }
                         if (this.counters.frames < 10) Logger.log(LogCategory.DDRAW, `drawFrame: before flushAll frame=${this.counters.frames}`);
                         const _fa = performance.now();
-                        await ddrawModule.context.deferredUploadManager.flushAll(queue, mem);
+                        await ddrawModule.context.deferredUploadManager.flushAll(queue, mem, commit ? { surface, bytes: commit } : undefined);
                         // Other guest threads may grow WASM memory while the upload awaits.
                         mem = this.process.getCurrentMemory();
                         _pdFlushAll += performance.now() - _fa;
@@ -582,58 +623,67 @@ export class DDrawPresenter implements RenderActive {
                         }
                     }
 
-                    // Error scopes for first 10 frames to catch silent GPU failures
-                    const useErrorScopes = this.counters.frames < 10;
-                    if (useErrorScopes) {
-                        device.pushErrorScope("out-of-memory");
-                        device.pushErrorScope("validation");
-                    }
-
-                    const encoder = device.createCommandEncoder();
-                    const _gt = performance.now();
-                    const canvasTex = gpuContext.getCurrentTexture();
-                    _pdGetTex += performance.now() - _gt;
-                    const targetView = canvasTex.createView();
-
                     const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
-                    webgpu.drawTexture(
-                        presentTextureView,
-                        targetView,
-                        encoder,
-                        true,
-                        undefined,
-                        undefined,
-                        clearColor,
-                        undefined,
-                        // Source (guest) + output (canvas) dims → post-fx chain does
-                        // integer/aspect scaling + FXAA texel sizing.
-                        { srcW: surface.width, srcH: surface.height, outW: canvasTex.width, outH: canvasTex.height, toCanvas: true }
-                    );
-                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
+                    const context = system.ddrawContext;
+                    const capture = context && ddrawWorkerCaptures.get(context);
+                    const remotePresented = capture?.scansOut(surface) &&
+                        presentTextureView === surface.gpuTextureView && isDDrawExclusiveFullscreen(context)
+                        ? await capture.present(surface, clearColor,
+                            (view, encoder) => this.compositeFrameOverlays(webgpu, view, encoder, false))
+                        : false;
+                    if (!remotePresented) {
+                        // Error scopes for first 10 frames to catch silent GPU failures
+                        const useErrorScopes = this.counters.frames < 10;
+                        if (useErrorScopes) {
+                            device.pushErrorScope("out-of-memory");
+                            device.pushErrorScope("validation");
+                        }
 
-                    // Composite overlays (video plane → GDI → worker FPS). Shared with presentBlend.
-                    this.compositeFrameOverlays(webgpu, targetView, encoder, surface.width, surface.height);
+                        const encoder = device.createCommandEncoder();
+                        const _gt = performance.now();
+                        const canvasTex = gpuContext.getCurrentTexture();
+                        _pdGetTex += performance.now() - _gt;
+                        const targetView = canvasTex.createView();
 
-                    const submitStart = frameProfiler.startTimer();
-                    const _ds = performance.now();
-                    queue.submit([encoder.finish()]);
-                    _pdDrawSubmit += performance.now() - _ds;
-                    frameProfiler.endTimer("gpu", submitStart);
+                        webgpu.drawTexture(
+                            presentTextureView,
+                            targetView,
+                            encoder,
+                            true,
+                            undefined,
+                            undefined,
+                            clearColor,
+                            undefined,
+                            // Source (guest) + output (canvas) dims → post-fx chain does
+                            // integer/aspect scaling + FXAA texel sizing.
+                            primaryPresentGeometry(surface.width, surface.height, canvasTex.width, canvasTex.height, system.ddrawContext)
+                        );
 
-                    // Pop error scopes and log any GPU errors
-                    if (useErrorScopes) {
-                        const frameNum = this.counters.frames;
-                        device.popErrorScope().then(err => {
-                            if (!err) return;
-                            recordGpuError("scope", "ddrawPresent.validation", err.message);
-                            Logger.error(LogCategory.DDRAW, `[PRESENT] Validation error frame=${frameNum}: ${err.message}`);
-                        });
-                        device.popErrorScope().then(err => {
-                            if (!err) return;
-                            recordGpuError("scope", "ddrawPresent.oom", err.message);
-                            Logger.error(LogCategory.DDRAW, `[PRESENT] OOM error frame=${frameNum}: ${err.message}`);
-                        });
+                        // Composite overlays (video plane → GDI → worker FPS). Shared with presentBlend.
+                        this.compositeFrameOverlays(webgpu, targetView, encoder, false);
+
+                        const submitStart = frameProfiler.startTimer();
+                        const _ds = performance.now();
+                        queue.submit([encoder.finish()]);
+                        _pdDrawSubmit += performance.now() - _ds;
+                        frameProfiler.endTimer("gpu", submitStart);
+
+                        // Pop error scopes and log any GPU errors
+                        if (useErrorScopes) {
+                            const frameNum = this.counters.frames;
+                            device.popErrorScope().then(err => {
+                                if (!err) return;
+                                recordGpuError("scope", "ddrawPresent.validation", err.message);
+                                Logger.error(LogCategory.DDRAW, `[PRESENT] Validation error frame=${frameNum}: ${err.message}`);
+                            });
+                            device.popErrorScope().then(err => {
+                                if (!err) return;
+                                recordGpuError("scope", "ddrawPresent.oom", err.message);
+                                Logger.error(LogCategory.DDRAW, `[PRESENT] OOM error frame=${frameNum}: ${err.message}`);
+                            });
+                        }
                     }
+                    this.lastPresented = { view: presentTextureView, width: surface.width, height: surface.height };
 
                     // Flush pending GPU resource destruction at end of frame
                     // WebGPU queue.submit() only sends commands but doesn't guarantee completion.
@@ -701,7 +751,7 @@ export class DDrawPresenter implements RenderActive {
                 }
             }
 
-            const imageData = this.surfaceToImageData(surface, mem);
+            const imageData = this.surfaceToImageData(surface, mem, commit);
             this.ctx.putImageData(imageData, 0, 0);
 
             // Asked HERE, not at the top of present(): the GPU path returns long before this
@@ -805,8 +855,7 @@ export class DDrawPresenter implements RenderActive {
         webgpu: WebGPUBackend,
         targetView: GPUTextureView,
         encoder: GPUCommandEncoder,
-        width: number,
-        height: number,
+        wholePlane: boolean,
     ): void {
         const system = System.getInstance();
         const videoPlan = getVideoPlanePlan();
@@ -816,16 +865,16 @@ export class DDrawPresenter implements RenderActive {
 
         // 1. Video overlay plane (fallback sink).
         if (videoPlan.onScreen) {
-            webgpu.blit(videoPlan.canvas!, targetView, encoder);
+            webgpu.blit(videoPlan.canvas!, targetView, encoder, wholePlane);
             notifyVideoPlaneComposited(videoPlan);
         }
 
         // 2. GDI overlay on top (whole overlay, or only live dialog rects when the flip chain owns screen).
         if (overlay && system.gdiContext.hasOverlayContent()) {
             if (dialogRects?.length) {
-                webgpu.blitRects(overlay, targetView, encoder, dialogRects);
+                webgpu.blitRects(overlay, targetView, encoder, dialogRects, wholePlane);
             } else {
-                webgpu.blit(overlay, targetView, encoder);
+                webgpu.blit(overlay, targetView, encoder, wholePlane);
             }
             if (system.gdiContext.isOverlayDirty()) {
                 system.gdiContext.clearOverlayDirty();
@@ -855,7 +904,7 @@ export class DDrawPresenter implements RenderActive {
         if (!this.blendEnabled || !this.interpolator || !this.interpolator.hasFrame()) return;
         const system = System.getInstance();
         const backend = system.services.render.getBackend();
-        if (backend?.kind !== "webgpu") return;
+        if (!WebGPUBackend.supports(backend)) return;
         const webgpu = backend as WebGPUBackend;
         const device = webgpu.getDevice();
         const queue = webgpu.getQueue();
@@ -873,7 +922,8 @@ export class DDrawPresenter implements RenderActive {
 
         const clearColor = EmulatorConfig.getInstance().screenBackgroundColor;
         this.interpolator.present(targetView, encoder, now, clearColor);
-        this.compositeFrameOverlays(webgpu, targetView, encoder, this.lastBlendWidth, this.lastBlendHeight);
+        // The interpolated frame is drawn uncropped, so its overlays are not cropped to the view either.
+        this.compositeFrameOverlays(webgpu, targetView, encoder, true);
         queue.submit([encoder.finish()]);
 
         if (system.gpuResourceManager) {
@@ -947,14 +997,15 @@ export class DDrawPresenter implements RenderActive {
         );
     }
 
-    private surfaceToImageData(surface: DirectDrawSurfaceState, mem: Uint8Array): ImageData {
+    private surfaceToImageData(surface: DirectDrawSurfaceState, mem: Uint8Array, commit: Uint8Array | null = null): ImageData {
         const { width, height, pitch, format, surfacePtr } = surface;
         // Use stored pitch only if >= computed (allows row padding, rejects invalid)
         const computedPitch = getSurfaceFormatLayout(format, width, height).pitch;
         const effectivePitch = (pitch && pitch >= computedPitch) ? pitch : computedPitch;
+        const fromCommit = commit !== null && effectivePitch * height <= commit.length;
 
         const palette = resolvePalette(surface);
-        const rgbaData = decodeSurfaceFormatToRgba8(mem, surfacePtr, width, height, effectivePitch, format, surface.rgbaScratch, surface.srcColorKey, palette);
+        const rgbaData = decodeSurfaceFormatToRgba8(fromCommit ? commit : mem, fromCommit ? 0 : surfacePtr, width, height, effectivePitch, format, surface.rgbaScratch, surface.srcColorKey, palette);
         surface.rgbaScratch = rgbaData;
 
         return new ImageData(new Uint8ClampedArray(rgbaData), width, height);
@@ -969,9 +1020,10 @@ export class DDrawPresenter implements RenderActive {
         surface: DirectDrawSurfaceState,
         mem: Uint8Array,
         device: GPUDevice,
-        queue: GPUQueue
+        queue: GPUQueue,
+        surfacePtr: number,
     ): void {
-        const { width, height, pitch, surfacePtr, format } = surface;
+        const { width, height, pitch, format } = surface;
 
         // Ensure RGBA target texture exists
         const needsRecreate = !surface.gpuTexture ||
@@ -997,6 +1049,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }
@@ -1023,6 +1076,18 @@ export class DDrawPresenter implements RenderActive {
             return;
         }
 
+        if (device.limits?.maxStorageBufferBindingSize === 0) {
+            executor.flush();
+            const pixels = decodeSurfaceFormatToRgba8(mem, surfacePtr, width, height, pitch, format,
+                surface.rgbaScratch, surface.srcColorKey, resolvePalette(surface));
+            surface.rgbaScratch = pixels;
+            uploadToGPUTexture(queue, surface.gpuTexture!, pixels, width, height, undefined, "rgba8unorm");
+            if (isRenderSurface(surface)) {
+                surface.gpuDirty = false;
+                surface.lastUploadVersion = surface.version;
+            }
+            return;
+        }
         const textureConverter = executor.getTextureConverter();
         const palette = resolvePalette(surface);
         if (!palette) {
@@ -1073,9 +1138,10 @@ export class DDrawPresenter implements RenderActive {
         surface: DirectDrawSurfaceState,
         mem: Uint8Array,
         device: GPUDevice,
-        queue: GPUQueue
+        queue: GPUQueue,
+        surfacePtr: number,
     ): void {
-        const { width, height, pitch, surfacePtr } = surface;
+        const { width, height, pitch } = surface;
 
         // Get executor early (needed for cache invalidation if texture is recreated)
         const system = System.getInstance();
@@ -1124,6 +1190,7 @@ export class DDrawPresenter implements RenderActive {
                 if (system.gpuResourceManager) {
                     system.gpuResourceManager.enqueueForDestruction(surface.gpuTexture);
                 } else {
+                    retireDDrawBacking(surface.gpuTexture);
                     surface.gpuTexture.destroy();
                 }
             }
@@ -1151,7 +1218,7 @@ export class DDrawPresenter implements RenderActive {
         // Convert RGB565→RGBA using GPU shader
         profiler.start("present:rgb565Upload:gpuConvert");
         const backend = system.services.render.getBackend();
-        if (backend?.kind === "webgpu") {
+        if (WebGPUBackend.supports(backend)) {
             const webgpu = backend as WebGPUBackend;
             const encoder = device.createCommandEncoder();
 
@@ -1163,6 +1230,8 @@ export class DDrawPresenter implements RenderActive {
                 );
             }
 
+            // This submit writes the surface texture ahead of the executor's recorded work.
+            beforeQueueWrite(surface.gpuTexture);
             queue.submit([encoder.finish()]);
         }
         profiler.end("present:rgb565Upload:gpuConvert");

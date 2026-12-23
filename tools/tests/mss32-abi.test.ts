@@ -4,6 +4,7 @@ import { createCoreExports } from "../../src/worker/modules/mss32/core";
 import { createStreamExports } from "../../src/worker/modules/mss32/stream";
 import type { MSSContext } from "../../src/worker/modules/mss32/context";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
 
 function minimalContext(memory: Uint8Array): MSSContext {
     let nextHandle = 0x700;
@@ -68,6 +69,165 @@ describe("MSS32 Miles ABI fixes", () => {
         const view = new DataView(memory.buffer);
         expect(view.getUint32(0x100, true)).toBe(2000);
         expect(view.getUint32(0x104, true)).toBe(500);
+    });
+
+    test("_AIL_open_stream@12 fails for a directory or a missing file, as Miles's own open does", () => {
+        // GTA III scans its mp3 folder and opens every entry, "." and ".." included; a handle
+        // with no length there becomes a zero divisor in its radio code.
+        const memory = new Uint8Array(0x10000);
+        Mem.bind(() => memory);
+        let next = 0x400;
+        const ctx = {
+            process: { memory: { alloc: () => (next += 0x200), free: () => {} } },
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            streamUserData: new Map(), nextStreamId: 1,
+        } as unknown as MSSContext;
+        const system = System.getInstance() as unknown as { fileSystem: unknown };
+        const saved = system.fileSystem;
+        system.fileSystem = {
+            openSync: () => null,
+            fileExists: () => false,
+        };
+        try {
+            const open = createStreamExports(ctx)["_AIL_open_stream@12"]!;
+            const name = (text: string) => { memory.set(new TextEncoder().encode(text + "\0"), 0x100); return 0x100; };
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\."), 0])).toBe(0);
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\.."), 0])).toBe(0);
+            expect(open({} as never, memory, [0x10, name("C:\\mp3\\gone.mp3"), 0])).toBe(0);
+            expect(ctx.streams.size).toBe(0);
+        } finally {
+            system.fileSystem = saved;
+        }
+    });
+
+    for (const [headerReady, override] of [[true, false], [false, false], [true, true]] as const) {
+        test(`Miles MP3 rate round trip (resident header: ${headerReady}, override: ${override})`, async () => {
+            const memory = new Uint8Array(0x10000);
+            Mem.bind(() => memory);
+            let next = 0x400;
+            const ctx = {
+                process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
+                streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+                streamUserData: new Map(), nextStreamId: 1,
+            } as unknown as MSSContext;
+            const system = System.getInstance() as unknown as { fileSystem: unknown };
+            const saved = system.fileSystem;
+            const data = new Uint8Array(417 * 180);
+            for (let i = 0; i < data.length; i += 417) data.set([0xff, 0xfb, 0x90, 0x00], i); // MPEG-1 Layer III, 44.1 kHz
+            const pending = Promise.withResolvers<Uint8Array>();
+            system.fileSystem = {
+                openSync: () => headerReady ? { path: "music.mp3" } : null,
+                fileExists: () => true,
+                open: async () => ({ path: "music.mp3" }),
+                getFileSize: () => data.length,
+                setPosition: () => {},
+                readSync: (_file: unknown, size: number) => headerReady && size < data.length ? data.slice(0, size) : null,
+                read: (_file: unknown, size: number) => size < data.length ? Promise.resolve(data.slice(0, size)) : pending.promise,
+            };
+            try {
+                const api = createStreamExports(ctx);
+                const call = (name: string, ...args: number[]) => api[name]!({} as never, memory, args);
+                memory.set(new TextEncoder().encode("music.mp3\0"), 0x100);
+                const opening = call("_AIL_open_stream@12", 0x10, 0x100, 0);
+                if (headerReady) expect(typeof opening).toBe("number");
+                else pending.resolve(data);
+                const handle = await opening as number;
+                expect(handle).toBeGreaterThan(0);
+                const rate = () => call("_AIL_stream_playback_rate@4", handle) as number;
+                const setRate = (hz: number) => call("_AIL_set_stream_playback_rate@8", handle, hz);
+                const field = () => new DataView(memory.buffer).getUint32(handle + 0x34, true);
+                const stream = ctx.streams.get(handle)!;
+                expect(rate()).toBe(44100);
+                expect(field()).toBe(44100);
+                const requested = override ? 32000 : rate();
+                setRate(requested);
+                pending.resolve(data);
+                await pending.promise;
+                expect(stream.fileFormat).toBe("mp3");
+                expect(stream.pcmBytes).toBeGreaterThan(0);
+                expect(rate()).toBe(requested);
+                expect(field()).toBe(requested);
+                expect(stream.playbackRate).toBe(requested / 44100);
+                setRate(rate());
+                expect(stream.playbackRate).toBe(requested / 44100);
+                setRate(22050);
+                expect(rate()).toBe(22050);
+                expect(field()).toBe(22050);
+                expect(stream.playbackRate).toBe(0.5);
+            } finally {
+                pending.resolve(data);
+                system.fileSystem = saved;
+            }
+        });
+    }
+
+    test("Miles WAV handle names stream from the current offset and stop at the embedded RIFF bound", async () => {
+        const memory = new Uint8Array(0x10000);
+        Mem.bind(() => memory);
+        const pcmOffset = 168;
+        const handle = { kind: "file", path: "C:\\samples.rez", position: 124 };
+        const archive = new Uint8Array(320);
+        const wav = new DataView(archive.buffer, handle.position);
+        wav.setUint32(0, 0x46464952, true); // RIFF
+        wav.setUint32(4, 44, true);
+        wav.setUint32(8, 0x45564157, true); // WAVE
+        wav.setUint32(12, 0x20746d66, true); // fmt
+        wav.setUint32(16, 16, true);
+        wav.setUint16(20, 1, true);
+        wav.setUint16(22, 1, true);
+        wav.setUint32(24, 22050, true);
+        wav.setUint32(28, 44100, true);
+        wav.setUint16(32, 2, true);
+        wav.setUint16(34, 16, true);
+        wav.setUint32(36, 0x61746164, true); // data
+        wav.setUint32(40, 100, true); // intentionally beyond the embedded RIFF
+        wav.setInt16(44, 12000, true);
+
+        let next = 0x400;
+        const ctx = {
+            process: { getCurrentMemory: () => memory, memory: { alloc: () => (next += 0x200), free: () => {} } },
+            memory, streams: new Map(), streamsById: new Map(), streamCallbacks: new Map(),
+            streamUserData: new Map(), nextStreamId: 1,
+        } as unknown as MSSContext;
+        const system = System.getInstance() as unknown as { fileSystem: unknown; resourceProvider: unknown };
+        const saved = { fileSystem: system.fileSystem, resourceProvider: system.resourceProvider };
+        const selfBefore = globalThis.self;
+        const postBefore = globalThis.postMessage;
+        Object.assign(globalThis, { self: globalThis, postMessage: () => {} });
+        const read = (file: typeof handle, len: number) => {
+            const start = file.position;
+            file.position = Math.min(archive.length, start + len);
+            return archive.subarray(start, file.position);
+        };
+        system.fileSystem = {
+            tell: (file: typeof handle) => file.position,
+            getFileSize: () => archive.length,
+            duplicateHandle: (file: typeof handle, position: number) => ({ ...file, position }),
+            readSync: () => null,
+            read: async (file: typeof handle, len: number) => read(file, len),
+        };
+        system.resourceProvider = { getFileHandle: (id: number) => id === 327764 ? { vfsHandle: handle } : null };
+        try {
+            const exports = createStreamExports(ctx);
+            const open = exports["_AIL_open_stream@12"]!;
+            const name = (id: number) => {
+                memory.set(new TextEncoder().encode("\\".repeat(4) + id + "\0"), 0x100);
+                return 0x100;
+            };
+            expect(await open({} as never, memory, [0x10, name(1), 0])).toBe(0);
+            const id = await open({} as never, memory, [0x10, name(327764), 0]) as number;
+            const stream = ctx.streams.get(id);
+            expect(stream?.source?.dataStart).toBe(pcmOffset);
+            expect(stream?.source?.dataEnd).toBe(176);
+            expect(stream?.source?.readOffset).toBe(176);
+            expect(stream?.filename).toBe(handle.path);
+            expect(handle.position).toBe(124);
+            exports["_AIL_close_stream@4"]!({} as never, memory, [id]);
+            expect(ctx.streams.size).toBe(0);
+        } finally {
+            Object.assign(system, saved);
+            Object.assign(globalThis, { self: selfBefore, postMessage: postBefore });
+        }
     });
 
     test("RIB provider handles retain registered interface tokens", () => {

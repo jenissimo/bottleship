@@ -41,7 +41,7 @@ export type CooperativeLevel =
 /**
  * The GPUDevice a guest device's contents live on. This worker's own device by default; a split
  * D3D9 front renders on the render worker's device, which is lost and recreated independently
- * of this one (render/d3d9-remote-state.ts mirrors it).
+ * of this one (render/split/remote-state.ts mirrors it).
  */
 export interface DeviceLossSource {
     generation(): number;

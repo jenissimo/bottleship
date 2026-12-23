@@ -21,7 +21,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { devices, beginD3D9SplitReplay, endD3D9SplitReplay } from '../../src/worker/modules/d3d9/shared-state';
 import { IDirect3D9, IDirect3D9Ex, IDirect3DDevice9, IDirect3DDevice9Ex } from '../../src/worker/api/d3d9.api';
-import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split-queue-walk';
+import { isRingRegistration, walkSplitQueue, type QueueHandler } from '../../src/worker/render/split/queue-walk';
 
 type AnyFn = (...args: any[]) => any;
 interface Call { method: string; name: string; args: unknown[] }
@@ -55,8 +55,10 @@ const exName = (name: string): string => name
     .replace(/^IDirect3DDevice9_/, 'IDirect3DDevice9Ex_')
     .replace(/^IDirect3D9_/, 'IDirect3D9Ex_')
     .replace(/\+IDirect3DDevice9_/, '+IDirect3DDevice9Ex_');
+/** Ex answers this one itself: a constant, in guest code. */
+const EX_CONSTANT = 'IDirect3DDevice9Ex_TestCooperativeLevel';
 const inherited = (c: Call): boolean => /^(IDirect3DDevice9|IDirect3D9)_/.test(c.name)
-    && c.method !== 'registerDeferredWriteBufHandler';
+    && c.method !== 'registerDeferredWriteBufHandler' && exName(c.name) !== EX_CONSTANT;
 /** Same registration modulo the handler closures: same non-function args, same handler code. */
 const shape = (c: Call) => ({
     method: c.method,
@@ -71,7 +73,11 @@ async function passes() {
     expect(fp.registerD3D9ExInheritedFastPaths(ex.dispatcher as never)).toBe(true);
     // Once per dispatcher: the pending-registration maps carry it across Process.reset().
     expect(fp.registerD3D9ExInheritedFastPaths(ex.dispatcher as never)).toBe(false);
-    return { base: base.calls, ex: ex.calls };
+    return {
+        base: base.calls,
+        ex: ex.calls.filter((c) => c.name !== EX_CONSTANT),
+        exConstant: ex.calls.filter((c) => c.name === EX_CONSTANT),
+    };
 }
 
 afterEach(() => {
@@ -109,6 +115,15 @@ describe('the Ex inherited pass mirrors the base registrations', () => {
         expect(ex.some((c) => c.method === 'registerDeferredWriteBufHandler' || c.method === 'registerConstantReturnStub')).toBe(false);
     });
 
+    it('TestCooperativeLevel is a constant for an Ex device and a call for a base one', async () => {
+        const { base, exConstant } = await passes();
+        expect(exConstant).toEqual([{ method: 'registerConstantReturnStub', name: EX_CONSTANT, args: ['d3d9', D3D_OK, 4] }]);
+        expect(base.filter((c) => c.name === 'IDirect3DDevice9_TestCooperativeLevel').map((c) => c.method)).toEqual(['registerFastPath']);
+        const { createExExports } = await import('../../src/worker/modules/d3d9/ex');
+        devices.set(DEVICE, {} as never);
+        expect((createExExports({})[EX_CONSTANT] as AnyFn)({}, new Uint8Array(16), [DEVICE])).toBe(D3D_OK);
+    });
+
     it('the Ex vtable prefix is the base method list, so every inherited stub has the base arity', () => {
         expect(IDirect3DDevice9Ex.methods.slice(0, IDirect3DDevice9.methods.length)).toEqual(IDirect3DDevice9.methods);
         expect(IDirect3D9Ex.methods.slice(0, IDirect3D9.methods.length)).toEqual(IDirect3D9.methods);
@@ -143,19 +158,26 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
     // BeginStateBlock recording and Reset all change state without the trampoline).
     it('syncSetterShadow and resetSetterShadows name both tables', async () => {
         const { D3D9Device } = await import('../../src/worker/backends/webgpu/d3d9/d3d9-device');
-        const writes: Array<[string, number, number]> = [];
+        const writes: unknown[][] = [];
         const resets: string[] = [];
-        const self = {
+        const self = Object.assign(Object.create(D3D9Device.prototype), {
             role: 'both',
             shadowSyncDispatcher: {
-                writeShadowSlot: (_d: string, fn: string, slot: number, value: number) => { writes.push([fn, slot, value]); },
+                writeShadowSlot: (_d: string, ...rest: unknown[]) => { writes.push(rest); },
+                writeShadowRange: (_d: string, ...rest: unknown[]) => { writes.push(rest); },
                 resetShadow: (_d: string, fn: string) => { resets.push(fn); },
             },
-        };
-        (D3D9Device.prototype as any).syncSetterShadow.call(self, 'IDirect3DDevice9_SetRenderState', 7, 1);
+        });
+        self.syncSetterShadow('IDirect3DDevice9_SetRenderState', 7, 1);
         expect(writes).toEqual([['IDirect3DDevice9_SetRenderState', 7, 1], ['IDirect3DDevice9Ex_SetRenderState', 7, 1]]);
-        (D3D9Device.prototype as any).resetSetterShadows.call(self);
-        for (const m of ['SetRenderState', 'SetSamplerState', 'SetTexture', 'SetVertexShader', 'SetPixelShader']) {
+        writes.length = 0;
+        const bank = new Uint32Array(16);
+        self.syncConstantShadow('IDirect3DDevice9_SetPixelShaderConstantF', bank, 4, 8);
+        expect(writes).toEqual([
+            ['IDirect3DDevice9_SetPixelShaderConstantF', 4, 8, bank], ['IDirect3DDevice9Ex_SetPixelShaderConstantF', 4, 8, bank]]);
+        self.resetSetterShadows();
+        for (const m of ['SetRenderState', 'SetSamplerState', 'SetTextureStageState', 'SetTexture', 'SetVertexShader', 'SetPixelShader',
+            'SetVertexShaderConstantF', 'SetPixelShaderConstantF']) {
             expect(resets).toContain(`IDirect3DDevice9_${m}`);
             expect(resets).toContain(`IDirect3DDevice9Ex_${m}`);
         }
@@ -166,8 +188,9 @@ describe('the Ex setter shadows stay in lock-step with the base ones', () => {
         (globalThis as { __d3d9PtrShadow?: boolean }).__d3d9PtrShadow = true;
         try {
             const { ex } = await passes();
-            const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction').map((c) => c.name);
-            expect(shadowed.length).toBe(5);
+            const shadowed = ex.filter((c) => c.method === 'registerShadowedWriteBufferFunction'
+                || (c.method === 'registerShaderConstantWriteBufferFunction' && Number(c.args[2]) > 0)).map((c) => c.name);
+            expect(shadowed.length).toBe(8);
             expect(shadowed.sort()).toEqual(Object.values(D3D9EX_SHADOWED_SETTERS).sort());
             for (const [base, exFn] of Object.entries(D3D9EX_SHADOWED_SETTERS)) expect(exName(base)).toBe(exFn);
         } finally {
@@ -185,9 +208,11 @@ const STUBS = [
     { id: 60, name: 'IDirect3DDevice9_SetTexture', argCount: 3 },
     { id: 61, name: 'IDirect3DDevice9_DrawIndexedPrimitive', argCount: 7 },
     { id: 62, name: 'IDirect3DDevice9_SetRenderState', argCount: 3 },
+    { id: 63, name: 'IDirect3DDevice9_SetVertexShaderConstantI', argCount: 4 },
     { id: 160, name: 'IDirect3DDevice9Ex_SetTexture', argCount: 3 },
     { id: 161, name: 'IDirect3DDevice9Ex_DrawIndexedPrimitive', argCount: 7 },
     { id: 162, name: 'IDirect3DDevice9Ex_SetRenderState', argCount: 3 },
+    { id: 163, name: 'IDirect3DDevice9Ex_SetVertexShaderConstantI', argCount: 4 },
 ] as const;
 const stubAddr = (i: number) => 0x1000 + i * 0x10;
 
@@ -209,6 +234,9 @@ function realDispatcher(mem: Uint8Array): any {
     d.cachedWasmBuffer = mem.buffer;
     d.cachedReg32Raw = new Int32Array(mem.buffer, 64, 8);
     d.memLength = mem.length;
+    d.getMemory = () => mem;
+    let bump = 0x10000;
+    d.thunkMemoryManager = { stubAllocator: { alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } } };
     d.writeBufControlAddr = RING_CTRL;
     d.writeBufDataBase = RING_DATA;
     d.writeBufCapacity = RING_CAP;
@@ -236,6 +264,10 @@ function fakeDevice() {
         setTexture: (...a: number[]) => { log.push([who, 'setTexture', a]); return D3D_OK; },
         drawIndexedPrimitive: (...a: number[]) => { log.push([who, 'drawIndexedPrimitive', a]); return D3D_OK; },
         setRenderState: (...a: number[]) => { log.push([who, 'setRenderState', a]); return D3D_OK; },
+        setVertexShaderConstantIFromArray: (start: number, data: Int32Array) => {
+            log.push([who, 'setVertexShaderConstantIFromArray', [start, ...data]]);
+            return D3D_OK;
+        },
     });
     const front = { ...make('front'), renderTwin: make('twin') };
     return { front, log };
@@ -287,6 +319,8 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
             [160, DEVICE, 0, 0xabc0],
             [161, DEVICE, 4, -2 >>> 0, 0, 100, 30, 10],
             [162, DEVICE, 27, 1],
+            [163, DEVICE, 2, 0xdead, 1, 16, 5, -6 >>> 0, 7, 8],
+            [162, DEVICE, 27, 0],
         ];
         const words = entries.flat();
         const m32 = new Uint32Array(mem.buffer);
@@ -297,21 +331,20 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
             ['setTexture', [0, 0xabc0]],
             ['drawIndexedPrimitive', [4, -2, 0, 100, 30, 10]],
             ['setRenderState', [27, 1]],
+            ['setVertexShaderConstantIFromArray', [2, 5, -6, 7, 8]],
+            ['setRenderState', [27, 0]],
         ];
         expect(log).toEqual(expectedCalls.map(([m, a]) => ['front', m, a]));
         log.length = 0;
 
         // The split twin: it rebuilds its handler table by NAME from the same registration
-        // function (d3d9-render-worker captureRingHandlers), under split replay, and the front
+        // function (render/split/render-worker.ts captureRingHandlers), under split replay, and the front
         // describes its ring ids with the stub's own name.
         const handlersByName = new Map<string, QueueHandler>();
-        const ringRegs = new Set(['registerWriteBufferFunction', 'registerShadowedWriteBufferFunction',
-            'registerStructCaptureWriteBufferFunction', 'registerShaderConstantWriteBufferFunction',
-            'registerUpDrawWriteBufferFunction', 'registerOwnerDisarmWriteBufferFunction', 'registerDeferredWriteBufHandler']);
         const twinDispatcher = new Proxy({} as Record<string, unknown>, {
             get: (_t, prop) => {
                 if (typeof prop !== 'string') return undefined;
-                if (ringRegs.has(prop)) {
+                if (isRingRegistration(prop)) {
                     return (dll: string, name: string, ...rest: unknown[]) => {
                         const h = rest.find((r) => typeof r === 'function') as QueueHandler | undefined;
                         if (h) handlersByName.set(`${dll.toLowerCase()}:${name}`, h);
@@ -323,7 +356,7 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
             },
         });
         const table = d.describeTransportSafeHandlers().entries as Array<[number, string, number]>;
-        for (const id of [160, 161, 162]) expect(table.some(([tid]) => tid === id)).toBe(true);
+        for (const id of [160, 161, 162, 163]) expect(table.some(([tid]) => tid === id)).toBe(true);
         beginD3D9SplitReplay();
         try {
             fp.registerFastPathD3D9Functions(twinDispatcher as never);
@@ -338,7 +371,7 @@ describe('a real dispatcher binds the Ex stubs only once an Ex device exists', (
             }
             const q = new Uint32Array(words.map((w) => w >>> 0));
             const walked = walkSplitQueue(new Uint8Array(q.buffer), q, q.byteLength, handlers, argCounts, 199, () => { });
-            expect(walked).toMatchObject({ entries: 3, unknown: 0, malformedAt: -1, handlerThrows: 0 });
+            expect(walked).toMatchObject({ entries: 5, unknown: 0, malformedAt: -1, handlerThrows: 0 });
         } finally {
             endD3D9SplitReplay();
         }

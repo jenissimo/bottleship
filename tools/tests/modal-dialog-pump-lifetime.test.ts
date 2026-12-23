@@ -7,7 +7,7 @@
  * surviving pump fires into the next guest loaded into the same worker, where its
  * frame does not exist.
  */
-import { describe, expect, test, beforeEach, spyOn } from 'bun:test';
+import { describe, expect, test, afterAll, afterEach, beforeAll, beforeEach, spyOn } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
     activeDialogs,
@@ -15,11 +15,23 @@ import {
     hasWaitingModalPump,
     resetDialogPumps,
 } from '../../src/worker/modules/user32/modal-dialog-state';
-import { registerRemovedTimerHook } from '../../src/worker/modules/user32/shared-state';
+import { finalizeWindowDestroy, registerRemovedTimerHook } from '../../src/worker/modules/user32/shared-state';
 import { createDialogExports } from '../../src/worker/modules/user32/dialog';
+import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { System } from '../../src/worker/core/system';
+import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 
 const tick = (ms = 20) => new Promise<void>(r => setTimeout(r, ms));
+
+// runDialog installs a stub process on the process-wide System. Put the previous one back:
+// a later file that looks a COM object up by address would otherwise call
+// `process.getCurrentMemory()` on this stub, which has none.
+let savedProcess: unknown;
+beforeAll(() => { savedProcess = System.getInstance().process; });
+afterAll(() => {
+    resetDialogPumps();
+    (System.getInstance() as unknown as { process: unknown }).process = savedProcess;
+});
 
 describe('modal dialog pump lifetime', () => {
     beforeEach(() => resetDialogPumps());
@@ -201,10 +213,21 @@ async function completeUntil(inv: Invocation[], message: number): Promise<void> 
 }
 
 describe('a modal pump that cannot dispatch', () => {
+    let savedWindowManager: WindowManager;
     beforeEach(() => {
         resetDialogPumps();
-        const wm = System.getInstance().windowManager;
-        while (wm.getMessage()) { /* drain the previous case's queue */ }
+        const system = System.getInstance();
+        savedWindowManager = system.windowManager;
+        system.windowManager = new WindowManager();
+        // Dialog teardown needs the HWND finalizer installed by the window factory.
+        createWindowExports();
+    });
+
+    afterEach(() => {
+        // Some cases intentionally leave a live dialog with a pending WM_PAINT.
+        for (const hwnd of activeDialogs.keys()) finalizeWindowDestroy(hwnd);
+        resetDialogPumps();
+        System.getInstance().windowManager = savedWindowManager;
     });
 
     test('a callbackId of 0 is retried, not taken as the end of the dialog', async () => {
@@ -286,5 +309,6 @@ describe('a modal pump that cannot dispatch', () => {
         // DialogBoxParam frame released, rather than a guest thread parked forever.
         expect(activeDialogs.has(dialogHwnd)).toBe(false);
         expect(abandonedFrames).toEqual([FRAME_ID]);
+        expect(System.getInstance().windowManager.getWindow(dialogHwnd)).toBeUndefined();
     });
 });

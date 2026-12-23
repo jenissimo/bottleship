@@ -16,7 +16,8 @@ const server=Bun.serve({
 const session=await CdpSession.connect('ws://127.0.0.1:'+server.port);
 try{
     if(mode==='reply'){
-        const value=await pageEval(session,'42',{timeoutMs:5000});
+        // Longer than the parent's natural-exit window, so a leaked deadline keeps the process alive.
+        const value=await pageEval(session,'42',{timeoutMs:60_000});
         if(value!==42)throw Error('Incorrect result');
     }else{
         let failure=false;

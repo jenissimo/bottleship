@@ -11,6 +11,8 @@ import {createWsaActorTable} from "../../src/worker/modules/wsa-actor-table";
 import {WSA} from "../../src/worker/modules/wsa-network";
 import type {ThunkResult} from "../../src/worker/core/thunking/thunk-dispatcher";
 import {createWsaApiFixture} from "./fixtures/wsa-api-context";
+import {untilProgress} from "./helpers/progress-wait";
+import {lanTraffic} from "./helpers/lan-progress";
 
 type Family=2|23;
 type Endpoint={socket:number;family:Family;port:number;ip:number[];scope:number;flow:number;raw:number[]};
@@ -101,11 +103,7 @@ async function createFixture(){
    note({receive:r});return r;
   }
   async function until(predicate:()=>boolean,label:string){
-   const deadline=Date.now()+3000;
-   while(!predicate()){
-    if(Date.now()>deadline)throw Error("Bounded actor readiness: "+label);
-    await namespace.barrier();await new Promise<void>(resolve=>setTimeout(resolve,1));
-   }
+   await untilProgress(async()=>{if(predicate())return true;await namespace.barrier();return false;},label,lanTraffic);
   }
   async function ready(socket:number){await namespace.barrier();await until(()=>table.readable(socket),"readable "+socket);}
   function connectAttempt(socket:number,family:Family,ip:number[],port:number){

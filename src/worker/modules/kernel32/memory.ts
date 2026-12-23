@@ -998,6 +998,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         }
 
         decommittedPages.addRange(alignedAddress, alignedSize);
+        proc.addressSpace.onAccessChange?.(alignedAddress, alignedSize);
     }
 
     /**
@@ -1548,6 +1549,20 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             // there are already coalesced by the MEM_IMAGE branch above).
             const surfaceEnd = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
             const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
+            const addressSpace = system.process?.addressSpace;
+            const high = addressSpace?.getLayoutBucket('HEAP_HIGH') ?? null;
+            const spills = addressSpace && high && pageBase + 0x1000 > high.base
+                ? addressSpace.findRegionsIntersecting(pageBase, 0x1000).filter(r => r.kind === 'SURFACE')
+                : [];
+            const boundBySpill = (end: number): number => {
+                if (!addressSpace || !high || end <= high.base) return end;
+                const from = Math.max(pageBase + 1, high.base);
+                let bound = end;
+                for (const r of addressSpace.findRegionsIntersecting(from, end - from)) {
+                    if (r.kind === 'SURFACE' && r.base > pageBase && r.base < bound) bound = (r.base & ~0xFFF) >>> 0;
+                }
+                return bound;
+            };
             const isBackedInterval = (a: number): boolean =>
                 (a >= MEM_HEAP_BASE && a < MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE) ||
                 (a >= MEM_ROM_BASE && a < MEM_SURFACE_BASE) ||
@@ -1563,17 +1578,20 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             const stack = system.scheduler?.findStackReservation(pageBase) ?? null;
             const mod = stack ? null : (moduleRegistry?.getModuleContainingAddress(lpAddress) ?? null);
             if (stack) {
-                // 0) Thread stack. Windows describes a stack by its RESERVATION, and every
-                //    stack-bounds helper reads it that way: bottom = AllocationBase, top from
-                //    TEB StackBase. Answering page-granular (AllocationBase = the queried page,
-                //    RegionSize = 0x1000) hands them inverted or 4KB-wide bounds. We commit the
-                //    whole stack up front, so the committed run IS the reservation — no guard
-                //    page, no reserved tail to describe. This precedes the generic
-                //    backed-interval branch, whose page-granular answer stays load-bearing for
-                //    SmartHeap-style pointer validation of HEAP pointers.
-                baseAddress = stack.base;
+                // 0) Thread stack. AllocationBase is the reservation, the bottom every
+                //    stack-bounds helper reads; the REGION starts at the queried page and runs
+                //    to the top of the committed stack, as for any other run of like pages.
+                //    Helpers that take the top as BaseAddress + RegionSize get the same answer
+                //    either way. One that rounds its own stack pointer down to a page and adds
+                //    RegionSize (the Boehm GC's stack-base probe) needs the region to start
+                //    there: measured from the reservation instead, the top it computes lies a
+                //    whole stack too high, inside the next thread's stack. We commit the whole
+                //    stack up front, so there is no guard page or reserved tail to describe.
+                //    This precedes the generic backed-interval branch, whose page-granular
+                //    answer stays load-bearing for SmartHeap-style validation of HEAP pointers.
+                baseAddress = pageBase;
                 allocationBase = stack.base;
-                regionSize = stack.top - stack.base;
+                regionSize = ((((stack.top >>> 0) + 0xFFF) & ~0xFFF) >>> 0) - pageBase;
                 memType = MEM_PRIVATE;
                 protect = PAGE_READWRITE;
                 state = MEM_COMMIT;
@@ -1604,12 +1622,11 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 state = MEM_RESERVE;
             } else {
                 // 3) Generic memory. A backed page (heap/thunk/rom/surface bucket OR a tracked
-                // VirtualAlloc region) stays page-granular COMMIT — exactly what it was before.
+                // VirtualAlloc region) stays page-granular COMMIT.
                 // An UNBACKED page is MEM_FREE and, CRITICALLY, reports a RegionSize spanning the
-                // whole gap to the next allocation. Returning per-page COMMIT for free memory (the
-                // old behaviour) made guest address-space walkers (addr = BaseAddress + RegionSize)
-                // advance 4KB at a time and never see MEM_FREE, scanning the entire 4GB one page at
-                // a time — the BoD VirtualQuery storm (19k+ calls), 2026-06-12.
+                // whole gap to the next allocation. With per-page COMMIT for free memory, guest
+                // address-space walkers (addr = BaseAddress + RegionSize) would advance 4KB at a
+                // time and never see MEM_FREE, scanning the entire 4GB one page at a time.
                 // Tracked VirtualAlloc regions: Win32 reports AllocationBase = the
                 // original VirtualAlloc base for every page in the reservation.
                 // SmartHeap/Shw32 validates interior pointers against that base; page-
@@ -1617,9 +1634,21 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 const va = virtualAllocRegions.find(pageBase);
                 const free = freeVirtualPages.find(pageBase);
 
-                if (free) {
+                if (spills.length > 0) {
+                    let lowest = spills[0].base;
+                    let end = 0;
+                    for (const r of spills) {
+                        if (r.base < lowest) lowest = r.base;
+                        end = Math.max(end, r.base + r.size);
+                    }
+                    allocationBase = Math.min((lowest & ~0xFFF) >>> 0, pageBase);
+                    regionSize = Math.max(0x1000, Math.ceil(end / 0x1000) * 0x1000 - pageBase);
+                    memType = MEM_PRIVATE;
+                    protect = PAGE_READWRITE;
+                    state = MEM_COMMIT;
+                } else if (free) {
                     allocationBase = 0;
-                    regionSize = free.base + free.size - pageBase;
+                    regionSize = boundBySpill(free.base + free.size) - pageBase;
                     protect = PAGE_NOACCESS; memType = 0; state = MEM_FREE;
                 } else if (va) {
                     allocationBase = va.base;
@@ -1646,6 +1675,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                     consider(MEM_SURFACE_BASE);
                     for (const [base] of virtualAllocRegions) consider(base);
                     allocationBase = 0;
+                    nextBase = boundBySpill(nextBase);
                     regionSize = Math.max(0x1000, nextBase - pageBase);
                     protect = PAGE_NOACCESS;
                     memType = 0;
@@ -1857,7 +1887,8 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     exports['HeapAlloc'] = (ctx, mem, args) => {
         const hHeap = args[0];
         const dwFlags = args[1];
-        const dwBytes = args[2] >>> 0;
+        // Zero-byte requests still return a distinct, freeable allocation.
+        const dwBytes = Math.max(args[2] >>> 0, 1);
 
         Logger.verboseLazy(LogCategory.KERNEL32,
             () => `HeapAlloc(0x${hHeap.toString(16)}, 0x${dwFlags.toString(16)}, ${dwBytes})`);
@@ -1867,12 +1898,6 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         const system = System.getInstance();
         const process = system.process;
         if (process) {
-            if (dwBytes === 0) {
-                system.scheduler.setLastError(HEAP_OOM_ERROR);
-                Logger.warn(LogCategory.KERNEL32, `HeapAlloc refused size 0 ${formatCallSite(ctx, mem, 4, [0x38, 0x44], [0])}`);
-                return 0;
-            }
-
             // If the slab arena is exhausted, grow it. Reaching JS for a sub-4KB
             // alloc is the signal: the inline x86 stub and the Rust hypercall both fall
             // through exactly when SLAB_END was overrun. After grow, the next call picks
@@ -2518,8 +2543,11 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                         if (process.memory.getSize(base) === size) freeHeapBlock(process, base);
                     }
                 }
-                const blocker = process.memory.liveBlockOverlapping?.(address, alignedSize,
-                    (base) => virtualAllocRegions.has(base));
+                const blocker = process.memory.liveBlockOverlapping?.(address, alignedSize, (base) => {
+                    const reserved = virtualAllocRegions.get(base);
+                    return reserved !== undefined
+                        && base + Math.ceil(reserved / ALLOC_GRANULARITY) * ALLOC_GRANULARITY <= address;
+                });
                 if (blocker) {
                     profiler.end("VirtualAlloc:alloc");
                     System.getInstance().scheduler.setLastError(ERROR_INVALID_ADDRESS);
@@ -3623,15 +3651,11 @@ export function registerFastPathHeapFunctions(dispatcher: HleDispatcher): void {
         if (esp + 16 > mem8.length) return null;
 
         const dwFlags = view.getUint32(esp + 8, true) >>> 0;
-        const dwBytes = view.getUint32(esp + 12, true) >>> 0;
+        // Zero bytes is a valid request (see exports['HeapAlloc']): serve the smallest block.
+        const dwBytes = Math.max(view.getUint32(esp + 12, true) >>> 0, 1);
         const system = System.getInstance();
         const process = system.process;
         if (!process) return null;
-
-        if (dwBytes === 0) {
-            system.scheduler.setLastError(HEAP_OOM_ERROR);
-            return 0;
-        }
 
         // A sub-4KB alloc reaching JS at all means the inline stub and the WASM hypercall
         // both fell through, i.e. the arena is full. This is the ONLY signal the arena has

@@ -13,7 +13,7 @@ let receive: (e: { data: unknown }) => void;
 beforeAll(async () => {
     const worker = { postMessage: (message: any) => replies.push(message), onmessage: null as any };
     globals.self = worker;
-    await import("../../src/worker/render/d3d9-render-worker");
+    await import("../../src/worker/render/split/render-worker");
     receive = worker.onmessage;
 });
 

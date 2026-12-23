@@ -26,46 +26,57 @@ export interface CrtMathHost {
     setErrno(value: number): void;
 }
 
+/** A `_CI*` helper's whole effect on the x87 stack. `cpu` is anything the FPU helpers accept
+ *  (the v86 instance or its CPU); nothing else is read or written, so the thunk and the fast
+ *  path run this same function and cannot disagree. */
+export type X87Leaf = (cpu: unknown) => void;
+
+const unaryLeaf = (fn: (x: number) => number): X87Leaf => (cpu) => fpuSetST0(cpu, fn(fpuGetST(cpu, 0)));
+
+/** fn(ST(1), ST(0)); ST(0) is popped and the result replaces the new ST(0). */
+const binaryLeaf = (fn: (st1: number, st0: number) => number): X87Leaf => (cpu) => {
+    const result = fn(fpuGetST(cpu, 1), fpuGetST(cpu, 0));
+    fpuPop(cpu);
+    fpuSetST0(cpu, result);
+};
+
+/** [export name, operation, ST(0) left behind when the FPU is unavailable]. */
+export const CI_X87_LEAVES: ReadonlyArray<readonly [string, X87Leaf, number]> = [
+    ["_CIsqrt", unaryLeaf(Math.sqrt), 0],
+    ["_CIlog", unaryLeaf(Math.log), 0],
+    ["_CIcos", unaryLeaf(Math.cos), 0],
+    ["_CIsin", unaryLeaf(Math.sin), 0],
+    ["_CItan", unaryLeaf(Math.tan), 0],
+    ["_CIexp", unaryLeaf(Math.exp), 0],
+    ["_CIacos", unaryLeaf(Math.acos), 0],
+    ["_CIasin", unaryLeaf(Math.asin), 0],
+    ["_CIlog10", unaryLeaf(Math.log10), 0],
+    ["_CIsinh", unaryLeaf(Math.sinh), 0],
+    ["_CIcosh", unaryLeaf(Math.cosh), 1],
+    ["_CItanh", unaryLeaf(Math.tanh), 0],
+    ["_CIpow", binaryLeaf((base, exponent) => Math.pow(base, exponent)), 1],
+    ["_CIatan2", binaryLeaf((y, x) => Math.atan2(y, x)), 0],
+    ["_CIfmod", binaryLeaf((y, x) => x !== 0 ? y % x : 0), 0],
+];
+
+/** The thunk body for one x87 leaf: run it on the process FPU, or leave `fallback` in ST(0). */
+export function x87LeafThunk(dll: string, name: string, leaf: X87Leaf, fallback: number, v86: () => unknown): ThunkImplementation {
+    return () => {
+        try {
+            leaf(v86());
+        } catch (e) {
+            Logger.log(LogCategory.SYSTEM, `${dll}.${name} failed: ${e}`);
+            try { fpuSetST0(v86(), fallback); } catch { /* FPU gone */ }
+        }
+        return 0;
+    };
+}
+
 export function registerCrtMathExports(exports: Record<string, ThunkImplementation>, host: CrtMathHost): void {
     // --- _CI* : operands/result on the x87 stack -----------------------------
-    /** Unary _CI helper: replace ST(0) with fn(ST(0)); on error leave `fallback`. */
-    const ci1 = (name: string, fn: (x: number) => number, fallback: number): number => {
-        try {
-            const x = fpuGetST(host.process.v86, 0);
-            fpuSetST0(host.process.v86, fn(x));
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt.${name} failed: ${e}`);
-            try { fpuSetST0(host.process.v86, fallback); } catch { /* FPU gone */ }
-            return 0;
-        }
-    };
-
-    exports["_CIpow"] = () => {
-        try {
-            const exponent = fpuGetST(host.process.v86, 0);
-            const base = fpuGetST(host.process.v86, 1);
-            const result = Math.pow(base, exponent);
-            fpuPop(host.process.v86);
-            fpuSetST0(host.process.v86, result);
-            return 0;
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._CIpow failed: ${e}`);
-            try { fpuSetST0(host.process.v86, 1); } catch { /* FPU gone */ }
-            return 0;
-        }
-    };
-    exports["_CIsqrt"] = () => ci1("_CIsqrt", Math.sqrt, 0);
-    exports["_CIlog"] = () => ci1("_CIlog", Math.log, 0);
-    exports["_CIcos"] = () => ci1("_CIcos", Math.cos, 0);
-    exports["_CIsin"] = () => ci1("_CIsin", Math.sin, 0);
-    exports["_CIexp"] = () => ci1("_CIexp", Math.exp, 0);
-    exports["_CIacos"] = () => ci1("_CIacos", Math.acos, 0);
-    exports["_CIasin"] = () => ci1("_CIasin", Math.asin, 0);
-    exports["_CIlog10"] = () => ci1("_CIlog10", Math.log10, 0);
-    exports["_CIsinh"] = () => ci1("_CIsinh", Math.sinh, 0);
-    exports["_CIcosh"] = () => ci1("_CIcosh", Math.cosh, 1);
-    exports["_CItanh"] = () => ci1("_CItanh", Math.tanh, 0);
+    for (const [name, leaf, fallback] of CI_X87_LEAVES) {
+        exports[name] = x87LeafThunk("msvcrt", name, leaf, fallback, () => host.process.v86);
+    }
 
     // --- MSVC 2015+ /arch:SSE2 entries: operands and result in XMM, NOTHING on ---
     // --- the stack. Same computation as the libc-style block below; only how the -

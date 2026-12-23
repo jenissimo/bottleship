@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { DirectPlayNetworkApi, packDirectPlayMessage } from "../../src/worker/modules/dplayx/network-api";
 import { DPlayX } from "../../src/worker/modules/dplayx/dplayx";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
@@ -370,32 +370,56 @@ function nativeDiscoveryFixture() {
     bytes(base+80,"3139322e302e322e3100");
     expect(call("InitializeConnection",[base,0])).toBe(DP.OK);
     u32(0x3000,80); bytes(0x3018,"101112131415161718191a1b1c1d1e1f");
-    const run=(flags=0)=>call("EnumSessions",[0x3000,60,0x7000,0,flags]) as Promise<ThunkResult>;
-    return {network,table,sent,ready:()=>open(lease),releases:()=>releases,run};
+    const timeoutMs = 60;
+    let deadline: number;
+    const run = (flags = 0) => {
+        deadline = Date.now() + timeoutMs;
+        return call("EnumSessions", [0x3000, timeoutMs, 0x7000, 0, flags]) as Promise<ThunkResult>;
+    };
+    // The listener becomes READY asynchronously. Socket changes then schedule the discovery pump via setTimeout(0).
+    const pump = () => jest.advanceTimersByTime(1);
+    const ready = async () => {
+        await new Promise<void>(resolve => {
+            const unsubscribe = table.subscribe(() => { unsubscribe(); resolve(); });
+            open(lease);
+        });
+        pump();
+    };
+    const timeout = () => {
+        jest.advanceTimersByTime(deadline - Date.now() - 1);
+        expect(releases).toBe(0);
+        jest.advanceTimersByTime(1);
+        expect(releases).toBe(1);
+    };
+    const dispose = () => { try { table.reset(); } finally { jest.useRealTimers(); } };
+    jest.useFakeTimers();
+    return {network, table, sent, ready, releases: () => releases, run, dispose, timeout, pump};
 }
 const nativeReply=Uint8Array.from(Buffer.from(
     "7600b0fa020008fcc00002010000000000000000"+
     "706c617901000b005000000000200000000102030405060708090a0b0c0d0e0f"+
     "101112131415161718191a1b1c1d1e1f08000000030000000000000000000000"+
     "0403020188776655010000000200000003000000040000005c000000410016040000","hex"));
-async function discoveryTick(){await new Promise(resolve=>setTimeout(resolve,5));}
 test("native EnumSessions uses READY, native reply and normal timeout callback chain",async()=>{
     const f=nativeDiscoveryFixture();
     try {
         const pending=f.run();expect(f.sent).toHaveLength(0);
-        f.ready();await discoveryTick();
+        await f.ready();
         const udp=f.sent.map(decodeDatagram).find(d=>d?.proto===PROTO_UDP);
         expect(udp?.dstPort).toBe(47624);
         expect(f.sent.map(decodeDatagram).some(d=>d?.proto===PROTO_DIRECTPLAY)).toBe(false);
         const port=f.table.get(0x10000000).local!.port, source=Uint8Array.of(2,1,127,0,0,1);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(SYN,88,0,TCP_WINDOW)));
-        await discoveryTick();
+        f.pump();
         const child=f.table.get(0x10000003);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(DATA,88,child.wireId,0,nativeReply)));
+        f.timeout();
         const result=await pending;expect(result.value).toBe(DP.OK);
         expect(result.startCallbackChain!({esp:0x9000} as never)).toBe(true);
         expect(callbacks).toHaveLength(1);
         const record=callbacks[0].args[0];
+        expect(record).not.toBe(0);
+        expect(callbacks[0].args[2]).toBe(0);
         expect(read(record+40)).toBe(8);expect(read(record+44)).toBe(3);
         expect(read(record+56)).toBe(0x01020304);expect(read(record+60)).toBe(0x55667788);
         expect(callbacks[0].done?.(1)).toBeNull();
@@ -414,19 +438,20 @@ test("native EnumSessions uses READY, native reply and normal timeout callback c
         expect(entry.nativeProvider?.peer.port).toBe(4000);
         expect(await state.join(entry.desc)).toBe(DP.UNAVAILABLE);
         expect(f.releases()).toBe(1);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("native reply zero advertised IP is rehomed from the accepted peer, keeping host port",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();await discoveryTick();
+        const pending=f.run();await f.ready();
         const port=f.table.get(0x10000000).local!.port, source=Uint8Array.of(2,1,127,0,0,1);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(SYN,88,0,TCP_WINDOW)));
-        await discoveryTick();
+        f.pump();
         const child=f.table.get(0x10000003), frame=nativeReply.slice();
         frame.fill(0,8,12);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(DATA,88,child.wireId,0,frame)));
         frame.fill(0xff);source.fill(0xff);
+        f.timeout();
         const result=await pending;expect(result.value).toBe(DP.OK);
         const session=(api as any).state(primary).session as DirectPlaySession, entry=[...session.discovered.values()][0];
         expect(entry.address).toEqual({node:[2,1,127,0,0,1],port:2300});
@@ -435,15 +460,15 @@ test("native reply zero advertised IP is rehomed from the accepted peer, keeping
         session.dispose();expect(session.discovered.size).toBe(0);
         expect(result.startCallbackChain!({esp:0x9000} as never)).toBe(false);
         expect(callbacks).toHaveLength(0);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("reentrant disconnect while routing a reply cannot replace a new virtual entry",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();await discoveryTick();
+        const pending=f.run();await f.ready();
         const port=f.table.get(0x10000000).local!.port, source=Uint8Array.of(2,1,127,0,0,1);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(SYN,88,0,TCP_WINDOW)));
-        await discoveryTick();
+        f.pump();
         const child=f.table.get(0x10000003);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(DATA,88,child.wireId,0,nativeReply)));
         const session=(api as any).state(primary).session as DirectPlaySession;
@@ -460,6 +485,7 @@ test("reentrant disconnect while routing a reply cannot replace a new virtual en
             }
             return route(ip);
         };
+        f.timeout();
         const result=await pending;
         expect(routeCalls).toBe(1);
         expect(result.value).toBe(DP.SESSIONLOST);
@@ -467,75 +493,78 @@ test("reentrant disconnect while routing a reply cannot replace a new virtual en
         expect([...session.discovered.values()].some(item=>item.native)).toBe(false);
         expect(result.startCallbackChain).toBeUndefined();
         expect(callbacks).toHaveLength(0);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("native EnumSessions cancellation after READY prevents old result publication",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();await discoveryTick();
+        const pending=f.run();await f.ready();
         expect(call("EnumSessions",[0,0,0,0,0x20])).toBe(DP.OK);
         expect((await pending).value).toBe(DP.SESSIONLOST);
         expect(((api as any).state(primary).session as DirectPlaySession).discovered.size).toBe(0);
         expect(f.releases()).toBe(1);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("native default AVAILABLE filters disabled hosts before timeout callback",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();await discoveryTick();
+        const pending=f.run();await f.ready();
         const port=f.table.get(0x10000000).local!.port, source=Uint8Array.of(2,1,127,0,0,1);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(SYN,88,0,TCP_WINDOW)));
-        await discoveryTick();
+        f.pump();
         const child=f.table.get(0x10000003), disabled=nativeReply.slice();
         new DataView(disabled.buffer).setUint32(32,0x21,true);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(DATA,88,child.wireId,0,disabled)));
+        f.timeout();
         const result=await pending;
         expect(result.startCallbackChain!({esp:0x9000} as never)).toBe(true);
         expect(callbacks).toHaveLength(1);
         expect(callbacks[0].args[0]).toBe(0);expect(callbacks[0].args[2]).toBe(1);
         expect(callbacks[0].done?.(1)).toBe(DP.OK);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("native ALL takes precedence over AVAILABLE and application filter",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run(3);f.ready();await discoveryTick();
+        const pending=f.run(3);await f.ready();
         const port=f.table.get(0x10000000).local!.port, source=Uint8Array.of(2,1,127,0,0,1);
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(SYN,88,0,TCP_WINDOW)));
-        await discoveryTick();
+        f.pump();
         const child=f.table.get(0x10000003), reply=nativeReply.slice();
         new DataView(reply.buffer).setUint32(32,0x21,true);
         reply[52]^=0xff;
         f.network.receiveFrame(encodeDatagram(PROTO_TCP,source,port,4000,encodeTcpFrame(DATA,88,child.wireId,0,reply)));
+        f.timeout();
         const result=await pending;
         expect(result.startCallbackChain!({esp:0x9000} as never)).toBe(true);
         expect(callbacks[0].args[0]).not.toBe(0);
         expect(read(callbacks[0].args[0]+4)).toBe(0x21);
         expect(callbacks[0].done?.(0)).toBe(DP.OK);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("COM disposal aborts the original native owner before object reuse",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();await discoveryTick();
+        const pending=f.run();await f.ready();
         api.reset();
         expect((await pending).value).toBe(DP.SESSIONLOST);
         expect(f.releases()).toBe(1);
         primary=object();
         expect(call("InitializeConnection",[0x2000,0])).toBe(DP.OK);
         expect(((api as any).state(primary).session as DirectPlaySession).discovered.size).toBe(0);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("stop after completion suppresses a not-yet-started callback chain",async()=>{
     const f=nativeDiscoveryFixture();
     try {
-        const pending=f.run();f.ready();
+        const pending=f.run();await f.ready();
+        f.timeout();
         const result=await pending;
         expect(result.value).toBe(DP.OK);
         expect(call("EnumSessions",[0,0,0,0,0x20])).toBe(DP.OK);
         expect(result.startCallbackChain!({esp:0x9000} as never)).toBe(false);
         expect(callbacks).toHaveLength(0);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 test("native unsupported async and missing endpoint never send virtual discovery",()=>{
     const f=nativeDiscoveryFixture();
@@ -543,7 +572,7 @@ test("native unsupported async and missing endpoint never send virtual discovery
         for (const flags of [0x10,0x40,0x80,0x41,0x82])
             expect(call("EnumSessions",[0x3000,60,0x7000,0,flags])).toBe(DP.UNAVAILABLE);
         expect(f.sent).toHaveLength(0);
-    } finally {f.table.reset();}
+    } finally {f.dispose();}
 });
 
 test("native Lobby compound addresses validate element extents and round-trip through InitializeConnection", () => {
@@ -901,4 +930,28 @@ test("RunApplication publishes settings before worker boot, defers the PID outpu
             await closeProcessNetworkNamespace();
         }
     }
+});
+
+test("network permission: finding or opening a session asks first; enumerating providers does not", async () => {
+    const { networkConsent } = await import("../../src/worker/net/network-consent");
+    const posted: unknown[] = [];
+    networkConsent.reset(); networkConsent.post = r => { posted.push(r); }; networkConsent.configure("ask");
+    try {
+        initialize();
+        expect(call("EnumConnections", [0, 0x7000, 0, 0])).not.toBeInstanceOf(Promise);
+        u32(0x3000, 80);
+        const parked = call("EnumSessions", [0x3000, 60, 0x7000, 0, 0]) as Promise<ThunkResult>;
+        expect(parked).toBeInstanceOf(Promise);
+        expect(posted).toEqual([{ id: expect.any(Number), api: "directplay", operation: "EnumSessions" }]);
+        const requestId = (posted[0] as { id: number }).id;   // ids are process-wide; other files may have asked first
+        expect(call("EnumSessions", [0, 0, 0, 0, 0x20])).toBe(DP.OK);   // stopping an async enumeration is not network use
+        networkConsent.answer(requestId, false);
+        expect((await parked).reissue).toBe(true);
+        // Refused: the re-issued call runs as on a machine with loopback only: no session answers.
+        const enumerated = await call("EnumSessions", [0x3000, 60, 0x7000, 0, 0]) as ThunkResult;
+        expect(enumerated.value).toBe(DP.OK);
+        u32(0x3028, 8); bytes(0x3018, "1".repeat(32));
+        expect(call("Open", [0x3000, 2])).toBe(DP.OK);                     // hosting stays a local session
+        expect(posted).toHaveLength(1);
+    } finally { networkConsent.reset(); networkConsent.post = () => {}; }
 });

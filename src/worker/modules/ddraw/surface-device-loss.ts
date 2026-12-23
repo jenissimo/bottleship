@@ -26,6 +26,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { registerGpuDeviceObserver } from "../../core/gpu/gpu-device-lifecycle";
 import { forgetLossTrackedSurface, isSurfaceLost, markSurfaceLost, markSurfaceRestored } from "../../core/gpu/gpu-device-loss-contract";
 import { registerSurfaceTeardownHook } from "./surface-teardown";
+import { resetDDrawWorkerCapture } from "./worker-capture";
 import { clearGPUTexturePool } from "./gpu-texture-utils";
 import { isBitmapTexture, isRenderSurface, type DirectDrawSurfaceState } from "./com-objects";
 
@@ -190,6 +191,8 @@ export function lastSurfaceLossTally(): SurfaceLossTally | null {
 
 registerGpuDeviceObserver("ddraw-surfaces", {
     onDeviceLost: () => {
+        const context = System.getInstance().ddrawContext;
+        if (context) resetDDrawWorkerCapture(context);
         lastTally = invalidateAllDDrawSurfaces();
         Logger.warn(LogCategory.DDRAW,
             `[GPU-LOST] ddraw surfaces invalidated — ${lastTally.invalidated} textures dropped, ` +

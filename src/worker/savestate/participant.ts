@@ -10,6 +10,12 @@ export interface CpuOverride {
 
 export interface CaptureContext {
     ref(obj: unknown, where: string): number;
+    /**
+     * Hands an array to the save and returns the name to store in its place, as a whole string.
+     * The array is hashed and written after the guest has resumed, so it must not change once
+     * handed over: pass a copy of anything the running guest can still write. Nothing detects a
+     * violation: the save would be consistent with itself and hold bytes from after the resume.
+     */
     blob(bytes: Uint8Array): string;
     patchRam(address: number, bytes: readonly number[]): void;
     overrideCpu(regs: CpuOverride): void;
@@ -23,12 +29,18 @@ export interface RestoreContext {
 
 export type FieldPolicy = 'save' | 'derive' | 'host' | 'transient';
 
+interface ParticipantMigration {
+    readonly schemaHash: string | readonly string[];
+    migrate(state: SaveValue): SaveValue;
+}
+
 export interface Participant {
     readonly id: ParticipantId;
     readonly version: number;
     readonly order?: number;
     readonly covers?: readonly string[];
     readonly schema?: SaveValue;
+    readonly migrations?: Readonly<Record<number, ParticipantMigration>>;
     prepare?(): Promise<void>;
     verify?(state: SaveValue, blob: (hash: string) => Uint8Array): void | Promise<void>;
     capture(ctx: CaptureContext): SaveValue;
@@ -120,6 +132,14 @@ export class ParticipantRegistry {
         const out = new Set<string>(this.statelessList.keys());
         for (const p of this.list) for (const m of p.covers ?? []) out.add(normalizeModuleName(m));
         return out;
+    }
+
+    migrationFor(id: string, saved: ParticipantSchema): ParticipantMigration | undefined {
+        const p = this.list.find(p => p.id === id);
+        const migration = p && saved.version < p.version ? p.migrations?.[saved.version] : undefined;
+        if (!migration) return undefined;
+        const accepted = typeof migration.schemaHash === 'string' ? migration.schemaHash === saved.schemaHash : migration.schemaHash.includes(saved.schemaHash);
+        return accepted ? migration : undefined;
     }
 
     schemas(): Record<string, ParticipantSchema> {

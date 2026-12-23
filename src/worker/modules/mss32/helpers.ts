@@ -70,6 +70,8 @@ export function readFilenameArg(mem: Uint8Array, address: number): string | null
  */
 /** Size of one MSS SAMPLE struct — verified from Ghidra: loop stride = 0x284 */
 export const MSS_SAMPLE_STRUCT_SIZE = 0x284;
+export const MSS_SAMPLE_USER_DATA_OFFSET = 0x7c;
+export const MSS_SAMPLE_USER_DATA_SLOTS = 8;
 
 export function reinitDriverFields(
     ctx: MSSContext,
@@ -390,9 +392,9 @@ function initSampleArray(ctx: MSSContext, driverHandle: number, mem: Uint8Array)
         view.setUint32(base + 0x08, SMP_FREE, true);        // status = free (SMP_FREE)
         view.setUint32(base + 0x28, 1, true);               // loopCount default = 1
         view.setInt32(base + 0x3C, -2, true);                // sentinel 0xFFFFFFFE
-        view.setUint32(base + 0x40, 1, true);               // userData[0] = 1
-        view.setUint32(base + 0x44, 1, true);               // userData[1] = 1
-        view.setUint32(base + 0x48, 0, true);               // userData[2] = 0
+        view.setUint32(base + 0x40, 1, true);               // playback reset field
+        view.setUint32(base + 0x44, 1, true);               // playback reset field
+        view.setUint32(base + 0x48, 0, true);               // playback reset field
         view.setInt32(base + 0x4C, -1, true);                // EOS callback sentinel = -1 (0xFFFFFFFF)
         view.setUint32(base + 0x58, 0x2B11, true);          // playbackRate = 11025 Hz
         view.setUint32(base + 0x5C, 127, true);             // volume = max
@@ -711,6 +713,14 @@ export function writeStreamPlaybackRate(ctx: MSSContext, stream: MSSStream, rate
     if (MemoryGuard.isValidRange(mem, stream.handle + 0x34, 4)) {
         view.setInt32(stream.handle + 0x34, rate, true);
     }
+}
+
+/** Miles callers can read the rate immediately, then set an absolute Hz override before decoding finishes. */
+export function syncStreamRate(ctx: MSSContext, stream: MSSStream, sourceRate: number): void {
+    stream.sampleRate = sourceRate;
+    const hz = stream.playbackRateHz ?? sourceRate;
+    stream.playbackRate = hz / Math.max(1, sourceRate);
+    writeStreamPlaybackRate(ctx, stream, hz);
 }
 
 export function refreshStreamLenDone(ctx: MSSContext, stream: MSSStream): void {

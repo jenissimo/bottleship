@@ -5,6 +5,7 @@ import { Legacy3DCommandStream } from "../../backends/webgpu/legacy3d/command-st
 import { Legacy3DFFPState } from "../../backends/webgpu/legacy3d/ffp-state";
 import type { GlideBackendExecutor } from "../../backends/webgpu/glide/glide-backend-executor";
 import type { GlidePresenter } from "./presenter";
+import type { GlideRemoteExecutor } from "./remote-executor";
 import {
     GLIDE_DEFAULT_HEIGHT,
     GLIDE_DEFAULT_WIDTH,
@@ -216,7 +217,7 @@ export type GlideRuntimeState = {
 export type GlideContext = {
     process: Process;
     backend: WebGPUBackend | null;
-    executor: GlideBackendExecutor | null;
+    executor: GlideBackendExecutor | GlideRemoteExecutor | null;
     presenter: GlidePresenter | null;
     diagnostics: GlideDiagnostics;
     errorCallback: number;

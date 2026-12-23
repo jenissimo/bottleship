@@ -6,6 +6,8 @@ import {
     GL_LUMINANCE_ALPHA, GL_INTENSITY, GL_INTENSITY8,
 } from "../../src/worker/modules/opengl32/constants";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 /**
  * The classic texture functions read the texture's BASE format, not just its texels: a

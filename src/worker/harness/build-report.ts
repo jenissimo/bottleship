@@ -3,7 +3,9 @@
  * Keeps the host "Copy report" text and `await harness.report()` in sync.
  */
 
-import { serializeCpu, serializeThreads, proc, symbolize, guestMem } from "./serialize";
+import { serializeCpu, serializeThreads, proc, symbolize, guestMem, sys } from "./serialize";
+import { assessAwaitingInput, type AwaitingInputThread, type AwaitingInputVerdict } from "./awaiting-input";
+import { windows } from "../modules/user32/shared-state";
 import { faultRecorder } from "../core/memory/fault-recorder";
 import { getWasmGrowthStats, type WasmGrowthStats } from "../core/cpu/cpu-views";
 import { stubRegistry } from "../core/diagnostics/stub-registry";
@@ -181,6 +183,12 @@ export interface HarnessReport {
      * from a freeze, and the text naming the actual problem is invisible.
      */
     pendingModals: Array<{ id: number; text: string; caption: string; uType: number; waitingMs: number }>;
+    /**
+     * Non-null when a UI thread is blocked on its message queue in front of a window with
+     * enabled controls: a launcher/setup dialog waiting for the user. It presents nothing,
+     * so without this a run gated on present serials reports it as a stall.
+     */
+    awaitingInput: AwaitingInputVerdict | null;
     silentStubs: Array<{ api: string; count: number; arity: number; lastCaller: string; lastCallerSym: string | null }>;
     /**
      * COM/DX calls that answered FAILURE. The guest keeps the NULL out-param and derefs it
@@ -308,6 +316,11 @@ function moduleAtEip(eip: number): string | null {
     return `${mod.name}+${hx(eip - mod.baseAddress)}`;
 }
 
+function buildAwaitingInput(threads: ReturnType<typeof serializeThreads>): AwaitingInputVerdict | null {
+    const list = (threads as { threads?: AwaitingInputThread[] } | null)?.threads ?? [];
+    return assessAwaitingInput(list, sys().windowManager?.messageWaiterThreadIds() ?? [], windows);
+}
+
 /** Build the harness-grade incident report while guest state is still live. */
 export function buildHarnessReport(esp?: number): HarnessReport {
     const d = proc()?.dispatcher as {
@@ -331,6 +344,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         thunkTrace = d?.getLastWinApiTrace?.(12) ?? [];
         lastHypercalls = d?.getLastHypercalls?.(48) ?? [];
     } catch { /* best-effort */ }
+    const threads = serializeThreads();
 
     return {
         cpu: cpuSnap,
@@ -352,6 +366,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         d3d9: buildD3D9Report(),
         d3dxConstantTables: d3dxConstantTableCensus(),
         pendingModals: pendingMessageBoxes(),
+        awaitingInput: buildAwaitingInput(threads),
         stubs: stubRegistry.list().map((s) => ({
             api: s.key,
             id: hx(s.functionId),
@@ -443,7 +458,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
             outcome: e.outcome,
             caughtBy: e.caughtBy,
         })),
-        threads: serializeThreads(),
+        threads,
         thunkTrace,
         lastHypercalls,
         stackAtEsp: readStackWords(espVal),

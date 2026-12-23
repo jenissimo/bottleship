@@ -14,13 +14,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { createQueryExports, notifyDeviceSubmission, resetD3D9QueryLedger, tryFastGetData } from "../../src/worker/modules/d3d9/query";
+import { createQueryExports, getD3D9QueryLedger, notifyDeviceSubmission, resetD3D9QueryLedger, tryFastGetData } from "../../src/worker/modules/d3d9/query";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
 import {
     D3D9QueryManager, observeQueryBatchSettled, type QueryManagerDevice, type QueryManagerQueue, type QueryCommandEncoder, type QueryPassEncoder,
 } from "../../src/worker/modules/d3d9/query-manager";
 import { SplitQueryHost } from "../../src/worker/backends/webgpu/d3d9/split-query-host";
-import { SplitQueryResultTable, type SplitQueryChannel } from "../../src/worker/render/d3d9-remote-state";
+import { SplitQueryResultTable, type SplitQueryChannel } from "../../src/worker/render/split/remote-state";
 
 const D3D_OK = 0;
 const S_FALSE = 1;
@@ -251,6 +251,80 @@ describe("split D3D9 query results (render-worker arm)", () => {
         deliverResults();
         expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
         expect(Mem.readUint32(DATA_OUT)).toBe(55);
+    });
+
+    test("a repeated poll of a shipped, unmeasured OCCLUSION yields to the host so the result can arrive", async () => {
+        const system = System.getInstance() as unknown as { scheduler: unknown };
+        const saved = system.scheduler;
+        const yields: Array<[number, string]> = [];
+        system.scheduler = { requestYieldToHost: (ms: number, source: string) => { yields.push([ms, source]); } };
+        let exits = 0;
+        Object.assign(System.getInstance().process!, { v86: { cpu: { requestYield: () => { exits++; } } } });
+        try {
+            const q = createQuery(OCCLUSION);
+            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+            call("IDirect3DQuery9_Issue", q, ISSUE_END);
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(yields).toEqual([]);
+            ship();
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(yields).toEqual([]);
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(yields).toEqual([[1, "queryWait"]]);
+            expect(exits).toBe(1);
+            await worker.submitFrame(new Map([[q, 7n]]));
+            deliverResults();
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBeNull();
+            expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(7);
+            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+            call("IDirect3DQuery9_Issue", q, ISSUE_END);
+            ship();
+            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+            expect(yields.length).toBe(1);
+            expect(exits).toBe(1);
+            expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+            expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+            expect(exits).toBe(1);
+            expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+            expect(exits).toBe(2);
+            expect(worker.flushes).toBe(1);
+            expect(getD3D9QueryLedger().hostYields).toBe(2);
+        } finally {
+            system.scheduler = saved;
+        }
+    });
+
+    test("polling pending OCCLUSION queries once per shipped frame never yields, a spin over them does", () => {
+        const system = System.getInstance() as unknown as { scheduler: unknown };
+        const saved = system.scheduler;
+        let exits = 0;
+        system.scheduler = { requestYieldToHost: () => undefined };
+        Object.assign(System.getInstance().process!, { v86: { cpu: { requestYield: () => { exits++; } } } });
+        try {
+            const qs = Array.from({ length: 8 }, (_, i) => createQuery(OCCLUSION, QUERY_OUT + i * 4));
+            for (const q of qs) {
+                call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+                call("IDirect3DQuery9_Issue", q, ISSUE_END);
+            }
+            ship();
+            const frames = (spin: boolean): number[] => {
+                const perFrame: number[] = [];
+                for (let frame = 0; frame < 4; frame++) {
+                    const before = exits;
+                    for (const q of qs) expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+                    perFrame.push(exits - before);
+                    if (!spin) ship();
+                }
+                return perFrame;
+            };
+            expect(frames(false)).toEqual([0, 0, 0, 0]);
+            expect(frames(true)).toEqual([0, 8, 8, 8]);
+            expect(getD3D9QueryLedger().hostYields).toBe(24);
+        } finally {
+            system.scheduler = saved;
+        }
     });
 
     test("FLUSH reaches the device executor without fabricating submission or a result", () => {

@@ -10,6 +10,8 @@ import {exports as sync,resetSyncState} from "../../../src/worker/modules/kernel
 import type {WsaErrorSetter} from "../../../src/worker/modules/wsa-network-api";
 import type {ThunkResult} from "../../../src/worker/core/thunking/thunk-dispatcher";
 import {createWsaApiFixture} from "./wsa-api-context";
+import {untilProgress} from "../helpers/progress-wait";
+import {lanTraffic} from "../helpers/lan-progress";
 
 export const RESET=0x9800000c,input=0x20000,returned=0x21000,ov=0x24000,routine=0x60000,data=0x28000,info=0x30000;
 let sequence=0;
@@ -37,13 +39,7 @@ export async function actorFixture(){
         memory.put(input,option);memory.put(returned,0xabcdef01);
         return api.WSAIoctl({} as never,memory.ram,[socket,RESET,source,length,output,capacity,count,overlapped,apc]);
     };
-    const untilReadable=async(socket:number)=>{
-        const deadline=Date.now()+1000;
-        while(!table.readable(socket)){
-            if(Date.now()>=deadline)throw Error("Expected real actor UDP readiness within1s; no event/result injection");
-            await new Promise(resolve=>setTimeout(resolve,1));
-        }
-    };
+    const untilReadable=(socket:number)=>untilProgress(()=>table.readable(socket),"real actor UDP readiness "+socket+"; no event/result injection",lanTraffic);
     const read=(socket:number)=>{
         memory.ram.fill(0xa5,data,data+8);
         const result=value(api.recv({} as never,memory.ram,[socket,data,8,0]));

@@ -19,6 +19,7 @@ import { captureActCtxState, restoreActCtxState, type ActCtxState } from './proc
 import { captureVistaRuntimeState, restoreVistaRuntimeState } from './vista-runtime';
 import { ioCompletionInUse } from './sync';
 import { pendingReadExCount } from './file-io-ex';
+import { changeNotificationCount } from './file-io-change';
 import { pendingSocketFileIoCount } from './socket-file-io';
 import { getVirtualProcessManager } from './process/virtual-process-manager';
 import { captureAddressWaits, restoreAddressWaits } from '../kernelbase';
@@ -51,6 +52,7 @@ export function captureKernel32State(): Kernel32State {
         throw new Error('kernel32: an overlapped or socket read is pending');
     }
     if (getVirtualProcessManager().recordCount() > 0) throw new Error('kernel32: child process handles are not part of a v1 savestate');
+    if (changeNotificationCount() > 0) throw new Error('kernel32: open directory change notifications are not part of a v1 savestate');
     return {
         atoms: captureAtoms(),
         fls: captureFls(),
@@ -94,7 +96,7 @@ export function restoreKernel32State(state: Kernel32State): void {
 
 export function registerKernel32Participant(): void {
     savestateParticipants.add({
-        id: 'kernel32', version: 4, order: 6, covers: ['kernel32', 'kernelbase', 'ntdll'],
+        id: 'kernel32', version: 5, order: 6, covers: ['kernel32', 'kernelbase', 'ntdll'],
         schema: stateKeys<Kernel32State>({ atoms: true, fls: true, srwLocks: true, namedObjects: true, modules: true, resources: true, commandLine: true, pointerCookie: true, consoleModes: true, fileApisAnsi: true, console: true, process: true, vista: true, actCtx: true, threadPool: true, startup: true, addressWaits: true }),
         capture: () => {
             try {

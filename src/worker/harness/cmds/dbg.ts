@@ -18,6 +18,7 @@ import type { HarnessService } from "../service";
 import { PROXY_BASELINE, syncProxyBaselineFlag } from '../../core/cpu/cpu-views';
 import { dbg } from "../../core/debug/dbg-commands";
 import { System } from "../../core/system";
+import { hypercallDataManager } from "../../core/cpu/hypercall-data";
 import { getSehUnwindTrace } from "../../core/seh-dispatch";
 import { guestCodeInvalidationStats, takeGuestCodeAuditPages } from "../../core/memory/guest-code";
 import { localeFastPathStats } from "../../modules/kernel32/locale";
@@ -25,6 +26,7 @@ import { d3d9BindingRefStats, d3d9RefcountStorageStats } from "../../modules/d3d
 import { d3d9GuestAddRefStats } from "../../modules/d3d9/guest-addref-stub";
 import { d3d9StateBlockShadowStats } from "../../modules/d3d9/state-block-shadow-window";
 import { d3d9GuestReleaseStats } from "../../modules/d3d9/guest-release-stub";
+import { d3d9GuestSurfaceRefStats } from "../../modules/d3d9/guest-surface-ref-stubs";
 import { d3d9StreamRingEnabled } from "../../modules/d3d9/stream-ring";
 import { d3d9PipelineMemoProfileStats, d3d9PipelineMemoStats } from "../../backends/webgpu/d3d9/d3d9-pipeline-memo";
 import type { RegionKind } from "../../core/memory/address-space";
@@ -37,6 +39,19 @@ const APPLIED_WORKER_FLAGS = "__appliedWorkerFlags";
 export function noteAppliedWorkerFlag(name: string): void {
     const g = globalThis as Record<string, unknown>;
     ((g[APPLIED_WORKER_FLAGS] ??= new Set<string>()) as Set<string>).add(name);
+}
+
+/** The flags applied through either door, with their values: what a child process boots
+ *  with (child-process.ts ChildBoot.debugFlags). Values a postMessage cannot carry are left out. */
+export function appliedWorkerFlags(): Record<string, unknown> {
+    const g = globalThis as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const name of (g[APPLIED_WORKER_FLAGS] as Set<string> | undefined) ?? []) {
+        const v = g[name];
+        if (typeof v === "function" || typeof v === "symbol") continue;
+        out[name] = v;
+    }
+    return out;
 }
 
 /** Decode a generated thunk stub (`B8 <id32> BA 77 B0 00 00 EF C2 <cleanup16>`). */
@@ -565,6 +580,7 @@ export function registerDbgCommands(svc: HarnessService): void {
         return {
             addRef: d3d9GuestAddRefStats(!!opts.reset),
             release: d3d9GuestReleaseStats(!!opts.reset),
+            surface: d3d9GuestSurfaceRefStats(),
             storage: d3d9RefcountStorageStats(!!opts.reset),
             requested: {
                 guestRefcount: !g.__d3d9MirrorRefcount,
@@ -618,6 +634,24 @@ export function registerDbgCommands(svc: HarnessService): void {
     svc.register("d3d9PipelineMemoProfile", (args) => {
         const opts = (args[0] ?? {}) as { reset?: boolean };
         return d3d9PipelineMemoProfileStats(!!opts.reset);
+    });
+
+    /** Requested boot flags; current binding state is separate and is not hot-unbound. */
+    svc.register("getWorkerFlags", () => {
+        const g = globalThis as Record<string, unknown>;
+        const applied = g[APPLIED_WORKER_FLAGS] as Set<string> | undefined;
+        return {
+            applied: Object.fromEntries(Array.from(applied ?? []).map(name => [name, g[name] ?? null])),
+            tebStubsDisabled: !!g.__noTebStubs,
+            glColorPtrDerefWbufDisabled: g.__noGlColorPtrDerefWbuf === true,
+            appliesOnNextLoad: true,
+            bindings: {
+                tebStubsBound: hypercallDataManager.areTebStubsBound(),
+                colorPtrDeref: Object.fromEntries(["glColor4ubv", "glColor4fv", "glColor3fv"].map(name => [
+                    name, System.getInstance().process?.dispatcher?.getPtrDerefWriteBufferBinding("opengl32", name) ?? null,
+                ])),
+            },
+        };
     });
 
     svc.register("setWorkerFlag", (args) => {

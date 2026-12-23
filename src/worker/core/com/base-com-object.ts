@@ -1,11 +1,11 @@
 /**
- * BaseComObject - базовый класс для всех COM-объектов в системе
+ * BaseComObject - the base class of every COM object in the system
  *
- * Предоставляет:
- * - Управление reference counting
- * - Базовую реализацию IUnknown методов
- * - Интеграцию с SystemResourceProvider
- * - Типизированную поддержку VTable
+ * It provides:
+ * - reference counting
+ * - the base implementation of the IUnknown methods
+ * - integration with SystemResourceProvider
+ * - typed vtable support
  */
 
 import { SystemResourceProvider } from '../resources/system-resource-provider';
@@ -29,7 +29,7 @@ export interface ComBaseState {
 }
 
 /**
- * Базовый класс для всех COM-объектов
+ * The base class of every COM object
  */
 export abstract class BaseComObject implements IVTable {
     // @transient(true only while restoreComBase builds an object whose handle a savestate already holds)
@@ -370,7 +370,7 @@ export abstract class BaseComObject implements IVTable {
 }
 
 /**
- * Фабрика для создания COM-объектов
+ * Factory for COM objects
  */
 export class ComObjectFactory {
     private static registry: Map<string, ComObjectConstructor> = new Map();

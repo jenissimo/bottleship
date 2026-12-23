@@ -1,5 +1,8 @@
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
-import { V86 } from "v86";
+import { WwtEmulator } from "./wwt/emulator";
+import type { PeAotProgress } from "./wwt/pe-aot-progress";
+import { bundlePeAot } from "./wwt/pe-aot-layer";
+import { offerDesktopMode } from "./core/desktop-mode";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -40,11 +43,35 @@ setChildSessionPublisher((port, record) => {
 /** Set by the page (set_jit_policy) or inherited by a child; applied at every v86 init. */
 // @transient(host JIT policy from the page, applies to every session in this worker by design)
 let hostJitMode: HostJitMode = "on";
+const wwtOnly = import.meta.env.VITE_CPU_BACKEND !== "v86";
+// @transient(worker CPU backend applies to all guest sessions in this worker)
+let cpuBackend: "v86" | "wwt" = wwtOnly ? "wwt" : "v86";
+// @transient(a worker cannot replace its initialized CPU backend in place)
+let cpuBackendLocked = false;
+// @transient(explicit page CPU mode; manifests are resolved independently on each boot)
+let requestedWwtMode: WwtMode | undefined;
+// @transient(explicit page or deployment compatibility override across game switches)
+let requestedWwtMemory: unknown = import.meta.env.VITE_WWT_MEMORY;
+// @transient(explicit page AOT layout carried into the CPU mode choice)
+let requestedWwtLinkage: unknown;
+// @transient(mode of the live CPU instance, updated when that runtime is replaced)
+let activeWwtMode: WwtMode = "fast";
+const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
+  resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
+execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
+  statsOverlay.setExecHealth(snapshot);
+  const update = statsOverlay.hostSnapshot(snapshot);
+  if (update) self.postMessage(update);
+});
 setChildBootContext(() => ({
   jitMode: hostJitMode,
+  jitReason: execHealth.getPolicyReason(),
+  cpuBackend,
+  wwtMode: activeWwtMode,
   config: EmulatorConfig.getInstance().snapshotForChild(),
   registry: System.getInstance().registry.serialize(),
   namedObjects: namedObjects.snapshot(),
+  debugFlags: appliedWorkerFlags(),
 }));
 setChildRegistrySink((mutation, childId) => System.getInstance().registry.applyMutation(mutation, { from: 'child', id: childId }));
 (globalThis as Record<string, unknown>).__childProcesses = childProcessHistory;
@@ -74,9 +101,10 @@ import { Oleaut32 } from "./modules/oleaut32";
 import { Oledlg } from "./modules/oledlg";
 import { DDraw } from "./modules/ddraw";
 import { getOverlayCompositePlan } from "./modules/user32/dialog-overlay";
+import { getGdiMenuLayer } from "./modules/user32/menu-bar";
 import { dropVideoPlaneDirty, getVideoPlanePlan, isVideoPlaneDirty, notifyVideoPlaneComposited } from "./video/video-plane-policy";
 import { getVirtualScreenRect } from "./modules/user32/shared-state";
-import { setPresentRectListener } from "./backends/webgpu/shared/present-geometry";
+import { guestViewOnPlane, setGuestView, setPresentRectListener } from "./backends/webgpu/shared/present-geometry";
 import { flushHeldWindowDCs } from "./modules/user32/window";
 import { DInput } from "./modules/dinput";
 import { DPlayX } from "./modules/dplayx";
@@ -110,6 +138,7 @@ import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
 import { Msimg32 } from "./modules/msimg32";
 import { Wing32 } from "./modules/wing32";
+import { D3dxof } from "./modules/d3dxof";
 import { Uxtheme } from "./modules/uxtheme";
 import { Wintrust } from "./modules/wintrust";
 import { Crypt32 } from "./modules/crypt32";
@@ -153,6 +182,7 @@ import {
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
 import { WgbLoader, buildRomIndex, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
+import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
 import { shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
 import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
@@ -162,6 +192,7 @@ import { SabIoSource } from "./runtime/filesystem/sab-io-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
+import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
@@ -177,8 +208,9 @@ import { frameProfiler } from "./core/frame-profiler";
 import { frameVarianceDiagnostics } from "./core/frame-variance-diagnostics";
 import { framePacer } from "./core/frame-pacer";
 import { EmulatorConfig } from "./core/emulator-config-manager";
-import { configureNetplay } from "./net/configure-netplay";
+import { configureNetplay, sendRoomComms } from "./net/configure-netplay";
 import { lanNetwork } from "./net/lan-network";
+import { networkConsent } from "./net/network-consent";
 import type { NetworkStatus } from "../network-config";
 import { logQualityGapsOnce, activeQualityBackend, onQualityBackendChanged, internalScaleSupport } from "./backends/webgpu/shared/quality-capabilities";
 import type { QualityConfig } from "./core/quality-config";
@@ -186,7 +218,9 @@ import { videoEngine } from "../video/video-engine";
 import { preemptionManager } from "./core/cpu/preemption-manager";
 import { writeGuestCode } from "./core/memory/guest-code";
 import { statsOverlay } from "./core/stats-overlay";
+import { execHealth, type JitReason } from "./core/execution-health";
 import { workerTime } from "./core/worker-time-accounting";
+import { readEip, readRetiredInsns } from "./core/cpu/cpu-views";
 import { hypercallDataManager } from "./core/cpu/hypercall-data";
 import { d3d9WasmArena } from "./backends/webgpu/d3d9/d3d9-wasm-arena";
 import { bootMark, dumpBootTimeline } from "./core/boot-timer";
@@ -215,7 +249,7 @@ import { debugSession } from "./core/debug/debug-session";
 import { harnessService } from "./harness/service";
 import { HARNESS_RPC, HARNESS_CANCEL } from "./harness/rpc";
 import "./harness/commands"; // side-effect: register all harness commands
-import { noteAppliedWorkerFlag } from "./harness/cmds/dbg";
+import { appliedWorkerFlags, noteAppliedWorkerFlag } from "./harness/cmds/dbg";
 // onmessage handler families (static imports — worker bundled with inlineDynamicImports).
 import { handleAudioBridgeMessage } from "./worker-handlers/audio-bridge";
 import { handleLoggingMessage } from "./worker-handlers/logging";
@@ -362,9 +396,20 @@ const resetHleReady = (): void => {
   hleReady = new Promise<void>((resolve) => { resolveHleReady = resolve; });
 };
 
-let pendingPeData: Uint8Array | null = null;
-let pendingBundle: { data?: Uint8Array; url?: string; blob?: Blob; preload?: boolean; io?: WgbIoPolicy } | null = null;
-let preparedPendingBundle: { payload: { data?: Uint8Array; url?: string; blob?: Blob; preload?: boolean; io?: WgbIoPolicy }; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
+type BundleLoadPayload = {
+  desktop?: { width: number; height: number };
+  data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy; launchId?: number;
+};
+let pendingPeData: { bytes: Uint8Array; launchId: number } | null = null;
+let pendingBundle: BundleLoadPayload | null = null;
+/** @transient(host launch token and foreground-compile signal scoped to the current load) */
+let peAotLaunch = { id: 0, skip: new AbortController() };
+const beginPeAotLaunch = (id: number) => {
+  if (peAotLaunch.id !== id) peAotLaunch = { id, skip: new AbortController() };
+};
+/** @transient(monotonic AOT progress identifier scoped to the host worker lifetime) */
+let peAotAttempt = 0;
+let preparedPendingBundle: { payload: BundleLoadPayload; bundle: import("./runtime/filesystem/wgb-loader").WgbBundle } | null = null;
 let heartbeatInterval: number | null = null;
 let schedulerInterval: number | null = null;
 let registryFlushInterval: number | null = null;
@@ -407,7 +452,7 @@ const applySessionNetwork = (value: unknown): void => {
     const config = EmulatorConfig.getInstance().setNetwork(value);
     networkConnecting = config !== null;
     postNetworkState({ state: config ? "connecting" : "offline" });
-    sessionNetworkReady = configureNetplay(config).then(() => {
+    sessionNetworkReady = configureNetplay(config, update => self.postMessage({ type: "room_comms_update", update })).then(() => {
       if (revision !== networkRevision) return;
       networkConnecting = false;
       postNetworkState({
@@ -429,10 +474,31 @@ const applySessionNetwork = (value: unknown): void => {
   // A load awaits this promise; the settings screen can also connect before any load.
   void sessionNetworkReady.catch(() => {});
 };
+// Network permission (net/network-consent.ts). The guest waits on a parked thread while the
+// host shows its dialog; the whole guest is paused meanwhile, as a modal OS prompt would
+// hold a fullscreen game, and resumes once the answer (and, if granted, the relay) is in.
+networkConsent.post = request => self.postMessage({ type: "network_consent_request", ...request });
+networkConsent.beforeRelease = async () => {
+  if (networkConsent.state.decision !== "granted") return;
+  try { await awaitSessionNetwork(); } catch { /* The guest then sees the network as down. */ }
+};
+// @transient(host-UI pause owned by the open permission dialog; never part of a guest snapshot)
+let consentPaused = false;
+networkConsent.onWaitingChange(waiting => {
+  if (waiting) {
+    if (isPaused || consentPaused) return;
+    consentPaused = true;
+    // Out of the thunk that asked: pausing stops v86, which must not happen inside its tick.
+    setTimeout(() => { if (consentPaused && !isPaused) pauseEmulator(); }, 0);
+  } else if (consentPaused) {
+    consentPaused = false;
+    if (isPaused) resumeEmulator();
+  }
+});
 /** True once a PE has been booted in this worker session (loadApp / load_bundle without page reload). */
 let gameSessionActive = false;
 /** The payload that booted the current game — replayed verbatim by a self re-exec. */
-let lastBundlePayload: { data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy } | null = null;
+let lastBundlePayload: BundleLoadPayload | null = null;
 /** Command line the next boot must use instead of the manifest's `args` (self re-exec). */
 let pendingReExecArgs: string | null = null;
 /** Harness boot-args override (load_bundle `args`): replaces the manifest's args for one
@@ -600,16 +666,19 @@ const gdiPresentOnce = () => {
     // compositors (and the host's pointer mapping) where the guest picture lands. Read from
     // the same authority the plane itself is sized by — the plane's own dimensions are frozen
     // for the duration of a held paint bracket and would answer for the previous mode.
+    // The picture is the part of that screen the host surface shows (present-geometry).
     if (backend.publishGuestPresentRect) {
       const vs = getVirtualScreenRect();
-      backend.publishGuestPresentRect(
+      const view = guestViewOnPlane(
         Math.max(1, Math.round(vs.right - vs.left)), Math.max(1, Math.round(vs.bottom - vs.top)));
+      backend.publishGuestPresentRect(view.w, view.h);
     }
 
     // Include dirty clears (hasOverlayContent=false after clearOverlay) so the GPU
     // canvas is actually cleared instead of staying stale/black.
     const gdiCanvas = (gdi.hasOverlayContent() || gdiDirty) ? gdi.getOverlayCanvas() : null;
     const videoDirty = isVideoPlaneDirty();
+    const menu = gdiCanvas ? getGdiMenuLayer(gdiCanvas.width, gdiCanvas.height) : null;
 
     // One-shot diagnostic for GDI present loop
     if (!gdiPresentDiagLogged && (gdiDirty || (gdiCanvas !== null))) {
@@ -621,7 +690,7 @@ const gdiPresentOnce = () => {
     // When a 3D renderer is active, only composite if GDI/video has fresh content.
     // Note: Never clear the canvas when a 3D renderer (D3D/OpenGL) is active —
     // the renderer owns the canvas. GDI overlay should blend on top, not replace.
-    const shouldComposite = !renderActive || gdiDirty || videoDirty;
+    const shouldComposite = !renderActive || gdiDirty || videoDirty || menu?.changed;
     const shouldClear = !renderActive; // Only clear for GDI-only games (no 3D renderer)
 
     if (shouldComposite) {
@@ -633,7 +702,7 @@ const gdiPresentOnce = () => {
       // background hides the whole movie (Max Payne's movies\intro.mpg: black screen).
       const videoWillComposite = videoPlan.onScreen && (videoDirty || gdiDirty);
 
-      if (gdiCanvas && (gdiDirty || videoWillComposite)) {
+      if (gdiCanvas && (gdiDirty || videoWillComposite || menu?.changed)) {
         backend.composite(gdiCanvas, shouldClear);
         if (gdiDirty) {
           gdi.clearOverlayDirty();
@@ -646,6 +715,8 @@ const gdiPresentOnce = () => {
         notifyVideoPlaneComposited(videoPlan);
         composedAny = true;
       }
+
+      if (composedAny && menu?.canvas) backend.composite(menu.canvas, false);
 
       if (composedAny) {
         system.services.render.notifyPresent("gdi");
@@ -1171,11 +1242,11 @@ const drawPlaceholder = () => {
  *  or the host is told the load succeeded and keeps its launch overlay up over the crash. */
 type PeLoadResult = "ok" | "queued" | "failed";
 
-const loadPeData = async (peData: Uint8Array, skipReset: boolean = false): Promise<PeLoadResult> => {
+const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunch.id): Promise<PeLoadResult> => {
   const system = System.getInstance();
   if (!system.process) {
     Logger.log(LogCategory.SYSTEM, "System not ready, queuing PE data");
-    pendingPeData = peData;
+    pendingPeData = { bytes: peData, launchId };
     return "queued";
   }
   // The Process exists but the dispatch table may still be empty (see hleReady).
@@ -1184,6 +1255,8 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false): Promi
   // Reset system state before loading new application
   if (!skipReset) {
     await prepareFullGameSwitch();
+    beginPeAotLaunch(launchId);
+    if (await switchWwtRuntime(wwtModeFor(), () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
   await finishProcessNetworkLifetime();
@@ -1385,7 +1458,13 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false): Promi
       stackPointer = 0x90000;
       Logger.warn(LogCategory.SYSTEM, `Main thread stack: fallback to 0x${stackPointer.toString(16)} (HEAP not available)`);
     }
-    const { code: bootCode, loadAddress, startAddress } = createBootloader(module.entryPoint, stackPointer, pendingDllInits);
+    const wwt = system.process.v86 instanceof WwtEmulator;
+    // WWT guards data accesses to the first 64 KiB. Keep the DllMain table in
+    // ordinary allocated RAM while continuing to share the low-memory GDT/IDT.
+    const dllTableAddress = wwt ? system.process.memory.alloc((pendingDllInits.length + 1) * 8, 'THUNK_DATA') : undefined;
+    const { code: bootCode, loadAddress, startAddress, protectedEntry, gdtAddress, idtAddress, externalDllTable } =
+      createBootloader(module.entryPoint, stackPointer, pendingDllInits, dllTableAddress);
+    if (externalDllTable && dllTableAddress !== undefined) mem8.set(externalDllTable, dllTableAddress);
 
     // Write bootloader at 0x7C00 (includes code + boot sig + GDT at 0x7E00)
     writeGuestCode(mem8, bootCode, loadAddress);
@@ -1403,26 +1482,25 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false): Promi
     const win9x = EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_WINDOWS;
     ptm.initialize(mem8.length, win9x);
     system.process!.pageTableManager = ptm;
+    system.process!.addressSpace.onAccessChange = (base, size) => {
+      system.scheduler.forgetPriorityMirrorsOverlapping(base, size);
+      if (system.process?.v86 instanceof WwtEmulator) system.process.v86.cpu.updateCodePermissions(base, size);
+    };
 
     // Provide stack bounds to scheduler for main thread TEB allocation
     system.scheduler.setMainStackInfo(stackPointer, mainStackSize);
 
-    // Set CPU to start executing the bootloader in real mode
-    // After system.reset() -> v86.restart(), the CPU is already in Real Mode.
-    // We just need to point CS:IP to our bootloader.
-    if (cpu.sreg) {
-      cpu.sreg[1] = 0x0000; // CS = 0
-    }
-    cpu.instruction_pointer[0] = startAddress;
-
-    // Ensure segment offsets are 0 for the bootloader (Real Mode)
-    if (cpu.segment_offsets) {
-      for (let i = 0; i < 6; i++) {
-        cpu.segment_offsets[i] = 0;
+    if (wwt) {
+      cpu.enterProtectedMode({ eip: protectedEntry, esp: stackPointer, gdtBase: gdtAddress, idtBase: idtAddress });
+    } else {
+      // v86.restart() leaves the CPU in real mode. Point CS:IP at the startup image.
+      if (cpu.sreg) cpu.sreg[1] = 0x0000;
+      cpu.instruction_pointer[0] = startAddress;
+      if (cpu.segment_offsets) {
+        for (let i = 0; i < 6; i++) cpu.segment_offsets[i] = 0;
       }
     }
-
-    Logger.log(LogCategory.SYSTEM, `Starting bootloader execution at CS:IP = 0:0x${startAddress.toString(16)}`);
+    Logger.log(LogCategory.SYSTEM, `Starting bootloader execution at 0x${(wwt ? protectedEntry : startAddress).toString(16)}`);
 
     const startLoadedImage = (): void => {
       resumeEmulator();
@@ -1555,6 +1633,8 @@ async function importInstallerBundle(source: BuildSource) {
 
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
+  execHealth.reset();
+  statsOverlay.reset();
   stopChildProcesses();
   if (gameSessionActive) {
     Logger.log(LogCategory.SYSTEM, "[GameSwitch] full reset before loading new game");
@@ -1600,9 +1680,20 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
   bootMark("system-reset-done");
 };
 
+/** Replace the WWT runtime at a clean game switch, reusing the worker's canvas. */
+async function switchWwtRuntime(mode: WwtMode, queueBoot: () => void): Promise<boolean> {
+  const current = System.getInstance().process?.v86;
+  if (!(current instanceof WwtEmulator) || activeWwtMode === mode) return false;
+  const canvas = state.canvas;
+  if (!canvas) throw new Error("No canvas for WWT mode switch");
+  queueBoot();
+  await initEmulator(canvas, current);
+  return true;
+}
+
 /**
  * The single host-facing "what bundle is this" post. Both load paths (load_bundle and
- * the pendingBundle path inside initV86) go through here — the host keys per-game touch
+ * the pendingBundle path inside initEmulator) go through here — the host keys per-game touch
  * layouts on `gameId` and reads the authored `emulator.touch` tier from this message, so
  * a site that posts one field and not the other silently substitutes auto-detect for an
  * authored layout on that path.
@@ -1621,7 +1712,7 @@ const postBundleMeta = (manifest: WgbManifest, gameId: string): void => {
 /** @transient(boots this worker has run; a savestate loads only on the first, into untouched module state) */
 let bootsInThisWorker = 0;
 
-const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy }) => {
+const loadBundleImpl = async (payload: BundleLoadPayload) => {
   const system = System.getInstance();
   if (!system.process) {
     pendingBundle = payload;
@@ -1632,6 +1723,14 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
   bootsInThisWorker++;
 
   bootMark("load-bundle-start");
+  // Manifest overrides are keyed by URL and can be read while the previous game
+  // shuts down and the next archive opens. Wait for them before applying any config.
+  const overrideKey = payload.url ? WgbCache.keyForUrl(payload.url) : null;
+  const overridePromise = overrideKey !== null ? WgbCache.getManifestOverride(overrideKey).then(override => {
+    bootMark("manifest-override-read");
+    return override;
+  }) : null;
+
   // Scope the GPU-error census to this run, so report().gpuErrors answers "this game",
   // not "everything since the worker started".
   resetGpuErrors();
@@ -1641,6 +1740,7 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
   const prepared = preparedPendingBundle && preparedPendingBundle.payload === payload ? preparedPendingBundle.bundle : null;
   preparedPendingBundle = null;
   await prepareFullGameSwitch(prepared !== null);
+  beginPeAotLaunch(payload.launchId ?? 0);
 
   // Restart placeholder drawing
   placeholderActive = true;
@@ -1732,12 +1832,12 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
 
       if (!bundle) {
       const downloadToRam = async (): Promise<Uint8Array> => {
-        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, label: "0 MB" });
+        self.postMessage({ type: "loading_progress", phase: "downloading", percent: 0, indeterminate: true, label: "0 MB" });
         const buf = await WgbCache.downloadWithProgress(url, (loaded, total) => {
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         });
         self.postMessage({ type: "loading_progress", phase: "starting", percent: 100, label: "" });
         return buf;
@@ -1758,7 +1858,7 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
           const percent = total > 0 ? Math.round(loaded / total * 100) : 0;
           const loadedMb = (loaded / 1024 / 1024).toFixed(0);
           const totalMb = total > 0 ? ` / ${(total / 1024 / 1024).toFixed(0)} MB` : " MB";
-          self.postMessage({ type: "loading_progress", phase: "downloading", percent, label: `${loadedMb}${totalMb}` });
+          self.postMessage({ type: "loading_progress", phase: "downloading", percent, indeterminate: !(total > 0), label: `${loadedMb}${totalMb}` });
         }).catch((e) => {
           Logger.warn(LogCategory.SYSTEM, `WGB: streaming download failed (${e}) — falling back to in-RAM`);
           return null;
@@ -1854,12 +1954,12 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
 
     // Apply a UI-authored manifest override (manifest editor) for cached bundles — a
     // non-destructive layer merged onto the bundle's manifest, so the .wgb is never rewritten.
-    if (payload.url) {
-      const override = await WgbCache.getManifestOverride(WgbCache.keyForUrl(payload.url));
+    if (overridePromise) {
+      const override = await overridePromise;
       if (override) {
         const prevEntrypoint = bundle.manifest.entrypoint;
         deepMergeInto(bundle.manifest as unknown as Record<string, unknown>, override);
-        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${WgbCache.keyForUrl(payload.url)}"`);
+        Logger.log(LogCategory.SYSTEM, `WGB: applied manifest override for "${overrideKey}"`);
         // The entrypoint EXE bytes were resolved from the ORIGINAL manifest before the
         // override merged — if the override changed the entrypoint, re-read the new EXE
         // from the archive so the override actually takes effect (else we silently boot
@@ -1872,6 +1972,13 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
       }
     }
 
+    if (await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
+      bootsInThisWorker--;
+      pendingBundle = payload;
+      preparedPendingBundle = { payload, bundle };
+    })) return;
+    bootMark("bundle-runtime-ready");
+
     // Resolve the per-game container key (WGB v2 gameId, namespaced) and open this game's writable
     // overlay (bottleship/games/<containerDir>/overlay/). On a game switch the previous overlay is
     // closed and re-rooted so game B never sees game A's files (#5 isolation). Registry persistence
@@ -1882,6 +1989,8 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
+    void pipelineLibrary.open(gameId, "main");
+    bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
     let aotPrepared: Promise<{ loaded: number; key: string } | { error: string; key?: string }> | null = null;
@@ -1994,6 +2103,7 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
         self.postMessage({
             type: "loading_progress",
             phase: "prefetch",
+            indeterminate: criticalRels.length === 0,
             percent: 0,
             label: `0 / ${criticalRels.length} files`,
         });
@@ -2107,6 +2217,8 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     const emulatorConfig = EmulatorConfig.getInstance();
     emulatorConfig.reset();
     emulatorConfig.applyFromManifest(bundle.manifest);
+    offerDesktopMode(emulatorConfig, payload.desktop);
+    system.process?.applyOsEnvironment();
     // The AOT cache key includes manifest-controlled CPU flags such as relaxed FPU,
     // so prepare only after the current bundle config has been applied.
     //
@@ -2115,7 +2227,7 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     // under one would have been loaded by nothing — the capture would look successful and
     // never be used. `prepare` refuses on a version/engine mismatch anyway, so presence is
     // the honest condition; `__aotNoAutoLoad` remains as the off switch for an A/B arm.
-    aotPrepared = (globalThis as Record<string, unknown>).__aotNoAutoLoad
+    aotPrepared = cpuBackend === "wwt" || (globalThis as Record<string, unknown>).__aotNoAutoLoad
       ? null
       : aotCache.prepare(gameId).catch((e) => ({ error: String(e) }));
 
@@ -2245,6 +2357,10 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
     // A failed load has already torn the process down and told the host (crash dialog).
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
+    if (system.process?.v86 instanceof WwtEmulator) {
+      const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
+      system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
+    }
     if (await loadPeData(bundle.entrypointBytes, true) === "failed") return;
     bootMark("pe-loaded");
     if (savestatesEnabled()) {
@@ -2348,7 +2464,7 @@ const loadBundleImpl = async (payload: { data?: Uint8Array; url?: string; blob?:
   }
 };
 
-const loadBundle = (payload: { data?: Uint8Array; url?: string; blob?: Blob; blobs?: File[]; preload?: boolean; io?: WgbIoPolicy }) => {
+const loadBundle = (payload: BundleLoadPayload) => {
   lastBundlePayload = payload;
   loadBundleChain = loadBundleChain
     .then(() => loadBundleImpl(payload))
@@ -2465,49 +2581,8 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
   return true;
 };
 
-const initV86 = async (canvas: OffscreenCanvas) => {
-  // Install the shared port registry before any guest can bind, including offline boots.
-  getProcessNetworkNamespace();
-  // Arm the HLE gate for THIS emulator instance before anything can await it.
-  resetHleReady();
-  // Try to apply RAM configuration from pending bundle if available
-  let ramSize = EMU_MEMORY_SIZE;
-  if (childBoot?.config) ramSize = EmulatorConfig.getInstance().memory.ram;
-  if (pendingBundle) {
-    try {
-      let bundle;
-      if (pendingBundle.url) {
-        bundle = await WgbLoader.fromUrl(pendingBundle.url, pendingBundle);
-      } else if (pendingBundle.blob) {
-        bundle = await WgbLoader.fromBlob(pendingBundle.blob, (done, total) => {
-          const doneMb = (done / 1024 / 1024).toFixed(0);
-          const totalMb = (total / 1024 / 1024).toFixed(0);
-          const percent = total > 0 ? Math.round(done / total * 100) : 0;
-          self.postMessage({ type: "loading_progress", phase: "caching", percent, label: `${doneMb} / ${totalMb} MB` });
-        });
-      } else {
-        bundle = await WgbLoader.fromBuffer(pendingBundle.data as Uint8Array);
-      }
-
-      preparedPendingBundle = { payload: pendingBundle, bundle };
-      // Apply emulator configuration from manifest for RAM (and reset stale prior-game overrides)
-      const emulatorConfig = EmulatorConfig.getInstance();
-      emulatorConfig.reset();
-      emulatorConfig.applyFromManifest(bundle.manifest);
-      postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
-      if (bundle.manifest.emulator?.memory?.ram !== undefined) {
-        ramSize = emulatorConfig.memory.ram;
-        Logger.log(
-          LogCategory.SYSTEM,
-          `EmulatorConfig: RAM from manifest applied at v86 initialization: ${(ramSize / 1024 / 1024).toFixed(0)} MB`
-        );
-      }
-    } catch (err) {
-      // If manifest parsing fails, use default RAM
-      Logger.warn(LogCategory.SYSTEM, `EmulatorConfig: Failed to parse manifest for RAM config, using default`);
-    }
-  }
-
+const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
+  const { V86 } = await import("v86");
   // Streaming instantiation of the core module so V8's implicit wasm code cache can engage
   // across cold starts (it is keyed by URL and only fires for the *Streaming entry points —
   // v86's own loader uses the buffer form and therefore always recompiles). Falls back to the
@@ -2538,7 +2613,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
 
   // v86 settings
   const settings = {
-    canvas: canvas,
+    canvas,
     wasm_fn: wasmLoader.wasmFn,
     // DEV cache-bust: the worker's wasm fetch is NOT covered by a hard-reload's cache bypass,
     // so a rebuilt /v86.wasm would otherwise keep loading from the browser cache. Unique URL per
@@ -2554,23 +2629,110 @@ const initV86 = async (canvas: OffscreenCanvas) => {
     log_level: 0, // Disable v86 debug logging for performance
   };
 
+  const v86 = new V86(settings);
+  // v86 sets `wasm_source` itself only on its own loading path; with a custom wasm_fn it
+  // stays undefined. Restore it so the zstd helper-worker path keeps working.
+  wasmLoader.sourceBytes.then(bytes => { if (bytes) (v86 as unknown as { wasm_source?: ArrayBuffer }).wasm_source = bytes; });
+  return v86;
+};
+
+const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) => {
+  cpuBackendLocked = true;
+  // Install the shared port registry before any guest can bind, including offline boots.
+  getProcessNetworkNamespace();
+  // Arm the HLE gate for THIS emulator instance before anything can await it.
+  const previousGate = previousWwt ? { ready: hleReady, resolve: resolveHleReady, resolved: hleReadyResolved } : undefined;
+  resetHleReady();
+  // Try to apply RAM configuration from pending bundle if available
+  let ramSize = EMU_MEMORY_SIZE;
+  let wwtMode = childBoot?.wwtMode ?? (childBoot?.wwtFlatRam === false ? "protected" : wwtModeFor());
+  if (childBoot?.config) ramSize = EmulatorConfig.getInstance().memory.ram;
+  if (pendingBundle) {
+    try {
+      let bundle = preparedPendingBundle?.payload === pendingBundle ? preparedPendingBundle.bundle : undefined;
+      if (bundle) {
+        // Reuse the archive held across a WWT mode change.
+      } else if (pendingBundle.url) {
+        bundle = await WgbLoader.fromUrl(pendingBundle.url, pendingBundle);
+      } else if (pendingBundle.blob) {
+        bundle = await WgbLoader.fromBlob(pendingBundle.blob, (done, total) => {
+          const doneMb = (done / 1024 / 1024).toFixed(0);
+          const totalMb = (total / 1024 / 1024).toFixed(0);
+          const percent = total > 0 ? Math.round(done / total * 100) : 0;
+          self.postMessage({ type: "loading_progress", phase: "caching", percent, label: `${doneMb} / ${totalMb} MB` });
+        });
+      } else {
+        bundle = await WgbLoader.fromBuffer(pendingBundle.data as Uint8Array);
+      }
+
+      preparedPendingBundle = { payload: pendingBundle, bundle };
+      // Apply emulator configuration from manifest for RAM (and reset stale prior-game overrides)
+      const emulatorConfig = EmulatorConfig.getInstance();
+      emulatorConfig.reset();
+      emulatorConfig.applyFromManifest(bundle.manifest);
+      wwtMode = wwtModeFor(bundle.manifest);
+      postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
+      if (bundle.manifest.emulator?.memory?.ram !== undefined) {
+        ramSize = emulatorConfig.memory.ram;
+        Logger.log(
+          LogCategory.SYSTEM,
+          `EmulatorConfig: RAM from manifest applied at v86 initialization: ${(ramSize / 1024 / 1024).toFixed(0)} MB`
+        );
+      }
+    } catch (err) {
+      // If manifest parsing fails, use default RAM
+      Logger.warn(LogCategory.SYSTEM, `EmulatorConfig: Failed to parse manifest for RAM config, using default`);
+    }
+  }
+
   try {
-    const v86 = new V86(settings);
+    const wwt = cpuBackend === "wwt";
+    const createWwtRuntime = async () => {
+      const { createWwtCpu } = await import("./wwt/cpu");
+      const canSkipPeAot = wwtMode === "fast" && typeof Worker !== "undefined";
+      const cpu = await createWwtCpu({
+        memorySize: ramSize,
+        mode: wwtMode,
+        peAotSkipSignal: canSkipPeAot ? () => peAotLaunch.skip.signal : undefined,
+        beginPeAot: module => {
+          const { id: launchId, skip } = peAotLaunch;
+          const attempt = ++peAotAttempt;
+          return status => {
+            if (!launchId || peAotLaunch.id !== launchId) return;
+            const message: PeAotProgress = {
+              type: "pe_aot_progress", launchId, attempt, module, canSkip: canSkipPeAot && !skip.signal.aborted, ...status,
+            };
+            self.postMessage(message);
+          };
+        },
+      });
+      activeWwtMode = wwtMode;
+      return new WwtEmulator(cpu, error => System.getInstance().reportGuestCrash({
+        reason: `WWT execution failed: ${error instanceof Error ? error.message : String(error)}`,
+        eip: readEip(cpu),
+        threadId: System.getInstance().scheduler.getCurrentThreadId(),
+      }));
+    };
+    const v86 = await (wwtOnly || wwt ? createWwtRuntime() : createV86Runtime(canvas, ramSize));
+    if (previousWwt) {
+      previousWwt.dispose();
+      if (heartbeatInterval !== null) clearInterval(heartbeatInterval);
+      if (schedulerInterval !== null) clearInterval(schedulerInterval);
+      heartbeatInterval = schedulerInterval = null;
+    }
     const thunkGenerator = new ThunkGenerator();
 
-    // v86 sets `wasm_source` itself only on its own loading path; with a custom wasm_fn it
-    // stays undefined. Restore it so the zstd helper-worker path keeps working.
-    wasmLoader.sourceBytes.then(bytes => { if (bytes) (v86 as unknown as { wasm_source?: ArrayBuffer }).wasm_source = bytes; });
-
-    v86.add_listener("emulator-ready", async () => {
-      bootMark("v86-emulator-ready");
+    const onReady = async () => {
+      self.postMessage({ type: "cpu_backend_ready", backend: wwt ? "wwt" : "v86",
+        ...(wwt ? { wwtMode: activeWwtMode } : {}) });
+      bootMark(wwt ? "wwt-emulator-ready" : "v86-emulator-ready");
       // Fresh wasm memory reads zero. Say so before anything writes guest RAM, so zeroing
       // sites (Process.reset, VirtualAlloc commit, slab arenas) skip pages that are already
       // zero instead of making them resident — see guest-page-dirty.ts. v86 has already
       // loaded its BIOS images below 1 MB; that range stays dirty.
       {
         const freshMem = v86.mem8 || (v86.v86 && v86.v86.cpu.mem8);
-        if (freshMem) adoptFreshGuestMemory(freshMem, 0x00100000);
+        if (freshMem) adoptFreshGuestMemory(freshMem, wwt ? 0 : 0x00100000);
       }
       const apiRegistry = APIRegistry.getInstance();
 
@@ -2586,14 +2748,25 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       // Initialize System singleton
       const system = System.getInstance();
       system.initialize(process);
+      if (v86 instanceof WwtEmulator) {
+        v86.cpu.setCodePermissionReader(address => {
+          const region = process.addressSpace.getRegion(address);
+          return region?.perms.includes("w") ?? true;
+        });
+      }
 
       // Static Library HLE manager — wire before PE load so on-load hooks work.
       libHleManager.initialize({
+        // Both WWT providers can translate EAGL directly. Its token hook can lose
+        // pixel shader and sampler bindings, leaving only the vertex colour.
+        disabledLibId: wwt ? "eagl" : undefined,
         dispatcher: process.dispatcher,
         thunkGenerator,
         getCpu: () => v86?.cpu || v86?.v86?.cpu,
         getMemory: () => v86.mem8 || (v86.v86 && v86.v86.cpu.mem8) || null,
       });
+      // EAGL's token hook is the one host hook that writes D3D9 setters into the ring itself.
+      process.dispatcher.guestOwnsSetterRing = wwt;
 
       // Universal hot-spot hook framework (module:rva SIMD hooks) — same wiring.
       hookRegistry.initialize({
@@ -2631,16 +2804,17 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           x: r.x, y: r.y, w: r.w, h: r.h, outW: r.outW, outH: r.outH,
         });
       });
-      system.setHostResizeCallback((width, height) => {
+      system.setHostResizeCallback(({ x, y, width, height }) => {
         // The canvas BACKING BUFFER is the host's to size — it follows the display area, not
         // the guest mode (the picture is stretched into it at present time). The host echoes a
         // "resize" with the display-fit size, and that is its single writer.
         state.width = width;
         state.height = height;
+        setGuestView(x, y, width, height);
         syncOverlayToGuestScreen();
         Logger.log(LogCategory.SYSTEM,
-          `hostResize: guest mode ${width}x${height} (canvas=${state.canvas?.width ?? 0}x${state.canvas?.height ?? 0})`);
-        self.postMessage({ type: "app_resize", width, height });
+          `hostResize: guest view ${width}x${height} at (${x},${y}) (canvas=${state.canvas?.width ?? 0}x${state.canvas?.height ?? 0})`);
+        self.postMessage({ type: "app_resize", x, y, width, height });
       });
       system.setHostCursorVisibilityCallback((visible) => {
         self.postMessage({ type: "cursor_visibility", visible });
@@ -2685,24 +2859,21 @@ const initV86 = async (canvas: OffscreenCanvas) => {
         setBootOverlayActive(false);
         (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.markFirstFrame();
         (globalThis as { __wgbBlockCache?: { setProfilePhase(phase: string): void } }).__wgbBlockCache?.setProfilePhase("gameplay");
+        execHealth.noteFirstPresent(performance.now());
         self.postMessage({ type: "first_present" });
       });
 
-      // Initialize WebGPU backend immediately if possible
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (canWebGpu) {
-        try {
-          const backend = new WebGPUBackend();
-          await backend.initialize(canvas);
-          system.services.render.setBackend(backend);
-          system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
-          // Start GDI presentation loop
-          requestAnimationFrame(gdiPresentLoop);
-          Logger.log(LogCategory.SYSTEM, "WebGPU backend initialized for compositing");
-        } catch (e) {
-          Logger.warn(LogCategory.SYSTEM, `Failed to initialize WebGPU backend, falling back to 2D: ${e}`);
-        }
+      const renderer = new WebGPUBackend();
+      try {
+        await renderer.initialize(canvas);
+      } catch (error) {
+        Logger.warn(LogCategory.SYSTEM, `WebGPU initialization failed, trying WebGL2: ${error}`);
+        await renderer.initializeWebGL2(canvas);
       }
+      system.services.render.setBackend(renderer);
+      self.postMessage({ type: "graphics_backend_ready", backend: renderer.kind });
+      system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
+      requestAnimationFrame(gdiPresentLoop);
 
       // Create and register modules
       const kernel32 = new Kernel32();
@@ -2756,6 +2927,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       const imm32 = new Imm32();
       const msimg32 = new Msimg32();
       const wing32 = new Wing32();
+      const d3dxof = new D3dxof();
       const uxtheme = new Uxtheme();
       const wintrust = new Wintrust();
       const crypt32 = new Crypt32();
@@ -2840,6 +3012,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       imm32.initialize(process);
       msimg32.initialize(process);
       wing32.initialize(process);
+      d3dxof.initialize(process);
       uxtheme.initialize(process);
       wintrust.initialize(process);
       crypt32.initialize(process);
@@ -2921,6 +3094,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       process.registerModule(imm32.name, imm32);
       process.registerModule(msimg32.name, msimg32);
       process.registerModule(wing32.name, wing32);
+      process.registerModule(d3dxof.name, d3dxof);
       process.registerModule(uxtheme.name, uxtheme);
       process.registerModule(wintrust.name, wintrust);
       process.registerModule(crypt32.name, crypt32);
@@ -3005,6 +3179,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       process.dispatcher.registerModule(imm32.name, imm32.exports);
       process.dispatcher.registerModule(msimg32.name, msimg32.exports);
       process.dispatcher.registerModule(wing32.name, wing32.exports);
+      process.dispatcher.registerModule(d3dxof.name, d3dxof.exports);
       process.dispatcher.registerModule(uxtheme.name, uxtheme.exports);
       process.dispatcher.registerModule(wintrust.name, wintrust.exports);
       process.dispatcher.registerModule(crypt32.name, crypt32.exports);
@@ -3041,8 +3216,22 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       // NOTE: dispatch is NOT enabled yet (hc_enabled=0) — all thunks still go through JS.
       {
         const cpu = v86?.cpu || v86?.v86?.cpu;
-        if (cpu?.wm?.exports?.get_hypercall_page_ptr) {
+        if (cpu) {
           preemptionManager.initialize(cpu);
+          const jitExports = cpu.wm?.exports;
+          execHealth.attach({
+            wwt,
+            // ABI 11 only counts preemption checks and emulated exits. ABI 12
+            // publishes RETIRED_INSNS into the shared CPU view at every yield.
+            readInsns: wwt && activeWwtMode === "fast" ? undefined : () => readRetiredInsns(cpu),
+            readInTickMs: () => workerTime.inTickTotalMs,
+            readSabWaitMs: () => (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.waitMsTotal ?? 0,
+            readHleCalls: () => System.getInstance().process?.dispatcher?.getHleCallCount?.(),
+            readPresents: () => System.getInstance().services?.render?.getGuestPresentSerial(),
+            getJitConfig: typeof jitExports?.get_jit_config === "function" ? (i: number) => jitExports.get_jit_config(i) : undefined,
+          });
+        }
+        if (cpu?.wm?.exports?.get_hypercall_page_ptr) {
           // DEV-only experiment knob (VITE_BS_JIT_OFF): boot with the JIT disabled so a device
           // that dies inside JIT codegen can be bisected without racing dbg.jitOff() against
           // boot. Kept out of PreemptionManager, whose JIT slots must match the shipping config.
@@ -3052,20 +3241,24 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           }
           // Host policy (iOS WebKit 27 gate / ?jit=). Same placement and reason as above.
           const hostJitWrites = applyHostJitMode(cpu.wm.exports, hostJitMode);
-          if (hostJitWrites.length) {
-            Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}": set_jit_config ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",")}`);
-          }
+          const appliedJit = typeof cpu.wm.exports.get_jit_config === "function"
+            ? [0, 4, 12].map(i => `${i}=${cpu.wm.exports.get_jit_config(i) >>> 0}`).join(",") : "unknown";
+          Logger.log(LogCategory.SYSTEM, `[JIT] host mode "${hostJitMode}" (${execHealth.getPolicyReason()}): wrote ${hostJitWrites.map(([i, v]) => `${i}=${v}`).join(",") || "nothing"}; applied ${appliedJit}`);
           hypercallDataManager.initialize(cpu, preemptionManager.getHypercallPageBase());
           // Report the effective FPU mode this bundle booted with (manifest fpuStrict OR a
           // persisted dbg.relaxedFpu(false)) so the dev toolbar "FPU: Strict/Relaxed" button
           // reflects reality instead of its default. Mirrors initialize()'s relaxedEffective.
           const fpuStrictNow = EmulatorConfig.getInstance().fpuStrict === true || !preemptionManager.isRelaxedFpuEnabled();
           self.postMessage({ type: "fpu_strict_state", strict: fpuStrictNow });
+        } else if (cpu?.wwtHypercall) {
+          hypercallDataManager.initialize(cpu, cpu.wwtHypercall.pageAddress, cpu.wwtHypercall.supportsHandler);
         }
         // WASM-resident D3D9 state-mirror + command arena.
         // Dual-run/shadow only by default (see d3d9-wasm-arena.ts's kill switch) — never affects
         // rendering unless explicitly enabled via dbg.d3dWasmPath(true).
-        if (cpu?.wm?.exports?.get_d3d9_arena_ptr) {
+        if (cpu?.wwtHypercall) {
+          d3d9WasmArena.initialize({ wm: { exports: cpu.wwtHypercall.d3d9ArenaExports } });
+        } else if (cpu?.wm?.exports?.get_d3d9_arena_ptr) {
           d3d9WasmArena.initialize(cpu);
         }
       }
@@ -3089,11 +3282,8 @@ const initV86 = async (canvas: OffscreenCanvas) => {
         ...KERNEL32_VISTA_WARMUP_EXPORTS,
       ]);
 
-      // Registered unconditionally, like every other registrar below. These two used to be
-      // called as `if (kernel32.registerFastPathX)` off the Kernel32 MODULE CLASS, which
-      // never carried either symbol — so both tiers silently never existed, and a fast path
-      // added to sync.ts registered nothing at all. An `if (fn)` guard around a tier cannot
-      // report its own absence; a direct import fails at build time instead.
+      // Registered unconditionally, like every other registrar below: an `if (fn)` guard
+      // around a tier cannot report its own absence, a direct import fails at build time.
       registerFastPathTimeFunctions(process.dispatcher);
       registerFastPathSyncFunctions(process.dispatcher);
       winmm.registerFastPathTimerFunctions(process.dispatcher);
@@ -3108,10 +3298,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       registerFastPathThreadInformation(process.dispatcher);
       registerFastPathModuleFunctions(process.dispatcher);
 
-      // Tick hooks for time data sync + onTickHook compensation
       if (hypercallDataManager.isInitialized()) {
-        const cpu = v86?.cpu || v86?.v86?.cpu;
-
         // Enable WASM dispatch for all registered handlers
         if (hypercallDataManager.getRegisteredCount() > 0) {
           hypercallDataManager.enable();
@@ -3136,7 +3323,11 @@ const initV86 = async (canvas: OffscreenCanvas) => {
 
         // Set window offset (0,0 for fullscreen HLE)
         hypercallDataManager.updateWindowData(0, 0);
+      }
 
+      // Both engines drive the same input and scheduler at instruction boundaries.
+      if (hypercallDataManager.isInitialized() || wwt) {
+        const cpu = v86?.cpu || v86?.v86?.cpu;
         const v86Inner = v86?.v86 || v86;
 
         // v86's do_tick() runs these hooks and ONLY then calls next_tick() to reschedule
@@ -3194,7 +3385,17 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           memWriteTrap.onTickBoundary(cpu);
           hypercallDataManager.updateTimeData();
           // After the clock advance, so the deadline is measured against this tick's now.
-          if (!urgentExit && !(globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap) {
+          const capTimers = !urgentExit && !(globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap;
+          if (v86 instanceof WwtEmulator && v86.cpu.wallClockQuantumMs !== undefined) {
+            v86.cpu.setTimerSliceMs(capTimers ? system.scheduler.timerSliceBudgetMs() : 0);
+            v86.cpu.timerFiredByKind ??= () => system.scheduler.timerWheel.firedByKind;
+            v86.cpu.onTimerDeadline ??= () => {
+              const scheduler = system.scheduler;
+              scheduler.timerWheel.poll(TimeService.getInstance().nowMs());
+              if (scheduler.hasRunnableThread()) return -1;
+              return (globalThis as { __noTimerSliceCap?: boolean }).__noTimerSliceCap ? 0 : scheduler.timerSliceBudgetMs();
+            };
+          } else if (capTimers) {
             preemptionManager.capSliceForTimerDeadline(system.scheduler.timerSliceBudgetInsns());
           }
           // Robust unified-clock activation. The one-shot enable() gates in loadPeData
@@ -3254,7 +3455,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
 
           // Lazy heap slab allocation: wait until loading pressure subsides (~500 ticks ≈ 2.5s)
           // to avoid stealing memory from MapViewOfFile during game init.
-          if (!heapSlabAllocated && ++ticksSinceStart > 500) {
+          if (hypercallDataManager.isInitialized() && !heapSlabAllocated && ++ticksSinceStart > 500) {
             heapSlabAllocated = true;
             // Slab is DEFAULT-ON (D2 corruption root-caused + fixed; see pe-loader / slab-d2-handoff).
             // __noHeapSlab forces it off (falls back to the JS process.memory + lookaside path).
@@ -3262,7 +3463,7 @@ const initV86 = async (canvas: OffscreenCanvas) => {
               allocateHeapSlab();
             }
           }
-        }); workerTime.noteTickExit(typeof t === "number" ? t : 0); };
+        }); execHealth.maybeSample(workerTime.noteTickExit(typeof t === "number" ? t : 0)); };
 
         // Replace yield-Worker with same-thread MessageChannel to eliminate cross-Worker
         // postMessage overhead (~14% CPU for Re-Volt at 1000 ticks/sec).
@@ -3275,13 +3476,15 @@ const initV86 = async (canvas: OffscreenCanvas) => {
           Logger.log(LogCategory.SYSTEM, "[HYPERCALL] v86 ticks queued as host tasks");
         }
 
-        Logger.log(LogCategory.SYSTEM,
-          `[HYPERCALL] Infrastructure initialized. ` +
-          `hpBase=0x${preemptionManager.getHypercallPageBase().toString(16)}`);
+        if (hypercallDataManager.isInitialized()) {
+          Logger.log(LogCategory.SYSTEM,
+            `[HYPERCALL] Infrastructure initialized. ` +
+            `hpBase=0x${preemptionManager.getHypercallPageBase().toString(16)}`);
+        }
       }
 
       // Pass backend to DDraw module if it exists
-      if (canWebGpu && (system.services.render.getBackend()?.kind === "webgpu")) {
+      if (system.services.render.getBackend() instanceof WebGPUBackend) {
         const backend = system.services.render.getBackend() as WebGPUBackend;
         const ddraw = process.getModule("ddraw") as DDraw | undefined;
         if (ddraw && typeof ddraw.setBackend === "function") {
@@ -3408,20 +3611,40 @@ const initV86 = async (canvas: OffscreenCanvas) => {
       if (pendingPeData) {
         const buffered = pendingPeData;
         pendingPeData = null;
-        loadPeData(buffered);
+        loadPeData(buffered.bytes, false, buffered.launchId);
       }
       if (pendingBundle) {
         const buffered = pendingBundle;
         pendingBundle = null;
         loadBundle(buffered);
       }
+    };
+    v86.add_listener("emulator-ready", () => {
+      void onReady().catch(error => {
+        if (v86 instanceof WwtEmulator) v86.dispose();
+        reportEmulatorInitError(error);
+      });
     });
-
   } catch (err) {
-    Logger.error(LogCategory.SYSTEM, `Failed to init v86: ${err}`);
-    self.postMessage({ type: "error", message: "v86 init failed: " + (err as Error).message });
+    if (previousGate) {
+      pendingBundle = null;
+      pendingPeData = null;
+      preparedPendingBundle = null;
+      resolveHleReady();
+      hleReady = previousGate.ready;
+      resolveHleReady = previousGate.resolve;
+      hleReadyResolved = previousGate.resolved;
+      throw err;
+    }
+    reportEmulatorInitError(err);
   }
 };
+
+function reportEmulatorInitError(error: unknown): void {
+  const message = `${cpuBackend} init failed: ${error instanceof Error ? error.message : String(error)}`;
+  Logger.error(LogCategory.SYSTEM, message);
+  self.postMessage({ type: "error", message });
+}
 
 /**
  * Canonical pause/resume — the ONLY correct way to stop/start the guest loop.
@@ -3453,6 +3676,7 @@ function announceGuestPauseState(paused: boolean): void {
 function pauseEmulator(): void {
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = true;
   system.isPaused = true;
   announceGuestPauseState(true);
@@ -3471,6 +3695,7 @@ function resumeEmulator(): void {
   if (childStartupGate && !childStartupGate.canRun) return;
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = false;
   system.isPaused = false;
   announceGuestPauseState(false);
@@ -3525,6 +3750,10 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (childBoot || System.getInstance().process) return;
     childBoot = event.data as ChildBoot;
     const boot = childBoot;
+    for (const [key, value] of Object.entries(boot.debugFlags ?? {})) {
+      (globalThis as Record<string, unknown>)[key] = value;
+      noteAppliedWorkerFlag(key);
+    }
     childStartupGate = new ChildStartupGate<ChildProcessPreparation>(
       () => postToParent({ type: 'child_ready', bootId: boot.bootId, processId: boot.processIdentity?.pid ?? boot.processId }),
       error => postToParent({
@@ -3549,11 +3778,13 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     self.requestAnimationFrame = childFrameClock.request;
     self.cancelAnimationFrame = childFrameClock.cancel;
     if (isHostJitMode(childBoot.jitMode)) hostJitMode = childBoot.jitMode;
+    if (import.meta.env.VITE_WWT_EXPERIMENT === "1" && childBoot.cpuBackend === "wwt") cpuBackend = "wwt";
+    execHealth.setPolicy(hostJitMode, childBoot.jitReason ?? "default");
     if (childBoot.config) EmulatorConfig.getInstance().restoreForChild(childBoot.config);
     applySessionNetwork(EmulatorConfig.getInstance().network);
     const canvas = new OffscreenCanvas(640, 480);
     state.canvas = canvas;
-    void initV86(canvas).catch(error => self.postMessage({ type: 'error', message: String(error) }));
+    void initEmulator(canvas);
     return;
   }
   if (event.data?.type === 'child_resume') {
@@ -3594,7 +3825,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const system = System.getInstance();
       const canvas = message.canvas as OffscreenCanvas;
       const backend = system.services.render.getBackend();
-      if (backend?.kind !== 'webgpu') throw new Error('Child display attachment requires the WebGPU backend');
+      if (!(backend instanceof WebGPUBackend)) throw new Error('Child display attachment requires the WebGPU backend');
       (backend as WebGPUBackend).attachCanvas(canvas);
       state.canvas = canvas;
       state.width = canvas.width; state.height = canvas.height;
@@ -3617,9 +3848,21 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     return;
   }
 
+  if (message?.type === "set_cpu_backend") {
+    if (!cpuBackendLocked && (wwtOnly || import.meta.env.VITE_WWT_EXPERIMENT === "1") && message.backend === "wwt") {
+      cpuBackend = "wwt";
+      requestedWwtMode = parseWwtMode(message.mode);
+      requestedWwtMemory = message.memory ?? requestedWwtMemory;
+      requestedWwtLinkage = message.linkage;
+    }
+    return;
+  }
+
   if (message?.type === "set_jit_policy") {
     // Must arrive before load_bundle: the mode is applied when v86 initialises.
     if (isHostJitMode(message.mode)) hostJitMode = message.mode;
+    const reason = message.reason as JitReason | undefined;
+    execHealth.setPolicy(hostJitMode, reason === "query" || reason === "ios-webkit-27" || reason === "mobile" ? reason : "default");
     // JIT_DISABLED only stops compiling; a replayed AOT recording would still run modules.
     if (hostJitMode === "off") (globalThis as Record<string, unknown>).__aotNoAutoLoad = true;
     return;
@@ -3660,8 +3903,27 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     return;
   }
 
+  if (message?.type === "room_comms_send") {
+    if (!sendRoomComms(message.request)) self.postMessage({ type: "room_comms_update", update: { kind: "error", code: "busy" } });
+    return;
+  }
+
   if (message?.type === "set_network") {
     applySessionNetwork(message.network);
+    // Connecting is the user's decision; disconnecting withdraws it for this session. While
+    // a prompt is open the host answers it itself, once the relay is actually up.
+    if (message.network) { if (!networkConsent.state.waiting) networkConsent.decide("granted"); }
+    else if (networkConsent.state.decision === "granted") networkConsent.decide("denied");
+    return;
+  }
+
+  if (message?.type === "set_network_consent") {
+    networkConsent.configure(message.mode === "ask" ? "ask" : "off");
+    return;
+  }
+
+  if (message?.type === "network_consent_result") {
+    networkConsent.answer(Number(message.id) || 0, message.granted === true);
     return;
   }
 
@@ -3764,15 +4026,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (canvas) {
       canvas.width = state.width;
       canvas.height = state.height;
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (!canWebGpu) {
-        state.ctx = canvas.getContext("2d");
-        // Start drawing loop for placeholder/debug
-        requestAnimationFrame(drawPlaceholder);
-      }
-
       // Init emulator
-      initV86(canvas);
+      void initEmulator(canvas);
     }
   }
 
@@ -3788,7 +4043,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       state.canvas.width = state.width;
       state.canvas.height = state.height;
       const backend = system.services.render.getBackend();
-      if (backend?.kind === "webgpu") {
+      if (backend instanceof WebGPUBackend) {
         (backend as WebGPUBackend).reconfigure();
       }
     }
@@ -3807,7 +4062,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   if (message?.type === "load_pe") {
     if (Object.hasOwn(message, "network")) applySessionNetwork(message.network);
     const peData = message.data as Uint8Array;
-    loadPeData(peData).catch(err => Logger.error(LogCategory.SYSTEM, `load_pe failed: ${err}`));
+    loadPeData(peData, false, message.launchId ?? 0).catch(err => Logger.error(LogCategory.SYSTEM, `load_pe failed: ${err}`));
   }
 
   if (message?.type === "hle_enable") {
@@ -3827,6 +4082,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       report: libHleManager.getReport(),
       nativeLeaves: libHleManager.getNativeLeafSites(),
     });
+    return;
+  }
+
+  if (message?.type === "skip_pe_aot") {
+    if (peAotLaunch.id !== 0 && message.launchId === peAotLaunch.id) peAotLaunch.skip.abort();
     return;
   }
 
@@ -3856,7 +4116,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     // The launcher's own re-exec still outranks this (it is what the guest asked for);
     // this only replaces the manifest's boot args, and only for this load.
     bootArgsOverride = typeof message.args === "string" ? message.args : null;
-    loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs, preload: message.preload, io: message.io });
+    loadBundle({ data: message.data, url: message.url, blob: message.blob, blobs: message.blobs,
+      desktop: message.desktop, preload: message.preload, io: message.io, launchId: message.launchId });
   }
 
   // --- WGB wizard build service (Stage 1) — additive, separate from the boot path above. -----
@@ -3922,6 +4183,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       manifest: message.manifest,
       registry: message.registry,
       editedFiles: message.editedFiles,
+      bakeAot: message.bakeAot === true,
+      aotSidecar: message.aotSidecar instanceof Blob ? message.aotSidecar : undefined,
       destination,
       onProgress: (percent, label) => {
         self.postMessage({ type: "wgb_finalize_progress", percent, label });
@@ -3965,12 +4228,16 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   }
 
   if (message?.type === "toggle_stats_overlay") {
-    statsOverlay.setEnabled(!!message.enabled);
+    statsOverlay.setEnabled(!!message.enabled, cpuBackend === "wwt" && message.host === true);
   }
 
   // Dev-mode strict-FPU toggle: strict=true → relaxed-FPU OFF (full 80-bit x87), strict=false → relaxed ON.
   // Routes through the PreemptionManager (single source of truth; applies live + clears JIT cache).
   if (message?.type === "set_fpu_strict") {
+    if (cpuBackend === "wwt") {
+      self.postMessage({ type: "fpu_strict_state", strict: false });
+      return;
+    }
     const strict = !!message.strict;
     const pm = (globalThis as any).preemption;
     if (pm?.setRelaxedFpu) {

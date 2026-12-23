@@ -59,23 +59,24 @@ export function decodeD3DPresentInterval(raw: number): number {
 const IMMEDIATE_PRESENTS_PER_REFRESH = 8;
 
 /**
- * How long a frame-slot wait may hold when no rAF arrives. Far above any real refresh
- * interval (so a foreground tab never reaches it and pacing is unchanged), far below the
- * point where a stalled guest reads as a hang. See parkForPermit.
+ * How long a frame-slot wait may hold on a display that has stopped (hidden tab, occlusion)
+ * or was never seen to refresh. Far above any real refresh interval, far below the point
+ * where a stalled guest reads as a hang. See parkForPermit.
  */
 const STALL_RELEASE_MS = 250;
 
 /**
- * Short watchdog, used ONLY for the first stall after frames were flowing (a live display
- * whose rAF is merely late: main thread busy, compositor hiccup). Two measured refresh
- * periods, clamped. It is never used on consecutive stalls: once a release happens with no
- * rAF in between, the display has stopped (hidden tab, occlusion) and the full
- * STALL_RELEASE_MS applies again, so a dead display costs one short release, not a ~30 Hz
- * busy loop. Unknown period (no measured rAF interval yet) also uses STALL_RELEASE_MS.
+ * The same on a display whose rAF is merely late: two measured refresh periods, clamped. The
+ * GPU process delivers no rAF while it compiles shaders, a second or more for a new scene.
+ * A real display keeps its cadence through that, so the guest goes on at close to it: held
+ * for STALL_RELEASE_MS per present, it would starve the sound it mixes from its main loop.
  */
 const STALL_RELEASE_MIN_MS = 33;
 const STALL_RELEASE_MAX_MS = 100;
 const STALL_RELEASE_PERIODS = 2;
+
+/** Without a steady rAF for this long the display has stopped, not stalled. */
+const DISPLAY_LOST_MS = 3000;
 
 export type FramePacerStats = {
     enabled: boolean;
@@ -106,9 +107,8 @@ class FramePacerImpl {
     private waiterWatchdog: ReturnType<typeof setTimeout> | null = null;
     /** Permits released by the watchdog because no frame arrived (reported in stats). */
     private stalledReleases = 0;
-    /** True once a rAF interval was measured and no watchdog release has happened since the
-     *  last rAF: the display is demonstrably alive, so the short watchdog is safe. */
-    private rafAliveSinceStall = false;
+    /** When rAF last came at a refresh interval: the display was refreshing then. */
+    private steadyRafAt = -Infinity;
 
     // Per-frame callbacks: fired once per rAF, synchronized with display refresh.
     // Used by THRASH auto-presenter and other subsystems that need frame-boundary events.
@@ -126,10 +126,6 @@ class FramePacerImpl {
     // Handles 60Hz (16.6ms → 14.1ms cooldown), 144Hz (6.9ms → 5.9ms), etc.
     private rAfInterval = 16.67;  // default 60Hz
     private lastRafTime = 0;
-
-    // Sleep coordination: skip rAF wait if game already self-throttled via Sleep(N)
-    private recentSleepMs = 0;
-    private recentSleepTime = 0;
 
     // Stats
     private totalWaits = 0;
@@ -207,17 +203,6 @@ class FramePacerImpl {
      *   (cooldown). Used by Blt-to-primary games that issue many Blts
      *   per visual frame — prevents 16ms stall on each Blt.
      */
-    /**
-     * Notify the pacer that the game called Sleep(N).
-     * If N >= 5ms, the next Flip can skip the rAF wait — game is self-throttling.
-     */
-    notifySleep(ms: number): void {
-        if (ms >= 5) {
-            this.recentSleepMs = ms;
-            this.recentSleepTime = performance.now();
-        }
-    }
-
     async waitForFrameSlot(options?: { nonBlocking?: boolean }): Promise<void> {
         if (!this.enabled || !this.running) return;
 
@@ -226,30 +211,11 @@ class FramePacerImpl {
             return this.waitSmooth();
         }
 
-        // Vsync-lock (faithful) pacing: release every present on a FRESH vsync edge so the
-        // present phase is pinned to the grid (opt-in). Unlike 'off' this deliberately ignores
-        // both the self-throttle skip and the pre-queued stale permit, since either releases at
-        // an arbitrary sub-vsync phase — the exact jitter that turns a self-limited guest's clean
-        // 3:2 cadence into a 2↔3 flap. Native rate preserved (no hold count), one present per
-        // edge → honest pull-up. Costs up to one vsync of latency vs 'off'.
         if (this.pacingMode === 'vsync' && !options?.nonBlocking) {
             return this.waitVsync();
         }
 
-        // If the game recently slept >= 5ms, it's self-throttling — skip rAF wait.
-        // The 20ms staleness window covers one full frame at ~50+ FPS.
-        if (this.recentSleepMs >= 5 && (performance.now() - this.recentSleepTime) < 20) {
-            this.recentSleepMs = 0;
-            this.totalWaits++;
-            return;
-        }
-
-        // Fast path: rAF already fired while we were rendering → no wait needed.
-        if (this.permitAvailable) {
-            this.permitAvailable = false;
-            this.totalWaits++;
-            return;
-        }
+        if (this.takeFramePermitNow()) return;
 
         // Non-blocking mode: skip yield if we yielded recently.
         // Prevents Blt-to-primary games from stalling 16ms on every Blt call.
@@ -278,6 +244,36 @@ class FramePacerImpl {
         frameVarianceDiagnostics.recordIdleTime('raf_wait', wallElapsed);
     }
 
+    /** The frame-slot permits that need no wait; true = one was taken (and counted). */
+    private takeFramePermitNow(): boolean {
+        // Guest sleeps on any thread are independent of the display clock.
+        if (this.permitAvailable) {
+            this.permitAvailable = false;
+            this.totalWaits++;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Release a present without waiting when waitForPresentInterval would not hold it.
+     * True = released, with the same bookkeeping that call does; false = nothing was
+     * consumed and the caller awaits waitForPresentInterval. It lets a present thunk
+     * complete synchronously instead of parking the guest thread for a wait of zero.
+     */
+    tryReleasePresent(refreshes: number): boolean {
+        if (!this.enabled || !this.running) return true;
+        const n = this.presentRefreshes(refreshes);
+        if (n === PRESENT_INTERVAL_IMMEDIATE) return this.tryReleaseImmediate();
+        if (n > PRESENT_INTERVAL_ONE || this.pacingMode !== 'off') return false;
+        return this.takeFramePermitNow();
+    }
+
+    private presentRefreshes(refreshes: number): number {
+        const forced = (globalThis as Record<string, unknown>).__forcePresentInterval;
+        return Math.max(0, (typeof forced === 'number' ? forced : refreshes) | 0);
+    }
+
     /**
      * Present-side pacing: hold this present for `refreshes` display refreshes.
      *
@@ -288,8 +284,7 @@ class FramePacerImpl {
      */
     waitForPresentInterval(refreshes: number): Promise<void> {
         if (!this.enabled || !this.running) return Promise.resolve();
-        const forced = (globalThis as Record<string, unknown>).__forcePresentInterval;
-        const n = Math.max(0, (typeof forced === 'number' ? forced : refreshes) | 0);
+        const n = this.presentRefreshes(refreshes);
         if (n === PRESENT_INTERVAL_IMMEDIATE) return this.waitImmediate();
         // NOT `async`, and interval 1 RETURNS waitForFrameSlot rather than awaiting it.
         // An async wrapper costs a microtask turn before the wait even begins, and a
@@ -315,18 +310,33 @@ class FramePacerImpl {
      * explicitly selected pacing mode wins: 'vsync'/'smooth' exist to force a cadence.
      */
     private async waitImmediate(): Promise<void> {
+        if (this.tryReleaseImmediate()) return;
         this.immediatePresents++;
         if (this.pacingMode !== 'off') return this.waitForFrameSlot();
+        this.noteImmediateInTick();
+        await this.waitForFrameSlot();
+    }
 
+    /** An IMMEDIATE present inside the invisible-work bound, released with its bookkeeping;
+     *  false (nothing counted) when the bound or an explicit pacing mode makes it wait. */
+    private tryReleaseImmediate(): boolean {
+        if (this.pacingMode !== 'off') return false;
+        const inTick = this.immediateTick === this.rafTick ? this.immediateCount : 0;
+        if (inTick >= IMMEDIATE_PRESENTS_PER_REFRESH &&
+            !(globalThis as Record<string, unknown>).__noPresentBackstop) {
+            return false;
+        }
+        this.immediatePresents++;
+        this.noteImmediateInTick();
+        return true;
+    }
+
+    private noteImmediateInTick(): void {
         if (this.immediateTick !== this.rafTick) {
             this.immediateTick = this.rafTick;
             this.immediateCount = 0;
         }
-        if (++this.immediateCount <= IMMEDIATE_PRESENTS_PER_REFRESH ||
-            (globalThis as Record<string, unknown>).__noPresentBackstop) {
-            return;
-        }
-        await this.waitForFrameSlot();
+        this.immediateCount++;
     }
 
     setPacingMode(mode: 'off' | 'vsync' | 'smooth'): void {
@@ -370,7 +380,7 @@ class FramePacerImpl {
     }
 
     /**
-     * Park until the next frame — but never longer than STALL_RELEASE_MS.
+     * Park until the next frame — but never longer than the watchdog allows.
      *
      * The permit comes from requestAnimationFrame, and rAF is DELIVERY-CONDITIONAL: a hidden
      * tab, a window another window covers (Chrome's native occlusion), a compositor that
@@ -389,7 +399,7 @@ class FramePacerImpl {
         return new Promise<void>((resolve) => {
             this.waiters.push(resolve);
             if (this.waiterWatchdog === null) {
-                const timeoutMs = this.rafAliveSinceStall
+                const timeoutMs = performance.now() - this.steadyRafAt < DISPLAY_LOST_MS
                     ? Math.min(STALL_RELEASE_MAX_MS,
                         Math.max(STALL_RELEASE_MIN_MS, this.rAfInterval * STALL_RELEASE_PERIODS))
                     : STALL_RELEASE_MS;
@@ -397,7 +407,6 @@ class FramePacerImpl {
                     this.waiterWatchdog = null;
                     if (!this.waiters.length) return;
                     this.stalledReleases++;
-                    this.rafAliveSinceStall = false;
                     this.releaseWaiters();
                 }, timeoutMs);
             }
@@ -552,7 +561,7 @@ class FramePacerImpl {
             // Only incorporate reasonable intervals (3ms-50ms) to filter outliers
             if (measured > 3 && measured < 50) {
                 this.rAfInterval = this.rAfInterval * 0.9 + measured * 0.1;
-                this.rafAliveSinceStall = true;
+                this.steadyRafAt = now;
 
                 // Record rAF interval for diagnostics
                 if (frameVarianceDiagnostics.isEnabled()) {

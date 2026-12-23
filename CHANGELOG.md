@@ -1,13 +1,185 @@
 # Changelog
 
+## 0.9 — 2026-12-23
+
+**This is BottleShip’s biggest performance release yet.** Windows games
+now run with **WebWindows (WWT)** by default.
+The new engine translates x86 code to WebAssembly ahead of time and on demand.
+A launch screen shows compilation progress and lets you start playing early.
+On our test PC, the [UT2004 Demo benchmark](docs/releases/0.9.md)
+averaged 112–117 FPS with eight bots, up from 24–28 FPS in 0.8.0. Need for Speed
+Underground reaches its own 60 FPS limit, and the Half-Life 2 menu went from about
+10 to 70 FPS.
+
+Huge thanks to **Glavin001** and the [WebWindows contributors](https://github.com/Glavin001/WebWindows)
+for the compiler behind this release. After launch, we plan to submit all
+our WebWindows fixes and optimizations upstream.
+
+**Play LAN games online with friends.** The [official BottleShip site](https://bottleship.happydog.games)
+uses our multiplayer server by default. Share a room link and use text
+chat or optional voice calls for up to six people.
+
+- **WebGPU is no longer required.** If it cannot start, BottleShip switches to
+  WebGL2 by itself.
+- **Graphics.** Direct3D 9 games spend less time in state changes, and graphics
+  pipelines are kept between launches so scenes hitch less. Fixes cover black screens in Red
+  Alert 3, stale frames in The Longest Journey and frame pacing in the Need for
+  Speed Underground demo.
+- **Compatibility.** The [main list](docs/compatibility.md#working) grew
+  from 85 to 100 entries, including [Arcanum](docs/compatibility.md#arcanum).
+  The [demo table](docs/compatibility.md#demo-coverage) grew from 32 to 46.
+- **Self-hosting.** [Update the 0.8.0 relay](docs/security-advisory-2026-11.md)
+  for room authorization and resource limit fixes.
+- **Sound and controls.** Sound no longer repeats on loading screens. Fixes
+  cover music playback speed, MIDI, audio interruptions, mouse capture and
+  joystick input. Games can launch at a chosen desktop size or use physical
+  key positions.
+- **Bundles.** WGB files can carry [layers](docs/wgb-layers.md) next to the original game.
+  The first kind holds signed, translated code. Layers for patches, mods and
+  localizations are planned.
+  Games that need stricter memory handling can opt into Protected mode.
+
+Special thanks to **@desertking**, who led this release with **173 merged
+pull requests**, and to [everyone who contributed](docs/releases/0.9.md#thank-you-contributors).
+
+See the [release notes](docs/releases/0.9.md) for benchmarks, compatibility
+checks, [known limits](docs/releases/0.9.md#known-limits) and
+[upgrade instructions](docs/releases/0.9.md#upgrading). The dated entries below
+summarize the changes by theme.
+
+## 2026-12-19 – 2026-12-23
+
+- WebWindows: Fast mode keeps linked code when a game runs code from writable memory (Need
+  for Speed Underground, #596). It keeps read-only code compiled ahead of time when a
+  writable tail follows it (#576), and it no longer rescans busy stack pages (#577, #591).
+  Eligible DLLs compile as they load (#593), and boot translations survive the first code
+  write (#578). Shared code regions are lifted once (#568), and REP STOSW/STOSD fills use
+  SIMD (#480). Profile-guided inlining is optional (#573). The first launch translates a
+  game two to four times faster, with about half the memory (#620). Up to eight processors
+  share that work, which makes it almost four times faster again (#621). The compiler
+  finishes one function before it starts the next, which takes less than half the memory
+  (#624). A DLL that a game loads again keeps its address and its translated code, and
+  narrow string calls run in Wasm, so Empires: Dawn of the Modern World reaches its menu in
+  17 seconds instead of 26 (#622). Loops that rewrite their own instructions while they
+  unpack data no longer stall Fast mode (Sonic 666, #623).
+- Direct3D 9: guest code answers redundant setters across state blocks (#600), NOOVERWRITE
+  buffer locks (#607), per-pass calls (#609) and surface references (#611). A pipeline
+  library builds a title's pipelines before it asks for them (#602), and pipelines of one
+  pass build side by side (#606). The batch variant of a pipeline is built when it is first
+  needed (#603), and shaders that differ only in LOD bias share one pipeline (#619). A game
+  that polls an occlusion query in a loop lets the render worker answer (#598). Fixed
+  post-processing in place (Far Cry Demo, #594), D3DX9 constant uploads (Red Alert 3, #586),
+  integer and boolean constants in state blocks (#588), synchronized presentation across
+  Sleep (#592) and fullscreen resizing (Morrowind, #584). Direct3D 8 caches declaration
+  mappings (#571).
+- WebGL2: a fallback when WebGPU fails to start (#565), with vertex bindings reused within a
+  pass (#597). It reads fixed-function vertices directly (#615), skips repeated draw state
+  (#616), renders Direct3D 8 and 9 in the render worker (#617) and copies complete pixel
+  reads once (#618). DirectDraw combines adjacent triangle lists (#599) and keeps lock
+  damage for overlapping scenes (The Longest Journey, #590). OpenGL gains glCopyTexImage2D
+  and glCopyTexSubImage2D (#518).
+- Audio: a looping sound stops when the game cannot refill it (#604), and settings made
+  before a sound starts are kept (#605). Fixed half-speed Miles streams (Blade of Darkness,
+  #575). Miles reads MP3 bodies at playback (#581). DirectMusic loads styles and ADPCM
+  instruments (Gothic, #585).
+- Windows: repeated Winsock polls stay on the emulator thread (#601). Guest threads are
+  charged only while the engine runs (#612). Guest code reads thread and process ids itself
+  (#610), and allocations cost less once the low heap is full (#608). Short child processes
+  start sooner (#579). Fixed mouse hit testing (Necromania, #567), modeless and nested
+  dialogs (#580, #583), owned popups (#589) and the MCI break key (#582). Installed fonts
+  use their own advance widths (#544).
+- Savestates: whole MP3 streams resume at the saved position (#560).
+- Tools: `analyze-trace` reads WWT traces and ranks threads by CPU time (#595). WWT profiles
+  gain x86 event counters and indirect call samples (#569, #570).
+
+## 2026-12-12 – 2026-12-18
+
+- Launch and interface: a launch screen with per-module progress and **Start now** (#554),
+  a refreshed toolbar and performance overlay (#555), an optional desktop size at launch
+  (#530) and a full gamepad layout for touch screens (#529).
+- WebWindows: Fast mode skips code-write checks while all code is read-only (#507) and
+  relinks known variants of self-modifying code (Unreal Gold, #564). Fixed a stack overflow
+  in Blackwell Legacy (#562), functions resumed in the middle (#563), x87 slot markers
+  (#557) and EAGL shader bindings in Protected mode (#531). The compiler reserves memory in
+  larger steps, up to 3.75 GiB (#485).
+- Graphics: the gamma ramp survives split rendering and device recreation (#510). DirectDraw
+  surfaces can use the process heap when their pool is full (#525). OpenGL honors the swap
+  interval (#537), S3TC formats for ordinary uploads (#522), scissored stencil clears (#516)
+  and mip levels (#538). `d3dxof` reads text `.X` files (#519).
+- Audio: waveOut notifies windows, threads and events (#425). Miles streams from archives
+  (#523), timers (#551) and sample buffers (#550) are fixed. DirectShow plays MIDI files
+  (#521). Sound resumes after an interruption or a blocked start (#528, #559).
+- Input: DirectInput custom data formats (#515), requested axis ranges (#527) and devices
+  that are not acquired (#526). WM_NCHITTEST is sent for hardware mouse messages (#512).
+- Windows: Arcanum rendering and startup (#553), boot exception handlers (#546), wide
+  directory functions (#536), `file:` URLs in ShellExecute (#539), VerInstallFile (#524),
+  GetGlyphIndicesW (#543) and font smoothing (#517).
+- Savestates: OpenAL and ALUT (#540), BASS and three network and telephony modules (#541),
+  CRT files (#548) and open Direct3D 9 texture locks (#547).
+- Storage: archives, WGB indexes and restored saves are read within limits (#511). Queued
+  file creation shares directory lookups (#558).
+
+## 2026-11-26 – 2026-12-07
+
+- WebWindows ABI 11 becomes the default CPU engine, ahead of time and on demand (#438).
+  Protected mode and the v86 comparison build remain. x87 integers stay exact (#488, #489),
+  live x87 values cross block edges (#479) and SETcc computes only the flags it needs
+  (#481). The compiler runs faster with the same output (#484). Fixed guest code writes in
+  Unreal, UT99 and Harry Potter (#494) and startup in Burnout Paradise (#506).
+- Bundles: signed, precompiled WWT layers (#487). Indexed Vorbis entries can be read (#449).
+- Graphics: windowed Direct3D 8/9 frames follow their window (#329), and one rule picks the
+  part of the screen shown (#379). Fixed Direct3D 7 lighting defaults (#476), Direct3D 8 fog
+  modes (#428), DirectDraw scanout (#459, #478) and offscreen device contexts (#503).
+  OpenGL gains selection hits (#433) and single-channel readback (#473).
+- Windows: string menus in windowed programs (#500), message forms over a game's screen
+  (#434), activation manifests (#497), Automation errors (#501), Visual Basic startup
+  (#491, #502) and an optional physical keyboard map (#448). Imports with an unknown stack
+  cleanup get a trap stub (#432).
+- Audio: Windows ACM decodes MP3 (#505) and GSM 6.10 (#431). The hosted site ships shared
+  General MIDI banks (#498).
+- Savestates: Direct3D 9 (#443), Direct3D Immediate Mode (#463), DirectSound locks (#450),
+  input and file mappings (#454), and timers bound to the current launch (#467, #471).
+- v86 chains blocks directly by default on desktop (#426).
+
+## 2026-11-12 – 2026-11-22
+
+- Multiplayer: the relay makes rooms private by default with signed invitations, scopes
+  gateway access and bounds its state (#308). Games ask before going online, and the network
+  panel shares friend links (#319). Docker Compose files run the relay (#320), and
+  authenticated counters report its load (#314).
+- Savestates: one pack file per save (#281) and hashing after the game resumes (#286, #297)
+  shorten the pause. OpenGL (#294), edit controls (#293), MIDI output (#268), queued
+  multimedia timers (#277) and the cursor position (#296) are saved.
+- Windows and input: pointer and window coordinates follow the host view (#300, #301, #312).
+  Ctrl types control characters (#304, #316). Pointer Lock no longer moves the cursor at
+  text fields (#419), and WM_QUIT comes before generated paint and timer messages.
+- Graphics: DirectDraw batches color-key and shader-copy blits (#321, #356) and reuses
+  MegaBatch bindings (#374, #392). Intro movies and races work in Need for Speed: Porsche
+  Unleashed (#360). Direct3D 8 honors rectangles in Clear and Present (#279, #291) and
+  frees buffers on release (#290). Direct3D 9 accepts TEXLDD in branches (#415).
+- Audio: midiStream playback (#335), DirectMusic audio paths and WAVE segments (#349, #350,
+  #371, #373) and Miles MS ADPCM (#275).
+- Fonts: installed and scalable font resources (#343, #367), glyph metrics and outlines
+  (#344), wide character widths (#405), and cached text extents (#401).
+- kernel32 and CRT: DLL thread notifications (#381), TLS slots where NT keeps them (#375),
+  recycled handle values (#395), secure wide-string functions (#397, #398, #412) and
+  Unity's DNS and proxy imports (#363). COM honors TreatAs (#292), and a stand-in answers
+  the WebBrowser control (#391).
+- Import: Neverwinter Nights Diamond (#383) and Arcanum (#413) from GOG, Inno registry types
+  (#403) and save files installed only when absent (#342). Save exports include copy-on-write
+  metadata (#274).
+- The performance overlay shows guest MIPS and the JIT mode (#313). The Quake II demo uses
+  WASD and mouse look (#323).
+
 ## 0.8 — 2026-11-12
 
 This release covers changes merged since 0.7 on October 8, 2026. The compatibility list
 grows from 53 to 85 entries, including Half-Life 2, Red Alert 3, Deus Ex, Unreal Tournament
 GOTY, Empire Earth and GTA 1/2. LAN multiplayer arrives for Winsock and DirectPlay 1–4/8
 games through a self-hosted relay. The savestate foundation covers every major module,
-behind a developer flag. Other additions are a General MIDI synthesizer and performance
-work on Direct3D 9 and GDI. The public demo catalog now contains 48 entries.
+behind a developer flag. Games start on iPhone and iPad again: iOS 27 no longer crashes
+the tab, and larger games fit within Safari's memory limit. Other additions are a General
+MIDI synthesizer and performance work on Direct3D 9 and GDI. The public demo catalog now contains 48 entries.
 
 Read the [0.8 release notes](docs/releases/0.8.md) for the newly compatible games,
 multiplayer coverage and limitations, contributors and what comes next. The dated entries

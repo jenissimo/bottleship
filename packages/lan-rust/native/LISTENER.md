@@ -1,6 +1,6 @@
 # Native UDP Host listener
 
-This is the low-level IPv4 socket capability from plan/udp-host-listener-v1.md.
+This is the low-level IPv4 socket capability behind the native UDP Host.
 It does not itself authorize a room, create a Socket.IO lease, select a DirectPlay
 provider, or enable the default guest TCP/IP Host.
 

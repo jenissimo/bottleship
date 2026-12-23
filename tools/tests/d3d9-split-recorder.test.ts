@@ -52,8 +52,8 @@ describe('split recorder: the recorded surface', () => {
 
     it('the scan finds the call that blackened the screen', () => {
         const withSubmit = new Set(recordedNames());
-        withSubmit.add('submitFrame');
-        expect(postAwaitRecordedCalls(withSubmit).some((h) => h.startsWith('present '))).toBe(true);
+        withSubmit.add('presentReleased');
+        expect(postAwaitRecordedCalls(withSubmit).some((h) => h.startsWith('parkPresent '))).toBe(true);
     });
 
     it('every recorded and delegated name is a D3D9Device method', () => {

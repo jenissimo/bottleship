@@ -19,12 +19,16 @@
  */
 
 export interface HostPoint { x: number; y: number }
+/** The part of the guest screen the host surface shows, in guest screen coordinates. */
+export interface PointerSpace { x: number; y: number; width: number; height: number }
 /** right/bottom EXCLUSIVE, as in Win32 RECT. */
 export interface ConfineRect { left: number; top: number; right: number; bottom: number }
 
 export class HostPointerTrack {
     private last: HostPoint | null = null;
     private confine: ConfineRect | null = null;
+    private resumeFromCursor = false;
+    private lockBelongsToSession = false;
 
     /**
      * ClipCursor confinement, or null when nothing confines the pointer.
@@ -51,23 +55,57 @@ export class HostPointerTrack {
         this.last = null;
     }
 
+    /** Drop the previous game's position, confinement and pending lock transition. */
+    reset(): void {
+        this.lose();
+        this.confine = null;
+        this.resumeFromCursor = false;
+        this.lockBelongsToSession = false;
+    }
+
+    markLockForSession(): void {
+        this.lockBelongsToSession = true;
+    }
+
+    /**
+     * Pointer Lock just released (guest Unacquire, ClipCursor release, ESC — any reason).
+     * While locked, motion came from movementX/Y and the host's absolute position was
+     * never tracked, so the physical pointer may now be anywhere on the page — a plain
+     * `lose()` would make the next sample re-seat at that raw point, teleporting the
+     * guest's cursor away from wherever it was actually drawn (it never moved on real
+     * Windows: DirectInput Unacquire does not move the cursor). The next sample instead
+     * holds the guest's current position and only resets the MOTION baseline, so tracking
+     * resumes invisibly from here.
+     */
+    resumeFromLock(): void {
+        // The browser can finish releasing a previous game's lock after input_reset.
+        if (!this.lockBelongsToSession) return;
+        this.lockBelongsToSession = false;
+        this.lose();
+        this.resumeFromCursor = true;
+    }
+
     /**
      * Where the guest's pointer belongs after this host sample.
      *
-     * @param host    host pointer in guest space
+     * @param host    host pointer in guest screen coordinates
      * @param cursor  where the guest's pointer is NOW — the guest's own SetCursorPos
      *                moves this, and the host pointer does not follow
-     * @param bounds  the guest space; a sample outside it is a lost track, because the
-     *                published position is clamped there and a delta taken against a
-     *                clamped value would drift by exactly what the clamp removed
+     * @param bounds  the shown part of the guest screen; a sample outside it is a lost
+     *                track, because the published position is clamped there and a delta
+     *                taken against a clamped value would drift by exactly what the clamp
+     *                removed
      */
-    next(host: HostPoint, cursor: HostPoint, bounds: HostPoint): HostPoint {
-        const outside = host.x < 0 || host.y < 0 || host.x > bounds.x || host.y > bounds.y;
+    next(host: HostPoint, cursor: HostPoint, bounds: PointerSpace): HostPoint {
+        const outside = host.x < bounds.x || host.y < bounds.y
+            || host.x > bounds.x + bounds.width || host.y > bounds.y + bounds.height;
         const prev = outside ? null : this.last;
         this.last = outside ? null : host;
+        const resuming = this.resumeFromCursor;
+        this.resumeFromCursor = false;
         const target = prev
             ? { x: cursor.x + (host.x - prev.x), y: cursor.y + (host.y - prev.y) }
-            : { x: host.x, y: host.y };
+            : resuming ? { x: cursor.x, y: cursor.y } : { x: host.x, y: host.y };
         return this.clamp(target);
     }
 
@@ -80,4 +118,20 @@ export class HostPointerTrack {
             y: Math.max(Math.min(p.y, c.bottom - 1), c.top),
         };
     }
+}
+
+/**
+ * Where a wheel notch leaves the guest's pointer, or null when it must not move it.
+ *
+ * A WheelEvent carries clientX/clientY like any mouse event, but under Pointer Lock they
+ * are frozen at the point where the lock was taken while the guest's pointer has since been
+ * moved by relative motion. Publishing that point as an absolute position threw the pointer
+ * back to where the lock engaged on every notch. Locked, the notch is a wheel delta only;
+ * unlocked, it is one more sample of the same host pointer the move handler tracks.
+ */
+export function wheelPointerTarget(
+    locked: boolean, track: HostPointerTrack, host: HostPoint, cursor: HostPoint, bounds: PointerSpace,
+): HostPoint | null {
+    if (locked) return null;
+    return track.next(host, cursor, bounds);
 }

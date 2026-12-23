@@ -30,6 +30,11 @@ export interface GammaRampData {
 
 class GammaService {
     private last: GammaRampData | null = null;
+    private generation = 0;
+
+    getGeneration(): number {
+        return this.generation;
+    }
 
     /**
      * Read a Windows GAMMARAMP from guest memory at `rampPtr`, normalize to
@@ -57,6 +62,7 @@ class GammaService {
         }
 
         this.last = { red, green, blue, isIdentity };
+        this.generation++;
         this.push();
         return true;
     }
@@ -86,9 +92,27 @@ class GammaService {
         this.push();
     }
 
+    captureRamp(): GammaRampData | null {
+        const last = this.last;
+        return last
+            ? { red: last.red.slice(), green: last.green.slice(), blue: last.blue.slice(), isIdentity: last.isIdentity }
+            : null;
+    }
+
+    restoreRamp(ramp: GammaRampData | null): void {
+        this.last = ramp
+            ? { red: ramp.red.slice(), green: ramp.green.slice(), blue: ramp.blue.slice(), isIdentity: ramp.isIdentity }
+            : null;
+        this.generation++;
+        this.push();
+    }
+
     private push(): void {
-        if (!this.last) return;
         const backend = System.getInstance().services.render.getBackend() as RenderBackend | null;
+        if (!this.last) {
+            backend?.clearGammaLUT?.();
+            return;
+        }
         // Non-WebGPU backend (or none created yet): nothing to apply to.
         backend?.updateGammaLUT?.(this.last.red, this.last.green, this.last.blue, this.last.isIdentity);
     }

@@ -765,5 +765,5 @@ process.on("unhandledRejection", (reason) => {
   console.error("[sidecar] unhandled rejection (staying up):", reason);
 });
 
-console.log(`Server started on ${server.hostname}:${CONFIG.PORT}`);
+console.log(`Server started on ${server.hostname}:${server.port}`);
 console.log(`  /wgb roots: ${WGB_ROOTS.join(" | ")}`);

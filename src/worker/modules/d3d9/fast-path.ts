@@ -28,13 +28,23 @@
  */
 
 import { Logger, LogCategory } from '../../core/logger';
-import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
+import type { HleDispatcher, ThunkImplementation, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
-import { devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay } from './shared-state';
+import { System } from '../../core/system';
+import { apiCensus } from '../../core/diagnostics/api-census';
+import {
+    devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay,
+    D3D9_PS_SHADOW_REGISTERS, D3D9_TSS_SHADOW_SLOTS, D3D9_TSS_SHADOW_STAGES, D3D9_TSS_SHADOW_TYPES,
+    D3D9_VS_SHADOW_REGISTERS,
+} from './shared-state';
+import { attachStateBlockShadowList, captureStateBlock, D3D9_STATE_BLOCK_SHADOW_LIST_OFFSET } from './state-block-shadow-list';
+import { reopenSetterShadowGate } from './state-block-shadow-window';
 import { d3d9StreamRingEnabled } from './stream-ring';
 import { streamSourceFreqArgsValid } from '../../backends/webgpu/shared/vertex-streams';
+import { SHADER_BOOLEAN_REGISTER_COUNT, SHADER_INTEGER_REGISTER_COUNT } from '../../backends/webgpu/d3d9/shader/link/uniforms';
 import { addD3D9ComRef, releaseD3D9ComRef } from './state';
+import { GUEST_BUFFER_LOCK } from '../d3d-common/guest-buffer-lock';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
 import {
@@ -57,6 +67,7 @@ import {
 } from '../../backends/webgpu/d3d9/d3d9-com-objects';
 import { registerGuestAddRefStub, guestAddRefOracleActive, noteGuestAddRefOracle } from './guest-addref-stub';
 import { registerGuestReleaseStub, guestReleaseOracleActive, noteGuestReleaseOracle } from './guest-release-stub';
+import { registerGuestSurfaceRefStubs } from './guest-surface-ref-stubs';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -87,6 +98,37 @@ const setStreamSourceFreqEntry = (_mem8: Uint8Array, mem32: Uint32Array, ptr: nu
 };
 const D3D9_MAX_STREAMS = 16;
 
+const NO_CONTEXT = {} as X86Context;
+
+/**
+ * Answer a call on the fast tier with its ordinary handler, `IDirect3DDevice9_X` or the name
+ * given. Only for a handler that is synchronous, does not re-enter the guest, and neither reads
+ * `ctx` nor keeps `args`: all that goes away is the slow path's dispatch, which costs more than
+ * these setters do.
+ */
+function registerOrdinaryFastPath(
+    dispatcher: HleDispatcher | null, name: string, handlerName: string, argCount: number, trivial = true,
+): void {
+    const args = new Array<number>(argCount).fill(0);
+    dispatcher?.registerFastPath('d3d9', name, (esp: number, view: DataView, mem: Uint8Array): number | null => {
+        const module = System.getInstance().process?.getModule('d3d9') as {
+            exports?: Record<string, ThunkImplementation>;
+        } | undefined;
+        const handler = module?.exports?.[handlerName];
+        if (!handler) return null;
+        for (let i = 0; i < argCount; i++) args[i] = view.getUint32(esp + 4 + i * 4, true);
+        const hr = handler(NO_CONTEXT, mem, args) as number;
+        // The slow path names a failed COM call and its caller; so does this one.
+        if ((hr & 0x80000000) !== 0) apiCensus.recordFailure(`d3d9:${name}`, hr, view.getUint32(esp, true));
+        return hr;
+    }, { trivial });
+}
+
+/** The payload of a counted capture: its byte count at ptr+16, the words from ptr+20. */
+function countedCaptureInts(mem32: Uint32Array, ptr: number): Int32Array {
+    return new Int32Array(mem32.buffer, mem32.byteOffset + ptr + 20, mem32[(ptr + 16) >> 2]! >>> 2);
+}
+
 /**
  * The interface prefixes one registration pass spells its device/factory method names with.
  *
@@ -112,7 +154,7 @@ const exInheritedBound = new WeakSet<object>();
 export function registerFastPathD3D9Functions(dispatcher: HleDispatcher): void {
     registerD3D9Paths(dispatcher, D3D9_BASE_NAMES, false);
     // The split render twin rebuilds its ring-handler table BY NAME from this very function
-    // (d3d9-render-worker captureRingHandlers) once, at init, and the front names an Ex stub's
+    // (render/split/render-worker.ts captureRingHandlers) once, at load, and the front names an Ex stub's
     // entries `d3d9:IDirect3DDevice9Ex_*`. It has no stubs to patch, so it learns the Ex
     // spellings up front; the front binds them only when an Ex device exists (ex.ts).
     if (isD3D9SplitReplay()) registerD3D9Paths(dispatcher, D3D9_EX_NAMES, true);
@@ -129,6 +171,8 @@ export function registerD3D9ExInheritedFastPaths(dispatcher: HleDispatcher | nul
     if (!dispatcher || exInheritedBound.has(dispatcher)) return false;
     exInheritedBound.add(dispatcher);
     registerD3D9Paths(dispatcher, D3D9_EX_NAMES, true);
+    // An Ex device has no lost state to report, so this answer never changes (ex.ts).
+    dispatcher.registerConstantReturnStub?.('d3d9', 'IDirect3DDevice9Ex_TestCooperativeLevel', D3D_OK, 4);
     return true;
 }
 
@@ -479,6 +523,22 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         return D3D_OK;
     }, { trivial: true });
 
+    // ── Per-pass and per-material calls whose own handler is the whole answer ──────
+    // Half-Life 2 makes several hundred of these a frame. They stay traps: a render target or
+    // depth surface can be refused, and the caller is owed that HRESULT.
+    const ordinary = (method: string, argCount: number, trivial = true): void =>
+        registerOrdinaryFastPath(dispatcher, dev(method), `IDirect3DDevice9_${method}`, argCount, trivial);
+    ordinary('SetRenderTarget', 3);
+    ordinary('SetDepthStencilSurface', 2);
+    ordinary('Clear', 7, false);
+    // The fallback of the counted captures below.
+    for (const method of ['SetVertexShaderConstantI', 'SetVertexShaderConstantB', 'SetPixelShaderConstantI', 'SetPixelShaderConstantB']) {
+        ordinary(method, 4);
+    }
+    // Ex answers TestCooperativeLevel itself, so this one is the base interface's alone.
+    registerOrdinaryFastPath(baseOnly, 'IDirect3DDevice9_TestCooperativeLevel', 'IDirect3DDevice9_TestCooperativeLevel', 1);
+    registerOrdinaryFastPath(baseOnly, 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_Issue', 2);
+
     // ── Draw calls — FastPath OUT-trap handlers. For the scalar draws
     // (DrawPrimitive/DrawIndexedPrimitive) this is now the RING-OVERFLOW FALLBACK:
     // the primary path is the WBUF ring registration below (no trap per draw; the
@@ -527,10 +587,11 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
 
     // IDirect3DStateBlock9_Capture(thisPtr)
     baseOnly?.registerFastPath('d3d9', 'IDirect3DStateBlock9_Capture', (esp: number, view: DataView): number => {
-        const block = stateBlocks.get(view.getUint32(esp + 4, true));
+        const pBlock = view.getUint32(esp + 4, true);
+        const block = stateBlocks.get(pBlock);
         const device = block ? devices.get(block.devicePtr) : null;
         if (!block || !device) return D3DERR_INVALIDCALL;
-        return device.captureStateBlockData(block);
+        return captureStateBlock(pBlock, block, device);
     }, { trivial: true });
 
     // ── VB/IB Lock/Unlock — the per-draw RenderWare pattern (Lock(NOOVERWRITE) →
@@ -547,10 +608,8 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // lease — the buffer stores own their memory and track the lock in lockedPtrs/
     // lockedSizes themselves, which unlock() checks).
     //
-    // FastPath (OUT trap), NOT write-buffer: Lock returns a pointer the guest
-    // dereferences on the very next instruction, so it cannot be deferred to a drain;
-    // and a deferred Unlock would read the guest bytes at drain time, after a later
-    // Lock(DISCARD) may have refilled the same range. The trap-time drain of the ring
+    // These answer every Lock the guest-side trampoline below does not (DISCARD, plain,
+    // READONLY, errors) and a full ring. The trap-time drain of the ring
     // (handlePortWrite → drainWriteBuffer) keeps both correctly ordered against the
     // buffered setters and draws.
     //
@@ -636,6 +695,8 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // transition keeps trapping, because that is where the finalizer and disposer run.
     if (baseOnly) registerGuestReleaseStub(baseOnly);
 
+    if (baseOnly) registerGuestSurfaceRefStubs(baseOnly);
+
     // ========================================================================
     // Tier-0 Write-Buffer registrations (the no-trap hot path).
     // Only setters with scalar / stable-pointer args — the shader-constant
@@ -718,13 +779,13 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         else device.resyncPixelShaderShadow();
     };
     const singleSlotShadow = { argCount: 2, valueArgIndex: 1, slotCount: 1, keyParts: [] };
-    // The three COM-pointer setters shadow only under an explicit opt-in. They are inert on
-    // the EAGL path (that HLE writes the ring itself and carries shadow tables for the scalar
-    // setters only), and registering them changes when d3d9 stubs are (re)patched relative to
-    // the EAGL token-dispatch config that caches funcIds — which is where NFSU now takes a
-    // guest OOB inside apply_reg_int. Off by default until that interaction is understood.
-    const ptrShadow = regShadowed && !!(globalThis as { __d3d9PtrShadow?: boolean }).__d3d9PtrShadow;
-    if (ptrShadow) {
+    // Setters beyond render/sampler states shadow only while guest code is the sole writer of
+    // their ring entries. EAGL's token hook (legacy core) writes entries itself, knows the
+    // render/sampler tables only, and caches function ids from before a later stub patch.
+    // A/B override: globalThis.__d3d9PtrShadow.
+    const guestSetters = regShadowed
+        && ((globalThis as { __d3d9PtrShadow?: boolean }).__d3d9PtrShadow ?? dispatcher.guestOwnsSetterRing === true);
+    if (guestSetters) {
         dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetVertexShader'), 2,
             vsHandler, 0x1, singleSlotShadow);
         dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetPixelShader'), 2,
@@ -741,7 +802,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         const device = devices.lookup(mem32[ptr >> 2]);
         if (device) device.setTexture(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2]);
     };
-    if (ptrShadow) {
+    if (guestSetters) {
         dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetTexture'), 3,
             setTextureHandler, 0x3,
             { argCount: 3, valueArgIndex: 2, slotCount: 16, keyParts: [{ argIndex: 1, shift: 0, max: 16 }] });
@@ -751,11 +812,24 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }
 
     // SetTextureStageState (4 args) — scalar FFP setter, same shape as SetSamplerState.
-    dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
-        (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
-            const device = devices.lookup(mem32[ptr >> 2]);
-            if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
-        }, true, 0x7);
+    const setTextureStageStateHandler = (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+        const device = devices.lookup(mem32[ptr >> 2]);
+        if (device) device.setTextureStageState(mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], mem32[(ptr + 12) >> 2]);
+    };
+    if (guestSetters) {
+        dispatcher.registerShadowedWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
+            setTextureStageStateHandler, 0x7,
+            {
+                argCount: 4, valueArgIndex: 3, slotCount: D3D9_TSS_SHADOW_SLOTS,
+                keyParts: [
+                    { argIndex: 1, shift: 6, max: D3D9_TSS_SHADOW_STAGES },
+                    { argIndex: 2, shift: 0, max: D3D9_TSS_SHADOW_TYPES },
+                ],
+            });
+    } else {
+        dispatcher.registerWriteBufferFunction('d3d9', dev('SetTextureStageState'), 4,
+            setTextureStageStateHandler, true, 0x7);
+    }
 
     // LightEnable (3 args)
     dispatcher.registerWriteBufferFunction('d3d9', dev('LightEnable'), 3,
@@ -845,48 +919,66 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
             }, true, 0, { barrier: true });
     }
 
-    // ── State-block Capture/Apply on the ring (kill the 192 OUT hops/frame).
-    // Capture only READS
-    // device state; barrier:true gives it program order vs ring setters at drain
-    // (earlier setters applied first, later ones can't coalesce across it), and a
-    // setter short-circuited by the guest-side value shadow was value-identical, so a
-    // deferred Capture still snapshots the right state.
-    //
-    // Apply WRITES device state, and the setter-shadow trampolines compare against
-    // their guest-memory shadow AT CALL TIME — a guest setter issued after a plain
-    // ring-deferred Apply would compare against the pre-Apply shadow value and wrongly
-    // skip; the drain-time Apply then clobbers the state the skipped setter should have
-    // re-established (which flickers/blacks out surfaces). So Apply rides an
-    // OWNER-DISARM trampoline: it zeroes the shadow
-    // owner gate before writing its ring entry, routing every subsequent shadowed
-    // setter to the ring (correct order, no stale skip) until the drain handler below
-    // re-arms the owner AFTER applyStateBlockData synced the shadows
-    // (device.syncSetterShadow covers state-block Apply by design).
-    // Kill-switch (A/B, boot-time): globalThis.__noStateBlockWbuf.
-    if (baseOnly && !(globalThis as any).__noStateBlockWbuf) {
-        // IDirect3DStateBlock9_Capture(thisPtr)
-        baseOnly.registerWriteBufferFunction('d3d9', 'IDirect3DStateBlock9_Capture', 1,
-            (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
-                const block = stateBlocks.get(mem32[ptr >> 2]);
-                const device = block ? devices.get(block.devicePtr) : null;
-                if (block && device) device.captureStateBlockData(block);
-            }, true, 0, { barrier: true });
-
-        // IDirect3DStateBlock9_Apply(thisPtr) — owner-disarm ring entry (see above).
-        if (typeof baseOnly.registerOwnerDisarmWriteBufferFunction === 'function') {
-            baseOnly.registerOwnerDisarmWriteBufferFunction('d3d9', 'IDirect3DStateBlock9_Apply', 1,
+    // Buffer Lock/Unlock on the ring. The guest answers a NOOVERWRITE lock itself
+    // (d3d-common/guest-buffer-lock.ts) and every other lock traps, which drains the ring
+    // first. That is what lets an Unlock wait for the drain after ANY lock: nothing may
+    // overwrite the bytes it copies before a trap has run it.
+    // Kill-switch (A/B): globalThis.__noLockWbuf.
+    if (typeof baseOnly?.registerMappedLockWriteBufferFunction === 'function') {
+        for (const [iface, lockFn, unlockFn] of [
+            ['IDirect3DVertexBuffer9', 'lockVertexBuffer', 'unlockVertexBuffer'],
+            ['IDirect3DIndexBuffer9', 'lockIndexBuffer', 'unlockIndexBuffer'],
+        ] as const) {
+            // Lock(thisPtr, OffsetToLock, SizeToLock, ppbData, Flags)
+            baseOnly.registerMappedLockWriteBufferFunction('d3d9', `${iface}_Lock`,
                 (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
-                    const block = stateBlocks.get(mem32[ptr >> 2]);
-                    const device = block ? devices.get(block.devicePtr) : null;
-                    if (block && device) {
-                        device.applyStateBlockData(block);
-                        // Shadows are now coherent (Apply synced every real change) —
-                        // re-arm the owner gate so setter skipping resumes. The gate is
-                        // guest memory: the front's, never the split render twin's.
-                        if (!isD3D9SplitReplay()) dispatcher.setShadowOwner(block.devicePtr);
-                    }
-                }, 0, { barrier: true });
+                    const pBuf = mem32[ptr >> 2]!;
+                    resourceToDevice.get(pBuf)?.[lockFn](
+                        pBuf, mem32[(ptr + 4) >> 2]!, mem32[(ptr + 8) >> 2]!, mem32[(ptr + 16) >> 2]!);
+                }, GUEST_BUFFER_LOCK);
+
+            // Unlock(thisPtr)
+            baseOnly.registerWriteBufferFunction('d3d9', `${iface}_Unlock`, 1,
+                (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                    const pBuf = mem32[ptr >> 2]!;
+                    resourceToDevice.get(pBuf)?.[unlockFn](pBuf, mem8);
+                }, true, 0, { barrier: true, readsGuest: true });
         }
+    }
+    // ── State-block Capture/Apply on the ring ────────────────────────────────
+    // Both are barriers: Capture READS device state and Apply WRITES it, so the coalescer may
+    // not move a setter across either.
+    //
+    // Program order alone is not enough for the setter shadows, which the guest compares at
+    // CALL time: after a deferred Apply a setter would compare against the pre-Apply value,
+    // skip, and leave the device with the block's value. So the trampolines move the block's
+    // shadowed values themselves (state-block-shadow-list.ts), and only an Apply that cannot,
+    // because its list is missing or stale, closes the owner gate until the drain below.
+    // Kill-switch (A/B, boot-time): globalThis.__noStateBlockWbuf.
+    if (baseOnly && !(globalThis as any).__noStateBlockWbuf
+        && typeof baseOnly.registerShadowListWriteBufferFunction === 'function') {
+        // IDirect3DStateBlock9_Capture(thisPtr)
+        baseOnly.registerShadowListWriteBufferFunction('d3d9', 'IDirect3DStateBlock9_Capture',
+            (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                const pBlock = mem32[ptr >> 2]!;
+                const block = stateBlocks.get(pBlock);
+                const device = block ? devices.get(block.devicePtr) : null;
+                if (block && device) captureStateBlock(pBlock, block, device);
+            }, { mode: 'save', listField: D3D9_STATE_BLOCK_SHADOW_LIST_OFFSET }, { barrier: true });
+
+        // IDirect3DStateBlock9_Apply(thisPtr)
+        baseOnly.registerShadowListWriteBufferFunction('d3d9', 'IDirect3DStateBlock9_Apply',
+            (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                const pBlock = mem32[ptr >> 2]!;
+                const block = stateBlocks.get(pBlock);
+                const device = block ? devices.get(block.devicePtr) : null;
+                if (block && device) device.applyStateBlockData(block);
+                // Gate and list are guest memory: the front's, never the split render twin's.
+                if (isD3D9SplitReplay()) return;
+                if (block && device) attachStateBlockShadowList(pBlock, block, device);
+                // The device wrote every real change into the tables, so they mirror it again.
+                reopenSetterShadowGate();
+            }, { mode: 'restore', listField: D3D9_STATE_BLOCK_SHADOW_LIST_OFFSET }, { barrier: true });
     }
 
     // ── Struct setters on the ring (capture-at-call trampolines) ─────────────
@@ -946,6 +1038,25 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
             });
     }
 
+    // ── Integer and boolean shader constants on the ring (capture-at-call) ─────────
+    // The trampoline takes only a range that fits the hardware bank, so the D3D_OK it answers is
+    // the handler's own. Kill-switch: __noStructCapture, as for the captures above.
+    if (typeof dispatcher.registerCountedCaptureWriteBufferFunction === 'function'
+        && !(globalThis as any).__noStructCapture) {
+        for (const [method, unitDwords, limit, apply] of [
+            ['SetVertexShaderConstantI', 4, SHADER_INTEGER_REGISTER_COUNT, 'setVertexShaderConstantIFromArray'],
+            ['SetVertexShaderConstantB', 1, SHADER_BOOLEAN_REGISTER_COUNT, 'setVertexShaderConstantBFromArray'],
+            ['SetPixelShaderConstantI', 4, SHADER_INTEGER_REGISTER_COUNT, 'setPixelShaderConstantIFromArray'],
+            ['SetPixelShaderConstantB', 1, SHADER_BOOLEAN_REGISTER_COUNT, 'setPixelShaderConstantBFromArray'],
+        ] as const) {
+            dispatcher.registerCountedCaptureWriteBufferFunction('d3d9', dev(method),
+                { unitDwords, limit },
+                (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                    devices.lookup(mem32[ptr >> 2])?.[apply](mem32[(ptr + 4) >> 2]!, countedCaptureInts(mem32, ptr));
+                });
+        }
+    }
+
     // ── DrawPrimitiveUP on the ring (capture-at-call) ────────────────────────
     // The trampoline computes vertexCount×stride in x86 and copies the vertex
     // bytes into the ring; the drain passes the ring address of the captured
@@ -967,12 +1078,12 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
             (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
                 const device = devices.lookup(mem32[ptr >> 2]);
                 if (device) device.setVertexShaderConstantFFromWbufRing(mem32, ptr);
-            });
+            }, guestSetters ? D3D9_VS_SHADOW_REGISTERS : 0);
         dispatcher.registerShaderConstantWriteBufferFunction('d3d9', dev('SetPixelShaderConstantF'),
             (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
                 const device = devices.lookup(mem32[ptr >> 2]);
                 if (device) device.setPixelShaderConstantFFromWbufRing(mem32, ptr);
-            });
+            }, guestSetters ? D3D9_PS_SHADOW_REGISTERS : 0);
     }
 
     // Arena-authoritative hot shape: exact alternating

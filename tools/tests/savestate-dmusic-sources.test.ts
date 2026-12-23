@@ -4,9 +4,12 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { DMusic } from "../../src/worker/modules/dmusic";
+import { Performance } from "../../src/worker/core/audio/directmusic/performance";
+import { DlsSynth } from "../../src/worker/core/audio/directmusic/synth";
 import {
     BandObject, CLSID_DirectMusicBand, CLSID_DirectMusicCollection, CLSID_DirectMusicLoader, CLSID_DirectMusicSegment,
     CLSID_DirectMusicStyle, CollectionObject, type DMusicObject, IID_IUnknown, type LoadableObject, type LoaderObject,
+    IID_IDirectMusicBand, IID_IDirectMusicCollection, IID_IDirectMusicSegment, IID_IDirectMusicStyle,
     PerformanceObject, PortObject, SegmentObject, SegmentStateObject, StyleObject, TrackObject,
 } from "../../src/worker/modules/dmusic-objects";
 import {
@@ -15,10 +18,13 @@ import {
 } from "../../src/worker/modules/dmusic-savestate";
 import { guidBytes } from "../../src/worker/modules/dpnet/constants";
 import { DMUS_IO_INST_PATCH } from "../../packages/formats/src/dmusic/band";
-import { DMUS_OBJ_FILENAME, DMUS_OBJ_MEMORY } from "../../packages/formats/src/dmusic/reference";
+import { DMUS_OBJ_CLASS, DMUS_OBJ_FILENAME, DMUS_OBJ_MEMORY } from "../../packages/formats/src/dmusic/reference";
+import { CLSID_DirectMusicSeqTrack, CLSID_DirectMusicStyleTrack } from "../../packages/formats/src/dmusic/segment";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { CaptureRefusal, newObjectGraph, restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { ParticipantRegistry, savestateParticipants } from "../../src/worker/savestate/participant";
+import { preserveGlobals } from "./helpers/scoped-globals";
+import { preserveComReleaseTracking, preserveMemBinding } from "./helpers/scoped-process-state";
 import { writeRamChunks, RAM_CHUNK_SIZE } from "../../src/worker/savestate/ram";
 import { captureSession } from "../../src/worker/savestate/session";
 import { sha256HexSync } from "../../src/worker/savestate/sha256";
@@ -27,11 +33,13 @@ import { ascii, bandChunks, bytes as cat, chunk, f64, guid, i16, i32, list, refe
 
 const PART_ID = "0e54d502-1111-2222-3344-556677889900";
 const GUID_CommandParam = "d2ac289d-b39b-11d1-8704-00600893b1bd";
+const GUID_IDirectMusicStyle = "d2ac28a1-b39b-11d1-8704-00600893b1bd";
 const CLSID_BandTrack = "d2ac2894-b39b-11d1-8704-00600893b1bd";
-const DESC = { validData: 4, fileName: 0x138, memLength: 0x340, memData: 0x348 };
+const DESC = { validData: 4, guidClass: 0x18, fileName: 0x138, memLength: 0x340, memData: 0x348 };
 const OUT = 0x200, RIID = 0x300, GUID_AT = 0x320, PARAM_AT = 0x340, DESC_AT = 0x1000, STREAM = 0x3000, GET_LOADER = 0x3010, GUEST_LOADER = 0x3020;
-const WAVE_AT = 0x6000;
+const DATA_AT = 0x6000;
 const E_FAIL = 0x80004005 | 0, DMUS_S_PARTIALLOAD = 0x08781091, DMUS_E_LOADER_FORMATNOTSUPPORTED = 0x88781183 | 0;
+const DMUS_E_TRACK_NOT_FOUND = 0x88781166 | 0, DMUS_E_NOT_FOUND = 0x88781161 | 0;
 
 function dls(fill: number, samples = 6): Uint8Array {
     const wave = list("wave",
@@ -88,7 +96,7 @@ const segment = (name = "Race"): Uint8Array => riff("DMSG",
         track("d2ac2885-b39b-11d1-8704-00600893b1bd", 0xffffffff, chunk("tetr", u32(16), i32(0), u32(0), f64(140), i32(768), u32(0), f64(135.5))),
         track("d2ac288c-b39b-11d1-8704-00600893b1bd", 1,
             chunk("cmnd", u32(12), i32(0), u16(0), u8(0, 0, 13, 0), u16(0), i32(12288), u16(4), u8(0, 4, 56, 2), u16(0))),
-        track("d2ac288d-b39b-11d1-8704-00600893b1bd", 1,
+        track(CLSID_DirectMusicStyleTrack, 1,
             list("sttr", list("strf", chunk("stmp", i32(0)), reference(CLSID_DirectMusicStyle, "Race.sty", PART_ID)))),
         track(CLSID_BandTrack, 1,
             riff("DMBT", list("lbdl", list("lbnd", chunk("bdih", i32(3072)),
@@ -109,6 +117,9 @@ const SMF = Uint8Array.from([...ascii("MThd"), ...be(6, 4), ...be(0, 2), ...be(1
 const system = System.getInstance(), savedProcess = system.process, savedFs = (system as unknown as { fileSystem: unknown }).fileSystem;
 const rp = SystemResourceProvider.getInstance();
 const flags = globalThis as { __savestates?: unknown };
+preserveGlobals("__savestates");
+preserveMemBinding();
+preserveComReleaseTracking();
 let mem: Uint8Array, module: DMusic, internals: Record<string, any>, guestProcess: unknown;
 let files: Map<string, Uint8Array>, dispose: Array<() => void>, comBefore: Set<number>, nextHeap: number, nextCom: number, savedFlag: unknown;
 
@@ -208,18 +219,28 @@ function loaded<T extends LoadableObject>(clsid: string, content: Uint8Array, na
     return obj;
 }
 
-function getObject(loader: LoaderObject, valid: number, name = "", memory?: Uint8Array): SegmentObject {
+function requestObject(loader: LoaderObject, source: string | Uint8Array, clsid?: string, iid = IID_IUnknown): number {
     mem.fill(0, DESC_AT, DESC_AT + 0x350);
-    const view = new DataView(mem.buffer);
-    view.setUint32(DESC_AT + DESC.validData, valid, true);
-    if (name) writeWide(DESC_AT + DESC.fileName, name);
-    if (memory) {
-        mem.set(memory, WAVE_AT);
-        view.setUint32(DESC_AT + DESC.memLength, memory.length, true);
-        view.setUint32(DESC_AT + DESC.memData, WAVE_AT, true);
+    Mem.writeUint32(DESC_AT, 0x350);
+    const valid = typeof source === "string" ? DMUS_OBJ_FILENAME : DMUS_OBJ_MEMORY;
+    Mem.writeUint32(DESC_AT + DESC.validData, valid | (clsid ? DMUS_OBJ_CLASS : 0));
+    if (clsid) mem.set(guidBytes(clsid), DESC_AT + DESC.guidClass);
+    if (typeof source === "string") writeWide(DESC_AT + DESC.fileName, source);
+    else {
+        mem.set(source, DATA_AT);
+        Mem.writeUint32(DESC_AT + DESC.memLength, source.length);
+        Mem.writeUint32(DESC_AT + DESC.memData, DATA_AT);
     }
-    expect(module.exports["IDirectMusicLoader8_GetObject"]!({} as never, mem, [ptrOf(loader), DESC_AT, RIID, OUT])).toBe(0);
-    return rp.getComObjectByAddress(Mem.readUint32(OUT)!) as SegmentObject;
+    mem.set(guidBytes(iid), RIID);
+    Mem.writeUint32(OUT, 0xdeadbeef);
+    return module.exports["IDirectMusicLoader8_GetObject"]!({} as never, mem, [ptrOf(loader), DESC_AT, RIID, OUT]) as number;
+}
+
+function getObject<T extends LoadableObject = SegmentObject>(
+    loader: LoaderObject, source: string | Uint8Array, clsid?: string, iid?: string, hr = 0,
+): T {
+    expect(requestObject(loader, source, clsid, iid)).toBe(hr);
+    return rp.getComObjectByAddress(Mem.readUint32(OUT)!) as T;
 }
 
 function setCommand(seg: SegmentObject, time: number, command: number, level: number, range: number): number {
@@ -232,6 +253,13 @@ function getTrack(seg: SegmentObject, classId: string): TrackObject {
     mem.set(guidBytes(classId), GUID_AT);
     expect(module.exports["IDirectMusicSegment8_GetTrack"]!({} as never, mem, [ptrOf(seg), GUID_AT, 1, 0, OUT])).toBe(0);
     return rp.getComObjectByAddress(Mem.readUint32(OUT)!) as TrackObject;
+}
+
+function getStyleParam(song: SegmentObject, groups = 0xffffffff, index = 0, time = 0, next = 0, out = OUT): number {
+    mem.set(guidBytes(GUID_IDirectMusicStyle), GUID_AT);
+    Mem.writeUint32(OUT, 0xdeadbeef);
+    return module.exports["IDirectMusicSegment8_GetParam"]!({} as never, mem,
+        [ptrOf(song), GUID_AT, groups, index, time, next, out]) as number;
 }
 
 const encoded = (v: unknown): string => {
@@ -394,16 +422,175 @@ describe("dmusic objects made by the system loader", () => {
         files.set("c:\\music\\song.mid", SMF);
         const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
         loader.searchDirectory = "C:\\MUSIC";
-        const fromFile = getObject(loader, DMUS_OBJ_FILENAME, "hit.wav");
-        const midi = getObject(loader, DMUS_OBJ_FILENAME, "song.mid");
-        const fromMemory = getObject(loader, DMUS_OBJ_MEMORY, "", wav(1, 2, 3, 4));
-        const twin = getObject(loader, DMUS_OBJ_MEMORY, "", wav(1, 2, 3, 4));
+        const fromFile = getObject(loader, "hit.wav");
+        const midi = getObject(loader, "song.mid");
+        const fromMemory = getObject(loader, wav(1, 2, 3, 4));
+        const twin = getObject(loader, wav(1, 2, 3, 4));
         return { loader, fromFile, midi, fromMemory, twin };
     }
 
+    test("GetObject resolves sibling style and DLS files once and restores the shared segment graph", () => {
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        loader.searchDirectory = "C:\\MUSIC";
+        files.set("c:\\music\\race\\song.sgt", segment());
+        files.set("c:\\music\\race\\race.sty", style());
+        files.set("c:\\music\\race\\kit.dls", dls(1));
+        const song = getObject(loader, "Race\\song.sgt", CLSID_DirectMusicSegment, IID_IDirectMusicSegment);
+        const race = getObject<StyleObject>(loader, "Race\\RACE.STY", CLSID_DirectMusicStyle, IID_IDirectMusicStyle);
+        const kit = getObject<CollectionObject>(loader, "Race\\kit.dls", CLSID_DirectMusicCollection, IID_IDirectMusicCollection);
+        expect(song.source).toMatchObject({ file: "C:\\MUSIC\\Race\\song.sgt" });
+        expect(song.segment!.styles[0]!.style).toBe(race.style);
+        expect(song.segment!.bands[0]!.band.collections[0]).toBe(kit.collection);
+        expect(race.bands[0]!.collections[0]).toBe(kit.collection);
+        expect(loader.cache.size).toBe(3);
+        const { first, again, back: [loader2, song2, race2, kit2] } = roundTrip([loader, song, race, kit]);
+        expect(again).toBe(first);
+        expect(loader2.defaultCollection).toBeNull();
+        expect(song2.segment!.styles[0]!.style).toBe(race2.style);
+        expect(song2.segment!.bands[0]!.band.collections[0]).toBe(kit2.collection);
+        expect(race2.bands[0]!.collections[0]).toBe(kit2.collection);
+    });
+
+    test("GetParam returns an owned style interface whose default band uses the loaded collection", () => {
+        flags.__savestates = false;
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        files.set("song.sgt", segment());
+        files.set("race.sty", style());
+        files.set("kit.dls", dls(1));
+        const song = getObject(loader, "song.sgt", CLSID_DirectMusicSegment, IID_IDirectMusicSegment);
+        const race = song.references.find(o => o instanceof StyleObject)!;
+        const held = race.refCount;
+        expect(getStyleParam(song)).toBe(0);
+        const ptr = Mem.readUint32(OUT)!;
+        expect(rp.getComObjectByAddress(ptr)).toBe(race);
+        expect(race.refCount).toBe(held + 1);
+        expect(module.exports["IDirectMusicStyle8_GetDefaultBand"]!({} as never, mem, [ptr, OUT])).toBe(0);
+        const result = rp.getComObjectByAddress(Mem.readUint32(OUT)!) as BandObject;
+        expect(result.band!.collections[0]!.instruments[0]!.program).toBe(25);
+        result.release();
+        expect(race.release()).toBe(held);
+    });
+
+    test("GetParam selects the style by track and time and reports the ticks until it changes", () => {
+        const { kit, race } = world();
+        const outro = loaded<StyleObject>(CLSID_DirectMusicStyle, style(120), { "kit.dls": kit });
+        const at = (t: number, name: string) => list("strf", chunk("stmp", i32(t)), reference(CLSID_DirectMusicStyle, name));
+        const score = riff("DMSG", chunk("segh", u32(0, 3072, 0, 0, 0, 0)), list("trkl",
+            track(CLSID_DirectMusicStyleTrack, 4, list("sttr", at(0, "outro.sty"))),
+            track(CLSID_DirectMusicStyleTrack, 2, list("sttr", at(192, "race.sty"), at(768, "outro.sty")))));
+        const song = loaded<SegmentObject>(CLSID_DirectMusicSegment, score, { "race.sty": race, "outro.sty": outro });
+        for (const [group, index, tick, expected, distance] of [
+            [2, 0x80000000, 300, race, 468], [2, 0, 768, outro, 0],
+            [0xffffffff, 0, 300, outro, 0], [0xffffffff, 1, 300, race, 468],
+        ] as const) {
+            expect(getStyleParam(song, group, index, tick, PARAM_AT)).toBe(0);
+            expect(Mem.readUint32(OUT)).toBe(ptrOf(expected));
+            expect(Mem.readUint32(PARAM_AT)).toBe(distance);
+            expected.release();
+        }
+        for (const [group, index, tick, hr] of [
+            [1, 0, 384, DMUS_E_TRACK_NOT_FOUND], [2, 1, 384, DMUS_E_TRACK_NOT_FOUND], [2, 0, 191, DMUS_E_NOT_FOUND],
+        ] as const) {
+            expect(getStyleParam(song, group, index, tick)).toBe(hr);
+            expect(Mem.readUint32(OUT)).toBe(0);
+        }
+        expect(getStyleParam(song, 2, 0, 384, 0, 0)).toBe(0x80004003 | 0);
+        expect(getStyleParam(song, 2, 0, 384, mem.length)).toBe(0x80004003 | 0);
+        expect(Mem.readUint32(OUT)).toBe(0);
+        mem.set(guidBytes(IID_IDirectMusicStyle), GUID_AT);
+        Mem.writeUint32(OUT, 0xdeadbeef);
+        expect(module.exports["IDirectMusicSegment8_GetParam"]!({} as never, mem,
+            [ptrOf(song), GUID_AT, 2, 0, 384, 0, OUT])).toBe(0x88781122 | 0);
+        expect(Mem.readUint32(OUT)).toBe(0xdeadbeef);
+    });
+
+    test("GetObject preserves references when clearing one class from the cache", () => {
+        flags.__savestates = false;
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        files.set("race.sty", style());
+        files.set("kit.dls", dls(1));
+        const song = getObject(loader, segment(), CLSID_DirectMusicSegment, IID_IDirectMusicSegment);
+        const race = getObject<StyleObject>(loader, "Race.sty", CLSID_DirectMusicStyle, IID_IDirectMusicStyle);
+        const kit = getObject<CollectionObject>(loader, "KIT.DLS", CLSID_DirectMusicCollection, IID_IDirectMusicCollection);
+        expect(requestObject(loader, "kit.dls", CLSID_DirectMusicSegment)).toBe(DMUS_E_LOADER_FORMATNOTSUPPORTED);
+        expect(Mem.readUint32(OUT)).toBe(0);
+        expect([song.refCount, race.refCount, kit.refCount]).toEqual([1, 3, 4]);
+        mem.set(guidBytes(CLSID_DirectMusicCollection), GUID_AT);
+        expect(module.exports["IDirectMusicLoader8_ClearCache"]!({} as never, mem, [ptrOf(loader), GUID_AT])).toBe(0);
+        expect(loader.cache.size).toBe(1);
+        expect([...loader.cache.values()][0]).toBe(race);
+        expect(kit.refCount).toBe(3);
+        expect(song.release()).toBe(0);
+        expect([race.refCount, kit.refCount]).toEqual([2, 2]);
+        expect(kit.collection!.instruments[0]!.program).toBe(25);
+    });
+
+    test("GetObject plays a memory segment through its band and DLS instrument", () => {
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        files.set("kit.dls", dls(1));
+        const instrument = { patch: 25, pChannel: 0, flags: DMUS_IO_INST_PATCH, collection: "kit.dls" };
+        const score = riff("DMSG", chunk("segh", u32(0, 768, 0, 0, 0, 0)), list("trkl",
+            track(CLSID_BandTrack, 1, riff("DMBT", list("lbdl", list("lbnd", chunk("bdih", i32(0)),
+                riff("DMBD", ...bandChunks("Lead", [instrument])))))),
+            track(CLSID_DirectMusicSeqTrack, 1, chunk("seqt", chunk("evtl", u32(20, 0, 384, 0), i16(0), u8(0x90, 60, 100, 0, 0, 0))))));
+        const song = getObject(loader, score, CLSID_DirectMusicSegment, IID_IDirectMusicSegment);
+        mem.fill(0, DATA_AT, DATA_AT + score.length);
+        const perf = new Performance(new DlsSynth(22050, 4));
+        perf.playSegment(song.segment!, 0);
+        const left = new Float32Array(512);
+        perf.render(left, new Float32Array(left.length), left.length);
+        expect(left.some(v => Math.abs(v) > 0.001)).toBe(true);
+        expect(song.source).toEqual({ bytes: score });
+    });
+
+    test("GetObject keeps memory DLS samples after the caller reuses the buffer for a style", () => {
+        flags.__savestates = false;
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        const kit = getObject<CollectionObject>(loader, dls(1), CLSID_DirectMusicCollection, IID_IDirectMusicCollection);
+        const samples = kit.collection!.waves[0]!.data.slice();
+        const race = getObject<StyleObject>(loader, style(), CLSID_DirectMusicStyle, IID_IDirectMusicStyle, DMUS_S_PARTIALLOAD);
+        expect(race.bands[0]!.collections).toEqual([null]);
+        expect(kit.collection!.waves[0]!.data).toEqual(samples);
+        expect(loader.cache.size).toBe(0);
+    });
+
+    test("GetObject resolves a band's default GM collection by GUID without a filename", () => {
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        files.set("c:\\windows\\system32\\drivers\\gm.dls", dls(1));
+        const gm = "f17e8673-c3b4-11d1-870b-00600893b1bd";
+        const bytes = riff("DMBD", list("lbil", list("lbin",
+            chunk("bins", u32(25, 0, 0, 0, 0, 0, 0, DMUS_IO_INST_PATCH, 0)),
+            reference(CLSID_DirectMusicCollection, "", gm))));
+        const brass = getObject<BandObject>(loader, bytes, CLSID_DirectMusicBand, IID_IDirectMusicBand);
+        expect(brass.band!.collections[0]).toBe(loader.defaultCollection!.collection);
+        expect(brass.band!.collections[0]!.instruments[0]!.program).toBe(25);
+    });
+
+    test("GetObject reports partial loads and rejects unsupported data, class and interface", () => {
+        const loader = make<LoaderObject>(CLSID_DirectMusicLoader);
+        files.set("song.sgt", segment());
+        const song = getObject(loader, "song.sgt", CLSID_DirectMusicSegment, IID_IDirectMusicSegment, DMUS_S_PARTIALLOAD);
+        expect(song.segment!.styles).toEqual([]);
+        expect(song.resolved).toEqual([null, null]);
+        expect(getStyleParam(song)).toBe(DMUS_E_NOT_FOUND);
+        expect(Mem.readUint32(OUT)).toBe(0);
+        const brass = getObject<BandObject>(loader, band(), CLSID_DirectMusicBand, IID_IDirectMusicBand, DMUS_S_PARTIALLOAD);
+        expect(brass.band!.collections).toEqual([null, null, null]);
+        files.set("kit.dls", dls(1));
+        const before = rp.getAllComObjects().length;
+        expect(requestObject(loader, "kit.dls", CLSID_DirectMusicCollection, IID_IDirectMusicSegment)).toBe(0x80004002 | 0);
+        expect(Mem.readUint32(OUT)).toBe(0);
+        for (const source of ["kit.dls", riff("DMSC"), riff("DMSG"), segment().slice(0, -1)]) {
+            expect(requestObject(loader, source, CLSID_DirectMusicSegment)).toBe(DMUS_E_LOADER_FORMATNOTSUPPORTED);
+            expect(Mem.readUint32(OUT)).toBe(0);
+        }
+        expect(loader.cache.size).toBe(0);
+        expect(rp.getAllComObjects().length).toBe(before);
+    });
+
     test("a WAVE from memory keeps its bytes; a WAVE or MIDI file keeps its path, length and hash", () => {
         const { loader, fromFile, midi, fromMemory, twin } = setup();
-        mem.fill(0, WAVE_AT, WAVE_AT + 64);
+        mem.fill(0, DATA_AT, DATA_AT + 64);
         expect(fromMemory.source).toEqual({ bytes: wav(1, 2, 3, 4) });
         expect(fromFile.source).toEqual({ file: "C:\\MUSIC\\hit.wav", length: wav(100, -200, 300).length, hash: sha256HexSync(wav(100, -200, 300)) });
         expect(midi.source).toEqual({ file: "C:\\MUSIC\\song.mid", length: SMF.length, hash: sha256HexSync(SMF) });

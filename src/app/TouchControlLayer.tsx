@@ -431,7 +431,10 @@ export const TouchControlLayer = forwardRef<TouchControlsHandle, TouchControlLay
                     const { nx, ny } = deflection(index, c, w.recenter === true);
                     const o = index * 4;
                     const vis = visualRef.current;
-                    setKnob(index, nx * (vis[o + 2] || hitRef.current[o + 2]) * 0.3, ny * (vis[o + 3] || hitRef.current[o + 3]) * 0.3);
+                    // Keep the cap inside its circular gate even on a full diagonal.
+                    const travel = 0.29 / Math.max(1, Math.hypot(nx, ny));
+                    setKnob(index, nx * (vis[o + 2] || hitRef.current[o + 2]) * travel,
+                        ny * (vis[o + 3] || hitRef.current[o + 3]) * travel);
                     if (w.out === "keys") {
                         applyDirections(w, index, nx, ny, w.deadzone ?? DEFAULT_DEADZONE, true);
                     } else if (w.out === "pad") {
@@ -492,6 +495,9 @@ export const TouchControlLayer = forwardRef<TouchControlsHandle, TouchControlLay
                 };
                 contacts.set(pointerId, c);
                 onDown(i, w, c);
+                // A fixed stick touched at the rim is already deflected. A thumb
+                // resting there may never generate a single move event.
+                if (w.kind === "stick" && !w.recenter && !w.float) onMove(i, w, c, 0, 0);
                 presser.commit();
                 return true;
             }
@@ -528,20 +534,24 @@ export const TouchControlLayer = forwardRef<TouchControlsHandle, TouchControlLay
             return true;
         }, [onDown, onMove, presser, release, wake]);
 
+        const resetChrome = useCallback(() => {
+            for (let i = 0; i < elsRef.current.length; i++) {
+                for (const name of ["is-on", "is-pressed", "is-active", "is-left", "is-right", "is-up", "is-down"])
+                    setClass(i, name, false);
+                setKnob(i, 0, 0);
+                unfloat(i);
+            }
+        }, []);
+        useLayoutEffect(resetChrome, [widgets, resetChrome]);
         useImperativeHandle(ref, (): TouchControlsHandle => ({
             hitTest,
             refresh: measure,
             releaseAll: (flush = true) => {
                 contactsRef.current.clear();
                 presser.releaseAll(flush);
+                resetChrome();
             },
-        }), [hitTest, measure, presser]);
-
-        // Every widget is re-homed on a layout change; a stale float class would pin a
-        // stick of the NEXT layout where this one's thumb left it.
-        useEffect(() => {
-            for (const el of elsRef.current) el?.classList.remove(s["is-floating"]!);
-        }, [widgets]);
+        }), [hitTest, measure, presser, resetChrome]);
 
         if (!layout || widgets.length === 0) return null;
 

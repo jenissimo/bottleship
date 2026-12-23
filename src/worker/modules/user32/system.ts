@@ -13,7 +13,7 @@ import { Mem } from '../../core/memory/mem-accessor';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { System } from '../../core/system';
 import { KEY_TEXT_NONE, KEY_TEXT_UNKNOWN } from '../../../input/sab-layout';
-import { hostTextToChar } from './translate-message';
+import { CONTROL_NONE, controlChar, hostTextToChar } from './translate-message';
 import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
@@ -417,6 +417,7 @@ export interface User32SystemState {
     nextInputDesktop: number;
     openInputDesktops: number[];
     nextIconHandle: number;
+    moduleIconHandles: Array<[string, number]>;
     spiSettings: Array<[number, number]>;
     sysColors: Array<[number, number]>;
     sysColorBrushes: Array<[number, number]>;
@@ -431,10 +432,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // @participant(user32-system)
     let nextRegisteredClipboardFormat = 0xC000;
     if (savestatesEnabled()) savestateParticipants.add({
-        id: 'user32-system', version: 1, order: 43,
+        id: 'user32-system', version: 2, order: 43,
         schema: stateKeys<User32SystemState>({
             mouseButtonsSwapped: true, registeredClipboardFormats: true, nextRegisteredClipboardFormat: true,
-            nextInputDesktop: true, openInputDesktops: true, nextIconHandle: true, spiSettings: true,
+            nextInputDesktop: true, openInputDesktops: true, nextIconHandle: true, moduleIconHandles: true,
+            spiSettings: true,
             sysColors: true, sysColorBrushes: true,
         }),
         capture: () => {
@@ -445,6 +447,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 nextInputDesktop,
                 openInputDesktops: [...openInputDesktops],
                 nextIconHandle,
+                moduleIconHandles: [...moduleIconHandles],
                 spiSettings: [...spiSettings],
                 sysColors: [...sysColors],
                 sysColorBrushes: [...sysColorBrushes],
@@ -461,6 +464,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             openInputDesktops.clear();
             for (const h of s.openInputDesktops) openInputDesktops.add(h);
             nextIconHandle = s.nextIconHandle;
+            moduleIconHandles.clear();
+            for (const [key, handle] of s.moduleIconHandles ?? []) moduleIconHandles.set(key, handle);
             spiSettings.clear();
             for (const [k, v] of s.spiSettings) spiSettings.set(k, v);
             sysColors.clear();
@@ -899,7 +904,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // On real Windows this just calls SetLastError, ignoring dwType.
     exports['SetLastErrorEx'] = (ctx, mem, args) => {
         const system = System.getInstance();
-        if (system.process) system.process.lastError = args[0] >>> 0;
+        system.scheduler.setLastError(args[0] >>> 0);
         return 0;
     };
 
@@ -1087,6 +1092,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     const FIRST_LOADICON_HANDLE = 0x200;
     // @participant(user32-system)
     let nextIconHandle = FIRST_LOADICON_HANDLE;
+    // @participant(user32-system)
+    const moduleIconHandles = new Map<string, number>();
 
     const loadIconCommon = (mem: Uint8Array, hInstance: number, lpIconName: number, isWide: boolean): number => {
         if (!lpIconName) {
@@ -1094,16 +1101,24 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             return 0;
         }
 
-        if (lpIconName > 0 && lpIconName < 0x10000) {
-            const id = lpIconName & 0xffff;
-            Logger.verbose(LogCategory.USER32, `LoadIcon${isWide ? "W" : "A"}(0x${hInstance.toString(16)}, #${id})`);
-            return nextIconHandle++ | 0;
-        }
-
-        const name = isWide ? Marshaler.readWideString(mem, lpIconName) : Marshaler.readString(mem, lpIconName);
-        Logger.verbose(LogCategory.USER32, `LoadIcon${isWide ? "W" : "A"}(0x${hInstance.toString(16)}, "${name}")`);
+        const name = lpIconName < 0x10000
+            ? lpIconName
+            : isWide ? Marshaler.readWideString(mem, lpIconName) : readAnsiFromGuest(mem, lpIconName);
         if (!name) return 0;
-        return nextIconHandle++ | 0;
+        if (!hInstance) return nextIconHandle++ | 0;
+
+        const system = System.getInstance();
+        const base = system.process?.moduleRegistry.resolvePeModuleBase(hInstance) ?? hInstance;
+        const key = JSON.stringify([base, name]);
+        const cached = moduleIconHandles.get(key);
+        if (cached && system.resourceProvider.getUserObject(cached)) return cached;
+
+        const handle = loadIconFromPeResource(mem, base, name);
+        if (handle) {
+            system.resourceProvider.getUserObject(handle).shared = true;
+            moduleIconHandles.set(key, handle);
+        }
+        return handle;
     };
 
     exports['LoadIconA'] = (ctx, mem, args) => {
@@ -1460,6 +1475,13 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return hostTextToChar(text) || null;
     };
 
+    /** controlChar for `vk` under the CALLER's key state (Ctrl down, Alt up); -1 without Ctrl or with Alt. */
+    const keyStateControlChar = (mem: Uint8Array, lpKeyState: number, vk: number): number => {
+        if (!lpKeyState) return -1;
+        if ((mem[lpKeyState + 0x11]! & 0x80) === 0 || (mem[lpKeyState + 0x12]! & 0x80) !== 0) return -1;
+        return controlChar(vk & 0xFF, (mem[lpKeyState + 0x10]! & 0x80) !== 0);
+    };
+
     // int ToAscii(UINT uVirtKey, UINT uScanCode, const BYTE *lpKeyState, LPWORD lpChar, UINT uFlags)
     exports['ToAscii'] = (ctx, mem, args) => {
         const uVirtKey = args[0];
@@ -1470,6 +1492,14 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, `ToAscii(vk=0x${uVirtKey.toString(16)}, scan=0x${uScanCode.toString(16)})`);
 
         if (!lpChar) return 0;
+
+        const control = keyStateControlChar(mem, lpKeyState, uVirtKey);
+        if (control === CONTROL_NONE) return 0;
+        if (control >= 0) {
+            mem[lpChar] = control;
+            mem[lpChar + 1] = 0;
+            return 1;
+        }
 
         // A key that is down right now types what its press typed on the host layout.
         const hostChar = heldKeyHostChar(uVirtKey, uScanCode);
@@ -1538,6 +1568,14 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         const cchBuff = args[4] | 0;
         if (!pwszBuff || cchBuff <= 0) {
             return 0;
+        }
+
+        const control = keyStateControlChar(mem, args[2] >>> 0, args[0]);
+        if (control === CONTROL_NONE) return 0;
+        if (control >= 0) {
+            mem[pwszBuff] = control;
+            mem[pwszBuff + 1] = 0;
+            return 1;
         }
 
         // The same rule as WM_CHAR: only a character the guest's ANSI code page has.
@@ -1726,11 +1764,23 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         Logger.verbose(LogCategory.USER32, `${apiName}: Registered handle=0x${handle.toString(16)} for "${filename}"`);
         
         // Only attempt to load if it's a bitmap and we have a filename
-        if (type !== IMAGE_BITMAP || name <= 0xFFFF || !filename || !isBmp) {
-            Logger.verbose(LogCategory.USER32, `${apiName}: Skipping load - type=${type} name<=0xFFFF=${name <= 0xFFFF} filename="${filename}" isBmp=${isBmp}`);
+        // LR_LOADFROMFILE names a file whatever its extension is: the loader reads the
+        // BITMAPFILEHEADER, not the name. (A ".bmp" name without the flag is still tried
+        // as a file, as before.)
+        if (type !== IMAGE_BITMAP || name <= 0xFFFF || !filename || !(isBmp || isFileLoad)) {
+            Logger.verbose(LogCategory.USER32, `${apiName}: Skipping load - type=${type} name<=0xFFFF=${name <= 0xFFFF} filename="${filename}" isBmp=${isBmp} isFileLoad=${isFileLoad}`);
             resourceData.loading = false;
             return handle;
         }
+
+        // LR_LOADFROMFILE answers NULL for a file that is missing or is not a bitmap, and a
+        // caller that probes several names relies on it. (A ".bmp" name without the flag
+        // keeps its pixel-less handle.)
+        const failedFileLoad = (): number => {
+            if (!isFileLoad) return handle;
+            system.resourceProvider.unregisterUserObject(handle);
+            return 0;
+        };
 
         const normalizedFilename = filename.replace(/\\/g, '/');
         const isSpru = normalizedFilename.toLowerCase().includes("spru");
@@ -1742,7 +1792,8 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             if (!fileHandle) {
                 Logger.warn(LogCategory.USER32, `${apiName}: File not found: "${normalizedFilename}"`);
                 if (spruLog) spruLog.fileOpened = false;
-                return handle;
+                if (isFileLoad) system.scheduler.setLastError(2 /* ERROR_FILE_NOT_FOUND */);
+                return failedFileLoad();
             }
             if (spruLog) {
                 spruLog.fileOpened = true;
@@ -1803,11 +1854,15 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 }
             } else {
                 Logger.warn(LogCategory.USER32, `${apiName}: Failed to parse BMP - header=${!!header} pixels=${!!pixels}`);
+                return failedFileLoad();
             }
         } catch (e) {
             const err = (e as Error).message;
             if (spruLog) spruLog.error = err;
             Logger.warn(LogCategory.USER32, `${apiName} BMP: Error loading "${normalizedFilename}": ${e}`);
+            // Once the pixels are on the object the bitmap is loaded, and ddraw may already
+            // hold the handle; a later failure keeps it rather than freeing it under ddraw.
+            return resourceData.pixels ? handle : failedFileLoad();
         } finally {
             resourceData.loading = false;
         }
@@ -1889,6 +1944,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // Classic desktop: every visual effect is off, and off is the truth — we animate
     // nothing, fade nothing and draw no drop shadows.
     for (const action of SPI_UI_EFFECT_GETS) spiSettings.set(action, 0);
+    System.getInstance().gdiContext?.setFontSmoothingPreference(
+        () => Boolean(spiSettings.get(SPI_GETFONTSMOOTHING)),
+    );
 
     /** GET action → the SET action that writes the same slot. */
     // @transient(constant table)
@@ -2498,10 +2556,13 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return count;
     };
 
-    const registerClipboardFormatByName = (formatName: string): number => {
-        const normalized = formatName.trim().toLowerCase();
-        if (!normalized) {
-            System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
+    // RegisterWindowMessage and RegisterClipboardFormat allocate from the same USER atom table.
+    // Keep the serialized map name for compatibility with existing savestates.
+    const registerUserAtomByName = (name: string): number => {
+        const normalized = name.toLowerCase();
+        if (!normalized) return 0;
+        if (name.length > 255) {
+            System.getInstance().scheduler.setLastError(234); // ERROR_MORE_DATA
             return 0;
         }
 
@@ -2525,7 +2586,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterClipboardFormatA'] = (ctx, mem, args) => {
         const lpszFormat = args[0] >>> 0;
         const formatName = lpszFormat ? Marshaler.readString(mem, lpszFormat) : '';
-        const id = registerClipboardFormatByName(formatName);
+        const id = registerUserAtomByName(formatName);
         Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatA("${formatName}") -> 0x${id.toString(16)}`);
         return id;
     };
@@ -2533,7 +2594,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterClipboardFormatW'] = (ctx, mem, args) => {
         const lpszFormat = args[0] >>> 0;
         const formatName = lpszFormat ? Marshaler.readWideString(mem, lpszFormat) : '';
-        const id = registerClipboardFormatByName(formatName);
+        const id = registerUserAtomByName(formatName);
         Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatW("${formatName}") -> 0x${id.toString(16)}`);
         return id;
     };
@@ -2948,18 +3009,17 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     exports['RegisterWindowMessageA'] = (ctx, mem, args) => {
         const lpString = args[0];
         const msgName = lpString ? Marshaler.readString(mem, lpString) : '';
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageA("${msgName}")`);
-        // Return a unique message ID (0xC000-0xFFFF range for registered messages)
-        const hash = msgName.length > 0 ? (msgName.charCodeAt(0) % 0x4000) : 0;
-        return 0xC000 + hash;
+        const id = registerUserAtomByName(msgName);
+        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageA("${msgName}") -> 0x${id.toString(16)}`);
+        return id;
     };
 
     exports['RegisterWindowMessageW'] = (ctx, mem, args) => {
         const lpString = args[0];
         const msgName = lpString ? Marshaler.readWideString(mem, lpString) : '';
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageW("${msgName}")`);
-        const hash = msgName.length > 0 ? (msgName.charCodeAt(0) % 0x4000) : 0;
-        return 0xC000 + hash;
+        const id = registerUserAtomByName(msgName);
+        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageW("${msgName}") -> 0x${id.toString(16)}`);
+        return id;
     };
 
     exports['CharNextA'] = (_ctx, _mem, args) => {

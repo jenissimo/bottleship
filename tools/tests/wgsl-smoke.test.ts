@@ -8,6 +8,8 @@ import {
     validateWgslOffline,
     type WgslValidatorCapability,
 } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const capability = probeOfflineWgslValidator();
 

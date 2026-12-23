@@ -18,6 +18,7 @@ import {
     notePadPoll,
     padIsSteering,
     pickPreset,
+    PRESET_PAD,
     shouldLatchAutoPreset,
     type PadPollTracker,
 } from "../auto-select";
@@ -128,10 +129,8 @@ export function useActiveLayout(
         // orientation already outranks the auto tier there, and must not leave the
         // other orientation with nothing but the pointer fallback.
         if (!enabled || isPinned(gameId)) return;
-        // Sticky per game: presets are supersets (wasd-look still taps fine in a menu),
-        // so one visible transition is the budget — re-picking on every signal change
-        // would make the overlay flicker while a title boots. The effect is recreated
-        // per gameId, so a local is exactly the right scope for "already fired".
+        // A keyboard often wakes up before DirectInput. A sustained pad read
+        // can promote that first guess once. Never downgrade in a menu or movie.
         let fired = false;
         let lastSeq = -1;
         let padPolls: PadPollTracker = newPadPollTracker();
@@ -157,7 +156,8 @@ export function useActiveLayout(
                 orientation: orientationRef.current,
             });
             if (!shouldLatchAutoPreset(picked)) return;
-            if (fired) return;
+            if (picked.presetId === PRESET_PAD) window.clearInterval(timer);
+            else if (fired) return;
             fired = true;
             setPick({ id: gameId, value: { presetId: picked.presetId, mode: picked.mode } });
         }, DEBOUNCE_MS);

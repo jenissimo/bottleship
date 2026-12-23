@@ -14,10 +14,11 @@
  *
  *   bun tools/harness.ts run tools/harness/regression/d3d9-lock-conformance.harness.ts
  *   SKIP_MUTATIONS=1 …   clean pass only (faster; drops the can-it-fail proof)
+ *   CLEAN_LOCK_READBACK=1 …   also check readback reuse and invalidation after GPU writes
  */
 
 import { mutationVerdict } from "../../../src/worker/harness/cmds/d3d9-conformance-eval";
-import { harness } from "../../harness";
+import { closeHarnessConnection, harness } from "../../harness";
 
 interface Check { name: string; source: string; expected: string; observed: string; pass: boolean; note?: string }
 interface Result {
@@ -27,7 +28,8 @@ interface Result {
 }
 
 const run = async (mutate: string | null): Promise<Result> => {
-    const r: any = await harness().call("d3d9Conformance", mutate ? { mutate } : {}).run();
+    const cleanLockReadback = !mutate && process.env.CLEAN_LOCK_READBACK === "1";
+    const r: any = await harness().call("d3d9Conformance", { mutate, cleanLockReadback }).run();
     const res = r.steps?.find((s: any) => s.cmd === "d3d9Conformance")?.result as Result | undefined;
     if (!res) throw new Error(`d3d9Conformance returned nothing (${JSON.stringify(r.steps?.[0] ?? null)})`);
     return res;
@@ -71,6 +73,8 @@ if (!process.env.SKIP_MUTATIONS) {
         if (missed.length) blind.push(`${m.name} (groups still green: ${missed.join(", ")})`);
     }
 }
+
+closeHarnessConnection();
 
 if (clean.failed) {
     console.log(`\nFAIL: ${clean.failed} conformance row(s) — a D3D9 lock is not serving rendered pixels`);

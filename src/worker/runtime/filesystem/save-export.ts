@@ -10,83 +10,194 @@
  * The ROM (the .wgb) is deliberately NOT included — saves travel, game files don't.
  */
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
-import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
-import { getContainerDir } from "./container-store";
+import { BlobSource, BufferSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
+import { getContainerDir, MAX_SAVE_CONTENT_BYTES, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
 
-/** Files at the container root that are part of the persistent layer (besides the overlay/ tree). */
-const ROOT_PERSIST_FILES = ["registry.json", "meta.json"];
+export interface SaveLimits {
+    readonly contentBytes: number;
+    readonly indexBytes: number;
+}
 
-/** Recursively collect every file under a directory handle into `out` keyed by posix relpath. */
-async function collectDir(dir: FileSystemDirectoryHandle, prefix: string, out: Map<string, Uint8Array>): Promise<void> {
+const MAX_SAVE_INDEX_BYTES = 16 * 1024 * 1024;
+export const SAVE_LIMITS: SaveLimits = { contentBytes: MAX_SAVE_CONTENT_BYTES, indexBytes: MAX_SAVE_INDEX_BYTES };
+
+function maxSaveArchiveBytes(limits: SaveLimits): number {
+    return limits.contentBytes + 2 * limits.indexBytes;
+}
+
+export class SaveBudget {
+    private used = 0;
+    constructor(private readonly limits: SaveLimits = SAVE_LIMITS) {}
+
+    take(bytes: number): void {
+        if (bytes > this.limits.contentBytes - this.used) {
+            throw new Error("Save data exceeds the unpacked size limit");
+        }
+        this.used += bytes;
+    }
+}
+
+export interface CollectOptions {
+    readonly limits?: SaveLimits;
+    readonly skipLocked?: boolean;
+}
+
+async function collectDir(
+    dir: FileSystemDirectoryHandle,
+    prefix: string,
+    out: Map<string, Uint8Array>,
+    budget: SaveBudget,
+    skipLocked: boolean,
+): Promise<void> {
     for await (const [name, handle] of (dir as any).entries()) {
         const rel = prefix ? `${prefix}/${name}` : name;
         if (handle.kind === "file") {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            out.set(rel, new Uint8Array(await file.arrayBuffer()));
+            let file: File;
+            try { file = await (handle as FileSystemFileHandle).getFile(); }
+            catch (error) { if (skipLocked) continue; throw error; }
+            budget.take(file.size);
+            try { out.set(rel, new Uint8Array(await file.arrayBuffer())); }
+            catch (error) { if (!skipLocked) throw error; }
         } else {
-            await collectDir(handle as FileSystemDirectoryHandle, rel, out);
+            await collectDir(handle as FileSystemDirectoryHandle, rel, out, budget, skipLocked);
         }
     }
 }
 
+export async function collectPersistentFiles(
+    container: FileSystemDirectoryHandle,
+    options: CollectOptions = {},
+): Promise<Map<string, Uint8Array>> {
+    const budget = new SaveBudget(options.limits ?? SAVE_LIMITS);
+    const skipLocked = options.skipLocked ?? false;
+    const files = new Map<string, Uint8Array>();
+    for (const name of PERSISTENT_ROOT_FILES) {
+        let file: File;
+        try { file = await (await container.getFileHandle(name)).getFile(); }
+        catch { continue; }
+        budget.take(file.size);
+        files.set(name, new Uint8Array(await file.arrayBuffer()));
+    }
+    let overlay: FileSystemDirectoryHandle | null = null;
+    try { overlay = await container.getDirectoryHandle("overlay"); }
+    catch { overlay = null; }
+    if (overlay) await collectDir(overlay, "overlay", files, budget, skipLocked);
+    return files;
+}
+
+export function buildSaveArchive(files: Map<string, Uint8Array>, limits: SaveLimits = SAVE_LIMITS): Uint8Array {
+    const budget = new SaveBudget(limits);
+    const encoder = new TextEncoder();
+    let indexBytes = 0;
+    for (const [name, data] of files) {
+        budget.take(data.byteLength);
+        indexBytes += 46 + encoder.encode(name).length;
+    }
+    if (indexBytes > limits.indexBytes) throw new Error("Save data exceeds the archive index size limit");
+    const zip = buildZip(files);
+    if (zip.byteLength > maxSaveArchiveBytes(limits)) throw new Error("Save data exceeds the archive size limit");
+    return zip;
+}
+
 /**
- * Export a game's persistent layer as a store-only ZIP (overlay/** + registry.json + meta.json).
+ * Export a game's persistent layer as a store-only ZIP (overlay/** + registry.json + meta.json + CoW tombstones).
  * Returns null if the container doesn't exist (nothing saved yet).
  */
-export async function exportContainer(gameId: string): Promise<Uint8Array | null> {
+export async function exportContainer(gameId: string, limits: SaveLimits = SAVE_LIMITS): Promise<Uint8Array | null> {
     const container = await getContainerDir(gameId, false);
     if (!container) return null;
 
-    const files = new Map<string, Uint8Array>();
-    for (const name of ROOT_PERSIST_FILES) {
-        try {
-            const fh = await container.getFileHandle(name);
-            const f = await fh.getFile();
-            files.set(name, new Uint8Array(await f.arrayBuffer()));
-        } catch { /* absent — skip */ }
-    }
-    try {
-        const overlay = await container.getDirectoryHandle("overlay");
-        await collectDir(overlay, "overlay", files);
-    } catch { /* no overlay yet */ }
-
+    const files = await collectPersistentFiles(container, { limits });
     if (files.size === 0) return null;
     Logger.log(LogCategory.SYSTEM, `save-export: "${gameId}" → ${files.size} files`);
-    return buildZip(files);
+    return buildSaveArchive(files, limits);
 }
 
-/** Write one file (posix relpath) into the container, creating parent dirs. */
-async function writeContainerFile(container: FileSystemDirectoryHandle, rel: string, data: Uint8Array): Promise<void> {
-    const parts = rel.split("/").filter(Boolean);
-    let dir = container;
-    for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i], { create: true });
+export async function readSaveArchive(
+    data: Uint8Array | Blob,
+    limits: SaveLimits = SAVE_LIMITS,
+): Promise<Map<string, Uint8Array>> {
+    const source = data instanceof Blob ? new BlobSource(data) : new BufferSource(data);
+    if (source.size > maxSaveArchiveBytes(limits)) throw new Error("Save archive exceeds the download size limit");
+    const archive = new ZipArchive(source, { maxIndexBytes: limits.indexBytes });
+    const budget = new SaveBudget(limits);
+    await archive.init();
+
+    const paths = new Map<string, ZipEntry>();
+    const directories = new Set<string>();
+    for (const entry of archive.listEntries()) {
+        if (archive.hasDuplicateEntry(entry.name)) throw new Error(`Duplicate save archive path: ${entry.name}`);
+        const normalized = entry.name.replace(/\\/g, "/");
+        const directory = entry.isDirectory || normalized.endsWith("/");
+        const path = directory ? normalized.slice(0, -1) : normalized;
+        const parts = path.split("/");
+        const validPath = parts.every(part => part && part !== "." && part !== ".." && !/[\x00-\x1f\x7f]/.test(part));
+        const persistentRoot = !directory && PERSISTENT_ROOT_FILES.includes(path);
+        const withinOverlay = parts[0] === "overlay" && (directory || parts.length > 1);
+        if (!validPath || !(persistentRoot || withinOverlay)) throw new Error(`Invalid save archive path: ${entry.name}`);
+        if (directory) directories.add(path);
+        else {
+            if (paths.has(path)) throw new Error(`Duplicate save archive path: ${path}`);
+            paths.set(path, entry);
+            budget.take(entry.uncompressedSize);
+        }
+        for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+            directories.add(path.slice(0, i));
+        }
     }
-    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-    const w = await fh.createWritable();
-    await w.write(asWriteChunk(data));
-    await w.close();
+    for (const path of directories) {
+        if (paths.has(path)) throw new Error(`Conflicting file and directory in save archive: ${path}`);
+    }
+
+    const files = new Map<string, Uint8Array>();
+    for (const [path, entry] of paths) {
+        const bytes = await archive.readEntry(entry, entry.uncompressedSize);
+        if (bytes.byteLength !== entry.uncompressedSize || (entry.crc32 !== undefined && crc32(bytes) !== entry.crc32)) {
+            throw new Error(`Save archive member is incomplete or damaged: ${path}`);
+        }
+        files.set(path, bytes);
+    }
+    return files;
 }
 
-/**
- * Import a previously-exported ZIP into a game's container, overwriting the persistent layer.
- * Returns the number of files written.
- */
-export async function importContainer(gameId: string, zipBytes: Uint8Array): Promise<number> {
+export async function restorePersistentFiles(
+    container: FileSystemDirectoryHandle,
+    files: ReadonlyMap<string, Uint8Array>,
+): Promise<number> {
+    for (const [path, data] of files) {
+        const parts = path.split("/");
+        let dir = container;
+        for (const part of parts.slice(0, -1)) {
+            dir = await dir.getDirectoryHandle(part, { create: true });
+        }
+        const file = await dir.getFileHandle(parts[parts.length - 1]!, { create: true });
+        const writer = await file.createWritable();
+        try {
+            await writer.write(asWriteChunk(data));
+            await writer.close();
+        } catch (error) {
+            await writer.abort().catch(() => undefined);
+            throw error;
+        }
+    }
+    if (!files.has(SHADOW_INDEX_FILE)) {
+        try { await container.removeEntry(SHADOW_INDEX_FILE); }
+        catch (error) { if ((error as DOMException).name !== "NotFoundError") throw error; }
+    }
+    return files.size;
+}
+
+export async function importContainer(
+    gameId: string,
+    zipBytes: Uint8Array,
+    limits: SaveLimits = SAVE_LIMITS,
+): Promise<number> {
+    const files = await readSaveArchive(zipBytes, limits);
     const container = await getContainerDir(gameId, true);
     if (!container) throw new Error("OPFS unavailable: cannot open container for import");
-
-    const archive = new ZipArchive(new BufferSource(zipBytes));
-    await archive.init();
-    let written = 0;
-    for (const entry of archive.listEntries()) {
-        if (entry.isDirectory) continue;
-        const data = await archive.readEntry(entry);
-        await writeContainerFile(container, entry.name.replace(/\\/g, "/"), data);
-        written++;
-    }
+    const written = await restorePersistentFiles(container, files);
     Logger.log(LogCategory.SYSTEM, `save-import: "${gameId}" ← ${written} files`);
     return written;
 }
@@ -115,19 +226,19 @@ export function setSyncProvider(p: SyncProvider | null): void { activeSyncProvid
 export function getSyncProvider(): SyncProvider | null { return activeSyncProvider; }
 
 /** Push the current local save state to the active provider (no-op if none configured). */
-export async function syncPush(gameId: string): Promise<boolean> {
+export async function syncPush(gameId: string, limits: SaveLimits = SAVE_LIMITS): Promise<boolean> {
     if (!activeSyncProvider) return false;
-    const blob = await exportContainer(gameId);
+    const blob = await exportContainer(gameId, limits);
     if (!blob) return false;
     await activeSyncProvider.push(gameId, blob);
     return true;
 }
 
 /** Pull remote save state into the local container (no-op if none configured / nothing remote). */
-export async function syncPull(gameId: string): Promise<boolean> {
+export async function syncPull(gameId: string, limits: SaveLimits = SAVE_LIMITS): Promise<boolean> {
     if (!activeSyncProvider) return false;
     const blob = await activeSyncProvider.pull(gameId);
     if (!blob) return false;
-    await importContainer(gameId, blob);
+    await importContainer(gameId, blob, limits);
     return true;
 }

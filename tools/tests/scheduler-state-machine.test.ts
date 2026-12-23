@@ -13,7 +13,11 @@
  * isolation (verified): its only construction-time deps are benign singletons.
  */
 
-import { describe, expect, test } from "bun:test";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { createBootloader, PF_HALT_TARGET } from "../../src/worker/core/bootloader";
+import { describe, expect, spyOn, test } from "bun:test";
+import { System } from "../../src/worker/core/system";
+import { framePacer, PRESENT_INTERVAL_ONE } from "../../src/worker/core/frame-pacer";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { CallbackManager } from "../../src/worker/core/thunking/callback-manager";
 import {
@@ -32,6 +36,7 @@ import {
     type V86Cpu,
 } from "../../src/worker/core/scheduler/types";
 import { TimerWheel } from "../../src/worker/core/scheduler/timer-wheel";
+import { TimeService } from "../../src/worker/runtime/time";
 import {
     saveCpuContext,
     createInitialContext,
@@ -82,7 +87,7 @@ function fakeCpu(init: { eax?: number; esp?: number; ebp?: number; eip?: number;
 function mkThread(id: number, state: ThreadState): Thread {
     return {
         id,
-        handle: 0x1000 + id,
+        handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }),
         state,
         context: null,
         stackBase: 0x00200000,
@@ -629,12 +634,25 @@ function blockOn(s: Scheduler, t: Thread, handles: number[], timeoutMs: number |
     return t;
 }
 
-// Resuming a thread readies it, and the resumer is normally waiting on what it released —
-// the same reason wakeThread asks for a switch. Only the SUSPENDED->READY transition asks:
+// Resuming a thread readies it, and like any readied thread it takes the CPU at once only
+// from a lower-priority resumer (KeResumeThread releases the suspend semaphore with
+// RESUME_INCREMENT 0, so it carries no boost). Only the SUSPENDED->READY transition asks:
 // an engine that calls ResumeThread once per main-loop iteration (Discworld Noir, ~11k per
 // frame) would otherwise force a context switch on every one.
 describe("scheduler/resumeThread — switch policy", () => {
-    test("the transition out of SUSPENDED requests a switch", () => {
+    test("the transition out of SUSPENDED preempts a lower-priority resumer", () => {
+        const s = new Scheduler();
+        inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        const t = inject(s, mkThread(2, ThreadState.RUNNING));
+        t.priority = 1;
+        s.suspendThread(t.handle);
+        (s as any).switchRequested = false;
+        s.resumeThread(t.handle);
+        expect(t.state).toBe(ThreadState.READY);
+        expect((s as any).switchRequested).toBe(true);
+    });
+
+    test("an equal-priority resumed thread waits for the resumer to give the CPU up", () => {
         const s = new Scheduler();
         inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
         const t = inject(s, mkThread(2, ThreadState.RUNNING));
@@ -642,7 +660,7 @@ describe("scheduler/resumeThread — switch policy", () => {
         (s as any).switchRequested = false;
         s.resumeThread(t.handle);
         expect(t.state).toBe(ThreadState.READY);
-        expect((s as any).switchRequested).toBe(true);
+        expect((s as any).switchRequested).toBe(false);
     });
 
     test("a resume of an already-runnable thread does not", () => {
@@ -1408,6 +1426,82 @@ describe("scheduler/thread-exit liveness — survivor switched in after a siblin
         return s;
     }
 
+    test.each([0, 3, 4, 5, 6, 13, 14])("a pending switch waits for IRET from vector %i", (vector) => {
+        const s = mkProcSched();
+        const main = inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        (s as any).mainThreadId = main.id;
+        const peer = mkThread(2, ThreadState.READY);
+        peer.context = createInitialContext(0x00402000, 0x00290000);
+        inject(s, peer, { runnable: true });
+        const guards: number[][] = [];
+        s.reportFatalGuard = (code, eip, tid) => { guards.push([code, eip, tid]); };
+        const boot = createBootloader(0x00401000, 0x0028ff00);
+        const idt = new DataView(boot.code.buffer);
+        const gate = boot.idtAddress - boot.loadAddress + vector * 8;
+        const handler = idt.getUint16(gate, true) + idt.getUint16(gate + 6, true) * 0x10000;
+        const cpu = fakeCpu({ eip: handler, esp: 0x0028fef0 });
+        s.requestSwitch();
+
+        s.preemptAtTickBoundary(cpu);
+        expect(guards).toEqual([]);
+        expect(s.hasRunningThread(handler)).toBe(true);
+        expect(s.hasRunningThread(handler - 1)).toBe(false);
+        expect(s.hasRunningThread(PF_HALT_TARGET)).toBe(false);
+        expect(s.getSwitchIntentSnapshot().active).toBe(true);
+        expect(s.getCurrentThreadId()).toBe(main.id);
+        expect(cpu.instruction_pointer[0]).toBe(handler);
+        expect(cpu.reg32[4]).toBe(0x0028fef0);
+
+        const iret = handler + (vector === 13 || vector === 14 ? 18 : 20);
+        expect(boot.code[iret - boot.loadAddress]).toBe(0xcf);
+        expect(s.hasRunningThread(iret + 1)).toBe(false);
+        let polls = 0;
+        s.onPollAsyncRestores = () => { polls++; return false; };
+        for (const pc of [iret - 6, iret - 5, iret]) {
+            cpu.instruction_pointer[0] = pc;
+            s.onThunkBoundary(cpu, ThunkBoundaryKind.GUEST_CODE, 0);
+            s.onTickHook(cpu);
+            s.preemptAtTickBoundary(cpu);
+            expect(s.hasRunningThread(pc)).toBe(true);
+            expect(s.getSwitchIntentSnapshot().active).toBe(true);
+            expect(s.getCurrentThreadId()).toBe(main.id);
+        }
+        expect(polls).toBe(0);
+        expect(guards).toEqual([]);
+
+        cpu.instruction_pointer[0] = 0x00401000;
+        cpu.reg32[4] = 0x0028ff00;
+        s.preemptAtTickBoundary(cpu);
+        expect(s.getCurrentThreadId()).toBe(peer.id);
+        expect(main.context?.eip).toBe(0x00401000);
+    });
+
+    test("the page fault halt loop still reports an unhandled fault", () => {
+        const s = mkProcSched();
+        const main = inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        const pc = PF_HALT_TARGET + 2;
+        const faults: number[][] = [];
+        s.onUnhandledGuestFault = (tid, eip) => { faults.push([tid, eip]); };
+        expect(s.hasRunningThread(pc)).toBe(false);
+        s.preemptAtTickBoundary(fakeCpu({ eip: pc, esp: 0x0028fef0 }));
+        expect(faults).toEqual([[main.id, pc]]);
+    });
+
+    test("an invalid main thread PC outside the handlers still fires the fatal guard", () => {
+        const s = mkProcSched();
+        const main = inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        (s as any).mainThreadId = main.id;
+        const peer = mkThread(2, ThreadState.READY);
+        peer.context = createInitialContext(0x00402000, 0x00290000);
+        inject(s, peer, { runnable: true });
+        const guards: number[][] = [];
+        s.reportFatalGuard = (code, eip, tid) => { guards.push([code, eip, tid]); };
+        const pc = PF_HALT_TARGET + 4;
+        s.requestSwitch();
+        s.preemptAtTickBoundary(fakeCpu({ eip: pc, esp: 0x0028fef0 }));
+        expect(guards).toEqual([[0x4100, pc, main.id]]);
+    });
+
     test("Gap B: current thread reaped (getCurrentThread→null) + runnable survivor → switch to survivor", () => {
         const s = mkProcSched();
         // currentThreadId still points at the reaped (deleted) sibling.
@@ -1778,6 +1872,30 @@ describe("scheduler/preemption quantum is instruction-based (deterministic)", ()
         expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 5 }))).toBe(true);
     });
 
+    test("XP foreground policy extends a normal process quantum and preserves the idle quantum", () => {
+        const flags = globalThis as { __ntForegroundQuantum?: boolean };
+        const oldFlag = flags.__ntForegroundQuantum;
+        const foreground = spyOn(System.getInstance().windowManager, "getForegroundHwnd").mockReturnValue(1);
+        try {
+            flags.__ntForegroundQuantum = true;
+            const s = new Scheduler();
+            const t = mkThread(2, ThreadState.RUNNING);
+            t.lastSwitchInsn = 1000;
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 - 1 }))).toBe(false);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM * 3 }))).toBe(true);
+
+            foreground.mockReturnValue(0);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+
+            foreground.mockReturnValue(1);
+            s.setProcessPriorityClass(0x40);
+            expect((s as any).quantumExpired(t, fakeCpu({ insn: 1000 + QUANTUM }))).toBe(true);
+        } finally {
+            foreground.mockRestore();
+            flags.__ntForegroundQuantum = oldFlag;
+        }
+    });
+
     test("decision is a pure function of instruction state (no wall-clock dependence)", () => {
         const s = new Scheduler();
         const t = mkThread(1, ThreadState.RUNNING);
@@ -1948,6 +2066,30 @@ const CALLER_CONTEXT = {
 };
 
 describe("scheduler/NT delay semantics", () => {
+    test("guest Sleep cannot release a synchronized present without a refresh", () => {
+        const s = new Scheduler();
+        const sleeper = mkBlockableCurrent(s, 1);
+        inject(s, mkThread(2, ThreadState.READY));
+        const original = globalThis.requestAnimationFrame;
+        let refresh!: FrameRequestCallback;
+        globalThis.requestAnimationFrame = cb => { refresh = cb; return 1; };
+        try {
+            framePacer.start();
+            refresh(performance.now());
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(true);
+            s.sleepWithContext(10, 0x401000, 0x10ffa00, CALLER_CONTEXT);
+            expect(sleeper.state).toBe(ThreadState.WAITING);
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(false);
+            refresh(performance.now());
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(true);
+            expect(framePacer.tryReleasePresent(PRESENT_INTERVAL_ONE)).toBe(false);
+        } finally {
+            framePacer.stop();
+            if (original) globalThis.requestAnimationFrame = original;
+            else Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+        }
+    });
+
     test("sole-runnable Sleep(INFINITE) remains blocked without a timeout timer", () => {
         const s = new Scheduler();
         const t = mkBlockableCurrent(s, 1);
@@ -2176,12 +2318,44 @@ describe("scheduler/waitForSingleObjectWithContext — blocked with runnable pee
         const wheel = (s as any).timerWheel as TimerWheel;
         const now = (s as any).timeService.nowMs();
         expect(wheel.nextFireIn(now)).toBeGreaterThan(95);
-        expect(wheel.nextFireIn(now)).toBeLessThanOrEqual(100);
+        // (t0 + 100) - now rounds a few ULPs above 100 for some t0 when the clock has not
+        // moved; Number.EPSILON would round back to 100, so the tolerance is 1e-9 ms.
+        expect(wheel.nextFireIn(now)).toBeLessThanOrEqual(100 + 1e-9);
 
         // Parked with nobody READY/RUNNING ⇒ pollTimeouts' idle pump owns the clock and
         // paces the wait in wall time. Without this the park would freeze virtual time
         // and the deadline could never come due.
         expect((s as any).shouldPumpIdleVirtualTime()).toBe(true);
+    });
+
+    test("on a clock that does not move, a t0 where (t0 + 100) - t0 rounds above 100 still parks for the whole timeout", () => {
+        const T0 = 928.4724737459227;
+        expect((T0 + 100) - T0).toBeGreaterThan(100);
+        const ts = TimeService.getInstance();
+        const mode = ts.getMode();
+        ts.setMode("manual", T0);
+        try {
+            const s = new Scheduler();
+            const t1 = mkBlockableCurrent(s, 1);
+            const sem = s.createSemaphore(0, 1);
+            const ret = s.waitForSingleObjectWithContext(
+                sem,
+                100,
+                0x401000,
+                0x10ffa00,
+                { ecx: 0, edx: 0, ebx: 0, ebp: 0, esi: 0, edi: 0, eflags: 0x202 },
+            );
+            expect(ret).toBe(WAIT_BLOCKED_NO_SWITCH);
+            expect(t1.state).toBe(ThreadState.WAITING);
+            const wheel = (s as any).timerWheel as TimerWheel;
+            const now = (s as any).timeService.nowMs();
+            expect(now).toBe(T0);
+            const fireIn = wheel.nextFireIn(now);
+            expect(fireIn).toBeGreaterThan(100);
+            expect(fireIn).toBeLessThanOrEqual(100 + 1e-9);
+        } finally {
+            ts.setMode(mode);
+        }
     });
 });
 
@@ -2234,12 +2408,12 @@ describe("scheduler/urgent exit — the switched-in thread gets the slice back",
     /** Point the singleton at a private hypercall page; returns the undo. */
     function armPreemption(): () => void {
         const pm = preemptionManager as any;
-        const keys = ["wasmExports", "hpBase", "initialized", "wasmMemoryObj", "wasmMemory", "view",
+        const keys = ["wasmExports", "hpBase", "cycleBudgetBase", "initialized", "wasmMemoryObj", "wasmMemory", "view",
             "sliceGrant", "urgentExitPending", "sliceEndHeld", "sliceResumes"];
         const saved = Object.fromEntries(keys.map((k) => [k, pm[k]]));
         const memory = new WebAssembly.Memory({ initial: 1 });
         Object.assign(pm, { wasmExports: { memory }, wasmMemoryObj: memory, wasmMemory: null, view: null,
-            hpBase: 0x100, initialized: true, sliceResumes: 0 });
+            hpBase: 0x100, cycleBudgetBase: 0x100, initialized: true, sliceResumes: 0 });
         return () => Object.assign(pm, saved);
     }
     function parkAndSwitch(peerEip: number): { s: Scheduler; t2: Thread; cpu: V86Cpu } {

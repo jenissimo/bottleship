@@ -6,25 +6,33 @@ import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
 import { ModuleRegistry, type LoadedPEModule } from "../../src/worker/core/module-registry";
 import { System } from "../../src/worker/core/system";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
-import { registerNativeModulePatcher } from "../../src/worker/core/hooks/native-module-patchers";
+import { registerNativeModulePatcher, unregisterNativeModulePatcher } from "../../src/worker/core/hooks/native-module-patchers";
+import { libHleManager } from "../../src/worker/core/hle-lib/lib-hle-manager";
+import { NATIVE_LEAVES } from "../../src/worker/core/hle-lib/native-leaves";
 import type { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
-import { exports as kernel32, captureModuleRefs, restoreModuleRefs } from "../../src/worker/modules/kernel32/module/module";
+import { exports as kernel32, captureModuleRefs, resetModuleRefs, restoreModuleRefs } from "../../src/worker/modules/kernel32/module/module";
 import {
     captureModuleImages, moduleImagesHooks, restoreModuleImages, verifyModuleImages,
     MODULE_IMAGE_FIELDS, MODULE_IMAGES_SCHEMA, type ModuleImagesState,
 } from "../../src/worker/savestate/participants/module-images";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { RAM_CHUNK_SIZE, writeRamChunks } from "../../src/worker/savestate/ram";
-import { ParticipantRegistry, schemaHash } from "../../src/worker/savestate/participant";
+import { ParticipantRegistry, savestateParticipants, schemaHash } from "../../src/worker/savestate/participant";
+import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { captureSession, newCaptureRun, restoreSession, RestoreFailed, type SavestateTarget } from "../../src/worker/savestate/session";
 import { restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { decodeSavestate } from "../../src/worker/savestate/container";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { sha256HexSync } from "../../src/worker/savestate/sha256";
+import { preserveGlobals } from "./helpers/scoped-globals";
+
+preserveGlobals("__savestates");
 
 const system = System.getInstance();
 const flag = globalThis as { __savestates?: unknown };
 const original = { process: system.process, exe: system.executablePath, tls: system.implicitTlsEntries, flag: flag.__savestates };
+const preemptRanges = (system.scheduler as unknown as { nonPreemptibleRanges: Array<{ base: number; end: number }> }).nonPreemptibleRanges;
+const originalPreemptRanges = [...preemptRanges];
 let hookedName = "";
 let hookMode: "patches" | "declines-after-a-stub" | "throws" = "patches";
 
@@ -50,7 +58,9 @@ afterEach(() => {
     hookMode = "patches";
 });
 afterAll(() => {
-    registerNativeModulePatcher({ id: "savestate-module-images-test", matches: () => false, patch: () => false });
+    unregisterNativeModulePatcher("savestate-module-images-test");
+    preemptRanges.splice(0, preemptRanges.length, ...originalPreemptRanges);
+    resetModuleRefs();
 });
 
 const EXPORT_RVA = 0x1800, IAT_RVA = 0x1340, DATA_RVA = 0x1900;
@@ -188,6 +198,25 @@ async function restoreInto(fresh: Session, state: ModuleImagesState, blobs: Read
     restoreModuleImages(state, files, fresh.registry, fresh.loader);
 }
 
+test("PE registration distinguishes boot imports from a runtime DLL and its dependencies", async () => {
+    const s = session({ ...FILES(), "C:\\APP\\plugin.dll": image({ importDll: "other.dll" }) });
+    const registrations: [string, boolean][] = [];
+    const cpu = {
+        registerCodeRange() {},
+        registerPeImage(name: string, _base: number, _size: number, _file: Uint8Array, runtime: boolean) {
+            registrations.push([name, runtime]);
+        },
+    };
+    system.process = { ...(s.process as object), v86: { cpu } } as never;
+    const exe = image({ importDll: "boot.dll" });
+    new DataView(exe.buffer).setUint32(0x58 + 28, 0x60000, true);
+    await s.loader.loadExecutable(exe);
+    await s.loader.loadDll("plugin.dll");
+    expect(registrations).toEqual([
+        ["boot.dll", false], [system.executableName, false], ["other.dll", true], ["plugin.dll", true],
+    ]);
+});
+
 describe("a DLL loaded at run time is part of the savestate", () => {
     test("the fresh session registers it at the same base without mapping it or running DllMain", async () => {
         const a = await booted(FILES());
@@ -276,10 +305,10 @@ describe("a DLL loaded at run time is part of the savestate", () => {
         const layout = structuredClone(a.captureLayout());
         expect(layout.freeDllRanges.length).toBe(1);
         const b = new ModuleRegistry();
-        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges);
+        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges, layout.lastDllRanges);
         expect(b.captureLayout()).toEqual(layout);
         for (const size of [0x20000, 0x10000, 0x10000]) expect(b.allocateBase(size)).toBe(a.allocateBase(size));
-        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges);
+        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges, layout.lastDllRanges);
         expect(b.captureLayout()).toEqual(layout);
     });
 });
@@ -570,6 +599,36 @@ describe("what a savestate still cannot carry is refused by name at capture", ()
         expect([boot.contentHash, boot.unsaved]).toEqual([undefined, undefined]);
     });
 
+    test("a CRT leaf replaced in place is guest code in the saved RAM: the image stays saveable and comes back replaced", async () => {
+        const leaf = NATIVE_LEAVES[0]!;
+        const LEAF_RVA = 0x1a00;
+        const withLeaf = image({ imports: "GetTickCount", tag: 7 });
+        withLeaf.set(leaf.body, LEAF_RVA - 0x1000 + 0x200);
+        const a = await booted({ ...FILES(), "C:\\APP\\plugin.dll": withLeaf });
+        const manager = libHleManager as unknown as { init: unknown };
+        const before = manager.init;
+        libHleManager.initialize({ dispatcher: {}, thunkGenerator: a.generator, getMemory: () => a.memory } as never);
+        try {
+            const plugin = (await a.loader.loadDll("plugin.dll"))!;
+            const at = plugin.baseAddress + LEAF_RVA;
+            expect(libHleManager.getNativeLeafSites().map(s => [s.name, s.address])).toContainEqual([leaf.name, at]);
+            expect([...a.memory.subarray(at, at + leaf.replacement.length)]).toEqual([...leaf.replacement]);
+            expect(plugin.unsaved).toBeUndefined();
+            expect(plugin.contentHash).toBeDefined();
+            const { state } = capture(a);
+
+            const b = await booted({ ...FILES(), "C:\\APP\\plugin.dll": withLeaf });
+            b.memory.set(a.memory);
+            await restoreInto(b, state);
+            expect(b.registry.getByBase(plugin.baseAddress)!.name).toBe("plugin");
+            expect([...b.memory.subarray(at, at + leaf.replacement.length)]).toEqual([...leaf.replacement]);
+            expect(snapshot(b)).toBe(bytes(state));
+        } finally {
+            libHleManager.resetOnGameSwitch();
+            manager.init = before;
+        }
+    });
+
     test("the same hook on a start image is not a refusal", async () => {
         flag.__savestates = true;
         const a = session(FILES());
@@ -628,12 +687,15 @@ describe("field policies", () => {
         const { state } = capture(a);
         expect(Object.keys(state).sort()).toEqual(MODULE_IMAGES_SCHEMA.state);
         const before = bytes(state);
-        a.registry.restoreLayout(0x70000, []);
+        a.registry.restoreLayout(0x70000, [], []);
         const layout = snapshot(a);
         expect(layout).not.toBe(before);
-        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]]);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], []);
         const free = snapshot(a);
         expect(free).not.toBe(layout);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], [["c:\\app\\plugin.dll", 0x50000, 0x10000]]);
+        expect(snapshot(a)).not.toBe(free);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], []);
         for (const key of MODULE_IMAGES_SCHEMA.tls) {
             const entry = { tlsIndex: 1, templateStart: 2, templateSize: 3, zeroFillSize: 4, moduleName: "plugin" };
             system.implicitTlsEntries = [entry];
@@ -643,7 +705,7 @@ describe("field policies", () => {
         }
         system.implicitTlsEntries = [];
         expect(snapshot(a)).toBe(free);
-        const stubs = { heap: STUBS(1), crt: STUBS(2), caseFold: STUBS(3), locale: STUBS(4), mbwc: STUBS(5), mbwcDeclined: false, math: STUBS(6) } as unknown as InlineStubState;
+        const stubs = { heap: STUBS(1), crt: STUBS(2), caseFold: STUBS(3), locale: STUBS(4), mbwc: STUBS(5), mbwcDeclined: false, math: STUBS(6), teb: STUBS(7) } as unknown as InlineStubState;
         a.loader.restoreInlineStubs(stubs);
         expect(a.loader.captureInlineStubs()).toEqual(stubs);
         const withStubs = snapshot(a);
@@ -654,6 +716,15 @@ describe("field policies", () => {
     });
 
     test("the schema is pinned", () => {
-        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("d20656b52f2472e7");
+        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("f34a9f3e18dd9b62");
+    });
+
+    test("a snapshot from before the last bases were kept still loads", () => {
+        registerCoreParticipants();
+        const { lastDllRanges, ...old } = capture(session({})).state;
+        expect(lastDllRanges).toEqual([]);
+        const migration = savestateParticipants.migrationFor("module-images", { version: 2, schemaHash: "1bddd228a57c6e8c" })!;
+        expect(migration.migrate(old as unknown as SaveValue)).toEqual({ ...old, lastDllRanges: [] } as unknown as SaveValue);
+        expect(savestateParticipants.migrationFor("module-images", { version: 2, schemaHash: "unknown" })).toBeUndefined();
     });
 });

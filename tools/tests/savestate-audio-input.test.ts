@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { WinMM, WINMM_FIELDS, WINMM_TIMER_FIELDS, type WinMMState } from "../../src/worker/modules/winmm";
 import { resetWinmmJoystick } from "../../src/worker/modules/winmm-joystick";
@@ -66,8 +66,61 @@ describe("winmm", () => {
         (w.mmioHandles as Map<number, unknown>).set(1, {});
         expect(() => w.captureSavestate()).toThrow("MMIO");
         (w.mmioHandles as Map<number, unknown>).clear();
-        (w.pendingTimerCallbacks as unknown[]).push({});
-        expect(() => w.captureSavestate()).toThrow("timer callback");
+        (w.pendingTimerCallbacks as unknown[]).push({ callbackAddr: 1, timerId: 0, dwUser: 0, onReturn: () => undefined });
+        expect(() => w.captureSavestate()).toThrow("winmm: a posted callback with a completion is queued or running; try saving again");
+    });
+
+    test("queued timer callbacks are saved in order: a live timer by its id, an expired one-shot with its record, and both are delivered after a restore", () => {
+        const w = winmm();
+        const live = (w.timers as Map<number, Record<string, unknown>>).get(3)!;
+        const oneShot = { wTimerID: 9, wheelId: 0, isPeriodic: false, mode: 0, callbackOrEvent: 0x402000, dwUser: 5, delayMs: 30 };
+        const queue = w.pendingTimerCallbacks as unknown[];
+        queue.push({ callbackAddr: 0x401000, timerId: 3, dwUser: 9, sourceTimer: live });
+        queue.push({ callbackAddr: 0x402000, timerId: 9, dwUser: 5, sourceTimer: oneShot });
+        queue.push({ callbackAddr: 0x403000, timerId: 0x20000003, dwUser: 6, args: [0x20000003, 0x3bd, 6, 0x1100, 0] });
+        queue.push({ callbackAddr: 0x401000, timerId: 3, dwUser: 9, sourceTimer: live });
+        w.dispatchingTimerCallback = live;
+        const saved = w.captureSavestate();
+        expect(saved.queued).toEqual([
+            { callback: 0x401000, timerId: 3, dwUser: 9, args: null, timer: 3, expired: null },
+            { callback: 0x402000, timerId: 9, dwUser: 5, args: null, timer: null, expired: oneShot },
+            { callback: 0x403000, timerId: 0x20000003, dwUser: 6, args: [0x20000003, 0x3bd, 6, 0x1100, 0], timer: null, expired: null },
+            { callback: 0x401000, timerId: 3, dwUser: 9, args: null, timer: 3, expired: null },
+        ]);
+        const fresh = new WinMM() as WinMM & Internals;
+        fresh.restoreSavestate(structuredClone(saved));
+        expect(bytes(fresh.captureSavestate())).toBe(bytes(saved));
+        expect(fresh.dispatchingTimerCallback).toBeNull();
+        const restoredLive = (fresh.timers as Map<number, unknown>).get(3);
+        const order: Array<[number, unknown]> = [];
+        for (;;) {
+            const cb = (fresh.shiftPendingCallback as () => { callbackAddr: number; sourceTimer?: unknown; args?: number[] } | undefined).call(fresh);
+            if (!cb) break;
+            order.push([cb.callbackAddr, cb.sourceTimer === restoredLive ? "live" : cb.sourceTimer ? (cb.sourceTimer as { wTimerID: number }).wTimerID : cb.args?.[1]]);
+        }
+        expect(order).toEqual([[0x401000, "live"], [0x402000, 9], [0x403000, 0x3bd], [0x401000, "live"]]);
+        expect((fresh.timers as Map<number, unknown>).has(9)).toBe(false);
+
+        const broken = structuredClone(saved);
+        broken.timers = [];
+        expect(() => (new WinMM() as WinMM & Internals).restoreSavestate(broken)).toThrow("winmm: the queued callback of timer 3 names a timer the snapshot does not have");
+    });
+
+    test("fifty rounds of queue, capture and restore keep the queue at its saved length and leave no running callback behind", () => {
+        let w = winmm();
+        for (let round = 0; round < 50; round++) {
+            (w.pendingTimerCallbacks as unknown[]).push({ callbackAddr: 0x401000, timerId: 3, dwUser: 9, sourceTimer: (w.timers as Map<number, unknown>).get(3) });
+            const saved = w.captureSavestate();
+            expect(saved.queued.length).toBe(1);
+            const fresh = new WinMM() as WinMM & Internals;
+            fresh.restoreSavestate(structuredClone(saved));
+            expect((fresh.shiftPendingCallback as () => unknown).call(fresh)).toBeDefined();
+            expect((fresh.shiftPendingCallback as () => unknown).call(fresh)).toBeUndefined();
+            expect(fresh.hasPendingCallbacks()).toBe(false);
+            w = fresh;
+        }
+        expect((w.timers as Map<number, unknown>).size).toBe(1);
+        expect(w.captureSavestate().queued).toEqual([]);
     });
 
     test("refuses an open MCI device and a running timer callback", () => {
@@ -76,10 +129,13 @@ describe("winmm", () => {
         expect(() => w.captureSavestate()).toThrow("MCI");
         w.mci = null;
         w.dispatchingTimerCallback = (w.timers as Map<number, unknown>).get(3);
-        expect(() => w.captureSavestate()).toThrow("timer callback");
+        w.hasActiveTimerCallbackInFlight = () => true;
+        expect(() => w.captureSavestate()).toThrow("winmm: a multimedia timer callback is running; try saving again");
+        w.hasActiveTimerCallbackInFlight = () => false;
+        expect(() => w.captureSavestate()).not.toThrow();
         w.dispatchingTimerCallback = null;
         w.dispatchingPosted = true;
-        expect(() => w.captureSavestate()).toThrow("timer callback");
+        expect(() => w.captureSavestate()).toThrow("posted callback");
     });
 
     test("every instance field has a policy", () => {
@@ -103,8 +159,9 @@ describe("winmm", () => {
                     },
                     writeCursor: 12, dataLength: 131072, loopMode: -1, volume: -300, pan: 40, tail: new Uint8Array([9, 8]),
                 }],
-                waveDone: [{ callback: 0x403000, args: [0x20000003, 0x3bd, 6, 0x1100, 0] }],
+                queued: [{ callback: 0x403000, timerId: 0x20000003, dwUser: 6, args: [0x20000003, 0x3bd, 6, 0x1100, 0], timer: null, expired: null }],
                 playSound: { id: 0x50000002, channels: 1, sampleRate: 8000, bitsPerSample: 8, loop: true, playCursor: 3, pcm: new Uint8Array([1, 2, 3, 4, 5, 6]) },
+                midiOut: null,
             };
             expect(Object.keys(values).sort()).toEqual(Object.keys(winmm().captureSavestate()).sort());
             for (const [field, value] of Object.entries(values) as Array<[keyof WinMMState, unknown]>) {
@@ -127,7 +184,7 @@ describe("winmm", () => {
     });
 
     test("WinMMState keys", () => {
-        const keys: Array<keyof WinMMState> = ["timers", "nextTimerId", "periodRefCounts", "nextWaveOutId", "nextMMIOHandle", "nextPlaySoundId", "timerThreadId", "timerThreadHandle", "timerWakeEvent", "joystick", "waveOut", "playSound", "waveDone"];
+        const keys: Array<keyof WinMMState> = ["timers", "nextTimerId", "periodRefCounts", "nextWaveOutId", "nextMMIOHandle", "nextPlaySoundId", "timerThreadId", "timerThreadHandle", "timerWakeEvent", "joystick", "waveOut", "playSound", "queued", "midiOut"];
         expect(Object.keys(winmm().captureSavestate()).sort()).toEqual([...keys].sort());
     });
 });
@@ -260,18 +317,28 @@ describe("dsound", () => {
         });
     });
 
-    test("refuses a locked buffer and capture buffers", () => {
+    test("refuses capture buffers", () => {
         const d = dsound();
-        const b = ((d.objects as Map<number, { buffer: Record<string, unknown> }>).get(0x5100)!).buffer;
-        b.lockFirstSize = 8;
-        expect(() => d.captureSavestate()).toThrow("locked");
-        b.lockFirstSize = undefined;
         (d.objects as Map<number, unknown>).set(0x5200, { type: "capture", refCount: 1, capture: {} });
         expect(() => d.captureSavestate()).toThrow("capture buffers");
     });
 });
 
 describe("dinput", () => {
+    test("restores both released version-one schemas and rejects unknown schemas", () => {
+        const unregister = new DInput().registerSavestate();
+        try {
+            const from = (schemaHash: string) => savestateParticipants.migrationFor("dinput", { version: 1, schemaHash });
+            expect(from("d7eaf2cafce58a42")).toBeDefined();
+            expect(from("444accd3b36d124d")).toBeDefined();
+            expect(from("0000000000000000")).toBeUndefined();
+            const state = savestateParticipants.all().find(x => x.id === "dinput")!.capture({} as never);
+            expect(from("d7eaf2cafce58a42")!.migrate(state)).toEqual(state);
+        } finally {
+            unregister();
+        }
+    });
+
     class Plain extends BaseComObject {
         constructor() {
             super("00000000-0000-0000-c000-000000000046", 0);
@@ -319,13 +386,76 @@ describe("dinput", () => {
             deviceType: "joystick", dataFormat: "joystick", isDI8: true, dataSize: 80, acquired: false, inputLost: true,
             exclusive: true, lastMouseX: 11, lastMouseY: 12, notifyEvent: 0x4c, isActionMapped: true,
             actionMap: [{ dwSemantic: 1, dwObjID: 2, uAppData: 3, lastValue: 0 }], actionMapGuid: "{map}", seq: 99,
-            mousePollPrevButtons: 3,
+            mousePollPrevButtons: 3, axisRanges: [-10000, 10000, -500, 500, 0, 65535, 0, 255],
+            customFormat: [{ sourceOffset: 0, offset: 12, width: 4 }],
         };
         expect(Object.keys(values).sort()).toEqual(SAVED_INPUT_DEVICE_KEYS.filter(k => k !== "base").sort());
         for (const [field, value] of Object.entries(values) as Array<[keyof SavedInputDevice, unknown]>) {
             const saved = { ...DirectInputDeviceObject.captureObject(device()), [field]: value } as SavedInputDevice;
             const back = DirectInputDeviceObject.restoreObject(structuredClone(saved));
             expect({ field, value: bytes(DirectInputDeviceObject.captureObject(back)[field]) }).toEqual({ field, value: bytes(value) });
+        }
+    });
+
+    test("version 1 input devices restore with the default joystick range", () => {
+        const input = new DInput();
+        const unregister = input.registerSavestate();
+        try {
+            const v1 = { version: 1, schemaHash: "d7eaf2cafce58a42" };
+            expect(savestateParticipants.migrationFor("dinput", v1)).toBeDefined();
+            const saved = DirectInputDeviceObject.captureObject(device());
+            saved.deviceType = "joystick";
+            delete saved.axisRanges;
+            const back = DirectInputDeviceObject.restoreObject(saved);
+            expect(back.axisRanges).toBeNull();
+            expect(back.bufferedValue(0, 0)).toBe(32768);
+        } finally {
+            unregister();
+        }
+    });
+
+    test("old input snapshots default to the standard layout; custom layouts survive restore", () => {
+        const d = device();
+        d.customFormat = [{ sourceOffset: 0x11, offset: 12, width: 1 }];
+        const saved = DirectInputDeviceObject.captureObject(d);
+        const back = DirectInputDeviceObject.restoreObject(saved);
+        expect(back.customFormat).toEqual(d.customFormat);
+        expect(back.customFormat).not.toBe(d.customFormat);
+        delete saved.customFormat;
+        expect(DirectInputDeviceObject.restoreObject(saved).customFormat).toBeNull();
+    });
+
+    test("a restored acquired keyboard signals its saved notification when input is buffered", () => {
+        const system = System.getInstance();
+        const input = system.inputManager;
+        const savedInput = input.captureDInputBuffers();
+        const fresh = new DInput();
+        const unregister = fresh.registerSavestate();
+        const setEvent = spyOn(system.scheduler, "setEvent").mockImplementation(() => true);
+        try {
+            const participant = savestateParticipants.all().find(x => x.id === "dinput")!;
+            input.setDInputKeyboardBufferSize(16);
+            const saved = participant.capture({} as never);
+            const savedDevice = DirectInputDeviceObject.captureObject(device());
+            const event = 0x30004;
+            DirectInputDeviceObject.restoreObject({ ...savedDevice, notifyEvent: event });
+            participant.restore(saved, {} as never);
+
+            const VK_RIGHT = 0x27;
+            const oldKey = input.keyStates[VK_RIGHT];
+            try {
+                input.keyStates[VK_RIGHT] = 0x80;
+                (input as unknown as { _bufferDInputKeyboardEvents(): void })._bufferDInputKeyboardEvents();
+                expect(input.drainDInputKeyboardEvents(1)[0]?.dwOfs).toBe(0xcd);
+                expect(setEvent).toHaveBeenCalledWith(event);
+            } finally {
+                input.keyStates[VK_RIGHT] = oldKey;
+            }
+        } finally {
+            fresh.reset();
+            unregister();
+            setEvent.mockRestore();
+            input.restoreDInputBuffers(savedInput);
         }
     });
 

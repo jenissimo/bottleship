@@ -7,6 +7,7 @@
 
 import { windows, getAbsoluteWindowPosition, type WindowInfo } from "../modules/user32/shared-state";
 import { HarnessError, HarnessErrorCode } from "./rpc";
+import { isClickable } from "./awaiting-input";
 
 /** One described control/window with GLOBAL rect + click center. */
 export interface DlgControlInfo {
@@ -40,15 +41,6 @@ export function describeDlgControl(hwnd: number, w: WindowInfo): DlgControlInfo 
         style: (w.style ?? 0) >>> 0,
         exStyle: (w.exStyle ?? 0) >>> 0,
     };
-}
-
-/** Classes a click can actually do something with. A Static whose text merely
- *  MENTIONS a button ("To Play … click on New Game") is not the button. */
-const CLICKABLE_CLASSES = new Set(["button", "combobox", "listbox", "edit",
-    "msctls_trackbar32", "scrollbar"]);
-
-function isClickable(w: WindowInfo): boolean {
-    return CLICKABLE_CLASSES.has((w.systemControlClass ?? "").trim().toLowerCase());
 }
 
 /** Title as a user reads it off the screen: mnemonic '&' collapsed, trimmed. */

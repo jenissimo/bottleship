@@ -10,6 +10,8 @@ import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { GUEST_COMPUTER_NAME, GUEST_WORKGROUP_NAME } from "../core/guest-identity";
+import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
+import type { SaveValue } from "../savestate/value-codec";
 
 // NRC_ENVNOTDEF — NetBIOS environment not defined (no redirector loaded)
 const NRC_ENVNOTDEF = 0x05;
@@ -17,6 +19,7 @@ const NRC_ENVNOTDEF = 0x05;
 const NERR_Success = 0;
 const ERROR_INVALID_LEVEL = 124;
 const ERROR_NOT_ENOUGH_MEMORY = 8;
+const ERROR_NOT_SUPPORTED = 50;
 /** lmcons.h PLATFORM_ID_NT / PLATFORM_ID_DOS. */
 const PLATFORM_ID_DOS = 300;
 const PLATFORM_ID_NT = 500;
@@ -32,19 +35,42 @@ const VER_PLATFORM_WIN32_NT = 2;
  */
 const WKSTA_INFO_SIZE: Record<number, number> = { 100: 20, 101: 24, 102: 28 };
 
+export const NETAPI32_FIELDS = {
+    name: 'transient', exports: 'host', allocated: 'save',
+} as const satisfies Record<string, FieldPolicy>;
+
+export interface Netapi32State { allocated: number[] }
+
+export const NETAPI32_SCHEMA = { module: NETAPI32_FIELDS, state: stateKeys<Netapi32State>({ allocated: true }) };
+
 export class Netapi32 implements IModule {
     name = "netapi32";
     exports: Record<string, ThunkImplementation> = {};
 
-    /** Game switch: the addresses in `allocated` belong to the old address space. */
-    reset(): void { this.resetAllocated?.(); }
+    /** Blocks handed out by a Net*GetInfo, keyed by the pointer the caller received. */
+    private allocated = new Set<number>();
 
-    private resetAllocated: (() => void) | null = null;
+    /** Game switch: the addresses in `allocated` belong to the old address space. */
+    reset(): void { this.allocated.clear(); }
+
+    captureSavestate(): Netapi32State {
+        return { allocated: [...this.allocated] };
+    }
+
+    restoreSavestate(s: Netapi32State): void {
+        this.allocated = new Set(s.allocated);
+    }
+
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'netapi32', version: 1, order: 80, covers: ['netapi32'], schema: NETAPI32_SCHEMA as unknown as SaveValue,
+            capture: () => this.captureSavestate() as unknown as SaveValue,
+            restore: (saved) => this.restoreSavestate(saved as unknown as Netapi32State),
+        });
+    }
 
     initialize(process: Process): void {
-        /** Blocks handed out by a Net*GetInfo, keyed by the pointer the caller received. */
-        const allocated = new Set<number>();
-        this.resetAllocated = () => allocated.clear();
+        if (savestatesEnabled()) this.registerSavestate();
 
         // UCHAR NETBIOSAPI Netbios(PNCB pncb)
         this.exports["Netbios"] = (_ctx, _mem, args) => {
@@ -52,6 +78,8 @@ export class Netapi32 implements IModule {
             if (pncb) Mem.writeUint8(pncb + 1, NRC_ENVNOTDEF); // ncb_retcode
             return NRC_ENVNOTDEF;
         };
+
+        this.exports["NetStatisticsGet"] = () => ERROR_NOT_SUPPORTED;
 
         // NET_API_STATUS NetWkstaGetInfo(LMSTR servername, DWORD level, LPBYTE *bufptr)
         this.exports["NetWkstaGetInfo"] = (_ctx, _mem, args) => {
@@ -98,7 +126,7 @@ export class Netapi32 implements IModule {
                 process.memory.free(block);
                 return ERROR_NOT_ENOUGH_MEMORY;
             }
-            allocated.add(block >>> 0);
+            this.allocated.add(block >>> 0);
             return NERR_Success;
         };
 
@@ -107,7 +135,7 @@ export class Netapi32 implements IModule {
         // than passed to the allocator — freeing a foreign block would corrupt the heap.
         this.exports["NetApiBufferFree"] = (_ctx, _mem, args) => {
             const buffer = args[0] >>> 0;
-            if (buffer && allocated.delete(buffer)) process.memory.free(buffer);
+            if (buffer && this.allocated.delete(buffer)) process.memory.free(buffer);
             return NERR_Success;
         };
     }

@@ -28,13 +28,18 @@ import {
     type NonTickKind, type WorkerTimeSnapshot,
 } from "../../core/worker-time-accounting";
 import type { SabIoSource } from "../../runtime/filesystem/sab-io-source";
+import { execHealth } from "../../core/execution-health";
+import { System } from "../../core/system";
 
 type IoSnapshot = ReturnType<SabIoSource["stats"]>;
 
 /** The SAB slice of a window, or null when no SAB source exists to count it. */
 export interface SabDelta { waitMs: number; requests: number }
 
-interface IdleMark { time: WorkerTimeSnapshot; io: IoSnapshot | null }
+/** Host yields by who asked for them (scheduler yieldStats), monotonic. */
+export type YieldCounters = ReadonlyMap<string, { count: number; totalMs: number }>;
+
+interface IdleMark { time: WorkerTimeSnapshot; io: IoSnapshot | null; yields: YieldCounters }
 
 let mark: IdleMark | null = null;
 
@@ -42,7 +47,20 @@ function sabIo(): SabIoSource | null {
     return (globalThis as unknown as { __wgbSabIo?: SabIoSource }).__wgbSabIo ?? null;
 }
 
+function yieldCounters(): YieldCounters {
+    return System.getInstance().scheduler?.snapshotYieldStats() ?? new Map();
+}
+
 const round = (v: number, d = 2): number => +v.toFixed(d);
+
+/** The yields of a window, longest first: which guest wait the time between ticks belongs to. */
+export function yieldsBySource(
+    before: YieldCounters, after: YieldCounters,
+): Array<{ source: string; ms: number; count: number }> {
+    return [...after].map(([source, s]) => ({
+        source, ms: round(s.totalMs - (before.get(source)?.totalMs ?? 0)), count: s.count - (before.get(source)?.count ?? 0),
+    })).filter((r) => r.count > 0).sort((a, b) => b.ms - a.ms);
+}
 
 export type IdlePartition =
     | { ok: false; refuse: string; code: string }
@@ -155,11 +173,15 @@ export function computeIdlePartition(
 }
 
 export function registerIdleCommands(svc: HarnessService): void {
+    /** execHealth() — what the stats overlay and the slow-execution hint see: smoothed busy
+     *  MIPS, the last window's busy share, live JIT mode, and the hint detector's state. */
+    svc.register("execHealth", () => execHealth.snapshot());
+
     /** idleMark() — open the window. The ledgers are monotonic, so a report is a
      *  difference; without a mark, boot's own multi-second stalls dominate every read. */
     svc.register("idleMark", () => {
         const src = sabIo();
-        mark = { time: workerTime.snapshot(), io: src ? src.stats() : null };
+        mark = { time: workerTime.snapshot(), io: src ? src.stats() : null, yields: yieldCounters() };
         return { marked: true, atMs: round(mark.time.atMs), ticks: mark.time.ticks, sabIoArmed: !!src };
     });
 
@@ -173,6 +195,7 @@ export function registerIdleCommands(svc: HarnessService): void {
             : null;
         const out = computeIdlePartition(mark.time, workerTime.snapshot(), sab);
         if (!out.ok) throw new HarnessError(out.refuse, out.code);
-        return out.armed ? out.report : { armed: false, windowMs: out.windowMs, reason: out.reason };
+        const yields = yieldsBySource(mark.yields, yieldCounters());
+        return out.armed ? { ...out.report, yields } : { armed: false, windowMs: out.windowMs, reason: out.reason, yields };
     });
 }

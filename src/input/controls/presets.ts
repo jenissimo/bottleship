@@ -174,52 +174,57 @@ const dpadButtonsPortrait = layout("dpad-buttons", "D-pad + Buttons", "portrait"
 // Titles that poll a joystick (DirectInput / winmm). Indices are XInput order,
 // which is what the SAB gamepad button slot carries.
 
-const padWidgets = (
-    stick: number, face: number, shoulder: number, util: number, portrait = false,
-): ControlWidget[] => {
-    const baseY = portrait ? 0.1 : 0.05;
-    // The face diamond shares the stick's vertical centre — the two thumbs rest at
-    // the same height on a real pad, and any offset reads as a mistake. Derived, so
-    // it stays true when the sizes change.
-    const cy = baseY + stick / 2;
-    // One face width between opposite buttons: adjacent, never overlapping (the
-    // 48 px hit floor already grows the targets past their chrome).
+function padWidgets(portrait: boolean): ControlWidget[] {
+    // Separate the analog axes and the POV hat. Many games only navigate
+    // menus with the hat, even when they take analog steering in a race.
+    const cx = portrait ? 0.235 : 0.21;
+    const cy = portrait ? 0.225 : 0.23;
+    const face = portrait ? 0.14 : 0.13;
     const step = face;
-    const row = (centre: number): number => centre - face / 2;
-    // Landscape: shoulders along the top of the side bars. Portrait has no top bar, so
-    // they ride the top edge of the deck instead (bottom-anchored, above the clusters).
-    const topY = portrait ? baseY + stick + 0.06 : 0.03;
-    const topL: Anchor = portrait ? "bl" : "tl";
-    const topR: Anchor = portrait ? "br" : "tr";
-    const shoulderH = shoulder * 0.7;
+    const stick = portrait ? 0.38 : 0.36;
+    const aux = portrait ? 0.245 : 0.31;
+    const row = portrait ? 0.443 : 0.465;
+    const side = portrait ? 0.04 : cx - aux / 2;
+    const diamond = (id: string, button: number, x: number, y: number) =>
+        btn("pad-" + id.toLowerCase(), pad(button), id, "br", x - face / 2, y - face / 2, face);
+    const top = (right: boolean, label: string, button: number, order: number): ControlWidget => {
+        const utility = order === 2;
+        const w = portrait ? (utility ? 0.16 : 0.2) : 0.123;
+        const h = portrait ? 0.13 : 0.14;
+        const x = portrait ? (utility ? 0.317 : 0.027 + order * 0.225) : 0.013 + order * 0.137;
+        const y = portrait ? (utility ? 0.5 : 0.715) : 0.03;
+        const anchor = portrait ? (right ? "br" : "bl") : (right ? "tr" : "tl");
+        return {
+            kind: "button", id: "pad-" + label.toLowerCase(), label, bind: pad(button),
+            rect: { anchor, x, y, w, h, region: "letterbox" },
+        };
+    };
     return [
-    area("play"),
-    {
-        kind: "stick", id: "lstick", out: "pad", axis: 0,
-        rect: { anchor: "bl", x: 0.03, y: baseY, w: stick, h: stick, region: "letterbox" },
-        deadzone: 0.18, recenter: true, float: true,
-    },
-    btn("pad-a", pad(0), "A", "br", row(0.215), row(cy - step), face),
-    btn("pad-b", pad(1), "B", "br", row(0.215 - step), row(cy), face),
-    btn("pad-x", pad(2), "X", "br", row(0.215 + step), row(cy), face),
-    btn("pad-y", pad(3), "Y", "br", row(0.215), row(cy + step), face),
-    {
-        kind: "button", id: "pad-lb", bind: pad(4), label: "LB",
-        rect: { anchor: topL, x: 0.03, y: topY, w: shoulder, h: shoulderH, region: "letterbox" },
-    },
-    {
-        kind: "button", id: "pad-rb", bind: pad(5), label: "RB",
-        rect: { anchor: topR, x: 0.03, y: topY, w: shoulder, h: shoulderH, region: "letterbox" },
-    },
-    // Centred on the shoulder row, not top-aligned with it: the two are different
-    // heights, and equal top insets put their centres visibly out of line.
-    btn("pad-back", pad(8), "Back", topL, 0.05 + shoulder, topY + (shoulderH - util) / 2, util),
-    btn("pad-start", pad(9), "Start", topR, 0.05 + shoulder, topY + (shoulderH - util) / 2, util),
+        area("play"),
+        {
+            kind: "stick", id: "lstick", out: "pad", axis: 0,
+            rect: { anchor: "bl", x: cx - stick / 2, y: cy - stick / 2, w: stick, h: stick, region: "letterbox" },
+            deadzone: 0.16,
+        },
+        {
+            kind: "dpad", id: "pad-hat", diagonals: true,
+            binds: { up: pad(12), down: pad(13), left: pad(14), right: pad(15) },
+            rect: { anchor: "bl", x: side, y: row, w: aux, h: aux, region: "letterbox" },
+        },
+        {
+            kind: "stick", id: "rstick", out: "pad", axis: 2,
+            rect: { anchor: "br", x: side, y: row, w: aux, h: aux, region: "letterbox" },
+            deadzone: 0.16,
+        },
+        diamond("A", 0, cx, cy - step), diamond("B", 1, cx - step, cy),
+        diamond("X", 2, cx + step, cy), diamond("Y", 3, cx, cy + step),
+        top(false, "LB", 4, 0), top(false, "LT", 6, 1), top(false, "Back", 8, 2),
+        top(true, "RB", 5, 0), top(true, "RT", 7, 1), top(true, "Start", 9, 2),
     ];
-};
+}
 
-const padLandscape = layout("pad", "Gamepad", "landscape", "direct", padWidgets(0.36, 0.13, 0.2, 0.13));
-const padPortrait = layout("pad", "Gamepad", "portrait", "direct", padWidgets(0.42, 0.16, 0.24, 0.15, true));
+const padLandscape = layout("pad", "Gamepad", "landscape", "direct", padWidgets(false));
+const padPortrait = layout("pad", "Gamepad", "portrait", "direct", padWidgets(true));
 
 export const PRESET_IDS = ["pointer", "pointer-rmb", "wasd-look", "dpad-buttons", "pad"] as const;
 export type PresetId = (typeof PRESET_IDS)[number];

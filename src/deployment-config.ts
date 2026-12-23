@@ -7,10 +7,11 @@
  * regardless of what other engines advertise. That is a deployment decision, so it lives in
  * a file the operator writes, not in the engine's support logic.
  *
- * Absent file = no policy, which is what the public build serves.
+ * Absent file = no policy. The public build configures a shared General MIDI bank.
  */
 
 export interface DeploymentConfig {
+    keyMap?: "physical";
     /** Browser names (as detectBrowserName reports them) allowed to run games here. */
     allowedBrowsers?: string[];
     /** Shown instead of the app when the browser is not on the list. */

@@ -11,12 +11,27 @@ How the networking stack works inside is described in
 ## Play together
 
 1. Open BottleShip (for example https://bottleship.happydog.games) and load the game.
-2. Open **Settings → Network**, enter the LAN server address and a room name, and
-   connect. The status shows when the connection is ready.
-3. Send the others an invite: **Copy invite link** puts the server and room into the
-   page URL. Opening the link fills in the same settings.
-4. In the game, use its LAN or TCP/IP multiplayer menu. One player hosts, the others
-   look for games on the local network and join.
+2. In the game, open its LAN or TCP/IP multiplayer menu. The first time the game
+   reaches for the network (it searches for games, hosts one or connects to an
+   address), BottleShip pauses it and asks: **Create room**, **Join room** or
+   **Not now**. Nothing is sent to the relay server before you choose.
+3. Whoever creates the room sends the others **Copy link for a friend**. For a game
+   from the library the link opens the same game and the same room; for a game you
+   loaded yourself it carries only the room, and your friend needs their own copy.
+   Opening the link preselects the room, so joining is one click. A room name typed
+   or pasted into **Join room** works too.
+4. One player hosts, the others look for games on the local network and join.
+
+Rooms are public: anyone who knows the room name can join it. **Not now** leaves the
+game as on a computer without a network (it finds no games, and connecting to
+another address fails); BottleShip does not ask again until the page is reloaded.
+**Remember for this game** keeps the answer for that game in this browser. Traffic
+that stays inside the game itself (a launcher talking to its game, a single-player
+game talking to its own local server) never asks. The network indicator in the top
+bar shows the room and opens the same panel (copy the link, disconnect).
+**Settings → Network** can also connect ahead of time; that counts as the answer.
+
+The server is the deployment's default; **Advanced** in the dialog changes it.
 
 Everyone needs the same game and the same game version. Each player gets a stable
 virtual IPv4 (and IPX) address; games that ask you to type the host's address accept
@@ -25,6 +40,28 @@ the host's virtual IP, which the host's game usually shows in its lobby.
 If the connection drops, the virtual address stays the same, but running games lose
 their established connections. Rejoin the game after reconnecting.
 
+## Room chat and voice
+
+Open the network indicator after joining a room. **Room chat** sends plain text to
+the people currently connected, using their virtual LAN address as the sender
+label. The server keeps no chat history. A tab shows its last 100 messages and
+clears them when its relay connection closes.
+
+**Join voice** asks for microphone permission and connects browsers directly via
+WebRTC. You can mute the mic, leave voice, or close the panel while you play.
+Leaving the room stops the microphone and closes the calls. Voice supports up to
+six participants and requires HTTPS or localhost. Screen readers can read new
+chat messages, and typing in the chat field stays in the host UI.
+
+The relay carries room messages and voice setup. Audio travels directly between
+voice participants, who can learn each other's network addresses. The client uses
+public Google STUN by default. Set `VITE_ROOM_VOICE_STUN_URL` to your STUN server,
+or an empty string for local networks. A configured TURN server can forward encrypted audio when a direct path is
+unavailable. Invite-only rooms can use it by default when the operator enables TURN.
+An operator can also opt in to TURN for public, name-only rooms. Room text and game
+traffic continue to use the LAN relay. Both client and relay must support room
+communications. See the [voice operations guide](multiplayer-voice-operations.md).
+
 ## Run your own server
 
 The LAN server is `bottleship-lan`, a small Rust program in
@@ -32,18 +69,30 @@ The LAN server is `bottleship-lan`, a small Rust program in
 From the repository root:
 
 ```sh
-cargo run --release --locked --manifest-path packages/lan-rust/Cargo.toml -- --host 127.0.0.1 --port 9001
+cargo run --release --locked --manifest-path packages/lan-rust/Cargo.toml -- --host 127.0.0.1 --port 9001 --public-rooms
 ```
+
+These quick-start commands explicitly enable public, name-only rooms. The default is private rooms with signed invitations; see [multiplayer access and security](multiplayer-security.md) for mixed room policies, key setup and gateway permissions.
 
 Then use `http://127.0.0.1:9001` as the server address. `GET /health` answers
 `{"service":"bottleship-lan","version":1}`.
+
+A BottleShip build offers a default server only when one is configured: set
+`VITE_LAN_SERVER` (an HTTP(S) origin, for example `https://lan.example.org`) in the
+build environment — for Cloudflare Pages, in the project's environment variables.
+Without it the dialog asks for an address. The server must list the site's origin in
+`allowedOrigins` (or `--origin`); a server that refuses the origin is reported as
+"This server doesn't accept connections from this site" rather than as unreachable.
 
 To let other machines on your network connect, listen on all interfaces and give the
 others your machine's address:
 
 ```sh
-cargo run --release --locked --manifest-path packages/lan-rust/Cargo.toml -- --host 0.0.0.0 --port 9001
+cargo run --release --locked --manifest-path packages/lan-rust/Cargo.toml -- --host 0.0.0.0 --port 9001 --public-rooms
 ```
+
+For a server on the internet, [deploy/lan](../deploy/lan/README.md) has a Docker Compose
+setup behind an HTTPS reverse proxy.
 
 When BottleShip itself is served over HTTPS (as the public site is), the browser only
 connects to an HTTPS server. Put the relay behind an HTTPS reverse proxy that forwards
@@ -74,7 +123,8 @@ WebSocket when possible, so it still works where WebSocket is blocked.
 - Several programs of one game in the same session (launchers, lobby clients) share
   one network identity.
 - Connecting to real Windows machines running DirectPlay 8 games, through a server
-  gateway that you configure explicitly.
+  gateway that you configure explicitly. Hosting a DirectPlay 8 game for one Windows player
+  is experimental ([setup and scope](../tools/lan-conformance/directplay8-com-host.md)).
 
 Games that have been played this way include Heroes of Might and Magic III, Worms
 Armageddon, Quake II, Serious Sam, Re-Volt and Cossacks. Compatibility differs per
@@ -107,3 +157,13 @@ disconnects. The server URL is an HTTP(S) origin without a path; a room name is 
 letters, digits, `_` or `-`. The worker reports progress with `network_state` messages
 (offline, connecting, connected, disconnected or error). Invite links use
 `?lanServer=<url-encoded server>&room=<room>`.
+
+An embedder that wants the same ask-first behaviour sends
+`{ type: "set_network_consent", mode: "ask" }`. The worker then answers the game's first
+network operation with `{ type: "network_consent_request", id, api, operation, target? }`
+and keeps the calling thread waiting until the page replies
+`{ type: "network_consent_result", id, granted }` — after `set_network`, once
+`network_state` is `connected`. Without `set_network_consent` (mode `off`) the network
+follows `set_network` alone, as before. The BottleShip page answers the prompt
+unattended with `?lanConsent=auto` (the URL's or saved room, else a new one); the
+harness verb `networkConsent("create" | "join" | "offline")` answers an open one.

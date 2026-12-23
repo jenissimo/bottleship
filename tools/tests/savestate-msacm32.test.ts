@@ -284,7 +284,7 @@ describe("msacm32 participant", () => {
         const foreign = structuredClone(good);
         foreign.streams[1]!.src.formatTag = 0x55;
         expect(() => target.acm.restoreSavestate(foreign))
-            .toThrow("msacm32: saved conversion stream 0xacd30002 (tag 0x55 4bit/2ch/11025Hz → PCM 16bit/2ch/11025Hz) is not a conversion this build performs");
+            .toThrow("msacm32: saved conversion stream 0xacd30002 (MPEG Layer-3 4bit/2ch/11025Hz → PCM 16bit/2ch/11025Hz) is not a conversion this build performs");
 
         const encode = structuredClone(good);
         encode.streams[2]!.dst = structuredClone(encode.streams[0]!.src);
@@ -302,7 +302,7 @@ describe("msacm32 participant", () => {
         const undo = guest.acm.registerSavestate();
         try {
             expect(savestateParticipants.coveredModules().has("msacm32")).toBe(true);
-            expect(savestateParticipants.schemas().msacm32).toEqual({ version: 1, schemaHash: "c39672b19cccb835" });
+            expect(savestateParticipants.schemas().msacm32).toEqual({ version: 2, schemaHash: "2b1b07360cb46df2" });
             const participant = savestateParticipants.all().find(p => p.id === "msacm32")!;
             const saved = participant.capture({} as never);
             expect(bytes(saved)).toBe(bytes(guest.acm.captureSavestate()));

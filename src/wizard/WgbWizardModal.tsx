@@ -12,6 +12,8 @@ import hm from "../ui/Hint/Hint.module.css";
 import { Spacer } from "../ui/Spacer";
 import { useHostModal } from "../harness/use-host-modal";
 import {
+  ArrowRight,
+  Check,
   X,
   UploadSimple,
   Folder,
@@ -374,6 +376,8 @@ export default function WgbWizardModal({
   const [editedFiles, setEditedFiles] = useState<Record<string, string>>({});
 
   const [destination, setDestination] = useState<FinalizeDestination>("play");
+  const [bakeAot, setBakeAot] = useState(false);
+  const [aotSidecar, setAotSidecar] = useState<File>();
   const [urlInput, setUrlInput] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
@@ -435,6 +439,8 @@ export default function WgbWizardModal({
     setEditorError(null);
     setEditedFiles({});
     setDestination("play");
+    setBakeAot(false);
+    setAotSidecar(undefined);
     setUrlInput("");
     setFinalizing(false);
     setFinalizeProgress(null);
@@ -798,6 +804,8 @@ export default function WgbWizardModal({
       stagedPath,
       manifest,
       destination: finalizeDest,
+      bakeAot,
+      aotSidecar,
       editedFiles: Object.keys(editedFiles).length > 0 ? editedFiles : undefined,
     });
   }, [
@@ -806,6 +814,8 @@ export default function WgbWizardModal({
     buildEditedManifest,
     writeFilesList,
     editedFiles,
+    bakeAot,
+    aotSidecar,
     getWorker,
     onPlay,
     onClose,
@@ -868,7 +878,7 @@ export default function WgbWizardModal({
                   disabled={idx > maxStepReached}
                   onClick={() => goStep(idx)}
                 >
-                  <div className={s["step__dot"]}>{idx < step ? "✓" : idx}</div>
+                  <div className={s["step__dot"]}>{idx < step ? <Check size={14} weight="bold" aria-hidden /> : idx}</div>
                   <div className={s["step__txt"]}>
                     <span className={s["step__k"]}>{String(idx).padStart(2, "0")}</span>
                     <span className={s["step__t"]}>{name}</span>
@@ -932,7 +942,7 @@ export default function WgbWizardModal({
                 )}
                 {onEditLibrary && (
                   <button className={cx(ch, "chip", "chip--mount")} onClick={onEditLibrary}>
-                    <PencilSimple size={14} aria-hidden /> Edit one in your library →
+                    <PencilSimple size={14} aria-hidden /> Edit one in your library <ArrowRight size={14} aria-hidden />
                   </button>
                 )}
               </div>
@@ -1247,6 +1257,21 @@ export default function WgbWizardModal({
               </button>
             </div>
             )}
+            {!finalizing && detections?.kind === "wgb" && (
+              <fieldset style={{ marginTop: 18 }}>
+                <legend>AOT layer</legend>
+                <label>
+                  <input type="checkbox" checked={bakeAot} disabled={!!aotSidecar}
+                    onChange={event => setBakeAot(event.currentTarget.checked)} />
+                  Bake AOT from this game's local cache
+                </label>
+                <label style={{ display: "block" }}>
+                  Attach a signed AOT layer
+                  <input type="file" accept=".zip" disabled={bakeAot}
+                    onChange={event => setAotSidecar(event.currentTarget.files?.[0])} />
+                </label>
+              </fieldset>
+            )}
             {!finalizing && (
             <div className={cx(s, "note", "note--warn")} style={{ marginTop: 18 }}>
               Save As (pick folder + filename) works in Chromium. Firefox and Safari fall back to a normal download
@@ -1422,7 +1447,7 @@ function buildTree(entries: StagedEntry[]): TreeNode[] {
   return root.children ?? [];
 }
 
-// --- per-extension mime icon (lucide) ----------------------------------------------
+// --- per-extension mime icon (Phosphor) ----------------------------------------------
 
 const TEXT_EXTS = new Set(["txt", "log", "md", "nfo"]);
 const CFG_EXTS = new Set(["ini", "cfg", "cnf", "inf"]);
@@ -1447,7 +1472,7 @@ function isEditable(name: string, size: number): boolean {
   return EDITABLE_EXTS.has(extOf(name)) && size < EDITABLE_MAX_BYTES;
 }
 
-/** Pick a lucide icon component for a file by extension. */
+/** Pick a Phosphor icon component for a file by extension. */
 function fileIcon(name: string): Icon {
   const ext = extOf(name);
   if (ext === "json") return BracketsCurly;

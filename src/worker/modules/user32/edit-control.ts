@@ -6,6 +6,7 @@
  * (Wine edit.c) for the single-line core; multiline is line-split basic.
  */
 
+import { pickSaved, type FieldPolicy } from '../../savestate/participant';
 import { System } from '../../core/system';
 import { Mem } from '../../core/memory/mem-accessor';
 import { WindowInfo, windows, registerControlStatePurger } from './shared-state';
@@ -107,8 +108,24 @@ interface EditState {
     undoInsertCount: number;
 }
 
-// @refuse(edit controls are not part of a v1 savestate)
+export const EDIT_STATE_FIELDS = {
+    selStart: 'save', selEnd: 'save', limit: 'save', modified: 'save', passwordChar: 'save', scrollX: 'save', scrollTop: 'save',
+    lineCacheKey: 'derive', lineCache: 'derive', undoText: 'save', undoPos: 'save', undoInsertCount: 'save',
+} as const satisfies Record<keyof EditState, FieldPolicy>;
+
+export type SavedEditState = Omit<EditState, 'lineCacheKey' | 'lineCache'>;
+
+// @participant(user32)
 const editStates = new Map<number, EditState>();
+
+export function captureEditControls(): Array<[number, SavedEditState]> {
+    return [...editStates].sort((a, b) => a[0] - b[0]).map(([hwnd, state]) => [hwnd, pickSaved(state, EDIT_STATE_FIELDS)]);
+}
+
+export function restoreEditControls(saved: ReadonlyArray<readonly [number, SavedEditState]>): void {
+    editStates.clear();
+    for (const [hwnd, state] of saved) editStates.set(hwnd, { ...state, lineCacheKey: '', lineCache: [] });
+}
 
 // Registered lazily: shared-state sits in an import cycle with this module
 // (shared-state → owner-draw → controls → edit-control), so a top-level call
@@ -852,6 +869,19 @@ export function handleEditMessage(
                     && !isReadOnly(child)) {
                     replaceSelection(child, '\r\n', true);
                 }
+                return 0;
+            }
+            if (ch === 0x0A) { // Ctrl+Enter: a new line in any multiline edit (Wine EDIT_WM_Char '\n')
+                if ((child.style & ES_MULTILINE) === 0) return 0;
+                if (!isReadOnly(child)) {
+                    replaceSelection(child, '\r\n', true);
+                    return 0;
+                }
+                // Read-only: the caret goes to the start of the next line (MoveHome, MoveDown).
+                const lines = editLines(child);
+                const from = lineFromCharIndex(child, clamp(state.selEnd, 0, len()));
+                state.selStart = state.selEnd = lines[Math.min(from + 1, lines.length - 1)].start;
+                ensureCaretVisible(child, state);
                 return 0;
             }
             // TranslateMessage folds Ctrl+key into a control character; the class turns

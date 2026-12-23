@@ -27,6 +27,7 @@ import { System } from '../../core/system';
 
 type ShadowDispatcher = {
     setShadowOwner?: (ptr: number) => void;
+    resumeShadowOwner?: () => void;
     getShadowStats?: () => Record<string, number>;
 };
 
@@ -39,9 +40,20 @@ function dispatcher(): ShadowDispatcher | null {
 }
 
 /** Skip counters at each open window's Begin, keyed by the recording device. */
+// @participant(d3d9)
 const openWindows = new Map<number, Record<string, number>>();
 
+export const captureOpenWindows = (): Array<[number, Record<string, number>]> =>
+    [...openWindows].sort((a, b) => a[0] - b[0]).map(([ptr, counters]) => [ptr, { ...counters }]);
+
+export const restoreOpenWindows = (saved: Array<[number, Record<string, number>]>): void => {
+    openWindows.clear();
+    for (const [ptr, counters] of saved) openWindows.set(ptr, { ...counters });
+};
+
+// @transient(diagnostic counter; a load restarts it)
 let windows = 0;
+// @transient(diagnostic counter; a load restarts it)
 let elided = 0;
 const elidedBySetter: Record<string, number> = {};
 
@@ -57,10 +69,18 @@ export function beginStateBlockShadowWindow(devicePtr: number): void {
 }
 
 /**
+ * Reopen the gate for the device the shadow tables mirror, unless some device is recording.
+ * For whoever closed it, and for the drain of an Apply whose trampoline had to.
+ */
+export function reopenSetterShadowGate(): void {
+    if (openWindows.size === 0) dispatcher()?.resumeShadowOwner?.();
+}
+
+/**
  * Close it: count anything elided while the block was recording (0 is the only correct
- * answer), then re-arm the gate for the device that was recording. Call at the point the
- * DEVICE stopped recording, not at the end of the export — a failure after that point still
- * leaves the device applying setters normally.
+ * answer), then reopen the gate. Call at the point the DEVICE stopped recording, not at the
+ * end of the export — a failure after that point still leaves the device applying setters
+ * normally.
  */
 export function endStateBlockShadowWindow(devicePtr: number): void {
     const d = dispatcher();
@@ -79,7 +99,7 @@ export function endStateBlockShadowWindow(devicePtr: number): void {
             }
         }
     }
-    d.setShadowOwner?.(key);
+    reopenSetterShadowGate();
 }
 
 /**

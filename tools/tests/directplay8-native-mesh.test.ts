@@ -10,10 +10,12 @@ import { NativeReceiveWindow } from "../../src/worker/modules/dpnet/native-wire/
 import { DN, encodeNativeProtocolFrame } from "../../src/worker/modules/dpnet/native-wire/frame-codec";
 import { DPN } from "../../src/worker/modules/dpnet/constants";
 import { decodeNativeCoreConnectInfo } from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0)) close(); });
 const packet = (command: number, target: number) => Uint8Array.from(Buffer.from(fixture.messages.find(m => m.core === command && m.target === target)!.payload, "hex"));
-const until = async (check: () => boolean) => { const end = Date.now() + 150; while (!check()) { if (Date.now() > end) throw Error("Native mesh test progress"); await Bun.sleep(1); } };
+const until = waitOn(lanTraffic);
 function scenario(options: { autoC4?: boolean; deferLease?: boolean; earlyC4?: boolean } = {}) {
     const [client, server] = [1, 2].map(n => new LanNetwork(Uint8Array.of(2, 0, 0, 0, 0, n)));
     const outgoing: { source: number; target: number; localPort: number }[] = [];

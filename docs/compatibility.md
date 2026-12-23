@@ -5,11 +5,15 @@ BottleShip targets native Win32 games of roughly **1997–2004** — the DirectD
 not exhaustive, and "runs" means different things at different stages (boots to menu vs. fully
 playable). Your mileage will vary with the exact build/version you own.
 
-Updated **2026-11-07** for the `develop` branch after **BottleShip 0.7** (titles added since
-2026-10-26 come from merged pull requests; see [Added since 0.7](#added-since-07)). Working
-statuses include maintainer and contributor reports; every title has not been retested for this
-release. Observed demo stages are listed separately below. Successful
-GOG extraction does not establish gameplay coverage for that installer edition.
+Updated **2026-12-21** for the first WWT release. See [new reports since 0.8](#new-reports-since-08),
+[demo coverage](#demo-coverage) and [partial results](#partial-results).
+Each result applies to the edition and checkpoint shown. Successful installer extraction
+alone does not establish gameplay.
+
+Some ratings come from releases up to 0.8, which used the v86 CPU. Entries that name Fast or
+Protected WWT were checked on the current one. When you retest a title, record the CPU mode,
+game edition and furthest verified checkpoint. See the [WWT release check](#wwt-release-check)
+and the [smoke run instructions](harness.md#smoke-runs).
 
 **How to read the table**
 
@@ -26,14 +30,14 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 
 | Title | Status | GOG |
 |-------|--------|:---:|
-| Re-Volt | playable | ✓ |
-| Heroes of Might & Magic III | playable | ✓ |
-| Heroes of Might and Magic II Gold (GOG) | playable | ✓ |
-| StarCraft / Brood War | playable | |
+| Re-Volt | Playable. Both retail and beta reached Toys in the Hood 1 in Fast WWT. The RC Bandit accelerated to 28 mph in both runs | ✓ |
+| Heroes of Might & Magic III | [WWT scenario and music verified after the Bink fix](#wwt-release-check) | ✓ |
+| Heroes of Might and Magic II Gold (GOG) | Playable. Fast WWT opened the Broken Alliance adventure map and the town of Xabran | ✓ |
+| StarCraft / Brood War | Playable. The Fast WWT check covered the original Russian-language Terran campaign. Selected the Command Center and queued an SCV in Boot Camp | |
 | Warcraft III (demo) | playable | |
 | Diablo II | playable | |
 | Max Payne | playable | |
-| Harry Potter and the Philosopher's Stone | playable | |
+| Harry Potter and the Philosopher's Stone | [Fast WWT tutorial tested](#wwt-release-check) | |
 | Harry Potter and the Chamber of Secrets | playable | |
 | Need for Speed: Porsche Unleashed | playable\* | |
 | Need for Speed: Underground | playable | |
@@ -43,37 +47,38 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 | Carmageddon 2: Carpocalypse Now | playable | ✓ |
 | Star Wars Episode I: Racer | playable | ✓ |
 | Star Wars Episode I: Battle for Naboo | playable | |
-| Unreal Gold | playable | |
-| Unreal Tournament (demo) | playable | |
-| Unreal Tournament GOTY (full game, v432) | playable | |
-| Quake II | playable | ✓ |
+| Unreal Gold | [Fast WWT, Vortex2](#wwt-release-check). Select 32-bit color if the 16-bit menu looks washed out | |
+| Unreal Tournament (demo) | Fast WWT, DM-MorpheusDEMO. Movement and firing verified | |
+| Unreal Tournament GOTY (full game, v432) | [Fast WWT Deck16 match tested](#wwt-release-check) | |
+| Quake II | Playable. Two GOG Quad Damage packages reached the first map in Fast WWT. The updated package accepted both W and the up arrow for movement | ✓ |
 | Half-Life: Uplink / Day One (demos) | playable | |
-| Half-Life 2 (20th Anniversary) | playable | |
+| Half-Life 2 (20th Anniversary) | Playable. In Fast WWT, the release benchmark reached the 3D menu and the start of `d2_coast_03` | |
 | Empires: Dawn of the Modern World (2003, GOG) | boots; random map reaches gameplay | ✓ |
 | Red Faction | playable | ✓ |
 | Grand Theft Auto (1997, Rockstar Classics freeware) | playable | |
 | Grand Theft Auto 2 (Rockstar Classics freeware) | playable | |
-| Grand Theft Auto III | playable | |
-| Grand Theft Auto: Vice City | playable | |
+| Grand Theft Auto III | Playable. The Russian build reached the bridge with the HUD and driving prompt in Fast WWT | |
+| Grand Theft Auto: Vice City | Playable. The 1C edition reached Tommy beside the car with the HUD and tutorial prompt in Fast WWT | |
 | Hitman: Codename 47 | playable | ✓ |
 | Thief Gold | playable | ✓ |
-| System Shock 2 (original) | playable | |
+| System Shock 2 (original) | Playable. Fast WWT reached the Ramsey Recruitment Center on Normal and accepted movement input | |
 | Blade of Darkness | playable | ✓ |
 | American McGee's Alice | playable | |
 | Gothic | playable | ✓ |
 | Command & Conquer: Tiberian Sun | playable | |
-| Command & Conquer: Red Alert 3 | playable | |
+| Command & Conquer: Red Alert 3 | Fast WWT, Intro to the Basics. Scrolling and Hammer Tank selection verified after [#586](https://github.com/jenissimo/bottleship/pull/586) | |
 | Cossacks: European Wars | playable | ✓ |
 | Worms: Armageddon | playable | ✓ |
 | Discworld Noir | playable | |
 | Tony Hawk's Pro Skater 2 (demo) | playable | |
-| Tomb Raider II | playable | ✓ |
-| The Elder Scrolls III: Morrowind | playable | ✓ |
-| Nuclear Titbit (Ядерный Титбит) | playable | |
-| Neighbours from Hell (2003, Buka/Russian) | boots; tutorial movement verified | |
+| Tomb Raider II | Playable. The full GOG edition reached The Great Wall through Setup and New Game in Fast WWT. Movement verified | ✓ |
+| The Elder Scrolls III: Morrowind | Playable. In the GOTY edition, Fast WWT reached the ship, accepted a name and continued Jiub’s dialogue | ✓ |
+| Arcanum: Of Steamworks and Magick Obscura (English GOG 1.0.7.4 hotfix) | [Crash Site, combat, dialogue and save persistence](#arcanum) | ✓ |
+| Nuclear Titbit (Ядерный Титбит) | Fast WWT, street scene and guard dialogue after [#591](https://github.com/jenissimo/bottleship/pull/591) | |
+| Neighbours from Hell (Russian editions) | Tutorial movement verified in the Buka edition, the mini collection and the Russobit-M release. See [edition notes](#neighbours-from-hell) | |
 | Airfix Dogfighter (demo) | playable | |
 | The Blackwell Legacy | playable | ✓ |
-| Sea Dogs | playable | ✓ |
+| Sea Dogs | Playable. Fast WWT reached Highrock Street in the GOG edition. Arrow-key movement verified | ✓ |
 | Sid Meier's Pirates! (2004) | playable | ✓ |
 | Deus Ex: Game of the Year Edition | playable | ✓ |
 | The Longest Journey | playable | ✓ |
@@ -81,7 +86,7 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 | House of 1000 Doors: Family Secrets | playable | |
 | Natalie Brooks: Secrets of Treasure House | playable | |
 | Alice Greenfingers | playable | |
-| Farm Frenzy | playable | |
+| Farm Frenzy | Playable. The Russian edition accepted a new profile and opened the first goose tutorial in Fast WWT | |
 | Montezuma | playable | |
 | Diner Dash | boots | |
 | Safari Biathlon (2001, Lithuanian) | playable | |
@@ -92,9 +97,10 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 | The Bard's Tale ARPG (Remastered and Resnarkled, Win32) | playable | ✓ |
 | Deponia | playable | ✓ |
 | The Dark Eye: Chains of Satinav | playable | ✓ |
-| Worms World Party Remastered (Win32) | playable | ✓ |
-| XIII (original, 2003) | playable | ✓ |
-| Serious Sam: The First Encounter (Classic) | playable | ✓ |
+| Worms World Party Remastered (Win32) | playable on v86; [fast WWT match and audio verified](#wwt-release-check) | ✓ |
+| Zombie Smashers X (freeware) | [protected WWT opening gameplay and audio verified](#wwt-release-check) | |
+| XIII (original, 2003) | Playable. Fast WWT reached the beach checkpoint with a new profile. Walking and camera controls verified | ✓ |
+| Serious Sam: The First Encounter (Classic) | Protected WWT, Hatshepsut. HUD and movement verified. Fast stopped while reading `Player.ecl` | ✓ |
 | KKND2: Krossfire | playable | ✓ |
 | Painkiller Black Edition | playable | ✓ |
 | Empire Earth (2.00, single player) | playable‡ | |
@@ -111,6 +117,19 @@ GOG extraction does not establish gameplay coverage for that installer edition.
 | Zep's Dreamland (freeware, Allegro 4) | playable | |
 | Echoes (freeware, DarkBASIC Pro) | playable | |
 | Gravity Bone (freeware) | boots; in game at about 17 fps | |
+| Assassin’s Creed (DirectX 9) | Offline WWT launch reached the plaza with audio. Movement and missions untested ([#535](https://github.com/jenissimo/bottleship/pull/535)) | |
+| Burnout Paradise | WWT reached the city with audio using a locally supplied DirectX compiler. Race controls unverified ([#506](https://github.com/jenissimo/bottleship/pull/506)) | |
+| GeneRally 1.2c | Fast WWT, Estio. Started the countdown and entered a race | |
+| Mortal Kombat Project (MK-Team 2008, Russian) | Fast WWT, one-player mode. Selected Hydro and fought Sonya. Health changed during the round | |
+| Motorama Preved | Protected WWT, Tutorial 1. Accelerated the bike after the countdown | |
+| Necromania: Trap of Darkness (2002) | OpenGL, hero selection through MAP01_01. Movement, camera and pause verified with disc label `NECROMANIA` ([#567](https://github.com/jenissimo/bottleship/pull/567)) | |
+| Neverwinter Nights Diamond (GOG) | Walked in the opening room, opened inventory, spoke to Pavel and reloaded a new save. Combat untested ([#383](https://github.com/jenissimo/bottleship/pull/383)) | ✓ |
+| Pokémon Mahjong | Protected WWT, New Game. Cleared a pair and scored 20 points with shared-bank MIDI active ([#500](https://github.com/jenissimo/bottleship/pull/500)) | |
+| Sally.exe | Fast WWT, Not Perfect Act 1. Timer advanced and the character moved right | |
+| Sonic and Sonic 666 (fan games, local bundle names) | Hill Act 1 with Tails. Movement verified in Fast for both, and in Protected for `sonic-666` | |
+| Spelunky Classic 1.1 | WWT, first level. Movement, pause and resume verified ([#507](https://github.com/jenissimo/bottleship/pull/507), [#535](https://github.com/jenissimo/bottleship/pull/535)) | |
+| Sudden Strike 2 | Map scrolling verified by keyboard and screen edges on an integration build ([#452](https://github.com/jenissimo/bottleship/pull/452)) | |
+| Unreal Tournament 2004 (demo) | Fast WWT, DM-Rankin deathmatch with eight bots ([#573](https://github.com/jenissimo/bottleship/pull/573)) | |
 
 \* retail has an intermittent mode-switch hiccup; the demo does not.
 
@@ -139,8 +158,10 @@ BottleShip does not implement SafeDisc or ship the game, movies or Windows gm.dl
 Instruments that reference the default GM collection remain silent when that collection
 is absent. The trial's earlier gameplay verification does not validate the full game.
 
-The working collection also covers full builds alongside the production demos of Re-Volt,
-Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and NFS Underground.
+The v86 compatibility reports also include full builds alongside the production demos of
+Re-Volt, Heroes III, StarCraft, Diablo II, Max Payne, Harry Potter 1, NFS Porsche and
+NFS Underground. See the [WWT release check](#wwt-release-check) for the current results
+for Heroes III and Harry Potter 1.
 The Re-Volt beta is a separate working build, not a replacement for the released demo.
 
 On 2026-10-26 the maintainer confirmed Sid Meier's Pirates! (2004), Half-Life 2
@@ -165,22 +186,102 @@ bytes exactly. A separate direct-map check of `d1_trainstation_02` verifies quic
 overwrites, F9 restoration and loading after a full browser/worker restart. The normal
 transition to the second map and the full campaign have not been tested. Occlusion intervals
 spanning render passes currently report unavailable.
-The original Bard's Tale and Worms World Party demos are older editions than the working
-remasters. The original Bard's Tale demo has now been checked independently (see below);
-Worms World Party's original demo reaches its startup splash; match entry remains unverified.
+The original Bard's Tale and Worms World Party demos were checked separately from
+their remasters. See [demo coverage](#demo-coverage) for the tutorial and quick match.
 
 Empires: Dawn of the Modern World (2003, GOG offline edition): startup is now confirmed
 by the maintainer (2026-10-20), following the resource-loading and x87 precision fixes
 in `7b25393`, now included in main. This updates the earlier startup failure reported in
-[issue #31](https://github.com/jenissimo/bottleship/issues/31). Gameplay, campaign completion
-and stability have not been established by this confirmation; the original macOS/Apple
-Silicon environment from the issue has not been independently retested.
+[issue #31](https://github.com/jenissimo/bottleship/issues/31). A later Windows test
+reached a random map with villagers and the settlement visible ([#578](https://github.com/jenissimo/bottleship/pull/578)). The campaign
+and the original macOS/Apple Silicon environment remain untested in that check.
 
-Neighbours from Hell (2003, Russian Buka disc): the title screen, menus, first tutorial,
+### Neighbours from Hell
+
+Fast WWT also ran the Russian mini collection and Russobit-M packages. In both,
+Woody reached the first marker in room B and received the next objective.
+
+On the 2003 Russian Buka disc, the title screen, menus, first tutorial,
 character movement and room transition were checked. Russian speech and music play;
 MPEG assets with leading padding are recognized. The original disc's three stale MSI
 hash records require explicit acceptance during import. Later episodes and campaign
 completion have not been tested.
+
+### Arcanum
+
+The [original compatibility check](https://github.com/jenissimo/bottleship/pull/413)
+on 2026-11-17 used the English GOG 1.0.7.4 hotfix. The Crash Site opening
+reaches gameplay, with movement, inventory,
+Virgil dialogue and combat verified. An existing save loads, and a new F7 quicksave
+survives page reload; F8 restores the saved position. The four save files were
+checked against committed OPFS bytes. Reopening the repacked bundle from its final
+location retains the same saves. The bundle uses DirectDraw, Bink and Miles HLE;
+the maintainer separately confirmed music. Later locations and a full playthrough
+have not been tested.
+
+Later work fixed [mirrored blits with transparency](https://github.com/jenissimo/bottleship/pull/553)
+and [batched filesystem lookups](https://github.com/jenissimo/bottleship/pull/558).
+In the latter check, the menu appeared after 27.2 seconds and the Crash Site
+dialogue started 7.7 seconds after character confirmation.
+
+## New reports since 0.8
+
+The new rows in [Working](#working) combine contributor reports from merged PRs
+with local Chrome 159 checks on Windows. A PR link identifies the build and
+test conditions reported by its author. Where the CPU mode was not recorded,
+the result is left unlabelled. Early integration builds may differ from the release.
+
+The December smoke runs used separate browser contexts and several development
+builds. In Fast WWT, GeneRally ran on `29ce9d856`, Mortal Kombat Project on
+`633ab5599`, and Sally.exe and Sonic on `4f858d288`. Motorama Preved and
+Sonic 666 used Protected on `633ab5599` and `4f858d288` respectively.
+Sonic 666 has since reached the same level in Fast ([#623](https://github.com/jenissimo/bottleship/pull/623)).
+For Serious Sam, the full game and demo needed copies with
+`emulator.wwtMode` set to `protected` on `4f858d288`. Try
+[`wwtMode=protected` in the URL](bundles.md) to test without repacking.
+
+The Longest Journey reached the tree after Begin the Journey and April walked
+without leaving trails ([#589](https://github.com/jenissimo/bottleship/pull/589), [#590](https://github.com/jenissimo/bottleship/pull/590)). Unreal Tournament GOTY also reached
+DM-Agony from Practice Session with movement, shots and damage. These checks
+complement the direct map launches below.
+
+## WWT release check
+
+These full games were retested with the current CPU before the 0.9 release.
+
+Develop at [`0a48aedc`](https://github.com/jenissimo/bottleship/commit/0a48aedc2f9c367903a5b10102274933d8835e2d)
+accepts the legacy Bink file-handle flag ([#492](https://github.com/jenissimo/bottleship/pull/492)).
+Heroes III plays its opening videos on fast WWT, with nonzero intro audio output.
+A separate run with the package option `skipVideo: true` started the Arrogance
+scenario and advanced to day 2. Miles reported `mp3/Dirt.mp3` playing during
+the scenario and the audio worklet recorded nonzero output.
+
+Fast WWT code-write handling was retested in Chrome 158 with the same full-game
+bundles. The harness launched the named maps directly with the game command line.
+Unreal Gold rendered Vortex2 and responded to input. Unreal Tournament GOTY
+played a Deck16 deathmatch with a bot and recorded an in-game death. Harry Potter
+rendered the opening tutorial through the scripted input sequence. The audio
+worklet reported nonzero signal for all three runs.
+[WebWindows compiler change](https://github.com/jenissimo/WebWindows/pull/4)
+
+
+Worms World Party Remastered used the same GOG Win32 WGB on BottleShip 0.8.0
+and in Chrome 158 on Windows. Both WWT modes on develop at `69306ab` exited
+before the first frame after external activation-manifest decoding failed.
+With the [activation-context fix](https://github.com/jenissimo/bottleship/pull/497),
+fast and protected WWT both reached the front end and produced nonzero audio
+output. Fast WWT then played a Quick Game against the computer. The match
+advanced through turns and showed a weapon impact. The audio worklet recorded
+a looping stream alongside individual sound-effect buffers during gameplay.
+
+Zombie Smashers X was tested in Chrome 158 on Windows with protected WWT. The test
+used a WGB installed under `C:\Zombie` with its original MP3-in-WAV music tracks.
+It opened the first save slot, started a new game and reached Andy Lane. Movement
+and attacks responded to keyboard input. Windows ACM decoded `Dyen.wav` in the
+game to 24 kHz stereo PCM. DirectSound looped that buffer alongside separate
+sound effects.
+The run used the [COM marshaling fix](https://github.com/jenissimo/bottleship/pull/502)
+and the [DirectDraw offscreen DC fix](https://github.com/jenissimo/bottleship/pull/503).
 
 ## Added since 0.7
 
@@ -205,7 +306,8 @@ observed stage is what the PR reports; the maintainer has not retested every one
   GTA2 Manager with lobby chat for GTA2 (#67, #69, #75, #76, #78; audio and timing fixes in
   #51–#53, #57/#65, #58, #59).
 - **Unreal Tournament GOTY** (full game, CD v432): single player, and LAN multiplayer through
-  bottleship-lan with a listen server and a joining client (#79, #80).
+  bottleship-lan with a listen server and a joining client (v86, #79, #80). See the
+  [WWT release check](#wwt-release-check) for the current backend.
 - **Star Wars Episode I: Battle for Naboo** (retail, Direct3D 7): opening crawl, in-engine
   cutscene and the playable first level, Escape from Theed (#22).
 - **Shrek 2** (English PC): see § above (#34–#37).
@@ -270,16 +372,34 @@ be added in later updates.
 These observations cover the listed demo editions only; a rendered menu does not establish
 full playability.
 
+The December WWT checks below used local bundles on Windows and Chrome 159.
+The catalog column indicates availability. A local test may use a different package
+or configuration from the public download. The UT2004 benchmark uses its own setup.
+
 | Demo | Observed stage | Public catalog |
 |---|---|:---:|
+| Airfix Dogfighter | Fast WWT, Jagdschule campaign flight. Turned and fired with ammunition decreasing. The test released pointer lock to navigate pilot setup | ✓ |
+| Diablo II | Fast WWT, single-player Barbarian. Walked around camp and opened inventory | ✓ |
+| Harry Potter and the Philosopher’s Stone | Fast WWT, opening task. Climbed the stairs after Dumbledore’s introduction | ✓ |
+| Heroes of Might & Magic III | Fast WWT, Caitlin reached a treasure chest and collected 2,000 gold | ✓ |
+| Max Payne | Fast WWT, Tutorial. Walked through the courtyard and reached the phone prompt | ✓ |
+| Need for Speed: Porsche Unleashed | Fast WWT, Normandie quick race. Acceleration, steering and reverse worked. The race clock ran slower than wall time | ✓ |
+| Need for Speed: Underground | Fast WWT, Circuit quick race. Steered and accelerated a Nissan 350Z to 56 mph. Menu refresh pacing retested in [#592](https://github.com/jenissimo/bottleship/pull/592) | ✓ |
+| Overboard! / Shipwreckers! | Fast WWT, entered play from Controls. Turned and accelerated the ship | ✓ |
+| Re-Volt | Fast WWT, RC Bandit in Toys in the Hood 1. Crossed the start line and steered onto the sidewalk | ✓ |
+| StarCraft | Fast WWT, Terran Prequel, Boot Camp. Selected an SCV and sent it to a waypoint | ✓ |
+| Tony Hawk’s Pro Skater 2 | Fast WWT, Single Session in Marseille. Steered Tony Hawk during a timed run | ✓ |
+| Unreal Tournament | Fast WWT, Practice Session on DM-MorpheusDEMO. Joined the match, moved and fired | ✓ |
+| Unreal Tournament 2004 | Fast WWT, DM-Rankin with eight bots. The [benchmark](https://github.com/jenissimo/bottleship/pull/573) used a warm cache with audio disabled | |
+| Warcraft III | Fast WWT, Chasing Visions. Selected Thrall with F1 and issued a movement order | ✓ |
 | The Lord of the Rings: The Return of the King (English 2003 demo) | Entered the Minas Tirith mission as Gandalf; character movement, rendered scene/HUD and sound verified. Mission completion is untested | ✓ |
-| Quake II 3.14 (classic Win32) | Entered a playable level, movement and rendered HUD; OpenGL | ✓ |
-| American McGee's Alice | Main menu, OpenGL; bundled 1280 × 1024, 32-bit color/textures and high texture detail | ✓ |
-| XIII UK demo | Rendered menu, D3D8 | ✓ |
+| Quake II 3.14 (classic Win32) | Fast WWT, OpenGL. Left the attract loop and started a game. Verified movement, mouse look and firing on two builds | ✓ |
+| American McGee's Alice | Fast WWT, OpenGL. New Game on Medium reached Dementia after Pandemonium. HUD and movement verified in the mine | ✓ |
+| XIII UK demo | Fast WWT, D3D8. After The Beach intro, moved, turned and picked up a throwing knife | ✓ |
 | Hitman: Codename 47 revision 2 | Mission briefing and the first level's HUD, Direct3D; original OpenGL setup fails pixel-format selection. WGB includes `Setup\Locale.zip`, which the installer script copies from the English language pack; without it the briefing and HUD show resource keys | ✓ |
-| Serious Sam: The First Encounter | English single-player menu, OpenGL; dismiss the normal first-run information dialog | ✓ |
-| Worms Armageddon | Clean startup splashes, working single-player menu and quick match against the CPU; DirectDraw | ✓ |
-| System Shock 2 (original demo) | Main menu, DirectDraw | ✓ |
+| Serious Sam: The First Encounter | Protected WWT, OpenGL. Opened a door and fired in Thebes – Karnak after NETRICSA. Fast stopped at the package header | ✓ |
+| Worms Armageddon | Fast WWT, DirectDraw. After the computer's turn in Quick Game, moved a worm and changed the aiming angle | ✓ |
+| System Shock 2 (original demo) | Fast WWT, DirectDraw. Walked and turned at the Ramsey Recruitment Center on Normal | ✓ |
 | Half-Life: Uplink demo | Fresh-container launch reaches a rendered level and HUD; movement verified. Direct3D at 1024 × 768, 16-bit color; OpenGL exits during level load in the observed run | ✓ |
 | Half-Life: Day One demo | Fresh-container launch reaches the rendered Black Mesa tram introduction; OpenGL at 1024 × 768 | ✓ |
 | Red Faction Worldwide Demo | Entered gameplay with rendered weapon, HUD and mission messages | ✓ |
@@ -287,7 +407,7 @@ full playability.
 | Discworld Noir demo | English interactive demo with native installation settings. Office movement, map transition, saving/loading across reload, F1 restart and extended idle-menu stability verified. Automatic attract-mode playback is disabled in the demo menu resource; original executable unchanged. WGB preloads into OPFS; direct HTTP startup fails an early CRT file read | ✓ |
 | Far Cry Demo 2 (Research) | Research level playable with the WGB's AMD adapter profile; terrain, water and distance fog verified. Prepared WGB includes the engine's shader cache to shorten first level load | ✓ |
 | Tomb Raider II: Great Wall demo | Fresh-container launch enters the level; movement and turning verified. WGB includes the native 640 × 480, 16-bit Direct3D settings. Opening the unconfigured first-run setup still crashes (`0x3003`) | ✓ |
-| The Blackwell Legacy demo | Original English AGS demo: title menu, bridge introduction and Rosa’s apartment. Native saving and restoring verified; save persists across page reload | ✓ |
+| The Blackwell Legacy demo | Fast WWT, English AGS demo. Installing under `C:\Blackwell` avoided a crash at `0x00408419`. Walked in Rosa’s apartment after the bridge intro. An earlier package also passed save and restore across reload | ✓ |
 | KKND2: Krossfire demo | Original 1998 demo: army selection, mission briefing, rendered Survivors mission, unit movement and native saving/loading across page reload verified; DirectDraw | ✓ |
 | The Bard's Tale original PC demo (2005) | Tutorial, summoning and the Mountain Tomb level verified; right mouse button movement and companion following. This is the original demo, separate from the working remaster | ✓ |
 | Deponia demo 1.1 | English tutorial and Rufus's first room; clean OpenGL rendering and mouse input. Native saving/loading, including the save thumbnail, verified after page reload. WGB creates the engine's required temporary directory | ✓ |
@@ -297,21 +417,19 @@ full playability.
 | Gothic USA demo 1.08h | English demo: Diego dialogue exit, rendered subtitles/HUD, movement and native saving verified. WGB recreates the required save directories; slots and thumbnails survive page reload. Restoring a saved game can stall in a resource-thread wait; further stability testing is pending | ✓ |
 | Cossacks: European Wars demo | Original Wise demo: rendered menu and playable random map; primary scanout and palette animation verified. Native Slow mode with a 50 ms interval gives 20 simulation steps/s | ✓ |
 | Thief Gold demo | Original demo: menu, Thieves Guild mission, movement and mouse look verified. Bundle includes the installer-generated install.cfg pointing at its root-level resource archives; without it the guest dereferences a missing interface image | ✓ |
-| [Mafia original demo](https://archive.org/details/Mafia_201405) | Rendered mission with a car, city and HUD. WGB includes the native Setup registry value for 1024 × 768, 32-bit fullscreen startup; fresh launch bypasses Setup | ✓ |
+| [Mafia original demo](https://archive.org/details/Mafia_201405) | Fast WWT. Drove out of the alley into traffic at about 30 mph after opening Controls. WGB includes the native Setup registry value for 1024 × 768, 32-bit fullscreen startup | ✓ |
 | Star Wars Episode I: Battle for Naboo (LucasArts web demo) | Playable Neimoidian Plunder level with the Heavy STAP; thrust, steering and blaster input verified | ✓ |
 | Midtown Madness 2 trial | San Francisco Cruise driving (accelerate, steer, brake, horn), Blitz and Checkpoint races, and the first Crash Course gate. "Trial Time Up!" is the trial's own limit | ✓ |
-| [Carmageddon II demo](https://archive.org/details/Carmageddon2CarpocalypseNowDemo) | Rendered Controls screen; race entry remains unverified | ✓ |
-| [Painkiller Demo 2](https://archive.org/details/Painkiller_Demo_2_build_v1.0) | Rendered main menu; level entry remains unverified | ✓ |
-| [Worms World Party original demo](https://ftp.zx.net.nz/pub/archive/ftp.team17.com/pub/t17/goodies/wwp_demo.exe) | Rendered demo splash; match entry remains unverified | ✓ |
+| [Carmageddon II demo](https://archive.org/details/Carmageddon2CarpocalypseNowDemo) | Fast WWT. The Controls splash advances to the grid automatically. Accelerated and steered with Num 8 and Num 4 after GO | ✓ |
+| [Painkiller Demo 2](https://archive.org/details/Painkiller_Demo_2_build_v1.0) | Fast WWT, Insomnia, City On Water. HUD, weapon, movement and mouse look verified | ✓ |
+| [Worms World Party original demo](https://ftp.zx.net.nz/pub/archive/ftp.team17.com/pub/t17/goodies/wwp_demo.exe) | Fast WWT, Quick Game against the computer. Moved Worm 1 and adjusted aim during the player's turn | ✓ |
 | Crimson Skies trial | [Contributor bring-up (#33)](https://github.com/jenissimo/bottleship/issues/33), independently verified on 2026-10-20: visible pilot-name editing, campaign hangar, voiced briefing, legible Flight Check objectives and the Hawaii mission in flight with HUD and keyboard roll controls. Direct3D 6; graphical glitches remain. Repacked from the original CrimsonTrial.exe with its own TrueType fonts installed under Windows Fonts. Wrapped DrawTextEx measurement and text color after solid GDI blits were fixed against native Windows oracles. Force feedback and mission completion remain unverified | ✓ |
-
-Harry Potter 1 and Unreal Tournament demos also reach their rendered menus.
 
 ### Freeware in the public catalog
 
 | Release | Observed stage | Public catalog |
 |---|---|:---:|
-| Command & Conquer: Tiberian Sun (EA freeware) | Playable; see the table above | ✓ |
+| Command & Conquer: Tiberian Sun (EA freeware) | Fast WWT, GDI campaign. Selected a soldier and ordered him to move after the opening flyover | ✓ |
 | Grand Theft Auto (1997, Rockstar Classics freeware) | Checked 2026-11-12 on `develop` (35bfdb24): the WGB starts `Grand Theft Auto.exe` with the GTA Settings defaults in the registry, reaches the main menu and enters Liberty City with the HUD. The published WGB contains only the files of Rockstar's `GTAINSTALLER.exe`; GTA Settings needs MFC42.DLL, which it does not ship | ✓ |
 | Grand Theft Auto 2 (Rockstar Classics freeware) | Checked 2026-11-12 on `develop` (35bfdb24): Bink intro, main menu, Play → Start Play in Area 1 enters Downtown with the HUD | ✓ |
 
@@ -324,6 +442,25 @@ size/MD5 verified). The captured Mafia settings and repack command are recorded 
 
 Time-limited shareware trials are excluded from the demo catalog, including Alice Greenfingers,
 Montezuma, Natalie Brooks, Farm Frenzy and House of 1000 Doors.
+
+## Partial results
+
+These reports came from integration or diagnostic builds. A restored scene,
+a short rendering sample or a successful menu launch covers only that step.
+
+| Title | Observed stage and limits | Source |
+|---|---|---|
+| Air Assault 2 | Mission 1 rendered with soft shadows. The first flight was sampled on WebGPU and WebGL2 | [#473](https://github.com/jenissimo/bottleship/pull/473), [#565](https://github.com/jenissimo/bottleship/pull/565) |
+| Luxor | Level 1-1 rendered on both backends. Firefox with WebGPU disabled reached the menu | [#565](https://github.com/jenissimo/bottleship/pull/565) |
+| .kkrieger | A level rendered on both backends. Menu frames differed between runs | [#565](https://github.com/jenissimo/bottleship/pull/565) |
+| Black & White | 3D menu rendered on WebGPU and WebGL2 | [#565](https://github.com/jenissimo/bottleship/pull/565) |
+| Hurrican and Ballerburg | Startup frames only on both graphics backends | [#565](https://github.com/jenissimo/bottleship/pull/565) |
+| Stranded II | Reached the main menu from a cold start and from a saved startup image | [#457](https://github.com/jenissimo/bottleship/pull/457) |
+| Wild Metal | Restored an arena from a savestate. Fresh launch unverified in this check | [#462](https://github.com/jenissimo/bottleship/pull/462) |
+| Open Sonic and Pushover | A diagnostic fix restored buffered arrow-key events after loading a savestate | [#470](https://github.com/jenissimo/bottleship/pull/470) |
+| Bonsai Defense | Ran at about 2.5 FPS on the contributor's test build | [#363](https://github.com/jenissimo/bottleship/pull/363) |
+| Surgeon Simulator 2013 | Loaded the executable but crashed during Mono startup | [#363](https://github.com/jenissimo/bottleship/pull/363) |
+| Shaag Chess 3D and Cubic Roll | WebGL2 issues remain. Shaag Chess exhausted an upload buffer and Cubic Roll intermittently timed out | [#565](https://github.com/jenissimo/bottleship/pull/565) |
 
 ## Stretch / in progress
 

@@ -1,3 +1,4 @@
+import { MemoryAllocationError } from './memory/allocation-error';
 
 import { ThunkDispatcher, type DeferredWrite } from './thunking/thunk-dispatcher';
 import { toPlainGuestMemory } from './memory/guest-memory';
@@ -8,6 +9,7 @@ import { ThunkMemoryManager } from './thunking/thunk-memory-manager';
 import { AddressSpace, RegionKind, RegionPerms } from './memory/address-space';
 import { Mem } from './memory/mem-accessor';
 import { MAX_ALLOC_BYTES, MEM_LOWMEM_SIZE, MEM_HEAP_BASE } from './cpu/emulator-config';
+import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager';
 import { Logger, LogCategory } from './logger';
 import { GUEST_COMPUTER_NAME } from './guest-identity';
 import {
@@ -57,6 +59,8 @@ export interface MemoryManagerState {
 }
 
 const BUCKET_KINDS: RegionKind[] = ['HEAP', 'HEAP_HIGH', 'SURFACE', 'THUNK_CODE', 'THUNK_DATA'];
+
+const SPILLED_SURFACE_MIN = 0x1000;
 
 /** Both halves of the guest heap. HEAP sub-allocations are covered by the layout bucket and
  *  are never registered individually (see alloc), so every membership test has to name both. */
@@ -289,6 +293,7 @@ export class MemoryManager {
         if (size <= 0 || start === 0 || (start % DLL_IMAGE_GRANULARITY) !== 0) return false;
         if (end <= start || end > this.addressSpace.getMemorySize()) return false;
         if (this.addressSpace.findBlockingRegion(start, span)) return false;
+        if (this.allocs.firstOverlapping(start, end, () => false)) return false;
 
         // EXE window — everything between low memory and the heap.
         if (start >= MEM_LOWMEM_SIZE && end <= MEM_HEAP_BASE) return true;
@@ -310,7 +315,7 @@ export class MemoryManager {
             throw new Error(`Invalid allocation size: ${size}`);
         }
         const minAlign = alignment ?? 8;
-        const aligned = this.alignUp(size, minAlign);
+        let aligned = this.alignUp(size, minAlign);
         const finalKind = kind ?? 'HEAP';
         const finalPerms = perms ?? 'rw';
         const bucketKind = this.resolveBucketKind(finalKind);
@@ -326,11 +331,23 @@ export class MemoryManager {
         // and a title that fits in 512MB must behave exactly as it did.
         let usedBucketKind = bucketKind;
         let addr = this.allocateInBucket(bucket, aligned, minAlign, bucketKind);
-        if (addr === 0 && bucketKind === 'HEAP') {
+        const canSpill = bucketKind === 'HEAP' || bucketKind === 'SURFACE';
+        if (addr === 0 && canSpill) {
             const high = this.bucketState.get('HEAP_HIGH');
             if (high) {
                 addr = this.allocateInBucket(high, aligned, minAlign, 'HEAP_HIGH');
                 if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
+            }
+        }
+        if (addr === 0 && bucketKind === 'SURFACE') {
+            const heap = this.bucketState.get('HEAP');
+            if (heap) {
+                const spill = Math.max(aligned, SPILLED_SURFACE_MIN);
+                addr = this.allocateInBucket(heap, spill, minAlign, 'HEAP');
+                if (addr !== 0) {
+                    usedBucketKind = 'HEAP';
+                    aligned = spill;
+                }
             }
         }
         if (addr === 0) {
@@ -342,11 +359,11 @@ export class MemoryManager {
                 b ? `${kind} 0x${b.base.toString(16)}..0x${b.limit.toString(16)} ` +
                     `next=0x${b.next.toString(16)} slabTop=0x${(b.slabTop ?? b.limit).toString(16)}`
                   : `${kind} (absent)`;
-            const high = bucketKind === 'HEAP' ? this.bucketState.get('HEAP_HIGH') : undefined;
-            throw new Error(
+            const high = canSpill ? this.bucketState.get('HEAP_HIGH') : undefined;
+            throw new MemoryAllocationError(
                 `MemoryManager: ${bucketKind} exhausted (requested 0x${aligned.toString(16)}; ` +
                 `${describe(bucketKind, bucket)}` +
-                `${bucketKind === 'HEAP' ? `; ${describe('HEAP_HIGH', high)}` : ''})`);
+                `${canSpill ? `; ${describe('HEAP_HIGH', high)}` : ''})`);
         }
 
         // [DIAG/SAFETY] Double-hand-out detector: the allocator must never return an
@@ -366,7 +383,7 @@ export class MemoryManager {
         // Individual HEAP sub-allocations (HeapAlloc etc.) are already covered by the
         // HEAP layout bucket — registering each one bloats regions[] to 200K+ entries,
         // making findBlockingRegion and releaseRegion O(n) and killing performance.
-        if (!isHeapBucket(usedBucketKind)) {
+        if (!isHeapBucket(usedBucketKind) || finalKind === 'SURFACE') {
             this.addressSpace.registerRegion({
                 base: addr,
                 size: aligned,
@@ -604,7 +621,8 @@ export class MemoryManager {
         // HEAP allocs are not registered in addressSpace.regions (skipped in alloc),
         // so skip releaseRegion for them to avoid O(n) scan of a non-existent entry.
         const bucketKind = this.allocs.getBucket(ptr);
-        if (!isHeapBucket(bucketKind)) {
+        const spilledSurface = this.isSpilledSurface(ptr, bucketKind, size);
+        if (!isHeapBucket(bucketKind) || spilledSurface) {
             this.addressSpace.releaseRegion(ptr);
         }
         this.currentBytes -= size;
@@ -744,6 +762,11 @@ export class MemoryManager {
         return this.bucketState.get(kind)?.next;
     }
 
+    private isSpilledSurface(addr: number, bucket: RegionKind | undefined, size: number): boolean {
+        if (bucket !== 'HEAP_HIGH' && !(bucket === 'HEAP' && size >= SPILLED_SURFACE_MIN)) return false;
+        return this.addressSpace.getRegion(addr)?.kind === 'SURFACE';
+    }
+
     /**
      * Snapshot of live HEAP-bucket allocations for a faithful HeapWalk.
      *
@@ -762,7 +785,9 @@ export class MemoryManager {
     snapshotHeapAllocations(): Array<{ addr: number; size: number }> {
         const out: Array<{ addr: number; size: number }> = [];
         for (const { addr, size, bucket } of this.allocs.entriesByInsertion()) {
-            if (isHeapBucket(bucket)) out.push({ addr, size });
+            if (isHeapBucket(bucket) && !this.isSpilledSurface(addr, bucket, size)) {
+                out.push({ addr, size });
+            }
         }
         out.reverse();
         return out;
@@ -1000,24 +1025,20 @@ export class MemoryManager {
 
         // Guest allocations grow UP and must never enter the slab-arena region (which
         // grows DOWN from limit). Once a slab arena exists (slabTop < limit), the guest
-        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks
-        // (and vice-versa). Expanding the bucket can't help (the slab sits at the top),
-        // so this is a genuine OOM at the slab boundary rather than a silent corruption.
+        // ceiling is slabTop, not limit — growing past it would overwrite slab blocks.
+        // Expansion cannot help here, but earlier allocations may have left usable holes.
         const guestCeiling = bucket.slabTop ?? bucket.limit;
         if (bucket.slabTop !== undefined && bucket.slabTop < bucket.limit &&
             alignedStart + size > guestCeiling) {
-            return 0;
+            const kind = bucketKind ?? this.getBucketKindByState(bucket);
+            return this.carveFromFreeList(kind, size, alignment, Infinity)
+                || this.allocateLargeFromReleased(kind, size, alignment);
         }
         if (alignedStart + size > bucket.limit) {
             const bucketKind = this.getBucketKindByState(bucket);
             const needed = alignedStart + size - bucket.base;
             const growthIncrement = 64 * 1024 * 1024;
             const newSize = Math.max(needed, bucket.limit - bucket.base + growthIncrement);
-
-            Logger.log(LogCategory.SYSTEM,
-                `[MemoryManager] Bucket overflow detected for ${bucketKind}: ` +
-                `need 0x${size.toString(16)} at 0x${alignedStart.toString(16)}, ` +
-                `limit 0x${bucket.limit.toString(16)}. Attempting expansion...`);
 
             const expandedSize = this.addressSpace.expandLayoutBucket(bucketKind, newSize);
             if (expandedSize === 0) {
@@ -1030,7 +1051,8 @@ export class MemoryManager {
 
             bucket.limit = bucket.base + expandedSize;
             Logger.log(LogCategory.SYSTEM,
-                `[MemoryManager] Bucket ${bucketKind} expanded successfully to 0x${bucket.limit.toString(16)}`);
+                `[MemoryManager] Bucket ${bucketKind} expanded to 0x${bucket.limit.toString(16)} ` +
+                `(needed 0x${size.toString(16)} at 0x${alignedStart.toString(16)})`);
         }
 
         const address = alignedStart;
@@ -1250,7 +1272,7 @@ export class Process {
         // The layout spans the RAM v86 was actually created with — EMU_MEMORY_SIZE is the
         // DEFAULT for that, not a ceiling on it. Clamping to it would leave RAM past the
         // default addressable by the guest but owned by no bucket.
-        this.addressSpace.initializeLayout(this.getMemory().length);
+        this.addressSpace.initializeLayout(this.getMemory().length, this.v86?.cpu?.guestLayoutTailGuard);
         Mem.sync();
     }
 
@@ -1332,6 +1354,15 @@ export class Process {
         Logger.log(LogCategory.SYSTEM, "Process reset");
     }
 
+    /** Refresh the OS default after a bundle selects the platform, before guest startup. */
+    applyOsEnvironment(): void {
+        if (EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT) {
+            this.environment.set("OS", "Windows_NT");
+        } else {
+            this.environment.delete("OS");
+        }
+    }
+
     /**
      * The environment block a fresh NT process inherits. The PROCESSOR_* set is not decoration:
      * build tools, script hosts and a fair number of engine launchers read %PROCESSOR_IDENTIFIER%
@@ -1343,6 +1374,7 @@ export class Process {
         this.environment.set("PATH", "C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS;C:\\");
         this.environment.set("SYSTEMROOT", "C:\\WINDOWS");
         this.environment.set("WINDIR", "C:\\WINDOWS");
+        this.applyOsEnvironment();
         this.environment.set("TEMP", "C:\\TEMP");
         this.environment.set("TMP", "C:\\TEMP");
         this.environment.set("USERNAME", "BottleShip");

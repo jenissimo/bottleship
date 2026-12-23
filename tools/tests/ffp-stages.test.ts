@@ -168,13 +168,23 @@ describe("FfpStagesState.resolve", () => {
             expect(st.sampledMask).toBe(1);
         });
 
-    test("disabled color stage does not sample an active alpha operation", () => {
+    test("disabling stage 0 preserves diffuse and terminates the texture cascade", () => {
         const states = makeStates();
         set(states, 0, D3DTSS_COLOROP, D3DTOP_DISABLE);
         set(states, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        set(states, 1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        set(states, 1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        set(states, 2, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        set(states, 2, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        set(states, 2, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
         const st = new FfpStagesState();
-        st.resolve(states, 1, true, false);
+        st.resolve(states, 0b011, true, false);
         expect(st.sampledMask).toBe(0);
+        expect(st.stageCount).toBe(1);
+        st.demoteSampling(1);
+        expect(st.stageCount).toBe(1);
+        st.pack();
+        expect(st.packed[0] & 0xffff).toBe(D3DTOP_DISABLE | (D3DTOP_DISABLE << 8));
     });
 
     test("a later DIFFUSE arithmetic stage stays active without a texture", () => {

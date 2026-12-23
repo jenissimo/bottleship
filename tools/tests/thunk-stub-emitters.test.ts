@@ -16,12 +16,16 @@ import { writeHeapSlabStubs } from '../../src/worker/modules/kernel32/heap-slab-
 import { writeCrtSlabStubs, writeGetcStub, writeCaseFoldStubs } from '../../src/worker/modules/crt-slab-stubs';
 import { writeLocaleStubs } from '../../src/worker/modules/kernel32/locale-stubs';
 import { writeMbwcStubs } from '../../src/worker/modules/kernel32/mbwc-stubs';
+import { writeTebStubs } from '../../src/worker/modules/kernel32/teb-stubs';
 import {
     writeShadowTrampoline,
-    writeOwnerDisarmScalarTrampoline,
+    writeShadowListTrampoline,
+    writeConstantShadowTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
+    writeMappedLockTrampoline,
     writeUpDrawCaptureTrampoline,
+    writeCountedCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
 } from '../../src/worker/modules/d3d9/capture-trampolines';
@@ -120,6 +124,10 @@ const cases: Record<string, (ctx: Ctx) => Snapshot> = {
         const r = writeMbwcStubs(ctx.allocator, ctx.getMemory, SLAB_CTL, 1252, true, TRAP_A, TRAP_B);
         return { result: r, hashes: { region: sha(ctx.mem, r.regionBase, r.regionEnd) } };
     },
+    tebStubs: (ctx) => {
+        const r = writeTebStubs(ctx.allocator, ctx.getMemory, { tlsGetValue: 0x101, tlsSetValue: 0x102, flsSetValue: 0x103 });
+        return { result: r, hashes: { region: sha(ctx.mem, r.regionBase, r.regionEnd) } };
+    },
     shadowTrampolineSampler: (ctx) => {
         const r = writeShadowTrampoline(
             ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP, OWNER_GLOBAL, SAMPLER_SPEC);
@@ -143,9 +151,21 @@ const cases: Record<string, (ctx: Ctx) => Snapshot> = {
             },
         };
     },
-    ownerDisarmScalarTrampoline: (ctx) => {
-        const r = writeOwnerDisarmScalarTrampoline(
-            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP, 1, OWNER_GLOBAL);
+    constantShadowTrampoline: (ctx) => {
+        const r = writeConstantShadowTrampoline(ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP, OWNER_GLOBAL, 16);
+        return {
+            result: r,
+            hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd), data: sha(ctx.mem, r.skipCounterAddr, r.shadowBase + r.slotCount * 4) },
+        };
+    },
+    shadowListSaveTrampoline: (ctx) => {
+        const r = writeShadowListTrampoline(ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { mode: 'save', listField: 8, ownerGlobalAddr: OWNER_GLOBAL });
+        return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
+    },
+    shadowListRestoreTrampoline: (ctx) => {
+        const r = writeShadowListTrampoline(ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { mode: 'restore', listField: 8, ownerGlobalAddr: OWNER_GLOBAL });
         return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
     },
     structCaptureTrampoline: (ctx) => {
@@ -162,8 +182,21 @@ const cases: Record<string, (ctx: Ctx) => Snapshot> = {
             { argCount: 3, ptrArgIndices: [0, 1, 2], payloadDwords: 12 });
         return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
     },
+    mappedLockTrampoline: (ctx) => {
+        // Buffer Lock shape: storage at +0x10, size at +0x14; NOOVERWRITE in, DISCARD|READONLY out.
+        const r = writeMappedLockTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP,
+            { baseField: 0x10, sizeField: 0x14, needFlags: 0x1000, trapFlags: 0x2010 });
+        return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
+    },
     upDrawCaptureTrampoline: (ctx) => {
         const r = writeUpDrawCaptureTrampoline(ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP);
+        return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
+    },
+    countedCaptureTrampoline: (ctx) => {
+        // SetVertexShaderConstantI shape: units of four dwords in a bank of 16.
+        const r = writeCountedCaptureTrampoline(
+            ctx.allocator, ctx.getMemory, RING_CTRL, RING_DATA, RING_CAP, { unitDwords: 4, limit: 16 });
         return { result: r, hashes: { code: sha(ctx.mem, r.codeRegionBase, r.codeRegionEnd) } };
     },
     incRefStubTrampoline: (ctx) => {
@@ -198,12 +231,17 @@ const EXPECTED: Record<string, Snapshot> = {
     caseFoldStubs: {"result":{"tolowerStub":4096,"toupperStub":4108,"regionBase":4096,"regionEnd":4128},"hashes":{"region":"361bd870014fab9f407fc15d3cfe66b4e9468a933f6d6ca6aae0640e20fb0946"}},
     localeStubs: {"result":{"getLocaleInfoWStub":4096,"tableAddr":131072,"regionBase":4096,"regionEnd":4608},"hashes":{"region":"b393bd49291ee6c29070494be5f94fdd2e20de66702baeca337f7f487c6303ab"}},
     mbwcStubs: {"result":{"mbToWcStub":4096,"wcToMbStub":4570,"tableAddr":131072,"codePage":1252,"regionBase":4096,"regionEnd":5632},"hashes":{"region":"60837cbfa0d2213d9d44b4db927a172c19ad782330c129662a1065054d51dc79"}},
-    shadowTrampolineSampler: {"result":{"trampAddr":5136,"shadowBase":4100,"slotCount":256,"sentinel":2147483648,"skipCounterAddr":4096,"dataRegionBase":4096,"dataRegionEnd":5124,"codeRegionBase":5136,"codeRegionEnd":5392},"hashes":{"code":"e20e8f6c5fd9413703a668ac8d6f2b4020da3b7e1a727cbe47ab0c01a6c8fa51","data":"496f0eda84c76c10945e95128f4f8b16a640633720f19ab135d044da70da04fc"}},
-    shadowTrampolineRenderStateNoOwner: {"result":{"trampAddr":5136,"shadowBase":4100,"slotCount":256,"sentinel":2147483648,"skipCounterAddr":4096,"dataRegionBase":4096,"dataRegionEnd":5124,"codeRegionBase":5136,"codeRegionEnd":5392},"hashes":{"code":"7597cccb6d6fb035cc72331aa3c084d7ae9a821ff754cfb2271b7d7da068264a","data":"496f0eda84c76c10945e95128f4f8b16a640633720f19ab135d044da70da04fc"}},
-    ownerDisarmScalarTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4224},"hashes":{"code":"79a3e4be0e25e8a1b31e6301a8f71eb32b5c9dec4c46834baacfc764a9ef2aa2"}},
+    tebStubs: {"result":{"getLastErrorStub":4096,"setLastErrorStub":4103,"tlsGetValueStub":4116,"tlsSetValueStub":4223,"flsGetValueStub":4326,"flsSetValueStub":4392,"currentThreadIdStub":4470,"currentProcessIdStub":4477,"regionBase":4096,"regionEnd":4496},"hashes":{"region":"403c99668a1ce31fc6d8e87f556da1d52d4751bf348e98e79c902843df067336"}},
+    shadowTrampolineSampler: {"result":{"trampAddr":5136,"shadowBase":4100,"slotCount":256,"sentinel":2147483648,"skipCounterAddr":4096,"dataRegionBase":4096,"dataRegionEnd":5124,"codeRegionBase":5136,"codeRegionEnd":5392},"hashes":{"code":"2734081a683cd35659ae9695f005c4b4bf1899db51d3293f5fada9b898d82cc4","data":"496f0eda84c76c10945e95128f4f8b16a640633720f19ab135d044da70da04fc"}},
+    shadowTrampolineRenderStateNoOwner: {"result":{"trampAddr":5136,"shadowBase":4100,"slotCount":256,"sentinel":2147483648,"skipCounterAddr":4096,"dataRegionBase":4096,"dataRegionEnd":5124,"codeRegionBase":5136,"codeRegionEnd":5392},"hashes":{"code":"420e24786202eb2e6bd68e9e7073f0d02b322ff26f128be689da046db1c9ec61","data":"496f0eda84c76c10945e95128f4f8b16a640633720f19ab135d044da70da04fc"}},
+    constantShadowTrampoline: {"result":{"trampAddr":4368,"shadowBase":4100,"slotCount":64,"sentinel":2141570017,"skipCounterAddr":4096,"codeRegionBase":4368,"codeRegionEnd":4816},"hashes":{"code":"1639be62f8598780d5c1d2bfa61624d35d40fcbf612ce5a8f0488926cb21d0d5","data":"cc8e626f15ee8f3d4ec9461dce41268681793e73d4577fd27005eb29147eea52"}},
+    shadowListSaveTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4256},"hashes":{"code":"da6112ed4d315bc2de212c7f754e5e9f0f68d5b8f6aea7b3cf80703dc709472e"}},
+    shadowListRestoreTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4256},"hashes":{"code":"da4aa3179013a93bb4b6c6dea8b5cc4f272e01ec68b28c3294f2adbfacc4b380"}},
     structCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4320},"hashes":{"code":"5d293abd758de09ed96fd7f134676f6d330dc1e97ae570b1f8f3bb34b928257a"}},
     multiStructCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4480},"hashes":{"code":"f15062fa65701ca1c3033e2c81bd3c8ed02a102007335fa836622d26a3b0c309"}},
+    mappedLockTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4320},"hashes":{"code":"01d36a84c94212a52e493c445410da1460d302f958de99c946372ce693acbbae"}},
     upDrawCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4480},"hashes":{"code":"b00b7b67d4d3b24635e50aff18d2d926fca36bdeacb3b6c9fbf1e79885d0220a"}},
+    countedCaptureTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4352},"hashes":{"code":"09d013ad10b24767438f03fe4e8a0465a82197b4a575e4e79ddc000bf7998ea6"}},
     incRefStubTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4192},"hashes":{"code":"42e25fac653277fa0f5bc7c5d0c3b6761ee9c21b68513615269982e48376e0c6"}},
     incRefStubTrampolineVerify: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4192},"hashes":{"code":"91cc1754b0c9d3e1d6076ca455c4ca097878066bc626173c19390dfe2ea7f439"}},
     decRefStubTrampoline: {"result":{"trampAddr":4096,"codeRegionBase":4096,"codeRegionEnd":4192},"hashes":{"code":"864166f1d6468d4962be68c7ffbed34e245c9980bd9b618d47c871272c6ec49e"}},
@@ -233,6 +271,17 @@ describe('an emitter that outgrows its region writes nothing outside it', () => 
         } finally {
             reasons.length -= added;
         }
+    });
+});
+
+describe('the TEB stubs refuse to emit past their region', () => {
+    it('throws before the first byte past the region lands', () => {
+        const ctx = mkCtx();
+        const base = 0x1000, REGION = 128;   // the real emission is ~316B
+        ctx.mem.fill(0xA5, base + REGION, base + REGION + 0x400);
+        expect(() => writeTebStubs(ctx.allocator, ctx.getMemory,
+            { tlsGetValue: 1, tlsSetValue: 2, flsSetValue: 3 }, REGION)).toThrow(/emit past/);
+        for (let i = 0; i < 0x400; i++) expect(`+${i}:${ctx.mem[base + REGION + i]}`).toBe(`+${i}:165`);
     });
 });
 

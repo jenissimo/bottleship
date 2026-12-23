@@ -1,7 +1,7 @@
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { GlideBackendExecutor } from "../../backends/webgpu/glide/glide-backend-executor";
+import { createGlideExecutor } from "./remote-executor";
 import { System } from "../../core/system";
 import { framePacer } from "../../core/frame-pacer";
 import {
@@ -68,7 +68,7 @@ function ensureExecutor(context: GlideContext): boolean {
         return true;
     }
 
-    context.executor = new GlideBackendExecutor(context.backend);
+    context.executor = createGlideExecutor(context, context.backend);
     return true;
 }
 
@@ -266,12 +266,13 @@ export function createHardwareExports(context: GlideContext): Record<string, Thu
             }
             const swapInterval = args[0] | 0;
             const ok = context.presenter.presentFrame(swapInterval);
-            context.diagnostics.push("swap", `interval=${swapInterval} ok=${ok ? 1 : 0}`);
-            if (!ok) return FXFALSE;
-            // Glide: 0 swaps without waiting for a vertical retrace, N>0 waits N retraces.
-            // The swap itself runs first so the frame we read is the LFB as the guest left
-            // it at the call — the retrace hold must not straddle other threads' execution.
-            return framePacer.waitForPresentInterval(Math.max(0, swapInterval)).then(() => FXTRUE);
+            const finish = (presented: boolean): number | Promise<number> => {
+                context.diagnostics.push("swap", `interval=${swapInterval} ok=${presented ? 1 : 0}`);
+                if (!presented) return FXFALSE;
+                // The swap precedes the retrace hold, so it samples the LFB at this call.
+                return framePacer.waitForPresentInterval(Math.max(0, swapInterval)).then(() => FXTRUE);
+            };
+            return ok instanceof Promise ? ok.then(finish) : finish(ok);
         },
 
         "_grBufferClear@12": (_ctx, _mem, args) => {

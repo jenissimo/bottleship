@@ -85,6 +85,29 @@ function toWebGPUMipmapFilter(d3d: number): GPUMipmapFilterMode {
  * Manages GPU bind groups with caching and LRU eviction.
  * Caches samplers by (minFilter, magFilter) hash; supports min≠mag for DX7 games.
  */
+/** One level of the MegaBatch bind-group cache: the next sampled stage's view → sampler, or, after the last one, the storage buffer. */
+interface MegaBatchCacheNode {
+    byView: WeakMap<GPUTextureView, Map<GPUSampler, MegaBatchCacheNode>> | null;
+    byBuffer: WeakMap<GPUBuffer, GPUBindGroup> | null;
+}
+
+interface MultiTextureBindGroup {
+    layout: GPUBindGroupLayout;
+    uniform: GPUBuffer;
+    lights: GPUBuffer | null;
+    clipPlanes: GPUBuffer | null;
+    mask: number;
+    views: ReadonlyArray<GPUTextureView>;
+    samplers: ReadonlyArray<GPUSampler>;
+    group: GPUBindGroup;
+}
+
+const MULTI_TEXTURE_CACHE_SIZE = 512;
+export const ffpMultiBindGroupStats = { created: 0, reused: 0 };
+
+/** Cached MegaBatch bind groups before the whole cache is dropped and rebuilt on demand. */
+export const MEGA_BATCH_CACHE_LIMIT = 4096;
+
 export class BindGroupManager {
     private device: GPUDevice;
 
@@ -101,6 +124,26 @@ export class BindGroupManager {
         Map<GPUBuffer, Map<GPUTextureView | null, LruCache<GPUSampler, GPUBindGroup>>>
     >();
 
+    // MegaBatch bind groups bound to a whole storage buffer, keyed by resource identity:
+    // sampledMask, then per sampled stage (in stage order) its view (the dummy for an empty
+    // stage 0) and effective GPUSampler, then the storage buffer. Views and buffers are weak
+    // keys, so a recreated view or a replaced ring buffer misses and its old entries go with
+    // the object; the whole cache is dropped after MEGA_BATCH_CACHE_LIMIT groups and on
+    // clearCache. Content updates of a live texture or buffer keep the group: a bind group
+    // holds resources, not contents.
+    private megaBatchCache = new Map<number, MegaBatchCacheNode>();
+    private megaBatchCached = 0;
+    readonly megaBatchCacheStats = { hits: 0, misses: 0, uncached: 0, resets: 0 };
+    private readonly megaBatchCacheOff: boolean;
+
+    // Ordinary FFP draw groups bind full rings. Per-draw uniform/light offsets are
+    // passed separately by setBindGroup; the group only captures resource identity.
+    private readonly multiTextureCache = new Array<MultiTextureBindGroup | undefined>(MULTI_TEXTURE_CACHE_SIZE);
+    private readonly multiTextureIds = new WeakMap<object, number>();
+    private nextMultiTextureId = 1;
+    private readonly sampledViews: GPUTextureView[] = [];
+    private readonly sampledSamplers: GPUSampler[] = [];
+
     private readonly maxCacheSize: number;
 
     // Sampler factory/cache shared with the other DX backends (see shared/dx-sampler.ts).
@@ -110,6 +153,7 @@ export class BindGroupManager {
         this.device = device;
         this.maxCacheSize = maxCacheSize;
         this.samplers = new DxSamplerCache(device);
+        this.megaBatchCacheOff = (globalThis as { __ddrawMegaBatchCacheOff?: unknown }).__ddrawMegaBatchCacheOff === true;
     }
 
     /**
@@ -224,7 +268,7 @@ export class BindGroupManager {
 
     /**
      * Get or create a bind group for the given configuration.
-     * Multi-texture (any stage above 0 sampling) bind groups are not cached.
+     * Ordinary multi-texture groups may share the same set of bound resources.
      *
      * @param views    per-stage texture views (index = stage); stage 0 may fall back to
      *                 dummyTextureView, other stages must have been demoted if unresolvable.
@@ -245,11 +289,19 @@ export class BindGroupManager {
         const sampler0 = this.getOrCreateStageSampler(samplers[0]);
         const textureView0 = useTexture ? views[0] || dummyTextureView : null;
 
-        // Multi-texture: no cache, create bind group each time.
+        // Multi-texture groups share buffers and views even when their contents change.
+        // Keep the existing path available for a paired capture while measuring reuse.
         // The layout declares bindings for every sampling stage, so a missing view here
         // cannot produce a valid group — the executor demotes stages before the pipeline
         // is created; this guard only reports the (should-be-impossible) gap.
         if ((sampledMask & ~1) !== 0) {
+            if ((globalThis as { __ffpMultiBindCache?: boolean }).__ffpMultiBindCache !== false) {
+                return this.getOrCreateMultiTextureGroup(
+                    layout, uniformBuffer, sampledMask, views, samplers, textureView0,
+                    sampler0, lightsBuffer, clipPlanesBuffer,
+                );
+            }
+
             const entries: GPUBindGroupEntry[] = [
                 { binding: 0, resource: { buffer: uniformBuffer, offset: 0, size: UNIFORM_SLOT_SIZE } },
             ];
@@ -272,7 +324,9 @@ export class BindGroupManager {
             }
             if (lightsBuffer) entries.push({ binding: 5, resource: { buffer: lightsBuffer, offset: 0, size: FFP_LIGHTSET_BYTES } });
             if (clipPlanesBuffer) entries.push({ binding: 6, resource: { buffer: clipPlanesBuffer, offset: 0, size: FFP_CLIP_PLANES_BYTES } });
-            return this.device.createBindGroup({ layout, entries });
+            const group = this.device.createBindGroup({ layout, entries });
+            ffpMultiBindGroupStats.created++;
+            return group;
         }
 
         // Single-texture: use cache
@@ -321,6 +375,86 @@ export class BindGroupManager {
         bindGroup = this.device.createBindGroup({ layout, entries });
         samplerMap.set(sampler0, bindGroup);
         return bindGroup;
+    }
+
+    private multiTextureKey(hash: number, resource: object | null): number {
+        if (resource === null) return Math.imul(hash, 16777619);
+        let id = this.multiTextureIds.get(resource);
+        if (id === undefined) {
+            id = this.nextMultiTextureId++;
+            this.multiTextureIds.set(resource, id);
+        }
+        return Math.imul(hash ^ id, 16777619);
+    }
+
+    private getOrCreateMultiTextureGroup(
+        layout: GPUBindGroupLayout,
+        uniform: GPUBuffer,
+        mask: number,
+        views: ReadonlyArray<GPUTextureView | null>,
+        samplers: ReadonlyArray<StageSamplerState>,
+        view0: GPUTextureView | null,
+        sampler0: GPUSampler,
+        lights: GPUBuffer | null,
+        clipPlanes: GPUBuffer | null,
+    ): GPUBindGroup | null {
+        const sampledViews = this.sampledViews;
+        const sampledSamplers = this.sampledSamplers;
+        let hash = this.multiTextureKey(mask, uniform);
+        hash = this.multiTextureKey(hash, lights);
+        hash = this.multiTextureKey(hash, clipPlanes);
+        let count = 0;
+        for (let stage = 0; stage < MAX_FFP_SAMPLED_STAGES; stage++) {
+            if ((mask & (1 << stage)) === 0) continue;
+            const view = stage === 0 ? view0 : views[stage];
+            if (!view) {
+                Logger.warn(LogCategory.DDRAW, `BindGroupManager: multi-texture bind group missing stage ${stage} view (sampledMask=${mask})`);
+                return null;
+            }
+            const sampler = stage === 0 ? sampler0 : this.getOrCreateStageSampler(samplers[stage]);
+            sampledViews[count] = view;
+            sampledSamplers[count++] = sampler;
+            hash = this.multiTextureKey(this.multiTextureKey(hash, view), sampler);
+        }
+        sampledViews.length = count;
+        sampledSamplers.length = count;
+        const slot = hash & (MULTI_TEXTURE_CACHE_SIZE - 1);
+        const cached = this.multiTextureCache[slot];
+        if (cached && cached.layout === layout && cached.mask === mask && cached.uniform === uniform &&
+            cached.lights === lights && cached.clipPlanes === clipPlanes) {
+            let same = true;
+            for (let i = 0; i < count; i++) {
+                if (cached.views[i] !== sampledViews[i] || cached.samplers[i] !== sampledSamplers[i]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                ffpMultiBindGroupStats.reused++;
+                return cached.group;
+            }
+        }
+
+        const entries: GPUBindGroupEntry[] = [
+            { binding: 0, resource: { buffer: uniform, offset: 0, size: UNIFORM_SLOT_SIZE } },
+        ];
+        let index = 0;
+        for (let stage = 0; stage < MAX_FFP_SAMPLED_STAGES; stage++) {
+            if ((mask & (1 << stage)) === 0) continue;
+            const [samplerBinding, textureBinding] = STAGE_BINDINGS[stage];
+            entries.push(
+                { binding: samplerBinding, resource: sampledSamplers[index] },
+                { binding: textureBinding, resource: sampledViews[index++] },
+            );
+        }
+        if (lights) entries.push({ binding: 5, resource: { buffer: lights, offset: 0, size: FFP_LIGHTSET_BYTES } });
+        if (clipPlanes) entries.push({ binding: 6, resource: { buffer: clipPlanes, offset: 0, size: FFP_CLIP_PLANES_BYTES } });
+        const group = this.device.createBindGroup({ layout, entries });
+        ffpMultiBindGroupStats.created++;
+        this.multiTextureCache[slot] = {
+            layout, uniform, lights, clipPlanes, mask, views: sampledViews.slice(), samplers: sampledSamplers.slice(), group,
+        };
+        return group;
     }
 
     /**
@@ -381,11 +515,11 @@ export class BindGroupManager {
     }
 
     /**
-     * Create a MegaBatch bind group.
-     * Unlike regular bind groups, MegaBatch bind groups are NOT cached because:
-     * 1. Storage buffer is bound without dynamic offset
-     * 2. Each MegaBatch may use different portions of the storage buffer
-     * 3. Storage buffer contents change frequently
+     * Create or reuse a MegaBatch bind group. A group bound to the whole storage buffer
+     * depends only on resource identities (the layout for sampledMask, the buffer, each
+     * sampled stage's view and effective sampler), not on the buffer's or textures'
+     * contents, so it is reused across batches; see megaBatchCache for the key. A group
+     * bound to a sub-range of the buffer is built each time.
      */
     createMegaBatchBindGroup(
         storageBuffer: GPUBuffer,
@@ -395,6 +529,58 @@ export class BindGroupManager {
         dummyTextureView: GPUTextureView | null,
         storageOffset: number = 0,
         storageSize?: number
+    ): GPUBindGroup {
+        if (this.megaBatchCacheOff || storageOffset !== 0 || storageSize !== undefined) {
+            this.megaBatchCacheStats.uncached++;
+            return this.buildMegaBatchBindGroup(storageBuffer, sampledMask, views, samplers, dummyTextureView, storageOffset, storageSize);
+        }
+        let node: MegaBatchCacheNode | undefined = this.megaBatchCache.get(sampledMask);
+        if (!node) { node = { byView: new WeakMap(), byBuffer: null }; this.megaBatchCache.set(sampledMask, node); }
+        for (let s = 0; s < MAX_FFP_SAMPLED_STAGES; s++) {
+            if ((sampledMask & (1 << s)) === 0) continue;
+            const view = s === 0 ? (views[0] || dummyTextureView) : views[s];
+            if (!view) {
+                this.megaBatchCacheStats.uncached++;
+                return this.buildMegaBatchBindGroup(storageBuffer, sampledMask, views, samplers, dummyTextureView, 0, undefined);
+            }
+            const sampler = this.getOrCreateStageSampler(samplers[s]);
+            let bySampler: Map<GPUSampler, MegaBatchCacheNode> | undefined = node.byView!.get(view);
+            if (!bySampler) { bySampler = new Map(); node.byView!.set(view, bySampler); }
+            let next: MegaBatchCacheNode | undefined = bySampler.get(sampler);
+            if (!next) { next = { byView: new WeakMap(), byBuffer: null }; bySampler.set(sampler, next); }
+            node = next;
+        }
+        if (!node.byBuffer) node.byBuffer = new WeakMap();
+        let bg = node.byBuffer.get(storageBuffer);
+        if (!bg) {
+            if (this.megaBatchCached >= MEGA_BATCH_CACHE_LIMIT) {
+                this.resetMegaBatchCache();
+                this.megaBatchCacheStats.resets++;
+                return this.createMegaBatchBindGroup(storageBuffer, sampledMask, views, samplers, dummyTextureView);
+            }
+            bg = this.buildMegaBatchBindGroup(storageBuffer, sampledMask, views, samplers, dummyTextureView, 0, undefined);
+            node.byBuffer.set(storageBuffer, bg);
+            this.megaBatchCached++;
+            this.megaBatchCacheStats.misses++;
+            return bg;
+        }
+        this.megaBatchCacheStats.hits++;
+        return bg;
+    }
+
+    private resetMegaBatchCache(): void {
+        this.megaBatchCache = new Map();
+        this.megaBatchCached = 0;
+    }
+
+    private buildMegaBatchBindGroup(
+        storageBuffer: GPUBuffer,
+        sampledMask: number,
+        views: ReadonlyArray<GPUTextureView | null>,
+        samplers: ReadonlyArray<StageSamplerState>,
+        dummyTextureView: GPUTextureView | null,
+        storageOffset: number,
+        storageSize: number | undefined,
     ): GPUBindGroup {
         const layout = this.getOrCreateMegaBatchBindGroupLayout(sampledMask);
 
@@ -424,6 +610,10 @@ export class BindGroupManager {
     clearCache(): void {
         this.bindGroupLayoutCache.clear();
         this.megaBatchLayoutCache.clear();
+        this.resetMegaBatchCache();
+        this.multiTextureCache.fill(undefined);
+        this.sampledViews.length = 0;
+        this.sampledSamplers.length = 0;
         this.samplers.clear();
     }
 }

@@ -19,12 +19,11 @@
 
 import { Logger, LogCategory } from "../../../core/logger";
 import { isValidAddress } from "../../../core/memory/address-guard";
+import {
+    D3DFVF_POSITION_MASK, D3DFVF_XYZ, D3DFVF_XYZRHW, D3DFVF_XYZW,
+    D3DFVF_XYZB1, D3DFVF_XYZB2, D3DFVF_XYZB3, D3DFVF_XYZB4, D3DFVF_XYZB5,
+} from "../constants";
 
-// d3dtypes.h FVF bits, restated locally (same values as ../constants) so this stays a
-// dependency-free pure-math module the conformance test can import on its own.
-const D3DFVF_POSITION_MASK = 0x400e;
-const D3DFVF_XYZ = 0x0002;
-const D3DFVF_XYZRHW = 0x0004;
 const D3DFVF_NORMAL = 0x0010;
 const D3DFVF_PSIZE = 0x0020;
 const D3DFVF_DIFFUSE = 0x0040;
@@ -66,12 +65,12 @@ export function fvfLayout(fvf: number): FvfLayout | null {
     switch (posType) {
         case D3DFVF_XYZ: posBytes = 12; break;
         case D3DFVF_XYZRHW: posBytes = 16; break;
-        case 0x4002: posBytes = 16; break; // XYZW
-        case 0x4006: posBytes = 16; break; // XYZB1
-        case 0x4008: posBytes = 20; break; // XYZB2
-        case 0x400a: posBytes = 24; break; // XYZB3
-        case 0x400c: posBytes = 28; break; // XYZB4
-        case 0x400e: posBytes = 32; break; // XYZB5
+        case D3DFVF_XYZW: posBytes = 16; break;
+        case D3DFVF_XYZB1: posBytes = 16; break;
+        case D3DFVF_XYZB2: posBytes = 20; break;
+        case D3DFVF_XYZB3: posBytes = 24; break;
+        case D3DFVF_XYZB4: posBytes = 28; break;
+        case D3DFVF_XYZB5: posBytes = 32; break;
         default: return null;
     }
     let off = posBytes;

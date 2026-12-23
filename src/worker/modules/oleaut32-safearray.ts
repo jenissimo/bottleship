@@ -1,3 +1,5 @@
+import { isValidAddress } from "../core/memory/address-guard";
+import { zeroGuestRange } from "../core/memory/guest-page-dirty";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { System } from "../core/system";
 import { Mem } from "../core/memory/mem-accessor";
@@ -5,7 +7,8 @@ import { Mem } from "../core/memory/mem-accessor";
 const S_OK = 0x00000000;
 const E_INVALIDARG = 0x80070057;
 const DISP_E_BADINDEX = 0x8002000b;
-const DISP_E_ARRAYISLOCKED = 0x80020009;
+const DISP_E_ARRAYISLOCKED = 0x8002000d;
+const E_OUTOFMEMORY = 0x8007000e;
 
 const VT_I2 = 2;
 const VT_I4 = 3;
@@ -178,6 +181,50 @@ export function createSafeArrayExports(): {
         return descPtr;
     };
 
+    // Native VB runtimes can initialize the SAFEARRAY descriptor themselves.
+    exports["SafeArrayAllocData"] = (_ctx, mem, [pointer]) => {
+        const psa = pointer >>> 0;
+        if (!psa || psa + 16 > mem.length || !isValidAddress(mem, psa, 16, "rw")) return E_INVALIDARG;
+
+        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        const dimensions = view.getUint16(psa, true);
+        const descriptorBytes = 16 + dimensions * 8;
+        if (!dimensions || psa + descriptorBytes > mem.length ||
+            !isValidAddress(mem, psa, descriptorBytes, "r")) return E_INVALIDARG;
+
+        let bytes = view.getUint32(psa + 4, true);
+        for (let bound = psa + 16; bound < psa + descriptorBytes; bound += 8) {
+            bytes *= view.getUint32(bound, true);
+            if (!Number.isSafeInteger(bytes) || bytes > mem.length) return E_OUTOFMEMORY;
+        }
+
+        // Even a zero-element array has a non-null data pointer on Windows.
+        const dataPtr = alloc(Math.max(1, bytes));
+        if (!dataPtr) return E_OUTOFMEMORY;
+        const currentMemory = System.getInstance().process?.getCurrentMemory?.() ?? mem;
+        zeroGuestRange(currentMemory, dataPtr, Math.max(1, bytes));
+        if (!Mem.writeUint32(psa + 12, dataPtr)) {
+            free(dataPtr);
+            return E_INVALIDARG;
+        }
+        owned.set(psa, { descPtr: psa, dataPtr });
+        return S_OK;
+    };
+
+    // The descriptor and its element storage have separate lifetimes.
+    exports["SafeArrayDestroyDescriptor"] = (_ctx, mem, [pointer]) => {
+        const psa = pointer >>> 0;
+        if (!psa) return S_OK;
+        if (psa + 16 > mem.length || !isValidAddress(mem, psa, 16, "r")) return E_INVALIDARG;
+        const locks = Mem.readUint32(psa + 8);
+        if (locks === null) return E_INVALIDARG;
+        if (locks) return DISP_E_ARRAYISLOCKED;
+
+        free(psa);
+        owned.delete(psa);
+        return S_OK;
+    };
+
     exports["SafeArrayDestroy"] = (_ctx, mem, args) => {
         const psa = args[0] >>> 0;
         if (!psa) return S_OK;
@@ -341,6 +388,8 @@ export function createSafeArrayExports(): {
         24: "SafeArrayUnaccessData",
         25: "SafeArrayGetElement",
         26: "SafeArrayPutElement",
+        37: "SafeArrayAllocData",
+        38: "SafeArrayDestroyDescriptor",
     };
     for (const [ordinal, name] of Object.entries(ORDINALS)) {
         if (exports[name]) exports[`ord_${ordinal}`] = exports[name];

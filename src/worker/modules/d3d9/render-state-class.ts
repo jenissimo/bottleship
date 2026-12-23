@@ -2,7 +2,7 @@
  * D3DRENDERSTATETYPE → pipeline-key classification. One table, one owner.
  *
  * WHY THIS EXISTS. The D3D9 pipeline key must be a tuple of ids and a CLASSIFIED SUBSET of
- * state (plan/perf-campaign/d3d9-target-architecture.md §3). The render-state BANK's version
+ * state. The render-state BANK's version
  * must not enter that key: `SetRenderState(D3DRS_FOGCOLOR)` changes the bank and changes no
  * pipeline, so keying on the bank version turns every such write into a memo miss. Each render
  * state is therefore classified ONCE, at ingest, as either
@@ -265,7 +265,9 @@ const ROWS: readonly Row[] = [
     [165, "DEBUGMONITORTOKEN", U],
 ];
 
+// @transient(constant table, identical in every session)
 const CLASS = new Uint8Array(D3D9_RENDER_STATE_COUNT).fill(D3D9_RS_CONSERVATIVE);
+// @transient(constant table, identical in every session)
 const NAMES: string[] = new Array(D3D9_RENDER_STATE_COUNT).fill("");
 for (const [ordinal, name, mask] of ROWS) {
     CLASS[ordinal] = mask;
@@ -316,7 +318,9 @@ export function d3d9RenderStateName(state: number): string {
 // VISIBLE. Every effective ingest write goes through classifyD3D9RenderStateWrite, which is
 // the single place the counter lives.
 
+// @transient(diagnostic counter; a load restarts it)
 let unclassifiedTotal = 0;
+// @transient(diagnostic counter; a load restarts it)
 const unclassifiedCounts = new Map<number, number>();
 
 /**

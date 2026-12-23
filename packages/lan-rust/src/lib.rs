@@ -3,11 +3,15 @@ pub mod config;
 mod dispatch;
 #[cfg(test)]
 mod startup_dns_tests;
+#[cfg(test)]
+mod stats_tests;
 use bottleship_lan_core::{
-    Command, ConnId, Core, Effect,
+    Command, ConnId, Core, Effect, ServerEvent,
     config::GatewayConfig,
     gateway::DestinationPolicy,
     routes::{NativeAddress, ResolveCode, ResolveError, Routes},
+    stats::{DEFAULT_UNIQUE_CAPACITY, ServerStats, StatsToken},
+    turn::TurnConfig,
 };
 use bottleship_lan_gateway::{
     Gateway, GatewayEvents, GatewayHandle, GatewayOptions, GatewayOutput,
@@ -47,6 +51,21 @@ impl LanServer {
         F: Fn(&str) -> Result<Vec<NativeAddress>, ResolveError> + Send + Sync + 'static,
     {
         config.validate().map_err(std::io::Error::other)?;
+        // The token is reduced to a digest here; neither it nor its digest is logged.
+        let token = StatsToken::from_environment(&config.stats_token_env)?;
+        Self::bind_configured(config, resolver, token).await
+    }
+    async fn bind_configured<F>(
+        config: ServerConfig,
+        resolver: F,
+        stats_token: Option<StatsToken>,
+    ) -> Result<Self, Error>
+    where
+        F: Fn(&str) -> Result<Vec<NativeAddress>, ResolveError> + Send + Sync + 'static,
+    {
+        config.validate().map_err(std::io::Error::other)?;
+        let access = bottleship_lan_core::access::AccessPolicy::from_environment(config.room_access.clone())?;
+        let turn = TurnConfig::from_environment()?;
         let dns = Arc::new(Semaphore::new(config.max_dns_operations));
         let gateway = Arc::new(config.gateway.clone());
         let mut routes = Routes::new(config.gateway.clone())?;
@@ -105,10 +124,31 @@ impl LanServer {
             let (id, result) = result?;
             routes.pin(id, result)?;
         }
-        let core = Core::new(config.limits.clone(), routes)?;
+        let started = Instant::now();
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().min(u64::MAX as u128) as u64;
+        // Unset global port-slot budget = maxConnections x maxBindingsPerPeer: peers that
+        // stay within their own budget can never exhaust it for anyone else.
+        let mut limits = config.limits.clone();
+        limits.max_binding_entries = Some(limits.binding_entry_budget(config.max_connections));
+        let mut core = Core::new(limits, routes, access, epoch)?;
+        if let Some(turn) = turn {
+            let mut namespace = [0; 16];
+            getrandom::fill(&mut namespace)
+                .map_err(|_| std::io::Error::other("Could not initialize TURN credential namespace"))?;
+            core = core.with_turn(turn, namespace);
+        }
+        let stats = match stats_token {
+            Some(token) => {
+                let stats = Arc::new(ServerStats::new(epoch, DEFAULT_UNIQUE_CAPACITY, Box::new(os_salt))?);
+                core = core.with_stats(stats.clone());
+                Some((token, stats))
+            }
+            None => None,
+        };
         let mut wire = transport::Config::default();
         wire.max_connections = config.max_connections;
-        wire.max_tcp_connections = config.max_connections.saturating_mul(4).max(64);
+        wire.max_tcp_connections = config.max_tcp_connections;
+        wire.authorization_timeout = Duration::from_millis(config.authorization_timeout_ms);
         wire.origins = config.origins();
         wire.allow_polling = config.transports.iter().any(|t| t == "polling");
         wire.allow_websocket = config.transports.iter().any(|t| t == "websocket");
@@ -122,10 +162,22 @@ impl LanServer {
         wire.health_response = Some(bytes::Bytes::from_static(
             b"{\"service\":\"bottleship-lan\",\"version\":1}",
         ));
+        let relay_stats = stats.as_ref().map(|(_, stats)| stats.clone());
+        if let Some((token, stats)) = stats {
+            let (max_connections, max_rooms) = (config.max_connections, config.limits.max_rooms);
+            wire.stats = Some(transport::StatsEndpoint {
+                authorize: Arc::new(move |header: Option<&[u8]>| token.verify(header)),
+                // Same clock as Core: startup wall time plus monotonic elapsed time.
+                render: Arc::new(move || {
+                    let now = epoch.saturating_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    bytes::Bytes::from(stats.render(now, max_connections, max_rooms, env!("CARGO_PKG_VERSION")))
+                }),
+            });
+        }
         let transport = transport::bind(address, wire).await?;
         let address = transport.address;
         let (stop, stopping) = watch::channel(false);
-        let task = tokio::spawn(run(transport, core, gateway, dns, config, stopping));
+        let task = tokio::spawn(run(transport, core, gateway, dns, config, stopping, started, relay_stats));
         Ok(Self {
             address,
             stop,
@@ -170,6 +222,7 @@ struct Dispatcher {
     started: Instant,
     dns_timeout: Duration,
     log_connections: bool,
+    stats: Option<Arc<ServerStats>>,
 }
 impl Dispatcher {
     fn now(&self) -> u64 {
@@ -231,6 +284,7 @@ impl Dispatcher {
                     | GatewayInput::ReleaseUdpPeer { .. }
                     | GatewayInput::ReleaseUdpHost { .. }
                     | GatewayInput::ReleasePort { .. }
+                    | GatewayInput::ForgetPort { .. }
             ) {
                 return Ok(());
             }
@@ -278,6 +332,11 @@ impl Dispatcher {
                     reliable,
                     source,
                 } => {
+                    // Room relay: a frame forwarded from another participant.
+                    let relayed = match (&event, source) {
+                        (ServerEvent::Frame { bytes, .. }, Some(_)) => Some(bytes.len()),
+                        _ => None,
+                    };
                     match self.transport.try_emit(Egress {
                         recipient: to,
                         event,
@@ -285,7 +344,13 @@ impl Dispatcher {
                         reliable,
                         sender: source,
                     }) {
-                        Ok(ticket) => { tickets.push(ticket); vec![] },
+                        Ok(ticket) => {
+                            if let (Some(stats), Some(bytes)) = (&self.stats, relayed) {
+                                stats.relayed(bytes);
+                            }
+                            tickets.push(ticket);
+                            vec![]
+                        },
                         Err(rejected) => {
                             if self.log_connections {
                                 eprintln!("{}", serde_json::json!({"event":"deliveryRejected","connection":rejected.recipient,"reason":rejected.reason,"reliable":rejected.reliable}));
@@ -486,6 +551,8 @@ async fn run(
     dns: Arc<Semaphore>,
     config: ServerConfig,
     mut stopping: watch::Receiver<bool>,
+    started: Instant,
+    stats: Option<Arc<ServerStats>>,
 ) -> Result<(), String> {
     let (events, mut incoming) = mpsc::channel(256);
     let mut dispatcher = Dispatcher {
@@ -502,9 +569,10 @@ async fn run(
         resolving: HashMap::new(),
         dns,
         native: Arc::new(Semaphore::new(config.max_native_participants)),
-        started: Instant::now(),
+        started,
         dns_timeout: Duration::from_millis(config.dns_timeout_ms),
         log_connections: config.log_connections,
+        stats,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -686,6 +754,11 @@ async fn run(
         return Err("Native or transport retirement timed out".into());
     }
     failure.map_or(Ok(()), Err)
+}
+fn os_salt() -> Option<[u8; 32]> {
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).ok()?;
+    Some(salt)
 }
 async fn resolve_owned<F>(
     host: String,

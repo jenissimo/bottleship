@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { NativeHelperSocket } from "../../packages/lan/src/native-helper";
 import { buildNativeForTests, nativeTestHelper } from "../../packages/lan/native/testing";
 import { TCP_SEGMENT, TCP_WINDOW } from "../../packages/lan/src/tcp-protocol";
+import { anyProgress, emitterProgress, progressCounter, untilProgress } from "./helpers/progress-wait";
 
 // The peer has a small native receive window and never calls recv before drainend.
 // Its reverse writes, MSG_OOB, receive count and hash all use actual OS sockets.
@@ -134,13 +135,10 @@ type Control = { id: number; option: 0 | 1 | 2; enabled: boolean };
 type Option = { option: number; enabled: boolean };
 type PeerReply = { id?: number; port?: number; accepted?: boolean; aborted?: boolean; eof?: boolean; total?: number; hash?: number };
 
+const peerOutput = progressCounter("pressure peer stdout bytes");
+const pressureProgress = anyProgress(peerOutput, emitterProgress("native helper events", NativeHelperSocket));
 async function until(check: () => boolean, label: string, healthy: () => void = () => {}, timeout = STEP_TIMEOUT): Promise<void> {
-    const deadline = Date.now() + timeout;
-    while (!check()) {
-        healthy();
-        if (Date.now() >= deadline) throw new Error("Timeout: " + label);
-        await pause(2);
-    }
+    await untilProgress(() => { healthy(); return check(); }, label, pressureProgress, { idleMs: timeout });
     healthy();
 }
 
@@ -187,6 +185,7 @@ class PressurePeer {
     constructor() {
         this.child = spawn(peerExecutable, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
         this.child.stdout.on("data", bytes => {
+            peerOutput.bump(bytes.length);
             this.output += String(bytes);
             if (this.output.length > 65536) { this.failure = new Error("Pressure peer output overflow"); return; }
             for (;;) {

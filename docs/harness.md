@@ -30,13 +30,55 @@ under disk pressure can remove saves together with cached bundles. `BS_CDP_PORT`
 selects the debug port when an isolated browser is needed. For example, in PowerShell:
 
 ```powershell
-$env:BS_CHROME_PROFILE = 'G:/BottleShip/harness/hl2-profile'
+$env:BS_CHROME_PROFILE = 'C:/BottleShip/hl2-profile'
 $env:BS_CDP_PORT = '9340'
 bun tools/harness.ts up
 ```
 
 An already-running browser keeps its existing profile; crash inspection uses
 `BS_CHROME_PROFILE` too.
+
+## Smoke runs
+
+For a manual pass, start the dev server with `BS_WGB_ROOTS` pointing to the folder
+of local games. Open `/?smoke`, launch a title and record the last screen or action
+you verified. The in-game panel carries the verdict and note into the Markdown and
+JSON exports. A verdict recorded in the running game includes its observed CPU mode.
+Use `/?smoke&wwtMode=protected` to repeat a failure with the protected translator.
+
+To compare with the legacy v86 CPU, use the same checkout, WGB and browser version. Initialize
+`vendor/v86` at the revision pinned by the checkout. Run these commands in separate
+PowerShell terminals, each with the same `BS_WGB_ROOTS`:
+
+```powershell
+# Terminal 1, default WWT
+$env:BS_WGB_ROOTS = 'C:/Games/wgb'
+bun run dev --host 127.0.0.1 --port 5186 --strictPort
+
+# Terminal 2, v86 control
+$env:BS_WGB_ROOTS = 'C:/Games/wgb'
+$env:VITE_CPU_BACKEND = 'v86'
+bunx --bun vite --host 127.0.0.1 --port 5187 --strictPort
+```
+
+The automated set covers NFS Underground, Blackwell Legacy, Quake II, Alice
+Greenfingers and Montezuma. Run one backend at a time. The runner opens a separate
+browser context, selects offline play when prompted, writes sample logs and a
+screenshot per game, and exits with a failure if any checkpoint is missed. The
+NFSU check matches two title frames against the reference crop. Blackwell must
+show the title logo and four menu items on two frames. The other three check
+the expected graphics API and advancing frames. Use the screenshots and
+manual input to verify menus, gameplay and saves before updating compatibility
+ratings.
+
+```powershell
+$env:BS_CDP_PORT = '19905'
+$env:BS_CHROME_PROFILE = 'C:/Temp/chrome-compat'
+bun tools/harness/regression/wwt-smoke.ts wwt http://127.0.0.1:5186 C:/Temp/smoke
+bun tools/harness/regression/wwt-smoke.ts v86 http://127.0.0.1:5187 C:/Temp/smoke
+# Append one or more IDs to select individual titles.
+bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 C:/Temp/smoke nfs-underground
+```
 
 ## Several games at once
 
@@ -165,6 +207,12 @@ far too much log output to grep. So the harness gives you structured views inste
   guest pages and diffs two captures — per-section sizes, declared locals, first differing
   offset. It is the decisive test for any codegen flag: if the bytes don't change, the flag is
   dead on that workload, and no timing measurement can say otherwise.
+- **Executed op density.** `jitPublications arm {blockMap:true}` records, for every module
+  compiled after arming, each basic block's physical guest address, instruction count and the
+  byte range of its code. `tools/bench-v86/jit-exec-density.mjs <publications.json>
+  <guestBlocks.json>` joins that with `guestBlocks` exec counts: Wasm ops per guest instruction
+  weighted by what actually ran, per guest module, JIT module and named range. The bringup
+  skill has the command sequence.
 - **GPU device loss.** A lost WebGPU device never throws — every later call is a validated
   no-op — so the picture stops changing while every counter keeps incrementing.
   **`gpuDeviceState()`** reports the device's status and generation alongside the answers the
@@ -173,6 +221,16 @@ far too much log output to grep. So the harness gives you structured views inste
   purpose — the same path a real loss takes — and returns `before` / `during` / `after`
   snapshots; `during` is sampled from inside the invalidation fan-out, which is the only
   instant at which "did we tell the guest?" is answerable.
+- **Pipeline compiles.** A frame that first draws with new state waits for the driver to compile
+  its shaders. The pipeline library remembers a title's pipelines (`pipelines-*.bin` in its
+  container) and builds them ahead in the next session. **`pipelineLibrary()`** reports, per GPU
+  device, how many it knows and has built, and what the title's requests found: `ready`, `late`
+  (known, not built yet) or `fresh` (never seen). The last two were compiled inside a frame, so a
+  hitch comparison needs both arms in the same state: `setWorkerFlag('__noPipelineLibrary', true)`
+  before the load turns the library off. D3D9 pipelines the library does not have are built side by
+  side before the pass that needs them is encoded; `d3d9Split()` counts them
+  (`pipelineBuildsSideBySide`, `pipelineBuildWaitMs`, and `pipelineBuildsOnTheSpot` for the rest),
+  and `setWorkerFlag('__noAsyncPipelines', true)` builds each at its draw instead.
 
 ## Memory footprint
 
@@ -181,7 +239,7 @@ adds up what the emulator itself holds. It exists for devices where no OS counte
 from the page — iOS kills the WebContent process at a per-process footprint limit (about 2 GB
 on current iPhones) that counts written (dirty) and compressed pages, not reserved ones.
 
-- `wasm`: size of the v86 linear memory and of the guest RAM window inside it. Reserved and
+- `wasm`: size of the CPU's linear memory and of the guest RAM window inside it. Reserved and
   committed by the engine, not necessarily touched.
 - `guestDirty`: guest pages that may hold non-zero bytes (`dirtyMB`), from the page map the
   lazy zeroing uses (`src/worker/core/memory/guest-page-dirty.ts`), plus how many bytes zeroing
@@ -226,6 +284,21 @@ bun tools/harness.ts regress --only "quake2*"  # glob against the scenario name
 
 which prints a scenario → verdict → screenshot table; a failure always has a picture next
 to it even if the scenario itself never calls `.shot()`.
+
+## Checking split D3D8 draws
+
+Use `d3d8Census()` for guest API counts and `d3d8Split({audit: true})` to
+compare device state after replay. For a D3D8 render worker,
+`renderWorker.report.perf.d3d8` contains cumulative counters per live device.
+Match `presents` before comparing `lastPresentedDraws`. Its `requested` count
+includes rejected and programmable draws. The other fields cover fixed-function
+rendering only. `encoded` counts WebGPU pass draw calls, `merged` counts extra
+logical draws folded into those calls, and `pending` counts queued batch entries.
+Encoding does not establish GPU completion.
+
+The live `draws` and `ffp` counters can already include part of the next frame.
+Check `draws.refused`, the `ffp.skip*` counters and `ffp.pendingBatchDraws` when
+reconciling them. Resetting the stream statistics leaves these device counters intact.
 
 ## Inspecting a programmable D3D9 draw
 
@@ -283,3 +356,42 @@ distinction, and COM vtable topology all mis-model easily; a dump settles it.
 `BS_URL_MATCH=http://localhost:5174/` selects an existing library tab for host UI checks with `eval` and `shot`. Leave it unset for the normal `?game=dev` guest tab, or use `BS_TAB` to select a named guest tab.
 
 The original Thief Gold demo scenario takes `WGB` from the environment: `bun tools/harness.ts run tools/harness/regression/thief-gold-demo.harness.ts`. It navigates to Thieves' Guild, requires actual reads from miss15.mis in the VFS census, and captures the mission after keyboard movement and mouse look, rejecting crashes and unimplemented APIs.
+
+### WWT indirect call samples
+
+The `wwtCallSamples` RPC is available on Fast i386 providers compiled with
+`--features wwt/call-samples`. A standard provider returns null. Build the
+diagnostic Wasm from WebWindows commit
+a02e78fda4b3b1de926bf4906dc043f4c170367d with Rust 1.99.0 and
+use a separate development dist with its matching provider digest. Keep
+diagnostic cache entries and FPS runs separate. The instrumented provider
+adds a 512 KiB ring per x86 CPU. To check the guest loop fixture, set
+`BOTTLESHIP_TEST_WWT_SAMPLES` to that compiler's path and run
+`bun test tools/tests/wwt-call-samples.test.ts`.
+
+```js
+const h = window.__BS__.harness;
+const start = await h.rpc("wwtCallSamples", []);
+if (!start) throw new Error("Load a diagnostic WWT provider first");
+// Run the workload, polling at least once per second on a busy guest.
+const end = await h.rpc("wwtCallSamples", [start.cursor]);
+if (end.dropped) throw new Error("Sample ring overrun");
+const calls = (end.cursor.calls - start.cursor.calls) >>> 0;
+const sites = new Map();
+for (let i = 0; i < end.samples.length; i += 4) {
+    const pc = end.samples[i], target = end.samples[i + 1];
+    const dist = sites.get(pc) ?? new Map();
+    dist.set(target, (dist.get(target) ?? 0) + 1);
+    sites.set(pc, dist);
+}
+```
+
+Use the last returned cursor for the next window. Reading does not consume
+samples for another client. Discard cursors after a reload, CPU reset or
+snapshot restore. Poll before 2^32 calls have elapsed. The ring holds
+32,768 records sampled every 1,024 indirect calls. Each record is four u32
+words in order — guest return PC, requested destination before lookup, GPR
+masks, and enclosing translated function entry. Bits 0–7 of the mask word
+are dirty before the call. Bits 16–23 are live for reload on a matching
+return. Registers follow x86 encoding order. Inlined copies may share a
+return PC. A single observed destination cannot prove a site is monomorphic.

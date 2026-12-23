@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { progress, untilProgress } from "../helpers/progress-wait";
 
 const [endpoint, mode] = process.argv.slice(2);
 assert(endpoint && mode);
@@ -16,11 +17,8 @@ const observed = (promise: ReturnType<typeof run>) => promise.then(
 );
 const state = () => fetch(endpoint + "/state").then((response) => response.json()) as Promise<{ lists: number }>;
 async function untilLists(count: number) {
-    const deadline = Date.now() + 3000;
-    while ((await state()).lists < count) {
-        assert(Date.now() < deadline, "Controlled target lookup not reached");
-        await Bun.sleep(1);
-    }
+    let lists = 0;
+    await untilProgress(async () => (lists = (await state()).lists) >= count, "controlled target lookup " + count, progress("target lookups", () => lists));
 }
 const release = (number: number) => fetch(endpoint + "/release/" + number).then((response) => {
     assert(response.ok);

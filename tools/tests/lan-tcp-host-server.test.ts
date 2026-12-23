@@ -2,9 +2,11 @@ import {expect,test} from "bun:test";
 import {createConnection,type Socket as NativeSocket} from "node:net";
 import {once} from "node:events";
 import {io} from "socket.io-client";
-import {createLanServer} from "../../packages/lan/src/server";
+import { createPublicLanServer as createLanServer } from "../../packages/lan/test/public-server";
 import {asBytes,decodeDatagram,encodeDatagram} from "../../packages/lan/src/protocol";
 import {CREDIT,DATA,FIN,SYN,SYNACK,TCP_WINDOW,decodeTcpFrame,encodeTcpFrame} from "../../packages/lan/src/tcp-protocol";
+import { relayClientAgent } from "../../packages/lan/test/relay-client-agent";
+const relayAgent = relayClientAgent();
 
 async function bounded<T>(p:Promise<T>):Promise<T> {
     let timer:ReturnType<typeof setTimeout>|undefined;
@@ -17,7 +19,7 @@ for(const transport of ["websocket","polling"] as const)test("opt-in server hand
         allowedHosts:["127.0.0.1"],maxPending:2,
     }]}});
     const serverPort=await server.listen();
-    const socket=io("http://127.0.0.1:"+serverPort,{transports:[transport],forceNew:true,reconnection:false,
+    const socket=io("http://127.0.0.1:"+serverPort,{agent:relayAgent as never,transports:[transport],forceNew:true,reconnection:false,
         auth:{version:1,room:"tcp-owner",clientId:"tcp-owner-client-0000001",node:[2,0,0,0,0,1]}});
     const frames:Array<Uint8Array>=[],waiters:Array<(v:Uint8Array)=>void>=[];
     socket.on("frame",(input:unknown,generation:unknown)=>{

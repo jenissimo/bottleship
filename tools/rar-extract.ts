@@ -2,7 +2,8 @@
 /**
  * rar-extract: List or extract a RAR4/RAR5 archive using our own reader
  * (`packages/formats/src/rar/`). RAR5 supports stored entries; RAR4/SFX also supports
- * RAR 2.9 LZ/PPMd, solid groups, Unicode names and standard filters. Unsupported coding is refused.
+ * RAR 2.9 LZ/PPMd, solid groups, Unicode names and standard filters. --rar50 enables
+ * independent RAR5 LZ files (codec version 0, with CRC). Unsupported coding is refused.
  *
  * Multi-volume sets (`name.part1.rar`, `name.part2.rar`, …) are followed automatically
  * from the first volume, and a file split across volumes is concatenated in order.
@@ -16,6 +17,7 @@ import { tryResolveArchiveExtractPath } from "./internal/archive-extract-path";
 import { parseRar, assertExtractable, volumeName, RarError, type RarEntry, findRar4, parseRar4, extractRar4 } from "@bottleship/formats/rar";
 import { Crc32, UnpackDecoder } from "@bottleship/formats/unpack";
 import { FileSource } from "./internal/file-source";
+import { decodeRar50 } from "../packages/formats/src/rar/lz50";
 
 const args = process.argv.slice(2);
 const flags = new Set(args.filter((a) => a.startsWith("--")));
@@ -28,6 +30,7 @@ const [archivePath, outDirArg] = positional as [string, string | undefined];
 const listOnly = flags.has("--list");
 const quiet = flags.has("--quiet");
 const verify = !flags.has("--no-verify");
+const rar50 = flags.has("--rar50");
 if (!listOnly && !outDirArg) {
     console.error("An output directory is required unless --list is given.");
     process.exit(1);
@@ -101,6 +104,7 @@ interface Job {
     isDirectory: boolean;
     unpackedSize: number;
     crc32: number | null;
+    dictionary: number | null;
     /** Why extraction would refuse this entry, for `--list`. null = extractable. */
     why: string | null;
     parts: { source: FileSource; offset: number; length: number }[];
@@ -124,9 +128,22 @@ for (const vol of volumes) {
             isDirectory: entry.isDirectory,
             unpackedSize: entry.unpackedSize,
             crc32: entry.crc32,
+            dictionary: entry.method !== 0 ? 2 ** (17 + (((entry.compressionInfo ?? 0) >>> 10) & 15)) : null,
             why: whyNotExtractable(entry),
             parts: entry.isDirectory ? [] : [part],
         });
+    }
+}
+
+function assertJobExtractable(entry: RarEntry): void {
+    if (!rar50 || entry.method === 0) return assertExtractable(entry);
+    assertExtractable({ ...entry, method: 0 });
+    if (entry.method > 5 || entry.compressionInfo === undefined || (entry.compressionInfo & 63) !== 0 ||
+        entry.splitBefore || entry.splitAfter || entry.crc32 === null) {
+        throw new RarError(`"${entry.name}": unsupported RAR5 LZ entry (compression info ${entry.compressionInfo}, method ${entry.method})`);
+    }
+    if (Math.max(entry.packedSize, entry.unpackedSize) > 512 * 1024 * 1024) {
+        throw new RarError(`"${entry.name}": RAR5 LZ entry exceeds 512 MiB`);
     }
 }
 
@@ -134,7 +151,7 @@ for (const vol of volumes) {
 function whyNotExtractable(entry: RarEntry): string | null {
     if (entry.isDirectory) return null;
     try {
-        assertExtractable(entry);
+        assertJobExtractable(entry);
         return null;
     } catch (err) {
         return err instanceof RarError ? err.message : String(err);
@@ -144,7 +161,7 @@ function whyNotExtractable(entry: RarEntry): string | null {
 function assertExtractableOrExit(entry: RarEntry): void {
     if (entry.isDirectory) return;
     try {
-        assertExtractable(entry);
+        assertJobExtractable(entry);
     } catch (err) {
         fail(err);
     }
@@ -192,7 +209,23 @@ for (const job of jobs) {
     }
     mkdirSync(dirname(target), { recursive: true });
     const crc = new Crc32();
-    const fd = openSync(target, "w");
+    if (job.dictionary !== null) {
+        try {
+            const part = job.parts[0]!;
+            const packed = part.source.readRangeSync(part.offset, part.offset + part.length);
+            if (packed.length !== part.length) throw new Error("archive ended early");
+            const bytes = decodeRar50(packed, job.unpackedSize, job.dictionary);
+            crc.update(bytes);
+            if (crc.finalize() !== job.crc32) throw new Error("CRC32 mismatch");
+            writeFileSync(target, bytes, { flag: "wx" });
+            written++;
+            if (!quiet) console.log(`  ${job.name}  ${human(bytes.length)}  crc ok`);
+        } catch (error) {
+            fail(new RarError(`"${job.name}": ${error}`));
+        }
+        continue;
+    }
+    const fd = openSync(target, rar50 ? "wx" : "w");
     let done = 0;
     let ended: unknown = null;
     try {

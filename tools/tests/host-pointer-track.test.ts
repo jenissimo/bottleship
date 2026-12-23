@@ -1,12 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { HostPointerTrack, type HostPoint } from "../../src/input/host-pointer-track";
+import { HostPointerTrack, type HostPoint, type PointerSpace, wheelPointerTarget } from "../../src/input/host-pointer-track";
 
-const BOUNDS: HostPoint = { x: 1024, y: 768 };
+const BOUNDS: PointerSpace = { x: 0, y: 0, width: 1024, height: 768 };
 const CENTRE: HostPoint = { x: 512, y: 384 };
 
 /** What virtual-device's setPointerAbsolute does to a published position. */
-function clamp(p: HostPoint, bounds: HostPoint): HostPoint {
-    return { x: Math.max(0, Math.min(bounds.x, p.x)), y: Math.max(0, Math.min(bounds.y, p.y)) };
+function clamp(p: HostPoint, bounds: PointerSpace): HostPoint {
+    return {
+        x: Math.max(bounds.x, Math.min(bounds.x + bounds.width, p.x)),
+        y: Math.max(bounds.y, Math.min(bounds.y + bounds.height, p.y)),
+    };
 }
 
 /**
@@ -58,6 +61,52 @@ describe("HostPointerTrack", () => {
         // The guest warped meanwhile; the first sample after the gap is the host's own
         // position, exactly as it was before this class existed.
         expect(track.next({ x: 700, y: 300 }, CENTRE, BOUNDS)).toEqual({ x: 700, y: 300 });
+    });
+
+    /**
+     * Pointer Lock release (e.g. a guest DirectInput Unacquire on a text field gaining
+     * focus). While locked, the host's raw position was never tracked — the physical
+     * pointer may be anywhere on the page — so re-seating there like a genuine lost
+     * track would teleport the guest's cursor away from wherever it was actually drawn.
+     */
+    it("resumes from the guest's own cursor after a Pointer Lock release, not the raw host point", () => {
+        const track = new HostPointerTrack();
+        track.next({ x: 100, y: 100 }, { x: 100, y: 100 }, BOUNDS);
+        track.markLockForSession();
+        track.resumeFromLock();
+        // The guest's self-drawn cursor sits at (900, 50); the real OS pointer, hidden
+        // throughout the lock, happens to be all the way over at (10, 700).
+        expect(track.next({ x: 10, y: 700 }, { x: 900, y: 50 }, BOUNDS)).toEqual({ x: 900, y: 50 });
+        // Tracking resumed from that sample: the next one reads as motion, same as any
+        // ordinary unlocked sweep.
+        expect(track.next({ x: 30, y: 700 }, { x: 900, y: 50 }, BOUNDS)).toEqual({ x: 920, y: 50 });
+    });
+
+    it("discards pending cursor resume and confinement at a game switch", () => {
+        const track = new HostPointerTrack();
+        track.setConfine({ left: 0, top: 0, right: 400, bottom: 300 });
+        track.markLockForSession();
+        track.resumeFromLock();
+
+        track.reset();
+
+        const host = { x: 700, y: 300 };
+        expect(track.next(host, CENTRE, BOUNDS)).toEqual(host);
+    });
+
+    it("disregards an old lock release delivered after a game switch", () => {
+        const track = new HostPointerTrack();
+        track.markLockForSession();
+
+        track.reset();
+        track.resumeFromLock();
+
+        const host = { x: 700, y: 300 };
+        expect(track.next(host, CENTRE, BOUNDS)).toEqual(host);
+
+        track.markLockForSession();
+        track.resumeFromLock();
+        expect(track.next(host, CENTRE, BOUNDS)).toEqual(CENTRE);
     });
 
     it("a sample outside the guest space is a lost track, so a clamp cannot leak drift", () => {
@@ -136,5 +185,59 @@ describe("HostPointerTrack", () => {
         // Guest warps to the centre without the host pointer moving, then the host
         // moves 5px: the guest must land 5px from ITS pointer, not 5px from the host's.
         expect(track.next({ x: 305, y: 300 }, CENTRE, BOUNDS)).toEqual({ x: 517, y: 384 });
+    });
+});
+
+// The host surface may show a part of the guest screen that does not start at its origin;
+// every position here is a guest SCREEN coordinate, and "outside" is outside that part.
+describe("a view that does not start at the screen origin", () => {
+    const VIEW: PointerSpace = { x: 40, y: 40, width: 560, height: 400 };
+
+    it("tracks motion inside the view exactly as it does on the whole screen", () => {
+        const track = new HostPointerTrack();
+        expect(track.next({ x: 50, y: 60 }, { x: 0, y: 0 }, VIEW)).toEqual({ x: 50, y: 60 });
+        // The guest warped its pointer; the next sample applies what the host pointer moved.
+        expect(track.next({ x: 57, y: 60 }, { x: 320, y: 240 }, VIEW)).toEqual({ x: 327, y: 240 });
+    });
+
+    it("a sample left of or above the view is a lost track, not a delta", () => {
+        const track = new HostPointerTrack();
+        track.next({ x: 100, y: 100 }, { x: 100, y: 100 }, VIEW);
+        // (30, 100) is on the screen but outside the view: re-seat, and re-seat again after it.
+        expect(track.next({ x: 30, y: 100 }, { x: 300, y: 300 }, VIEW)).toEqual({ x: 30, y: 100 });
+        expect(track.next({ x: 45, y: 100 }, { x: 300, y: 300 }, VIEW)).toEqual({ x: 45, y: 100 });
+    });
+
+    it("the far edge is the view's, not the screen's", () => {
+        const track = new HostPointerTrack();
+        track.next({ x: 590, y: 430 }, { x: 590, y: 430 }, VIEW);
+        // 601 > 40 + 560: outside, although well inside a 640x480 screen.
+        expect(track.next({ x: 601, y: 430 }, { x: 100, y: 100 }, VIEW)).toEqual({ x: 601, y: 430 });
+        expect(track.next({ x: 600, y: 440 }, { x: 100, y: 100 }, VIEW)).toEqual({ x: 600, y: 440 });
+    });
+});
+
+// A WheelEvent's clientX/Y are frozen under Pointer Lock at the point where the lock was
+// taken; the guest's pointer has moved on by relative motion since. Publishing the frozen
+// point threw the pointer back there on every wheel notch.
+describe("wheelPointerTarget", () => {
+    const FROZEN = { x: 100, y: 80 };          // where the lock engaged
+    const GUEST = { x: 700, y: 500 };          // where relative motion has taken the pointer
+
+    it("under Pointer Lock a wheel notch leaves the pointer where it is", () => {
+        const track = new HostPointerTrack();
+        track.lose();                           // what every locked move does
+        expect(wheelPointerTarget(true, track, FROZEN, GUEST, BOUNDS)).toBeNull();
+        // ... and does not seat the track on the frozen point either: the first real
+        // sample after the lock is released is still a re-seat, not a delta from it.
+        expect(track.next({ x: 300, y: 300 }, GUEST, BOUNDS)).toEqual({ x: 300, y: 300 });
+    });
+
+    it("unlocked it is one more sample of the tracked host pointer", () => {
+        const track = new HostPointerTrack();
+        track.next({ x: 300, y: 300 }, { x: 300, y: 300 }, BOUNDS);
+        expect(wheelPointerTarget(false, track, { x: 300, y: 300 }, CENTRE, BOUNDS)).toEqual(CENTRE);
+        expect(wheelPointerTarget(false, track, { x: 310, y: 300 }, CENTRE, BOUNDS))
+            .toEqual({ x: CENTRE.x + 10, y: CENTRE.y });
     });
 });

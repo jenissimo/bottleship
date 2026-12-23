@@ -1,5 +1,5 @@
 /**
- * Lock Tracker - отслеживает Lock/Unlock паттерны для оптимизации
+ * Lock Tracker - follows Lock/Unlock patterns for optimization
  */
 
 import { Logger, LogCategory } from "./logger";

@@ -11,9 +11,10 @@
  * The container layout is owned by container-store.ts (worker), imported here for one source of truth.
  */
 import { BOTTLESHIP_ROOT, GAMES_DIR } from "./worker/runtime/filesystem/container-store";
-import { buildZip } from "@bottleship/formats/wgb/zip-build";
-import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
-import { asWriteChunk } from "./dom-buffer";
+import {
+    SAVE_LIMITS, buildSaveArchive, collectPersistentFiles, readSaveArchive, restorePersistentFiles,
+    type SaveLimits,
+} from "./worker/runtime/filesystem/save-export";
 
 const WGB_CACHE_DIR = "wgb-cache";
 const TEMP_DIRS = ["_imports", "_wizard", "_ingest"];
@@ -38,9 +39,6 @@ export async function clearTemporaryImports(): Promise<void> {
         catch (err) { if ((err as DOMException).name !== "NotFoundError") throw err; }
     }
 }
-
-/** Container-root files that belong to the persistent (exportable) layer, besides overlay/**. */
-const ROOT_PERSIST_FILES = ["registry.json", "meta.json"];
 
 export interface StorageEstimate {
     usageBytes: number;
@@ -170,28 +168,13 @@ export async function evictCachedBundle(key: string): Promise<void> {
     } catch (e: any) { if (e?.name !== "NotFoundError") throw e; }
 }
 
-/** Recursively collect every file under a dir into `out`, keyed by posix relpath (locked files skipped). */
-async function collectDir(dir: FileSystemDirectoryHandle, prefix: string, out: Map<string, Uint8Array>): Promise<void> {
-    for await (const [name, handle] of (dir as any).entries()) {
-        const rel = prefix ? `${prefix}/${name}` : name;
-        if (handle.kind === "file") {
-            try {
-                const file = await (handle as FileSystemFileHandle).getFile();
-                out.set(rel, new Uint8Array(await file.arrayBuffer()));
-            } catch { /* locked by a running game — skip */ }
-        } else {
-            await collectDir(handle as FileSystemDirectoryHandle, rel, out);
-        }
-    }
-}
-
 /**
- * Export a game's persistent save layer (overlay/** + registry.json + meta.json) as a store-only ZIP.
+ * Export a game's persistent save layer (overlay/** + registry.json + meta.json + CoW tombstones) as a store-only ZIP.
  * Returns null if the container is empty / missing. The ROM (.wgb) is deliberately excluded — saves
  * travel, game files don't. Mirrors the worker-side save-export.ts but works against the OPFS handle
  * directly so the library page can export without a running worker.
  */
-export async function exportGameContainer(containerDir: string): Promise<Uint8Array | null> {
+export async function exportGameContainer(containerDir: string, limits: SaveLimits = SAVE_LIMITS): Promise<Uint8Array | null> {
     const bs = await opfsBottleship(false);
     if (!bs) return null;
     let container: FileSystemDirectoryHandle;
@@ -200,52 +183,22 @@ export async function exportGameContainer(containerDir: string): Promise<Uint8Ar
         container = await games.getDirectoryHandle(containerDir);
     } catch { return null; }
 
-    const files = new Map<string, Uint8Array>();
-    for (const name of ROOT_PERSIST_FILES) {
-        try {
-            const f = await (await container.getFileHandle(name)).getFile();
-            files.set(name, new Uint8Array(await f.arrayBuffer()));
-        } catch { /* absent — skip */ }
-    }
-    try { await collectDir(await container.getDirectoryHandle("overlay"), "overlay", files); } catch { /* none */ }
-
+    const files = await collectPersistentFiles(container, { limits, skipLocked: true });
     if (files.size === 0) return null;
-    return buildZip(files);
+    return buildSaveArchive(files, limits);
 }
 
-/** Write one file (posix relpath) into a container dir, creating parent dirs. */
-async function writeContainerFile(container: FileSystemDirectoryHandle, rel: string, data: Uint8Array): Promise<void> {
-    const parts = rel.split("/").filter(Boolean);
-    let dir = container;
-    for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i], { create: true });
-    }
-    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-    const w = await fh.createWritable();
-    await w.write(asWriteChunk(data));
-    await w.close();
-}
-
-/**
- * Import a previously-exported save ZIP into a container, overwriting its persistent layer.
- * Returns the number of files written.
- */
-export async function importGameContainer(containerDir: string, zipBytes: Uint8Array): Promise<number> {
+export async function importGameContainer(
+    containerDir: string,
+    save: Uint8Array | Blob,
+    limits: SaveLimits = SAVE_LIMITS,
+): Promise<number> {
+    const files = await readSaveArchive(save, limits);
     const bs = await opfsBottleship(true);
     if (!bs) throw new Error("OPFS unavailable: cannot open container for import");
     const games = await bs.getDirectoryHandle(GAMES_DIR, { create: true });
     const container = await games.getDirectoryHandle(containerDir, { create: true });
-
-    const archive = new ZipArchive(new BufferSource(zipBytes));
-    await archive.init();
-    let written = 0;
-    for (const entry of archive.listEntries()) {
-        if (entry.isDirectory) continue;
-        const data = await archive.readEntry(entry);
-        await writeContainerFile(container, entry.name.replace(/\\/g, "/"), data);
-        written++;
-    }
-    return written;
+    return restorePersistentFiles(container, files);
 }
 
 /** Fetch a cached ROM bundle (the stored .wgb) as a File for download, or null if absent. */

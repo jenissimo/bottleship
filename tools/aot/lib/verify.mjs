@@ -1,4 +1,4 @@
-// The pre-registration checklist of plan/aot-module-contract.md §12, as executable code over
+// The pre-registration checklist of the AOT module contract (§12), as executable code over
 // our own bytes. Any failure is a REFUSAL — the unit is not written and not published (N73).
 //
 // Two rules govern what is checked here rather than asserted in a comment:

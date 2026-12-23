@@ -1,4 +1,4 @@
-// CachedSource under a cursor hint (plan/streamed-io-architecture.md, stage 3).
+// CachedSource under a cursor hint.
 //
 // The hint is what separates "streaming through one 50 MB entry" from "two unrelated
 // reads that happen to be adjacent in the archive". Without it a block cache can only

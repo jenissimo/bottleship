@@ -9,12 +9,12 @@ impl ByteSource for Input<'_> {
     }
 }
 
-pub struct Session { input: Vec<u8>, model: ModelPPM, escape: u8, position: usize, written: usize }
+pub struct Session { input: Vec<u8>, model: ModelPPM, escape: u8, position: usize, written: usize, filters: Vec<u8> }
 
 #[no_mangle]
 pub unsafe extern "C" fn rar_ppm_new(input: *const u8, len: usize) -> *mut Session {
     Box::into_raw(Box::new(Session { input: std::slice::from_raw_parts(input, len).to_vec(),
-        model: ModelPPM::new(), escape: 2, position: 0, written: 0 }))
+        model: ModelPPM::new(), escape: 2, position: 0, written: 0, filters: Vec::new() }))
 }
 
 /// Resume a PPM block over the same unfiltered dictionary as the LZ decoder.
@@ -29,6 +29,7 @@ pub unsafe extern "C" fn rar_ppm_block(session: *mut Session, offset: usize, out
     if !s.model.decode_init(&mut source, &mut s.escape) || source.truncated { return -3; }
     let out = std::slice::from_raw_parts_mut(output, capacity);
     let mut pos = base;
+    s.filters.clear();
     loop {
         let ch = s.model.decode_char(&mut source);
         if ch < 0 || source.truncated { return -3; }
@@ -37,7 +38,31 @@ pub unsafe extern "C" fn rar_ppm_block(session: *mut Session, offset: usize, out
             if source.truncated { return -3; }
             match command {
                 0 | 2 => { s.position = source.pos; s.written = pos; return if command == 0 { 1 } else { 0 }; }
-                3 => return -8,
+                3 => {
+                    let mut byte = || {
+                        let value = s.model.decode_char(&mut source);
+                        if value < 0 || source.truncated { None } else { Some(value as u8) }
+                    };
+                    let Some(flags) = byte() else { return -3; };
+                    let length = match (flags & 7) + 1 {
+                        7 => match byte() { Some(value) => value as usize + 7, None => return -3 },
+                        8 => match (byte(), byte()) {
+                            (Some(hi), Some(lo)) => u16::from_be_bytes([hi, lo]) as usize,
+                            _ => return -3,
+                        },
+                        size => size as usize,
+                    };
+                    if length == 0 || s.filters.len() + length + 7 > 16 * 1024 * 1024 { return -8; }
+                    // The shared RAR29 filter parser validates the program fingerprints.
+                    s.filters.extend_from_slice(&(pos as u32).to_le_bytes());
+                    s.filters.push(flags);
+                    s.filters.extend_from_slice(&(length as u16).to_le_bytes());
+                    for _ in 0..length {
+                        let Some(value) = byte() else { return -3; };
+                        s.filters.push(value);
+                    }
+                    continue;
+                },
                 4 | 5 => {
                     let mut distance = 1usize;
                     if command == 4 {
@@ -69,5 +94,10 @@ pub unsafe extern "C" fn rar_ppm_block(session: *mut Session, offset: usize, out
 pub unsafe extern "C" fn rar_ppm_position(s: *const Session) -> usize { (*s).position }
 #[no_mangle]
 pub unsafe extern "C" fn rar_ppm_written(s: *const Session) -> usize { (*s).written }
+#[no_mangle]
+pub unsafe extern "C" fn rar_ppm_filters_ptr(s: *const Session) -> *const u8 { (*s).filters.as_ptr() }
+#[no_mangle]
+pub unsafe extern "C" fn rar_ppm_filters_len(s: *const Session) -> usize { (*s).filters.len() }
+
 #[no_mangle]
 pub unsafe extern "C" fn rar_ppm_free(s: *mut Session) { drop(Box::from_raw(s)); }

@@ -28,6 +28,7 @@ export interface UniformEmitOptions {
     psConstantCount: number;
     hasPixelShader: boolean;
     usesLegacyBumpEnv: boolean;
+    uniformLodBias?: boolean;
     ffpStages: number;
     vsConstantMode?: VsConstantMode;
 }
@@ -61,7 +62,8 @@ export function emitUniformDeclarations(emitter: Emitter, opts: UniformEmitOptio
             emitter.line("fn psBool(n: u32) -> bool { return (psc.b.x & (1u << n)) != 0u; }");
         } else {
             emitter.line(emitConstantBanks("ps", opts.psConstantCount,
-                " fogColor: vec4<f32>, fogParams: vec4<f32>,"));
+                " fogColor: vec4<f32>, fogParams: vec4<f32>," +
+                (opts.uniformLodBias ? " lodBias: array<vec4<f32>, 4>," : "")));
         }
     } else {
         emitter.line("struct FfpStage { a: vec4<f32>, b: vec4<f32>, }");

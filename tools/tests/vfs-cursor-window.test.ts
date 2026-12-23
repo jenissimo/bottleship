@@ -289,6 +289,48 @@ describe("F11 — the ROM underlay only covers bytes past the overlay's EOF", ()
     });
 });
 
+describe("writes through a ROM-backed file", () => {
+    test("a positioned overwrite and later append preserve the track after reopening", async () => {
+        const { archive, bytes } = rampArchive(64);
+        const rom = [romEntry("track.trk", bytes.length)];
+        const { vfs, root } = await freshVfs(rom, archive);
+        const path = "C:\\track.trk";
+        const handle = vfs.openSync(path, GENERIC_WRITE, OPEN_EXISTING)!;
+        vfs.setPosition(handle, 13, 0);
+        expect(vfs.writeSync(handle, Uint8Array.of(0xff))).toBe(1);
+        vfs.setPosition(handle, 0, 2);
+        expect(vfs.tell(handle)).toBe(bytes.length);
+        expect(vfs.writeSync(handle, Uint8Array.of(0xde, 0xad))).toBe(2);
+
+        await vfs.flushAll();
+        const expected = new Uint8Array([...bytes, 0xde, 0xad]);
+        expected[13] = 0xff;
+        const persisted = findFakeByName(root, "track.trk");
+        expect(persisted?.data).toEqual(expected);
+        const reader = await relaunch(`test:${seq}`, rom, archive);
+        const reopened = reader.openSync(path, GENERIC_READ, OPEN_EXISTING)!;
+        expect(await reader.read(reopened, expected.length)).toEqual(expected);
+    });
+
+    test("concurrent append-only writes hydrate an uncached prefix without colliding", async () => {
+        const { archive, bytes } = rampArchive(64, { sync: false });
+        const { vfs, root } = await freshVfs([romEntry("track.trk", bytes.length)], archive);
+        const path = "C:\\track.trk";
+        const appendOnly = 4;
+        const first = vfs.openSync(path, appendOnly, OPEN_EXISTING)!;
+        const second = vfs.openSync(path, appendOnly, OPEN_EXISTING)!;
+        const firstPayload = Uint8Array.of(0xde);
+        const firstWrite = vfs.write(first, firstPayload);
+        firstPayload[0] = 0xff;
+        const results = await Promise.all([firstWrite, vfs.write(second, Uint8Array.of(0xad))]);
+        expect(results).toEqual([1, 1]);
+        await vfs.flushAll();
+        const persisted = findFakeByName(root, "track.trk")!.data;
+        expect(persisted.subarray(0, bytes.length)).toEqual(bytes);
+        expect([...persisted.subarray(bytes.length)].sort((a, b) => a - b)).toEqual([0xad, 0xde]);
+    });
+});
+
 describe("F13 — 4 KiB alignment survives past 2 GiB", () => {
     test("fetchRange rounds down, and does not wrap to a negative offset", async () => {
         const size = 3 * 1024 * 1024 * 1024;              // 3 GiB entry

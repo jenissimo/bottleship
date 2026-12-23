@@ -7,6 +7,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { buildSdb } from "./fixtures/sdb-builder";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const SHIM = "ADDREDIRECT(HKLM\\SOFTWARE\\Illusion%20Softworks\\Mafia^HKCU\\Software\\Illusion%20Softworks\\Mafia)";
 

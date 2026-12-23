@@ -157,6 +157,17 @@ export function registerGpuCommands(svc: HarnessService): void {
         return { emulator: census.gpuResourceCensus(), renderWorker };
     });
 
+    /**
+     * pipelineLibrary() — per GPU device, the pipelines remembered from earlier sessions, how many
+     * are built, and what the title's own requests found: `ready`, `late` (remembered but not built
+     * yet) or `fresh` (never seen). A `late` or `fresh` pipeline was compiled inside a frame.
+     */
+    svc.register("pipelineLibrary", async () => {
+        const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+        const { getD3D9RenderClient } = await import("../../render/d3d9-render-client");
+        return { emulator: pipelineLibrary.getStats(), renderWorker: await getD3D9RenderClient()?.request("pipelineLibrary") ?? null };
+    });
+
     /** gpuDeviceState() — status/generation + the answers the guest would get. */
     svc.register("gpuDeviceState", () => snapshot());
 

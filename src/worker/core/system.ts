@@ -1,3 +1,5 @@
+import { disconnectApartment, hasApartmentCalls } from "./com/apartment-dispatch";
+import { comApartments } from "./com/apartment";
 
 import { Process } from "./process";
 import { stopChildProcesses, hasChildSession } from "./child-process";
@@ -29,6 +31,7 @@ import { frameProfiler } from "./frame-profiler";
 import { resetProcessStartupInfo } from "./process-startup-info";
 import { VideoRoutingService } from "../video/video-routing-service";
 import { harnessBus } from "../harness/event-bus";
+import { debugOutputRing } from "./diagnostics/debug-output-ring";
 import { TimeService } from "../runtime/time";
 import { videoEngine } from "../../video/video-engine";
 import { libHleManager } from "./hle-lib/lib-hle-manager";
@@ -135,6 +138,9 @@ export interface ImplicitTlsEntry {
     moduleName: string;
 }
 
+/** A rectangle of the virtual screen, in screen coordinates. */
+export interface HostView { x: number; y: number; width: number; height: number }
+
 export class System {
     private static instance: System;
     public process: Process | null = null;
@@ -154,6 +160,9 @@ export class System {
     public scheduler: Scheduler;
     public profiler: Profiler = profiler;
     public isExiting: boolean = false;
+    /** How this process ended, recorded at the exit notification while the exit-time
+     *  report is still the one taken before teardown. Null while the process runs. */
+    public lastExit: { exitCode: number | null; crashed: boolean; atMs: number; report: unknown } | null = null;
     /** A launcher's re-exec is scheduled: the image is being RESTARTED, so its exit
      *  must not surface as "the game exited" (see postProcessExitWhenDurable). */
     public isReExecPending: boolean = false;
@@ -378,7 +387,7 @@ export class System {
      * new threads (CreateThread) can initialize their own TLS data copies.
      */
     public implicitTlsEntries: ImplicitTlsEntry[] = [];
-    private hostResize: ((width: number, height: number) => void) | null = null;
+    private hostResize: ((view: HostView) => void) | null = null;
     private hostCursorVisibility: ((visible: boolean) => void) | null = null;
     private hostCursorVisibleState: boolean | null = null;
     private hostCursorImage: ((image: HostCursorImage | null) => void) | null = null;
@@ -407,6 +416,14 @@ export class System {
         this.comResourceManager = new ComResourceManager();
         this.apiRegistry = APIRegistry.getInstance();
         this.scheduler = new Scheduler({ enabled: true });
+        this.windowManager.setQuitSource({
+            pending: (threadId) => {
+                // Optional call: test fixtures install a partial scheduler without getQuitState.
+                const quit = this.scheduler.getQuitState?.(threadId);
+                return quit?.posted ? { exitCode: quit.exitCode } : null;
+            },
+            consume: (threadId) => this.scheduler.clearQuitFlag(threadId),
+        });
         this.registerSessionState();
     }
 
@@ -418,6 +435,7 @@ export class System {
         add('video-engine', 'game-switch', () => videoEngine.closeAll());
         add('lib-hle', 'game-switch', () => libHleManager.resetOnGameSwitch());
         add('hooks', 'game-switch', () => hookRegistry.reset());
+        add('debug-output', 'game-switch', () => debugOutputRing.clear());
         // Flush deferred destroys (return-to-pool), then wipe the pool — sizes/formats
         // from game A must not be handed to game B. clear() alone would drop the pending
         // queue without destroying those textures.
@@ -479,6 +497,7 @@ export class System {
 
     initialize(process: Process): void {
         this.process = process;
+        hypercallDataManager.setNonqueuedMessageProbe(() => hasApartmentCalls(this.process));
         this.scheduler.initialize(process);
         this.videoRouting.reset();
 
@@ -492,6 +511,10 @@ export class System {
         };
         this.scheduler.onHasPendingAsyncRestores = () => {
             return dispatcher.hasPendingAsyncRestores();
+        };
+        this.scheduler.onThreadTerminated = tid => {
+            disconnectApartment(this.process, tid);
+            comApartments.leaveThread(tid);
         };
         this.scheduler.onHasMessageWaiters = () => this.windowManager.hasWaiters() || hasWaitingModalPump();
         this.scheduler.onThreadOwnsSuspendedFrame = (threadId) => {
@@ -577,6 +600,18 @@ export class System {
     postProcessExitWhenDurable(payload: Record<string, unknown>): void {
         if (this.exitNotified) return;
         this.exitNotified = true;
+        if (!this.lastExit) {
+            const crashed = payload.crashed === true;
+            this.lastExit = {
+                exitCode: typeof payload.exitCode === 'number' ? payload.exitCode >>> 0 : null,
+                crashed, atMs: performance.now(), report: payload.fault ?? null,
+            };
+            // Synchronous, before the durability barrier: a harness wait parked on this
+            // guest ends now, not when the host's process_exit arrives.
+            if (!this.isReExecPending) {
+                try { harnessBus.emit('guestExit', { exitCode: this.lastExit.exitCode, crashed }); } catch { /* */ }
+            }
+        }
         // The exit code travels with the death notice: a process holding an inherited handle
         // to this one reads it from GetExitCodeProcess without asking anybody.
         finishProcessIpcLifetime(typeof payload.exitCode === 'number' ? payload.exitCode : undefined);
@@ -806,7 +841,7 @@ export class System {
         }
     }
 
-    setHostResizeCallback(callback: (width: number, height: number) => void): void {
+    setHostResizeCallback(callback: (view: HostView) => void): void {
         this.hostResize = callback;
     }
 
@@ -853,9 +888,43 @@ export class System {
                     `[DISPLAY-MODE] ${width}x${height}${opts?.bpp ? `x${opts.bpp}` : ""} published as the emulated display mode`);
             }
         }
-        if (this.hostResize) {
-            this.hostResize(width, height);
-        }
+        if (this.hostViewSelector) this.refreshHostView();
+        else this.publishHostView(0, 0, width, height);
+    }
+
+    /**
+     * The part of the virtual screen the host surface shows, in screen coordinates. The
+     * host maps its pointer onto this rectangle and publishes SCREEN coordinates, so a
+     * view that does not start at the screen origin needs nothing from the cursor path.
+     */
+    private hostViewRect: HostView | null = null;
+    private hostViewSelector: ((out: HostView) => void) | null = null;
+    private readonly hostViewScratch: HostView = { x: 0, y: 0, width: 0, height: 0 };
+
+    get hostView(): HostView | null {
+        return this.hostViewRect;
+    }
+
+    /** The one rule that derives the view from the windows and the mode (host-view-policy). */
+    setHostViewSelector(selector: ((out: HostView) => void) | null): void {
+        this.hostViewSelector = selector;
+    }
+
+    /** Re-derive the view; publishes only when it changed. */
+    refreshHostView(): void {
+        const selector = this.hostViewSelector;
+        if (!selector) return;
+        const v = this.hostViewScratch;
+        selector(v);
+        const cur = this.hostViewRect;
+        if (cur && cur.x === v.x && cur.y === v.y && cur.width === v.width && cur.height === v.height) return;
+        if (v.width <= 0 || v.height <= 0) return;
+        this.publishHostView(v.x, v.y, v.width, v.height);
+    }
+
+    private publishHostView(x: number, y: number, width: number, height: number): void {
+        this.hostViewRect = { x, y, width, height };
+        if (this.hostResize) this.hostResize(this.hostViewRect);
     }
 
     /**
@@ -1080,6 +1149,7 @@ export class System {
         this.lastWindowTitleSkeleton = null;
 
         this.isExiting = false;
+        this.lastExit = null;
         this.isPaused = false;
         this.isCleaningUp = false;
         this._releaseCount = 0;

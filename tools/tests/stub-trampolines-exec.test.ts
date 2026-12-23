@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
     writeShadowTrampoline,
-    writeOwnerDisarmScalarTrampoline,
+    writeShadowListTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
     writeUpDrawCaptureTrampoline,
@@ -32,6 +32,7 @@ const RES = BASE + 0x20000;          // per-call records
 const OWNER = BASE + 0x2f000, EXPECT_VT = BASE + 0x2f010, OBJ = BASE + 0x2f100;
 const VTABLE = 0x7e0000, FOREIGN_VT = 0x7e1000;
 const PAYLOAD = BASE + 0x2f200, VERTS = BASE + 0x2e000;
+const BLOCK = BASE + 0x2f300, LIST = BASE + 0x2f340, SLOTS = BASE + 0x2f380, NO_LIST = BASE + 0x2f3c0;
 const CTRL = BASE + 0x30000, RING = BASE + 0x30100, CAPACITY = 0x4000;
 const DEV = 0x5fb00130, OTHER = 0x5fb00999, FID = 0x1234;
 const REC = 24;
@@ -57,7 +58,10 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
             { argCount: 4, valueArgIndex: 3, slotCount: 256, keyParts: [{ argIndex: 1, shift: 4, max: 16 }, { argIndex: 2, shift: 0, max: 16 }] }).trampAddr;
         stubs.addRef = writeIncRefStubTrampoline(allocator, getMemory, { fieldOffset: 4, popBytes: 4, expectVtableAddr: EXPECT_VT }).trampAddr;
         stubs.release = writeDecRefStubTrampoline(allocator, getMemory, { fieldOffset: 4, popBytes: 4, expectVtableAddr: EXPECT_VT }).trampAddr;
-        stubs.disarm = writeOwnerDisarmScalarTrampoline(allocator, getMemory, CTRL, RING, CAPACITY, 2, OWNER).trampAddr;
+        for (const mode of ['save', 'restore'] as const) {
+            stubs[mode] = writeShadowListTrampoline(allocator, getMemory, CTRL, RING, CAPACITY,
+                { mode, listField: 8, ownerGlobalAddr: OWNER }).trampAddr;
+        }
         stubs.struct = writeStructCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY,
             { argCount: 3, ptrArgIndex: 2, payloadDwords: 4 }).trampAddr;
         stubs.multi = writeMultiStructCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY,
@@ -70,6 +74,8 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
         stubs.ptr3f = wbuf[16];               // PtrDeref3F, stdcall
         stubs.shaderConst = wbuf[20];
         stubs.zeroArg = wbuf[21];
+        stubs.ptr1d = wbuf[22];               // PtrDeref1D (glColor4ubv), stdcall
+        stubs.ptr4f = wbuf[24];               // PtrDeref4F (glColor4fv), stdcall
 
         // Guest state the stubs consult.
         dv.setUint32(OWNER, DEV, true);
@@ -77,6 +83,9 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
         dv.setUint32(OBJ, VTABLE, true); dv.setUint32(OBJ + 4, 5, true);
         dv.setUint32(OBJ + 0x40, FOREIGN_VT, true); dv.setUint32(OBJ + 0x44, 9, true);
         dv.setUint32(OBJ + 0x80, VTABLE, true); dv.setUint32(OBJ + 0x84, 1, true);
+        dv.setUint32(BLOCK + 8, LIST, true);
+        [DEV, 2, SLOTS, 0, SLOTS + 4, 0].forEach((v, i) => dv.setUint32(LIST + i * 4, v, true));
+        dv.setUint32(SLOTS, 0xc1, true); dv.setUint32(SLOTS + 4, 0xc2, true);
         for (let i = 0; i < 16; i++) dv.setUint32(PAYLOAD + i * 4, 0xa0000000 + i, true);
         for (let i = 0; i < 64; i++) dv.setUint32(VERTS + i * 4, 0xb0000000 + i, true);
 
@@ -94,7 +103,7 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
             { stub: 'addRef', args: [OBJ + 0x40] },              // foreign vtable -> OUT
             { stub: 'release', args: [OBJ] },                    // 6 -> 5
             { stub: 'release', args: [OBJ + 0x80] },             // 1 -> OUT, untouched
-            { stub: 'disarm', args: [0x77, 0x88] },              // ring + owner := 0
+            { stub: 'restore', args: [NO_LIST] },                // ring + owner := 0
             { stub: 'renderState', args: [DEV, 5, 9] },          // owner disarmed -> ring
             { stub: 'struct', args: [DEV, 7, PAYLOAD] },         // ring + 4 payload dwords
             { stub: 'struct', args: [DEV, 7, 0] },               // null ptr -> OUT
@@ -107,6 +116,11 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
             { stub: 'wbuf3', args: [4, 5, 6], ringHead: CAPACITY - 8 },   // ring full -> OUT
             { stub: 'zeroArg', args: [] },
             { stub: 'zeroArg', args: [], ringHead: CAPACITY - 8 },
+            { stub: 'ptr1d', args: [PAYLOAD] },
+            { stub: 'ptr4f', args: [PAYLOAD] },
+            { stub: 'ptr4f', args: [PAYLOAD], ringHead: CAPACITY - 8 },  // ring full -> OUT
+            { stub: 'save', args: [BLOCK], ringHead: CAPACITY - 8 },     // ring full -> OUT, list untouched
+            { stub: 'save', args: [BLOCK] },                     // the gate is closed: list := stale
         ];
 
         // Driver: per call, seed callee-saved sentinels, push args, call, record the state.
@@ -143,7 +157,7 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
     }
 }
 
-interface Run { records: number[][]; outs: number[]; ring: number[]; head: number; obj: number[]; owner: number; mem: DataView }
+interface Run { records: number[][]; outs: number[]; ring: number[]; head: number; obj: number[]; list: number[]; owner: number; mem: DataView }
 
 /** libv86 treats a defined `window` as a browser (navigator probe at load, key listeners in
  *  its constructor/destroy); a partial DOM shim another test left on globalThis breaks both,
@@ -182,7 +196,7 @@ async function runInV86(bytes: Uint8Array, nCalls: number): Promise<Run> {
     const head = r32(CTRL);
     const ring = Array.from({ length: head / 4 }, (_, i) => r32(RING + i * 4));
     const obj = [r32(OBJ + 4), r32(OBJ + 0x44), r32(OBJ + 0x84)];
-    const out = { records, outs, ring, head, obj, owner: r32(OWNER), mem: new DataView(new ArrayBuffer(0)) };
+    const out = { records, outs, ring, head, obj, list: Array.from({ length: 6 }, (_, i) => r32(LIST + i * 4)), owner: r32(OWNER), mem: new DataView(new ArrayBuffer(0)) };
     await em.destroy();            // async: its adapter teardown must also run while window is hidden
     await new Promise(r => setTimeout(r, 0));
     return out;
@@ -209,7 +223,8 @@ describe.skipIf(!HAVE_V86)('guest stub trampolines, executed', () => {
         expect(eax(11)).toBe(5);                                  // Release answered in guest
         expect(a.obj).toEqual([5, 9, 1]);                         // 5->6->5; foreign & 1->0 untouched
         expect(a.owner).toBe(0);                                  // disarmed
-        expect(a.outs).toEqual([fid(9), fid(10), fid(12), fid(16), fid(19), fid(23), fid(25)]);
+        expect(a.outs).toEqual([fid(9), fid(10), fid(12), fid(16), fid(19), fid(23), fid(25), fid(28), fid(29)]);
+        expect(a.list).toEqual([1, 2, SLOTS, 0, SLOTS + 4, 0]);   // stale, values untouched
         const ring = a.ring;
         const expected = [
             fid(0), DEV, 5, 7,
@@ -218,7 +233,7 @@ describe.skipIf(!HAVE_V86)('guest stub trampolines, executed', () => {
             fid(4), DEV, 300, 1,
             fid(5), DEV, 2, 3, 0x55,
             fid(7), DEV, 2, 16, 0x55,
-            fid(13), 0x77, 0x88,
+            fid(13), NO_LIST,
             fid(14), DEV, 5, 9,
             fid(15), DEV, 7, PAYLOAD, 0xa0000000, 0xa0000001, 0xa0000002, 0xa0000003,
             fid(17), PAYLOAD, 0x99, PAYLOAD + 16, 0xa0000000, 0xa0000001, 0xa0000004, 0xa0000005,
@@ -227,6 +242,9 @@ describe.skipIf(!HAVE_V86)('guest stub trampolines, executed', () => {
             fid(21), 0xa0000000, 0xa0000001, 0xa0000002,
             fid(22), DEV, 4, 2, ...Array.from({ length: 8 }, (_, i) => 0xa0000000 + i),
             fid(24), 0,
+            fid(26), 0xa0000000,
+            fid(27), 0xa0000000, 0xa0000001, 0xa0000002, 0xa0000003,
+            fid(30), BLOCK,
         ];
         expect(ring.map(v => v.toString(16))).toEqual(expected.map(v => (v >>> 0).toString(16)));
     }, 60_000);

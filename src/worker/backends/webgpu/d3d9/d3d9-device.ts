@@ -1,8 +1,10 @@
+import { D3D9ColorSnapshot } from "./color-snapshot";
 /// <reference types="@webgpu/types" />
 import { WebGPUBackend } from "../webgpu-backend";
 import { RenderFramePool, type ProgrammableDrawState, type RenderFrame } from "../render-frame";
 import { LruCache } from "../../../core/collections/lru-cache";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
+import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
@@ -34,7 +36,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
-import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/d3d9-remote-state";
+import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
 import { copyD3D9SurfaceRectCpu, isD3D9CpuCopyDestinationFormat, writeD3D9Pixel } from "./copy-cpu";
@@ -43,6 +45,7 @@ import {
     type SamplerSpec,
 } from "../shared/dx-sampler";
 import { isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { D3DMULTISAMPLE_NONE, D3DMULTISAMPLE_NONMASKABLE } from "../shared/msaa-policy";
 import {
     makeD3D9FloatUpload,
     resolveD3D9FloatRenderTargetPolicy,
@@ -51,7 +54,7 @@ import {
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { makeD3D9Unorm16Upload, normalized16TexturePolicy } from "../shared/unorm16-texture-policy";
 import { decodeD3d9Sampler, d3d9SamplerStateDefault } from "./d3d9-sampler";
-import { readGpuTextureRgba, readGpuTextureStats } from "../shared/gpu-readback";
+import { readGpuTextureRgba, readGpuTextureStats, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import {
     buildColorTargetState, computeBlendKey, buildDepthStencilState, computeDepthKey,
     D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDFACTOR,
@@ -107,11 +110,12 @@ import {
 } from "./shader";
 import type { CensusSummary } from "./shader/census";
 import { AlphaTest, alphaTestSnippet } from "./shader/sm-wgsl";
-import { D3D9EX_SHADOWED_SETTERS, devices as d3d9Devices, noteD3D9TextureUpload, twinStateBlocks } from "../../../modules/d3d9/shared-state";
+import { D3D9EX_SHADOWED_SETTERS, devices as d3d9Devices, noteD3D9TextureUpload, textureStageShadowSlot, twinStateBlocks } from "../../../modules/d3d9/shared-state";
 import { pixelShaderComObjects, vertexDeclComObjects, vertexShaderComObjects } from "./d3d9-com-objects";
 // renderSpace only: the windowed regime is exactly where the guest picture space and the
 // guest POINTER space stop coinciding, so the verb has to be able to print both.
 import { windows as sharedUserWindows, getVirtualScreenRect } from "../../../modules/user32/shared-state";
+import { publishPresentedClient } from "../../../runtime/windowing/fullscreen-window";
 import { getPresentRect } from "../shared/present-geometry";
 import { Op, opName } from "./shader/sm-enums";
 import { VS_FLOAT_REGISTER_COUNT } from "./shader/vs-codegen";
@@ -206,6 +210,8 @@ import {
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
+// @transient(sampled views are derived from the live GPU textures that weakly key the cache)
+const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
 const ascending = (a: number, b: number): number => a - b;
@@ -352,6 +358,23 @@ const D3DFMT_INDEX16 = 101;
 const SHADER_INTEGER_REGISTER_COUNT = 16;
 const SHADER_BOOLEAN_REGISTER_COUNT = 16;
 const PS_FLOAT_REGISTER_COUNT = 224;
+
+/** The split encoder consumes this view synchronously. Only a state block retains a copy. */
+function readShaderConstantWords(mem: Uint8Array, ptr: number, words: number): Int32Array | null {
+    const size = words * 4;
+    if (!ptr || ptr + size > mem.byteLength || !isValidAddress(mem, ptr, size, "r")) return null;
+    const bytes = Mem.readBytes(ptr, size);
+    if (!bytes || bytes.byteLength !== size) return null;
+    // x86 accepts unaligned DWORDs, typed arrays require aligned offsets.
+    if (bytes.byteOffset & 3) return new Int32Array(new Uint8Array(bytes).buffer);
+    return new Int32Array(bytes.buffer, bytes.byteOffset, words);
+}
+
+function copyShaderBools(data: Int32Array): Int32Array {
+    const copy = new Int32Array(data.length);
+    for (let i = 0; i < data.length; i++) copy[i] = data[i] ? 1 : 0;
+    return copy;
+}
 
 /**
  * D3D9 diagnostic toggles — the D3D9 half of the DDraw executor's DebugFlags, in the same
@@ -633,7 +656,7 @@ export interface D3D9ResetParams {
 
 export interface D3D9ViewportValues { x: number; y: number; width: number; height: number; minZ: number; maxZ: number }
 
-/** True inside the split D3D9 render worker (render/d3d9-render-worker.ts). */
+/** True inside the split engine's render worker (set by modules/d3d9/split-twin-kind.ts). */
 function inRenderWorker(): boolean {
     return (globalThis as { __d3d9RenderWorker?: boolean }).__d3d9RenderWorker === true;
 }
@@ -676,7 +699,7 @@ export class D3D9Device {
     /** Set when the parent interface is IDirect3D9Ex; Ex reset/pool rules follow the parent. */
     public isExtended = false;
     /**
-     * Split D3D9 (plan/d3d9-threaded/P2-PLAN.md). 'both' is the single device. 'front' is the
+     * Split D3D9 (modules/d3d9/split.ts). 'both' is the single device. 'front' is the
      * one the guest calls: every method runs as usual except GPU work. 'render' is its twin,
      * replaying the front's call stream: GPU work only, no guest-visible effect, no guest reads.
      */
@@ -688,8 +711,14 @@ export class D3D9Device {
     /** On a front whose twin is in another worker: resolves when the twin is close enough
      *  behind that another frame may be recorded (back-pressure; see split.ts). */
     splitPresentGate: (() => Promise<void>) | null = null;
+    splitPresentReady: (() => boolean) | null = null;
+    splitReplayGate: ((method: string) => Promise<void> | null) | null = null;
+    /** Guest-side Presents that completed synchronously / that parked the guest thread. */
+    presentsReleased = 0;
+    presentParks = 0;
     /** A split front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote = false;
+    splitReadSavestateBackbuffer: (() => Promise<{ rgba: Uint8Array; width: number; height: number } | null>) | null = null;
     /** On a split front: the twin's level-0 shadow of a texture after its GPU readbacks settled,
      *  with the answer the twin's `method` gave (see adoptTwinReadback). */
     splitFetchTexture: ((texPtr: number, method: string) => Promise<{ data: Uint8Array | null; answer: unknown }>) | null = null;
@@ -893,6 +922,8 @@ export class D3D9Device {
     private rtNonBackThisFrame = 0;
     // Active render target: null = swap-chain backbuffer (offscreen); else a TextureStore index.
     private currentRtIndex: number | null = null;
+    private readonly feedbackViews = new WeakMap<GPUTexture, D3D9ColorSnapshot>();
+    private pendingFeedback?: D3D9ColorSnapshot;
     // When the active RT is a cube map, the face (0..5) being rendered into; -1 otherwise.
     private currentRtFace: number = -1;
     /** D3D9 keeps four independent render-target slots. Slot 0 selects the pass size;
@@ -1261,7 +1292,7 @@ export class D3D9Device {
         return formats ? formats.map(f => f ?? "-").join(",") : "invalid";
     }
 
-    private activeColorTargetStates(): Array<GPUColorTargetState | null> | null {
+    private activeColorTargetStates(writesColor?: readonly boolean[]): Array<GPUColorTargetState | null> | null {
         const formats = this.activeColorTargetFormats();
         if (!isD3D9BlendStateRepresentable(this.getRS)) {
             Logger.error(LogCategory.D3D9,
@@ -1269,7 +1300,7 @@ export class D3D9Device {
             return null;
         }
         return formats?.map((format, targetIndex) => format
-            ? buildColorTargetState(format, this.getRS, targetIndex)
+            ? buildColorTargetState(format, this.getRS, targetIndex, targetIndex === 0 || writesColor?.[targetIndex] === true)
             : null) ?? null;
     }
 
@@ -1577,17 +1608,23 @@ export class D3D9Device {
             if (existing.width === physW && existing.height === physH) return;
             existing.destroy();
         }
+        const format = this.depthTextureFormat(index);
         const texture = device.createTexture({
             size: {
                 width: physW,
                 height: physH,
                 depthOrArrayLayers: 1,
             },
-            format: this.depthTextureFormat(index),
+            format,
             mipLevelCount: 1,
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
         });
-        this.textures.setGpuTexture(index, texture, texture.createView());
+        const attachment = texture.createView();
+        this.textures.setGpuTexture(index, texture, attachment);
+        // Comparison samplers accept only the depth aspect of a combined attachment.
+        if (format === "depth24plus-stencil8") {
+            depthSampleViews.set(texture, texture.createView({ aspect: "depth-only" }));
+        }
         this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
         this.textures.setDirty(index, false);
     }
@@ -2023,6 +2060,7 @@ export class D3D9Device {
     }
 
     releaseComBindings(): void {
+        releaseReadbackStaging(this);
         this.activeVertexShaderComPtr = this.replaceHeldComRef(this.activeVertexShaderComPtr, 0);
         this.activePixelShaderComPtr = this.replaceHeldComRef(this.activePixelShaderComPtr, 0);
         this.activeVertexDeclComPtr = this.replaceHeldComRef(this.activeVertexDeclComPtr, 0);
@@ -2099,7 +2137,10 @@ export class D3D9Device {
     /** Capability gate used by D3D9 module entry points before creating MSAA surfaces. */
     supportsD3D9MultisampleType(multiSampleType: number): boolean {
         const type = multiSampleType >>> 0;
-        if (type === 0) return true;
+        // NONMASKABLE is the single-sample answer the capability query already gives
+        // (resolveDxMsaaPolicy): CheckDeviceMultiSampleType reports it with one quality
+        // level, so CreateDevice/Reset/CreateRenderTarget must accept what it promised.
+        if (type === D3DMULTISAMPLE_NONE || type === D3DMULTISAMPLE_NONMASKABLE) return true;
         const sampleCount = d3d9MsaaSampleCount(type);
         return sampleCount !== null && this.d3d9MsaaProbe?.supportsSampleCount(sampleCount) === true;
     }
@@ -2207,6 +2248,7 @@ export class D3D9Device {
 
     private onDeviceLost(): void {
         this.gpuResourceGeneration++;
+        releaseReadbackStaging(this);
         this.gpuQueryManager?.destroy();
         this.gpuQueryManager = null;
         this.backendExecutor.dropDeviceResources();
@@ -2290,16 +2332,28 @@ export class D3D9Device {
      * BackBufferWidth/Height of 0 means "use focus-window client area" (windowed)
      * in real D3D9 — only override host/viewport when an explicit size was given.
      */
+    private publishBackBufferView(width: number, height: number, fullscreen: boolean): void {
+        // A windowed device publishes nothing: its frame is placed at its window's client
+        // area inside the view on every Present.
+        if (fullscreen) System.getInstance().requestHostResize(width, height, { modeSet: true });
+    }
+
     setBackBufferSize(width: number, height: number, fullscreen = false, hwnd = 0): void {
         this.deviceWindowHwnd = hwnd >>> 0;
         this.deviceIsWindowed = !fullscreen;
         if (width > 0 && height > 0) {
             // Only a fullscreen device's backbuffer IS the display mode; a windowed one is a
             // size inside the desktop and must not be published as SM_CXSCREEN.
-            if (this.role !== "render") System.getInstance().requestHostResize(width, height, { modeSet: fullscreen });
+            if (this.role !== "render") this.publishBackBufferView(width, height, fullscreen);
             this.backendExecutor.setGuestBackbufferSize(width, height);
             this.viewport = { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 };
         }
+    }
+
+    /** SRGBWRITEENABLE changes the color attachment view format: the command stream is split
+     *  before it applies, so a pass and its pipelines use one format. */
+    renderStateEndsPass(state: number, value: number): boolean {
+        return state === D3DRS_SRGBWRITEENABLE && this.stateTracker.getRenderState(state) !== value && this.hasPendingWork();
     }
 
     setRenderState(state: number, value: number): number {
@@ -2320,13 +2374,7 @@ export class D3D9Device {
             this.syncSetterShadow('IDirect3DDevice9_SetRenderState', state, this.stateTracker.getRenderState(state));
             return 0;
         }
-        // SRGBWRITEENABLE changes the color attachment view format. Split the
-        // command stream before applying it so a pass and its pipelines use one format.
-        if (state === D3DRS_SRGBWRITEENABLE
-            && this.stateTracker.getRenderState(state) !== value
-            && this.hasPendingWork()) {
-            this.submitFrame(false);
-        }
+        if (this.renderStateEndsPass(state, value)) this.submitFrame(false);
         if (d3d9WasmArena.isInitialized()) d3d9WasmArena.setRenderState(state, value);
         if (!this.noteRenderStateWrite(state, value)) {
             d3d9PerfSkip("setRenderState");
@@ -2341,27 +2389,53 @@ export class D3D9Device {
         return 0;
     }
 
+    /** The COM pointer the guest calls this device through; 0 until the modules bind it. */
+    guestPointer = 0;
+
     /** Cached dispatcher ref for setter-shadow write-back (stable for the process). */
     private shadowSyncDispatcher: {
         writeShadowSlot?: (d: string, f: string, s: number, v: number) => void;
+        writeShadowRange?: (d: string, f: string, s: number, n: number, words: Uint32Array) => void;
+        getShadowOwner?: () => number;
         resetShadow?: (dll: string, fn: string) => void;
     } | null = null;
     /** Keep a guest-side setter shadow slot in lock-step with this tracker on every real change,
-     *  regardless of which path drove the change. No-op when the shadow isn't registered. */
+     *  regardless of which path drove the change. No-op when the shadow isn't registered, and
+     *  for a device the tables do not mirror: its state in them would skip the owner's sets. */
     private syncSetterShadow(funcName: string, slot: number, value: number): void {
-        if (this.role === "render") return;
-        let d = this.shadowSyncDispatcher;
-        if (!d) {
-            d = (System.getInstance().process?.dispatcher as typeof this.shadowSyncDispatcher) ?? null;
-            this.shadowSyncDispatcher = d;
-        }
-        d?.writeShadowSlot?.('d3d9', funcName, slot, value);
+        const d = this.mirroredShadows();
+        if (!d) return;
+        d.writeShadowSlot?.('d3d9', funcName, slot, value);
         // The IDirect3DDevice9Ex setter stubs carry their own shadow tables (bound when the
         // first Ex device is created, modules/d3d9/fast-path.ts). They get exactly the writes
         // the base table gets, so either one can be the table a guest call compares against.
         // A no-op until they exist.
         const exName = D3D9EX_SHADOWED_SETTERS[funcName];
-        if (exName !== undefined) d?.writeShadowSlot?.('d3d9', exName, slot, value);
+        if (exName !== undefined) d.writeShadowSlot?.('d3d9', exName, slot, value);
+    }
+
+    /** syncSetterShadow for `count` words of a shader-constant bank from word `baseIdx`; a slot is
+     *  one word of a register. */
+    private syncConstantShadow(
+        funcName: "IDirect3DDevice9_SetVertexShaderConstantF" | "IDirect3DDevice9_SetPixelShaderConstantF",
+        bank: Uint32Array, baseIdx: number, count: number,
+    ): void {
+        const d = this.mirroredShadows();
+        if (!d) return;
+        d.writeShadowRange?.('d3d9', funcName, baseIdx, count, bank);
+        d.writeShadowRange?.('d3d9', D3D9EX_SHADOWED_SETTERS[funcName]!, baseIdx, count, bank);
+    }
+
+    /** The dispatcher, when its shadow tables mirror this device; null otherwise. */
+    private mirroredShadows(): typeof this.shadowSyncDispatcher {
+        if (this.role === "render") return null;
+        let d = this.shadowSyncDispatcher;
+        if (!d) {
+            d = (System.getInstance().process?.dispatcher as typeof this.shadowSyncDispatcher) ?? null;
+            this.shadowSyncDispatcher = d;
+        }
+        const owner = d?.getShadowOwner?.() ?? 0;
+        return owner !== 0 && this.guestPointer !== 0 && owner !== this.guestPointer ? null : d;
     }
 
     private samplerSpecForStage(stage: number): SamplerSpec {
@@ -2526,6 +2600,27 @@ export class D3D9Device {
             recordGpuError("scope", site, String(error));
             Logger.error(LogCategory.D3D9, `[D3D9] shader compilation inspection failed at ${site}: ${error}`);
         });
+    }
+
+    /** Build synchronously, with the validation error observed. A scope left open by a throw would
+     *  swallow the errors of everything built after it. */
+    private createPipeline(
+        device: GPUDevice, descriptor: GPURenderPipelineDescriptor, pair: ShaderPairDiagnosticRecord | null, site: string,
+    ): GPURenderPipeline {
+        device.pushErrorScope("validation");
+        let pipeline: GPURenderPipeline;
+        try {
+            pipeline = device.createRenderPipeline(descriptor);
+        } catch (error) {
+            void device.popErrorScope().catch(() => undefined);
+            if (pair) {
+                pair.build = "failed";
+                pair.error = String(error);
+            }
+            throw error;
+        }
+        this.observePipelineValidation(device, pair, site);
+        return pipeline;
     }
 
     private observePipelineValidation(
@@ -2778,7 +2873,6 @@ export class D3D9Device {
         this.syncSetterShadow('IDirect3DDevice9_SetVertexShader', 0, comPtr);
         this.currentPipelineKey = null; // invalidate pipeline cache
         this.currentPipelineId = null;
-        Logger.verbose(LogCategory.D3D9, `[D3D9] SetVertexShader(${handle})`);
         return 0;
     }
 
@@ -2818,7 +2912,6 @@ export class D3D9Device {
         this.syncSetterShadow('IDirect3DDevice9_SetPixelShader', 0, comPtr);
         this.currentPipelineKey = null;
         this.currentPipelineId = null;
-        Logger.verbose(LogCategory.D3D9, `[D3D9] SetPixelShader(${handle})`);
         return 0;
     }
 
@@ -3142,6 +3235,7 @@ export class D3D9Device {
             d3d9PerfSkip("vsConstantUnchanged");
         } else {
             this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, baseIdx, n);
         }
         if (d3d9WasmArena.isInitialized()) {
             // Mirror from the just-updated authoritative bank (not the raw guest pointer —
@@ -3175,6 +3269,7 @@ export class D3D9Device {
             d3d9PerfSkip("psConstantUnchanged");
         } else {
             this.psConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, baseIdx, n);
         }
         if (d3d9WasmArena.isInitialized()) {
             const count = Math.min(n, max - baseIdx);
@@ -3184,25 +3279,17 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        this.setPixelShaderConstantBFromArray(startRegister, data);
-        return D3D_OK;
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setPixelShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
-    /** Replay one recorded BOOL register (state-block Apply). */
     setPixelShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || startRegister + data.length > SHADER_BOOLEAN_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         for (let i = 0; i < data.length; i++) this.storePixelShaderConstantB(startRegister + i, data[i] ? 1 : 0);
         return D3D_OK;
     }
@@ -3230,19 +3317,9 @@ export class D3D9Device {
 
     setVertexShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
         const integerLimit = this.softwareVertexProcessing ? 2048 : SHADER_INTEGER_REGISTER_COUNT;
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > integerLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setVertexShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
@@ -3250,8 +3327,11 @@ export class D3D9Device {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > limit) {
             return D3DERR_INVALIDCALL;
         }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
+        }
         const base = startRegister * 4;
-        const target = this.softwareVertexProcessing ? this.swvpVsIntegerConstants : this.vsIntegerConstants;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
             const index = base + i;
@@ -3270,24 +3350,18 @@ export class D3D9Device {
     }
 
     setPixelShaderConstantI(startRegister: number, pConstantData: number, vector4iCount: number, mem: Uint8Array): number {
-        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT ||
-            !pConstantData || !isValidAddress(mem, pConstantData, vector4iCount * 16, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(vector4iCount * 4);
-        for (let i = 0; i < data.length; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setPixelShaderConstantIFromArray(startRegister, data);
+        if (startRegister < 0 || vector4iCount < 0 || startRegister + vector4iCount > SHADER_INTEGER_REGISTER_COUNT) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, vector4iCount * 4);
+        return data ? this.setPixelShaderConstantIFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setPixelShaderConstantIFromArray(startRegister: number, data: Int32Array): number {
         if (startRegister < 0 || (data.length & 3) !== 0 || startRegister + data.length / 4 > SHADER_INTEGER_REGISTER_COUNT) {
             return D3DERR_INVALIDCALL;
+        }
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "pixelShaderConstantI", start: startRegister, data: data.slice() });
+            return D3D_OK;
         }
         const base = startRegister * 4;
         let changed = false;
@@ -3304,24 +3378,18 @@ export class D3D9Device {
 
     setVertexShaderConstantB(startRegister: number, pConstantData: number, boolCount: number, mem: Uint8Array): number {
         const boolLimit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
-        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit ||
-            !pConstantData || !isValidAddress(mem, pConstantData, boolCount * 4, "r")) return D3DERR_INVALIDCALL;
-        const data = new Int32Array(boolCount);
-        for (let i = 0; i < boolCount; i++) {
-            const value = Mem.readInt32(pConstantData + i * 4);
-            if (value === null) return D3DERR_INVALIDCALL;
-            data[i] = value !== 0 ? 1 : 0;
-        }
-        if (this.recordingStateBlock) {
-            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data });
-            return D3D_OK;
-        }
-        return this.setVertexShaderConstantBFromArray(startRegister, data);
+        if (startRegister < 0 || boolCount < 0 || startRegister + boolCount > boolLimit) return D3DERR_INVALIDCALL;
+        const data = readShaderConstantWords(mem, pConstantData, boolCount);
+        return data ? this.setVertexShaderConstantBFromArray(startRegister, data) : D3DERR_INVALIDCALL;
     }
 
     setVertexShaderConstantBFromArray(startRegister: number, data: Int32Array): number {
         const limit = this.softwareVertexProcessing ? 2048 : SHADER_BOOLEAN_REGISTER_COUNT;
         if (startRegister < 0 || startRegister + data.length > limit) return D3DERR_INVALIDCALL;
+        if (this.recordingStateBlock) {
+            this.recordStateBlock({ op: "vertexShaderConstantB", start: startRegister, data: copyShaderBools(data) });
+            return D3D_OK;
+        }
         let nextMask = this.vsBooleanMask;
         let changed = false;
         for (let i = 0; i < data.length; i++) {
@@ -3394,7 +3462,7 @@ export class D3D9Device {
         return out;
     }
 
-    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setVertexShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "vertexShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -3403,6 +3471,7 @@ export class D3D9Device {
         const changedSwvp = this.copyShaderConstantsFromArray(this.swvpVsConstants, startRegister, data);
         if (changedHw || changedSwvp) {
             this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, startRegister * 4, data.length);
         }
         if (d3d9WasmArena.isInitialized()) {
             const baseIdx = startRegister * 4;
@@ -3436,8 +3505,10 @@ export class D3D9Device {
         const changedSwvp = this.copyShaderConstantBitsFromMem32(
             this.swvpVsConstantBits, baseIdx, mem32, srcIdx, swvpCount,
         );
-        if (changedHw || changedSwvp) this.vsConstantsVersion++;
-        else d3d9PerfSkip("vsConstantUnchanged");
+        if (changedHw || changedSwvp) {
+            this.vsConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetVertexShaderConstantF", this.vsConstantBits, baseIdx, hwCount);
+        } else d3d9PerfSkip("vsConstantUnchanged");
         if (!arenaAlreadyUpdated && d3d9WasmArena.isInitialized() && hwCount > 0) {
             d3d9WasmArena.setVertexShaderConstantBits(baseIdx, this.vsConstantBits, hwCount);
         }
@@ -3454,10 +3525,12 @@ export class D3D9Device {
             "ps",
         )) {
             this.psConstantsVersion++;
+            const w = dataPtr >> 2;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, mem32[w + 1]! * 4, mem32[w + 2]! * 4);
         }
     }
 
-    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array, _mem: Uint8Array): number {
+    setPixelShaderConstantFFromArray(startRegister: number, data: Float32Array): number {
         if (this.recordingStateBlock) {
             this.recordStateBlock({ op: "pixelShaderConstantF", start: startRegister, data: new Float32Array(data) });
             return 0;
@@ -3466,6 +3539,7 @@ export class D3D9Device {
         const floatBank = this.psConstants.subarray(0, PS_FLOAT_REGISTER_COUNT * 4);
         if (this.copyShaderConstantsFromArray(floatBank, startRegister, data)) {
             this.psConstantsVersion++;
+            this.syncConstantShadow("IDirect3DDevice9_SetPixelShaderConstantF", this.psConstantBits, startRegister * 4, data.length);
         }
         if (d3d9WasmArena.isInitialized()) {
             const baseIdx = startRegister * 4;
@@ -3936,14 +4010,14 @@ export class D3D9Device {
         }
     }
 
-    createVertexBuffer(vbPtr: number, size: number, fvf: number, pool = 0): number {
+    createVertexBuffer(vbPtr: number, size: number, fvf: number, pool = 0, adoptGuestPtr = 0): number {
         if (this.role !== "render" && !System.getInstance().process) return 0;
         try {
             // +16: tail canary (see BUF_CANARY) — kept outside the size the store/game sees.
-            const guestPtr = this.guestAlloc(size + D3D9Device.BUF_CANARY_BYTES, d3d9BufferAlignment());
+            const guestPtr = adoptGuestPtr || this.guestAlloc(size + D3D9Device.BUF_CANARY_BYTES, d3d9BufferAlignment());
             const index = this.vertexBuffers.create(vbPtr, size, fvf, guestPtr, pool);
             this.dropBufferVersions(index, "vb");
-            if (this.role !== "render") this.writeCanary(null, guestPtr, size);
+            if (this.role !== "render" && !adoptGuestPtr) this.writeCanary(null, guestPtr, size);
             return guestPtr;
         } catch (e) {
             Logger.error(LogCategory.D3D9, `createVertexBuffer: HEAP alloc failed size=${size}: ${e}`);
@@ -4328,14 +4402,14 @@ export class D3D9Device {
         return 0;
     }
 
-    createIndexBuffer(ibPtr: number, size: number, format: number, pool = 0): number {
+    createIndexBuffer(ibPtr: number, size: number, format: number, pool = 0, adoptGuestPtr = 0): number {
         if (this.role !== "render" && !System.getInstance().process) return 0;
         try {
             // +16: tail canary, same scheme as createVertexBuffer.
-            const guestPtr = this.guestAlloc(size + D3D9Device.BUF_CANARY_BYTES, d3d9BufferAlignment());
+            const guestPtr = adoptGuestPtr || this.guestAlloc(size + D3D9Device.BUF_CANARY_BYTES, d3d9BufferAlignment());
             const index = this.indexBuffers.create(ibPtr, size, format, guestPtr, pool);
             this.dropBufferVersions(index, "ib");
-            if (this.role !== "render") this.writeCanary(null, guestPtr, size);
+            if (this.role !== "render" && !adoptGuestPtr) this.writeCanary(null, guestPtr, size);
             return guestPtr;
         } catch (e) {
             Logger.error(LogCategory.D3D9, `createIndexBuffer: HEAP alloc failed size=${size}: ${e}`);
@@ -4487,6 +4561,83 @@ export class D3D9Device {
         if (index === null || !data || !bytes) return;
         data.set(bytes.subarray(0, data.length));
         this.vertexBuffers.setDirty(index, true);
+    }
+
+    writeVertexBufferContents(vbPtr: number, bytes: Uint8Array): boolean {
+        const index = this.vertexBuffers.getIndex(vbPtr >>> 0);
+        const data = index === null ? null : this.vertexBuffers.getData(index);
+        if (index === null || !data || bytes.length !== data.length) return false;
+        data.set(bytes);
+        this.vertexBuffers.setDirty(index, true);
+        return true;
+    }
+
+    writeIndexBufferContents(ibPtr: number, bytes: Uint8Array): boolean {
+        const index = this.indexBuffers.getIndex(ibPtr >>> 0);
+        const data = index === null ? null : this.indexBuffers.getData(index);
+        if (index === null || !data || bytes.length !== data.length) return false;
+        data.set(bytes);
+        this.indexBuffers.setDirty(index, true);
+        return true;
+    }
+
+    seedRenderTargetContents(texPtr: number, bytes: Uint8Array): boolean {
+        const index = this.textures.getIndex(texPtr >>> 0);
+        const data = index === null ? null : this.textures.getData(index);
+        if (index === null || !data || bytes.length !== data.length || !this.textures.isRenderTarget(index)) return false;
+        data.set(bytes);
+        if (this.role === "front") return true;
+        const gpu = this.textures.getGpuTexture(index);
+        const queue = this.backend.getQueue?.();
+        if (!gpu || !queue || this.textures.isCubeMap(index)) return false;
+        const width = this.textures.getWidth(index);
+        const height = this.textures.getHeight(index);
+        const rgba = new Uint8Array(width * height * 4);
+        decodeD3DTextureToRgba8(data, 0, width, height, this.textures.getFormat(index), { pitch: this.textures.getPitch(index), out: rgba });
+        if (gpu.format.startsWith("bgra")) {
+            for (let i = 0; i < rgba.length; i += 4) {
+                const r = rgba[i]!;
+                rgba[i] = rgba[i + 2]!;
+                rgba[i + 2] = r;
+            }
+        }
+        const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+        let upload = rgba;
+        if (bytesPerRow !== width * 4) {
+            upload = new Uint8Array(bytesPerRow * height);
+            for (let y = 0; y < height; y++) upload.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * bytesPerRow);
+        }
+        queue.writeTexture({ texture: gpu }, upload as Uint8Array<ArrayBuffer>, { bytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });
+        return true;
+    }
+
+    seedBackbufferImage(rgba: Uint8Array, width: number, height: number): boolean {
+        if (this.role === "front") return true;
+        return this.backendExecutor.seedBackbuffer(rgba, width, height);
+    }
+
+    restoreTransform(state: number, matrix: Float32Array): boolean {
+        if (!isTransformState(state) || matrix.length !== 16) return false;
+        this.stateTracker.setTransform(state, matrix);
+        return true;
+    }
+
+    restoreShaderBooleanMasks(vsMask: number, psMask: number): void {
+        this.vsBooleanMask = vsMask >>> 0;
+        this.psBooleanMask = psMask >>> 0;
+        this.vsConstantsVersion++;
+        this.psConstantsVersion++;
+    }
+
+    restoreDeviceWindow(hwnd: number, windowed: boolean): void {
+        this.deviceWindowHwnd = hwnd >>> 0;
+        this.deviceIsWindowed = windowed;
+    }
+
+    restoreRecordingEntries(entries: StateBlockEntry[]): boolean {
+        if (!this.stateBlockRecorder.isRecording()) return false;
+        for (const entry of entries) this.stateBlockRecorder.record(entry);
+        return true;
     }
 
     /** DrawIndexedPrimitiveUP's index span and vertex span [0, (MinVertexIndex+NumVertices)×stride),
@@ -4781,12 +4932,12 @@ export class D3D9Device {
         return this.volumeEntry(index)?.view ?? null;
     }
 
-    createTexture(texPtr: number, width: number, height: number, levels: number, format: number, usage: number = 0, pool = 0, borrowedPtr = 0): number {
+    createTexture(texPtr: number, width: number, height: number, levels: number, format: number, usage: number = 0, pool = 0, borrowedPtr = 0, adoptGuestPtr = 0): number {
         if (this.role !== "render" && !System.getInstance().process) return 0;
         const bytes = getD3DTextureLayout(format, width, height).bytes;
         try {
             const borrowed = this.role !== "render" && borrowedPtr !== 0;
-            const guestPtr = borrowed ? borrowedPtr : this.guestAlloc(bytes);
+            const guestPtr = borrowed ? borrowedPtr : (adoptGuestPtr || this.guestAlloc(bytes));
             const index = this.textures.create(texPtr, width, height, levels, format, guestPtr, pool);
             if (borrowed) {
                 (this.borrowedTextureMemory ??= new Map()).set(texPtr, { ptr: borrowedPtr, bytes });
@@ -4847,14 +4998,14 @@ export class D3D9Device {
      * reflection probes) render each face via a per-face 2D view (getCubeFaceRenderView);
      * static cubes upload LockRect'd face pixels via ensureCubeTexture.
      */
-    createCubeTexture(cubePtr: number, edge: number, levels: number, format: number, usage: number = 0, pool = 0): number {
+    createCubeTexture(cubePtr: number, edge: number, levels: number, format: number, usage: number = 0, pool = 0, adoptGuestPtr = 0): number {
         if (this.role !== "render" && !System.getInstance().process) return 0;
         const e = Math.max(1, edge >>> 0);
         const levelCount = Math.max(1, levels >>> 0);
         try {
             // Scratch HEAP backing keeps TextureStore.create's bookkeeping uniform with 2D
             // textures; cube faces are locked into per-face scratch on demand (lockCubeFace).
-            const guestPtr = this.guestAlloc(getD3DTextureLayout(format, e, e).bytes);
+            const guestPtr = adoptGuestPtr || this.guestAlloc(getD3DTextureLayout(format, e, e).bytes);
             const index = this.textures.create(cubePtr, e, e, levelCount, format, guestPtr, pool);
             this.textures.markCube(index);
             // Arena texture ids reserve zero for "unbound"; the resource store starts at
@@ -5035,6 +5186,16 @@ export class D3D9Device {
         return true;
     }
 
+    skipCleanLockReadback = (globalThis as { __d3d9SkipCleanLockReadback?: boolean }).__d3d9SkipCleanLockReadback === true;
+    private renderTargetWriteLedger: GpuWriteLedger | null = null;
+    private readonly renderTargetShadowSerials = new WeakMap<GPUTexture, number>();
+
+    private noteRenderTargetWrite(index: number): void {
+        if (!this.renderTargetWriteLedger) return;
+        const texture = this.textures.getGpuTexture(index);
+        if (texture) this.renderTargetWriteLedger.noteGpuWrite(texture);
+    }
+
     /**
      * Copy one level-0 GPU image into a CPU (`data`) store, converted to the destination's D3D
      * format layout. The one downloader behind both GetRenderTargetData and the read-lock of a
@@ -5053,8 +5214,7 @@ export class D3D9Device {
     ): Promise<boolean> {
         const gpuTex = this.textures.getGpuTexture(srcIdx);
         const device = this.backend.getDevice();
-        const queue = this.backend.getQueue();
-        if (!gpuTex || !device || !queue) return false;
+        if (!gpuTex || !device || !/^(bgra|rgba)8unorm(-srgb)?$/.test(gpuTex.format)) return false;
 
         if (srcLevel < 0 || srcLevel >= this.textures.getLevels(srcIdx) ||
             (srcFace >= 0 && (!this.textures.isCubeMap(srcIdx) || srcFace >= 6))) return false;
@@ -5089,30 +5249,24 @@ export class D3D9Device {
         // (no-op when the recorder is empty).
         this.submitFrame(false);
 
-        const padded = Math.ceil(width * 4 / 256) * 256;
-        const readback = device.createBuffer({
-            size: padded * height,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-        try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                {
-                    texture: gpuTex,
-                    mipLevel: srcLevel,
-                    origin: { x: 0, y: 0, z: srcFace >= 0 ? srcFace : 0 },
-                },
-                { buffer: readback, bytesPerRow: padded },
-                { width, height, depthOrArrayLayers: 1 },
-            );
-            queue.submit([encoder.finish()]);
-            d3d9NoteFence("textureReadback");
-            await readback.mapAsync(GPUMapMode.READ);
-            const mapped = new Uint8Array(readback.getMappedRange());
-
-            const dstData = this.textures.getData(dstIdx);
-            if (!dstData) return false;
-            const dstPitch = this.textures.getPitch(dstIdx);
+        const dstData = this.textures.getData(dstIdx);
+        if (!dstData) return false;
+        const dstPitch = this.textures.getPitch(dstIdx);
+        const dstSerial = this.textures.getDataSerial(dstIdx);
+        const ledger = srcIdx === dstIdx && srcLevel === 0 && srcFace < 0
+            ? this.renderTargetWriteLedger : null;
+        const checkpoint = ledger?.checkpoint();
+        d3d9NoteFence("textureReadback");
+        return readTextureRegion(device, {
+            owner: this,
+            texture: gpuTex,
+            mipLevel: srcLevel,
+            layer: srcFace >= 0 ? srcFace : 0,
+            region: { x: 0, y: 0, width, height },
+            stillCurrent: () => this.textures.getGpuTexture(srcIdx) === gpuTex &&
+                this.textures.getData(dstIdx) === dstData &&
+                this.textures.getDataSerial(dstIdx) === dstSerial,
+        }, (mapped, padded) => {
             if (dstIs32) {
                 // D3D 32-bit [A|X]RGB is B,G,R,A little-endian.
                 for (let y = 0; y < height; y++) {
@@ -5148,18 +5302,19 @@ export class D3D9Device {
                     }
                 }
             }
-            readback.unmap();
             // The CPU copy moved, so the guest buffer no longer mirrors it and the next Lock
             // republishes. NOT setDirty: these pixels came FROM the GPU and must not be
             // uploaded straight back to it.
             this.textures.noteDataWritten(dstIdx);
             if (!this.publishBorrowedTexturePixels(this.textures.getHandle(dstIdx), dstData)) return false;
+            if (ledger && checkpoint !== undefined) {
+                ledger.completeReadback(gpuTex, checkpoint);
+                this.renderTargetShadowSerials.set(gpuTex, this.textures.getDataSerial(dstIdx));
+            }
             d3d9ReadbackCounters.downloads++;
             d3d9ReadbackCounters.downloadedPixels += width * height;
             return true;
-        } finally {
-            readback.destroy();
-        }
+        });
     }
 
     /** GetRenderTargetData: read the src texture's GPU pixels back into the dst texture's
@@ -5191,11 +5346,15 @@ export class D3D9Device {
      * and shipped before the twin is asked.
      */
     private async adoptTwinReadback(texPtr: number, method: string): Promise<unknown> {
+        const index = this.textures.getIndex(texPtr);
+        if (index === null) return undefined;
+        const data = this.textures.getData(index);
+        const serial = this.textures.getDataSerial(index);
         await null;
         const fetched = await this.splitFetchTexture?.(texPtr, method);
-        const index = this.textures.getIndex(texPtr);
-        const data = index === null ? null : this.textures.getData(index);
-        if (!fetched?.data || index === null || !data) return undefined;
+        if (!fetched || (fetched.answer !== true && fetched.answer !== 0)) return fetched?.answer;
+        if (!fetched.data || !data || this.textures.getData(index) !== data ||
+            this.textures.getDataSerial(index) !== serial) return undefined;
         data.set(fetched.data.subarray(0, data.length));
         this.textures.noteDataWritten(index);
         if (!this.publishBorrowedTexturePixels(texPtr, data)) return undefined;
@@ -5248,6 +5407,9 @@ export class D3D9Device {
         }
 
         this.submitFrame(false);
+        const dstData = this.textures.getData(dstIdx);
+        if (!dstData) return D3DERR_INVALIDCALL;
+        const dstSerial = this.textures.getDataSerial(dstIdx);
         let shot: { rgba: Uint8Array; width: number; height: number };
         try {
             shot = await this.backendExecutor.readPresentedRgba({ live: true });
@@ -5258,8 +5420,8 @@ export class D3D9Device {
             return D3DERR_INVALIDCALL;
         }
 
-        const dstData = this.textures.getData(dstIdx);
-        if (!dstData) return D3DERR_INVALIDCALL;
+        if (this.textures.getData(dstIdx) !== dstData ||
+            this.textures.getDataSerial(dstIdx) !== dstSerial) return D3DERR_INVALIDCALL;
         const dstPitch = this.textures.getPitch(dstIdx);
         const width = Math.min(shot.width, this.textures.getWidth(dstIdx));
         const height = Math.min(shot.height, this.textures.getHeight(dstIdx));
@@ -5311,7 +5473,22 @@ export class D3D9Device {
             d3d9ReadbackCounters.lockReadbacks++;
             return this.adoptTwinReadback(texPtr, "textureReadbackForLock").then((answer) => answer === true);
         }
-        if (!this.textures.isRenderTarget(index) || !this.textures.getGpuTexture(index)) return null;
+        const texture = this.textures.getGpuTexture(index);
+        if (!this.textures.isRenderTarget(index) || !texture) return null;
+        if (this.skipCleanLockReadback && !this.textures.isCubeMap(index) && !this.borrowedTextureMemory?.has(texPtr)) {
+            const ledger = this.renderTargetWriteLedger ??= new GpuWriteLedger();
+            const shadow = this.renderTargetShadowSerials.get(texture);
+            if (shadow !== undefined) {
+                // Queued draws can target this texture. Flush before checking the ledger.
+                this.submitFrame(false);
+                if (!ledger.needsReadback(texture) && this.textures.getGpuTexture(index) === texture &&
+                    shadow === this.textures.getDataSerial(index)) {
+                    d3d9ReadbackCounters.lockReadbacksSkipped++;
+                    // A recorded split readback still owes its front a successful answer.
+                    return this.role === "render" ? Promise.resolve(true) : null;
+                }
+            }
+        }
         d3d9ReadbackCounters.lockReadbacks++;
         return this.downloadGpuTextureIntoData(index, index);
     }
@@ -5853,6 +6030,8 @@ export class D3D9Device {
         }
         this.textureStageStates.set(key, v);
         this.pipelineStateGeneration++;
+        const shadowSlot = textureStageShadowSlot(stage, type);
+        if (shadowSlot >= 0) this.syncSetterShadow('IDirect3DDevice9_SetTextureStageState', shadowSlot, v);
         // Diagnostic: remember if the title ever requests projective texturing (D3DTTFF_PROJECTED).
         // A per-draw flag toggled on/off is invisible to a between-frames stage-state snapshot, so a
         // sticky counter + flag-union is the reliable "does this game project at all" signal.
@@ -5880,7 +6059,7 @@ export class D3D9Device {
             this.recordStateBlock({ op: "samplerState", sampler, type, value: v });
             // Resync the optimistic guest-side shadow write (see setRenderState).
             if (sampler >= 0 && sampler < 16 && type >= 0 && type < 16) {
-                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.samplerStates.get(key) ?? 0);
+                this.syncSetterShadow('IDirect3DDevice9_SetSamplerState', (sampler << 4) | type, this.getSamplerState(sampler, type));
             }
             return 0;
         }
@@ -6502,6 +6681,7 @@ export class D3D9Device {
                         : gpuTex.createView())
                     : null;
                 if (!view || !format) { ok = false; break; }
+                this.noteRenderTargetWrite(index);
                 const width = this.textures.getWidth(index);
                 const height = this.textures.getHeight(index);
                 for (const rect of rects) {
@@ -6631,7 +6811,7 @@ export class D3D9Device {
 
         // Only a FULLSCREEN device sets the display mode. A windowed device's backbuffer is a
         // size inside the desktop; publishing it would make SM_CXSCREEN report the window.
-        if (this.role !== "render") System.getInstance().requestHostResize(width, height, { modeSet: windowed === 0 });
+        if (this.role !== "render") this.publishBackBufferView(width, height, windowed === 0);
         this.deviceIsWindowed = windowed !== 0;
         this.backendExecutor.setGuestBackbufferSize(width, height);
         this.viewport = { x: 0, y: 0, width, height, minZ: 0, maxZ: 1 };
@@ -7750,6 +7930,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             if (primitiveType !== D3DPT_TRIANGLELIST) return d3d9DropDraw("drawPrimitive:npatchTopology");
             const streamSource = this.stateTracker.getStreamSource();
@@ -8257,6 +8438,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // Indexed NPatch requires the hardware patch evaluator's control-point and edge
             // sharing rules. The bounded path only handles a contiguous non-indexed FVF list;
@@ -8414,6 +8596,7 @@ export class D3D9Device {
             }, UP_STREAM_SLOTS);
         }
         if (this.scrubbedOut()) return 0;
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
 
         const fvf = this.stateTracker.getFVF();
         const device = this.backend.getDevice()!;
@@ -8678,6 +8861,7 @@ export class D3D9Device {
                 : undefined);
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
+        if (this.currentRtIndex != null) this.prepareColorFeedback();
         if (this.npatchMode > 1.0) {
             // The bounded tessellator accepts contiguous non-indexed control points only.
             // Refuse indexed patches until control-point sharing and edge tessellation are
@@ -8899,6 +9083,7 @@ export class D3D9Device {
             || this.role !== "both" || pairCount < 2 || this.gpuGone || frameCapture.isCapturing()
             || this.recordingStateBlock || this.softwareVertexProcessing
             || this.npatchMode > 1.0 || this.scrubbedOut()
+            || (this.currentRtIndex != null && this.samplesCurrentColor())
             || !d3d9WasmArena.supportsWbufIndexedRuns()) return false;
 
         const startWord = startPtr >> 2;
@@ -9052,7 +9237,7 @@ export class D3D9Device {
         if (compactMode === 2
             && (globalThis as { __d3d9CompactMegaRunStorage?: boolean })
                 .__d3d9CompactMegaRunStorage !== false) {
-            const mega = this.backendExecutor.getPipelineInfo(pipelineId)?.megaBatch;
+            const mega = this.backendExecutor.megaBatchVariant(pipelineId);
             const template = frame.drawStates[bindStateIndex];
             const slotWords = (mega?.vsSlotBytes ?? 0) >>> 2;
             if (template && slotWords > 0 && template.vsLen >= slotWords
@@ -9211,25 +9396,44 @@ export class D3D9Device {
         this.swapEffect = rawSwapEffect >>> 0;
     }
 
-    async present(): Promise<number> {
+    /**
+     * IDirect3DDevice9::Present. Completes synchronously when neither the frame pacer nor the
+     * render worker's backlog has anything to hold it for, so the guest thread parks only for
+     * a wait that exists.
+     */
+    present(): number | Promise<number> {
         d3d9PerfInc("present");
         // Nothing to present onto. Returning D3D_OK is the faithful answer for a Present on a
         // lost device: real D3D9 answers D3DERR_DEVICELOST there, and TestCooperativeLevel
         // (which the app polls for exactly this) already says so — see the loss contract.
         if (this.gpuGone) return 0x88760868;
         const presentStart = frameProfiler.startTimer();
-        const guestSide = this.role !== "render";
-
+        if (this.role === "render") return this.presentReleased(presentStart, false);
         // Frame Pacer: hold for the swap interval the device was created with. An rAF permit,
         // not a GPU fence — counted apart from the readback fences for exactly that reason.
-        if (guestSide) {
-            if (this.splitPresentGate) await this.splitPresentGate();
+        if ((!this.splitPresentGate || this.splitPresentReady?.() === true) &&
+            framePacer.tryReleasePresent(this.presentInterval)) {
             d3d9NoteFence("presentPermit");
-            await framePacer.waitForPresentInterval(this.presentInterval);
             framePacer.reserveFrameSlot();
+            this.presentsReleased++;
+            return this.presentReleased(presentStart, true);
         }
+        this.presentParks++;
+        return this.parkPresent(presentStart);
+    }
 
+    private async parkPresent(presentStart: number): Promise<number> {
+        if (this.splitPresentGate) await this.splitPresentGate();
+        d3d9NoteFence("presentPermit");
+        await framePacer.waitForPresentInterval(this.presentInterval);
+        framePacer.reserveFrameSlot();
+        return this.presentReleased(presentStart, true);
+    }
+
+    private presentReleased(presentStart: number, guestSide: boolean): number {
         this.lastActualPresent = performance.now();
+        // Where the canvas present places this frame inside the host view.
+        if (guestSide) publishPresentedClient(this.deviceIsWindowed ? this.deviceWindowHwnd : 0);
         if (this.role !== "front") this.fetchAuditOnPresent();
         // Defensive: if the guest left an RT bound at Present, flush its work to that RT, then
         // return authority to the backbuffer so the present actually copies the scene to the canvas.
@@ -9312,7 +9516,7 @@ export class D3D9Device {
      * command batch still has work, return WASSTILLDRAWING instead of silently entering the
      * ordinary throttled Present path.  The remaining documented flags only describe the
      * content/monitor policy and are harmless for this single-output presenter. */
-    async presentEx(flags: number): Promise<number> {
+    presentEx(flags: number): number | Promise<number> {
         const known = 0x1f; // D3DPRESENT_DONOTWAIT plus the Ex content/monitor flags
         if ((flags >>> 0) & ~known) return 0x8876086c; // D3DERR_INVALIDCALL
         if ((flags & 0x1) !== 0 && this.hasPendingWork()) return 0x8876021c;
@@ -9338,6 +9542,15 @@ export class D3D9Device {
     async capturePresentedLayer(): Promise<Blob | null> {
         this.submitFrame(false);
         return this.backendExecutor.captureFrame();
+    }
+
+    async readSavestateBackbuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        if (this.role === "front") {
+            if (!this.splitReadSavestateBackbuffer) throw new Error("the render twin is unavailable");
+            return this.splitReadSavestateBackbuffer();
+        }
+        if (this.hasPendingWork()) this.submitFrame(false);
+        return this.backendExecutor.readSavestateBackbuffer();
     }
 
     /** Raw RGBA8 readback for GetFrontBufferData when image codecs are unavailable. */
@@ -9603,6 +9816,8 @@ export class D3D9Device {
         const source = src ? resolve(src) : null;
         const destination = dst ? resolve(dst) : null;
         if ((src && !source) || (dst && !destination)) return false;
+        const dstIndex = dst ? this.textures.getIndex(dst.texturePtr) : null;
+        if (dstIndex !== null) this.noteRenderTargetWrite(dstIndex);
         return this.backendExecutor.stretchRect(source, destination, srcRect, dstRect, linear);
     }
 
@@ -9647,6 +9862,7 @@ export class D3D9Device {
             this.submitFrame(false);
             const targetFormat = this.renderTargetGpuFormats.get(index) ?? this.backend.getFormat();
             if (!targetFormat) return false;
+            this.noteRenderTargetWrite(index);
             if (!full) {
                 return this.backendExecutor.colorFillRect(
                     gpuTex.createView(), targetFormat, w, h,
@@ -10541,11 +10757,8 @@ export class D3D9Device {
 
         // A throw here (an unsupported format, a layout the shader disagrees with) must cost
         // this draw alone — uncaught it unwinds through the recorder and the whole frame dies.
-        let pipeline: GPURenderPipeline;
-        let countingDescriptor: GPURenderPipelineDescriptor;
-        gpuDevice.pushErrorScope("validation");
         try {
-            pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
+            const descriptor: GPURenderPipelineDescriptor = {
                 // Shared explicit layout when the FFP dynamic-offset shape is on (one cached bind
                 // group serves every FFP draw); WebGPU's implicit per-pipeline layout otherwise.
                 layout: this.backendExecutor.getFfpPipelineLayout(cubeMask),
@@ -10573,22 +10786,20 @@ export class D3D9Device {
                     mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
                 },
                 depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS),
-            });
+            };
+            // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
+            // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
+            const pipelineId = this.backendExecutor.registerPipeline(
+                { device: gpuDevice, descriptor, now: () => this.createPipeline(gpuDevice, descriptor, null, "ffp-pipeline") },
+                hasTexture, false, ffpStageCount,
+                layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask, countingSource);
+            d3d9NoteFfpSamplerDims(cubeMask);
+            this.pipelineCache.set(cacheKey, pipelineId);
+            return pipelineId;
         } catch (e) {
-            void gpuDevice.popErrorScope().catch(() => undefined);
             Logger.error(LogCategory.D3D9, `[D3D9] fixed-function pipeline build failed: ${e}`);
             return -1;
         }
-        this.observePipelineValidation(gpuDevice, null, "ffp-pipeline");
-
-        // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
-        // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
-        d3d9NoteFfpSamplerDims(cubeMask);
-        const pipelineId = this.backendExecutor.registerPipeline(pipeline, hasTexture, false, ffpStageCount,
-            layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask,
-            { descriptor: countingDescriptor!, source: countingSource });
-        this.pipelineCache.set(cacheKey, pipelineId);
-        return pipelineId;
     }
 
     // ── Programmable (VS/PS) pipeline + per-draw state ────────────────────
@@ -10991,7 +11202,7 @@ export class D3D9Device {
                 throw new Error("D3D9 shader link exceeds WebGPU inter-stage interpolant budget");
             }
             const gpuDevice = this.backend.getDevice()!;
-            const colorTargets = this.activeColorTargetStates();
+            const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             if (!colorTargets) {
                 throw new Error(`unrepresentable color target state: blend=${computeBlendKey(this.getRS)} targets=${this.activeColorTargetKey()}`);
             }
@@ -11021,86 +11232,76 @@ export class D3D9Device {
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
-            gpuDevice.pushErrorScope("validation");
-            let pipeline: GPURenderPipeline;
-            let countingDescriptor: GPURenderPipelineDescriptor;
-            try {
-                pipeline = gpuDevice.createRenderPipeline(countingDescriptor = {
-                    layout: pipelineLayout,
-                    vertex: {
-                        module,
-                        entryPoint: "vs_main",
-                        buffers,
-                    },
-                    fragment: { module, entryPoint: "fs_main", targets: colorTargets },
-                    primitive: {
-                        topology, frontFace: "cw", cullMode,
-                        ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
-                    },
-                    multisample: {
-                        count: this.activeRenderTargetSampleCount(),
-                        mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
-                    },
-                    depthStencil,
-                });
-            } catch (error) {
-                void gpuDevice.popErrorScope().catch(() => undefined);
-                throw error;
-            }
-            this.observePipelineValidation(gpuDevice, pair, `programmable-pipeline:${pair.handle}`);
-            const pipelineId = this.backendExecutor.registerPipeline(pipeline, link.hasTexture, true,
-                1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
-                { descriptor: countingDescriptor!, source: link.wgsl });
-            // Exact programmable MegaBatch variant. It is created while the complete shader
-            // and fixed pipeline descriptor are still available; GPURenderPipeline itself is
-            // intentionally opaque and cannot be cloned later by the executor.
+            const descriptor: GPURenderPipelineDescriptor = {
+                layout: pipelineLayout,
+                vertex: {
+                    module,
+                    entryPoint: "vs_main",
+                    buffers,
+                },
+                fragment: { module, entryPoint: "fs_main", targets: colorTargets },
+                primitive: {
+                    topology, frontFace: "cw", cullMode,
+                    ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
+                },
+                multisample: {
+                    count: this.activeRenderTargetSampleCount(),
+                    mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
+                },
+                depthStencil,
+            };
+            pair.build = "built";
+            const pipelineId = this.backendExecutor.registerPipeline({
+                device: gpuDevice, descriptor,
+                now: () => this.createPipeline(gpuDevice, descriptor, pair, `programmable-pipeline:${pair.handle}`),
+            }, link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0, link.wgsl);
+            // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
+            // milliseconds, so it is built for the first arena run that would draw with it; the
+            // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
             const hasInstanceRateStream = buffers.some(buffer => buffer?.stepMode === "instance");
-            // An explicit false is the A/B kill switch and avoids companion shader compilation.
             if (!diagnostic && !preTransformed && !pointExpansion && !hasInstanceRateStream
-                && !shaderUsesIntegerBoolean(vs.prog)
-                && (globalThis as { __d3d9MegaBatch?: boolean }).__d3d9MegaBatch !== false) {
-                try {
-                    const megaLink = linkProgram({
-                        vs, ps, declElements, streamStride: stride, streamStrides, alphaTest,
-                        cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates,
-                        projectedStages, ffpStageCount: hybridStages || undefined,
-                        pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
-                    });
-                    if (!megaLink.interpolantBudgetExceeded && megaLink.vsStorageSlotBytes > 0) {
-                        const megaModule = gpuDevice.createShaderModule({ code: megaLink.wgsl });
-                        this.observeShaderCompilation(megaModule, null, `programmable-megabatch:${pair.handle}`);
+                && !shaderUsesIntegerBoolean(vs.prog)) {
+                const megaOptions: Parameters<typeof linkProgram>[0] = {
+                    vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
+                    cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
+                    projectedStages, ffpStageCount: hybridStages || undefined,
+                    pointSpriteEnable, clipPlanes, vsConstantMode: "instance-storage",
+                };
+                this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
+                    // MegaBatch is an optional companion to the exact programmable pipeline.
+                    // A variant build failure must never invalidate that base pipeline.
+                    const unavailable = (error: unknown): void => {
+                        this.shaderBuildFailures++;
+                        Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
+                    };
+                    try {
+                        const megaLink = linkProgram(megaOptions);
+                        if (megaLink.interpolantBudgetExceeded || megaLink.vsStorageSlotBytes <= 0) return;
+                        const module = gpuDevice.createShaderModule({ code: megaLink.wgsl });
+                        this.observeShaderCompilation(module, null, `programmable-megabatch:${pair.handle}`);
                         const megaLayout = this.backendExecutor.getProgrammableLayout(
                             megaLink.cubeMask, megaLink.comparisonMask,
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
-                        gpuDevice.pushErrorScope("validation");
-                        const megaPipeline = gpuDevice.createRenderPipeline({
+                        const megaDescriptor: GPURenderPipelineDescriptor = {
+                            ...descriptor,
                             layout: megaLayout.pipelineLayout,
-                            vertex: { module: megaModule, entryPoint: "vs_main", buffers },
-                            fragment: { module: megaModule, entryPoint: "fs_main", targets: colorTargets },
-                            primitive: {
-                                topology, frontFace: "cw", cullMode,
-                                ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
-                            },
-                            multisample: {
-                                count: this.activeRenderTargetSampleCount(),
-                                mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
-                            },
-                            depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS),
-                        });
-                        this.observePipelineValidation(gpuDevice, null, `programmable-megabatch-pipeline:${pair.handle}`);
-                        this.backendExecutor.attachMegaBatchPipeline(
-                            pipelineId, megaPipeline, megaLink.vsStorageSlotBytes,
-                        );
+                            vertex: { ...descriptor.vertex, module },
+                            fragment: { ...descriptor.fragment!, module },
+                        };
+                        const slotBytes = megaLink.vsStorageSlotBytes;
+                        if (this.backendExecutor.buildsPipelinesLater()) {
+                            gpuDevice.createRenderPipelineAsync(megaDescriptor)
+                                .then((pipeline) => attach(pipeline, slotBytes), unavailable);
+                        } else {
+                            attach(this.createPipeline(gpuDevice, megaDescriptor, null,
+                                `programmable-megabatch-pipeline:${pair.handle}`), slotBytes);
+                        }
+                    } catch (error) {
+                        unavailable(error);
                     }
-                } catch (error) {
-                    // MegaBatch is an optional companion to the exact programmable pipeline.
-                    // A variant build failure must never invalidate that base pipeline.
-                    this.shaderBuildFailures++;
-                    Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
-                }
+                });
             }
-            pair.build = "built";
             pair.pipelineId = pipelineId;
             this.shaderPipelinePairs.set(pipelineId, pair.handle);
             return pipelineId;
@@ -11318,7 +11519,9 @@ export class D3D9Device {
         const states = new Map<number, SamplerSpec>();
         const add = (stage: number): void => {
             if (stage < 0 || stage >= D3D9_VERTEX_TEXTURE_SAMPLER_BASE + D3D9_VERTEX_TEXTURE_SAMPLER_COUNT) return;
-            states.set(stage, this.samplerSpecForStage(stage));
+            const spec = this.samplerSpecForStage(stage);
+            states.set(stage, ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && stage < PROG_BIND.MAX_TEX
+                && spec.mipLodBias && Number.isFinite(spec.mipLodBias) ? { ...spec, uniformLodBias: true } : spec);
         };
         if (ps) {
             for (const stage of ps.analysis.samplers) {
@@ -11631,14 +11834,20 @@ export class D3D9Device {
         // TEXTUREFACTOR, and eight FfpStage {a,b} records: 4 + 4 + 8*8 floats.
         const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
         const psBankLen = ps ? psCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
+        let biasStates: ReadonlyMap<number, SamplerSpec> | undefined;
+        if (ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && ps.analysis.samplers.size) {
+            const states = this.samplerShaderStatesResolved(vs, ps, 0).states;
+            for (const spec of states.values()) if (spec.uniformLodBias) { biasStates = states; break; }
+        }
         const psFogLen = ps ? 8 : 0;
+        const biasLen = biasStates ? 16 : 0;
         const psLen = ps
             ? (ps.analysis.usesLegacyBumpEnv
                 // The WGSL struct has at least c[0], followed by two vec4 bump records for
                 // every texture stage. Keep the appended state in the same per-draw snapshot
                 // as c# so changing D3DTSS values cannot reuse stale bind data.
                 ? psBankLen + FFP_MAX_STAGES * 2 * 4 + psFogLen
-                : psBankLen + psFogLen)
+                : psBankLen + psFogLen + biasLen)
             : 72 + FFP_STAGE_CONSTANT_FLOATS;
 
         // Zero-alloc capture: snapshot constants + bound views into a pooled, reused
@@ -11703,7 +11912,12 @@ export class D3D9Device {
             // Programmable PS fixed-function fog tail: color followed by
             // (start, end, density, effective mode). It is appended after any bump records,
             // matching PsUniforms, and included in the content hash below.
-            const fogAt = psLen - psFogLen;
+            const fogAt = psLen - psFogLen - biasLen;
+            if (biasStates) {
+                for (const [stage, spec] of biasStates) {
+                    if (spec.uniformLodBias) state.psConst[psLen - biasLen + stage] = spec.mipLodBias!;
+                }
+            }
             const fogColor = unpackD3dColor(this.stateTracker.getRenderState(D3DRS_FOGCOLOR) >>> 0, this.ffpFogColor);
             state.psConst[fogAt + 0] = fogColor.r;
             state.psConst[fogAt + 1] = fogColor.g;
@@ -12091,7 +12305,9 @@ export class D3D9Device {
     ): GPUTextureView | null {
         const ti = this.stateTracker.getTexture(stage);
         if (ti === null) return null;
-        if (this.isTextureConflictingWithActiveRt(ti)) return null;
+        if (this.isTextureConflictingWithActiveRt(ti)) {
+            return ((cubeMask | volumeMask) & (1 << stage)) ? null : this.feedbackView(stage, ti);
+        }
         const stageIsVolume = ((volumeMask >> stage) & 1) !== 0;
         if (stageIsVolume) {
             if (ps === null || !this.isVolumeIndex(ti)) return null;
@@ -12102,7 +12318,12 @@ export class D3D9Device {
         // FFP/hybrid layouts expose ordinary float textures. A depth resource can only be
         // bound through the comparison-sampler layout used by a programmable PS; leave it
         // null here so the executor supplies the ordinary 2D fallback for the FFP layout.
-        if (ps === null && isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) return null;
+        if (isDxDepthStencilFormat(this.textures.getFormat(ti), 9)) {
+            if (ps === null || ((cubeMask >> stage) & 1) !== 0) return null;
+            this.ensureTexture(ti);
+            const texture = this.textures.getGpuTexture(ti);
+            return texture ? depthSampleViews.get(texture) ?? this.textures.getView(ti) : null;
+        }
         this.ensureTexture(ti);
         // The bind-group layout slot for this stage is cube (cubeMask bit) or 2D, fixed by the
         // shader. A bound view of the OTHER dimension (e.g. a cube RT still bound on a stage a
@@ -12210,6 +12431,8 @@ export class D3D9Device {
 
     private submitFrame(present: boolean): void {
         if (this.role === "front") return;
+        const feedback = this.pendingFeedback;
+        this.pendingFeedback = undefined;
         if (!this.commandRecorder.hasWork() && !present) {
             return;
         }
@@ -12272,6 +12495,7 @@ export class D3D9Device {
         // When a render target is active, the pass renders into that texture (its own size +
         // depth) instead of the swap-chain offscreen, and never composites overlays / presents.
         let target: {
+            feedback?: D3D9ColorSnapshot;
             colorViews: Array<GPUTextureView | null>;
             /** Exact render-pass layout used to validate/cache GPURenderBundles. */
             colorFormats: Array<GPUTextureFormat | null>;
@@ -12371,6 +12595,7 @@ export class D3D9Device {
                 && !depthAttachment.substituted
                 && (depthAttachment.width > vpW || depthAttachment.height > vpH);
             target = {
+                feedback,
                 colorViews,
                 colorFormats: formats,
                 depthView: depthAttachment?.view
@@ -12487,6 +12712,13 @@ export class D3D9Device {
             this.backendExecutor.drainArenaVerifyOnly();
         }
 
+        // Includes every MRT and its resolve image. Conservatively invalidate if
+        // the executor later drops the pass or the color write mask was empty.
+        if (hasExplicitTarget && this.renderTargetWriteLedger) {
+            for (const index of this.renderTargetIndices) {
+                if (index !== null) this.noteRenderTargetWrite(index);
+            }
+        }
         this.backendExecutor.execute(frame, uniforms, textureView, present, {
             videoOverlayCanvas,
             gdiOverlayCanvas,
@@ -12551,13 +12783,51 @@ export class D3D9Device {
             || this.renderTargetIndices.some(index => index !== null && textureIndex === index);
     }
 
+    private samplesCurrentColor(): boolean {
+        const ps = this.getActivePsShader();
+        if (ps) {
+            for (const stage of ps.analysis.samplers) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        } else {
+            const count = this.activeStageCount();
+            for (let stage = 0; stage < count; stage++) {
+                if (this.stateTracker.getTexture(stage) === this.currentRtIndex) return true;
+            }
+        }
+        return false;
+    }
+
+    // In-place filters need the previous draw's result. WebGPU cannot bind the
+    // live color attachment as a sampler, even through a different view.
+    private prepareColorFeedback(): void {
+        const rt = this.currentRtIndex;
+        if (rt === null || this.role === "front" || !this.samplesCurrentColor() || this.textures.isCubeMap(rt)) return;
+        if (this.hasPendingWork()) this.submitFrame(false);
+        const source = this.textures.getGpuTexture(rt);
+        if (!source || source.sampleCount !== 1 || !(source.usage & GPUTextureUsage.COPY_SRC)) return;
+        let copy = this.feedbackViews.get(source);
+        if (!copy) {
+            copy = new D3D9ColorSnapshot(this.backend.getDevice()!, source);
+            this.feedbackViews.set(source, copy);
+            this.invalidateLastResolve();
+        }
+        this.pendingFeedback = copy;
+    }
+
+    private feedbackView(stage: number, index: number): GPUTextureView | null {
+        if (index !== this.currentRtIndex) return null;
+        const source = this.textures.getGpuTexture(index);
+        return source ? this.feedbackViews.get(source)?.view(this.samplerSpecForStage(stage).srgbTexture === true) ?? null : null;
+    }
+
     private resolveCurrentTexture(stage = 0, allowCube = false): GPUTextureView | null {
         const textureIndex = this.stateTracker.getTexture(stage);
         if (textureIndex === null) {
             return null;
         }
         if (this.isTextureConflictingWithActiveRt(textureIndex)) {
-            return null;
+            return this.feedbackView(stage, textureIndex);
         }
         if (this.isVolumeIndex(textureIndex)) return null;
         // A texture slot is typed by its view dimension, so the view must match the dimension
@@ -13164,16 +13434,16 @@ export class D3D9Device {
                             const start = ranges[idx * 2]!;
                             const count = ranges[idx * 2 + 1]!;
                             const floats = views.constPool.subarray(val, val + count);
-                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
-                            else this.setPixelShaderConstantFFromArray(start, floats, NO_GUEST_MEMORY);
+                            if (kind === 2) this.setVertexShaderConstantFFromArray(start, floats);
+                            else this.setPixelShaderConstantFFromArray(start, floats);
                         }
                     }
                 }
                 if (data.handleEntries && data.handleEntries.length > 0) {
-                    applyStateBlockEntries(this, data.handleEntries, NO_GUEST_MEMORY);
+                    applyStateBlockEntries(this, data.handleEntries);
                 }
             } else {
-                applyStateBlockEntries(this, data.entries, NO_GUEST_MEMORY);
+                applyStateBlockEntries(this, data.entries);
             }
         } finally {
             this.suppressStateBlockRecording = false;
@@ -13278,14 +13548,17 @@ export class D3D9Device {
         return [...this.clipPlanes.entries()].map(([index, plane]) => ({ index, plane }));
     }
 
+    /** The float banks as bits, the way the setter shadows hold them. */
+    get vertexConstantWords(): Uint32Array { return this.vsConstantBits; }
+    get pixelConstantWords(): Uint32Array { return this.psConstantBits; }
+
     getVertexShaderConstants(start: number, vector4fCount: number): Float32Array {
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         const out = new Float32Array(count);
         const source = this.softwareVertexProcessing ? this.swvpVsConstants : this.vsConstants;
-        for (let i = 0; i < count && baseIdx + i < source.length; i++) {
-            out[i] = source[baseIdx + i]!;
-        }
+        // A typed-array copy keeps the bits; reading a signalling NaN as a number would not.
+        out.set(source.subarray(baseIdx, baseIdx + count));
         return out;
     }
 
@@ -13303,9 +13576,7 @@ export class D3D9Device {
         const baseIdx = start * 4;
         const count = vector4fCount * 4;
         const out = new Float32Array(count);
-        for (let i = 0; i < count && baseIdx + i < this.psConstants.length; i++) {
-            out[i] = this.psConstants[baseIdx + i]!;
-        }
+        out.set(this.psConstants.subarray(baseIdx, baseIdx + count));
         return out;
     }
 

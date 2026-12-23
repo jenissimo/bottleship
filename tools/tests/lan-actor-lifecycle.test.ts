@@ -3,12 +3,10 @@ import {RootNetworkNamespace,ChildProcessNetworkNamespace,readNetworkNamespacePr
 import {LanNetwork} from "../../src/worker/net/lan-network";
 import {WsaSocketTable,ipv4Address,WSA,WsaFailure} from "../../src/worker/modules/wsa-network";
 import {createWsaActorTable} from "../../src/worker/modules/wsa-actor-table";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 
-const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
-async function until(check:()=>boolean,what:string):Promise<void>{
-    const deadline=Date.now()+8000;
-    while(!check()){if(Date.now()>deadline)throw new Error("Timed out: "+what);await sleep(2);}
-}
+const until = waitOn(lanTraffic, { idleMs: 8000 });
 function connect(table:WsaSocketTable,network:LanNetwork,port:number):number{
     const socket=table.socket();
     try{table.connect(socket,ipv4Address(network.ipv4,port));}

@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-import { walkSplitQueue, type QueueHandler } from '../../src/worker/render/split-queue-walk';
+import { walkSplitQueue, type EntryGate, type QueueHandler } from '../../src/worker/render/split/queue-walk';
 import { WBUF_ARG_PAYLOAD, WBUF_ARG_SHADER_CONSTANT, WBUF_ARG_UP_DRAW } from '../../src/worker/core/thunking/wbuf-format';
 
 const PLAIN = 40, CONST = 41, UP = 42, NOHANDLER = 43, SPLIT = 0xffff;
@@ -79,5 +79,38 @@ describe('split queue walk', () => {
         expect(result.handlerThrows).toBe(1);
         expect(result.firstThrow).toContain('boom');
         expect(result.entries).toBe(5);
+    });
+
+    it('stops before a gated entry and walks on from it without repeating one', () => {
+        const q = buildQueue();
+        const seen: number[] = [];
+        const h: QueueHandler = (_m8, _m32, ptr) => seen.push(ptr - 4);
+        const handlers: Array<QueueHandler | null> = [];
+        handlers[PLAIN] = handlers[CONST] = handlers[UP] = handlers[NOHANDLER] = h;
+        const settled = Promise.resolve();
+        const waits = new Set([UP, SPLIT]);
+        const asked: Array<[number, number]> = [];
+        const gates: Array<EntryGate | null> = [];
+        for (const id of waits) {
+            gates[id] = (m32, ptr) => {
+                asked.push([id, m32[ptr >> 2]!]);
+                return waits.delete(id) ? settled : null;
+            };
+        }
+        const walk = (from: number) => walkSplitQueue(q.u8, q.u32, q.end, handlers, argCountTable(), SPLIT, h, gates, from);
+
+        const first = walk(0);
+        expect(first.paused).toEqual({ offset: q.offsets[2]!, settled });
+        expect(first.entries).toBe(2);
+        const second = walk(first.paused!.offset);
+        expect(second.paused).toEqual({ offset: q.offsets[3]!, settled });
+        expect(second).toMatchObject({ entries: 1, records: 0 });
+        const third = walk(second.paused!.offset);
+        expect(third.paused).toBeNull();
+        expect(third).toMatchObject({ entries: 2, records: 1, malformedAt: -1 });
+
+        expect(seen).toEqual(q.offsets);
+        // A gate sees the arguments its handler will see.
+        expect(asked).toEqual([[UP, 0x5f000000], [UP, 0x5f000000], [SPLIT, 7], [SPLIT, 7]]);
     });
 });

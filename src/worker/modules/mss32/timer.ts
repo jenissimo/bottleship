@@ -2,7 +2,6 @@ import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
 import { System } from "../../core/system";
 import { TimerKind } from "../../core/scheduler/types";
-import { setTimerHandler } from "../../core/scheduler/timer-wheel";
 import { TimeService } from "../../runtime/time";
 import { MSSContext } from "./context";
 import { MSSTimer } from "./types";
@@ -35,11 +34,12 @@ export function armTimerPump(timer: MSSTimer): void {
 export function createTimerExports(ctx: MSSContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
-    setTimerHandler(TimerKind.MSS_TIMER, (handle, _arg, wheelId) => {
+    const scheduler = System.getInstance().scheduler;
+    // A runtime restart rebuilds the Miles context before restoring its timers.
+    scheduler?.timerWheel.bind(TimerKind.MSS_TIMER, (handle, _arg, wheelId) => {
         const timer = ctx.timers.get(handle);
         if (!timer || timer.timerId !== wheelId) return;
         const system = System.getInstance();
-        const scheduler = system.scheduler;
         const cb = timer.callback;
         const onReturn = timer.pumpOnReturn;
         if (!timer.active || !cb || !onReturn) return;
@@ -93,7 +93,7 @@ export function createTimerExports(ctx: MSSContext): Record<string, ThunkImpleme
             if (timer.timerId) {
                 return 0;
             }
-            const periodMs = timer.freq > 0 ? Math.max(1, Math.floor(1000 / timer.freq)) : Math.max(1, timer.period || 15);
+            const periodMs = timer.freq > 0 ? Math.max(1, Math.floor(1000 / timer.freq)) : Math.max(1, Math.round((timer.period || 15000) / 1000));
             const system = System.getInstance();
             const scheduler = system.scheduler;
             if (!scheduler) {

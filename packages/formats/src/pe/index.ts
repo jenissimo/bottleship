@@ -166,6 +166,18 @@ function readCString(image: Uint8Array, off: number, max = 512): string {
     return s;
 }
 
+/** Read an ASCIIZ symbol without turning a truncated prefix into an import or export. */
+export function readPeSymbolName(image: Uint8Array, offset: number, end = image.length): string | undefined {
+    if (offset < 0 || offset >= end || offset >= image.length) return undefined;
+    // C++ decorated names can be much longer than paths. Bound malformed scans independently.
+    const bytes = image.subarray(offset, Math.min(end, offset + 0x10000));
+    const length = bytes.indexOf(0);
+    if (length <= 0) return undefined;
+    let name = "";
+    for (let i = 0; i < length; i++) name += String.fromCharCode(bytes[i]);
+    return name;
+}
+
 export interface PeImportEntry {
     /** Import-by-name; undefined for an import-by-ordinal. */
     name?: string;
@@ -224,7 +236,7 @@ function parseThunkArray(
             if (nameOff !== null && nameOff + 2 < image.length) {
                 entries.push({
                     hint: view.getUint16(nameOff, true),
-                    name: readCString(image, nameOff + 2),
+                    name: readPeSymbolName(image, nameOff + 2),
                     iatRva: slotRva,
                 });
             } else {
@@ -378,7 +390,7 @@ export function parsePeExports(image: Uint8Array, headers?: PeHeaders | null): P
         for (let i = 0; i < nameCount; i++) {
             const strOff = rvaToFileOffset(h, view.getUint32(namesOff + i * 4, true));
             if (strOff === null) continue;
-            const name = readCString(image, strOff);
+            const name = readPeSymbolName(image, strOff);
             if (!name) continue;
             const ordIndex = view.getUint16(nameOrdOff + i * 2, true);
             out.names.add(name);

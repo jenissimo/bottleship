@@ -8,6 +8,8 @@ import { DN, decodeNativeProtocolFrame } from "../../src/worker/modules/dpnet/na
 import { decodeNativeCoreConnectInfo, encodeNativeCoreConnectInfo, encodeNativePlayerConnect, NativeCoreSnapshotCapacityError } from "../../src/worker/modules/dpnet/native-wire/core-connect-codec";
 import { decodeNativeCoreOperation, nativeCoreWords } from "../../src/worker/modules/dpnet/native-wire/core-operations";
 import { DPN } from "../../src/worker/modules/dpnet/constants";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 
 const closes: (() => void)[] = [];
 afterEach(() => { for (const close of closes.splice(0)) close(); });
@@ -20,13 +22,7 @@ function gate() {
     return { promise, release };
 }
 async function turns() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
-async function until(check: () => boolean, label: string) {
-    const deadline = performance.now() + 2500;
-    while (!check()) {
-        if (performance.now() >= deadline) throw Error("Capacity scenario progress deadline: " + label);
-        await Bun.sleep(1);
-    }
-}
+const until = waitOn(lanTraffic);
 function same(a: Uint8Array, b: Uint8Array) { return a.length === b.length && a.every((value, i) => value === b[i]); }
 interface Peer {
     role: number;

@@ -98,6 +98,8 @@ export function emitTextureSample(
         request.coordinate, request.samplerSpec, request.dimensions ?? 2, request.cube === true,
     );
     const coordinate = addressed.coordinate;
+    const lodBias = request.samplerSpec?.uniformLodBias
+        ? `psc.lodBias[${request.stage >>> 2}][${request.stage & 3}]` : request.samplerSpec?.mipLodBias;
     const plan = request.plan;
     const mode = request.mode ?? plan?.mode;
 
@@ -119,9 +121,9 @@ export function emitTextureSample(
         // texld can use the native implicit compare, but texldb/texldd and a sampler LOD bias
         // need the same implicit-derivative LOD selected explicitly before comparison.  This
         // keeps comparison samplers valid while preserving the D3D9 bias/gradient semantics.
-        const explicitBias = addLodBias(request.bias, request.samplerSpec?.mipLodBias);
+        const explicitBias = addLodBias(request.bias, lodBias);
         const compareLevel = mode === "level"
-            ? addLodBias(request.level ?? "0.0", request.samplerSpec?.mipLodBias) ?? "0.0"
+            ? addLodBias(request.level ?? "0.0", lodBias) ?? "0.0"
             : (mode === "grad" || explicitBias !== undefined)
                 ? implicitCompareLod(texture, coordinate, explicitBias, derivatives)
                 : null;
@@ -137,7 +139,7 @@ export function emitTextureSample(
     }
 
     if (mode === "level") {
-        const level = addLodBias(request.level ?? "0.0", request.samplerSpec?.mipLodBias);
+        const level = addLodBias(request.level ?? "0.0", lodBias);
         return withBorder(
             `textureSampleLevel(${texture}, ${sampler}, ${coordinate}, ${level})`,
             addressed.outside, request.samplerSpec,
@@ -152,7 +154,7 @@ export function emitTextureSample(
         // overload for explicit gradients, so fold both the instruction bias
         // and the sampler-state bias into the footprint before sampling.
         const scale = lodBiasGradientScale(
-            addLodBias(request.bias, request.samplerSpec?.mipLodBias),
+            addLodBias(request.bias, lodBias),
         );
         const ddx = scale === null ? explicit.ddx : `(${explicit.ddx}) * ${scale}`;
         const ddy = scale === null ? explicit.ddy : `(${explicit.ddy}) * ${scale}`;
@@ -161,7 +163,7 @@ export function emitTextureSample(
             addressed.outside, request.samplerSpec,
         );
     }
-    const bias = addLodBias(request.bias, request.samplerSpec?.mipLodBias);
+    const bias = addLodBias(request.bias, lodBias);
     if (bias !== undefined) {
         return withBorder(
             `textureSampleBias(${texture}, ${sampler}, ${coordinate}, ${bias})`,
@@ -241,7 +243,8 @@ function addressCoordinate(
     };
 }
 
-function addLodBias(base: string | undefined, bias: number | undefined): string | undefined {
+function addLodBias(base: string | undefined, bias: number | string | undefined): string | undefined {
+    if (typeof bias === "string") return base === undefined ? bias : `((${base}) + ${bias})`;
     if (base === undefined && (bias === undefined || bias === 0)) return undefined;
     if (base === undefined) return formatFloat(bias ?? 0);
     if (bias === undefined || bias === 0) return base;
@@ -378,11 +381,6 @@ export function emitTexOp(
         }
         case Op.TEXLDD: {
             if (!d) return true;
-            if (options.uniformity?.isDerivativeRefused(ins)) {
-                throw new Error(
-                    `D3D9 ${opName(ins.opcode)} in dynamic control flow cannot be lowered to WGSL; refusing link`,
-                );
-            }
             const coordinateSource = ins.src[0] ?? defaultSrc(d.reg);
             const samplerSource = ins.src[1];
             const stage = samplerSource?.reg.num ?? d.reg.num;

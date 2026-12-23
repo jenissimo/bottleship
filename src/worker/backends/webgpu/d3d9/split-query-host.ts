@@ -1,5 +1,5 @@
 /**
- * Split D3D9, render-worker side of IDirect3DQuery9 (plan/d3d9-threaded/P2-PLAN.md, Stage B).
+ * Split D3D9, render-worker side of IDirect3DQuery9.
  *
  * The front's query.ts owns the guest-visible state machine and answers GetData; this host
  * owns the half that needs the GPU. It receives the query's boundaries in stream order
@@ -13,7 +13,7 @@
  */
 
 import type { D3D9QueryManager, QueryRecordContract } from "../../../modules/d3d9/query-manager";
-import type { SplitQueryResult } from "../../../render/d3d9-remote-state";
+import type { SplitQueryResult } from "../../../render/split/remote-state";
 
 const D3DQUERYTYPE_EVENT = 8;
 const D3DQUERYTYPE_OCCLUSION = 9;

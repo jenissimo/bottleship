@@ -4,6 +4,7 @@ import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddra
 import { D3DCLEAR_ZBUFFER, D3DCLEAR_STENCIL } from "../../src/worker/modules/ddraw/constants";
 import { setAuthorityCpu, setAuthorityGpu, surfaceSyncManager } from "../../src/worker/modules/ddraw/surface-sync";
 import type { RenderSurface } from "../../src/worker/modules/ddraw/com-objects";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 const W = 4, H = 2, PTR = 0x1000;
 
@@ -12,7 +13,7 @@ function surface(): RenderSurface {
         surfaceType: "render_surface", width: W, height: H, pitch: W * 4, caps: 0, surfacePtr: PTR,
         surfacePtrAllocated: true, attachedSurfaceAddr: 0,
         format: { flags: 0x41, bpp: 32, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0xff000000 },
-        gpuTexture: {} as GPUTexture, gpuTextureFormat: "bgra8unorm", mode: "GPU_ONLY", version: 0,
+        gpuTexture: { format: "bgra8unorm" } as GPUTexture, gpuTextureFormat: "bgra8unorm", mode: "GPU_ONLY", version: 0,
         gpuDirty: false, everLocked: false, lastUploadVersion: -1, writeGeneration: 0,
     } as unknown as RenderSurface;
 }
@@ -25,9 +26,8 @@ describe("a GPU readback that finishes after the guest wrote the surface lands n
         saved = system.process;
         mem.fill(0);
         system.process = { getCurrentMemory: () => mem };
-        (globalThis as Record<string, unknown>).GPUMapMode = { READ: 1 };
-        (globalThis as Record<string, unknown>).GPUBufferUsage ??= { MAP_READ: 1, COPY_DST: 8 };
     });
+    useWebGpuFlags("GPUMapMode", "GPUBufferUsage");
     afterEach(() => { system.process = saved; });
 
     function gpu(fill: number) {
@@ -40,11 +40,12 @@ describe("a GPU readback that finishes after the guest wrote the surface lands n
             unmap: () => undefined,
             destroy: () => undefined,
         };
+        const queue = { submit: () => undefined } as unknown as GPUQueue;
         const device = {
             createBuffer: () => buffer,
             createCommandEncoder: () => ({ copyTextureToBuffer: () => undefined, finish: () => ({}) }),
+            queue,
         } as unknown as GPUDevice;
-        const queue = { submit: () => undefined } as unknown as GPUQueue;
         return { device, queue, finish: () => finishMap() };
     }
 

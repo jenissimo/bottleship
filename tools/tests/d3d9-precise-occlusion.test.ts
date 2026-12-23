@@ -1,5 +1,7 @@
 import {expect,test} from "bun:test";
 import {probeOfflineWgslValidator,validateWgslOffline} from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 const validator = probeOfflineWgslValidator();
 test.skipIf(!validator.available)("counting MRT/depth shader validates as WGSL",()=>{
     const source = "struct PsInput { @builtin(position) position:vec4<f32>, } struct PsOutput { @location(0) color:vec4<f32>, @builtin(frag_depth) depth:f32, } @fragment fn fs_main(in:PsInput) -> PsOutput { var out:PsOutput; out.color=vec4<f32>(1.0); out.depth=in.position.z; return out; }";

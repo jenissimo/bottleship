@@ -101,6 +101,27 @@ function combMetric(f: { w: number; h: number; px: Uint8Array }): number {
     return sum / n;
 }
 
+test("overlapping scenes can decode 24 independent streams and recycle their slots", async () => {
+    const exp = await load();
+    const handles = new Set<number>();
+    try {
+        for (let i = 0; i < 24; i++) handles.add(open(exp, "gradient-mjpeg.avi"));
+        expect(handles.size).toBe(24);
+        for (const h of [...handles].slice(0, 5)) {
+            exp.decoder_close(h);
+            handles.delete(h);
+        }
+        for (let i = 0; i < 5; i++) handles.add(open(exp, "gradient-mjpeg.avi"));
+        expect(handles.size).toBe(24);
+        for (const h of handles) {
+            expect(exp.decoder_do_frame(h)).toBe(0);
+            expect(exp.decoder_get_width(h)).toBeGreaterThan(0);
+        }
+    } finally {
+        for (const h of handles) exp.decoder_close(h);
+    }
+});
+
 describe("video-decoder.wasm enhancements", () => {
     test("the artifact carries the enhancement ABI (a stale build fails here, not silently in a game)", async () => {
         const exp = await load();

@@ -8,6 +8,7 @@ import type { WindowObject } from '../windowing/window-manager';
 import { Logger, LogCategory } from '../../core/logger';
 import { getAbsoluteWindowPosition, clampToCursorClip, getVirtualScreenRect, getWindowByHandle, getDoubleClickTimeMs } from '../../modules/user32/shared-state';
 import { vkToDik } from '../../modules/dinput/dinput-vk-dik';
+import { gamepadPovAngle } from '../../modules/dinput/emulated-gamepad';
 import { TimeService } from '../time';
 import { markJoystickInputLost } from '../../modules/dinput/device-presence';
 import { broadcastGamepadDeviceChange } from '../../modules/user32/device-notify';
@@ -73,6 +74,13 @@ export interface DInputBufferState {
     gamepad: DInputBufferLane;
 }
 
+export interface CursorState {
+    x: number;
+    y: number;
+    movedX: number;
+    movedY: number;
+}
+
 /** @deprecated use DInputBufferedEvent */
 export type DInputMouseEvent = DInputBufferedEvent;
 
@@ -91,6 +99,7 @@ const DIJOFS_X = 0;
 const DIJOFS_Y = 4;
 const DIJOFS_RX = 12;
 const DIJOFS_RY = 16;
+const DIJOFS_POV0 = 32;
 const DIJOFS_BUTTON0 = 48;
 
 const KEY_STATE_BYTES = 256;
@@ -1355,7 +1364,7 @@ export class InputManager {
 
     /** Buffer mouse events for DirectInput GetDeviceData. Called from poll(). */
     private _bufferDInputMouseEvents(buttons: number, mouseWheel: number): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputMouseBufferSize;
         const events = this.dinputMouseEvents;
         let produced = false;
@@ -1366,6 +1375,7 @@ export class InputManager {
             // is still queued, leaving the guest holding a key it never sees released.
             if (events.length >= maxBuf) { this.dinputMouseOverflowed = true; return; }
             const seq = ++this.dinputMouseSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("mouse", dwOfs, dwData, seq);
             produced = true;
@@ -1411,7 +1421,7 @@ export class InputManager {
 
     /** Buffer keyboard DIK press/release edges for DirectInput GetDeviceData. */
     private _bufferDInputKeyboardEvents(): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputKeyboardBufferSize;
         const events = this.dinputKeyboardEvents;
         let produced = false;
@@ -1419,6 +1429,7 @@ export class InputManager {
         const pushEvent = (dwOfs: number, dwData: number): void => {
             if (events.length >= maxBuf) { this.dinputKeyboardOverflowed = true; return; }
             const seq = ++this.dinputKeyboardSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("keyboard", dwOfs, dwData, seq);
             produced = true;
@@ -1440,7 +1451,7 @@ export class InputManager {
     private _bufferDInputGamepadEvents(
         buttons: number, axes: [number, number, number, number], connected: boolean
     ): void {
-        const ts = performance.now() | 0;
+        let ts: number | undefined;
         const maxBuf = this.dinputGamepadBufferSize;
         const events = this.dinputGamepadEvents;
         const buttonsMask = connected ? buttons : 0;
@@ -1449,6 +1460,7 @@ export class InputManager {
         const pushEvent = (dwOfs: number, dwData: number): void => {
             if (events.length >= maxBuf) { this.dinputGamepadOverflowed = true; return; }
             const seq = ++this.dinputGamepadSeq;
+            ts ??= TimeService.getInstance().guestTickMs() >>> 0;
             events.push({ dwOfs, dwData, dwTimeStamp: ts, dwSequence: seq });
             this._noteDInputTrail("gamepad", dwOfs, dwData, seq);
             produced = true;
@@ -1461,6 +1473,9 @@ export class InputManager {
                 pushEvent(axisOfs[i], val | 0);
             }
         }
+
+        const pov = gamepadPovAngle(buttonsMask);
+        if (pov !== gamepadPovAngle(this.dinputGamepadPrevButtons)) pushEvent(DIJOFS_POV0, pov | 0);
 
         const changed = buttonsMask ^ this.dinputGamepadPrevButtons;
         for (let i = 0; i < 32; i++) {
@@ -1574,6 +1589,18 @@ export class InputManager {
         this.lastSeq = -1;
     }
 
+    captureCursor(): CursorState {
+        return { x: this.currentMouseX, y: this.currentMouseY, movedX: this.lastMouseX, movedY: this.lastMouseY };
+    }
+
+    restoreCursor(s: CursorState): void {
+        this.commitCursorPosition(s.x | 0, s.y | 0);
+        this.lastMouseX = s.movedX | 0;
+        this.lastMouseY = s.movedY | 0;
+        this.lastSabMouseX = this.inputView?.[INPUT_INDEX.mouseX] ?? 0;
+        this.lastSabMouseY = this.inputView?.[INPUT_INDEX.mouseY] ?? 0;
+    }
+
     captureDInputBuffers(): DInputBufferState {
         const lane = (size: number, seq: number, events: DInputBufferedEvent[], overflowed: boolean): DInputBufferLane =>
             ({ size, seq, events: events.map(e => ({ ...e })), overflowed });
@@ -1622,6 +1649,11 @@ export class InputManager {
     /** Get DirectInput mouse buffer size. */
     getDInputMouseBufferSize(): number {
         return this.dinputMouseBufferSize;
+    }
+
+    peekDInputEvents(kind: "mouse" | "keyboard" | "gamepad" | "joystick"): readonly DInputBufferedEvent[] {
+        return (kind === "mouse" ? this.dinputMouseEvents
+            : kind === "keyboard" ? this.dinputKeyboardEvents : this.dinputGamepadEvents).slice();
     }
 
     /** Drain up to maxItems buffered mouse events for GetDeviceData. Returns consumed events. */

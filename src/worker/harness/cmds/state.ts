@@ -10,7 +10,8 @@
 
 import type { HarnessService } from "../service";
 import { harnessBus } from "../event-bus";
-import { HarnessError, HarnessErrorCode } from "../rpc";
+import { HarnessError, HarnessErrorCode, type GuestExitOutcome } from "../rpc";
+import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { STATE_SECTIONS, serializeCpu, serializeThreads, sys, proc, symbolize } from "../serialize";
 import { buildHarnessReport } from "../build-report";
 import { getCxxExceptionRing, getActiveCatchRecords } from "../../core/seh-dispatch";
@@ -21,11 +22,32 @@ import { getProcAddressRegistry } from "../../core/diagnostics/get-proc-address-
 import { apiCensus } from "../../core/diagnostics/api-census";
 import { childProcessHistory, runChildProcess } from "../../core/child-process";
 
+/** The outcome of a clean exit; null for a crash, or an exit that never reached the
+ *  exit notification (only crash paths set isExiting without it). */
+function guestExitOutcome(): GuestExitOutcome | null {
+    const s = sys();
+    const last = s?.lastExit ?? null;
+    if (!last || last.crashed) return null;
+    const render = s.services?.render as { getPresentSerial?: () => number } | undefined;
+    return {
+        exitCode: last.exitCode,
+        presentSerial: typeof render?.getPresentSerial === "function" ? render.getPresentSerial() >>> 0 : null,
+        lastOutput: debugOutputRing.recent(16),
+        lastOutputLine: debugOutputRing.lastLine(),
+        report: last.report,
+    };
+}
+
 export function registerStateCommands(svc: HarnessService): void {
-    // A clean ExitProcess sets isExiting and emits nothing. Without this the service
-    // cannot tell "the guest is busy" from "the guest is gone", and every live-guest
-    // verb after an exit pays out its full timeout instead of saying so.
-    svc.setGuestExitProbe(() => !!sys()?.isExiting);
+    // Without the probe the service cannot tell "the guest is busy" from "the guest is
+    // gone", and every live-guest verb after an exit pays out its full timeout.
+    svc.setGuestExitProbe(() => !!sys()?.isExiting, guestExitOutcome);
+    /** exitOutcome() — whether the guest has exited and, for a clean exit, how. */
+    svc.register("exitOutcome", () => {
+        const exited = !!sys()?.isExiting;
+        const outcome = exited ? guestExitOutcome() : null;
+        return { exited, crashed: exited && outcome === null, outcome };
+    });
     svc.register("childProcesses", () => ({ processes: childProcessHistory.map(record => ({ ...record })) }));
     svc.register("runChildProcess", async args => {
         const imagePath = sys().fileSystem.resolvePath(String(args[0]));

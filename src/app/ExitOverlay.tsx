@@ -1,3 +1,4 @@
+import { Power, Warning } from "@phosphor-icons/react";
 import React from "react";
 import { formatGuestReport } from "../guest-report";
 import type { GuestExitInfo } from "../guest-report";
@@ -14,7 +15,7 @@ interface ExitOverlayProps {
 export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismissError }: ExitOverlayProps) {
   if (!exitInfo && !errorMessage) return null;
   return (
-    <div className={s["app__exit-overlay"]} role="dialog" aria-modal>
+    <div className={s["app__exit-overlay"]} role="dialog" aria-modal aria-labelledby="game-exit-title" data-host-keys>
       <div className={s["app__exit-card"]}>
         {exitInfo ? (
           <>
@@ -22,9 +23,9 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
               className={cx(s, "app__exit-glyph", exitInfo.crashed && "app__exit-glyph--crash")}
               aria-hidden
             >
-              {exitInfo.crashed ? "⚠" : "⏻"}
+              {exitInfo.crashed ? <Warning size={24} aria-hidden /> : <Power size={24} aria-hidden />}
             </div>
-            <div className={s["app__exit-title"]}>{exitInfo.crashed ? "The game crashed" : "Game exited"}</div>
+            <div id="game-exit-title" className={s["app__exit-title"]}>{exitInfo.crashed ? "The game crashed" : "Game exited"}</div>
             <div className={s["app__exit-sub"]}>
               {exitInfo.crashed
                 ? `${exitInfo.fault?.reason || "Unhandled access violation"}${exitInfo.fault ? ` — EIP 0x${(exitInfo.fault.eip >>> 0).toString(16)}, address 0x${(exitInfo.fault.faultAddr >>> 0).toString(16)}` : ""}.`
@@ -33,7 +34,7 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
                   : `The process exited with code ${exitInfo.code}.`}
             </div>
             {exitInfo.fault?.lastThunk && (
-              <div className={s["app__exit-sub"]} style={{ opacity: 0.7 }}>last call: {exitInfo.fault.lastThunk}</div>
+              <div className={s["app__exit-sub"]}>Last call: {exitInfo.fault.lastThunk}</div>
             )}
             {exitInfo.fault && (
               <details className={s["app__exit-report"]}>
@@ -60,8 +61,8 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
           </>
         ) : (
           <>
-            <div className={cx(s, "app__exit-glyph", "app__exit-glyph--crash")} aria-hidden>⚠</div>
-            <div className={s["app__exit-title"]}>Couldn't load the game</div>
+            <div className={cx(s, "app__exit-glyph", "app__exit-glyph--crash")} aria-hidden><Warning size={24} /></div>
+            <div id="game-exit-title" className={s["app__exit-title"]}>Couldn't load the game</div>
             <div className={s["app__exit-sub"]}>{errorMessage}</div>
             <div className={s["app__exit-actions"]}>
               <button

@@ -270,7 +270,7 @@ export async function bytesByOpcode({call,save,note,sleep,scene}){
 /** Decompose the guest bucket by emitted-code category, weighted by execution.
  *  Needs the census engine (prepare-emitted-bytes-census.mjs). Reports executed wasm bytes per
  *  retired x86 instruction, then re-measures with each removable category armed off; the drop is
- *  that category's byte share. Stage 0 of the x2 strategy, finally built. */
+ *  that category's byte share. */
 export async function emittedBytes({call,save,note,sleep,scene}){
  const valid=s=>s.raceState===4&&s.mode===3&&s.track===1003&&s.traffic===0&&s.players===1;
  const initial=await call('evalWorker',scene);
@@ -1662,7 +1662,7 @@ export async function nfsuRideAlongs({call,save,note,scene}){
  *  recording frame; a genuine leak accumulates monotonically. Three readings make the difference
  *  between "wanders around a small number" and "grows" visible without arithmetic.
  *
- *  Decision tree (from the agent that built the counters):
+ *  Decision tree:
  *    threw: N present                          -> the exception path, closed
  *    submitRefused:<site>: N present           -> the submit-refusal path, closed, site named
  *    ledger empty AND recorded-calls == unaccounted -> nothing lost; the snapshot caught a frame

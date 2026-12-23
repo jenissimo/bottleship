@@ -17,6 +17,8 @@ const WM_SYSKEYDOWN = 0x0104;
 const WM_CHAR = 0x0102;
 const WM_SYSCHAR = 0x0106;
 const VK_SHIFT = 0x10;
+const VK_CONTROL = 0x11;
+const VK_MENU = 0x12;
 const VK_CAPITAL = 0x14;
 
 const OEM_US: Record<number, [number, number]> = {
@@ -49,6 +51,52 @@ export function vkToChar(vk: number, shiftDown: boolean, capsLock: boolean): num
     return 0;
 }
 
+/** controlChar's answer for a key that types nothing with Ctrl down and Alt up. */
+export const CONTROL_NONE = -2;
+
+/**
+ * The control character a key types with Ctrl down and Alt up; CONTROL_NONE when the key
+ * types nothing. Keyed by virtual key, as the US layout's table (kbdus) has it: a key with
+ * no Ctrl column, or a WCH_NONE entry there, types nothing, whatever the host layout would
+ * have typed without Ctrl. 0x00 (Ctrl+Shift+2) is a character, which is why "none" is not 0.
+ *
+ *   key                 | plain   | Shift   | Ctrl        | Ctrl+Shift
+ *   A..Z                | a..z    | A..Z    | 01..1A      | 01..1A
+ *   [ \ ] VK_OEM_102    | [ \ ] \ | { | } | | 1B 1C 1D 1C | none
+ *   Backspace           | 08      | 08      | 7F          | none
+ *   Esc                 | 1B      | 1B      | 1B          | none
+ *   Enter               | 0D      | 0D      | 0A          | none
+ *   Space               | 20      | 20      | 20          | none
+ *   Cancel (Ctrl+Break) | 03      | 03      | 03          | none
+ *   2 6 -               | 2 6 -   | @ ^ _   | none        | 00 1E 1F
+ *   any other key       |         |         | none        | none
+ *
+ * The Cancel row only matches when the host reports Ctrl+Pause as VK_CANCEL (keyCode 3,
+ * as Chrome on Windows does); a host that reports VK_PAUSE (19) never reaches it.
+ */
+export function controlChar(vk: number, shiftDown: boolean): number {
+    if (vk >= 0x41 && vk <= 0x5A) return vk - 0x40;
+    let column = -1;
+    switch (vk) {
+        case 0xDB: column = 0x1B; break;   // [
+        case 0xDC: column = 0x1C; break;   // \
+        case 0xDD: column = 0x1D; break;   // ]
+        case 0xE2: column = 0x1C; break;   // VK_OEM_102, the ISO \ key
+        case 0x08: column = 0x7F; break;   // Backspace
+        case 0x1B: column = 0x1B; break;   // Esc
+        case 0x0D: column = 0x0A; break;   // Enter
+        case 0x20: column = 0x20; break;   // Space
+        case 0x03: column = 0x03; break;   // VK_CANCEL (Ctrl+Break)
+    }
+    if (column >= 0) return shiftDown ? CONTROL_NONE : column;
+    if (shiftDown) {
+        if (vk === 0x32) return 0x00;   // 2
+        if (vk === 0x36) return 0x1E;   // 6
+        if (vk === 0xBD) return 0x1F;   // -
+    }
+    return CONTROL_NONE;
+}
+
 /** A host-typed UTF-16 unit as the WM_CHAR byte of the ANSI code page; 0 when the page has no such character. */
 export function hostTextToChar(unit: number): number {
     if (unit < 0x80) return unit;
@@ -76,9 +124,16 @@ export function keyDownChar(text: number, vk: number, shiftDown: boolean, capsLo
 export function translateKeyMessage(hwnd: number, message: number, wParam: number, lParam: number): boolean {
     if (message !== WM_KEYDOWN && message !== WM_SYSKEYDOWN) return false;
     const input = System.getInstance().inputManager;
-    const charCode = keyDownChar(input.getKeyDownText(wParam & 0xFF), wParam & 0xFF,
-        (input.getKeyState(VK_SHIFT) & 0x8000) !== 0, (input.getKeyState(VK_CAPITAL) & 1) !== 0);
-    if (charCode === 0) return false;
+    const vk = wParam & 0xFF;
+    const shiftDown = (input.getKeyState(VK_SHIFT) & 0x8000) !== 0;
+    // Ctrl alone selects the control column; Ctrl+Alt is AltGr and types the layout's character.
+    const ctrlOnly = (input.getKeyState(VK_CONTROL) & 0x8000) !== 0 && (input.getKeyState(VK_MENU) & 0x8000) === 0;
+    let charCode = ctrlOnly ? controlChar(vk, shiftDown) : -1;
+    if (charCode === CONTROL_NONE) return false;
+    if (!ctrlOnly) {
+        charCode = keyDownChar(input.getKeyDownText(vk), vk, shiftDown, (input.getKeyState(VK_CAPITAL) & 1) !== 0);
+        if (charCode === 0) return false;
+    }
     System.getInstance().windowManager.postMessage(hwnd, message === WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, charCode, lParam);
     return true;
 }

@@ -1,3 +1,4 @@
+import type { ParentD3Iface } from "../com-objects";
 /**
  * IDirect3DDevice3 and IDirect3DDevice7 implementations
  */
@@ -6,6 +7,7 @@ import { assignStubsOnce } from "../../../core/thunking/stub-merge";
 import { ThunkImplementation } from "../../../core/thunking/thunk-dispatcher";
 import { System } from "../../../core/system";
 import { DDrawContext } from "../context";
+import { beginDDrawWorkerScene, ddrawWorkerCaptures } from "../worker-capture";
 import { resolveDDrawTearOff } from "../com-tearoff";
 import { bytesToGuid } from "../helpers";
 import { isValidAddress } from "../../../core/memory/address-guard";
@@ -79,7 +81,7 @@ import {
     D3DVector,
 } from "./types";
 import { setDeviceRenderTarget } from "./texture-manager";
-import { surfaceSyncManager, syncActiveGdiContextBeforeD3D } from "../surface-sync";
+import { setAuthorityCpu, surfaceSyncManager, syncActiveGdiContextBeforeD3D } from "../surface-sync";
 import { createDeviceStubsExports } from "./device-impl-stubs";
 import { createStridedDrawHandlers } from "./strided-draw";
 import { frustumPlanesFromCombined, sphereVisibilityBits, clipBitsToD3dVis } from "./sphere-visibility";
@@ -452,19 +454,12 @@ export const createDeviceExports = (
         return D3D_OK;
     };
 
-    type ParentD3Iface = "IDirect3D7" | "IDirect3D3" | "IDirect3D2" | "IDirect3D";
     const PARENT_D3_IID: Record<ParentD3Iface, string> = {
         IDirect3D7: IID_IDirect3D7,
         IDirect3D3: IID_IDirect3D3,
         IDirect3D2: IID_IDirect3D2,
         IDirect3D: IID_IDirect3D,
     };
-
-    /** Per device, the parent object handed out for each IDirect3D generation. IDirect3D v1
-     *  and IDirect3D3 are not an inheritance chain (v1 slot 7 is CreateViewport, v3 slot 7 is
-     *  FindDevice), so a device asked for both must return two different objects. */
-    // @transient(keyed by Direct3D device objects, which have no savestate codec, so a capture that holds one is refused by the object graph)
-    const parentD3ByDevice = new WeakMap<object, Map<ParentD3Iface, number>>();
 
     const writeGetDirect3D = (
         deviceObj: Direct3DDevice7Object | Direct3DDevice3Object | null,
@@ -505,15 +500,7 @@ export const createDeviceExports = (
             }
         }
 
-        let cache: Map<ParentD3Iface, number> | undefined;
-        if (deviceObj) {
-            cache = parentD3ByDevice.get(deviceObj);
-            if (!cache) {
-                cache = new Map();
-                parentD3ByDevice.set(deviceObj, cache);
-            }
-        }
-
+        const cache = deviceObj?.parentInterfaces;
         let parentPtr = cache?.get(iface) ?? 0;
         if (parentPtr) {
             const parentObj = resourceProvider.getComObjectByAddress(parentPtr);
@@ -873,10 +860,9 @@ export const createDeviceExports = (
         // GPU→CPU readback of unchanged pixels and double-bumps scenes that drew.
         // endFrame() flushes pending batches so authority is set before the guest
         // can Lock after this call returns.
-        if (context.executor) {
-            context.executor.endFrame();
-        }
-        return D3D_OK;
+        context.executor?.endFrame();
+        const capture = ddrawWorkerCaptures.get(context);
+        return capture?.live ? capture.endScene().then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice7_SetTexture"] = (ctx, mem, args) => {
@@ -1239,7 +1225,8 @@ export const createDeviceExports = (
                 }
             }
         }
-        return D3D_OK;
+        const ready = beginDDrawWorkerScene(context);
+        return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice7_DrawPrimitive"] = (ctx, mem, args) => {
@@ -1366,10 +1353,10 @@ export const createDeviceExports = (
 
         // Mark destination dirty for GPU sync
         if (isRenderSurface(dstState)) {
-            dstState.gpuDirty = true;
             dstState.rgbaScratch = undefined;
             dstState.rgbaScratchVersion = undefined;
-            dstState.version = (dstState.version || 0) + 1;
+            // The CPU copy is now authoritative; the ledger must hear it with the version.
+            setAuthorityCpu(dstState);
         } else if (isBitmapTexture(dstState)) {
             dstState.gpuNeedsUpload = true;
         }
@@ -1489,17 +1476,17 @@ export const createDeviceExports = (
                 }
             }
         }
-        return D3D_OK;
+        const ready = beginDDrawWorkerScene(context);
+        return ready ? ready.then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice3_EndScene"] = (ctx, mem, args) => {
         const thisPtr = args[0];
         Logger.log(LogCategory.SYSTEM, `IDirect3DDevice3_EndScene: this=0x${thisPtr.toString(16)} - ending frame and resetting ring buffers`);
         // Same as Device7: authority belongs to real GPU writes / flushBatch, not EndScene.
-        if (context.executor) {
-            context.executor.endFrame();
-        }
-        return D3D_OK;
+        context.executor?.endFrame();
+        const capture = ddrawWorkerCaptures.get(context);
+        return capture?.live ? capture.endScene().then<number>(() => D3D_OK) : D3D_OK;
     };
 
     exports["IDirect3DDevice3_SetRenderTarget"] = (ctx, mem, args) => {

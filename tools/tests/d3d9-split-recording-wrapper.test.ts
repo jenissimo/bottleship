@@ -9,7 +9,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import { attachD3D9Split, d3d9SplitStats, resetD3D9SplitStreamForTests } from "../../src/worker/modules/d3d9/split";
-import { SplitDecoder } from "../../src/worker/backends/webgpu/d3d9/split-codec";
+import { SplitDecoder } from "../../src/worker/render/split/codec";
 
 const noRefs = { idOf: () => undefined, twinOf: () => undefined };
 
@@ -120,7 +120,7 @@ describe("d3d9 split: recording wrapper", () => {
     });
 
     test("the installed wrapper does not name `arguments`", () => {
-        const src = fs.readFileSync("src/worker/modules/d3d9/split.ts", "utf8").replace(/\r/g, "");
+        const src = fs.readFileSync("src/worker/render/split/stream.ts", "utf8").replace(/\r/g, "");
         const start = src.indexOf("    private recordingWrapper(");
         const end = src.indexOf("\n    }\n", start);
         expect(start).toBeGreaterThan(0);

@@ -6,6 +6,7 @@
  */
 
 import { WebGPUBackend } from "../webgpu-backend";
+import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import { countingFragment, PreciseOcclusion } from "./precise-occlusion";
 import { RenderFrame, RenderCommandType, ProgrammableDrawState, FfpDrawState, type ArenaDrawBinding } from "../render-frame";
 import { Logger, LogCategory } from "../../../core/logger";
@@ -41,9 +42,9 @@ import { d3dColorToGpu } from "./d3d9-blend";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {DepthColorPadding, type PaddedColorSource} from './depth-color-padding';
+import { PipelineBuilds, type PipelineBuild } from "./pipeline-builds";
 
 export interface PipelineInfo {
-    pipeline: GPURenderPipeline;
     hasTexture: boolean;
     /** Programmable (VS/PS) pipelines bind via per-draw BindProgrammable. */
     programmable: boolean;
@@ -66,7 +67,12 @@ export interface PipelineInfo {
     /** Optional exact-instancing variant. It differs only in binding 0 (VS constants in
      * instance-indexed read-only storage); the recorder continues to name the normal id. */
     megaBatch?: { pipeline: GPURenderPipeline; vsSlotBytes: number };
+    /** Builds `megaBatch`; present until the first run that asks for the variant. */
+    buildMegaBatch?: MegaBatchBuild;
 }
+
+/** Makes the variant and hands it to `attach`, at once or when the driver has finished it. */
+type MegaBatchBuild = (attach: (pipeline: GPURenderPipeline, vsSlotBytes: number) => void) => void;
 
 /** Vertex-buffer slots the encoder tracks; D3D9 advertises 16 streams. */
 const MAX_VB_SLOTS = 16;
@@ -551,7 +557,11 @@ interface PassRingEntry {
 
 export class D3D9BackendExecutor {
     private backend: WebGPUBackend;
-    private pipelines: GPURenderPipeline[] = [];
+    /** By id; undefined until pipelineBuilds has built the pipeline. */
+    private pipelines: (GPURenderPipeline | undefined)[] = [];
+    readonly pipelineBuilds = new PipelineBuilds((id, pipeline) => { this.pipelines[id] = pipeline; });
+    /** The owner asks pipelineBuilds.sideBySide() before each encode (the render worker). */
+    mayWaitForPipelines = false;
     retireCountedQuery(id: number): void {
         this.preciseOcclusion?.active.delete(id);
         this.preciseOcclusion?.retire(id);
@@ -579,7 +589,7 @@ export class D3D9BackendExecutor {
         });
         const variantId = this.pipelines.length;
         this.pipelines.push(pipeline);
-        this.pipelineInfo.push({...this.pipelineInfo[id]!,pipeline});
+        this.pipelineInfo.push({...this.pipelineInfo[id]!});
         this.countingPipelines.set(key,variantId);
         return variantId;
     }
@@ -1072,11 +1082,13 @@ export class D3D9BackendExecutor {
      * D3D9Device.onDeviceLost).
      */
     dropDeviceResources(): void {
+        releaseReadbackStaging(this);
         this.clearRenderBundleCache();
         this.renderBundleDevice = null;
         this.renderBundleVsBuffer = null;
         this.renderBundlePsBuffer = null;
         this.pipelines = [];
+        this.pipelineBuilds.drop();
         this.pipelineInfo = [];
         this.countingRecipes.clear();
         this.countingPipelines.clear();
@@ -1168,11 +1180,16 @@ export class D3D9BackendExecutor {
         this.autoLayouts = [];
     }
 
+    buildsPipelinesLater(): boolean {
+        return this.mayWaitForPipelines
+            && (globalThis as { __noAsyncPipelines?: boolean }).__noAsyncPipelines !== true;
+    }
+
     /**
-     * Register a pipeline and return its ID
+     * Register a pipeline and return its ID. Throws what a synchronous build throws.
      */
     registerPipeline(
-        pipeline: GPURenderPipeline,
+        build: PipelineBuild,
         hasTexture: boolean,
         programmable = false,
         ffpStageCount = 1,
@@ -1180,12 +1197,15 @@ export class D3D9BackendExecutor {
         attrEnds: number[] = [],
         arenaIdentity?: string,
         ffpCubeMask = 0,
-        countingRecipe?: { descriptor: GPURenderPipelineDescriptor; source: string },
+        source?: string,
     ): number {
+        const later = this.buildsPipelinesLater();
+        const pipeline = later ? undefined : build.now();
         const id = this.pipelines.length;
         this.pipelines.push(pipeline);
-        if (countingRecipe) this.countingRecipes.set(id, countingRecipe);
-        this.pipelineInfo.push({ pipeline, hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
+        if (later) this.pipelineBuilds.note(id, build);
+        if (source !== undefined) this.countingRecipes.set(id, { descriptor: build.descriptor, source });
+        this.pipelineInfo.push({ hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
         if (programmable && arenaIdentity !== undefined) {
             this.arenaPipelinesByIdentity.set(arenaIdentity, id);
         }
@@ -1203,11 +1223,25 @@ export class D3D9BackendExecutor {
         }
     }
 
-    attachMegaBatchPipeline(pipelineId: number, pipeline: GPURenderPipeline, vsSlotBytes: number): void {
+    deferMegaBatchPipeline(pipelineId: number, build: MegaBatchBuild): void {
         const info = this.pipelineInfo[pipelineId];
-        if (!info?.programmable || vsSlotBytes <= 0 || (vsSlotBytes & 15) !== 0) return;
-        info.megaBatch = { pipeline, vsSlotBytes };
-        this.metrics.megaBatchPipelineBuilds++;
+        if (info?.programmable) info.buildMegaBatch = build;
+    }
+
+    /** The variant for an arena run, its build started by the first request; until it is there the
+     *  run draws with the base pipeline. A refused build is not retried. */
+    megaBatchVariant(pipelineId: number): PipelineInfo["megaBatch"] {
+        const info = this.pipelineInfo[pipelineId];
+        const build = info?.buildMegaBatch;
+        if (build && this.megaBatchEnabled()) {
+            info.buildMegaBatch = undefined;
+            build((pipeline, vsSlotBytes) => {
+                if (vsSlotBytes <= 0 || (vsSlotBytes & 15) !== 0) return;
+                info.megaBatch = { pipeline, vsSlotBytes };
+                this.metrics.megaBatchPipelineBuilds++;
+            });
+        }
+        return info?.megaBatch;
     }
 
     /** Discard frame-local arena identity links when submitFrame refuses before execute(). */
@@ -1861,7 +1895,7 @@ export class D3D9BackendExecutor {
         let requestedSlots = 0;
         for (let runIndex = 0; runIndex < frame.arenaIndexedRuns.length; runIndex++) {
             const run = frame.arenaIndexedRuns[runIndex]!;
-            const mega = this.pipelineInfo[run.pipelineId]?.megaBatch;
+            const mega = this.megaBatchVariant(run.pipelineId);
             if (!mega) {
                 this.metrics.megaBatchRunsWithoutPipeline++;
                 continue;
@@ -2217,6 +2251,10 @@ export class D3D9BackendExecutor {
     getMetrics(): typeof this.metrics & {
         megaBatchRuntimeEnabled: number;
         megaBatchPipelinesLive: number;
+        pipelineBuildsSideBySide: number;
+        pipelineBuildWaits: number;
+        pipelineBuildWaitMs: number;
+        pipelineBuildsOnTheSpot: number;
         arenaRunCommands: number;
         arenaRunExpectedPairs: number;
         arenaRunExecutedPairs: number;
@@ -2235,6 +2273,10 @@ export class D3D9BackendExecutor {
             megaBatchPipelinesLive: this.pipelineInfo.reduce(
                 (count, info) => count + (info.megaBatch ? 1 : 0), 0,
             ),
+            pipelineBuildsSideBySide: this.pipelineBuilds.stats.sideBySide,
+            pipelineBuildWaits: this.pipelineBuilds.stats.waits,
+            pipelineBuildWaitMs: this.pipelineBuilds.stats.waitMs,
+            pipelineBuildsOnTheSpot: this.pipelineBuilds.stats.onTheSpot,
             arenaRunCommands: this.arenaDrainStats.arenaRunCommands,
             arenaRunExpectedPairs: this.arenaDrainStats.arenaRunExpectedPairs,
             arenaRunExecutedPairs: this.arenaDrainStats.arenaRunExecutedPairs,
@@ -2294,6 +2336,7 @@ export class D3D9BackendExecutor {
         this.metrics.renderBundleFastRejectConstantPsOffset = 0;
         this.metrics.renderBundleFastRejectConstantEndCursor = 0;
         this.metrics.megaBatchPipelineBuilds = 0;
+        this.pipelineBuilds.resetStats();
         this.metrics.megaBatchBatches = 0;
         this.metrics.megaBatchLogicalDraws = 0;
         this.metrics.megaBatchPhysicalDraws = 0;
@@ -3214,6 +3257,7 @@ export class D3D9BackendExecutor {
          *  swap-chain offscreen and the canvas-copy / overlay compositing is skipped (RT passes
          *  never present). */
         target?: {
+            feedback?: import("./color-snapshot").D3D9ColorSnapshot;
             /** Sparse attachment list: null preserves a D3D9-disabled MRT slot. */
             colorViews: Array<GPUTextureView | null>;
             /** Exact sparse format layout used by pipelines and render bundles. */
@@ -3265,6 +3309,7 @@ export class D3D9BackendExecutor {
             frame.releaseTemporaryBuffers();
             return;
         }
+        this.pipelineBuilds.finish();
         if (this.renderBundleDevice !== device) {
             this.clearRenderBundleCache();
             this.renderBundleDevice = device;
@@ -3448,6 +3493,7 @@ export class D3D9BackendExecutor {
 
             // Create command encoder
             const encoder = device.createCommandEncoder();
+            target?.feedback?.encode(encoder);
             let hasQuery = (this.preciseOcclusion?.active.size ?? 0) > 0;
             for (let i=0;!hasQuery && i<frame.commandCount;i++) hasQuery = frame.commandTypes[i] === RenderCommandType.BeginOcclusionQuery;
             // WBUF pair-runs are arena-authoritative commands even when the broader per-draw
@@ -4674,6 +4720,11 @@ export class D3D9BackendExecutor {
         return this.readbackResolveTexture;
     }
 
+    async readSavestateBackbuffer(): Promise<{ rgba: Uint8Array; width: number; height: number } | null> {
+        if (!this.offscreenTexture) return null;
+        return this.readPresentedRgba({ live: true });
+    }
+
     /**
      * Read the last completed presented image as tightly packed RGBA8 pixels, at the GUEST's
      * own backbuffer extent.
@@ -4696,8 +4747,8 @@ export class D3D9BackendExecutor {
     async readPresentedRgba(
         opts?: { live?: boolean },
     ): Promise<{ rgba: Uint8Array; width: number; height: number }> {
-        const device = this.backend.getDevice()!;
-        const queue = this.backend.getQueue()!;
+        const device = this.backend.getDevice();
+        if (!device) throw new Error("d3d9 presenter has no device to capture");
         // Read the last COMPLETE presented frame when available (the live offscreen is transiently
         // black mid-frame), so screenshots/readback match what the user actually sees on the canvas.
         //
@@ -4726,59 +4777,91 @@ export class D3D9BackendExecutor {
         const width = captureSrc.width;
         const height = captureSrc.height;
 
-        const bytesPerPixel = 4;
-        const unpaddedBytesPerRow = width * bytesPerPixel;
-        const align = 256;
-        const paddedBytesPerRow = Math.ceil(unpaddedBytesPerRow / align) * align;
-        const bufferSize = paddedBytesPerRow * height;
-
-        const readback = device.createBuffer({
-            size: bufferSize,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        if (!/^(bgra|rgba)8unorm(-srgb)?$/.test(captureSrc.format)) {
+            throw new Error(`d3d9 backbuffer readback: unsupported format ${captureSrc.format}`);
+        }
+        const pixels = new Uint8Array(width * height * 4);
+        const submitStart = frameProfiler.startTimer();
+        const capture = readTextureRegion(device, {
+            owner: this,
+            texture: captureSrc,
+            region: { x: 0, y: 0, width, height },
+        }, (mapped, stride, rowBytes, rows, format) => {
+            const swapRB = format.startsWith("bgra");
+            for (let y = 0; y < rows; y++) {
+                const src = y * stride;
+                const dst = y * rowBytes;
+                for (let x = 0; x < rowBytes; x += 4) {
+                    pixels[dst + x] = mapped[src + x + (swapRB ? 2 : 0)]!;
+                    pixels[dst + x + 1] = mapped[src + x + 1]!;
+                    pixels[dst + x + 2] = mapped[src + x + (swapRB ? 0 : 2)]!;
+                    // The presented image's alpha is opaque even if the game left it zero.
+                    pixels[dst + x + 3] = 255;
+                }
+            }
+            return true;
         });
-        try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer(
-                { texture: captureSrc },
-                { buffer: readback, bytesPerRow: paddedBytesPerRow },
-                { width, height, depthOrArrayLayers: 1 }
-            );
-            const submitStart = frameProfiler.startTimer();
-            queue.submit([encoder.finish()]);
-            this.noteQuerySubmission();
-            this.d3d9MsaaCache?.flushGarbage();
-            frameProfiler.endTimer("gpu", submitStart);
-            // One fence: the guest parks once for the pair. Shared with the harness (shot(),
-            // dumpSurface), so a census window that screenshots inflates its own count.
-            d3d9NoteFence("backbufferReadback");
-            await queue.onSubmittedWorkDone();
+        this.noteQuerySubmission();
+        this.d3d9MsaaCache?.flushGarbage();
+        frameProfiler.endTimer("gpu", submitStart);
+        d3d9NoteFence("backbufferReadback");
+        if (!await capture) throw new Error("d3d9 backbuffer readback failed");
+        return { rgba: pixels, width, height };
+    }
 
-            await readback.mapAsync(GPUMapMode.READ);
-            const mapped = new Uint8Array(readback.getMappedRange());
-            const pixels = new Uint8Array(width * height * bytesPerPixel);
-        // Swizzle AND alpha exactly as the screen route does (WebGPUBackend.captureMirroredFrame),
-        // because both routes must agree about the same pixels. The offscreen carries the
-        // canvas's preferred format (bgra8unorm on most desktops) while ImageData is RGBA; and
-        // the canvas is alphaMode:"opaque", so this swap-chain image's alpha is not coverage —
-        // D3D9 apps routinely leave it 0, and carrying that into ImageData makes putImageData
-        // premultiply the picture away, yielding a transparent PNG that reads as a plausible
-        // black frame and is byte-identical every time.
-        const swapRB = this.backend.getFormat() === "bgra8unorm";
-        for (let row = 0; row < height; row++) {
-            const srcStart = row * paddedBytesPerRow;
-            const dstStart = row * unpaddedBytesPerRow;
-            for (let x = 0, s = srcStart, d = dstStart; x < width; x++, s += 4, d += 4) {
-                pixels[d] = mapped[s + (swapRB ? 2 : 0)]!;
-                pixels[d + 1] = mapped[s + 1]!;
-                pixels[d + 2] = mapped[s + (swapRB ? 0 : 2)]!;
-                pixels[d + 3] = 255;
+    seedBackbuffer(rgba: Uint8Array, width: number, height: number): boolean {
+        const device = this.backend.getDevice();
+        const queue = this.backend.getQueue();
+        const format = this.backend.getFormat();
+        if (!device || !queue || !format || width <= 0 || height <= 0 || rgba.length < width * height * 4) return false;
+        this.ensureOffscreenTarget();
+        const target = this.offscreenTexture;
+        if (!target) return false;
+        const swapRB = format === "bgra8unorm";
+        const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+        const padded = new Uint8Array(bytesPerRow * height);
+        for (let y = 0; y < height; y++) {
+            for (let x = 0, s = y * width * 4, d = y * bytesPerRow; x < width; x++, s += 4, d += 4) {
+                padded[d] = rgba[s + (swapRB ? 2 : 0)]!;
+                padded[d + 1] = rgba[s + 1]!;
+                padded[d + 2] = rgba[s + (swapRB ? 0 : 2)]!;
+                padded[d + 3] = rgba[s + 3]!;
             }
         }
-            readback.unmap();
-            return { rgba: pixels, width, height };
-        } finally {
-            try { readback.destroy(); } catch { /* best effort */ }
+        const extent = { width, height, depthOrArrayLayers: 1 };
+        const layout = { bytesPerRow, rowsPerImage: height };
+        if (target.width === width && target.height === height) {
+            queue.writeTexture({ texture: target }, padded as never, layout, extent);
+            return true;
         }
+        const scratch = device.createTexture({
+            size: extent, format,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        queue.writeTexture({ texture: scratch }, padded as never, layout, extent);
+        this.stretchRectPipeline ??= new ColorKeyBlitPipeline(device, queue);
+        const encoder = device.createCommandEncoder();
+        const zero = { r: 0, g: 0, b: 0, a: 0 };
+        this.stretchRectPipeline.blit(encoder, {
+            srcView: scratch.createView(), srcWidth: width, srcHeight: height,
+            dstView: this.offscreenView!, dstFormat: format, dstWidth: target.width, dstHeight: target.height,
+            srcRect: { left: 0, top: 0, right: width, bottom: height },
+            dstRect: { left: 0, top: 0, right: target.width, bottom: target.height },
+            colorKeyLow: zero, colorKeyHigh: zero, enableColorKey: false,
+            filter: "linear",
+        });
+        queue.submit([encoder.finish()]);
+        this.noteQuerySubmission();
+        scratch.destroy();
+        return true;
+    }
+
+    destroyOwnedResources(): void {
+        this.offscreenTexture?.destroy();
+        this.depthTexture?.destroy();
+        this.presentedTexture?.destroy();
+        this.readbackResolveTexture?.destroy();
+        this.dropDeviceResources();
     }
 
     async captureFrame(): Promise<Blob> {
@@ -5580,7 +5663,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
             // frame-level group has to be built for the same mask and hand that stage a cube
             // view — the single texture it knows is stage 0's 2-D one.
             const frameCubeMask = info?.ffpCubeMask ?? 0;
-            const layout = shared ? this.getFfpLayout(frameCubeMask).bindGroupLayout : pipeline.getBindGroupLayout(0);
+            const layout = shared ? this.getFfpLayout(frameCubeMask).bindGroupLayout : pipeline!.getBindGroupLayout(0);
             const entries: GPUBindGroupEntry[] = [
                 { binding: 0, resource: { buffer: activeBuffer } }
             ];
@@ -5828,7 +5911,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
     private getAutoLayout(pipelineId: number): GPUBindGroupLayout {
         let l = this.autoLayouts[pipelineId];
         if (!l) {
-            l = this.pipelines[pipelineId].getBindGroupLayout(0);
+            l = this.pipelines[pipelineId]!.getBindGroupLayout(0);
             this.autoLayouts[pipelineId] = l;
         }
         return l;

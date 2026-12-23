@@ -24,6 +24,7 @@ import {
     type HarnessEventMsg,
     HarnessError,
     HarnessErrorCode,
+    type GuestExitOutcome,
 } from "../worker/harness/rpc";
 import { sessionFromLocation } from "./session";
 import type { HarnessStep, HarnessRunResult, HarnessStepResult } from "./types";
@@ -39,7 +40,7 @@ import { sharedBufferCensus } from "../utils/shared-buffer-census";
 const BROWSER_ONLY = new Set([
     "openWgb", "loadPe", "audioGesture", "waitForEvent", "onModal", "dismissModal", "inputSab",
     "report", "hostModals", "setHostModal", "storageReport",
-    "hostRecord", "hostRecordStop", "hostReplay",
+    "hostRecord", "hostRecordStop", "hostReplay", "networkConsent",
 ]);
 
 export interface HarnessFacade {
@@ -136,6 +137,10 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (m.type === HARNESS_EVENT) {
             const evt = m as HarnessEventMsg;
             deliverEvent(evt.event, evt.data);
+            return;
+        }
+        if (m.type === "graphics_backend_ready" || m.type === "cpu_backend_ready" || m.type === "process_exit" || m.type === "error") {
+            deliverEvent(m.type, m);
             return;
         }
         // Legacy dbg_event (dialogShow/dlgList/dlgClick) — keep waitForEvent working.
@@ -245,6 +250,13 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         return { dismissed: true, text };
     }
 
+    /** The network permission prompt App.tsx shows (it publishes `__bsNetworkConsent`). */
+    function networkConsent(choice = "state", room?: string, serverUrl?: string): unknown {
+        const api = (window as any).__bsNetworkConsent;
+        if (!api) throw new HarnessError("the network permission UI is not mounted", HarnessErrorCode.NOT_FOUND);
+        return choice === "state" ? api.state() : api.answer(choice, room, serverUrl);
+    }
+
     /** Clear every armed auto-answer, including the ones persisted across reloads. */
     function clearModalAnswers(): void {
         modalMatchers.length = 0;
@@ -278,6 +290,10 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
             eventWaiters[name] = [];
             for (const w of ws) w(data);
         }
+        // A clean exit ends a wait the way it ends a worker-side one: with the outcome.
+        if (name === "guestExit" && !(data as { crashed?: boolean } | null)?.crashed) {
+            void releaseWaitersOnExit(data);
+        }
         // A dead process will never deliver the event anyone is waiting for —
         // release every waiter instead of letting each sit out its timeout.
         if (name === "fault" && (data as { fatal?: boolean } | null)?.fatal) {
@@ -287,6 +303,20 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
                 eventWaiters[other] = [];
                 for (const w of waiters) w(null);
             }
+        }
+    }
+
+    async function releaseWaitersOnExit(data: unknown): Promise<void> {
+        const pendingNames = Object.keys(eventWaiters).filter((n) => n !== "guestExit" && eventWaiters[n]?.length);
+        if (!pendingNames.length) return;
+        const r = await rpc("exitOutcome", [], { timeoutMs: 10_000 }).catch(() => null) as { outcome?: GuestExitOutcome | null } | null;
+        const guestExited = r?.outcome ?? { exitCode: (data as { exitCode?: number } | null)?.exitCode ?? null,
+            presentSerial: null, lastOutput: [], lastOutputLine: null, report: null };
+        for (const name of pendingNames) {
+            const waiters = eventWaiters[name];
+            if (!waiters?.length) continue;
+            eventWaiters[name] = [];
+            for (const w of waiters) w({ guestExited });
         }
     }
 
@@ -419,12 +449,12 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         // reports ok — the run then fails later, somewhere unrelated, with the real reason
         // only in the log. Watch for both and let the error be the answer.
         // 120s of SILENCE, not 120s total: a cold 2.2 GB bundle load takes longer than any
-        // constant worth hardcoding, but it reports loading_progress throughout, so a stall
+        // constant worth hardcoding, but it reports load and AOT progress throughout, so a stall
         // bound is both safer and stricter than the total bound this used to have.
         const loadDone = waitForWorkerMessage(
             (m) => (m?.type === "loading_progress" && m.phase === "done") || m?.type === "error",
             120_000,
-            (m) => m?.type === "loading_progress",
+            (m) => m?.type === "loading_progress" || m?.type === "pe_aot_progress",
         );
         if (opts?.hle && typeof w.enableHleAndLoad === "function") {
             await w.enableHleAndLoad(path, !!opts.logOnly);
@@ -632,6 +662,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (step.cmd === "onModal") { onMessageBox((step.args[0] as string) ?? ".*", (step.args[1] as string | number) ?? "ok"); return { armed: true, pattern: step.args[0] ?? ".*" }; }
         if (step.cmd === "clearModals") { clearModalAnswers(); return { cleared: true }; }
         if (step.cmd === "dismissModal") return dismissModal((step.args[0] as number | string) ?? "ok", (step.args[1] as boolean) ?? true);
+        if (step.cmd === "networkConsent") return networkConsent((step.args[0] as string) ?? "state", step.args[1] as string | undefined, step.args[2] as string | undefined);
         if (step.cmd === "report") return reportWithHost(step.args, step.opts);
         if (step.cmd === "hostModals") return { modals: hostModalCensus() };
         // Predicate args (waitUntil) are pre-serialized as {__fn} — pass through;
@@ -649,8 +680,16 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
                 const sr: HarnessStepResult = { cmd: step.cmd, label: step.label, ok: true, result: r, ms: performance.now() - t0 };
                 result.steps.push(sr);
                 result.named[step.cmd] = r;
+                const exited = (r as { guestExited?: GuestExitOutcome } | null)?.guestExited;
+                if (exited && !result.guestExited) result.guestExited = exited;
             } catch (err) {
                 const e = err as Error & { code?: string };
+                // A verb that needed a live guest still fails, but the run carries HOW the
+                // guest ended, so the failure reads as "it had already exited (code N)".
+                if (e.code === HarnessErrorCode.EXITED && !result.guestExited) {
+                    const o = await rpc("exitOutcome", [], { timeoutMs: 10_000 }).catch(() => null) as { outcome?: GuestExitOutcome | null } | null;
+                    if (o?.outcome) result.guestExited = o.outcome;
+                }
                 result.steps.push({ cmd: step.cmd, label: step.label, ok: false, error: { message: e.message, code: e.code }, ms: performance.now() - t0 });
                 result.ok = false;
                 result.error = { message: e.message, code: e.code, atStep: i, cmd: step.cmd };
@@ -685,6 +724,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         autoModalReply,
         setLiveModal,
         dismissModal,
+        networkConsent,
         setHostModal,
         hostModals: () => ({ modals: hostModalCensus() }),
         report: (...args: unknown[]) => reportWithHost(args),

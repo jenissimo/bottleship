@@ -192,5 +192,6 @@ export async function ensureReEnv(): Promise<ReEnv> {
     const ghidraDir = await ensureGhidra();
     const javaHome = await ensureJdk();
     const python = await ensurePython();
+    mkdirSync(HOME_DIR, { recursive: true });
     return { ghidraDir, javaHome, python, logFile: join(HOME_DIR, "re-service.log") };
 }

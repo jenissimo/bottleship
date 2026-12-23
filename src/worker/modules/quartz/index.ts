@@ -1,3 +1,5 @@
+import { parseSmfSong } from "../../core/audio/smf-events";
+import { renderMidiWave } from "./midi-wave";
 /**
  * Quartz (DirectShow) Module — minimal FilterGraph for AVI cutscene playback.
  *
@@ -192,7 +194,7 @@ export class Quartz implements IModule {
 
     private isAudioPath(path: string): boolean {
         const ext = path.split("?")[0].split(".").pop()?.toLowerCase();
-        return ext === "mp3" || ext === "ogg" || ext === "wav";
+        return ext === "mp3" || ext === "ogg" || ext === "wav" || ext === "mid" || ext === "midi" || ext === "rmi";
     }
 
     private detectAudio(fileBytes: Uint8Array, path: string): DetectedAudio | null {
@@ -229,7 +231,7 @@ export class Quartz implements IModule {
 
             const filePath = this.readWideString(mem, lpwstrFile);
             Logger.log(LogCategory.COM, `[Quartz] IGraphBuilder::RenderFile("${filePath}")`);
-            fg.resetForRender();
+            const version = fg.resetForRender();
 
             if (filePath && EmulatorConfig.getInstance().skipVideo && !this.isAudioPath(filePath)) {
                 Logger.log(LogCategory.COM, `[Quartz] RenderFile: skipVideo=true, completing "${filePath}"`);
@@ -252,9 +254,20 @@ export class Quartz implements IModule {
 
             // Read file from VFS
             const fileBytes = await this.readVfsFile(vfsPath);
+            if (!fg.stillRendering(version)) return E_FAIL;
             if (!fileBytes) {
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: could not read "${vfsPath}" — skipping video`);
                 fg.markCompleted();
+                return S_OK;
+            }
+
+            const midi = parseSmfSong(fileBytes);
+            if (midi) {
+                const wave = await renderMidiWave(midi, { cancelled: () => !fg.stillRendering(version) });
+                if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
+                fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000);
+                fg.midiSource = fileBytes;
+                Logger.log(LogCategory.COM, `[Quartz] RenderFile: prepared MIDI "${vfsPath}" (${midi.events.length} events, ${midi.lengthMs} ms)`);
                 return S_OK;
             }
 
@@ -271,6 +284,10 @@ export class Quartz implements IModule {
             try {
                 await videoEngine.ensureLoaded();
                 const handle = await videoEngine.open(fileBytes);
+                if (!fg.stillRendering(version)) {
+                    videoEngine.close(handle);
+                    return E_FAIL;
+                }
                 const info = videoEngine.getInfo(handle);
                 if (!info) {
                     videoEngine.close(handle);
@@ -283,6 +300,7 @@ export class Quartz implements IModule {
                     `[Quartz] RenderFile: opened ${info.width}x${info.height} ` +
                     `fps=${info.fps.toFixed(1)} frames=${info.frameCount}`);
             } catch (e) {
+                if (!fg.stillRendering(version)) return E_FAIL;
                 // Video format not supported (e.g., AVI) — gracefully skip
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: video engine failed for "${vfsPath}": ${e} — skipping`);
                 fg.markCompleted();

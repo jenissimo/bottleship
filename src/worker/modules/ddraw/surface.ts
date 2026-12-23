@@ -18,6 +18,7 @@ import {
     DDSCAPS_BACKBUFFER,
     DDSCAPS_FLIP,
     DDSCAPS_FRONTBUFFER,
+    DDSCAPS_OFFSCREENPLAIN,
     DDSCAPS_OVERLAY,
     DDSCAPS_PRIMARYSURFACE,
     DDSCAPS_SYSTEMMEMORY,
@@ -42,6 +43,7 @@ import {
     DDPF_ALPHAPIXELS,
     DDLOCK_READONLY,
     DDLOCK_DISCARDCONTENTS,
+    DDLOCK_DONOTWAIT,
     IID_IDirectDrawGammaControl,
     IID_IDirect3DDevice3,
     IID_IDirect3DHALDevice,
@@ -62,7 +64,7 @@ import { ComObjectFactory } from "../../core/com/base-com-object";
 import { allocateComObject, checkComGuard } from "../../core/com/com-memory";
 
 import { convertRGBAToSurface, uploadToGPUTexture, convertSurfaceToRGBA } from "./gpu-texture-utils";
-import { setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
+import { unionSurfaceDirtyRegion, setAuthorityCpu, setAuthorityGpu, markCpuSyncedFromGpu, invalidateCpuSyncedVersion, syncActiveGdiContext, surfaceSyncManager, logSurfaceState, demoteSurfaceToCpu } from "./surface-sync";
 import { noteReadLockCandidate } from "./surface-readback-prefetch";
 import { lockCostProfiler, LP, LC, type LockClass } from "./lock-cost-profiler";
 import { decideLockSync, lockMustNotBlock, noteReadLockServedStale } from "./lock-flags";
@@ -75,10 +77,11 @@ import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Mem } from "../../core/memory/mem-accessor";
 import { lockTracker } from "../../core/lock-tracker";
 import { getLastGetDIBitsBuffer } from "../gdi32/painting";
-import { clipRect } from "./surface-helpers";
+import { buildFullRect, clipRect } from "./surface-helpers";
 import { createSurfaceStubsExports } from "./surface-stubs";
 import { createSurfacePrivateDataExports } from "./surface-private-data";
 import { createSurfaceBltFlipExports } from "./surface-blt-flip";
+import { ddrawWorkerCaptures } from "./worker-capture";
 
 // Performance: Texture diagnostics are expensive (scan 1000+ pixels per Unlock).
 // Enable only when debugging texture corruption issues.
@@ -90,6 +93,17 @@ const ENABLE_TEXTURE_DIAGNOSTICS = false;
 const ENABLE_LOCK_THUNK_VALIDATION = false;
 
 type SurfaceLookup = (addr: number) => DirectDrawSurfaceObject | null;
+
+function failedWorkerLock(state: DirectDrawSurfaceState, error: unknown): number {
+    Logger.warn(LogCategory.DDRAW, `Lock could not obtain DirectDraw worker pixels: ${String(error)}`);
+    return isSurfaceLost(state) ? DDERR_SURFACELOST : E_FAIL;
+}
+
+function declineWorkerLock(fence: Promise<void>, flags: number): boolean {
+    if (!(flags & DDLOCK_DONOTWAIT)) return false;
+    void fence.catch(error => Logger.warn(LogCategory.DDRAW, `DirectDraw worker Lock prefetch: ${String(error)}`));
+    return true;
+}
 
 const clearActiveLeaseSnapshot = (state: DirectDrawSurfaceState): void => {
     state.activeLeaseSnapshot = undefined;
@@ -193,6 +207,8 @@ const consumeActiveLeaseWriteState = (
     if (!snapshot || base === undefined || size === undefined ||
         base !== lease.base || size !== lease.size ||
         base < 0 || size <= 0 || base + size > mem.length) {
+        // A previous partial blit must not narrow an unsnapshotted writable lock.
+        unionSurfaceDirtyRegion(state, lease.rect ?? buildFullRect(state));
         // No snapshot: textures used to false-dirty on empty writes; backbuffers
         // without a skip-readback snapshot still mean "writable lock = write intent".
         clearActiveLeaseSnapshot(state);
@@ -771,7 +787,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
     // IDirectDrawSurface4_Lock - Uses DDSURFACEDESC2 (same as Surface7), but different vtable slot
     // PERF: Sync-by-default — only returns Promise when GPU readback is actually needed.
     // D2's SYSMEM surfaces never need readback, avoiding ~700us async overhead per call.
-    exports["IDirectDrawSurface4_Lock"] = (ctx, mem, args): number | Promise<number> => {
+    exports["IDirectDrawSurface4_Lock"] = function lock(ctx, mem, args): number | Promise<number> {
         const thisPtr = args[0];
         const lpDestRect = args[1];
         const lpDDSurfaceDesc = args[2];
@@ -784,6 +800,14 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
 
         const state = obj.getState();
         if (surfaceAlreadyLocked(state)) return DDERR_SURFACEBUSY;
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state);
+        if (workerFence) {
+            if (declineWorkerLock(workerFence, dwFlags)) return DDERR_WASSTILLDRAWING;
+            return workerFence.then(
+                () => lock(ctx, context.process.getCurrentMemory(), args),
+                error => failedWorkerLock(state, error),
+            );
+        }
 
         // SYNC: If GPU has current content and CPU doesn't, readback before game reads/writes pixels
         const isDiscard = (dwFlags & DDLOCK_DISCARDCONTENTS) !== 0;
@@ -959,7 +983,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
 
     // IDirectDrawSurface (v1) Lock - uses DDSURFACEDESC (v1 structure)
     // PERF: Sync-by-default — only returns Promise when GPU readback is actually needed.
-    exports["IDirectDrawSurface_Lock"] = (ctx, mem, args): number | Promise<number> => {
+    exports["IDirectDrawSurface_Lock"] = function lock(ctx, mem, args): number | Promise<number> {
         const thisPtr = args[0];
         const lpDestRect = args[1];
         const lpDDSurfaceDesc = args[2];
@@ -972,6 +996,14 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
 
         const state = obj.getState();
         if (surfaceAlreadyLocked(state)) return DDERR_SURFACEBUSY;
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state);
+        if (workerFence) {
+            if (declineWorkerLock(workerFence, dwFlags)) return DDERR_WASSTILLDRAWING;
+            return workerFence.then(
+                () => lock(ctx, context.process.getCurrentMemory(), args),
+                error => failedWorkerLock(state, error),
+            );
+        }
 
         // SYNC: If GPU has current content and CPU doesn't, readback before game reads/writes pixels
         const isDiscard = (dwFlags & DDLOCK_DISCARDCONTENTS) !== 0;
@@ -1153,7 +1185,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
     // hundreds of times per scene). The cumulative async-restore churn wedges main-thread
     // progress. Mirror the pattern already used by IDirectDrawSurface4_Lock / _Surface_Lock
     // and IDirect3DTexture_Load.
-    exports["IDirectDrawSurface7_Lock"] = (ctx, mem, args): ThunkResult | Promise<ThunkResult> => {
+    exports["IDirectDrawSurface7_Lock"] = function lock(ctx, mem, args): ThunkResult | Promise<ThunkResult> {
         const lockStart = performance.now();
         const lcSetup = lockCostProfiler.now();
         // Token span: this handler returns a Promise when a GPU readback is needed, so two
@@ -1203,6 +1235,17 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         const state = obj.getState();
         if (surfaceAlreadyLocked(state)) return { value: DDERR_SURFACEBUSY };
         profiler.end("Lock:setup");
+        const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state);
+        if (workerFence) {
+            profiler.endToken(lockToken);
+            if (declineWorkerLock(workerFence, dwFlags)) {
+                return { value: DDERR_WASSTILLDRAWING, stackCleanup: 20 };
+            }
+            return workerFence.then(
+                () => lock(ctx, context.process.getCurrentMemory(), args),
+                error => ({ value: failedWorkerLock(state, error), stackCleanup: 20 }),
+            );
+        }
         const isTexture = (state.caps & DDSCAPS_TEXTURE) !== 0;
 
         // Extract lock flags once at the beginning
@@ -1819,7 +1862,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                     const isPrimary = (state.caps & DDSCAPS_PRIMARYSURFACE) !== 0;
                     if (isPrimary && context.presenter && !context.suppressPresent) {
                         const lcPresent = lockCostProfiler.now();
-                        void context.presenter.present(state, mem, { throttle: true });
+                        void context.presenter.present(state, mem, { throttle: true, commit: true });
                         lockCostProfiler.add(LP.upresent, lcPresent, ucClass);
                     }
                 } else {
@@ -1937,7 +1980,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                     // Auto-present for primary surface (see v7 Unlock for details)
                     const isPrimary = (state.caps & DDSCAPS_PRIMARYSURFACE) !== 0;
                     if (isPrimary && context.presenter && !context.suppressPresent) {
-                        void context.presenter.present(state, mem, { throttle: true });
+                        void context.presenter.present(state, mem, { throttle: true, commit: true });
                     }
                 }
             }
@@ -1987,7 +2030,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                     // Auto-present for primary surface (see v7 Unlock for details)
                     const isPrimary = (state.caps & DDSCAPS_PRIMARYSURFACE) !== 0;
                     if (isPrimary && context.presenter && !context.suppressPresent) {
-                        void context.presenter.present(state, mem, { throttle: true });
+                        void context.presenter.present(state, mem, { throttle: true, commit: true });
                     }
                 }
             }
@@ -2227,7 +2270,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
     // Reserve a surface while its readback suspends the caller. Only publish a seeded DC.
     // @transient(non-empty only while a GetDC readback suspends its caller, which the safe point excludes)
     const pendingSurfaceDCs = new WeakSet<DirectDrawSurfaceState>();
-    exports["IDirectDrawSurface7_GetDC"] = (ctx, mem, args) => {
+    exports["IDirectDrawSurface7_GetDC"] = function getDC(ctx, mem, args): number | Promise<number> {
         const thisPtr = args[0];
         const lphDC = args[1];
         if (!lphDC || lphDC + 4 > mem.length || !isValidAddress(mem, lphDC, 4, "rw")) return E_POINTER;
@@ -2245,7 +2288,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             Mem.writeUint32(lphDC, existingHdc);
             return DD_OK;
         }
-        if (!(state.caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_BACKBUFFER))) {
+        if (!(state.caps & (DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_BACKBUFFER | DDSCAPS_OFFSCREENPLAIN))) {
             // Preserve the existing primary-surface overlay path.
             const hdc = gdiContext.createOverlayDC();
             if (!hdc) return E_FAIL;
@@ -2290,6 +2333,17 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
             return E_FAIL;
         };
         try {
+            const workerFence = ddrawWorkerCaptures.get(context)?.flushForInterop(state);
+            if (workerFence) {
+                pendingSurfaceDCs.add(state);
+                return workerFence.then(() => {
+                    pendingSurfaceDCs.delete(state);
+                    return getDC(ctx, context.process.getCurrentMemory(), args);
+                }, error => {
+                    pendingSurfaceDCs.delete(state);
+                    return fail(error);
+                });
+            }
             // Flush before choosing CPU authority; stale scratch cannot replace a newer GPU frame.
             context.executor?.flush();
             if (!surfaceSyncManager.needsCPUSync(state).needed) return finish();
@@ -2406,7 +2460,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                         otherState.rgbaScratchVersion = undefined;
                                         // version was ASSIGNED from a sibling, so it can land on a
                                         // number this surface already read back — drop the memo.
-                                        invalidateCpuSyncedVersion(otherState);
+                                        invalidateCpuSyncedVersion(otherState, state);
                                     }
                                     if (gpuTex && otherState.gpuTexture !== gpuTex) {
                                         otherState.gpuTexture = gpuTex;
@@ -2477,7 +2531,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                                             otherState.gpuDirty = true; // CPU writes, mark GPU as stale
                                             otherState.version = state.version;
                                             otherState.surfaceEverWritten = true;
-                                            invalidateCpuSyncedVersion(otherState);
+                                            invalidateCpuSyncedVersion(otherState, state);
                                         }
                                         // BitmapTextureSurface doesn't need authority updates (immutable)
                                     }
@@ -2635,7 +2689,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
                 setAuthorityCpu(nextState);
                 nextAddr = nextState.attachedSurfaceAddr;
             }
-            if (!context.suppressPresent) void context.presenter?.present(state, mem, { throttle: true });
+            if (!context.suppressPresent) void context.presenter?.present(state, mem, { throttle: true, palette: true });
         }
 
         Logger.log(LogCategory.DDRAW, `SetPalette: Linked palette handle=0x${paletteObj.handle.toString(16)} to surface=0x${thisPtr.toString(16)}${isTexture ? ' [TEXTURE]' : ''}`);

@@ -1,5 +1,6 @@
 import { test, expect } from 'bun:test';
 import { D3D8DeviceAdapter } from '../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter';
+import { GpuWriteLedger } from '../../src/worker/core/gpu/gpu-write-ledger';
 import { ClearPipeline } from '../../src/worker/backends/webgpu/ddraw/clear-pipeline';
 import { System } from '../../src/worker/core/system';
 import { framePacer } from '../../src/worker/core/frame-pacer';
@@ -72,8 +73,9 @@ test('D3D8 failure after detached draw encoder retires its clear buffers', async
         releaseFrameSlot() {},
     });
     const adapter: any = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
+        gpuWrites: new GpuWriteLedger(),
         drawDiagCount: 0,
-        flushProgrammablePending() {},
+        submitProgrammablePending() {},
         presentCount: 11,
         renderTarget: { gpuTextureView: {} },
         renderer: {
@@ -89,7 +91,7 @@ test('D3D8 failure after detached draw encoder retires its clear buffers', async
         },
     });
     try {
-        await expect(adapter.present()).rejects.toThrow('synthetic swapchain failure');
+        await expect(Promise.resolve().then(() => adapter.present())).rejects.toThrow('synthetic swapchain failure');
         expect(buffers[1].destroyed).toBe(1);
     } finally {
         render.getBackend = oldBackend;

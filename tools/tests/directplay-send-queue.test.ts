@@ -2,10 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { DirectPlaySendQueue, type QueuedSend, type SendCompletion } from "../../src/worker/modules/dplayx/send-queue";
 import { DirectPlaySession, DP } from "../../src/worker/modules/dplayx/session";
 import { LanNetwork } from "../../src/worker/net/lan-network";
+import { progress, waitOn } from "./helpers/progress-wait";
 const queues: DirectPlaySendQueue[] = [];
 afterEach(() => { for (const queue of queues.splice(0)) queue.reset(); });
 const job = (context: number, timeout = 0, flags = 0): QueuedSend => ({ from: 1, to: 2, flags, priority: 1, timeout, context, data: () => Uint8Array.of(context) });
-const until = async (condition: () => boolean) => { const deadline = Date.now() + 2000; while (!condition()) { if (Date.now() >= deadline) throw Error("Send queue progress timeout"); await Bun.sleep(1); } };
+const until = waitOn(progress("send queue state", () => queues.map(queue => [queue.pending.length, queue.pendingBytes, queue.reservedJobs])));
 test("job and byte admission include the active send, preserve rejected ownership and release cancelled capacity", async () => {
     let began!: () => void, release!: (hr: number) => void; const started = new Promise<void>(resolve => { began = resolve; }), completed: SendCompletion[] = [];
     const queue = new DirectPlaySendQueue(() => { began(); return new Promise(resolve => { release = resolve; }); }, result => { completed.push(result); }, undefined, { jobs: 2, bytes: 5 }); queues.push(queue);

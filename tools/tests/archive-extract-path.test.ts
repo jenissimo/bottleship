@@ -4,6 +4,8 @@ import { tmpdir } from "os";
 import { join, resolve, win32 } from "path";
 import { resolveArchiveExtractPath, tryResolveArchiveExtractPath } from "../internal/archive-extract-path";
 import { EOCD_SIG, cdhFor, crc32Final, crc32Update, lfhFor, type OutEntry } from "../internal/zip-store-writer";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 describe("archive extraction path containment", () => {
     const root = resolve("tmp", "archive-root");

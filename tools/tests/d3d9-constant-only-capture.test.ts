@@ -173,3 +173,32 @@ describe('constant-only snapshot', () => {
         expect(() => d.captureDrawState()).toThrow('differs from full snapshot');
     });
 });
+
+test('SM3 pixel sampler bias shares a pipeline and retains its exact per-draw value', () => {
+    const { d, frame, ps, vs } = fixture();
+    ps.prog.major = 3;
+    Object.assign(ps.analysis, { samplers: new Set([0, 15]) });
+    Object.assign(vs.prog, { samplersUsed: new Set() });
+    d.samplerShaderStateMemo = [];
+    let bias = 0.125;
+    d.samplerSpecForStage = (i: number) => ({ mipLodBias: i ? bias : 0, mipLodBiasBits: i ? 1 : 0 });
+    const first = frame.drawStates[d.captureDrawState()]!;
+    const key = d.samplerShaderStatesResolved(vs, ps, 0).key;
+    bias = -0.8125;
+    d.samplerStateGeneration++;
+    const second = frame.drawStates[d.captureDrawState()]!;
+    expect(first.psConst[first.psLen - 1]).toBe(0.125);
+    expect(second.psConst[second.psLen - 1]).toBe(-0.8125);
+    expect(first.psVersion).not.toBe(second.psVersion);
+    expect(d.samplerShaderStatesResolved(vs, ps, 0).key).toBe(key);
+    flags.__d3d9ConstOnlyCapture = true;
+    d.psConstantsVersion++;
+    d.psConstants[0] = 4;
+    const third = frame.drawStates[d.captureDrawState()]!;
+    expect(third.psConst[third.psLen - 1]).toBe(-0.8125);
+    bias = 0;
+    d.samplerStateGeneration++;
+    const zero = frame.drawStates[d.captureDrawState()]!;
+    expect(zero.psLen).toBe(first.psLen - 16);
+    expect(d.samplerShaderStatesResolved(vs, ps, 0).key).not.toBe(key);
+});

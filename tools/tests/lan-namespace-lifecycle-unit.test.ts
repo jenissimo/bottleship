@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { waitOn } from "./helpers/progress-wait";
+import { lanTraffic } from "./helpers/lan-progress";
 import {
     ChildProcessNetworkNamespace, RootNetworkNamespace, type ChildNetworkNamespace,
 } from "../../src/worker/core/network-namespace";
@@ -34,13 +36,7 @@ interface BrokerProbe {
 }
 type Sent = { kind: "frame"; tcpKind: number; id: number; generation: number; data: number[] }
     | { kind: "release"; port: number; proto: number; generation: number };
-async function until(check: () => boolean, what: string): Promise<void> {
-    const deadline = Date.now() + 3000;
-    while (!check()) {
-        if (Date.now() >= deadline) throw new Error("Timed out: " + what);
-        await new Promise(resolve => setTimeout(resolve, 1));
-    }
-}
+const until = waitOn(lanTraffic);
 function fixture() {
     const network = new LanNetwork(Uint8Array.of(2, 0, 0, 12, 13, 14));
     const savedWorker = globalThis.Worker;

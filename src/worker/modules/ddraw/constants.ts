@@ -22,6 +22,8 @@ export const DDERR_NOCOLORKEYHW = 0x887600DC;       // MAKE_DDHRESULT(220)
 export const DDERR_CANNOTDETACHSURFACE = 0x88760014; // MAKE_DDHRESULT(20)
 export const DDERR_INVALIDOBJECT = 0x88760082;       // MAKE_DDHRESULT(130)
 export const DDERR_SURFACENOTATTACHED = 0x887600D2;  // MAKE_DDHRESULT(210)
+export const DDERR_NOOVERLAYHW = 0x88760104;         // MAKE_DDHRESULT(260)
+export const DDERR_INVALIDPIXELFORMAT = 0x88760091;  // MAKE_DDHRESULT(145)
 
 // SetCooperativeLevel flags (DDSCL_* from ddraw.h)
 export const DDSCL_FULLSCREEN     = 0x00000001;
@@ -64,6 +66,8 @@ const fourCC = (s: string): number =>
 export const SUPPORTED_FOURCC_CODES: ReadonlyArray<number> = [
     fourCC("DXT1"), fourCC("DXT2"), fourCC("DXT3"), fourCC("DXT4"), fourCC("DXT5"),
 ];
+/** Whether a FourCC surface can be created: the one support set GetFourCCCodes also reports. */
+export const isSupportedFourCC = (code: number): boolean => SUPPORTED_FOURCC_CODES.includes(code >>> 0);
 
 export const DDBD_8  = 0x00000800;
 export const DDBD_16 = 0x00000400;
@@ -119,6 +123,7 @@ export const DDLOCK_NODIRTYUPDATE = 0x00010000;
 
 // DDBLT flags for Blt
 export const DDBLT_COLORFILL = 0x00000400;
+export const DDBLT_DDFX = 0x00000800;
 export const DDBLT_KEYSRC = 0x00008000;
 export const DDBLT_KEYDEST = 0x00002000;
 export const DDBLT_KEYSRCOVERRIDE = 0x00010000;
@@ -128,12 +133,15 @@ export const DDBLT_DEPTHFILL = 0x02000000;
 export const DDBLT_WAIT = 0x01000000;
 
 // DDBLTFX structure (ddraw.h) - used for Blt override fields
-export const DDBLTFX_SIZE = 104;
+export const DDBLTFX_SIZE = 100;
+export const DDBLTFX_MIRRORLEFTRIGHT = 0x00000002;
+export const DDBLTFX_MIRRORUPDOWN = 0x00000004;
 export const DDBLTFX_OFFSETS = {
+    effects: 4,              // dwDDFX
     rop: 8,                  // dwROP
     fillColor: 80,            // dwFillColor
-    ddckDestColorkey: 88,     // DDCOLORKEY (8 bytes)
-    ddckSrcColorkey: 96,      // DDCOLORKEY (8 bytes)
+    ddckDestColorkey: 84,     // DDCOLORKEY (8 bytes)
+    ddckSrcColorkey: 92,      // DDCOLORKEY (8 bytes)
 };
 
 // DDBLTFAST flags for BltFast
@@ -527,14 +535,14 @@ export const D3DFVF_XYZ = 0x0002;
 export const D3DFVF_XYZRHW = 0x0004;
 export const D3DFVF_NORMAL = 0x0010;
 
-// Position mask + variants (D3D7). Parse position type via (fvf & D3DFVF_POSITION_MASK).
+// The shared renderer also accepts XYZW, whose high bit extends the position mask.
 export const D3DFVF_POSITION_MASK = 0x400e;
 export const D3DFVF_XYZW = 0x4002;
-export const D3DFVF_XYZB1 = 0x4006;
-export const D3DFVF_XYZB2 = 0x4008;
-export const D3DFVF_XYZB3 = 0x400a;
-export const D3DFVF_XYZB4 = 0x400c;
-export const D3DFVF_XYZB5 = 0x400e;
+export const D3DFVF_XYZB1 = 0x0006;
+export const D3DFVF_XYZB2 = 0x0008;
+export const D3DFVF_XYZB3 = 0x000a;
+export const D3DFVF_XYZB4 = 0x000c;
+export const D3DFVF_XYZB5 = 0x000e;
 export const D3DFVF_LASTBETA_UBYTE4 = 0x1000;
 export const D3DFVF_LASTBETA_D3DCOLOR = 0x8000;
 

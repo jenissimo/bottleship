@@ -115,6 +115,9 @@ export class HarnessChain {
     clearModals(): this { return this.push("clearModals", []); }
     /** Answer the MessageBox already on screen (onModal only pre-arms). */
     dismissModal(button: number | string = "ok", required = true): this { return this.push("dismissModal", [button, required]); }
+    /** The network permission prompt: "state" reads it; "create" / "join" (room, server)
+     *  connect and answer it; "offline" is "Not now". `?lanConsent=auto` answers it unattended. */
+    networkConsent(choice: "state" | "create" | "join" | "offline" = "state", room?: string, serverUrl?: string): this { return this.push("networkConsent", [choice, room, serverUrl]); }
     // These can run >60s; give the RPC envelope a deadline derived from the verb's
     // own (so the default 60s timeout doesn't spuriously abort long bring-up waits).
     waitUntil(predicate: () => boolean, opts?: { timeoutMs?: number; pollMs?: number }): this { return this.pushTimed("waitUntil", [predicate, opts], (opts?.timeoutMs ?? 30_000) + 5_000); }
@@ -398,7 +401,8 @@ export class HarnessChain {
      *  (drawable x internalScale), the viewport/scissor that were active, and each draw's
      *  NDC + resulting screen box. Separates "wrong quad" from "wrong viewport/render
      *  target" — and a guest-space quantity from a render-space one — without guessing. */
-    glFrame(opts?: { timeoutMs?: number }): this { return this.push("glFrame", [opts]); }
+    /** drawState opts into bounded per-emission lighting/material + pre-fog normals. */
+    glFrame(opts?: { timeoutMs?: number; drawState?: boolean; maxDrawStates?: number }): this { return this.push("glFrame", [opts]); }
     glTextures(): this { return this.push("glTextures", []); }
     glDumpTexture(id: number): this { return this.push("glDumpTexture", [id]); }
 
@@ -434,6 +438,8 @@ export class HarnessChain {
     gpuLoseDevice(): this { return this.pushTimed("gpuLoseDevice", [], 30_000); }
     /** Device status/generation plus what TestCooperativeLevel and IsLost would answer now. */
     gpuDeviceState(): this { return this.push("gpuDeviceState", []); }
+    /** Pipelines remembered from earlier sessions, and how many requests found theirs built. */
+    pipelineLibrary(): this { return this.push("pipelineLibrary", []); }
 
     // ── perf (frame profiler / worst-frames, POJO equivalent of the System Profiler) ──
     /** Arm (default) / disarm + optionally reset the worker frame profiler. */
@@ -500,9 +506,11 @@ export class HarnessChain {
     /** Where the GUEST burns CPU: symbolized EIP/page histogram over a sampling window.
      *  The instrument for a stall the thunk profiler can't see (level loads, decode loops) —
      *  a Chrome trace only says `wasm-function[N]`, this says `module+0xrva`. Read
-     *  `stoppedPct` first: high means the guest was parked, not computing. */
-    eipProfile(opts?: { ms?: number; intervalMs?: number; top?: number }): this {
-        return this.pushTimed("eipProfile", [opts], (opts?.ms ?? 3000) + 10_000);
+     *  `stoppedPct` first: high means the guest was parked, not computing. Samples are
+     *  instruction-weighted per slice; default `attribution:'exitSite'` names the code that
+     *  spent the slice (recompiles around the window), `'nextEip'` the block entered next. */
+    eipProfile(opts?: { ms?: number; intervalMs?: number; top?: number; attribution?: "exitSite" | "nextEip"; warmupMs?: number }): this {
+        return this.pushTimed("eipProfile", [opts], (opts?.ms ?? 3000) + (opts?.warmupMs ?? 1500) + 10_000);
     }
     /** GPU→CPU readback accounting: roundTrips (the real cost), memoHits, scratchHits,
      *  redundant (must be 0). {reset:true} zeroes after reading, so bracketing a
@@ -576,6 +584,10 @@ export class HarnessChain {
     record(): this { return this.push("record", []); }
     recordStop(): this { return this.push("recordStop", []); }
     replay(recording: unknown): this { return this.pushTimed("replay", [recording], 0); }
+    /** Capture exact presented frames at relative offsets and optionally compare their pixels. */
+    replayFrames(recording: unknown, offsets: number[], expected?: unknown, opts?: { startSerial?: number }): this {
+        return this.push("replayFrames", [recording, offsets, expected, opts]);
+    }
 
     // ── host record / replay (captures MANUAL play: the human's SAB publications) ──
     hostRecord(): this { return this.push("hostRecord", []); }

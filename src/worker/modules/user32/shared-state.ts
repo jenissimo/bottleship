@@ -19,10 +19,9 @@ export interface WindowInfo {
     height: number;
     parent?: number;
     /**
-     * THE Z-ORDER sibling list, front-to-back: children[0] is topmost (GW_CHILD), +1 is
-     * GW_HWNDNEXT. It is the ONLY ordering — Win32 has the sibling list serve as Z-order,
-     * paint order (getChildrenInPaintOrder), hit-test order AND the order the dialog
-     * manager walks for tab stops and WS_GROUP ranges.
+     * Front-to-back order shared by paint, hit testing, and dialog navigation.
+     * Also retains owned windows for teardown. Only WS_CHILD entries belong to
+     * this parent's sibling list; owned popups have a separate desktop Z-order.
      *
      * So a new CHILD is APPENDED, whoever creates it: Windows puts a child at the bottom of
      * its parent's list, pinned by Wine's test_children_zorder (which runs against Windows) — creation order == list order, which is what makes a
@@ -65,6 +64,7 @@ export interface WindowInfo {
      *  means "not yet", not "never" — the guest has had no WM_PAINT to answer — so USER's
      *  default chrome must not be published ahead of it. */
     paintCycleRan?: boolean;
+    guestValidatedPaint?: boolean;
     /** A system control whose wndProc the guest replaced via SetWindowLong(GWL_WNDPROC)
      *  — i.e. it paints itself (MFC subclassing). We deliver WM_PAINT to it instead of
      *  drawing default chrome, exactly like Windows runs the control's own window proc. */
@@ -81,8 +81,8 @@ export interface WindowInfo {
     createSyncActivationDelivered?: boolean;
     /** False until WM_ACTIVATE is delivered (CreateDialog top-level); gates RDW_UPDATENOW paint. */
     activationDelivered?: boolean;
-    /** True while WM_INITDIALOG callback is in flight (nested pump). */
-    dialogInitInProgress?: boolean;
+    /** A modeless root owns its initial activation until WM_INITDIALOG returns. */
+    dialogInitInProgress?: boolean | 'modeless' | 'activate';
     /** True while CreateWindowEx WM_NCCREATE/WM_CREATE callbacks are in flight. */
     createInProgress?: boolean;
     /** DestroyWindow posted WM_DESTROY/WM_NCDESTROY; the window stays in the maps until
@@ -290,18 +290,44 @@ export function reorderChildInParent(childHwnd: number, insertAfter: number): vo
     }
 }
 
-/** GW_HWNDNEXT / GW_HWNDPREV sibling in parent's child Z-order. */
-export function getChildZOrderSibling(hwnd: number, direction: 'next' | 'prev'): number {
+export function isChildOf(win: WindowInfo | undefined, parent: number): boolean {
+    return !!win && win.parent === parent && (win.style & 0x40000000 /* WS_CHILD */) !== 0;
+}
+
+// Crossing into the desktop list mid-walk can send a recursive enumerator back to its root.
+function scanChildren(parent: WindowInfo, start: number, step: number): number {
+    const children = parent.children;
+    for (let i = start; i >= 0 && i < children.length; i += step) {
+        const hwnd = children[i]!;
+        if (isChildOf(windows.get(hwnd), parent.handle)) return hwnd;
+    }
+    return 0;
+}
+
+export function getTopChild(hwnd: number): number {
+    const parent = windows.get(hwnd);
+    return parent ? scanChildren(parent, 0, 1) : 0;
+}
+
+/** FIRST/LAST/NEXT/PREV use one complete sibling list, including owned desktop popups. */
+export function getZOrderWindow(hwnd: number, relation: 'first' | 'last' | 'next' | 'prev'): number {
     const win = windows.get(hwnd);
-    if (!win?.parent) return 0;
-    const parent = windows.get(win.parent);
+    if (!win) return 0;
+    if ((win.style & 0x40000000 /* WS_CHILD */) === 0) {
+        return System.getInstance().windowManager.getZOrderWindow(hwnd, relation);
+    }
+    const parent = windows.get(win.parent ?? 0);
     if (!parent) return 0;
     const idx = parent.children.indexOf(hwnd);
     if (idx < 0) return 0;
-    if (direction === 'next') {
-        return idx + 1 < parent.children.length ? parent.children[idx + 1] : 0;
-    }
-    return idx > 0 ? parent.children[idx - 1] : 0;
+    const step = relation === 'last' || relation === 'prev' ? -1 : 1;
+    const start = relation === 'first' ? 0 : relation === 'last' ? parent.children.length - 1 : idx + step;
+    return scanChildren(parent, start, step);
+}
+
+/** GW_HWNDNEXT / GW_HWNDPREV in the window's child or desktop sibling list. */
+export function getChildZOrderSibling(hwnd: number, direction: 'next' | 'prev'): number {
+    return getZOrderWindow(hwnd, direction);
 }
 
 /**
@@ -665,14 +691,19 @@ let cursorClipRect: CursorClipRect | null = null;
 /** Bounds the clip rect itself is confined to (wineserver set_clip_rectangle clamps
  *  the requested rect to the virtual screen). */
 export function getVirtualScreenRect(): CursorClipRect {
+    return { left: 0, top: 0, right: virtualScreenWidth(), bottom: virtualScreenHeight() };
+}
+
+/** The virtual screen's width; it starts at (0,0). Builds nothing, for per-frame checks. */
+export function virtualScreenWidth(): number {
     const sys = System.getInstance();
-    const cfg = EmulatorConfig.getInstance().screenResolution;
-    return {
-        left: 0,
-        top: 0,
-        right: sys.emulatedDisplayMode?.width || sys.ddrawContext?.display?.width || cfg.width,
-        bottom: sys.emulatedDisplayMode?.height || sys.ddrawContext?.display?.height || cfg.height,
-    };
+    return sys.emulatedDisplayMode?.width || sys.ddrawContext?.display?.width || EmulatorConfig.getInstance().screenResolution.width;
+}
+
+/** The virtual screen's height; it starts at (0,0). Builds nothing, for per-frame checks. */
+export function virtualScreenHeight(): number {
+    const sys = System.getInstance();
+    return sys.emulatedDisplayMode?.height || sys.ddrawContext?.display?.height || EmulatorConfig.getInstance().screenResolution.height;
 }
 
 export function setCursorClipRect(rect: CursorClipRect | null): void {
@@ -1093,6 +1124,7 @@ export const WINDOW_INFO_FIELDS = {
     wndProcSubclassed: 'save', createSyncVisibleDelivered: 'save', sizeMovePending: 'save', createSyncActivationDelivered: 'save',
     activationDelivered: 'save', dialogInitInProgress: 'transient', createInProgress: 'transient',
     pendingDestroy: 'save', overlayOnFlipScreen: 'save', lastOverlayFillBounds: 'host',
+    guestValidatedPaint: 'host',
 } as const satisfies Record<keyof WindowInfo, FieldPolicy>;
 
 export const LIST_CONTROL_FIELDS = {

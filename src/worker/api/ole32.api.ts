@@ -23,6 +23,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoInitializeEx", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoUninitialize", 0),
         makeFunc("CoCreateInstance", 5),
+        makeFunc("CoCreateInstanceEx", 6, { onUnimplemented: "hresult" }),
         makeFunc("CoCreateGuid", 1),
         makeFunc("StringFromGUID2", 3),
         makeFunc("CLSIDFromString", 2),
@@ -64,7 +65,8 @@ export const ole32Module: ModuleDescriptor = {
         // Stream persistence
         makeFunc("OleSaveToStream", 2),
         makeFunc("OleLoadFromStream", 3),
-        makeFunc("CreateStreamOnHGlobal", 3, { onUnimplemented: "hresult" }),
+        makeFunc("CreateStreamOnHGlobal", 3),
+        makeFunc("GetHGlobalFromStream", 2),
 
         // Auto-generated from reference signatures
         makeFunc("CoAddRefServerProcess", 0),
@@ -84,6 +86,9 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoGetCurrentLogicalThreadId", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoGetCurrentProcess", 0),
         makeFunc("CoGetInterfaceAndReleaseStream", 3, { onUnimplemented: "hresult" }),
+        makeFunc("CreateErrorInfo", 1, { onUnimplemented: "hresult" }),
+        makeFunc("GetErrorInfo", 2, { onUnimplemented: "hresult" }),
+        makeFunc("SetErrorInfo", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoGetMalloc", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoGetMarshalSizeMax", 6, { onUnimplemented: "hresult" }),
         makeFunc("CoGetObject", 4, { onUnimplemented: "hresult" }),
@@ -105,6 +110,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CoRegisterMallocSpy", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoRegisterMessageFilter", 2, { onUnimplemented: "hresult" }),
         makeFunc("CoRegisterPSClsid", 2, { onUnimplemented: "hresult" }),
+        makeFunc("CoReleaseMarshalData", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoReleaseServerProcess", 0),
         makeFunc("CoRevokeInitializeSpy", 1, { onUnimplemented: "hresult" }),
         makeFunc("CoRevokeMallocSpy", 0, { onUnimplemented: "hresult" }),

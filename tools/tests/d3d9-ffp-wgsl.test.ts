@@ -13,6 +13,8 @@
 import { describe, expect, test } from "bun:test";
 import { emitFfpShader } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { probeOfflineWgslValidator, validateWgslOffline } from "../d3d9-parity/wgsl-validator";
+import { useProcessTestTimeout } from "./helpers/process-test-timeout";
+useProcessTestTimeout();
 
 const capability = probeOfflineWgslValidator();
 

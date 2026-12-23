@@ -1,7 +1,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { OpenGLContext } from "./context";
 import { Logger, LogCategory } from "../../core/logger";
-import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
+import { createOpenGLExecutor } from "./remote-executor";
 import { System } from "../../core/system";
 import { gammaService } from "../../core/gamma-service";
 import { resolveHleExportAddress } from "../../core/thunking/export-resolver";
@@ -14,9 +14,49 @@ import {
     setWglPixelFormat,
 } from "../gdi32/painting";
 
-interface WGLContextBinding {
+export interface WGLContextBinding {
     hglrc: number;
     hdc: number;
+}
+
+export interface WglContextEntry {
+    hdc: number;
+    attached: boolean;
+}
+
+export interface WglState {
+    nextHglrc: number;
+    contexts: Map<number, WglContextEntry>;
+    threadBindings: Map<number, WGLContextBinding>;
+    currentHglrc: number;
+    currentHdc: number;
+    /** Guest copy of the WGL extensions string, allocated on first query (0 = none yet). */
+    extensionsString: number;
+    /** wglSwapIntervalEXT intervals by window (key: HWND, or the HDC of a DC without one);
+     *  a window that never set one has the default 1. */
+    swapIntervals: Record<string, number>;
+}
+
+export function createWglState(): WglState {
+    return {
+        nextHglrc: 1,
+        contexts: new Map(),
+        threadBindings: new Map(),
+        currentHglrc: 0,
+        currentHdc: 0,
+        extensionsString: 0,
+        swapIntervals: {},
+    };
+}
+
+export function resetWglState(state: WglState): void {
+    state.nextHglrc = 1;
+    state.contexts = new Map();
+    state.threadBindings = new Map();
+    state.currentHglrc = 0;
+    state.currentHdc = 0;
+    state.extensionsString = 0;
+    state.swapIntervals = {};
 }
 
 /**
@@ -39,22 +79,28 @@ function resolveImplementedEntryPoint(dispatcher: any, name: string): number {
     return addr;
 }
 
+function wglWindowKey(state: WglState): string {
+    const hdc = state.currentHdc >>> 0;
+    let hwnd = 0;
+    try { hwnd = System.getInstance().gdiContext?.getDCWindow?.(hdc) >>> 0; } catch { hwnd = 0; }
+    return hwnd ? `w${hwnd}` : `d${hdc}`;
+}
+
+export function wglSwapInterval(state: WglState): number {
+    return state.swapIntervals[wglWindowKey(state)] ?? 1;
+}
+
 export function createWglExports(
     ctx: OpenGLContext,
     drawableSize: (hdc: number) => { width: number; height: number } = guestDrawableSize,
+    state: WglState = createWglState(),
 ): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
-    let nextHglrc = 1;
-    const contexts = new Map<number, { hdc: number; attached: boolean }>();
-    const threadBindings = new Map<number, WGLContextBinding>(); // threadId -> binding
-    let currentHglrc = 0;
-    let currentHdc = 0;
-
     exports['wglCreateContext'] = (_c, _m, args): number => {
         const hdc = args[0] >>> 0;
-        const hglrc = nextHglrc++;
-        contexts.set(hglrc, { hdc, attached: false });
+        const hglrc = state.nextHglrc++;
+        state.contexts.set(hglrc, { hdc, attached: false });
         if (!ctx.drawableDC) ctx.drawableDC = hdc;
         Logger.log(LogCategory.GDI32, `wglCreateContext(hdc=0x${hdc.toString(16)}) -> 0x${hglrc.toString(16)}`);
         return hglrc;
@@ -62,16 +108,16 @@ export function createWglExports(
 
     exports['wglDeleteContext'] = (_c, _m, args): number => {
         const hglrc = args[0] >>> 0;
-        if (currentHglrc === hglrc) {
-            currentHglrc = 0;
-            currentHdc = 0;
+        if (state.currentHglrc === hglrc) {
+            state.currentHglrc = 0;
+            state.currentHdc = 0;
             const system = System.getInstance();
             if (system.services.render.getActive() === ctx.presenter) {
                 system.services.render.setActive(null);
             }
         }
-        contexts.delete(hglrc);
-        if (contexts.size === 0) {
+        state.contexts.delete(hglrc);
+        if (state.contexts.size === 0) {
             // The next context is a new GL state as far as its default rectangles go.
             ctx.viewportFromGuest = false;
             ctx.scissorFromGuest = false;
@@ -84,21 +130,21 @@ export function createWglExports(
         const hdc = args[0] >>> 0;
         const hglrc = args[1] >>> 0;
         if (hglrc === 0) {
-            currentHglrc = 0;
-            currentHdc = 0;
+            state.currentHglrc = 0;
+            state.currentHdc = 0;
             // wglMakeCurrent(NULL, NULL) unbinds but does not change what is on screen.
             // Keep the active presenter until wglDeleteContext — otherwise the GDI loop
             // would composite over the last GL frame between transient unbind/rebind pairs.
             Logger.verbose(LogCategory.GDI32, `wglMakeCurrent(0, 0) -> TRUE (unbind, keep active)`);
             return 1;
         }
-        const binding = contexts.get(hglrc);
+        const binding = state.contexts.get(hglrc);
         if (!binding) {
             Logger.warn(LogCategory.GDI32, `wglMakeCurrent: invalid hglrc 0x${hglrc.toString(16)}`);
             return 0;
         }
-        currentHglrc = hglrc;
-        currentHdc = hdc;
+        state.currentHglrc = hglrc;
+        state.currentHdc = hdc;
         if (hdc) ctx.drawableDC = hdc;
         if (hdc && !binding.attached) {
             binding.attached = true;
@@ -108,7 +154,7 @@ export function createWglExports(
 
         // Lazily initialize OpenGL executor once WebGPU backend is available.
         if (!ctx.executor && ctx.backend) {
-            ctx.executor = new OpenGLBackendExecutor(ctx.backend);
+            ctx.executor = createOpenGLExecutor(ctx, ctx.backend);
         }
 
         // Mark OpenGL presenter as active so generic GDI compositor does not
@@ -121,8 +167,8 @@ export function createWglExports(
         return 1;
     };
 
-    exports['wglGetCurrentContext'] = (): number => currentHglrc;
-    exports['wglGetCurrentDC'] = (): number => currentHdc;
+    exports['wglGetCurrentContext'] = (): number => state.currentHglrc;
+    exports['wglGetCurrentDC'] = (): number => state.currentHdc;
 
     exports['wglShareLists'] = (_c, _m, args): number => {
         Logger.verbose(LogCategory.GDI32, `wglShareLists(0x${(args[0] >>> 0).toString(16)}, 0x${(args[1] >>> 0).toString(16)}) -> TRUE (stub)`);
@@ -134,12 +180,12 @@ export function createWglExports(
         const mem = ctx.process.getCurrentMemory();
         let end = namePtr;
         while (mem[end]) end++;
-        const name = new TextDecoder().decode(mem.subarray(namePtr, end));
+        const name = new TextDecoder().decode(mem.slice(namePtr, end));
         if (!name) return 0;
 
         // No current context => NULL, per the WGL contract (an entry point is only
         // meaningful for the pixel format/context it was queried against).
-        if (!currentHglrc) {
+        if (!state.currentHglrc) {
             Logger.verbose(LogCategory.GDI32, `wglGetProcAddress("${name}") -> 0 (no current context)`);
             return 0;
         }
@@ -172,6 +218,7 @@ export function createWglExports(
             'glCompressedTexSubImage2DARB': 'glCompressedTexSubImage2D',
             'glCompressedTexSubImage3DARB': 'glCompressedTexSubImage3D',
             'glGetCompressedTexImageARB': 'glGetCompressedTexImage',
+            'glDrawRangeElementsEXT': 'glDrawRangeElements',
         };
 
         const mapped = aliasMap[name];
@@ -187,22 +234,18 @@ export function createWglExports(
         return 0;
     };
 
-    exports['wglSwapBuffers'] = (_c, _m, args): number => {
+    exports['wglSwapBuffers'] = (_c, _m, args): number | Promise<number> => {
         const hdc = args[0] >>> 0;
         Logger.verbose(LogCategory.GDI32, `wglSwapBuffers(hdc=0x${hdc.toString(16)}) cmds=${ctx.commands.count} texs=${ctx.textures.size}`);
         // Present the frame
-        if (ctx.presenter && typeof ctx.presenter.present === 'function') {
-            ctx.presenter.present();
-        }
-        return 1;
+        const pending = ctx.presenter?.present();
+        return pending ? pending.then(() => 1) : 1;
     };
 
-    exports['wglSwapLayerBuffers'] = (_c, _m, args): number => {
+    exports['wglSwapLayerBuffers'] = (_c, _m, args): number | Promise<number> => {
         // Same as SwapBuffers for our purposes
-        if (ctx.presenter && typeof ctx.presenter.present === 'function') {
-            ctx.presenter.present();
-        }
-        return 1;
+        const pending = ctx.presenter?.present();
+        return pending ? pending.then(() => 1) : 1;
     };
 
     // The wgl* pixel-format entry points are the SAME driver-side query gdi32's
@@ -245,19 +288,46 @@ export function createWglExports(
         return gammaService.writeToGuest(mem, args[1]) ? 1 : 0;
     };
 
-    exports['wglGetExtensionsStringARB'] = (_c, _m, args): number => {
-        // Only what has an entry point behind it. WGL_ARB_multisample was listed here
-        // with no wglChoosePixelFormatARB/wglGetPixelFormatAttribivARB to query it and
-        // no multisampled pixel format to find — a lenient caller resolves NULL and
-        // calls address 0, a careful one enables an AA path we never render.
-        const str = "WGL_ARB_extensions_string";
-        const addr = ctx.process.memory.alloc(str.length + 1);
-        if (addr) {
-            const bytes = new TextEncoder().encode(str + "\0");
-            const mem = ctx.process.getCurrentMemory();
-            for (let i = 0; i < bytes.length; i++) mem[addr + i] = bytes[i];
-        }
+    // Only what has an entry point behind it. WGL_ARB_multisample was listed here
+    // with no wglChoosePixelFormatARB/wglGetPixelFormatAttribivARB to query it and
+    // no multisampled pixel format to find — a lenient caller resolves NULL and
+    // calls address 0, a careful one enables an AA path we never render.
+    // Both query functions exist, so both extensions are named. The string is written
+    // once per process; callers query it every frame in some engines.
+    const extensionsString = (): number => {
+        if (state.extensionsString) return state.extensionsString;
+        const bytes = new TextEncoder().encode("WGL_ARB_extensions_string WGL_EXT_extensions_string\0");
+        const addr = ctx.process.memory.alloc(bytes.length) >>> 0;
+        if (!addr) return 0;
+        ctx.process.getCurrentMemory().set(bytes, addr);
+        state.extensionsString = addr;
         return addr;
+    };
+    exports['wglGetExtensionsStringARB'] = (): number => extensionsString();
+    // WGL_EXT_extensions_string: the same string, no HDC. Engines (Unity's GL renderer)
+    // resolve it through wglGetProcAddress and call it without checking for NULL.
+    exports['wglGetExtensionsStringEXT'] = (): number => extensionsString();
+    // WGL_EXT_swap_control entry points. Engines (Unity's GL renderer) resolve and call
+    // wglSwapIntervalEXT whether or not the extension is listed, so a NULL here is a jump
+    // to address 0. Presentation paces by the interval (default 1, the driver's vsync);
+    // WGL_EXT_swap_control stays out of the extensions string, and the calls keep the
+    // extension's contract: the interval belongs to the window of the current context, not
+    // to the context, a call with no current context fails with ERROR_DC_NOT_FOUND, and a
+    // negative interval (WGL_EXT_swap_control_tear, not offered) with ERROR_INVALID_DATA.
+    const currentWindowKey = (): string => wglWindowKey(state);
+    const setLastError = (code: number): void => {
+        try { System.getInstance().scheduler?.setLastError?.(code); } catch { /* no thread */ }
+    };
+    exports['wglSwapIntervalEXT'] = (_c, _m, args): number => {
+        const interval = args[0] | 0;
+        if (!state.currentHglrc) { setLastError(0x591); return 0; } // ERROR_DC_NOT_FOUND
+        if (interval < 0) { setLastError(13); return 0; }           // ERROR_INVALID_DATA
+        state.swapIntervals[currentWindowKey()] = interval;
+        return 1;
+    };
+    exports['wglGetSwapIntervalEXT'] = (): number => {
+        if (!state.currentHglrc) return 1;
+        return (state.swapIntervals[currentWindowKey()] ?? 1) >>> 0;
     };
 
     return exports;

@@ -1,11 +1,25 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { System } from '../../src/worker/core/system';
+import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { windows } from '../../src/worker/modules/user32/shared-state';
+import { isDialogInitInProgress, resetPostedActivations } from '../../src/worker/modules/user32/activation-messages';
 import { createDialogExports } from '../../src/worker/modules/user32/dialog';
+import { createWindowExports } from '../../src/worker/modules/user32/window';
+import { resetDialogPumps } from '../../src/worker/modules/user32/modal-dialog-state';
+import { clearWindowUpdate } from '../../src/worker/modules/user32/paint-region';
+import { WindowManager } from '../../src/worker/runtime/windowing/window-manager';
 import { showDialogWindow } from '../../src/worker/modules/user32/window-visibility';
 
 const WM_INITDIALOG = 0x0110;
 const WM_SHOWWINDOW = 0x0018;
+const WM_ACTIVATEAPP = 0x001c;
+const WM_NCACTIVATE = 0x0086;
+const WM_ACTIVATE = 0x0006;
+const WM_SETFOCUS = 0x0007;
+const activation = [WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE, WM_SETFOCUS];
+const SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWNOACTIVATE = 4, SW_SHOWNA = 8;
+const SWP_NOMOVE = 2, SWP_NOSIZE = 1, SWP_SHOWWINDOW = 0x40, SWP_NOACTIVATE = 0x10;
+const SWP_HIDEWINDOW = 0x80;
 const WS_POPUP = 0x80000000;
 const WS_VISIBLE = 0x10000000;
 const DLGPROC = 0x00401000;
@@ -16,7 +30,9 @@ interface Invoked { proc: number; args: number[]; complete: (ret: number) => unk
 
 let posted: Posted[] = [];
 let invoked: Invoked[] = [];
-let savedPostMessage: unknown;
+let savedWindowManager: WindowManager;
+let savedMemory: unknown;
+let mem: Uint8Array;
 let savedProcess: unknown;
 let created: number[] = [];
 
@@ -44,47 +60,55 @@ beforeEach(() => {
     invoked = [];
     created = [];
     const system = System.getInstance();
-    const wm = system.windowManager as unknown as Record<string, unknown>;
-    savedPostMessage = wm.postMessage;
-    wm.postMessage = (hwnd: number, msg: number, wParam: number) => { posted.push({ hwnd, msg, wParam }); };
+    savedWindowManager = system.windowManager;
+    system.windowManager = new WindowManager();
+    system.windowManager.postMessage = (hwnd: number, msg: number, wParam: number) => { posted.push({ hwnd, msg, wParam }); };
 
     savedProcess = system.process;
+    mem = new Uint8Array(0x1000);
+    savedMemory = (Mem as unknown as Record<string, unknown>).memoryGetter;
+    Mem.bind(() => mem);
     system.process = {
+        v86: { mem8: mem },
+        getCurrentMemory: () => mem,
         dispatcher: {
             callbackManager: {
                 saveSuspendedThunkContext: () => 1,
+                getStubPoolRange: () => ({ base: 0xf0000000, end: 0xf0001000 }),
                 invokeCallback: (proc: number, args: number[], _f: number, complete: (r: number) => unknown) => {
                     invoked.push({ proc, args, complete });
                     return { callbackId: 1 };
                 },
             },
         },
-        memory: { alloc: () => 0, free: () => {} },
+        memory: { alloc: () => 0x500, free: () => {} },
         getModule: () => undefined,
     } as never;
 });
 
 afterEach(() => {
     const system = System.getInstance();
-    (system.windowManager as unknown as Record<string, unknown>).postMessage = savedPostMessage;
+    resetDialogPumps();
+    resetPostedActivations();
     system.process = savedProcess as never;
+    Mem.bind(savedMemory as () => Uint8Array);
     for (const hwnd of created) {
         for (const child of windows.get(hwnd)?.children ?? []) windows.delete(child);
         windows.delete(hwnd);
+        clearWindowUpdate(hwnd);
         system.windowManager.destroyWindow(hwnd);
     }
+    system.windowManager = savedWindowManager;
 });
 
-function runDialog(exportName: string, style: number): number {
-    const mem = new Uint8Array(0x1000);
+function runDialog(exportName: string, style: number, owner = 0): number {
     writeTemplate(mem, style);
-    // The modeless path reads the template through the process's guest memory.
-    (System.getInstance().process as unknown as Record<string, unknown>).v86 = { mem8: mem };
     const exports = createDialogExports();
-    exports[exportName]({} as never, mem, [0x400000, TEMPLATE_AT, 0, DLGPROC, 0] as never);
+    const start = invoked.length;
+    exports[exportName]({} as never, mem, [0x400000, TEMPLATE_AT, owner, DLGPROC, 0] as never);
 
     // The dialog manager sends WM_INITDIALOG first; the fake callback manager records it.
-    const init = invoked.find((c) => c.args[1] === WM_INITDIALOG);
+    const init = invoked.slice(start).find((c) => c.args[1] === WM_INITDIALOG);
     expect(init).toBeDefined();
     const hwnd = init!.args[0];
     created.push(hwnd);
@@ -122,6 +146,131 @@ test('a template without WS_VISIBLE stays hidden and gets no WM_SHOWWINDOW', () 
 
     expect(windows.get(hwnd)!.visible).toBe(false);
     expect(showMessages()).toHaveLength(0);
+});
+
+function activationMessages(): number[] {
+    return invoked.map(c => c.args[1]!).filter(msg => activation.includes(msg));
+}
+
+function duringInit(hwnd: number, name: 'ShowWindow' | 'DestroyWindow' | 'RedrawWindow' | 'SetWindowPos', ...args: number[]): void {
+    const start = invoked.length;
+    createWindowExports()[name]!({ esp: 0x800 } as never, mem, [hwnd, ...args]);
+    for (let i = start; i < invoked.length; i++) invoked[i]!.complete(0);
+    expect(activationMessages()).toEqual([]);
+    expect(posted.some(m => m.msg === WM_ACTIVATEAPP)).toBe(false);
+}
+
+function finishInit(): void {
+    const start = invoked.length;
+    invoked.find(c => c.args[1] === WM_INITDIALOG)!.complete(0);
+    for (let i = start; i < invoked.length; i++) invoked[i]!.complete(0);
+    expect(posted.some(m => m.msg === WM_ACTIVATEAPP)).toBe(false);
+}
+
+test('a modeless dialog shown by its own WM_INITDIALOG receives activation on return', () => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNORMAL);
+    expect(windows.get(hwnd)!.visible).toBe(true);
+    finishInit();
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(hwnd);
+    expect(activationMessages()).toEqual(activation);
+    expect(invoked.find(c => c.args[1] === WM_ACTIVATEAPP)?.args).toEqual([hwnd, WM_ACTIVATEAPP, 1, 0]);
+    expect(invoked.filter(c => c.args[1] === WM_SHOWWINDOW)).toHaveLength(1);
+    expect(showMessages()).toHaveLength(0);
+});
+
+test('an owner restored by a nested dialog during WM_INITDIALOG still receives its first activation', () => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    const wm = System.getInstance().windowManager;
+    // Closing a nested dialog restores the owner's active slot without re-entering its init.
+    wm.setActiveWindow(hwnd);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNORMAL);
+    duringInit(hwnd, 'RedrawWindow', 0, 0, 0x101 /* RDW_INVALIDATE | RDW_UPDATENOW */);
+    expect(wm.getActiveHwnd()).toBe(hwnd);
+    expect(isDialogInitInProgress(hwnd)).toBe(true);
+    finishInit();
+    expect(activationMessages()).toEqual(activation);
+    expect(windows.get(hwnd)!.activationDelivered).toBe(true);
+});
+
+test('SetActiveWindow from a nested dialog defers activation of its hidden owner until WM_INITDIALOG returns', () => {
+    const wm = System.getInstance().windowManager;
+    const owner = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    const nested = runDialog('CreateDialogIndirectParamA', WS_POPUP | WS_VISIBLE, owner);
+    invoked.find(c => c.args[0] === nested && c.args[1] === WM_INITDIALOG)!.complete(0);
+    expect(wm.getActiveHwnd()).toBe(nested);
+    expect(windows.get(owner)!.visible).toBe(false);
+
+    // Only the return to the owner is under test, after the nested dialog gained activation.
+    posted.length = 0;
+    const previous = createWindowExports()['SetActiveWindow']!({ esp: 0x800 } as never, mem, [owner]);
+    expect(previous).toBe(nested);
+    expect(wm.getActiveHwnd()).toBe(owner);
+    duringInit(nested, 'DestroyWindow');
+    duringInit(owner, 'ShowWindow', SW_SHOWNORMAL);
+    expect(isDialogInitInProgress(owner)).toBe(true);
+    expect(posted.filter(m => m.hwnd === owner && activation.includes(m.msg))).toEqual([]);
+
+    finishInit();
+    expect(invoked.filter(c => c.args[0] === owner && activation.includes(c.args[1]!)).map(c => c.args)).toEqual([
+        [owner, WM_ACTIVATEAPP, 1, 0],
+        [owner, WM_NCACTIVATE, 1, 0],
+        [owner, WM_ACTIVATE, 1, 0],
+        [owner, WM_SETFOCUS, 0, 0],
+    ]);
+    expect(windows.get(owner)!.activationDelivered).toBe(true);
+});
+
+test.each([SW_SHOWNOACTIVATE, SW_SHOWNA])('ShowWindow(%i) during init leaves a visible dialog inactive', cmd => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'ShowWindow', cmd);
+    finishInit();
+    expect(windows.get(hwnd)!.visible).toBe(true);
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
+    expect(activationMessages()).toEqual([]);
+});
+
+test.each([0, SWP_NOACTIVATE])('SetWindowPos during init respects the activation flags (%i)', extra => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'SetWindowPos', 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | extra);
+    finishInit();
+    expect(windows.get(hwnd)!.visible).toBe(true);
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(extra ? 0 : hwnd);
+    expect(activationMessages()).toEqual(extra ? [] : activation);
+    expect(showMessages()).toHaveLength(0);
+});
+
+test('hiding a modeless dialog before WM_INITDIALOG returns cancels activation', () => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNORMAL);
+    duringInit(hwnd, 'ShowWindow', SW_HIDE);
+    finishInit();
+    expect(windows.get(hwnd)!.visible).toBe(false);
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
+    expect(activationMessages()).toEqual([]);
+});
+
+test.each(['ShowWindow', 'SetWindowPos'])('a no-activate show after %s hides the dialog cannot revive activation', api => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNORMAL);
+    if (api === 'ShowWindow') duringInit(hwnd, 'ShowWindow', SW_HIDE);
+    else duringInit(hwnd, 'SetWindowPos', 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
+    expect(windows.get(hwnd)!.visible).toBe(false);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNA);
+    finishInit();
+    expect(windows.get(hwnd)!.visible).toBe(true);
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
+    expect(activationMessages()).toEqual([]);
+});
+
+test('destroying a modeless dialog before WM_INITDIALOG returns cancels activation', () => {
+    const hwnd = runDialog('CreateDialogIndirectParamA', WS_POPUP);
+    duringInit(hwnd, 'ShowWindow', SW_SHOWNORMAL);
+    duringInit(hwnd, 'DestroyWindow');
+    expect(windows.has(hwnd)).toBe(false);
+    finishInit();
+    expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
+    expect(activationMessages()).toEqual([]);
 });
 
 // DialogBoxIndirectParam shows the dialog before entering its message loop whatever
