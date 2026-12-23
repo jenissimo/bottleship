@@ -1,12 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.9 — 2026-12-23
 
 **This is BottleShip’s biggest performance release yet.** Windows games
 now run with **WebWindows (WWT)** by default.
 The new engine translates x86 code to WebAssembly ahead of time and on demand.
 A launch screen shows compilation progress and lets you start playing early.
-On our test PC, the [UT2004 Demo benchmark](docs/releases/wwt.md#how-the-two-versions-compare)
+On our test PC, the [UT2004 Demo benchmark](docs/releases/0.9.md#how-the-two-versions-compare)
 averaged 112–117 FPS with eight bots, up from 24–28 FPS in 0.8.0. Need for Speed
 Underground reaches its own 60 FPS limit, and the Half-Life 2 menu went from about
 10 to 70 FPS.
@@ -36,49 +36,55 @@ chat or optional voice calls for up to six people.
 - **Bundles.** Publishers can ship signed, precompiled code in WGB files.
   Games that need stricter memory handling can opt into Protected mode.
 
-Special thanks to **@desertking**, who led this release with **167 merged
-pull requests**, and to [everyone who contributed](docs/releases/wwt.md#thank-you-contributors).
+Special thanks to **@desertking**, who led this release with **173 merged
+pull requests**, and to [everyone who contributed](docs/releases/0.9.md#thank-you-contributors).
 
-See the [release notes](docs/releases/wwt.md) for benchmarks, compatibility
-checks, [known limits](docs/releases/wwt.md#known-limits) and
-[upgrade instructions](docs/releases/wwt.md#upgrading). The dated entries below
+See the [release notes](docs/releases/0.9.md) for benchmarks, compatibility
+checks, [known limits](docs/releases/0.9.md#known-limits) and
+[upgrade instructions](docs/releases/0.9.md#upgrading). The dated entries below
 summarize the changes by theme.
 
-## 2026-12-19 – 2026-12-22
+## 2026-12-19 – 2026-12-23
 
-- WebWindows: Fast mode keeps linked code when a game runs code from writable memory
-  (Need for Speed Underground, #596). It keeps read-only code compiled ahead of time when
-  a writable tail follows it (#576), and it no longer rescans busy stack pages (#577, #591).
+- WebWindows: Fast mode keeps linked code when a game runs code from writable memory (Need
+  for Speed Underground, #596). It keeps read-only code compiled ahead of time when a
+  writable tail follows it (#576), and it no longer rescans busy stack pages (#577, #591).
   Eligible DLLs compile as they load (#593), and boot translations survive the first code
   write (#578). Shared code regions are lifted once (#568), and REP STOSW/STOSD fills use
   SIMD (#480). Profile-guided inlining is optional (#573). The first launch translates a
   game two to four times faster, with about half the memory (#620). Up to eight processors
   share that work, which makes it almost four times faster again (#621). The compiler
-  finishes one function before it starts the next, which takes less than half the memory (#624). A DLL
-  that a game loads again keeps its address and its translated code, and narrow string
-  calls run in Wasm, so Empires: Dawn of the Modern World reaches its menu in 17 seconds
-  instead of 26 (#622). Loops that rewrite their own instructions while they unpack data no longer
-  stall Fast mode (Sonic 666, #623).
+  finishes one function before it starts the next, which takes less than half the memory
+  (#624). A DLL that a game loads again keeps its address and its translated code, and
+  narrow string calls run in Wasm, so Empires: Dawn of the Modern World reaches its menu in
+  17 seconds instead of 26 (#622). Loops that rewrite their own instructions while they
+  unpack data no longer stall Fast mode (Sonic 666, #623).
 - Direct3D 9: guest code answers redundant setters across state blocks (#600), NOOVERWRITE
   buffer locks (#607), per-pass calls (#609) and surface references (#611). A pipeline
   library builds a title's pipelines before it asks for them (#602), and pipelines of one
-  pass build side by side (#606). Fixed post-processing in place (Far Cry Demo, #594),
-  D3DX9 constant uploads (Red Alert 3, #586), integer and boolean constants in state blocks
-  (#588), synchronized presentation across Sleep (#592) and fullscreen resizing
-  (Morrowind, #584). Direct3D 8 caches declaration mappings (#571).
-- WebGL2: a fallback when WebGPU fails to start (#565), with vertex bindings reused within
-  a pass (#597). DirectDraw combines adjacent triangle lists (#599) and keeps lock damage
-  for overlapping scenes (The Longest Journey, #590). OpenGL gains glCopyTexImage2D and
-  glCopyTexSubImage2D (#518).
+  pass build side by side (#606). The batch variant of a pipeline is built when it is first
+  needed (#603), and shaders that differ only in LOD bias share one pipeline (#619). A game
+  that polls an occlusion query in a loop lets the render worker answer (#598). Fixed
+  post-processing in place (Far Cry Demo, #594), D3DX9 constant uploads (Red Alert 3, #586),
+  integer and boolean constants in state blocks (#588), synchronized presentation across
+  Sleep (#592) and fullscreen resizing (Morrowind, #584). Direct3D 8 caches declaration
+  mappings (#571).
+- WebGL2: a fallback when WebGPU fails to start (#565), with vertex bindings reused within a
+  pass (#597). It reads fixed-function vertices directly (#615), skips repeated draw state
+  (#616), renders Direct3D 8 and 9 in the render worker (#617) and copies complete pixel
+  reads once (#618). DirectDraw combines adjacent triangle lists (#599) and keeps lock
+  damage for overlapping scenes (The Longest Journey, #590). OpenGL gains glCopyTexImage2D
+  and glCopyTexSubImage2D (#518).
 - Audio: a looping sound stops when the game cannot refill it (#604), and settings made
   before a sound starts are kept (#605). Fixed half-speed Miles streams (Blade of Darkness,
   #575). Miles reads MP3 bodies at playback (#581). DirectMusic loads styles and ADPCM
   instruments (Gothic, #585).
 - Windows: repeated Winsock polls stay on the emulator thread (#601). Guest threads are
-  charged only while the engine runs (#612). Short child processes start sooner (#579).
-  Fixed mouse hit testing (Necromania, #567), modeless and nested dialogs (#580, #583),
-  owned popups (#589) and the MCI break key (#582). Installed fonts use their own advance
-  widths (#544).
+  charged only while the engine runs (#612). Guest code reads thread and process ids itself
+  (#610), and allocations cost less once the low heap is full (#608). Short child processes
+  start sooner (#579). Fixed mouse hit testing (Necromania, #567), modeless and nested
+  dialogs (#580, #583), owned popups (#589) and the MCI break key (#582). Installed fonts
+  use their own advance widths (#544).
 - Savestates: whole MP3 streams resume at the saved position (#560).
 - Tools: `analyze-trace` reads WWT traces and ranks threads by CPU time (#595). WWT profiles
   gain x86 event counters and indirect call samples (#569, #570).
