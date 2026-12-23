@@ -114,6 +114,8 @@ describe("VertexBufferStore dirty range", () => {
         expect(store.getDirtyStart(idx)).toBe(0);
         expect(store.getDirtyEnd(idx)).toBe(size);
 
+        // The first Unlock takes the whole buffer (d3d9-buffer-first-fill.test.ts); ranges start after it.
+        store.lock(idx, 0, size); store.unlock(idx, mem);
         store.setDirty(idx, false);
         expect(store.getDirtyEnd(idx)).toBe(0);
 
