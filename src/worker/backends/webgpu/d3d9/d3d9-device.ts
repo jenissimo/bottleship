@@ -12510,6 +12510,8 @@ export class D3D9Device {
              *  same extent are indistinguishable without it, and "which of the three 800x600
              *  targets did this write into" is the question a black frame asks. */
             rtIdentities?: Array<string | null>;
+            /** Size of the explicit slot-0 texture; null when slot 0 is the backbuffer. */
+            colorExtent: { width: number; height: number } | null;
             depthExtent?: { width: number; height: number };
             colorSources?: Array<{ texture: GPUTexture; format: GPUTextureFormat; layer: number } | null>;
         } | null = null;
@@ -12601,6 +12603,7 @@ export class D3D9Device {
                 depthView: depthAttachment?.view
                     ?? (rt0 === null ? undefined : this.getRtDepthView(vpW, vpH, this.activeDepthTargetFormat())),
                 depthFormat: this.activeDepthTargetFormat(),
+                colorExtent: rt0 === null ? null : { width: vpW, height: vpH },
                 depthExtent: needsColorPadding
                     ? { width: depthAttachment.width, height: depthAttachment.height } : undefined,
                 colorSources: needsColorPadding ? this.renderTargetIndices.slice(0, formats.length).map((rt, slot) => rt === null ? null : {
@@ -12624,6 +12627,7 @@ export class D3D9Device {
         } else if (this.depthTextureIndex !== null) {
             target = {
                 colorViews: [null],
+                colorExtent: null,
                 colorFormats: this.activeColorTargetFormats() ?? [this.backend.getFormat()!],
                 depthView: this.resolveDepthAttachment(vpW, vpH, this.backendExecutor.getBackbufferScale())?.view,
                 depthFormat: this.activeDepthTargetFormat(),
@@ -12634,6 +12638,7 @@ export class D3D9Device {
         } else if (standaloneDepth) {
             target = {
                 colorViews: [null],
+                colorExtent: null,
                 colorFormats: this.activeColorTargetFormats() ?? [this.backend.getFormat()!],
                 depthView: this.resolveDepthAttachment(vpW, vpH, this.backendExecutor.getBackbufferScale())?.view,
                 depthFormat: standaloneDepth.format,
@@ -12650,6 +12655,7 @@ export class D3D9Device {
             // when no explicit depth surface is bound.
             target = {
                 colorViews: [null],
+                colorExtent: null,
                 colorFormats: this.activeColorTargetFormats() ?? [this.backend.getFormat()!],
                 depthFormat: this.activeDepthTargetFormat(),
                 stencilReference: this.getRS(D3DRS_STENCILREF) & 0xff,

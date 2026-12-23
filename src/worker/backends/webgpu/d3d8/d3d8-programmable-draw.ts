@@ -743,6 +743,7 @@ export class D3D8ProgrammableRenderer {
 
         this.backendExecutor.execute(frame, uniforms, null, false, {}, {
             colorViews: [colorView],
+            colorExtent: { width: rt.width, height: rt.height },
             depthStencil,
         });
     }
