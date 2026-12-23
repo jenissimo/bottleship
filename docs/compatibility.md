@@ -118,7 +118,7 @@ and the [smoke run instructions](harness.md#smoke-runs).
 | Echoes (freeware, DarkBASIC Pro) | playable | |
 | Gravity Bone (freeware) | boots; in game at about 17 fps | |
 | Assassin’s Creed (DirectX 9) | Offline WWT launch reached the plaza with audio. Movement and missions untested ([#535](https://github.com/jenissimo/bottleship/pull/535)) | |
-| Burnout Paradise | WWT reached the city with audio using a locally supplied DirectX compiler. Race controls unverified ([#506](https://github.com/jenissimo/bottleship/pull/506)) | |
+| Burnout Paradise | WWT reaches the city with audio using a locally supplied DirectX compiler, and the car drives with the keyboard. The picture looks too dark. Races untested ([#506](https://github.com/jenissimo/bottleship/pull/506), [#634](https://github.com/jenissimo/bottleship/pull/634)) | |
 | GeneRally 1.2c | Fast WWT, Estio. Started the countdown and entered a race | |
 | Mortal Kombat Project (MK-Team 2008, Russian) | Fast WWT, one-player mode. Selected Hydro and fought Sonya. Health changed during the round | |
 | Motorama Preved | Protected WWT, Tutorial 1. Accelerated the bike after the countdown | |

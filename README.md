@@ -7,7 +7,7 @@ streaming. It loads the game's own executable and provides its own version of Wi
 it: Win32, COM, DirectDraw, Direct3D 3–9, OpenGL and DirectSound, built on WebGPU or WebGL2,
 WebAudio and OPFS.
 
-[Play online](https://bottleship.happydog.games) · [Release 0.9.1](https://github.com/jenissimo/bottleship/releases/tag/v0.9.1) · [Compatibility](docs/compatibility.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
+[Play online](https://bottleship.happydog.games) · [Release 0.9.2](https://github.com/jenissimo/bottleship/releases/tag/v0.9.2) · [Compatibility](docs/compatibility.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
 
 <!-- TODO: hero.gif — a short montage (Max Payne / NFS Underground / StarCraft / Unreal) -->
 
@@ -132,7 +132,7 @@ BottleShip is free and open source. If it brought a game back to life for you, y
 - [Compatibility](docs/compatibility.md) — tested titles and their status
 - [Importing games](docs/bundles.md) · [GOG import](docs/gog-import.md)
 - [Multiplayer](docs/multiplayer.md) — LAN rooms, voice chat and running a server
-- [Release notes](docs/releases/0.9.1.md) · [Versioning](docs/releases/README.md)
+- [Release notes](docs/releases/0.9.2.md) · [Versioning](docs/releases/README.md)
 
 **Developing BottleShip**
 

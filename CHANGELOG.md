@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.2 — 2026-12-24
+
+- **Settings and controls.** Games now find, save and reread their INI files the way
+  they do on Windows. In Burnout Paradise, Enter no longer crashes the game and the
+  keyboard controls work.
+
+[Release notes](docs/releases/0.9.2.md)
+
 ## 0.9.1 — 2026-12-23
 
 - **Smaller translated code.** The compiler produces about a third less WebAssembly
