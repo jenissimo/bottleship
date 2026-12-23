@@ -6,7 +6,8 @@
  */
 
 import { ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
-import type { VfsFileHandle } from '../../runtime/filesystem/vfs';
+import { normalizePath } from '../../runtime/filesystem/vfs';
+import { onFileChanged } from '../../runtime/filesystem/fs-change';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -15,6 +16,8 @@ import { encodeAnsi } from '../codepage-utils';
 
 const ERROR_FILE_NOT_FOUND = 2;
 const ERROR_ACCESS_DENIED = 5;
+const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
+const CREATE_ALWAYS = 2, OPEN_EXISTING = 3;
 
 /**
  * Parsed INI file. Lookups ignore case, so the maps are keyed by lower-cased names; every call
@@ -31,37 +34,38 @@ interface IniData {
 
 const emptyIni = (): IniData => ({ values: new Map(), sectionNames: [], lines: new Map() });
 
-// Cache: normalized file path -> parsed data
-// @transient(parsed INI files; the files live on the disk outside the snapshot and are read again)
-const iniCache = new Map<string, IniData>();
-// Raw file text per normalized path. Windows edits the FILE, not a model of it: comments,
-// key order and unknown sections all survive a WritePrivateProfileString, and an app that
-// hand-edits its own ini alongside the API must not have the rest of it rewritten away.
-// @transient(INI file text; the files live on the disk outside the snapshot and are read again)
-const iniText = new Map<string, string>();
+/**
+ * A profile as the file holds it. `text` keeps one char per byte: Windows edits the FILE, not
+ * a model of it, so comments, key order and unknown sections all survive a write, and an app
+ * that hand-edits its own ini alongside the API must not have the rest of it rewritten away.
+ */
+interface IniFile {
+    text: string;
+    ini: IniData;
+}
+
+// Normalized path -> the file, or the read that is fetching it. An absent file is held as an
+// empty one. Every entry is only a copy: any change to the file drops it.
+// @transient(copies of files; the files live on the disk outside the snapshot and are read again)
+const iniCache = new Map<string, IniFile | Promise<IniFile | null>>();
+// The last changed path without an entry: a game streaming a file out costs one compare per write.
+// @transient(memo of the map above)
+let uncachedPath: string | null = null;
+
+function cacheIni(cacheKey: string, entry: IniFile | Promise<IniFile | null>): void {
+    iniCache.set(cacheKey, entry);
+    uncachedPath = null;
+}
+
+onFileChanged((path) => {
+    if (iniCache.size === 0 || path === uncachedPath) return;
+    iniCache.delete(normalizePath(path).toLowerCase());
+    uncachedPath = path;
+});
 
 export function resetIniCache(): void {
     iniCache.clear();
-    iniText.clear();
-}
-
-/**
- * Invalidate cached INI data for a specific file path.
- * Invalidate a cached profile after a host-side configuration write.
- */
-export function invalidateIniCache(filePath: string): void {
-    const system = System.getInstance();
-    const vfs = system.fileSystem;
-    const resolved = vfs.resolvePath(filePath).toLowerCase();
-    if (iniCache.has(resolved)) {
-        iniCache.delete(resolved);
-        Logger.log(LogCategory.KERNEL32, `INI cache invalidated for "${filePath}" (resolved: "${resolved}")`);
-    }
-    // Also try exact path lowercase
-    const lower = filePath.toLowerCase();
-    if (iniCache.has(lower)) {
-        iniCache.delete(lower);
-    }
+    uncachedPath = null;
 }
 
 /**
@@ -151,60 +155,58 @@ function parseIniContent(content: string): IniData {
     return ini;
 }
 
-interface IniLookup {
-    ini: IniData | null;
-    /** Set when the file is present but its bytes need an async read to finish. */
-    pending?: { handle: VfsFileHandle; fileSize: number; cacheKey: string };
+function iniFile(text: string): IniFile {
+    return { text, ini: parseIniContent(decodeProfileText(text)) };
 }
 
 /**
- * Read and parse an INI file from VFS, with caching
+ * The file's current contents. A Promise when its bytes are not resident yet; that one
+ * resolves to null when they cannot be read, which must not be taken for an empty file.
  */
-function lookupIniData(fileName: string): IniLookup {
-    const system = System.getInstance();
-    const vfs = system.fileSystem;
-
-    const resolved = vfs.resolvePath(fileName);
-    const cacheKey = resolved.toLowerCase();
-
+function loadIni(fileName: string): IniFile | Promise<IniFile | null> {
+    const vfs = System.getInstance().fileSystem;
+    const cacheKey = vfs.resolvePath(fileName).toLowerCase();
     const cached = iniCache.get(cacheKey);
-    if (cached) return { ini: cached };
+    if (cached) return cached;
 
-    // Try to open and read the file synchronously
-    const handle = vfs.openSync(fileName, 0x80000000 /* GENERIC_READ */, 3 /* OPEN_EXISTING */);
-    if (!handle) {
-        // Genuinely absent — negative-cache to avoid repeated index lookups.
-        Logger.verbose(LogCategory.KERNEL32, `INI: file not found: "${fileName}"`);
-        iniCache.set(cacheKey, emptyIni());
-        return { ini: null };
+    const decode = (data: Uint8Array): IniFile => {
+        const file = iniFile(new TextDecoder('latin1').decode(data));
+        Logger.log(LogCategory.KERNEL32, `INI: parsed "${fileName}" -> ${file.ini.sectionNames.length} sections`);
+        return file;
+    };
+
+    const handle = vfs.openSync(fileName, GENERIC_READ, OPEN_EXISTING);
+    const fileSize = handle ? vfs.getFileSize(handle.path) : 0;
+    const data = handle && fileSize > 0 ? vfs.readSync(handle, fileSize) : null;
+    if (!handle || fileSize <= 0 || (data && data.length >= fileSize)) {
+        const file = data ? decode(data) : iniFile('');
+        cacheIni(cacheKey, file);
+        return file;
     }
 
-    const fileSize = vfs.getFileSize(handle.path);
-    if (fileSize <= 0) {
-        // Genuinely empty file — negative-cache is correct.
-        iniCache.set(cacheKey, emptyIni());
-        return { ini: null };
-    }
-
-    const data = vfs.readSync(handle, fileSize);
-    if (!data || data.length < fileSize) {
-        // File exists with size>0 but the sync read came up short: the blocks are not
-        // resident yet. NOT an empty file, so don't negative-cache — and don't answer
-        // either. The caller finishes the read asynchronously (see withIniData).
-        Logger.verbose(LogCategory.KERNEL32, `INI: sync-read miss, deferring to async: "${fileName}" (got ${data?.length ?? 0}/${fileSize})`);
-        return { ini: null, pending: { handle, fileSize, cacheKey } };
-    }
-
-    return { ini: cacheParsedIni(cacheKey, fileName, data) };
-}
-
-function cacheParsedIni(cacheKey: string, fileName: string, data: Uint8Array): IniData {
-    const text = new TextDecoder('latin1').decode(data);
-    const parsed = parseIniContent(decodeProfileText(text));
-    Logger.log(LogCategory.KERNEL32, `INI: parsed "${fileName}" -> ${parsed.sectionNames.length} sections`);
-    iniCache.set(cacheKey, parsed);
-    iniText.set(cacheKey, text);
-    return parsed;
+    Logger.verbose(LogCategory.KERNEL32, `INI: sync-read miss, deferring to async: "${fileName}" (got ${data?.length ?? 0}/${fileSize})`);
+    const fetch = async (): Promise<IniFile | null> => {
+        try {
+            // The sync attempt already advanced `handle`'s cursor by whatever it got, so read
+            // from a private cursor at offset 0.
+            const bytes = await vfs.read(vfs.duplicateHandle(handle, 0), fileSize);
+            if (bytes && bytes.length >= fileSize) return decode(bytes);
+            Logger.warn(LogCategory.KERNEL32, `INI: async read still short for "${fileName}" (${bytes?.length ?? 0}/${fileSize})`);
+        } catch (e) {
+            Logger.warn(LogCategory.KERNEL32, `INI: async read failed for "${fileName}": ${e}`);
+        }
+        return null;
+    };
+    const read: Promise<IniFile | null> = fetch().then((file) => {
+        // A change during the read dropped this entry, and the bytes may predate the change.
+        if (iniCache.get(cacheKey) === read) {
+            if (file) cacheIni(cacheKey, file);
+            else iniCache.delete(cacheKey);
+        }
+        return file;
+    });
+    cacheIni(cacheKey, read);
+    return read;
 }
 
 /**
@@ -306,76 +308,71 @@ function toLatin1(value: string): string {
  * `edit` works on latin1 text, i.e. one char per byte, so bytes it does not touch survive
  * verbatim; what it splices in must be in that form too (toLatin1).
  */
-function editIniFile(fileName: string, who: string, edit: (text: string) => string): number {
+function editIniFile(
+    fileName: string, stackCleanup: number, who: string, edit: (text: string) => string,
+): number | Promise<ThunkResult> {
     const system = System.getInstance();
-    const vfs = system.fileSystem;
-    const resolved = vfs.resolvePath(fileName);
-    const cacheKey = resolved.toLowerCase();
-
-    let text = iniText.get(cacheKey);
-    if (text === undefined) {
-        // Not read yet this session. Pull the current bytes so unrelated content survives.
-        // A sync read can MISS on a file that exists — an active writer's buffer that cannot
-        // serve the range, a pending flush, no handle in the LRU cache — and the write below
-        // is CREATE_ALWAYS. Treating a miss as "empty file" would truncate a 200-line ini to
-        // the one key being written, which is exactly the wrong answer a caller cannot detect.
-        // Absent is the only case an edit may legitimately create from nothing.
-        const handle = vfs.openSync(fileName, 0x80000000 /* GENERIC_READ */, 3 /* OPEN_EXISTING */);
-        if (!handle) {
-            text = '';
-        } else {
-            const size = vfs.getFileSize(handle.path);
-            if (size <= 0) {
-                text = '';
-            } else {
-                const data = vfs.readSync(handle, size);
-                if (!data || data.length < size) {
-                    Logger.warn(LogCategory.KERNEL32,
-                        `${who}: refusing to rewrite "${resolved}" — its ${size} bytes are not readable synchronously right now (would truncate)`);
-                    return 0;
-                }
-                text = new TextDecoder('latin1').decode(data);
-            }
-        }
+    const loaded = loadIni(fileName);
+    if (!(loaded instanceof Promise)) {
+        return storeIni(fileName, edit(loaded.text), who, (code) => system.scheduler.setLastError(code));
     }
 
-    const updated = edit(text);
-    const out = vfs.directoryExists(resolved) ? null
-        : vfs.openSync(fileName, 0x40000000 /* GENERIC_WRITE */, 2 /* CREATE_ALWAYS */);
+    const setLastError = system.scheduler.captureLastError();
+    const process = system.process, generation = process?.resetGeneration;
+    return (async (): Promise<ThunkResult> => {
+        let file: IniFile | Promise<IniFile | null> = loaded;
+        while (file instanceof Promise) {
+            const read: IniFile | null = await file;
+            if (system.process !== process || process?.resetGeneration !== generation) return { value: 0, stackCleanup };
+            if (!read) {
+                // The write replaces the whole file, so without its contents it would truncate it.
+                Logger.warn(LogCategory.KERNEL32, `${who}: refusing to rewrite "${fileName}": its contents are not readable`);
+                return { value: 0, stackCleanup };
+            }
+            // Answers at once unless the file changed again during the read.
+            file = loadIni(fileName);
+        }
+        return { value: storeIni(fileName, edit(file.text), who, setLastError), stackCleanup };
+    })();
+}
+
+function storeIni(fileName: string, text: string, who: string, setLastError: (code: number) => void): number {
+    const vfs = System.getInstance().fileSystem;
+    const resolved = vfs.resolvePath(fileName);
+    const out = vfs.directoryExists(resolved) ? null : vfs.openSync(fileName, GENERIC_WRITE, CREATE_ALWAYS);
     if (!out) {
         Logger.warn(LogCategory.KERNEL32, `${who}: cannot open "${resolved}" for write`);
-        system.scheduler.setLastError(vfs.classifyOpenFailure(fileName, 2 /* CREATE_ALWAYS */));
+        setLastError(vfs.classifyOpenFailure(fileName, CREATE_ALWAYS));
         return 0;
     }
-    if (vfs.writeSync(out, latin1ViewToBytes(updated)) < 0) {
+    if (vfs.writeSync(out, latin1ViewToBytes(text)) < 0) {
         Logger.warn(LogCategory.KERNEL32, `${who}: write to "${resolved}" failed`);
         return 0;
     }
-    iniText.set(cacheKey, updated);
-    iniCache.set(cacheKey, parseIniContent(decodeProfileText(updated)));
+    cacheIni(resolved.toLowerCase(), iniFile(text));
     return 1;
 }
 
 function writeIniValue(
     fileName: string | null, section: string | null, key: string | null, value: string | null,
-    who: string,
-): number {
+    stackCleanup: number, who: string,
+): number | Promise<ThunkResult> {
     // lpAppName === NULL is "flush my cached writes" — we never defer, so it is already true.
     if (!fileName || section === null) return 1;
-    return editIniFile(fileName, who, (text) => applyIniEdit(text, toLatin1(section),
+    return editIniFile(fileName, stackCleanup, who, (text) => applyIniEdit(text, toLatin1(section),
         key === null ? null : toLatin1(key), value === null ? null : toLatin1(value)));
 }
 
 function writeIniSection(
     fileName: string | null, section: string | null, entries: readonly string[] | null, who: string,
-): number {
+): number | Promise<ThunkResult> {
     // A NULL file name means WIN.INI, which does not exist here and which Windows itself lets
     // only a privileged process write.
     if (section === null || !fileName) {
         System.getInstance().scheduler.setLastError(section === null ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED);
         return 0;
     }
-    return editIniFile(fileName, who, (text) => applyIniSection(text, toLatin1(section), entries));
+    return editIniFile(fileName, 12, who, (text) => applyIniSection(text, toLatin1(section), entries));
 }
 
 /** A double-NUL-terminated guest list as ini text (see editIniFile); null for a NULL pointer. */
@@ -415,31 +412,9 @@ function withIniData(
     stackCleanup: number,
     produce: (ini: IniData | null) => number,
 ): number | Promise<ThunkResult> {
-    const lookup = lookupIniData(fileName);
-    if (!lookup.pending) return produce(lookup.ini);
-
-    const { handle, fileSize, cacheKey } = lookup.pending;
-    return (async (): Promise<ThunkResult> => {
-        let ini: IniData | null = null;
-        try {
-            // The sync attempt already advanced `handle`'s cursor by whatever it got, and that
-            // cursor is the file OBJECT's state (CLAUDE.md §3.2). Re-read from a PRIVATE cursor
-            // at offset 0 instead — reusing the handle reads from the wrong offset, comes up
-            // short, and hands the caller the default we exist to avoid.
-            const vfs = System.getInstance().fileSystem;
-            const data = await vfs.read(vfs.duplicateHandle(handle, 0), fileSize);
-            ini = data && data.length >= fileSize
-                ? cacheParsedIni(cacheKey, fileName, data)
-                : null;
-            if (!ini) {
-                Logger.warn(LogCategory.KERNEL32,
-                    `INI: async read still short for "${fileName}" (${data?.length ?? 0}/${fileSize})`);
-            }
-        } catch (e) {
-            Logger.warn(LogCategory.KERNEL32, `INI: async read failed for "${fileName}": ${e}`);
-        }
-        return { value: produce(ini), stackCleanup };
-    })();
+    const file = loadIni(fileName);
+    if (!(file instanceof Promise)) return produce(file.ini);
+    return file.then((loaded) => ({ value: produce(loaded?.ini ?? null), stackCleanup }));
 }
 
 /**
@@ -487,7 +462,7 @@ function putProfileStruct(
     caller: string,
 ): number | Promise<ThunkResult> {
     // A NULL buffer is the documented "delete this value" (and all three NULL, "flush").
-    if (!bufPtr) return writeIniValue(fileName, section, key, null, caller);
+    if (!bufPtr) return writeIniValue(fileName, section, key, null, 20, caller);
 
     let text = '';
     let sum = 0;
@@ -499,7 +474,7 @@ function putProfileStruct(
     text += (sum & 0xff).toString(16).padStart(2, '0').toUpperCase();
 
     Logger.log(LogCategory.KERNEL32, `${caller}: [${section}] ${key} = ${len} byte(s) in "${fileName}"`);
-    return writeIniValue(fileName, section, key, text, caller);
+    return writeIniValue(fileName, section, key, text, 20, caller);
 }
 
 /**
@@ -694,7 +669,7 @@ export const exports: Record<string, ThunkImplementation> = {
 
         Logger.log(LogCategory.KERNEL32, `WritePrivateProfileStringA: [${section}] ${key}=${value} in "${fileName}"`);
 
-        return writeIniValue(fileName, section, key, value, 'WritePrivateProfileStringA');
+        return writeIniValue(fileName, section, key, value, 16, 'WritePrivateProfileStringA');
     },
 
     'WritePrivateProfileStringW': (ctx, mem, args) => {
@@ -710,7 +685,7 @@ export const exports: Record<string, ThunkImplementation> = {
 
         Logger.log(LogCategory.KERNEL32, `WritePrivateProfileStringW: [${section}] ${key}=${value} in "${fileName}"`);
 
-        return writeIniValue(fileName, section, key, value, 'WritePrivateProfileStringW');
+        return writeIniValue(fileName, section, key, value, 16, 'WritePrivateProfileStringW');
     },
 
     /** WritePrivateProfileSection[A|W](lpAppName, lpString, lpFileName): lpString is a list of whole entries. */
