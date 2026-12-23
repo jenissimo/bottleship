@@ -6,6 +6,7 @@
   and needs a quarter less time for it. Half-Life 2's translated code went from
   533–540 to 372 MiB. Frame rates stay the same. Each game is translated once more
   at its first launch after the update.
+- **Music.** MP3 and WAV files that a game plays through MCI are no longer silent.
 - **Direct3D 9.** Scenes no longer lose what they draw into a texture while a
   visibility test runs.
 
