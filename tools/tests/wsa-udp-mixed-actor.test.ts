@@ -223,9 +223,7 @@ for(const family of[2,23] as const){
 
 
 /**
- * Stage53 Windows x86 evidence: native-first-file-audit.json (052b1101...) and
- * root-native-first-classification.json (f3b8c276...). Four fresh cases observed
- * sequential A/B errors, or retained-A PEEKs then ordinary A/B returns, followed
+ * Four fresh cases on Windows x86 observed sequential A/B errors, or retained-A PEEKs then ordinary A/B returns, followed
  * by exact L data. This tests that public sequence through a real Worker.
  * Native offers, FIONREAD/pacing and L delivery are NOT admission ACK_B; the
  * native trace does not certify simultaneous enqueue or universal FIFO policy.

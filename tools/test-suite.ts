@@ -43,9 +43,22 @@ if (legacy) {
 } else {
     for (const file of legacyOnly) command.push("--path-ignore-patterns", file);
 }
-const test = Bun.spawn([...command, ...args], {
-    cwd: root,
-    env: { ...process.env, BS_RUN_LEGACY_TESTS: legacy ? "1" : "0" },
-    stdin: "inherit", stdout: "inherit", stderr: "inherit",
-});
-process.exit(await test.exited);
+
+// Release native buffers between groups of fixtures. Keep filtered runs, explicit shards
+// and the small legacy suite in a single process with the caller's original arguments.
+const shards = !legacy && args.length === 0 ? 4 : 1;
+for (let i = 1; i <= shards; i++) {
+    const options = shards === 1 ? args : [`--shard=${i}/${shards}`];
+    const label = shards === 1 ? (legacy ? "test:legacy" : "test") : `test ${options[0]}`;
+    if (shards > 1) console.log(`[suite] bun run ${label}`);
+    const child = Bun.spawn([...command, ...options], {
+        cwd: root,
+        env: { ...process.env, BS_RUN_LEGACY_TESTS: legacy ? "1" : "0" },
+        stdin: "inherit", stdout: "inherit", stderr: "inherit",
+    });
+    const code = await child.exited;
+    if (code !== 0 || child.signalCode) {
+        console.error(`[suite] ${label} failed (${child.signalCode ?? `exit ${code}`})`);
+        process.exit(code || 1);
+    }
+}

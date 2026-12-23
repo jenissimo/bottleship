@@ -1,6 +1,6 @@
 /** Host socket objects outlive individual guest descriptors and issuing processes. */
 import { WsaSocketTable, WsaFailure, WSA, describeWsaSocket, validWsaEventTarget, type WsaIoPurpose, type WsaIdleDatagram } from "./wsa-network";
-import type { WsaActorIdentity, WsaActorNotification } from "./wsa-actor-protocol";
+import { actorAnswerHolds, type WsaActorIdentity, type WsaActorNotification } from "./wsa-actor-protocol";
 import type { UdpHostLease } from "../net/udp-host-lease-rpc";
 type State = ReturnType<WsaSocketTable["get"]>;
 type Cache = Partial<State>;
@@ -23,8 +23,15 @@ export class WsaActorKernel {
     private ended = new Set<string>();
     private identityKey(identity:WsaActorIdentity):string{return identity.pid+":"+identity.slot+":"+identity.epoch;}
     private selected = new Map<number, Alias>();
+    /** Moves with every change of socket state (see actorAnswerHolds); never 0. */
+    revision = 1;
+    onRevision?: (revision: number) => void;
     constructor(readonly table: WsaSocketTable) {
-        table.subscribe(() => { for (const context of this.processes.values()) if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" }); });
+        table.subscribe(() => { this.revise(); for (const context of this.processes.values()) if (context.aliases.size || context.nativeIo.size) context.notify?.({ type: "changed" }); });
+    }
+    private revise(): void {
+        this.revision = this.revision === 0x7fffffff ? 1 : this.revision + 1;
+        this.onRevision?.(this.revision);
     }
     register(identity: WsaActorIdentity): void {
         if (!Number.isInteger(identity.pid) || identity.pid <= 0 || !Number.isInteger(identity.slot) || identity.slot < 0 || !Number.isInteger(identity.epoch) || identity.epoch <= 0) fail(WSA.EINVAL);
@@ -52,6 +59,7 @@ export class WsaActorKernel {
         context.nativeIo.clear();
         for (const id of [...context.udpHosts.keys()]) this.retireUdpHost(context,id);
         for (const alias of [...context.aliases.values()]) this.release(alias, abortive);
+        this.revise();
     }
     private alias(context: Context, id: number): Alias {
         const alias = context.aliases.get(id >>> 0);
@@ -90,6 +98,7 @@ export class WsaActorKernel {
     }
     private forwardEvents(alias: Alias): (bit: number, error: number) => void {
         return (bit, error) => {
+            this.revise(); // The guest may poll as soon as the event reaches it.
             const owner = this.selected.get(alias.physical); if (owner) owner.owner.notify?.({ type: "event", socket: owner.id, bit, error });
         };
     }
@@ -107,6 +116,17 @@ export class WsaActorKernel {
         return structuredClone(output);
     }
     execute(identity: WsaActorIdentity, command: string, args: unknown[], nativeHandleOnly = false): unknown {
+        let unchanged = false;
+        try {
+            const result = this.perform(identity, command, args, nativeHandleOnly);
+            unchanged = actorAnswerHolds(command, args, 0, result);
+            return result;
+        } catch (error) {
+            unchanged = error instanceof WsaFailure && actorAnswerHolds(command, args, error.code);
+            throw error;
+        } finally { if (!unchanged) this.revise(); }
+    }
+    private perform(identity: WsaActorIdentity, command: string, args: unknown[], nativeHandleOnly: boolean): unknown {
         const context = this.context(identity);
         if (nativeHandleOnly && !["get", "isValid", "send", "receive", "readable", "writable", "closesocket", "setHandleFlags", "fileObjectId", "hasFileObject", "acquireNativeIo", "nativeIo", "releaseNativeIo"].includes(command)) fail(WSA.EINVAL);
         if (command === "startUdpHost") {

@@ -7,9 +7,10 @@
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
 import { Marshaler } from '../../core/memory/marshaler';
-import { WindowInfo, windows, getChildZOrderSibling, getZOrderWindow } from './shared-state';
+import { WindowInfo, windows, getChildZOrderSibling, getZOrderWindow, getTopChild, isChildOf } from './shared-state';
 import { getWindowClass } from './class';
 import { System } from '../../core/system';
+import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 import { VIRTUAL_CURRENT_PROCESS_ID } from '../kernel32/process/virtual-process-manager';
 
 export function registerWindowQueryExports(exports: Record<string, ThunkImplementation>): void {
@@ -51,25 +52,19 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         classFilter: string | number | null,
         titleFilter: string | null
     ): number => {
-        let passedChildAfter = hWndChildAfter === 0;
-        for (const window of windows.values()) {
-            const parent = window.parent ?? 0;
-            if (hWndParent !== 0) {
-                if (parent !== hWndParent) continue;
-            } else if (parent !== 0) {
-                continue;
-            }
-
-            if (!passedChildAfter) {
-                if (window.handle === hWndChildAfter) {
-                    passedChildAfter = true;
-                }
-                continue;
-            }
-
-            if (matchesFindWindowFilters(window, classFilter, titleFilter)) {
-                return window.handle >>> 0;
-            }
+        const desktop = !hWndParent || hWndParent === DESKTOP_HWND;
+        const order = desktop ? System.getInstance().windowManager.desktopZOrder : windows.get(hWndParent)?.children;
+        if (!order) return 0;
+        let index = 0;
+        if (hWndChildAfter) {
+            if (!desktop && !isChildOf(windows.get(hWndChildAfter), hWndParent)) return 0;
+            index = order.indexOf(hWndChildAfter) + 1;
+            if (!index) return 0;
+        }
+        for (; index < order.length; index++) {
+            const window = windows.get(order[index]!);
+            if (!window || (!desktop && !isChildOf(window, hWndParent))) continue;
+            if (matchesFindWindowFilters(window, classFilter, titleFilter)) return window.handle >>> 0;
         }
         return 0;
     };
@@ -146,7 +141,8 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         const collect = (h: number): void => {
             const wi = windows.get(h);
             if (!wi) return;
-            for (const c of [...(wi.children ?? [])]) {
+            for (const c of wi.children) {
+                if (!isChildOf(windows.get(c), h)) continue;
                 order.push(c);
                 collect(c);
             }
@@ -237,11 +233,11 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         const uCmd = args[1];
         const window = windows.get(hWnd);
         let result = 0;
-        if (window) {
-            if (uCmd === 5 /* GW_CHILD */) {
-                result = (window.children && window.children.length > 0) ? window.children[0] : 0;
-            } else if (uCmd === 4 /* GW_OWNER */) {
-                result = window.parent || 0;
+        if (uCmd === 5 /* GW_CHILD */) {
+            result = hWnd === DESKTOP_HWND ? (System.getInstance().windowManager.desktopZOrder[0] ?? 0) : getTopChild(hWnd);
+        } else if (window) {
+            if (uCmd === 4 /* GW_OWNER */) {
+                result = (window.style & 0x40000000 /* WS_CHILD */) ? 0 : window.parent || 0;
             } else if (uCmd === 2 /* GW_HWNDNEXT */) {
                 result = getChildZOrderSibling(hWnd, 'next');
             } else if (uCmd === 3 /* GW_HWNDPREV */) {
@@ -257,8 +253,8 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
     // GetTopWindow - returns the first child window (topmost in Z-order)
     exports['GetTopWindow'] = (ctx, mem, args) => {
         const hWnd = args[0];
-        const window = hWnd ? windows.get(hWnd) : undefined;
-        const result = (window?.children?.length) ? window.children[0] : 0;
+        const result = !hWnd || hWnd === DESKTOP_HWND
+            ? (System.getInstance().windowManager.desktopZOrder[0] ?? 0) : getTopChild(hWnd);
         Logger.verbose(LogCategory.USER32, `GetTopWindow(0x${hWnd.toString(16)}) -> 0x${result.toString(16)}`);
         return result;
     };
@@ -320,12 +316,14 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         const hWndParent = args[0];
         const hWnd = args[1];
         Logger.verbose(LogCategory.USER32, `IsChild(hWndParent=0x${hWndParent.toString(16)}, hWnd=0x${hWnd.toString(16)})`);
-        // Check if hWnd is a child of hWndParent
-        const childWindow = windows.get(hWnd);
-        if (childWindow && childWindow.parent === hWndParent) {
-            return 1; // TRUE
+        if (!hWndParent || hWndParent === hWnd || !windows.has(hWndParent)) return 0;
+        let current = windows.get(hWnd);
+        for (let remaining = windows.size; current?.parent && remaining > 0; remaining--) {
+            if (!(current.style & 0x40000000 /* WS_CHILD */)) break;
+            if (current.parent === hWndParent) return 1;
+            current = windows.get(current.parent);
         }
-        return 0; // FALSE
+        return 0;
     };
 
     exports['IsWindow'] = (ctx, mem, args) => {

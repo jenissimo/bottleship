@@ -3,55 +3,10 @@ import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
-import type { PeAotCompileMessage, PeAotCompileRequest } from "../../src/worker/wwt/pe-aot-compiler";
+import type { PeAotCompileMessage, PeAotWorkerRequest } from "../../src/worker/wwt/pe-aot-compiler";
 import type { PeAotStatus } from "../../src/worker/wwt/pe-aot-progress";
-
-/** A PE32 whose entry calls a fixed number of tiny functions. */
-function peWithCalls(calls: number): Uint8Array<ArrayBuffer> {
-    const pe = 0x80;
-    const optional = pe + 24;
-    const section = optional + 224;
-    const raw = 0x200;
-    const virtualAddress = 0x1000;
-    const length = calls * 6 + 1;
-    const padded = Math.ceil(length / 0x200) * 0x200;
-    const bytes = new Uint8Array(raw + padded);
-    const view = new DataView(bytes.buffer);
-    const u16 = (offset: number, value: number) => view.setUint16(offset, value, true);
-    const u32 = (offset: number, value: number) => view.setUint32(offset, value, true);
-    u16(0, 0x5a4d);
-    u32(0x3c, pe);
-    u32(pe, 0x4550);
-    u16(pe + 4, 0x14c);
-    u16(pe + 6, 1);
-    u16(pe + 20, 224);
-    u16(pe + 22, 0x0102);
-    u16(optional, 0x10b);
-    u32(optional + 4, padded);
-    u32(optional + 16, virtualAddress);
-    u32(optional + 20, virtualAddress);
-    u32(optional + 28, 0x400000);
-    u32(optional + 32, 0x1000);
-    u32(optional + 36, 0x200);
-    u32(optional + 56, 0x2000);
-    u32(optional + 60, raw);
-    u16(optional + 68, 3);
-    u32(optional + 92, 16);
-    bytes.set(new TextEncoder().encode(".text"), section);
-    u32(section + 8, length);
-    u32(section + 12, virtualAddress);
-    u32(section + 16, padded);
-    u32(section + 20, raw);
-    u32(section + 36, 0x60000020);
-    const firstCallee = raw + calls * 5 + 1;
-    for (let i = 0; i < calls; i++) {
-        const call = raw + i * 5;
-        bytes[call] = 0xe8;
-        view.setInt32(call + 1, firstCallee + i - (call + 5), true);
-    }
-    bytes.fill(0xc3, firstCallee - 1, firstCallee + calls);
-    return bytes;
-}
+import { compileWorkerHandler } from "./helpers/pe-aot-compile-worker";
+import { peWithCalls } from "./helpers/pe-with-calls";
 
 test("ABI11 PE compiler reports work while preserving the translated Wasm", async () => {
     const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
@@ -66,10 +21,106 @@ test("ABI11 PE compiler reports work while preserving the translated Wasm", asyn
     expect(progress).toContainEqual([0, 281, 0]);
     expect(progress).toContainEqual([1, 64, 0]);
     expect(progress).toContainEqual([1, 141, 0]);
-    expect(progress).toContainEqual([2, 64, 141]);
+    // How the work after that is divided is up to the compiler.
+    expect(progress.some(([phase, done, total]) => phase === 2 && done > 0 && done < 141 && total === 141)).toBe(true);
     expect(progress).toContainEqual([2, 141, 141]);
-    expect(progress).toContainEqual([3, 64, 141]);
+    expect(progress.filter(([, done, total]) => total !== 0 && done > total)).toEqual([]);
     expect(progress.at(-1)).toEqual([3, 141, 141]);
+});
+
+test("profile continuations preserve carry, stack and independent entry points", async () => {
+    const path = process.env.BOTTLESHIP_TEST_WWT_COUNTERS ??
+        new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const limit = 8 << 20, start = 0x401000, stack = 0x18000;
+    const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
+    await machine.init();
+    try {
+        const pe = peWithCalls(1);
+        // STC followed by two INCs must carry through to ADC even across resume PCs.
+        const code = Uint8Array.of(0xf9, 0x41, 0x42, 0x83, 0xd0, 0, 0xc3);
+        pe.set(code, 0x200);
+        const wasm = compiler.translatePe(pe, [start + 1, start + 2, start + 3], limit, false, false);
+        expect(machine.loadModuleSync(wasm, "continuations").entries).toBe(4);
+        const { GPR, PREEMPT_AT, EVENT_COUNTERS, EVENT_COUNT } = machine.abi.cpu;
+        if (process.env.BOTTLESHIP_TEST_WWT_COUNTERS) expect(EVENT_COUNT).toBe(13);
+        const view = new DataView(machine.memory.buffer);
+        new Uint8Array(view.buffer).set(code, start);
+        for (const offset of [0, 1, 2, 3]) {
+            const cpu = machine.newCpu();
+            view.setUint32(cpu + GPR, 42, true);
+            view.setUint32(cpu + GPR + 16, stack, true);
+            view.setUint32(stack, machine.stopAddress, true);
+            view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+            expect(machine.run(cpu, start + offset)).toBe(machine.stopAddress);
+            expect([0, 4, 8, 16].map(i => view.getUint32(cpu + GPR + i, true)))
+                .toEqual([offset === 0 ? 43 : 42, Number(offset <= 1), Number(offset <= 2), stack + 4]);
+            if (EVENT_COUNT) {
+                const counters = new Uint32Array(view.buffer, cpu + EVENT_COUNTERS, EVENT_COUNT);
+                const exits = offset === 0 ? 0 : 3 - offset;
+                expect([counters[0], counters[5], counters[7]]).toEqual([1 + exits, exits, 1]);
+            }
+            machine.freeCpu(cpu);
+        }
+    } finally {
+        machine.dispose();
+    }
+});
+
+test("ranked PE calls preserve guest state and the return-address fallback", async () => {
+    const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    const module = await WebAssembly.compile(bytes);
+    const compiler = WwtCompiler.fromAbi11Module(module, "test");
+    const limit = 8 << 20, start = 0x401000, helper = start + 0x20;
+    const stack = 0x18000, counter = 0x19000;
+    const file = peWithCalls(60);
+    const code = file.subarray(0x200);
+    code.fill(0xcc);
+    // Three sites share a body with enough observable stores to exceed the small-function budget.
+    code[0] = 0xf9;
+    for (const at of [1, 6, 11]) code.set([0xe8, 0x20 - at - 5, 0, 0, 0], at);
+    code.set([0x83, 0xd0, 0, 0xc3], 16); // adc eax, 0; ret
+    for (let i = 0; i < 80; i++) code.set([0xff, 0x02], 0x20 + 2 * i); // inc dword [edx]
+    // If ECX is set, replace the return PC with the address of the final ADC.
+    code.set([0xe3, 7, 0xc7, 4, 0x24, 0x10, 0x10, 0x40, 0, 0xc3], 0x20 + 160);
+    const hints = new Uint8Array(new Uint32Array([start, helper]).buffer);
+    const base = compiler.translatePe(file, [], limit, false, false);
+    const optimized = compiler.translatePe(file, [], limit, false, false, "ignore", hints);
+    expect(optimized.length).not.toBe(base.length);
+    const stale = new Uint8Array(new Uint32Array([start + 1, helper]).buffer);
+    expect(compiler.translatePe(file, [], limit, false, false, "ignore", stale)).toEqual(base);
+    expect(compiler.translatePe(file, [], limit, false, false)).toEqual(base);
+    const progress: number[] = [];
+    const reporting = WwtCompiler.fromAbi11Module(module, "test", phase => progress.push(phase));
+    expect(reporting.translatePe(file, [], limit, false, false, "ignore", hints)).toEqual(optimized);
+    expect(progress.at(-1)).toBe(3);
+    for (const wasm of [base, optimized]) {
+        const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
+        await machine.init();
+        try {
+            machine.loadModuleSync(wasm, "callers");
+            const { GPR, PREEMPT_AT } = machine.abi.cpu;
+            for (const redirect of [0, 1]) {
+                const cpu = machine.newCpu();
+                const view = new DataView(machine.memory.buffer);
+                new Uint8Array(view.buffer).set(code, start);
+                view.setUint32(cpu + GPR, 42, true);
+                view.setUint32(cpu + GPR + 4, redirect, true);
+                view.setUint32(cpu + GPR + 8, counter, true);
+                view.setUint32(cpu + GPR + 16, stack, true);
+                view.setUint32(counter, 0, true);
+                view.setUint32(stack, machine.stopAddress, true);
+                view.setUint32(cpu + PREEMPT_AT, 0x70000000, true);
+                expect(machine.run(cpu, start)).toBe(machine.stopAddress);
+                expect(view.getUint32(counter, true)).toBe(redirect ? 80 : 240);
+                expect(view.getUint32(cpu + GPR, true)).toBe(43);
+                expect(view.getUint32(cpu + GPR + 16, true)).toBe(stack + 4);
+                machine.freeCpu(cpu);
+            }
+        } finally {
+            machine.dispose();
+        }
+    }
 });
 
 function lateGrowCompilerModule(): Uint8Array<ArrayBuffer> {
@@ -157,19 +208,16 @@ test("falls back to demand translation when the PE AOT worker crosses the heap l
         (_mod, cacheId, peProgress) => originalFromAbi11(lateGrowModule, cacheId, peProgress, 256 << 10),
     );
     const originalWorker = globalThis.Worker;
-    const originalOnMessage = (self as unknown as { onmessage: unknown }).onmessage;
     const originalPostMessage = (self as unknown as { postMessage: unknown }).postMessage;
     const workerMessages: PeAotCompileMessage[] = [];
-    await import("../../src/worker/wwt/pe-aot-compiler.worker");
-    const workerOnMessage = (self as unknown as { onmessage: ((event: MessageEvent<PeAotCompileRequest>) => void) | null }).onmessage!;
     class InlineWorker {
         onmessage: ((event: MessageEvent<PeAotCompileMessage>) => void) | null = null;
-        postMessage(request: PeAotCompileRequest): void {
+        postMessage(request: PeAotWorkerRequest): void {
             (self as unknown as { postMessage: (msg: PeAotCompileMessage) => void }).postMessage = msg => {
                 workerMessages.push(msg);
                 this.onmessage?.({ data: msg } as MessageEvent<PeAotCompileMessage>);
             };
-            queueMicrotask(() => workerOnMessage({ data: request } as MessageEvent<PeAotCompileRequest>));
+            queueMicrotask(() => compileWorkerHandler({ data: request } as MessageEvent<PeAotWorkerRequest>));
         }
         terminate(): void {}
     }
@@ -196,7 +244,6 @@ test("falls back to demand translation when the PE AOT worker crosses the heap l
         expect(machine.translationStats.compiled).toBe(1);
     } finally {
         globalThis.Worker = originalWorker;
-        (self as unknown as { onmessage: unknown }).onmessage = originalOnMessage;
         (self as unknown as { postMessage: unknown }).postMessage = originalPostMessage;
         fromAbi11Spy.mockRestore();
         machine.dispose();

@@ -10,6 +10,7 @@ import {
     CompiledPs,
     RawVertexElement,
 } from "../d3d9/shader";
+import type { DeclFfpMapping } from "./decl-to-ffp";
 import { parseVsdDeclaration } from "./vsd-parser";
 import { legacyZBias } from "../ddraw/depth-bias";
 import {
@@ -38,6 +39,7 @@ export interface D3D8VsObject {
     rawDecl: Uint32Array;
     bytecode: Uint32Array | null;
     compiled: CompiledVs | null;
+    ffpMapping?: DeclFfpMapping;
 }
 
 export interface D3D8PsObject {

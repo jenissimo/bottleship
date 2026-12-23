@@ -17,7 +17,8 @@ import {
 } from "../../src/worker/savestate/participants/module-images";
 import { MemoryChunkStore } from "../../src/worker/savestate/chunk-store";
 import { RAM_CHUNK_SIZE, writeRamChunks } from "../../src/worker/savestate/ram";
-import { ParticipantRegistry, schemaHash } from "../../src/worker/savestate/participant";
+import { ParticipantRegistry, savestateParticipants, schemaHash } from "../../src/worker/savestate/participant";
+import { registerCoreParticipants } from "../../src/worker/savestate/core-participants";
 import { captureSession, newCaptureRun, restoreSession, RestoreFailed, type SavestateTarget } from "../../src/worker/savestate/session";
 import { restoreObjectGraph } from "../../src/worker/savestate/object-codecs";
 import { decodeSavestate } from "../../src/worker/savestate/container";
@@ -197,6 +198,25 @@ async function restoreInto(fresh: Session, state: ModuleImagesState, blobs: Read
     restoreModuleImages(state, files, fresh.registry, fresh.loader);
 }
 
+test("PE registration distinguishes boot imports from a runtime DLL and its dependencies", async () => {
+    const s = session({ ...FILES(), "C:\\APP\\plugin.dll": image({ importDll: "other.dll" }) });
+    const registrations: [string, boolean][] = [];
+    const cpu = {
+        registerCodeRange() {},
+        registerPeImage(name: string, _base: number, _size: number, _file: Uint8Array, runtime: boolean) {
+            registrations.push([name, runtime]);
+        },
+    };
+    system.process = { ...(s.process as object), v86: { cpu } } as never;
+    const exe = image({ importDll: "boot.dll" });
+    new DataView(exe.buffer).setUint32(0x58 + 28, 0x60000, true);
+    await s.loader.loadExecutable(exe);
+    await s.loader.loadDll("plugin.dll");
+    expect(registrations).toEqual([
+        ["boot.dll", false], [system.executableName, false], ["other.dll", true], ["plugin.dll", true],
+    ]);
+});
+
 describe("a DLL loaded at run time is part of the savestate", () => {
     test("the fresh session registers it at the same base without mapping it or running DllMain", async () => {
         const a = await booted(FILES());
@@ -285,10 +305,10 @@ describe("a DLL loaded at run time is part of the savestate", () => {
         const layout = structuredClone(a.captureLayout());
         expect(layout.freeDllRanges.length).toBe(1);
         const b = new ModuleRegistry();
-        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges);
+        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges, layout.lastDllRanges);
         expect(b.captureLayout()).toEqual(layout);
         for (const size of [0x20000, 0x10000, 0x10000]) expect(b.allocateBase(size)).toBe(a.allocateBase(size));
-        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges);
+        b.restoreLayout(layout.nextDllBase, layout.freeDllRanges, layout.lastDllRanges);
         expect(b.captureLayout()).toEqual(layout);
     });
 });
@@ -667,12 +687,15 @@ describe("field policies", () => {
         const { state } = capture(a);
         expect(Object.keys(state).sort()).toEqual(MODULE_IMAGES_SCHEMA.state);
         const before = bytes(state);
-        a.registry.restoreLayout(0x70000, []);
+        a.registry.restoreLayout(0x70000, [], []);
         const layout = snapshot(a);
         expect(layout).not.toBe(before);
-        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]]);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], []);
         const free = snapshot(a);
         expect(free).not.toBe(layout);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], [["c:\\app\\plugin.dll", 0x50000, 0x10000]]);
+        expect(snapshot(a)).not.toBe(free);
+        a.registry.restoreLayout(0x70000, [[0x40000, 0x10000]], []);
         for (const key of MODULE_IMAGES_SCHEMA.tls) {
             const entry = { tlsIndex: 1, templateStart: 2, templateSize: 3, zeroFillSize: 4, moduleName: "plugin" };
             system.implicitTlsEntries = [entry];
@@ -693,6 +716,15 @@ describe("field policies", () => {
     });
 
     test("the schema is pinned", () => {
-        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("1bddd228a57c6e8c");
+        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("f34a9f3e18dd9b62");
+    });
+
+    test("a snapshot from before the last bases were kept still loads", () => {
+        registerCoreParticipants();
+        const { lastDllRanges, ...old } = capture(session({})).state;
+        expect(lastDllRanges).toEqual([]);
+        const migration = savestateParticipants.migrationFor("module-images", { version: 2, schemaHash: "1bddd228a57c6e8c" })!;
+        expect(migration.migrate(old as unknown as SaveValue)).toEqual({ ...old, lastDllRanges: [] } as unknown as SaveValue);
+        expect(savestateParticipants.migrationFor("module-images", { version: 2, schemaHash: "unknown" })).toBeUndefined();
     });
 });

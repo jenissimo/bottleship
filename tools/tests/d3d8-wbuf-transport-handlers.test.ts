@@ -3,7 +3,8 @@
  * WBUF_TRANSPORT_SAFE_MODULES. A split stream replays ring entries out of a TRANSPORT COPY:
  * a buffer that is not guest memory, with `ptr` an offset into it. A handler that read guest
  * memory, a neighbouring entry or anything past its own words would drive the render twin
- * with the wrong values while the front looked right.
+ * with the wrong values while the front looked right. The exception is an entry registered as a
+ * guest reader (buffer Lock/Unlock): the front records it and its ring bytes are never copied.
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { registerFastPathD3D8Functions } from "../../src/worker/modules/d3d8/fast-path";
@@ -11,7 +12,7 @@ import { beginD3D8SplitReplay, devices, endD3D8SplitReplay } from "../../src/wor
 import { System } from "../../src/worker/core/system";
 
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
-interface Ring { name: string; argc: number; payloadWords: number; handler: RingHandler }
+interface Ring { name: string; argc: number; payloadWords: number; readsGuest?: boolean; handler: RingHandler }
 
 const DEVICE = 0x5d001000;
 const AT = 256;
@@ -21,7 +22,11 @@ function ringHandlers(): Ring[] {
     const dispatcher = new Proxy({} as Record<string, unknown>, {
         get: (_t, prop) => {
             if (prop === "registerWriteBufferFunction") {
-                return (_dll: string, name: string, argc: number, handler: RingHandler) => rings.push({ name, argc, payloadWords: 0, handler });
+                return (_dll: string, name: string, argc: number, handler: RingHandler, _stdcall?: boolean, _mask?: number, opts?: { readsGuest?: boolean }) =>
+                    rings.push({ name, argc, payloadWords: 0, readsGuest: opts?.readsGuest, handler });
+            }
+            if (prop === "registerMappedLockWriteBufferFunction") {
+                return (_dll: string, name: string, handler: RingHandler) => rings.push({ name, argc: 5, payloadWords: 0, readsGuest: true, handler });
             }
             if (prop === "registerStructCaptureWriteBufferFunction") {
                 return (_dll: string, name: string, argc: number, _ptrArg: number, words: number, handler: RingHandler) =>
@@ -61,8 +66,15 @@ beforeEach(() => {
 });
 afterEach(() => { devices.delete(DEVICE); systemSpy?.mockRestore(); });
 
-test("every d3d8 ring handler reads its own entry from the copy it is handed, and nothing else", () => {
-    const rings = ringHandlers();
+test("only the buffer Lock/Unlock entries are registered as guest readers", () => {
+    expect(ringHandlers().filter((r) => r.readsGuest).map((r) => r.name).sort()).toEqual([
+        "IDirect3DIndexBuffer8_Lock", "IDirect3DIndexBuffer8_Unlock",
+        "IDirect3DVertexBuffer8_Lock", "IDirect3DVertexBuffer8_Unlock",
+    ]);
+});
+
+test("every other d3d8 ring handler reads its own entry from the copy it is handed, and nothing else", () => {
+    const rings = ringHandlers().filter((r) => !r.readsGuest);
     expect(rings.map((r) => r.name).sort()).toEqual([
         "IDirect3DDevice8_DrawIndexedPrimitive", "IDirect3DDevice8_DrawPrimitive", "IDirect3DDevice8_LightEnable",
         "IDirect3DDevice8_SetClipPlane", "IDirect3DDevice8_SetIndices", "IDirect3DDevice8_SetLight",

@@ -14,7 +14,7 @@
  *   - a second waiter does not strand the first — the slot holds ONE resolver, and
  *     overwriting it used to drop whoever was already parked.
  */
-import { beforeEach, afterEach, describe, expect, test } from "bun:test";
+import { beforeEach, afterEach, describe, expect, spyOn, test } from "bun:test";
 
 /** rAF that never fires: the whole point is a pacer with no frames to pace to. */
 const originalRaf = (globalThis as Record<string, unknown>).requestAnimationFrame;
@@ -102,16 +102,33 @@ describe("FramePacer watchdog length", () => {
         pacer.stop();
     });
 
-    test("consecutive stalls with no frame in between fall back to the full 250 ms guard", async () => {
+    test("late frames keep the cadence for seconds, a stopped display the full 250 ms guard", async () => {
         const pacer = await freshPacer();
         await primeWithFrames(pacer);
         await pacer.waitForFrameSlot();
-        await pacer.waitForFrameSlot();           // short stall; display now presumed dead
-        const t0 = performance.now();
-        await pacer.waitForFrameSlot();           // no rAF since: hidden-tab case
-        const elapsed = performance.now() - t0;
-        expect(elapsed).toBeGreaterThan(200);
-        expect(pacer.getStats().stalledReleases).toBe(2);
+        // From here on time is what the watchdogs sleep, and no frame arrives.
+        let clock = performance.now();
+        const sleeps: number[] = [];
+        const now = spyOn(performance, "now").mockImplementation(() => clock);
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => {
+            sleeps.push(ms);
+            queueMicrotask(() => { clock += ms; run(); });
+            return 0;
+        }) as never);
+        const start = clock;
+        try {
+            while (clock - start < 5000) await pacer.waitForFrameSlot();
+        } finally {
+            now.mockRestore();
+            timer.mockRestore();
+        }
+        const full = sleeps.indexOf(250);
+        const late = sleeps.slice(0, full);
+        expect(late.every((ms) => ms >= 33 && ms <= 100)).toBe(true);
+        expect(late.reduce((a, b) => a + b, 0)).toBeGreaterThan(2500);
+        expect(late.reduce((a, b) => a + b, 0)).toBeLessThan(3200);
+        expect(sleeps.slice(full).every((ms) => ms === 250)).toBe(true);
+        expect(pacer.getStats().stalledReleases).toBe(sleeps.length);
         pacer.stop();
     });
 });

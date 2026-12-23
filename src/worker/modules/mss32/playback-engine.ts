@@ -25,6 +25,8 @@ import {
     CTRL_PAN,
     CTRL_FREQUENCY,
     CTRL_DATA_LENGTH,
+    CTRL_CHANNELS,
+    CTRL_SAMPLE_RATE,
     CTRL_BITS_PER_SAMPLE,
     CTRL_BLOCK_ALIGN,
     STATE_PLAYING,
@@ -63,9 +65,13 @@ const RING_CURSOR_STALE_MS = 250;
 function ensureRingBuffer(id: number, channels: number, sampleRate: number, bitsPerSample: number, dataBytes: number): SharedArrayBuffer {
     const entry = ringBuffers.get(id);
     if (entry) {
-        // Reuse if big enough, otherwise release and reallocate
-        if (entry.sab.byteLength >= CTRL_BLOCK_BYTES + dataBytes) {
-            return entry.sab;
+        // The worklet reads interleaved frames using the format registered with the ring.
+        // A queued stop also belongs to the old voice and may already be in flight.
+        const { sab } = entry;
+        if (!entry.streaming && sab.byteLength >= CTRL_BLOCK_BYTES + dataBytes
+            && getCtrl(sab, CTRL_CHANNELS) === channels && getCtrl(sab, CTRL_SAMPLE_RATE) === sampleRate
+            && getCtrl(sab, CTRL_BITS_PER_SAMPLE) === bitsPerSample && !getCtrl(sab, CTRL_STOP_REQUESTED)) {
+            return sab;
         }
         releaseRingBuffer(id);
     }
@@ -300,6 +306,9 @@ export function describeRing(id: number): Record<string, number | boolean> | nul
     return {
         streaming: !!entry.streaming,
         ringBytes,
+        channels: getCtrl(sab, CTRL_CHANNELS),
+        sampleRate: getCtrl(sab, CTRL_SAMPLE_RATE),
+        blockAlign: getCtrl(sab, CTRL_BLOCK_ALIGN),
         playCursor: play,
         writeCursor: write,
         used: ringBytes > 0 ? (write - play + ringBytes) % ringBytes : 0,
@@ -464,6 +473,8 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
     if (ring?.copied !== sample.decodedData) {
         const dst = new Uint8Array(sab, CTRL_BLOCK_BYTES, dataBytes);
         dst.set(new Uint8Array(sample.decodedData.buffer, sample.decodedData.byteOffset, dataBytes));
+        // The worklet's reset takes its starting frame from the existing byte cursor.
+        setCtrl(sab, CTRL_PLAY_CURSOR, 0);
         if (ring) ring.copied = sample.decodedData;
     }
 
@@ -734,6 +745,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
             const volume = mixedVolume127(ctx, stream.volume) / 127.0;
             const pan = (stream.pan - 64) / 63;
             const payloadData = stream.fileData.slice();
+            stream.playbackGeneration = ++ctx.playbackGeneration;
 
             self.postMessage({
                 type: "audio_play_encoded",
@@ -752,7 +764,8 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
                     positionRateHz: stream.sampleRate,
                     volume: volume,
                     pan: pan,
-                    loopCount: stream.loopCount,
+                    loopCount: stream.remainingPasses ?? stream.loopCount,
+                    generation: stream.playbackGeneration,
                     startOffsetMs: startMs,
                     // A Miles loop replays the whole stream, not the resume point.
                     loopRestartMs: 0,
@@ -810,7 +823,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
     Logger.log(LogCategory.SYSTEM, `MSS32: Stream playback started (id=${stream.id})`);
 }
 
-export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
+export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream, resetLoops = false): void {
     const entry = ringBuffers.get(stream.id);
     if (entry) {
         setCtrl(entry.sab, CTRL_VOLUME, volumeToCentibels(mixedVolume127(ctx, stream.volume)));
@@ -822,7 +835,7 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
         // A streaming ring's loop mode is the ring's, not the stream's: the engine
         // decides when the SOURCE ends, and a worklet told "play once" would stop
         // dead the first time the write cursor wrapped.
-        if (!entry.streaming) {
+        if (resetLoops && !entry.streaming) {
             setCtrl(entry.sab, CTRL_LOOP_MODE, loopCountToMode(stream.loopCount));
         }
         return;
@@ -837,15 +850,20 @@ export function updateStreamPlayback(ctx: MSSContext, stream: MSSStream): void {
         volume: number;
         pan: number;
         playbackRate: number;
-        loopCount: number;
+        loopCount?: number;
+        generation?: number;
         playbackRateHz?: number;
     } = {
         id: stream.id,
         volume: volume,
         pan: pan,
         playbackRate: stream.playbackRate,
-        loopCount: stream.loopCount
     };
+    if (resetLoops) {
+        stream.playbackGeneration = ++ctx.playbackGeneration;
+        payload.generation = stream.playbackGeneration;
+        payload.loopCount = stream.loopCount;
+    }
 
     if (stream.playbackRateHz && !isEncodedFormat(stream.fileFormat)) {
         payload.playbackRateHz = stream.playbackRateHz;

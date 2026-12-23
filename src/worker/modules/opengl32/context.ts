@@ -39,6 +39,7 @@ export const enum GLDrawCommandType {
     DRAW = 1,
     VIEWPORT = 2,
     SCISSOR = 3,
+    COPY_TEX_IMAGE = 4,
 }
 
 // ---- Flat (SoA) command stream ----
@@ -103,6 +104,18 @@ export const CI_COMBINE1_ALPHA = 36;
 export const CI_CLEAR_MASK = 1;
 export const CI_CLEAR_STENCIL = 2;
 
+export const CI_COPY_TEX_ID = 1;
+export const CI_COPY_TEX_REPLACING = 2;
+export const CI_COPY_TEX_FORMAT = 3;
+export const CI_COPY_TEX_X = 4;
+export const CI_COPY_TEX_Y = 5;
+export const CI_COPY_TEX_W = 6;
+export const CI_COPY_TEX_H = 7;
+export const CI_COPY_TEX_DST_X = 8;
+export const CI_COPY_TEX_DST_Y = 9;
+export const CI_COPY_TEX_TEX_W = 10;
+export const CI_COPY_TEX_TEX_H = 11;
+
 // DRAW — float state
 export const CF_ALPHA_REF = 0;
 export const CF_FOG_R = 1;
@@ -140,6 +153,7 @@ export const DF_STENCIL_TEST = 1 << 10;
 export const DF_SCISSOR = 1 << 11;
 
 export class GLCommandStream {
+    readonly redefinitions: { at: number; previous: GLTextureObject }[] = [];
     count = 0;
     i32: Int32Array;
     f32: Float32Array;
@@ -170,10 +184,12 @@ export class GLCommandStream {
     }
 
     reset(): void {
+        this.redefinitions.length = 0;
         this.count = 0;
     }
 
     restore(count: number, i32: Int32Array, f32: Float32Array): void {
+        this.redefinitions.length = 0;
         while (this.capacity < count) this.grow();
         this.i32.set(i32.subarray(0, count * CMD_I32));
         this.f32.set(f32.subarray(0, count * CMD_F32));

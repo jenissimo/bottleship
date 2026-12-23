@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off, render side (plan/d3d9-threaded/canvas-ownership.md, option c1).
+ * Threaded D3D9 frame hand-off, render side.
  *
  * The render side owns no screen. At Present it copies the complete backbuffer — physical
  * extent, BEFORE PostFx — into a private OffscreenCanvas and ships `transferToImageBitmap()` of
@@ -77,6 +77,11 @@ export class D3D9FrameVehicle {
      *  vehicle has no context. */
     encode(device: GPUDevice, format: GPUTextureFormat, encoder: GPUCommandEncoder, source: GPUTexture): boolean {
         const width = source.width, height = source.height;
+        const frame = (device as GPUDevice & { webglFrameContext?: GPUCanvasContext }).webglFrameContext;
+        if (frame && frame !== this.context) {
+            this.context = frame;
+            this.canvas = frame.canvas as OffscreenCanvas;
+        }
         this.canvas ??= this.createCanvas(width, height);
         const canvas = this.canvas;
         // Writing the size unconfigures the context, so every resize is followed by a configure.

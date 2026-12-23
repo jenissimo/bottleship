@@ -2,35 +2,32 @@
 
 **Run classic Windows games in your browser.**
 
-BottleShip runs real x86 Windows games in the browser — no OS image, no plugins, no
-server round-trip. It loads a game's PE executable directly and reimplements Windows
-itself (Win32, COM, DirectDraw / Direct3D 3–9, DirectSound) on top of WebGPU, WebAudio
-and OPFS.
+BottleShip runs x86 Windows games in the browser, without a Windows image, plugins or game
+streaming. It loads the game's own executable and provides its own version of Windows around
+it: Win32, COM, DirectDraw, Direct3D 3–9, OpenGL and DirectSound, built on WebGPU or WebGL2,
+WebAudio and OPFS.
 
-[Play online](https://bottleship.happydog.games) · [Release 0.8](https://github.com/jenissimo/bottleship/releases/tag/v0.8.0) · [Compatibility](docs/compatibility.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
+[Play online](https://bottleship.happydog.games) · [Release 0.9](https://github.com/jenissimo/bottleship/releases/tag/v0.9.0) · [Compatibility](docs/compatibility.md) · [Documentation](#documentation) · [Contributing](CONTRIBUTING.md)
 
 <!-- TODO: hero.gif — a short montage (Max Payne / NFS Underground / StarCraft / Unreal) -->
 
-- Real x86 Windows executables — not source ports
-- DirectDraw & Direct3D 3–9 → WebGPU
-- DirectSound & `waveOut` → WebAudio
-- Runs entirely on the client — no game streaming, no server-side execution
+- **The original game files run**, not source ports.
+- **Everything runs on your device.** Games, saves and settings stay in your browser.
+- **Graphics use WebGPU**, or WebGL2 where WebGPU is unavailable.
+- **LAN games work online.** Share a room link and play with friends, with text and voice chat.
 
 > ⚠️ Early and actively developed — expect rough edges.
 
 ## Games running today
 
-BottleShip already runs a range of late-90s / early-2000s titles into gameplay, including
-Re-Volt, Heroes of Might & Magic III, StarCraft / Brood War, Diablo II, Max Payne, The Elder
-Scrolls III: Morrowind, Harry Potter and the Philosopher's Stone, Need for Speed: Porsche
-Unleashed & Underground, Unreal Gold, Command & Conquer: Tiberian Sun, Discworld Noir, Tomb
-Raider II and Tony Hawk's Pro Skater 2. See the [full compatibility list](docs/compatibility.md)
-for exact status per title.
+The [compatibility list](docs/compatibility.md) has 100 working entries, mostly from 1997 to
+2004. They include Heroes of Might & Magic III, StarCraft / Brood War, Diablo II, Max Payne,
+The Elder Scrolls III: Morrowind, Gothic, Quake II, Deus Ex, Need for Speed: Underground,
+Half-Life 2 and Command & Conquer: Red Alert 3. Each entry says what we tested.
 
-Several of these are sold DRM-free on **GOG** (Heroes III, Re-Volt, Morrowind, Unreal Gold,
-Tomb Raider II…) — you can drop the offline installer straight in. Because only **demos and
-freeware** are legally redistributable, the online library lets you play those instantly;
-everything else, you bring your own legally-owned copy.
+The online library has demos and freeware that you can play right away. For everything else,
+you bring your own copy. Many of these games are sold DRM-free on **GOG**, and you can drop
+their offline installers straight into BottleShip.
 
 [Open the game library →](https://bottleship.happydog.games)
 
@@ -40,38 +37,36 @@ The web has great open emulators for old platforms — DOSBox, ScummVM, Dolphin.
 awkward middle — **native Win32 games from ~1997–2004** with no source port, not on modern
 stores, and fussy on current Windows — has no easy home. BottleShip aims squarely at that gap.
 
-It gives those games a browser-native runtime without booting a Windows image or a native
-install. **We ship the emulator, not the games:** the online library is demos, shareware and
-other redistributable releases; you import your own legally-owned files locally.
-
 ## How it works
 
-BottleShip doesn't boot Windows. It loads the game's PE executable into a 4 GB guest address
-space and translates x86 to WebAssembly with the WebWindows i386 compiler. BottleShip
-links the PE, runs the translated code and handles imported Win32 and DirectX calls.
+BottleShip doesn't boot Windows. It loads and links the game's PE executable, translates its
+x86 code to WebAssembly with the [WebWindows](https://github.com/Glavin001/WebWindows)
+compiler, and handles the Win32 and DirectX calls that the game makes.
 
 ```mermaid
 flowchart LR
     GAME["Windows game<br/>x86 PE"] --> CPU["x86 → WebAssembly<br/>BottleShip CPU host"]
     CPU --> HLE["Win32 / DirectX HLE<br/>TypeScript + WASM"]
-    HLE --> WEB["WebGPU · WebAudio<br/>OPFS · input"]
+    HLE --> WEB["WebGPU / WebGL2 · WebAudio<br/>OPFS · input"]
 ```
 
 - Win32 / COM APIs are reimplemented in TypeScript and WASM.
-- DirectDraw and Direct3D 3–9 are translated to WebGPU / WGSL in real time.
+- DirectDraw, Direct3D 3–9 and OpenGL are translated to WebGPU in real time. The same
+  renderers can run on WebGL2.
 - DirectSound and `waveOut` mix in an AudioWorklet over a SharedArrayBuffer ring.
 - Game files, saves and registry live in an OPFS virtual filesystem (read-only ROM plus a
   copy-on-write overlay).
 - Hot guest/host calls stay entirely inside WASM for speed.
 
-Games use the fast WebWindows ABI 11 compiler by default, with BottleShip’s fix for preemption in OSR loops. BottleShip supplies Win32 and DirectX in both CPU modes. If a game needs page permissions or external memory-mapped I/O, set `"wwtMode": "protected"` in the `emulator` object of its WGB manifest. To try either mode without repacking, add `wwtMode=protected` or `wwtMode=fast` to the game URL. The URL overrides the bundle for that launch.
+Games start in Fast mode. If a game stalls or relies on memory page permissions, try Protected
+mode: add `wwtMode=protected` to its URL, or [set it in the game's bundle](docs/bundles.md).
 
 [Read the architecture guide →](docs/architecture.md)
 
 ## Run locally
 
-Requirements: [Bun](https://bun.sh/), and a browser with WebGPU (Chrome / Edge 113+) and
-SharedArrayBuffer.
+Requirements: [Bun](https://bun.sh/), and a browser with SharedArrayBuffer and WebGPU
+(Chrome / Edge 113+) or WebGL2. WebGPU supports more graphics features.
 
 ```bash
 git clone https://github.com/jenissimo/bottleship
@@ -84,12 +79,7 @@ Open <http://localhost:5174>.
 
 [Development & self-hosting guide →](docs/development.md)
 
-Multiplayer uses an optional [LAN relay](docs/multiplayer.md) with WebSocket and
-HTTP polling. Virtual DirectPlay remains the default. Experimental native
-DirectPlay 8 hosting requires an explicit provider policy and a configured UDP
-listener; its current backend targets a Host with one remote Peer. See the
-[native Host setup and conformance guide](tools/lan-conformance/directplay8-com-host.md)
-for the supported scope and verification workflow.
+To play over the network on your own server, set up the [LAN relay](docs/multiplayer.md).
 
 ## Import your own games
 
@@ -137,17 +127,21 @@ BottleShip is free and open source. If it brought a game back to life for you, y
 
 ## Documentation
 
-- [WGB layers and AOT baking](docs/wgb-layers.md) — use store-only WGBs in the browser finalizer and CLI. Convert legacy Deflate bundles with `bun tools/wgb.ts repack game.wgb`.
+**Playing and packaging games**
 
-- [Architecture](docs/architecture.md) — how the engine fits together
 - [Compatibility](docs/compatibility.md) — tested titles and their status
 - [Importing games](docs/bundles.md) · [GOG import](docs/gog-import.md)
+- [Multiplayer](docs/multiplayer.md) — LAN rooms, voice chat and running a server
+- [Release notes](docs/releases/0.9.md) · [Versioning](docs/releases/README.md)
+
+**Developing BottleShip**
+
+- [Architecture](docs/architecture.md) — how the engine fits together
 - [Development & self-hosting](docs/development.md)
-- [Release notes](docs/releases/0.8.md) · [Versioning](docs/releases/README.md)
 - [Automation harness](docs/harness.md) — driving and observing games
-- [Multiplayer](docs/multiplayer.md) — virtual LAN, server setup and API coverage
-- [Child processes](docs/headless-child-processes.md) — execution, display routing and diagnostics
-- [Performance measurements](docs/performance.md) — workload and correctness contracts
+- [WGB layers](docs/wgb-layers.md) — translated code in a bundle, and the plan for patches and mods
+- [Child processes](docs/headless-child-processes.md) — games that start other programs
+- [Performance measurements](docs/performance.md)
 - [Contributing with coding agents](docs/contributing-with-ai.md)
 
 ## License & acknowledgements

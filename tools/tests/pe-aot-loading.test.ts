@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { SessionWorker } from "../../src/app/session-worker";
 import { launchPhase, launchPercent, workPercent } from "../../src/app/launch-progress";
 import { canSkipPeAot, peAotStageLabel, updatePeAotLoadingStatus, type PeAotLoadingStatus } from "../../src/app/pe-aot-loading";
-import type { PeAotProgress, PeAotStatus } from "../../src/worker/wwt/pe-aot-progress";
+import { createPeAotWorkReporter, type PeAotProgress, type PeAotStatus, type PeAotWork } from "../../src/worker/wwt/pe-aot-progress";
 
 function message(launchId: number, attempt: number, module: string, status: PeAotStatus): PeAotProgress {
     return { type: "pe_aot_progress", launchId, attempt, module, ...status };
@@ -28,6 +28,65 @@ describe("launch progress", () => {
         expect(workPercent({ stage: "optimize", completed: 64, total: 256 })).toBe(25);
         expect(workPercent({ stage: "emit", completed: 14400, total: 14417 })).toBe(99);
         expect(workPercent({ stage: "emit", completed: 14417, total: 14417 })).toBe(100);
+    });
+});
+
+describe("compiler progress updates", () => {
+    const DISCOVER = 0, LIFT = 1, OPTIMIZE = 2, EMIT = 3, INLINE = 4;
+    function record() {
+        const sent: PeAotWork[] = [];
+        let time = 0;
+        const reporter = createPeAotWorkReporter(work => sent.push(work), () => time);
+        return { sent, flush: reporter.flush, at: (ms: number, phase: number, completed: number, total = 0) => { time = ms; reporter.update(phase, completed, total); } };
+    }
+
+    test("shows inlining as work of unknown length when the last function is optimized", () => {
+        const { sent, at } = record();
+        at(0, OPTIMIZE, 0, 44944);
+        at(130, OPTIMIZE, 44864, 44944);
+        at(131, OPTIMIZE, 44928, 44944);
+        at(132, OPTIMIZE, 44944, 44944);
+        const last = sent.at(-1)!;
+        expect(last).toEqual({ stage: "inline", completed: 44944, total: undefined });
+        expect(workPercent(last)).toBeUndefined();
+        expect(peAotStageLabel(message(1, 1, "game.exe", { phase: "compiling", startedAt: 0, work: last }))).toBe("Inlining functions");
+
+        at(13_000, EMIT, 0, 44944);
+        expect(sent.at(-1)).toEqual({ stage: "emit", completed: 0, total: 44944 });
+    });
+
+    test("shows how far inlining is when the compiler reports it", () => {
+        const { sent, at } = record();
+        at(0, OPTIMIZE, 44944, 44944);
+        at(1, INLINE, 0, 44944);
+        at(400, INLINE, 9000, 12000);
+        const last = sent.at(-1)!;
+        expect(last).toEqual({ stage: "inline", completed: 9000, total: 12000 });
+        expect(workPercent(last)).toBe(75);
+        at(401, EMIT, 0, 44944);
+        expect(sent.at(-1)).toEqual({ stage: "emit", completed: 0, total: 44944 });
+    });
+
+    test("sends each stage change at once and limits updates within a stage", () => {
+        const { sent, at, flush } = record();
+        at(0, DISCOVER, 0);
+        at(50, DISCOVER, 4096);
+        at(60, LIFT, 0);
+        at(100, LIFT, 64);
+        at(184, LIFT, 128);
+        at(185, LIFT, 192);
+        at(200, LIFT, 256);
+        expect(sent.map(work => [work.stage, work.completed])).toEqual([["discover", 0], ["discover", 4096], ["lift", 0], ["lift", 192]]);
+        flush();
+        flush();
+        expect(sent.map(work => work.completed)).toEqual([0, 4096, 0, 192, 256]);
+    });
+
+    test("does not take an empty module or an unknown phase for finished work", () => {
+        const { sent, at } = record();
+        at(0, OPTIMIZE, 0, 0);
+        at(1, 7, 1, 1);
+        expect(sent).toEqual([{ stage: "optimize", completed: 0, total: undefined }]);
     });
 });
 

@@ -533,6 +533,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     // Profiling
     private prevPresentTime: number = 0;
     private presentCount: number = 0;
+    // Stats can arrive mid-frame. Only requested includes refused and programmable draws.
+    readonly lastPresentedDraws = { requested: 0, encoded: 0, merged: 0, pending: 0 };
 
     // Debug GPU panel frame snapshot (same shape as the D3D9 device's).
     private frameIdCounter = 0;
@@ -896,7 +898,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     private getGpuDevice(): GPUDevice | null {
         const backend = System.getInstance().services.render.getBackend();
-        if (backend?.kind === "webgpu") {
+        if (WebGPUBackend.supports(backend)) {
             return (backend as WebGPUBackend).getDevice() ?? null;
         }
         return null;
@@ -1054,7 +1056,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         let layout = this.directFvfLayouts.get(key);
         if (layout === undefined) {
             if (this.directFvfLayouts.size >= 128) this.directFvfLayouts.clear();
-            layout = makeDirectVertexLayout(fvf, [sourceStride]);
+            layout = makeDirectVertexLayout(fvf, [sourceStride], undefined, this.renderer.maxDirectVertexStride);
             this.directFvfLayouts.set(key, layout);
         }
         const bytes = vertexCount * sourceStride;
@@ -1088,7 +1090,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         let layout = variants.get(strideKey);
         if (layout === undefined) {
             if (variants.size >= 16) variants.clear();
-            layout = makeDirectVertexLayout(this.syntheticDeclFvf, strides, this.declInterleave);
+            layout = makeDirectVertexLayout(this.syntheticDeclFvf, strides, this.declInterleave, this.renderer.maxDirectVertexStride);
             variants.set(strideKey, layout);
         }
         return layout && directVertexBytes(layout, vertexCount) <= (8 << 20)
@@ -1284,14 +1286,18 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             this.declStreamStrides = [];
             return;
         }
-        const mapped = declToSyntheticFvf(vs.decl, vs.declStride);
+        // The declaration is immutable. Warn about a lossy mapping once per shader object.
+        let mapped = vs.ffpMapping;
+        if (!mapped) {
+            mapped = vs.ffpMapping = declToSyntheticFvf(vs.decl, vs.declStride);
+            if (!mapped.faithful) {
+                Logger.warn(LogCategory.SYSTEM, "D3D8: decl-only layout may not map faithfully to FVF");
+            }
+        }
         this.syntheticDeclFvf = mapped.fvf;
         this.syntheticDeclStride = mapped.stride;
         this.declInterleave = mapped.interleave ?? null;
         this.declStreamStrides = vs.streamStrides;
-        if (!mapped.faithful) {
-            Logger.warn(LogCategory.SYSTEM, "D3D8: decl-only layout may not map faithfully to FVF");
-        }
     }
 
     private initDefaultStates(): void {
@@ -3023,7 +3029,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private noteDrawForDebug(primitiveType: number, numVerts: number, numIndices?: number): void {
         this.frameSnapshot.drawCalls++;
         this.frameSnapshot.frameId = ++this.frameIdCounter;
-        this.frameSnapshot.lastDraw = { api: "d3d8", primitiveType, numVerts, numIndices, timestamp: Date.now() };
+        const last = this.frameSnapshot.lastDraw;
+        if (last) {
+            last.primitiveType = primitiveType;
+            last.numVerts = numVerts;
+            last.numIndices = numIndices;
+            last.timestamp = Date.now();
+        } else {
+            this.frameSnapshot.lastDraw = { api: "d3d8", primitiveType, numVerts, numIndices, timestamp: Date.now() };
+        }
     }
 
     // ── Draws ────────────────────────────────────────────────────────────────────────
@@ -3888,7 +3902,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
             const system = System.getInstance();
             const backend = system.services.render.getBackend();
-            if (!backend || backend.kind !== "webgpu") {
+            if (!WebGPUBackend.supports(backend)) {
                 this.renderer.endFrameForPresent();
                 return 0;
             }
@@ -4038,6 +4052,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.frameSnapshot.drawCalls = 0;
         const render = system.services.render;
         if (this.role === "render") {
+            const ledger = this.lastPresentedDraws;
+            ledger.requested = this.frameSnapshot.frameId;
+            ledger.encoded = this.renderer.renderStats.encodedDrawCalls;
+            ledger.merged = this.renderer.renderStats.mergedExtraDraws;
+            ledger.pending = this.renderer.pendingBatchDraws;
             render.notifyCanvasPresent("d3d8");
             return;
         }
@@ -4136,7 +4155,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** Debug GPU panel frame snapshot (drawCalls reset each Present, like D3D9). */
     getFrameSnapshot() {
-        return { ...this.frameSnapshot };
+        const snapshot = { ...this.frameSnapshot };
+        if (snapshot.lastDraw) snapshot.lastDraw = { ...snapshot.lastDraw };
+        return snapshot;
     }
 }
 

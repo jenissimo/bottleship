@@ -1,17 +1,19 @@
 // Trap-free guest x86 for the kernel32 exports whose whole contract is a TEB field:
+// GetCurrentThreadId/GetCurrentProcessId (ClientId at TEB+0x20),
 // GetLastError/SetLastError (TEB+0x34), TlsGetValue/TlsSetValue (the TLS array at
 // native inline/expansion slots) and FlsGetValue/FlsSetValue (RTL_FLS_DATA at TEB+0xFB4). The JS handlers,
 // the WASM hypercalls and these stubs all read and write those same fields through the
 // calling thread's FS base, so there is one store per thread and nothing to synchronise.
 // Caller: pe-loader (first kernel32 import), via ThunkMemoryManager.stubAllocator.
-// Executed against the JS paths in tools/tests/teb-stubs.test.ts.
+// Executed against the JS paths in tools/tests/teb-stubs.test.ts and teb-client-id-stubs.test.ts.
 
 import { Logger, LogCategory } from '../../core/logger';
 import type { StubAllocator } from '../../core/thunking/thunk-memory-manager';
 import { FLS_DATA_SLOTS_OFFSET, FLS_INDEX_LIMIT, TEB_OFFSETS, TLS_INDEX_LIMIT } from '../../core/teb-manager';
 
 export type TebStubName =
-    'getLastErrorStub' | 'setLastErrorStub' | 'tlsGetValueStub' | 'tlsSetValueStub' | 'flsGetValueStub' | 'flsSetValueStub';
+    'getLastErrorStub' | 'setLastErrorStub' | 'tlsGetValueStub' | 'tlsSetValueStub' | 'flsGetValueStub' | 'flsSetValueStub'
+    | 'currentThreadIdStub' | 'currentProcessIdStub';
 
 export type TebInlineStubs = Record<TebStubName, number> & { regionBase: number; regionEnd: number };
 
@@ -23,6 +25,8 @@ export const TEB_STUB_EXPORTS: Readonly<Record<string, TebStubName>> = {
     tlssetvalue: 'tlsSetValueStub',
     flsgetvalue: 'flsGetValueStub',
     flssetvalue: 'flsSetValueStub',
+    getcurrentthreadid: 'currentThreadIdStub',
+    getcurrentprocessid: 'currentProcessIdStub',
 };
 
 /** functionIds the stubs OUT with when they cannot answer in guest code: a thread with no
@@ -35,8 +39,8 @@ export interface TebStubTraps {
 }
 
 const ERROR_INVALID_PARAMETER = 87;
-/** Six stubs including native inline/expansion selectors; bounds checked per emission. */
-const REGION_SIZE = 384;
+/** Eight stubs including native inline/expansion selectors; bounds checked per emission. */
+const REGION_SIZE = 400;
 
 /**
  * Emit the stubs. Windows semantics, which the JS handlers implement identically:
@@ -47,6 +51,7 @@ const REGION_SIZE = 384;
  *  - FlsGetValue: index 0 or >= FLS_MAXIMUM_AVAILABLE, or no FLS block yet ->
  *    ERROR_INVALID_PARAMETER, 0; otherwise LastError = 0, return the slot.
  *  - FlsSetValue: bad index -> ERROR_INVALID_PARAMETER, FALSE; otherwise store, TRUE.
+ *  - GetCurrentThreadId / GetCurrentProcessId: the ClientId the TEB was created with.
  * All are stdcall. Only EAX/ECX/EDX and EFLAGS are touched (caller-saved). No shared state:
  * every access is through the calling thread's FS, so a preemption anywhere inside is safe.
  */
@@ -177,14 +182,24 @@ export function writeTebStubs(
         bind(noBlock); trap(traps.flsSetValue, 8);
     }
 
+    // DWORD GetCurrentThreadId(void) / GetCurrentProcessId(void): mov eax, fs:[ClientId] ; ret
+    const currentThreadIdStub = off;
+    movEaxFs(TEB_OFFSETS.clientIdThread);
+    w(0xC3);
+    const currentProcessIdStub = off;
+    movEaxFs(TEB_OFFSETS.clientIdProcess);
+    w(0xC3);
+
     Logger.log(LogCategory.SYSTEM,
         `TEB stubs emitted (${off - base}B) at 0x${base.toString(16)}: GetLastError=0x${getLastErrorStub.toString(16)} ` +
         `SetLastError=0x${setLastErrorStub.toString(16)} TlsGetValue=0x${tlsGetValueStub.toString(16)} ` +
         `TlsSetValue=0x${tlsSetValueStub.toString(16)} FlsGetValue=0x${flsGetValueStub.toString(16)} ` +
-        `FlsSetValue=0x${flsSetValueStub.toString(16)}`);
+        `FlsSetValue=0x${flsSetValueStub.toString(16)} GetCurrentThreadId=0x${currentThreadIdStub.toString(16)} ` +
+        `GetCurrentProcessId=0x${currentProcessIdStub.toString(16)}`);
 
     return {
         getLastErrorStub, setLastErrorStub, tlsGetValueStub, tlsSetValueStub, flsGetValueStub, flsSetValueStub,
+        currentThreadIdStub, currentProcessIdStub,
         regionBase: base, regionEnd: base + regionSize,
     };
 }

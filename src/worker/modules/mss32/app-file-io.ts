@@ -30,13 +30,10 @@ export const AIL_FILE_SEEK_END = 2;
 
 /** Bytes per read callback. Large enough that a multi-MB stream costs a handful
  *  of round trips, small enough to keep one guest-visible buffer modest. */
-const READ_CHUNK = 256 * 1024;
+export const READ_CHUNK = 256 * 1024;
 
-/** Refuse to whole-file a stream larger than this — a decode buffer that size is not
- *  a stream, and failing loudly beats silently truncating one. Sized to admit a
- *  CD-era encoded radio bank, which the browser decoder still takes as one buffer;
- *  the peak cost is roughly twice this while the chunks are copied into one array. */
-const MAX_WHOLE_FILE = 96 * 1024 * 1024;
+/** Bound the app's declared size before reserving a host buffer for an encoded image. */
+export const MAX_WHOLE_FILE = 96 * 1024 * 1024;
 
 /** One guest call in a chain: stdcall `fn(args…)`, result delivered to the yield. */
 export interface GuestCall {
@@ -51,7 +48,7 @@ export type GuestCallChain = Generator<GuestCall, number, number>;
 
 export function hasAppFileCallbacks(ctx: MSSContext): boolean {
     const cb = ctx.fileCallbacks;
-    return !!cb && cb.open !== 0 && cb.read !== 0 && cb.seek !== 0;
+    return !!cb && cb.open !== 0 && cb.close !== 0 && cb.read !== 0 && cb.seek !== 0;
 }
 
 /**
@@ -67,78 +64,57 @@ export function runGuestCallChain(
     stackCleanup: number,
     source: string,
     chain: GuestCallChain,
+    onAbandon?: () => void,
 ): ThunkResult | number {
     const cm = ctx.process?.dispatcher?.callbackManager;
     if (!cm) {
         Logger.error(LogCategory.SYSTEM, `MSS32: ${source}: no callback manager — cannot drive app callbacks`);
-        return abandon(chain);
+        return abandon(chain, onAbandon);
     }
 
-    let step = chain.next();
+    const step = chain.next();
     if (step.done) return step.value >>> 0;
 
     const frameId = cm.saveSuspendedThunkContext(thunkCtx, stackCleanup, source);
     if (!frameId) {
         Logger.error(LogCategory.SYSTEM, `MSS32: ${source}: could not park the caller — app callbacks not driven`);
-        return abandon(chain);
+        return abandon(chain, onAbandon);
     }
 
-    let firstCallbackId = 0;
-
-    const issue = (call: GuestCall): void => {
-        let callbackId = 0;
+    // Hand off while the current callback still owns the frame. If dispatch fails,
+    // returning a value lets CallbackManager perform the original thunk's RET N.
+    const resume = (eax: number): number | null => {
+        const next = chain.next(eax >>> 0);
+        if (next.done) return next.value >>> 0;
+        return issue(next.value) ? null : abandon(chain, onAbandon);
+    };
+    const issue = (call: GuestCall): number => {
         try {
-            ({ callbackId } = cm.invokeCallback(
-                call.fn,
-                call.args,
-                0,
-                (eax: number) => {
-                    step = chain.next(eax >>> 0);
-                    return step.done ? (step.value >>> 0) : null;
-                },
-                false,
-                `${source}:${call.label}`,
-                frameId,
-            ));
+            return cm.invokeCallback(call.fn, call.args, 0, resume, false, `${source}:${call.label}`, frameId).callbackId;
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `MSS32: ${source}: ${call.label} invoke threw: ${e}`);
-            callbackId = 0;
+            return 0;
         }
-        if (!callbackId) {
-            // The frame is parked with nothing left to wake it. Releasing it is what
-            // unpins the owning thread — without this the thread waits forever for a
-            // callback nobody will issue, and the leaked frame also makes the
-            // dispatcher skip its auto-save for the NEXT suspending thunk anywhere.
-            cm.abandonSuspendedFrame(frameId);
-            abandon(chain);
-            return;
-        }
-        const invocation = cm.getPendingCallback(callbackId);
-        if (invocation) {
-            invocation.enumerationState = {
-                continueEnumeration: () => { if (!step.done) issue(step.value as GuestCall); },
-                finishEnumeration: () => { },
-            };
-        }
-        if (!firstCallbackId) firstCallbackId = callbackId;
     };
 
-    issue(step.value as GuestCall);
+    const firstCallbackId = issue(step.value);
     if (!firstCallbackId) {
         cm.abandonSuspendedFrame(frameId);
-        return 0;
+        return abandon(chain, onAbandon);
     }
 
     return { value: 0, suspendedForCallback: true, callbackId: firstCallbackId, stackCleanup };
 }
 
-/** Let the generator's `finally` release its guest scratch, and take its value. */
-function abandon(chain: GuestCallChain): number {
+/** A generator abandoned before its first next() never enters its own finally. */
+function abandon(chain: GuestCallChain, onAbandon?: () => void): number {
     try {
         const r = chain.return(0);
         return (typeof r.value === "number" ? r.value : 0) >>> 0;
     } catch {
         return 0;
+    } finally {
+        onAbandon?.();
     }
 }
 
@@ -151,8 +127,8 @@ export function* readWholeFileViaApp(
     namePtr: number,
     what: string,
     maxBytes = 0,
+    cb = ctx.fileCallbacks!,
 ): Generator<GuestCall, Uint8Array | null, number> {
-    const cb = ctx.fileCallbacks!;
     // handle out-param (4 bytes) + the read buffer the app writes into.
     const scratch = ctx.process.memory.alloc(4 + READ_CHUNK);
     if (!scratch) {
@@ -180,7 +156,7 @@ export function* readWholeFileViaApp(
             want = 0;
         }
 
-        const chunks: Uint8Array[] = [];
+        let data: Uint8Array | undefined;
         let total = 0;
         while (total < want) {
             const ask = Math.min(READ_CHUNK, want - total);
@@ -191,14 +167,24 @@ export function* readWholeFileViaApp(
                 Logger.error(LogCategory.SYSTEM, `MSS32: app read buffer out of range for "${what}"`);
                 break;
             }
-            chunks.push(mem.slice(buffer, buffer + got));
+            // A short first read is already the whole result, even if seek overreported.
+            if (!data) {
+                try {
+                    data = new Uint8Array(got < ask ? got : want);
+                } catch {
+                    // The guest still owns an open file. Issue its close callback below.
+                    Logger.error(LogCategory.SYSTEM, `MSS32: cannot allocate an image for "${what}"`);
+                    break;
+                }
+            }
+            data.set(mem.subarray(buffer, buffer + got), total);
             total += got;
             if (got < ask) break;
         }
 
         yield { fn: cb.close, args: [handle], label: "close" };
 
-        if (total === 0) {
+        if (!data) {
             Logger.error(LogCategory.SYSTEM,
                 `MSS32: app file callbacks returned 0 bytes for "${what}" (reported size ${size})`);
             return null;
@@ -209,10 +195,8 @@ export function* readWholeFileViaApp(
         }
         Logger.log(LogCategory.SYSTEM, `MSS32: read ${total} bytes of "${what}" through the app's file callbacks`);
 
-        const out = new Uint8Array(total);
-        let at = 0;
-        for (const c of chunks) { out.set(c, at); at += c.length; }
-        return out;
+        // Do not pin an oversized backing store after a later short read.
+        return total === data.length ? data : data.slice(0, total);
     } finally {
         ctx.process.memory.free(scratch);
     }

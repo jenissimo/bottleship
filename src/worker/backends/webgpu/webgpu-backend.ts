@@ -15,6 +15,7 @@ import {
 } from "./shared/present-geometry";
 
 import { instrumentGpuDeviceCensus } from "./shared/gpu-memory-census";
+import { pipelineLibrary } from "./shared/pipeline-library";
 
 /** A placement with no area: nothing of the source is drawn. */
 const NOTHING: readonly [number, number, number, number] = [0, 0, 0, 0];
@@ -28,7 +29,26 @@ const RECREATE_BACKOFF_MS = [0, 100, 250, 500, 1000, 2000];
 const OVERLAY_DEST_SCRATCH = new Float32Array(24);
 
 export class WebGPUBackend implements RenderBackend {
-    readonly kind = "webgpu";
+    static supports(backend: RenderBackend | null | undefined): backend is WebGPUBackend {
+        return backend?.kind === "webgpu" || backend?.kind === "webgl2";
+    }
+
+    private webgl2 = false;
+    get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
+
+    async initializeWebGL2(canvas: OffscreenCanvas, handoff = false): Promise<void> {
+        const { createWebGL2Device } = await import("../webgl2/device");
+        const { context, device } = await createWebGL2Device(canvas, handoff);
+        this.webgl2 = true;
+        this.context = context;
+        this.format = "rgba8unorm";
+        this.device = device;
+        this.queue = device.queue;
+        this.bcSupported = false;
+        this.configureContext();
+        this.createDeviceResources();
+    }
+
     private device: GPUDevice | null = null;
     private queue: GPUQueue | null = null;
     private context: GPUCanvasContext | null = null;
@@ -86,7 +106,7 @@ export class WebGPUBackend implements RenderBackend {
     private forcingLoss = false;
 
     async initialize(canvas: OffscreenCanvas): Promise<void> {
-        if (!("gpu" in navigator)) {
+        if (!navigator.gpu) {
             throw new Error("WebGPU unavailable: navigator.gpu is absent — this browser/worker does not expose the WebGPU API.");
         }
         const device = await this.requestDevice();
@@ -104,6 +124,12 @@ export class WebGPUBackend implements RenderBackend {
 
     /** Replace only the presentation surface: textures, pipelines and guest state survive. */
     attachCanvas(canvas: OffscreenCanvas): void {
+        if (this.webgl2) {
+            (this.context as GPUCanvasContext & { attach(target: OffscreenCanvas): void }).attach(canvas);
+            this.screenMirror?.destroy();
+            this.screenMirror = null;
+            return;
+        }
         const context = canvas.getContext('webgpu') as GPUCanvasContext | null;
         if (!context || !this.device) throw new Error('Cannot attach child display without a WebGPU context/device');
         this.context?.unconfigure();
@@ -145,6 +171,7 @@ export class WebGPUBackend implements RenderBackend {
     private async adoptDevice(device: GPUDevice): Promise<void> {
         // Byte census for harness `footprint` (estimates; see gpu-memory-census.ts).
         instrumentGpuDeviceCensus(device);
+        pipelineLibrary.attach(device);
         this.device = device;
         this.bcSupported = device.features.has("texture-compression-bc");
         this.queue = device.queue;

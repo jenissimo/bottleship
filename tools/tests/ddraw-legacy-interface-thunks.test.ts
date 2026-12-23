@@ -307,8 +307,11 @@ describe("legacy writable surface locks", () => {
         expect(h.surfaceState.mode).toBe("CPU");
         expect(h.surfaceState.everLocked).toBe(true);
 
-        // Release the synthetic lease so it cannot leak into later tests.
+        // A small cursor restore must not limit the subsequent full-buffer upload.
+        h.surfaceState.dirtyRegion = { left: 1, top: 1, right: 3, bottom: 3 };
+        h.view.setUint32(SURFACE_BITS + 7 * 32 + 7 * 4, 0xff123456, true);
         expect(h.call(h.surf, "IDirectDrawSurface_Unlock", SURFACE_PTR, SURFACE_BITS)).toBe(DD_OK);
+        expect(h.surfaceState.dirtyRegion).toEqual({ left: 0, top: 0, right: 8, bottom: 8 });
     });
 });
 

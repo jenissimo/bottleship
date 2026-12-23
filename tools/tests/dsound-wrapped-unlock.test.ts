@@ -192,6 +192,37 @@ test("an active wrapped lock survives a session save and load, then commits both
     }
 });
 
+test("loads a v4 section as it is, open lock included", async () => {
+    const original = setup(1);
+    const span = original.lock(4096, 256);
+    original.mem.fill(0x34, span[0], span[0] + span[1]);
+    const source = savestateFixture(original.ds, original.mem);
+    const saved = await captureSession(source.target, new Set(), undefined, source.participants);
+    const state = decodeSavestate(saved.bytes);
+    const legacy = state.header.key.participants.dsound = { version: 4, schemaHash: "377e49a82789f81a" };
+
+    const restored = setup(1);
+    const destination = savestateFixture(restored.ds, restored.mem);
+    const check = checkSavestate(destination.target, encodeSavestate(state), destination.participants);
+    expect(check.reasons).toEqual([]);
+    legacy.schemaHash = "unrecognized";
+    expect(checkSavestate(destination.target, encodeSavestate(state), destination.participants).ok).toBe(false);
+
+    const chunks = new MemoryChunkStore();
+    await writeRamChunks(saved.pending, chunks);
+    const oldPost = globalThis.postMessage;
+    globalThis.postMessage = () => {};
+    try {
+        await restoreSession(destination.target, check.state, chunks, destination.participants);
+        expect(restored.ds.captureSavestate()).toEqual(original.ds.captureSavestate());
+        original.unlock(span);
+        restored.unlock(span);
+        expect(restored.ds.captureSavestate()).toEqual(original.ds.captureSavestate());
+    } finally {
+        globalThis.postMessage = oldPost;
+    }
+});
+
 test("a lock at the end of the buffer retains the Unlock fallback range", () => {
     const original = setup(1);
     const span = original.lock(SIZE, 16);

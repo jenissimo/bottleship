@@ -10,6 +10,7 @@
 
 import type { LogCategory } from "../../core/logger";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
+import type { EntryGate } from "./queue-walk";
 import type { SplitDevice } from "./types";
 
 /** Returned by a request handler that will answer through `ctx.reply` instead. */
@@ -46,6 +47,9 @@ export interface RenderTwinHost {
     postFrame(slot: number, bitmap: ImageBitmap, meta: unknown): void;
     /** Run the front's WBUF handler registration and keep only the ring handlers, by name. */
     captureRingHandlers(register: (dispatcher: never) => void): void;
+    /** Ask `gate` before every ring entry of the handler `name` ("dll:function"). The recorded
+     *  calls have SplitDevice.splitReplayGate. */
+    gateRingHandler(name: string, gate: EntryGate): void;
     /** A query readback settled: report what became answerable. */
     scheduleQueryResults(): void;
 }

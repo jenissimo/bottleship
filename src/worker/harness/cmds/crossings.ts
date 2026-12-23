@@ -1,6 +1,6 @@
 /**
- * crossingCensus / crossingCost — the guest→host boundary, counted and priced
- * (plan/v86-perf/PLAN.md H and R0: "crossings per frame by class, cost by slope").
+ * crossingCensus / crossingCost — the guest→host boundary, counted and priced:
+ * crossings per frame by class, cost by slope.
  *
  * crossingCensus({phase:'arm'}) → drive → crossingCensus({phase:'read', top?}) reports, per
  * presented frame, every tier a guest call can take out of compiled code:

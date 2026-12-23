@@ -42,9 +42,9 @@ import { d3dColorToGpu } from "./d3d9-blend";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {DepthColorPadding, type PaddedColorSource} from './depth-color-padding';
+import { PipelineBuilds, type PipelineBuild } from "./pipeline-builds";
 
 export interface PipelineInfo {
-    pipeline: GPURenderPipeline;
     hasTexture: boolean;
     /** Programmable (VS/PS) pipelines bind via per-draw BindProgrammable. */
     programmable: boolean;
@@ -67,7 +67,12 @@ export interface PipelineInfo {
     /** Optional exact-instancing variant. It differs only in binding 0 (VS constants in
      * instance-indexed read-only storage); the recorder continues to name the normal id. */
     megaBatch?: { pipeline: GPURenderPipeline; vsSlotBytes: number };
+    /** Builds `megaBatch`; present until the first run that asks for the variant. */
+    buildMegaBatch?: MegaBatchBuild;
 }
+
+/** Makes the variant and hands it to `attach`, at once or when the driver has finished it. */
+type MegaBatchBuild = (attach: (pipeline: GPURenderPipeline, vsSlotBytes: number) => void) => void;
 
 /** Vertex-buffer slots the encoder tracks; D3D9 advertises 16 streams. */
 const MAX_VB_SLOTS = 16;
@@ -552,7 +557,11 @@ interface PassRingEntry {
 
 export class D3D9BackendExecutor {
     private backend: WebGPUBackend;
-    private pipelines: GPURenderPipeline[] = [];
+    /** By id; undefined until pipelineBuilds has built the pipeline. */
+    private pipelines: (GPURenderPipeline | undefined)[] = [];
+    readonly pipelineBuilds = new PipelineBuilds((id, pipeline) => { this.pipelines[id] = pipeline; });
+    /** The owner asks pipelineBuilds.sideBySide() before each encode (the render worker). */
+    mayWaitForPipelines = false;
     retireCountedQuery(id: number): void {
         this.preciseOcclusion?.active.delete(id);
         this.preciseOcclusion?.retire(id);
@@ -580,7 +589,7 @@ export class D3D9BackendExecutor {
         });
         const variantId = this.pipelines.length;
         this.pipelines.push(pipeline);
-        this.pipelineInfo.push({...this.pipelineInfo[id]!,pipeline});
+        this.pipelineInfo.push({...this.pipelineInfo[id]!});
         this.countingPipelines.set(key,variantId);
         return variantId;
     }
@@ -1079,6 +1088,7 @@ export class D3D9BackendExecutor {
         this.renderBundleVsBuffer = null;
         this.renderBundlePsBuffer = null;
         this.pipelines = [];
+        this.pipelineBuilds.drop();
         this.pipelineInfo = [];
         this.countingRecipes.clear();
         this.countingPipelines.clear();
@@ -1170,11 +1180,16 @@ export class D3D9BackendExecutor {
         this.autoLayouts = [];
     }
 
+    buildsPipelinesLater(): boolean {
+        return this.mayWaitForPipelines
+            && (globalThis as { __noAsyncPipelines?: boolean }).__noAsyncPipelines !== true;
+    }
+
     /**
-     * Register a pipeline and return its ID
+     * Register a pipeline and return its ID. Throws what a synchronous build throws.
      */
     registerPipeline(
-        pipeline: GPURenderPipeline,
+        build: PipelineBuild,
         hasTexture: boolean,
         programmable = false,
         ffpStageCount = 1,
@@ -1182,12 +1197,15 @@ export class D3D9BackendExecutor {
         attrEnds: number[] = [],
         arenaIdentity?: string,
         ffpCubeMask = 0,
-        countingRecipe?: { descriptor: GPURenderPipelineDescriptor; source: string },
+        source?: string,
     ): number {
+        const later = this.buildsPipelinesLater();
+        const pipeline = later ? undefined : build.now();
         const id = this.pipelines.length;
         this.pipelines.push(pipeline);
-        if (countingRecipe) this.countingRecipes.set(id, countingRecipe);
-        this.pipelineInfo.push({ pipeline, hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
+        if (later) this.pipelineBuilds.note(id, build);
+        if (source !== undefined) this.countingRecipes.set(id, { descriptor: build.descriptor, source });
+        this.pipelineInfo.push({ hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
         if (programmable && arenaIdentity !== undefined) {
             this.arenaPipelinesByIdentity.set(arenaIdentity, id);
         }
@@ -1205,11 +1223,25 @@ export class D3D9BackendExecutor {
         }
     }
 
-    attachMegaBatchPipeline(pipelineId: number, pipeline: GPURenderPipeline, vsSlotBytes: number): void {
+    deferMegaBatchPipeline(pipelineId: number, build: MegaBatchBuild): void {
         const info = this.pipelineInfo[pipelineId];
-        if (!info?.programmable || vsSlotBytes <= 0 || (vsSlotBytes & 15) !== 0) return;
-        info.megaBatch = { pipeline, vsSlotBytes };
-        this.metrics.megaBatchPipelineBuilds++;
+        if (info?.programmable) info.buildMegaBatch = build;
+    }
+
+    /** The variant for an arena run, its build started by the first request; until it is there the
+     *  run draws with the base pipeline. A refused build is not retried. */
+    megaBatchVariant(pipelineId: number): PipelineInfo["megaBatch"] {
+        const info = this.pipelineInfo[pipelineId];
+        const build = info?.buildMegaBatch;
+        if (build && this.megaBatchEnabled()) {
+            info.buildMegaBatch = undefined;
+            build((pipeline, vsSlotBytes) => {
+                if (vsSlotBytes <= 0 || (vsSlotBytes & 15) !== 0) return;
+                info.megaBatch = { pipeline, vsSlotBytes };
+                this.metrics.megaBatchPipelineBuilds++;
+            });
+        }
+        return info?.megaBatch;
     }
 
     /** Discard frame-local arena identity links when submitFrame refuses before execute(). */
@@ -1863,7 +1895,7 @@ export class D3D9BackendExecutor {
         let requestedSlots = 0;
         for (let runIndex = 0; runIndex < frame.arenaIndexedRuns.length; runIndex++) {
             const run = frame.arenaIndexedRuns[runIndex]!;
-            const mega = this.pipelineInfo[run.pipelineId]?.megaBatch;
+            const mega = this.megaBatchVariant(run.pipelineId);
             if (!mega) {
                 this.metrics.megaBatchRunsWithoutPipeline++;
                 continue;
@@ -2219,6 +2251,10 @@ export class D3D9BackendExecutor {
     getMetrics(): typeof this.metrics & {
         megaBatchRuntimeEnabled: number;
         megaBatchPipelinesLive: number;
+        pipelineBuildsSideBySide: number;
+        pipelineBuildWaits: number;
+        pipelineBuildWaitMs: number;
+        pipelineBuildsOnTheSpot: number;
         arenaRunCommands: number;
         arenaRunExpectedPairs: number;
         arenaRunExecutedPairs: number;
@@ -2237,6 +2273,10 @@ export class D3D9BackendExecutor {
             megaBatchPipelinesLive: this.pipelineInfo.reduce(
                 (count, info) => count + (info.megaBatch ? 1 : 0), 0,
             ),
+            pipelineBuildsSideBySide: this.pipelineBuilds.stats.sideBySide,
+            pipelineBuildWaits: this.pipelineBuilds.stats.waits,
+            pipelineBuildWaitMs: this.pipelineBuilds.stats.waitMs,
+            pipelineBuildsOnTheSpot: this.pipelineBuilds.stats.onTheSpot,
             arenaRunCommands: this.arenaDrainStats.arenaRunCommands,
             arenaRunExpectedPairs: this.arenaDrainStats.arenaRunExpectedPairs,
             arenaRunExecutedPairs: this.arenaDrainStats.arenaRunExecutedPairs,
@@ -2296,6 +2336,7 @@ export class D3D9BackendExecutor {
         this.metrics.renderBundleFastRejectConstantPsOffset = 0;
         this.metrics.renderBundleFastRejectConstantEndCursor = 0;
         this.metrics.megaBatchPipelineBuilds = 0;
+        this.pipelineBuilds.resetStats();
         this.metrics.megaBatchBatches = 0;
         this.metrics.megaBatchLogicalDraws = 0;
         this.metrics.megaBatchPhysicalDraws = 0;
@@ -3216,6 +3257,7 @@ export class D3D9BackendExecutor {
          *  swap-chain offscreen and the canvas-copy / overlay compositing is skipped (RT passes
          *  never present). */
         target?: {
+            feedback?: import("./color-snapshot").D3D9ColorSnapshot;
             /** Sparse attachment list: null preserves a D3D9-disabled MRT slot. */
             colorViews: Array<GPUTextureView | null>;
             /** Exact sparse format layout used by pipelines and render bundles. */
@@ -3236,6 +3278,8 @@ export class D3D9BackendExecutor {
             multisampleDepth?: { texture: GPUTexture; view: GPUTextureView };
             /** Use an sRGB view of the offscreen attachment for D3DRS_SRGBWRITEENABLE. */
             srgbWrite?: boolean;
+            /** Size of the explicit slot-0 texture; null when slot 0 is the backbuffer. */
+            colorExtent: { width: number; height: number } | null;
             depthExtent?: { width: number; height: number };
             colorSources?: Array<PaddedColorSource|null>;
         } | null,
@@ -3267,6 +3311,7 @@ export class D3D9BackendExecutor {
             frame.releaseTemporaryBuffers();
             return;
         }
+        this.pipelineBuilds.finish();
         if (this.renderBundleDevice !== device) {
             this.clearRenderBundleCache();
             this.renderBundleDevice = device;
@@ -3450,6 +3495,7 @@ export class D3D9BackendExecutor {
 
             // Create command encoder
             const encoder = device.createCommandEncoder();
+            target?.feedback?.encode(encoder);
             let hasQuery = (this.preciseOcclusion?.active.size ?? 0) > 0;
             for (let i=0;!hasQuery && i<frame.commandCount;i++) hasQuery = frame.commandTypes[i] === RenderCommandType.BeginOcclusionQuery;
             // WBUF pair-runs are arena-authoritative commands even when the broader per-draw
@@ -3673,8 +3719,10 @@ export class D3D9BackendExecutor {
                     this.preciseOcclusion.begin(frame.commandA[i] >>> 0);
                 countingIds = [...this.preciseOcclusion.active];
                 if (countingIds.length > 0) {
-                    const firstColor = passMultisample?.colorTexture ?? target?.colorSources?.find(t=>t)?.texture ?? this.offscreenTexture!;
-                    countingTexture = this.preciseOcclusion.target(padded?.depthExtent?.width ?? firstColor.width,padded?.depthExtent?.height ?? firstColor.height,passMultisample?.sampleCount ?? 1);
+                    // WebGPU drops the whole submission when attachments differ in size.
+                    const extent = padded?.depthExtent ?? passMultisample?.colorTexture
+                        ?? target?.colorExtent ?? this.offscreenTexture!;
+                    countingTexture = this.preciseOcclusion.target(extent.width, extent.height, passMultisample?.sampleCount ?? 1);
                     colorAttachments.push({view:countingTexture.createView(),loadOp:'clear',storeOp:'store',clearValue:{r:0,g:0,b:0,a:0}});
                 }
             }
@@ -5619,7 +5667,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
             // frame-level group has to be built for the same mask and hand that stage a cube
             // view — the single texture it knows is stage 0's 2-D one.
             const frameCubeMask = info?.ffpCubeMask ?? 0;
-            const layout = shared ? this.getFfpLayout(frameCubeMask).bindGroupLayout : pipeline.getBindGroupLayout(0);
+            const layout = shared ? this.getFfpLayout(frameCubeMask).bindGroupLayout : pipeline!.getBindGroupLayout(0);
             const entries: GPUBindGroupEntry[] = [
                 { binding: 0, resource: { buffer: activeBuffer } }
             ];
@@ -5867,7 +5915,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
     private getAutoLayout(pipelineId: number): GPUBindGroupLayout {
         let l = this.autoLayouts[pipelineId];
         if (!l) {
-            l = this.pipelines[pipelineId].getBindGroupLayout(0);
+            l = this.pipelines[pipelineId]!.getBindGroupLayout(0);
             this.autoLayouts[pipelineId] = l;
         }
         return l;

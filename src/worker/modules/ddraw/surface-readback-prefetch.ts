@@ -1,5 +1,5 @@
 /**
- * Version-validated GPU→CPU readback prefetch (plan/surface-readback.md R-D).
+ * Version-validated GPU→CPU readback prefetch.
  *
  * Surfaces that have been read-Locked become candidates. After a real GPU write,
  * kick syncToCPU without awaiting. On Lock, await the in-flight promise when its

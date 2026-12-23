@@ -56,6 +56,7 @@ test("normal non-present submissions retire MSAA attachments after submit", () =
     executor.setGuestBackbufferSize(64, 64);
     executor.execute(new RenderFrame(), {} as never, null, false, undefined, {
         colorViews: [host.offscreenView],
+        colorExtent: { width: 64, height: 64 },
         depthView: host.depthView,
         backbuffer: false,
     });

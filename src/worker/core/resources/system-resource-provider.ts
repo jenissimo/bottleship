@@ -1,11 +1,11 @@
 /**
- * System Resource Provider - унифицированная система управления ресурсами
+ * System Resource Provider - unified management of system resources
  *
- * Заменяет HandleTable, предоставляет:
- * - Типизированные таблицы ресурсов
- * - Generation counters для защиты от use-after-free
- * - Специализированное управление COM-объектами
- * - Единый AddRef/Release механизм
+ * It provides:
+ * - typed resource tables
+ * - generation counters against use-after-free
+ * - dedicated handling of COM objects
+ * - one AddRef/Release mechanism
  */
 
 import { ResourceTable } from '../resource-table';
@@ -68,7 +68,7 @@ export interface ResourceHandle {
 }
 
 /**
- * System Resource Provider - центральный менеджер всех системных ресурсов
+ * System Resource Provider - the central manager of all system resources
  */
 export function describeComObject(obj: unknown): string {
     const o = obj as { iid?: unknown; vtableAddress?: unknown } | null;
@@ -84,7 +84,7 @@ const KERNEL_HANDLE_SLOTS = (KERNEL_HANDLE_END - KERNEL_HANDLE_BASE) >> 2;
 export class SystemResourceProvider {
     private static instance: SystemResourceProvider;
 
-    // Типизированные таблицы ресурсов
+    // Typed resource tables
     private comObjects: ResourceTable<BaseComObject> = new ResourceTable();
     private gdiObjects: ResourceTable<any> = new ResourceTable();
     private kernelObjects: ResourceTable<any> = new ResourceTable();

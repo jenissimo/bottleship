@@ -280,6 +280,7 @@ describe('IDirect3DDevice8_Present reads its rectangles', () => {
         } as unknown as D3D8DeviceAdapter);
         const asked: number[] = [];
         const system = spyOn(System, 'getInstance').mockReturnValue({
+            refreshHostView: () => {},
             windowManager: { getWindow: (h: number) => { asked.push(h); return client ? { rect: { x: 40, y: 40, w: client.w, h: client.h } } : undefined; } },
         } as unknown as System);
         try { createDeviceExports().IDirect3DDevice8_Present({} as never, memory, [DEVICE, pSrc, pDst, hwnd, 0]); }

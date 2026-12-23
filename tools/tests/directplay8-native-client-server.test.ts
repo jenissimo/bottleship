@@ -1,19 +1,10 @@
 // Native Client/Server primary ([MC-DPL8CS] 1.3.2.1, 3.1.5.1), promoted after the peer-history gate.
-// This uses the real binary carrier and public Session backend seam, not a native
-// Windows capture or an executed COM-ABI proof. The first measured failure is
-// recorded separately; completing this test alone cannot establish full parity.
+// This uses the real binary carrier and the public Session backend seam. It is neither a
+// native Windows capture nor an executed COM ABI test.
 //
-// Current evidence: plan/D2-native-client-server-scope-note-cop.md
-// SHA256 prefix57ad75bfb56e4486. peer.ts8350bcaad714588d:204-208 rejects
-// role server before provider preparation. This must be the first primary RED;
-// it must not be converted into a connect timeout or a synthetic C2 success.
-//
-// Public target: Server-role Session Host(CLIENT_SERVER) accepts a native provider;
-// a separately constructed real NativeCore client then connects over the binary
-// channel. The continuation does not prescribe C2/CF shape, mesh behavior,
-// player callback presentation/order, migration, or a peer history protocol.
-// Those wire/callback contracts require the pending Client/Server source oracle.
-// This Session role is the public backend seam, not an executed COM-ABI proof.
+// A Server-role Session Host(CLIENT_SERVER) accepts a native provider, and a separately
+// constructed NativeCore client connects over the binary channel. C2/CF shape, mesh
+// behavior, callback order, migration and peer history are not covered here.
 
 import { expect, test } from "bun:test";
 import { LanNetwork, nodeToIpv4 } from "../../src/worker/net/lan-network";

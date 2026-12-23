@@ -11,8 +11,9 @@ const key=Buffer.from(vector.keyBase64,"base64");
 const envName="BOTTLESHIP_LAN_ACCESS_REGRESSION_TEST_KEY";
 const servers:LanServer[]=[],clients:Socket[]=[];
 afterEach(async()=>{for(const c of clients.splice(0))c.disconnect();for(const s of servers.splice(0))await s.close();delete process.env[envName];});
-function event(c:Socket,name:string):Promise<any[]> {
-    return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{c.off(name,done);reject(new Error("Event timeout: "+name))},1500);const done=(...args:any[])=>{clearTimeout(timer);resolve(args)};c.once(name,done);});
+const eventTimeoutMs=1500;
+function event(c:Socket,name:string,timeoutMs=eventTimeoutMs):Promise<any[]> {
+    return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{c.off(name,done);reject(new Error("Event timeout: "+name))},timeoutMs);const done=(...args:any[])=>{clearTimeout(timer);resolve(args)};c.once(name,done);});
 }
 async function start(gateway?:NonNullable<Parameters<typeof createLanServer>[0]>["gateway"]) {
     process.env[envName]=vector.keyBase64;
@@ -52,6 +53,18 @@ for(const transport of ["websocket","polling"] as const) {
     });
 }
 test("SR-01 an active private session closes when its invitation expires",async()=>{
-    const port=await start();const token=new RoomAccess({},key).sign("locked",Math.floor(Date.now()/1000)+1);
-    const c=client(port,"locked","websocket",token);const ready=event(c,"ready");c.connect();await ready;const closed=event(c,"disconnect");await closed;expect(c.connected).toBe(false);
+    const port=await start();
+    // Invitations use whole seconds. Reserve the entire handshake window even near a second boundary.
+    const expiresAt=Math.ceil((Date.now()+eventTimeoutMs)/1000);
+    const token=new RoomAccess({},key).sign("locked",expiresAt);
+    const c=client(port,"locked","websocket",token);
+    const ready=event(c,"ready");
+    const closed=event(c,"disconnect",expiresAt*1000-Date.now()+500);
+    c.connect();
+    const [[session],[reason]]=await Promise.all([ready,closed]);
+    expect(session.version).toBe(1);
+    expect(reason).toBe("io server disconnect");
+    // Allow one timer tick of rounding, but reject an immediate disconnect after admission.
+    expect(Date.now()).toBeGreaterThanOrEqual(expiresAt*1000-20);
+    expect(c.connected).toBe(false);
 });

@@ -100,7 +100,7 @@ describe("D3D9 I/B state-block seam", () => {
             getPixelShaderConstantsB: (start: number, count: number) => state.psB.slice(start, start + count),
         };
 
-        applyStateBlockEntries(fake as never, entries, new Uint8Array());
+        applyStateBlockEntries(fake as never, entries);
         expect([...state.vsI]).toEqual([4, -2, 0, 9]);
         expect([...state.vsB]).toEqual([1, 0]);
         expect([...state.psI]).toEqual([0, 0, 0, 0, 7, 8, 9, 10]);

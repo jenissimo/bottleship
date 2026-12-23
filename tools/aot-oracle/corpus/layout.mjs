@@ -14,7 +14,7 @@
 // Promoted verbatim from tools/probes/aot-spike/layout.mjs, plus STATE (below), which is
 // what turns "registers are byte-identical" into a checkable assertion for any candidate:
 // the architectural register file is spilled to guest memory at the capture point, exactly
-// as the module contract (`plan/aot-module-contract.md`, RFC §4.2) requires a unit to flush
+// as the module contract (RFC §4.2) requires a unit to flush
 // it at every exit.
 
 export const MEM_SIZE = 16 * 1024 * 1024;

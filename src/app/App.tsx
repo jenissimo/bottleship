@@ -55,6 +55,7 @@ import ExitOverlay from "./ExitOverlay";
 import MessageBoxModal, { type MessageBoxRequest } from "../debug/MessageBoxModal";
 import type { GuestExitInfo } from "../guest-report";
 import { detectBrowserSupport, probeWebGPU, type WebGPUProbeResult } from "../browser-support";
+import { canPresentWithWebGL2 } from "../webgl2-support";
 import WebGPUErrorOverlay from "./WebGPUErrorOverlay";
 import WgbWizardModal from "../wizard/WgbWizardModal";
 import ManifestEditorModal from "../wizard/ManifestEditorModal";
@@ -703,10 +704,6 @@ export default function App() {
     return `This browser is missing features required to run BottleShip: ${missing}. Detected browser: ${browserSupport.detectedBrowser}. Please use an up-to-date Google Chrome or Safari 26+.`;
   }, [browserSupport, policyBlock]);
 
-  // WebGPU is the whole render backend, but detectBrowserSupport() only checks that the API is
-  // *present*. The adapter can still fail to acquire (hardware accel off, GPU blocklisted, VM/RDP)
-  // — which otherwise degrades into a swallowed D3DERR at CreateDevice and a silent guest exit.
-  // Probe for real once up front and block with an explanatory overlay instead. null = probing.
   const [webgpuProbe, setWebgpuProbe] = useState<WebGPUProbeResult | null>(null);
   useEffect(() => {
     if (!browserSupport.supported) return;
@@ -719,10 +716,8 @@ export default function App() {
     return () => { cancelled = true; };
   }, [browserSupport.supported]);
 
-  // A failed WebGPU probe blocks launching everywhere. On the library we lock the grid
-  // (disableSelection) and float the same error card as a modal over it, so users learn up front
-  // instead of picking a game and hitting a dead end. (browser-unsupported keeps its own banner.)
-  const webgpuBlocked = webgpuProbe !== null && !webgpuProbe.ok;
+  const webgpuBlocked = useMemo(() => webgpuProbe !== null && !webgpuProbe.ok &&
+    webgpuProbe.stage !== "no-api" && !canPresentWithWebGL2(), [webgpuProbe]);
   // policyBlock === undefined means the deployment policy has not resolved yet — hold
   // launching until it has, or a restricted browser gets a game started before we know.
   const launchBlocked = !browserSupport.supported || webgpuBlocked || policyBlock !== null;
@@ -1462,9 +1457,9 @@ export default function App() {
         }
       }
     };
-    audioEngine.onPosition = (id: number, positionFrames: number) => {
+    audioEngine.onPosition = (id, positionFrames, remainingPasses, generation) => {
       if (globalWorker) {
-        globalWorker.postMessage({ type: "audio_position", id, positionFrames });
+        globalWorker.postMessage({ type: "audio_position", id, positionFrames, remainingPasses, generation });
       }
     };
 
@@ -3419,7 +3414,7 @@ export default function App() {
     );
   }
 
-  if (webgpuProbe && !webgpuProbe.ok) {
+  if (webgpuProbe && webgpuBlocked) {
     return (
       <WebGPUErrorOverlay probe={webgpuProbe} detectedBrowser={browserSupport.detectedBrowser} variant="page" />
     );

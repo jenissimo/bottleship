@@ -6,7 +6,7 @@
 //! to be fast. It exists so the infrastructure cost of the new path can be MEASURED before any
 //! pass claims to remove work, and so an optimizing arm has something correct to differ from.
 //!
-//! The module shape and every exit obligation come from `plan/aot-module-contract.md`; its rule
+//! The module shape and every exit obligation come from the AOT module contract; its rule
 //! numbers are cited where a choice is not free.
 
 use crate::flag_liveness::FlagFacts;

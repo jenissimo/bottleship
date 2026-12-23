@@ -59,17 +59,11 @@ const addOne = (feature, ...changes) => ({
 const CONFIGS = {
     // ── headline ────────────────────────────────────────────────────────────
     "stock":          { engine: STOCK },
-    // upstream at the fork's merge-base (11cf7dd9), built by the mergebase agent
-    "mergebase":      { engine: "C:/Users/jenis/AppData/Local/Temp/claude/C--Projects-bottleship-oss/bb69cc5a-a26b-46b6-85b8-af517684f3db/scratchpad/v86-mergebase" },
     // frozen pre-picks fork build (TSC fix included) — A/B "before" snapshot
     "fork-tscfix":    { engine: path.join(__dirname, "engines/fork-tscfix") },
     // fork + upstream-picks-2026-07 batch (current vendor/v86 build)
     "fork-picks":     { engine: FORK },
     "fork-picks-relaxed":  { engine: FORK, relaxed: 1 },
-    // picks + adapted a4ec212b/51de3af0 port (isolated clone, TSC fix applied)
-    "fork-a4ec":      { engine: "C:/Users/jenis/AppData/Local/Temp/claude/C--Projects-bottleship-oss/bb69cc5a-a26b-46b6-85b8-af517684f3db/scratchpad/v86-regmove" },
-    // upstream master built with our toolchain (attribution third point)
-    "master-ourbuild": { engine: "C:/Users/jenis/AppData/Local/Temp/claude/C--Projects-bottleship-oss/bb69cc5a-a26b-46b6-85b8-af517684f3db/scratchpad/v86-master-ourbuild" },
     // current fork wasm passed through wasm-opt -O2 --strip-debug (upstream release step we lack)
     "fork-wasmopt":   { engine: path.join(__dirname, "engines/fork-wasmopt") },
     "fork-tscfix-relaxed": { engine: path.join(__dirname, "engines/fork-tscfix"), relaxed: 1 },

@@ -192,6 +192,7 @@ import { SabIoSource } from "./runtime/filesystem/sab-io-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
+import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
@@ -1988,6 +1989,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
+    void pipelineLibrary.open(gameId, "main");
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
@@ -2763,6 +2765,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         getCpu: () => v86?.cpu || v86?.v86?.cpu,
         getMemory: () => v86.mem8 || (v86.v86 && v86.v86.cpu.mem8) || null,
       });
+      // EAGL's token hook is the one host hook that writes D3D9 setters into the ring itself.
+      process.dispatcher.guestOwnsSetterRing = wwt;
 
       // Universal hot-spot hook framework (module:rva SIMD hooks) — same wiring.
       hookRegistry.initialize({
@@ -2859,21 +2863,17 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         self.postMessage({ type: "first_present" });
       });
 
-      // Initialize WebGPU backend immediately if possible
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (canWebGpu) {
-        try {
-          const backend = new WebGPUBackend();
-          await backend.initialize(canvas);
-          system.services.render.setBackend(backend);
-          system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
-          // Start GDI presentation loop
-          requestAnimationFrame(gdiPresentLoop);
-          Logger.log(LogCategory.SYSTEM, "WebGPU backend initialized for compositing");
-        } catch (e) {
-          Logger.warn(LogCategory.SYSTEM, `Failed to initialize WebGPU backend, falling back to 2D: ${e}`);
-        }
+      const renderer = new WebGPUBackend();
+      try {
+        await renderer.initialize(canvas);
+      } catch (error) {
+        Logger.warn(LogCategory.SYSTEM, `WebGPU initialization failed, trying WebGL2: ${error}`);
+        await renderer.initializeWebGL2(canvas);
       }
+      system.services.render.setBackend(renderer);
+      self.postMessage({ type: "graphics_backend_ready", backend: renderer.kind });
+      system.gdiContext.registerOverlayDirtyNotifier(kickGdiPresentLoop);
+      requestAnimationFrame(gdiPresentLoop);
 
       // Create and register modules
       const kernel32 = new Kernel32();
@@ -3282,11 +3282,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         ...KERNEL32_VISTA_WARMUP_EXPORTS,
       ]);
 
-      // Registered unconditionally, like every other registrar below. These two used to be
-      // called as `if (kernel32.registerFastPathX)` off the Kernel32 MODULE CLASS, which
-      // never carried either symbol — so both tiers silently never existed, and a fast path
-      // added to sync.ts registered nothing at all. An `if (fn)` guard around a tier cannot
-      // report its own absence; a direct import fails at build time instead.
+      // Registered unconditionally, like every other registrar below: an `if (fn)` guard
+      // around a tier cannot report its own absence, a direct import fails at build time.
       registerFastPathTimeFunctions(process.dispatcher);
       registerFastPathSyncFunctions(process.dispatcher);
       winmm.registerFastPathTimerFunctions(process.dispatcher);
@@ -3487,7 +3484,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       }
 
       // Pass backend to DDraw module if it exists
-      if (canWebGpu && (system.services.render.getBackend()?.kind === "webgpu")) {
+      if (system.services.render.getBackend() instanceof WebGPUBackend) {
         const backend = system.services.render.getBackend() as WebGPUBackend;
         const ddraw = process.getModule("ddraw") as DDraw | undefined;
         if (ddraw && typeof ddraw.setBackend === "function") {
@@ -3679,6 +3676,7 @@ function announceGuestPauseState(paused: boolean): void {
 function pauseEmulator(): void {
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = true;
   system.isPaused = true;
   announceGuestPauseState(true);
@@ -3697,6 +3695,7 @@ function resumeEmulator(): void {
   if (childStartupGate && !childStartupGate.canRun) return;
   const system = System.getInstance();
   if (!system.process?.v86) return;
+  system.scheduler?.accumThreadCpu();
   isPaused = false;
   system.isPaused = false;
   announceGuestPauseState(false);
@@ -3826,7 +3825,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const system = System.getInstance();
       const canvas = message.canvas as OffscreenCanvas;
       const backend = system.services.render.getBackend();
-      if (backend?.kind !== 'webgpu') throw new Error('Child display attachment requires the WebGPU backend');
+      if (!(backend instanceof WebGPUBackend)) throw new Error('Child display attachment requires the WebGPU backend');
       (backend as WebGPUBackend).attachCanvas(canvas);
       state.canvas = canvas;
       state.width = canvas.width; state.height = canvas.height;
@@ -4027,13 +4026,6 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     if (canvas) {
       canvas.width = state.width;
       canvas.height = state.height;
-      const canWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
-      if (!canWebGpu) {
-        state.ctx = canvas.getContext("2d");
-        // Start drawing loop for placeholder/debug
-        requestAnimationFrame(drawPlaceholder);
-      }
-
       // Init emulator
       void initEmulator(canvas);
     }
@@ -4051,7 +4043,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       state.canvas.width = state.width;
       state.canvas.height = state.height;
       const backend = system.services.render.getBackend();
-      if (backend?.kind === "webgpu") {
+      if (backend instanceof WebGPUBackend) {
         (backend as WebGPUBackend).reconfigure();
       }
     }

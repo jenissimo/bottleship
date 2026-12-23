@@ -10,6 +10,7 @@ import * as C from "../../src/worker/modules/ddraw/constants";
 function prepareAlphaState(aMask: number, colorOp: number, alphaOp: number,
     enabled: boolean, forceDisable = false) {
     let packed: { enabled: number; func: number; ref: number } | undefined;
+    const batchPipeline = {};
     const executor = Object.assign(Object.create(DDrawWebGPUExecutor.prototype), {
         ensureSurfaceGPUResources() {},
         prepareStageTexture() {},
@@ -17,7 +18,7 @@ function prepareAlphaState(aMask: number, colorOp: number, alphaOp: number,
         shouldTraceLargeTexture: () => false,
         resolveTexXformFlags() {},
         depthManager: { ensureDepthForTarget: () => false },
-        pipelineFactory: { setColorTargetFormat() {}, getOrCreatePipeline: () => ({}) },
+        pipelineFactory: { setColorTargetFormat() {}, getOrCreateMegaBatchPipeline: () => batchPipeline },
         ringBufferManager: {
             allocateUniformSlot: () => 0,
             allocateDrawUniforms(...args: unknown[]) {
@@ -53,6 +54,7 @@ function prepareAlphaState(aMask: number, colorOp: number, alphaOp: number,
     executor.prepareDraw(surface, C.D3DFVF_XYZRHW | C.D3DFVF_DIFFUSE | C.D3DFVF_TEX1,
         C.D3DPT_TRIANGLESTRIP, { x: 0, y: 0, width: 800, height: 600, minZ: 0, maxZ: 1 },
         surface, rs, ts, undefined, null, true);
+    expect(executor.prepareResult.pipeline).toBe(batchPipeline);
     expect(executor.prepareResult.sampledMask & 1).toBe(1);
     return packed;
 }

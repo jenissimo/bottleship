@@ -1,10 +1,10 @@
 /**
  * EAGL shader-parameter APPLY converters — exact kernels for the second hook
- * family (Track 1 step 2). Named by post-hook trace2 on NFSU retail: the
+ * family. Named by post-hook trace2 on NFSU retail: the
  * shader-parameter apply walk FUN_005cdca7 dispatches per-element into thin
  * state-resolving wrappers → these three pure converters.
  *
- * RE-established semantics (re decompile/disasm speed.exe, 2026-07-10; all
+ * RE-established semantics (re decompile/disasm speed.exe; all
  * three stdcall ret 0x10, same 4-by-ref-arg ABI):
  *
  *   int apply(desc** descCursor, src** srcCursor, dst** dstCursor, u32* budget)

@@ -30,7 +30,7 @@ import {
 } from './paint-region';
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
-import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect } from './window-geometry';
+import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
@@ -213,7 +213,13 @@ interface SyncActivationPlan {
 function planSyncActivation(target: number): SyncActivationPlan | undefined {
     const system = System.getInstance(), wm = system.windowManager;
     const previous = wm.getActiveHwnd(), win = windows.get(target);
-    if (!win || (win.style & 0x40000000) || isWindowInitInProgress(target)) return;
+    if (!win || (win.style & 0x40000000)) return;
+    if (isWindowInitInProgress(target)) {
+        // ShowWindow and SetWindowPos have already ruled out no-activate requests.
+        // Defer the messages until the dialog procedure returns from WM_INITDIALOG.
+        if (win.dialogInitInProgress === 'modeless' && win.visible && previous !== target) win.dialogInitInProgress = 'activate';
+        return;
+    }
     if (previous === target && !needsActivationDelivery(target)) return;
     const currentThread = system.scheduler.getCurrentThreadId();
     if ([target, previous].some(hwnd => hwnd && wm.getWindowOwnerThread(hwnd)
@@ -679,6 +685,7 @@ function beginWindowErase(hWnd: number, window: WindowInfo, hdc: number, bounds:
 /** EndPaint's composite step: put the painted client DC on the overlay, then restamp the
  *  OS-owned controls that sit on top of it. Returns whether the blit actually landed. */
 function flushPaintDCToOverlay(hWnd: number, hdc: number): boolean {
+    const WS_CLIPCHILDREN = 0x02000000;
     const gdi = System.getInstance().gdiContext;
     // This is the ONE composite path that restamps guest-painted children afterwards
     // (tryEndPaintOwnerDrawChain, below), so it is the one that may let a parent without
@@ -698,7 +705,8 @@ function flushPaintDCToOverlay(hWnd: number, hdc: number): boolean {
         ? false
         : gdi.flushWindowMemoryDCToOverlay(
             hdc, exclusions, painted?.isSystemControl ? undefined : hWnd,
-            painted ? getAncestorClipRect(painted) : null);
+            painted ? getAncestorClipRect(painted) : null,
+            !!painted && !(painted.style & WS_CLIPCHILDREN));
     if (flushed) {
         markGuestCustomPaint(hWnd);
         // OS-owned controls (statics/edits) paint on top of the guest's flushed
@@ -1708,11 +1716,14 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const WM_CLOSE = 0x0010;
         const WM_DESTROY = 0x0002;
         const WM_SETCURSOR = 0x0020;
+        const WM_NCHITTEST = 0x0084;
         const WM_NCACTIVATE_MSG = 0x0086;
         const WM_WINDOWPOSCHANGED = 0x0047;
-        const HTCLIENT = 1;
 
         const win = windows.get(hWnd);
+        if (Msg === WM_NCHITTEST) {
+            return defWindowProcNcHitTest(win, lParam);
+        }
         if (win && Msg === WM_WINDOWPOSCHANGED && lParam) {
             const flags = Mem.readUint32(lParam + 24) ?? 0;
             const sendMove = (flags & 0x1000 /* SWP_NOCLIENTMOVE */) === 0;
@@ -1982,6 +1993,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 if (wmWin) wmWin.visible = show;
 
                 if (!show) {
+                    if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
                     eraseHiddenWindowPixels(live);
                     if (!isChild && wm.getActiveHwnd() === hWnd) {
                         const successor = wm.getZOrder().find(candidate => {
@@ -2321,6 +2333,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             } else if (hiding) {
                 live.visible = false;
                 live.style &= ~WS_VISIBLE;
+                if (live.dialogInitInProgress === 'activate') live.dialogInitInProgress = 'modeless';
             }
             if (!moved) flags |= SWP_NOCLIENTMOVE;
             if (!resized) flags |= SWP_NOCLIENTSIZE;

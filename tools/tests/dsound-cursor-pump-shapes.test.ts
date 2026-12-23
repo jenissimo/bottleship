@@ -338,6 +338,71 @@ describe("dsound: NFS5's refill-what-was-played pump", () => {
     });
 });
 
+/**
+ * Half-Life 2 (and the Quake line before it) mixes once per frame, from where it stopped up to
+ * 100 ms past the play cursor, in Locks of at most 1020 frames. When the cursor has passed what
+ * it mixed, it drops the gap and goes on from the cursor. A frame takes `frameMs(t)`, within
+ * a tenth.
+ */
+function mixAheadPump(frameMs: (t: number) => number, recordLock?: number) {
+    const fmt = { rate: 44100, blockAlign: 4 };
+    const size = 65536, ahead = 17640, most = 4080, durationMs = 12_000;
+    const r = rig(fmt, size);
+    const lapValue = (streamByte: number) => (Math.floor(streamByte / size) % 200) + 1;
+    const ring = new Uint8Array(r.buffer.sab, CTRL_BLOCK_BYTES);
+    r.unlock(0, size, lapValue(0));
+    let shown = 0, laps = 0, painted = 0, wrongBytes = 0, frame = 0;
+    while (clock - r.start < durationMs) {
+        const played = r.raw;
+        clock += frameMs(clock - r.start) * [1, 0.9, 1.1, 0.95, 1.05][frame++ % 5]!;
+        r.advance(clock);
+        if (clock - r.start >= WARMUP_MS) {
+            for (let at = played; at < r.raw; at++) if (ring[at % r.ring] !== lapValue(at)) wrongBytes++;
+        }
+        const { playCursor } = r.cursors();
+        if (playCursor < shown) laps++;
+        shown = playCursor;
+        const now = laps * size + playCursor;
+        if (painted < now) painted = now;
+        while (painted < now + ahead) {
+            const n = Math.min(most, now + ahead - painted, size - painted % size);
+            r.unlock(painted % size, n, lapValue(painted), recordLock ?? n);
+            painted += n;
+        }
+    }
+    return wrongBytes;
+}
+
+describe("dsound: a pump that mixes ahead once per frame", () => {
+    const slowSpells = (t: number): number => (t > 4000 && t % 3000 < 1000 ? 62 : 10);
+
+    test("never plays a lap late when its frames turn six times longer", () => {
+        expect(mixAheadPump(() => 10)).toBe(0);
+        expect(mixAheadPump(slowSpells)).toBe(0);
+    });
+
+    test("what it writes from the reported cursor on, after running dry, plays in this lap", () => {
+        const size = 65536, n = 400;
+        const r = rig({ rate: 44100, blockAlign: 4 }, size);
+        const ring = new Uint8Array(r.buffer.sab, CTRL_BLOCK_BYTES);
+        let betweenBlocks = 0;
+        for (let i = 1; i <= 40; i++) {
+            clock += 3.3;
+            r.advance(clock);
+            const { playCursor } = r.cursors();
+            if ((r.buffer.stepLastCursor as number) % 4 >= 1) betweenBlocks++;
+            r.unlock(playCursor, n, i);
+            const at = r.raw + (playCursor - r.raw % size + size) % size;
+            for (const k of [0, n - 1]) expect(ring[(at + k) % r.ring]).toBe(i);
+        }
+        expect(betweenBlocks).toBeGreaterThan(0);
+    });
+
+    test("negative control: taken for a fixed-Lock pump, its cursor is held back past the output", () => {
+        expect(mixAheadPump(slowSpells, 1764)).toBeGreaterThan(0);
+    });
+});
+
 describe("dsound: a delta pump on a 10 ms cadence streams at real time", () => {
     const RATE_BYTES_PER_MS = (44100 * 4) / 1000;
     const SIZE = 88192;

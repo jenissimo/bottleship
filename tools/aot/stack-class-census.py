@@ -6,7 +6,7 @@
         --weights 5d3:767.3e6,5d4:390.6e6,672:149.1e6,40c:195.6e6,5cb:204.1e6
 
 Classifies every memory operand of every decoded instruction into the classes the stack-fastmem
-mode-1 guard cares about (`plan/perf-campaign/v86-emitter-target-architecture.md` §3 lever 2):
+mode-1 guard cares about:
 
     esp    base is ESP, no index, 32-bit addressing   -> a window around ESP covers it
     ebp    base is EBP, no index, 32-bit addressing   -> covered ONLY if EBP is proven in-window

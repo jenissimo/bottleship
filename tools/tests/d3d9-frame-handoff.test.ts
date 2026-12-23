@@ -1,5 +1,5 @@
 /**
- * Threaded D3D9 frame hand-off (plan/d3d9-threaded/canvas-ownership.md, c1), GPU-free.
+ * Threaded D3D9 frame hand-off, GPU-free.
  *
  * The render side ships a pre-PostFx bitmap plus plain meta; the emulator side imports it and
  * runs the one D3D9 composite. What must hold, and what each case below can catch failing:
@@ -398,6 +398,22 @@ describe("D3D9FrameVehicle — the render side of the boundary", () => {
         } as unknown as GPUDevice;
         return { device, made };
     }
+
+    test("the split WebGL2 device supplies its own bitmap surface", () => {
+        const c = fakeCanvasFactory();
+        const canvas = c.factory(1, 1);
+        const context = Object.assign(canvas.getContext("webgpu")!, { canvas });
+        const device = Object.assign(gpuDevice().device, { webglFrameContext: context });
+        const vehicle = new D3D9FrameVehicle(() => { throw Error("unexpected WebGPU canvas"); });
+        for (const width of [64, 128]) {
+            const source = { width, height: 32, format: "rgba8unorm" } as GPUTexture;
+            expect(vehicle.encode(device, source.format, c.encoder, source)).toBe(true);
+            expect(vehicle.transfer()?.width).toBe(width);
+            expect(vehicle.transfer()).toBeNull();
+        }
+        expect(c.log.created).toBe(1);
+        expect(c.log.transfers).toBe(2);
+    });
 
     test("a multisampled source is resolved into one sample, then copied", () => {
         const c = fakeCanvasFactory();

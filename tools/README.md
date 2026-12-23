@@ -1,7 +1,7 @@
 # tools/
 
-Public dev/build tooling. Game-specific RE/debug one-offs live in
-[`internal/`](internal/README.md) and are not part of the supported surface.
+Public dev/build tooling. Game-specific one-offs in `internal/` are not part of the
+supported surface.
 
 ## Bundles (WGB)
 
@@ -23,7 +23,7 @@ Public dev/build tooling. Game-specific RE/debug one-offs live in
 - **cdp-core.ts** — shared CDP session/eval/screenshot plumbing used by harness.ts.
 - **cdp-trace.ts** — capture a browser-level performance trace (works even when the worker pump is starved) → feed analyze-trace.ts.
 - **cdp-pausestack.ts** — pause a hard-pinned worker via CDP and dump its JS call stack.
-- **analyze-trace.ts** — Chrome trace → per-thread self/total time, WASM/JIT breakdown, timeline. Primary perf tool.
+- **analyze-trace.ts** — Chrome trace (WWT or v86) → per-thread CPU against a target frame rate, self/total time and ms/frame per function, guest code vs engine vs our HLE, timeline. Primary perf tool. **analyze-trace-engine.ts** decides what each frame of either engine is.
 - **log-manager.ts** — manage the dev-sidecar log archive (`logs`, `logs:clean`, `logs:stats`).
 - **dev-sidecar/sidecar-loadtest.ts** — pump the sidecar's log ingest at a target MB/s and plot its
   memory against lines ingested; `--break-at` makes the archive writer fail mid-run (a full disk, a

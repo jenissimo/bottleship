@@ -301,6 +301,25 @@ export class Mem {
         return true;
     }
 
+    /** Read-modify-write under one range check. The new value, or null when it is refused. */
+    static addUint32(address: number, delta: number): number | null {
+        const mem = this.ensure(address, 4, "rw", "Mem.addUint32", "write");
+        if (!mem) return null;
+        const routes = this.dataRoutes;
+        const before = routes ? routes.readUint(address, 4)
+            : mem[address] | (mem[address + 1] << 8) | (mem[address + 2] << 16) | (mem[address + 3] << 24);
+        const value = (before + delta) >>> 0;
+        this.logStackWrite(address, 4, value);
+        this.checkWatch(address, 4, value);
+        jsWriteTrap.note(address, 4, value);
+        if (routes) { routes.writeUint(address, value, 4); return value; }
+        mem[address] = value & 0xff;
+        mem[address + 1] = (value >>> 8) & 0xff;
+        mem[address + 2] = (value >>> 16) & 0xff;
+        mem[address + 3] = (value >>> 24) & 0xff;
+        return value;
+    }
+
     static writeUint16(address: number, value: number): boolean {
         this.logStackWrite(address, 2, value);
         this.checkWatch(address, 2, value);

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+// First: entered through the scheduler, the module graph hits an import cycle.
+import "../../src/worker/core/system";
 import { Scheduler, BOOTSTRAP_PREFERENCE_QUANTA } from "../../src/worker/core/scheduler/scheduler";
 import { ThreadState, DEFAULT_SCHEDULER_CONFIG, type Thread, type V86Cpu } from "../../src/worker/core/scheduler/types";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";

@@ -149,7 +149,7 @@ test("a store is noticed when it restores what the page held at an earlier check
     });
 });
 
-test("code translated while read-only is watched once it becomes writable", async () => {
+test("code translated while read-only is translated again once it becomes writable", async () => {
     let writable = false;
     const target = CODE + PAGE;
     await withMachine(({ put, call, compiled, machine }) => {
@@ -161,9 +161,14 @@ test("code translated while read-only is watched once it becomes writable", asyn
         writable = true;
         machine.updateCodePermissions(target >>> 12, (target >>> 12) + 1);
         expect(call(target)).toBe(1);
-        expect(compiled()).toBe(before);
+        // The first translation does not look for writes to its own code.
+        expect(compiled()).toBe(before + 1);
         call(WRITER, 5);
         expect(call(target)).toBe(5);
+        writable = false;
+        machine.updateCodePermissions(target >>> 12, (target >>> 12) + 1);
+        expect(call(target)).toBe(5);
+        expect(machine.lookup(target)).toBeGreaterThan(0);
     }, address => address < target || writable);
 });
 

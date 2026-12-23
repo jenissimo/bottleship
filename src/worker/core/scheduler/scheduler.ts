@@ -48,7 +48,6 @@ import { postHostTask } from '../host-task';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
 import { setFsBase } from './fs-base';
-import { framePacer } from '../frame-pacer';
 import { frameVarianceDiagnostics } from '../frame-variance-diagnostics';
 import {
     Thread, ThreadState, THREAD_STATE_NAMES,
@@ -264,15 +263,11 @@ export class Scheduler {
 
     // Thread exit stub
     private readonly threadExitFunctionId = 0x7fff0001;
-    // Allocated from the reserved THUNK_DATA bucket on first use (see writeThreadExitStub).
-    // MUST NOT be a hardcoded HEAP address: the previous value (0x01f90000) sat inside the
-    // HEAP bump range but was never reserved, so the allocator handed it to guest COM-struct
-    // allocations; the per-CreateThread stub rewrite then clobbered that struct's vtable →
-    // use-after-free when the guest released it (Diablo 2 boot crash "escaped to bootloader
-    // at 0x7c07").
+    // These stubs are immutable to the guest. Running them from a writable page
+    // would force WWT to discard all unchecked translations at thread startup.
     private threadExitStubAddr = 0;
     private readonly threadExitStubSize = 32;
-    // Thread start stubs (THUNK_DATA, allocated on first use): +0 enters a new guest thread's
+    // Thread start stubs: +0 enters a new guest thread's
     // DLL_THREAD_ATTACH calls, +16 is where the last of them returns before the start routine.
     // (0x7fff0002 and 0x7fff0003 are the SEH dispatch result and catch completion.)
     private readonly threadStartFunctionId = 0x7fff0010;
@@ -468,15 +463,18 @@ export class Scheduler {
     private threadRetiredInsns = new Map<number, number>();
     private threadInsnMark = -1;
 
-    /** Attribute wall time and retired instructions since the last mark to the outgoing current thread. */
-    private accumThreadCpu(): void {
+    /** Attribute wall time and retired instructions since the last mark to the outgoing current
+     *  thread. Wall time is charged only while the engine runs: a yielded or paused worker still
+     *  has a current thread, and that thread is not using it. So every stop and every restart
+     *  of the engine folds here first. */
+    public accumThreadCpu(running = !this.intentionalYield && !System.getInstance().isPaused): void {
         const now = performance.now();
         const cpu = this.getCpu();
         const insns = cpu ? readRetiredInsns(cpu) : -1;
         if (this.currentThreadId !== null) {
             const id = this.currentThreadId;
             const ran = this.bootstrapRan.get(id);
-            if (this.threadCpuMarkMs > 0) {
+            if (running && this.threadCpuMarkMs > 0) {
                 this.threadCpuMs.set(id, (this.threadCpuMs.get(id) ?? 0) + (now - this.threadCpuMarkMs));
                 if (ran) ran[0] += now - this.threadCpuMarkMs;
             }
@@ -666,6 +664,11 @@ export class Scheduler {
     /** Idle-attribution report: yieldToHost wall-clock grouped by source. */
     getYieldReport(): ReturnType<typeof buildYieldReport> {
         return buildYieldReport(this.yieldStats, this.yieldStatsSince);
+    }
+
+    /** The same counters as numbers to subtract: a window is the difference of two of these. */
+    snapshotYieldStats(): Map<string, { count: number; totalMs: number }> {
+        return new Map([...this.yieldStats].map(([source, s]) => [source, { count: s.count, totalMs: s.totalMs }]));
     }
 
     resetYieldStats(): void {
@@ -1063,9 +1066,7 @@ export class Scheduler {
         this.cachedWinmmTimerThreadId = 0;
         this.cachedWinmmTimerWakeEvent = 0;
         this.cachedWinmmModule = null;
-        // process.reset() (called after us) clears THUNK_DATA and resets the bump allocator.
-        // If we keep a stale threadExitStubAddr, the next writeThreadExitStub() (CreateThread)
-        // overwrites guest HEAP/COM memory at that address → vtable corruption → EIP 0x7c07.
+        // process.reset() resets the code allocator, so these addresses can be reused.
         this.threadExitStubAddr = 0;
         this.threadStartStubAddr = 0;
         this.dllNotify.reset();
@@ -2936,9 +2937,6 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
-
-        // Notify frame pacer: game is self-throttling via Sleep — skip rAF wait on next Flip
-        if (ms >= 5) framePacer.notifySleep(ms);
 
         // Alertable: check pending APCs
         if (alertable && thread.apcQueue.length > 0) {
@@ -6013,6 +6011,7 @@ export class Scheduler {
         if (ms <= 0) return;
         const yieldSource = source ?? this.pendingYieldSource;
         this.pendingYieldSource = "req";
+        this.accumThreadCpu();
         this.intentionalYield = true;
         const yieldStartMs = performance.now();
         // Use the INNER engine, not the V86 starter wrapper: starter.stop() registers a
@@ -6070,9 +6069,12 @@ export class Scheduler {
         // intentionalYield stayed true, the startScheduler restart backstop (gated on
         // !intentionalYield) and the heartbeat "v86 not running" warn are permanently
         // disabled → silent hang. A reYield re-sets it via the nested yieldToHost.
+        const yielded = this.intentionalYield;
         this.intentionalYield = false;
         const actual = performance.now() - yieldStartMs;
         try {
+            // A second yield's resume can find the engine already running again.
+            this.accumThreadCpu(yielded ? false : undefined);
             // A pause taken during the yield owns the CPU and resumeEmulator restarts it.
             // The engine was not running, so the pause had nothing to stop: restarting it
             // here runs the guest while paused.
@@ -6273,19 +6275,16 @@ export class Scheduler {
 
     private writeThreadExitStub(): void {
         if (!this.process) return;
-        const mem = this.process.getCurrentMemory();
-        // Lazily allocate the stub in the reserved THUNK_DATA bucket (registered as a region,
-        // separate bump range from HEAP, identity-mapped so executable). This guarantees no
-        // guest HEAP allocation can ever overlap it — see the threadExitStubAddr field comment.
         if (this.threadExitStubAddr === 0) {
             try {
-                this.threadExitStubAddr = this.process.memory.alloc(this.threadExitStubSize, 'THUNK_DATA') >>> 0;
+                this.threadExitStubAddr = this.process.memory.alloc(this.threadExitStubSize, 'THUNK_CODE', 'rx') >>> 0;
             } catch (e) {
                 Logger.error(LogCategory.THREAD, `Failed to allocate thread-exit stub: ${e}`);
                 return;
             }
-            Logger.log(LogCategory.THREAD, `Thread-exit stub allocated at 0x${this.threadExitStubAddr.toString(16)} (THUNK_DATA)`);
+            Logger.log(LogCategory.THREAD, `Thread-exit stub allocated at 0x${this.threadExitStubAddr.toString(16)} (THUNK_CODE)`);
         }
+        const mem = this.process.getCurrentMemory();
         if (this.threadExitStubAddr + this.threadExitStubSize > mem.length) return;
 
         let off = 0;
@@ -6310,7 +6309,7 @@ export class Scheduler {
         if (!this.process) return;
         if (this.threadStartStubAddr === 0) {
             try {
-                this.threadStartStubAddr = this.process.memory.alloc(Scheduler.THREAD_START_STUB_SIZE, 'THUNK_DATA') >>> 0;
+                this.threadStartStubAddr = this.process.memory.alloc(Scheduler.THREAD_START_STUB_SIZE, 'THUNK_CODE', 'rx') >>> 0;
             } catch (e) {
                 Logger.error(LogCategory.THREAD, `Failed to allocate thread-start stub: ${e}`);
                 return;

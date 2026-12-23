@@ -288,7 +288,7 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
 
             // Get or create WebGPU backend
             let backend = system.services.render.getBackend() as WebGPUBackend | null;
-            if (!backend || backend.kind !== 'webgpu') {
+            if (!WebGPUBackend.supports(backend)) {
                 backend = new WebGPUBackend();
                 await backend.initialize(process.canvas);
                 system.services.render.setBackend(backend);
@@ -298,10 +298,10 @@ export function createFactoryExports(): Record<string, ThunkImplementation> {
             // its own executor and arena replays everything it is asked, from here on.
             const dispatcher = process.dispatcher as unknown as SplitDispatcher | undefined;
             let device: D3D8DeviceAdapter;
-            if (d3d8SplitWanted() && dispatcher) {
+            const remote = d3d8SplitWanted() && dispatcher && d3d8SplitWorkerWanted()
+                ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;
+            if (d3d8SplitWanted() && dispatcher && (backend.kind !== "webgl2" || remote)) {
                 device = new D3D8DeviceAdapter(splitFrontExecutor(), bbWidth, bbHeight, backend, "front");
-                const remote = d3d8SplitWorkerWanted()
-                    ? await acquireD3D8RenderClient(dispatcher as unknown as RenderHandlerSource) : null;
                 if (!remote || !attachD3D8Split(device, null, dispatcher, remote)) {
                     const twin = new D3D8DeviceAdapter(new FFPRenderer(backend), bbWidth, bbHeight, backend, "render");
                     twin.useTwinArena(new D3D8TwinArena());

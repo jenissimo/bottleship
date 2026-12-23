@@ -10,7 +10,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { workerTime } from "../../src/worker/core/worker-time-accounting";
-import { computeIdlePartition } from "../../src/worker/harness/cmds/idle";
+import { computeIdlePartition, yieldsBySource } from "../../src/worker/harness/cmds/idle";
 
 /** Deterministic clock: performance.now() is what the ledger reads. */
 let clock = 0;
@@ -61,6 +61,14 @@ describe("worker-time ledger", () => {
         expect(r.unattributedMs).toBe(13);           // 1 + 2 + 10
         expect(r.inTick.ms + r.nonTick.present.ms + r.unattributedMs).toBe(r.windowMs);
         expect(r.requestedSleepMs).toBe(8);
+    });
+
+    test("yields are the window's own, by source, longest first", () => {
+        const at = (rows: Record<string, [number, number]>) =>
+            new Map(Object.entries(rows).map(([k, [count, totalMs]]) => [k, { count, totalMs }]));
+        expect(yieldsBySource(at({ sleep0: [10, 500], waitObj: [2, 4] }),
+            at({ sleep0: [13, 503], waitObj: [2, 4], allBlocked: [1, 9.5] })))
+            .toEqual([{ source: "allBlocked", ms: 9.5, count: 1 }, { source: "sleep0", ms: 3, count: 3 }]);
     });
 
     test("SAB wait is a slice of inTick, never a fourth term", () => {

@@ -78,7 +78,7 @@ export default function QualityPanel({ quality, onChange, unsupported, overridde
   const guestH = Math.max(1, Math.round(guestResolution.height));
   // What this backend will actually render at — not what the setting would mean if it were
   // honoured. A backend that never reads the setting renders the guest resolution, and
-  // D3D9's Auto is Native; both used to be labelled with a multiplier that never happened.
+  // D3D9's Auto is Native, so neither may be labelled with a multiplier.
   const effective = resolveEffectiveInternalScale(
     quality.internalScale, guestW, guestH, renderSize.width, renderSize.height,
     internalScaleSupport ?? { implemented: true, autoIsNative: false },

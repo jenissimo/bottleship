@@ -1,8 +1,8 @@
 /**
- * COM Resource Management - интеграция COM-объектов с SystemResourceProvider
+ * COM Resource Management - COM objects in SystemResourceProvider
  *
- * Предоставляет высокоуровневые методы для работы с COM-объектами
- * через унифицированную систему ресурсов.
+ * High-level methods for working with COM objects
+ * through the unified resource system.
  */
 
 import { BaseComObject } from './base-com-object';

@@ -601,7 +601,7 @@ async function backendForRestore(): Promise<WebGPUBackend> {
     const system = System.getInstance();
     const render = system.services.render;
     let backend = render.getBackend() as WebGPUBackend | null;
-    if (!backend || backend.kind !== "webgpu") {
+    if (!WebGPUBackend.supports(backend)) {
         const process = system.process;
         if (!process || !process.canvas) throw new Error("d3d9: restoring a device needs a canvas to create the GPU backend on");
         backend = new WebGPUBackend();
@@ -829,7 +829,7 @@ function splitEncodeErrors(): number {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 3, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 6, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
         migrations: {
@@ -838,6 +838,9 @@ export function registerD3D9Participant(): () => void {
                 schemaHash: "251e64ca71ddcf7e",
                 migrate: s => ({ textureLockPromises: [], ...(s as Record<string, SaveValue>) }),
             },
+            // v5 classified guestPointer, which is derived.
+            4: { schemaHash: "d28d229fd449e2d3", migrate: (saved) => saved },
+            5: { schemaHash: "9239c2255856b123", migrate: (saved) => saved },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),

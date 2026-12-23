@@ -1,41 +1,39 @@
-import type { PeAotCompileRequest, PeAotCompileMessage } from "./pe-aot-compiler";
-import { WwtCompiler } from "./translator";
-import type { PeAotWork } from "./pe-aot-progress";
-
-const stages = ["discover", "lift", "optimize", "emit"] as const;
+import type { PeAotCompileMessage, PeAotWorkerRequest } from "./pe-aot-compiler";
+import { WwtCompiler, WwtPeRefused, type PeProgressSink } from "./translator";
+import { createPeAotWorkReporter } from "./pe-aot-progress";
 
 const scope = self as unknown as {
-    onmessage: ((event: MessageEvent<PeAotCompileRequest>) => void) | null;
+    onmessage: ((event: MessageEvent<PeAotWorkerRequest>) => void) | null;
     postMessage(message: PeAotCompileMessage, transfer?: Transferable[]): void;
 };
 
-scope.onmessage = (event: MessageEvent<PeAotCompileRequest>) => {
+function createCompiler({ module, threads, cacheId }: PeAotWorkerRequest, progress: PeProgressSink): WwtCompiler {
+    if (threads) {
+        try {
+            const compiler = WwtCompiler.fromAbi11Module(threads.module, cacheId, progress);
+            // The translation does not wait for them.
+            for (const port of threads.ports) port.postMessage(compiler.newThread());
+            return compiler;
+        } catch {
+            // Some hosts cannot reserve the address space of a shared heap this large.
+        }
+    }
+    return WwtCompiler.fromAbi11Module(module, cacheId, progress);
+}
+
+scope.onmessage = ({ data: request }: MessageEvent<PeAotWorkerRequest>) => {
+    const startedAt = performance.timeOrigin + performance.now();
     try {
-        const { module, cacheId, file, profile, guestLimit, preciseSmc } = event.data;
-        const startedAt = performance.timeOrigin + performance.now();
-        let pending: PeAotWork | undefined;
-        let lastUpdate = -Infinity;
-        const publish = () => {
-            if (!pending) return;
-            scope.postMessage({ type: "compiling", startedAt, work: pending });
-            lastUpdate = performance.now();
-            pending = undefined;
-        };
-        let lastStage: PeAotWork["stage"] | undefined;
-        const compiler = WwtCompiler.fromAbi11Module(module, cacheId, (phase, completed, total) => {
-            const stage = stages[phase];
-            if (!stage) return;
-            const changed = stage !== lastStage;
-            if (changed) publish();
-            pending = { stage, completed, total: total || undefined };
-            lastStage = stage;
-            if (changed || performance.now() - lastUpdate >= 125) publish();
-        });
+        const { file, profile, guestLimit, codeWrites, inlineProfile } = request;
+        const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
+        const compiler = createCompiler(request, progress.update);
         scope.postMessage({ type: "compiling", startedAt });
-        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, preciseSmc);
-        publish();
+        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile);
+        // A browser takes seconds to end a worker that is blocked, and the shared heap lives as long.
+        if (compiler.threaded) compiler.endThreads();
+        progress.flush();
         scope.postMessage({ type: "done", wasm }, [wasm.buffer]);
     } catch (error) {
-        scope.postMessage({ type: "error", error: String(error) });
+        scope.postMessage({ type: "error", error: String(error), refused: error instanceof WwtPeRefused });
     }
 };

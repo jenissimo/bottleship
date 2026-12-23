@@ -6,8 +6,7 @@ quality in huge functions, (3) data, (4) exit cost explains it?
 
 Everything here is additive to the lab: `gen.mjs` got three opt-in parameters (default output is
 byte-identical, checked), the rest are new scripts. Results land in `footprint/out/` (ignored by the lab's `out/` rule;
-nothing here is committed). The `func-ceiling` agent independently added `@hint` (same flag) to
-`../bench.mjs`; `fp-bench.mjs` registers its own `@bh` so it does not depend on that edit.
+nothing here is committed).
 
 ## New generator parameters (`../gen.mjs`)
 

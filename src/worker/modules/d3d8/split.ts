@@ -1,7 +1,7 @@
 /**
- * Split D3D8 — the D3D8 profile of the split engine (render/split/; plan/render-off-thread/
- * D3D8-SPLIT-PLAN.md, D3D8-PROFILE-DRAFT.md). The engine records the front adapter's API
- * surface and replays it on the render twin; this file says what that surface is.
+ * Split D3D8 — the D3D8 profile of the split engine (render/split/). The engine records
+ * the front adapter's API surface and replays it on the render twin; this file says what
+ * that surface is.
  *
  * `__d3d8Split` (boot-time, default on; `false` opts out) splits every device. The twin runs in
  * the shared render worker, or in this worker when `__d3d8SplitWorker` is false or the render

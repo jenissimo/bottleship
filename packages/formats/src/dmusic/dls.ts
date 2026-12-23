@@ -1,6 +1,6 @@
 /**
  * Downloadable Sounds collection (`RIFF DLS `), level 1: instruments made of key/velocity
- * regions, each pointing at a PCM wave in the collection's wave pool, with articulation
+ * regions, each pointing at a wave in the collection's wave pool, with articulation
  * (envelopes, LFO, controller routings) given as a list of connection blocks.
  */
 import { type ObjectIdentity, parseIdentity } from "./reference";
@@ -88,7 +88,9 @@ export interface DlsWave {
     channels: number;
     sampleRate: number;
     bitsPerSample: number;
-    /** The PCM bytes, a view into the collection buffer. */
+    /** Non-PCM waves need the block alignment and codec-specific fields of the fmt chunk. */
+    format?: Uint8Array;
+    /** Sample bytes, a view into the collection buffer. */
     data: Uint8Array;
     sample: DlsWaveSample | null;
 }
@@ -232,6 +234,7 @@ function parseWave(buf: Uint8Array, list: RiffChunk): DlsWave | null {
                 bitsPerSample: view.getUint16(o + 14, true),
                 data: new Uint8Array(0), sample: null,
             };
+            if (wave.formatTag !== 1) wave.format = buf.subarray(o, c.end);
         } else if (c.id === "data") {
             data = buf.subarray(c.start, c.end);
         } else if (c.id === "wsmp") {

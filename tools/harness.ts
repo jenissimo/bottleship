@@ -953,9 +953,9 @@ async function cmdRegress(rest: string[]): Promise<void> {
     }
 }
 
-/** reload — hard-reload the page (replaces cdp-reload; HMR is off, so reload to pick up worker edits). */
-/** `console [sec] [--all]` — the browser console of the page and the emulator worker over
+/** `console [sec] [--all] [--raw]` — the browser console of the page and the emulator worker over
  *  a window (errors/warnings/exceptions; `--all` adds log/info), deduplicated by template.
+ *  `--raw` streams full messages as NDJSON with the original CDP timestamp in epoch ms.
  *  Runtime.enable replays what the console already buffered, so earlier messages show too. */
 async function cmdConsole(args: string[]): Promise<void> {
     const seconds = Number(args.find((a) => !a.startsWith("--")) ?? 5);
@@ -963,6 +963,10 @@ async function cmdConsole(args: string[]): Promise<void> {
         ? new Set(["error", "warning", "assert", "log", "info", "debug"])
         : undefined;
     const session = await ensureSession();
+    if (args.includes("--raw")) {
+        await watchConsole(session, seconds, { levels, onRaw: event => console.log(JSON.stringify(event)) });
+        return;
+    }
     const r = await watchConsole(session, seconds, { levels });
     console.log(`console: ${r.total} message(s), ${r.templates.length} distinct, over ${seconds}s (+ buffered)`);
     for (const t of r.templates.slice(0, 40)) {
@@ -970,6 +974,7 @@ async function cmdConsole(args: string[]): Promise<void> {
     }
 }
 
+/** reload — hard-reload the page (replaces cdp-reload; HMR is off, so reload to pick up worker edits). */
 async function cmdReload(): Promise<void> {
     const session = await ensureSession();
     await reloadPageAndWait(session);
@@ -1037,7 +1042,7 @@ async function main(): Promise<void> {
         case "console": await cmdConsole(rest); break;
         case "regress": await cmdRegress(rest); break;
         case undefined:
-            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|crashes [minutes]|console [sec] [--all]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
+            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
             process.exit(0);
             break;
         // Any other token is dispatched as a harness RPC command (report, stubs, backtrace,

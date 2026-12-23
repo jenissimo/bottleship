@@ -3,9 +3,13 @@
  * The compiler is WebWindows, distributed under MIT OR Apache-2.0.
  * Loading, relocation and imports remain owned by BottleShip's PE loader.
  */
+import { holdsCode } from "./idle-translations";
+
 const MAX_FILE_SIZE = 32 << 20;
 const IMAGE_FILE_MACHINE_I386 = 0x14c;
 const EXECUTE = 0x20000000;
+const WRITE = 0x80000000;
+const CODE = 0x20;
 const IMPORT_DIRECTORY = 1;
 const SECURITY_DIRECTORY = 4;
 const BOUND_IMPORT_DIRECTORY = 11;
@@ -86,4 +90,82 @@ export function packMappedPe(image: Uint8Array, originalFile: Uint8Array, imageB
         header.setUint32(section.header + 20, section.fileOffset, true);
     }
     return packed;
+}
+
+type CodeRange = { start: number; end: number; writable: boolean };
+
+/** Whether memory still holds the code in `ranges` that `packed` was made from. Its data may have changed. */
+export function holdsPackedCode(memory: Uint8Array, packed: Uint8Array, base: number,
+    ranges: readonly { start: number; end: number }[]): boolean {
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    const pe = view.getUint32(0x3c, true);
+    const table = pe + 24 + view.getUint16(pe + 20, true);
+    const count = view.getUint16(pe + 6, true);
+    return ranges.every(({ start, end }) => {
+        for (let at = table; at < table + count * 40; at += 40) {
+            const address = base + view.getUint32(at + 12, true);
+            const length = view.getUint32(at + 16, true);
+            if (start < address || start >= address + length) continue;
+            const from = start - address + view.getUint32(at + 20, true);
+            return holdsCode(memory, { address: start, bytes: packed.subarray(from, from + Math.min(end - start, address + length - start)) });
+        }
+        return false;
+    });
+}
+
+/** Fast links across sections. Bound the compiler's view at a trailing writable code
+ * section so neither instruction decoding nor jump-table reads can reach that suffix. */
+export function readOnlyCodePrefix(packed: Uint8Array<ArrayBuffer>, base: number, ranges: readonly CodeRange[]) {
+    let end = Infinity;
+    for (const r of ranges) if (r.writable) end = Math.min(end, r.start);
+    if (!Number.isFinite(end) || end % 4096 !== 0) return;
+    const limit = end - base;
+    const kept = ranges.filter(r => !r.writable);
+    // Keep even a maximum-length x86 instruction starting in retained code clear of the cut.
+    if (!kept.length || kept.some(r => r.end + 14 > end)) return;
+
+    // packMappedPe has already validated the PE32 headers and laid out raw sections in order.
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    const u32 = (at: number) => view.getUint32(at, true);
+    const pe = u32(0x3c);
+    const opt = pe + 24;
+    const table = opt + view.getUint16(pe + 20, true);
+    const count = view.getUint16(pe + 6, true);
+    const entry = base + u32(opt + 16);
+    if (limit < u32(opt + 60) || !kept.some(r => r.start <= entry && entry < r.end)) return;
+    const dirs = Math.min(u32(opt + 92), (table - opt - 96) >>> 3);
+    for (let i = 0; i < dirs; i++) {
+        const dir = opt + 96 + 8 * i;
+        if (u32(dir) && (u32(dir) >= limit || u32(dir) + u32(dir + 4) > limit)) return;
+    }
+    let first = count;
+    for (let i = 0; i < count; i++) {
+        const at = table + i * 40;
+        const rva = u32(at + 12);
+        const flags = u32(at + 36);
+        if (rva >= limit) {
+            if (!(flags & WRITE) || !(flags & EXECUTE)) return;
+            if (i < first) first = i;
+            continue;
+        }
+        const size = Math.max(u32(at + 8), u32(at + 16));
+        if (first !== count || rva + size > limit || (size && rva < u32(opt + 60))) return;
+        // Non-executable writable sections are absent from the loader's code ranges.
+        // Reject shared pages and instructions that might read across into such data.
+        if ((flags & WRITE) && size && kept.some(r =>
+            base + rva < align(r.end + 14, 4096) && base + rva + size > Math.floor(r.start / 4096) * 4096)) return;
+        // WebWindows also discovers code in sections marked CNT_CODE without MEM_EXECUTE.
+        if ((flags & (CODE | EXECUTE)) && !kept.some(r =>
+            r.start === base + rva && r.end >= r.start + (u32(at + 8) || u32(at + 16)))) return;
+    }
+    if (!first || first === count) return;
+    const cut = table + first * 40;
+    const fileEnd = u32(cut + 20);
+    if (u32(cut + 12) !== limit || fileEnd < u32(opt + 60)) return;
+    const file = packed.slice(0, fileEnd);
+    const header = new DataView(file.buffer);
+    header.setUint16(pe + 6, first, true);
+    header.setUint32(opt + 56, limit, true);
+    file.fill(0, cut, table + count * 40);
+    return { file, end, ranges: kept };
 }

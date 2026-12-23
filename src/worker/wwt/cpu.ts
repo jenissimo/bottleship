@@ -4,19 +4,20 @@ import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-con
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
-import { packMappedPe } from "./pe-aot";
+import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { PeProfileRecorder, peProfileEntries } from "./pe-profile";
+import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
 import { installWwtHypercall, type WwtHypercall } from "./hypercall";
+import { readCallSamples, type CallSampleCursor } from "./call-samples";
 import { WwtMmio } from "./mmio";
 import { TimeService } from "../runtime/time";
 import type { WwtMode } from "./mode";
 import { WWT_WALL_QUANTUM_MS } from "./wall-clock";
-import { runSmcPage } from "./protected-smc";
+import { runSmcPage } from "./hot-smc";
 
 const PAGE = 0x1000;
 const ARITHMETIC_FLAGS = 0x8d5;
@@ -24,6 +25,8 @@ const SYSTEM_FLAGS = 0x00247300;
 const EFLAGS_DIRECTION = 0x400;
 const SLICE_MS = 5;
 const DEFAULT_SLICE_BUDGET = 500_003;
+/** Between two looks at the clock. */
+const SMC_BATCH_INSNS = 16384;
 const FPU_STACK_EMPTY = 816;
 const FPU_STACK_TOP = 1032;
 const FPU_CONTROL = 1036;
@@ -167,7 +170,7 @@ export class WwtCpu {
     private managedPageDirectory = 0;
     private profileRecorder?: PeProfileRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
-    private readonly peImages: Array<{ name: string; base: number; end: number }> = [];
+    private readonly peImages: Array<{ name: string; base: number; end: number; digest?: string }> = [];
     private readonly untranslatable = new Set<number>();
     private readonly pageLimit: number;
     private cpu: number;
@@ -292,7 +295,7 @@ export class WwtCpu {
         }
         machine.onFault = (cpu, code, eip, info) => this.handleFault(cpu, code, eip, info);
         machine.onPreempt = (cpu, eip) => this.preempt(cpu, eip);
-        if (!machine.wallClock && machine.abi.fault.SMC_RESUME !== undefined) {
+        if (machine.abi.fault.SMC_RESUME !== undefined) {
             machine.onHotSmc = (cpu, eip) => this.runHotSmc(cpu, eip);
         }
         machine.onMmio = (cpu, address, size, write) => {
@@ -485,8 +488,18 @@ export class WwtCpu {
         return this.readFpuSlot((this.fpu_stack_ptr[0] + index) & 7);
     }
 
+    getCallSamples(after?: CallSampleCursor) {
+        return readCallSamples(this.machine.abi.cpu, this.words, this.cpu, this.peAotGeneration, after);
+    }
+
     getTranslationStats() {
-        return { ...this.machine.translationStats, peAotCache: peAotCacheStats(), contract: { ...this.contract },
+        const { EVENT_COUNTERS, EVENT_COUNT, SIZE } = this.machine.abi.cpu;
+        const eventCounters = EVENT_COUNTERS >= 0 && EVENT_COUNT > 0 && EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE
+            ? Array.from({ length: EVENT_COUNT }, (_, i) => this.cpuWord(this.cpu, EVENT_COUNTERS + 4 * i) >>> 0)
+            : undefined;
+        return { ...this.machine.translationStats, ...(eventCounters && { eventCounters }), peAotCache: peAotCacheStats(), contract: { ...this.contract },
+            peImages: this.peImages.filter(image => image.digest).map(image => ({ ...image })),
+            linkedPeAot: this.machine.linkedPeAot?.(),
             yieldCauses: { ...this.yieldCauses, timerFiredByKind: this.timerFiredByKind?.().slice() },
             untranslatable: [...this.untranslatable], precisionControlExits: [...this.precisionControlExits] };
     }
@@ -551,9 +564,14 @@ export class WwtCpu {
     cycle(): void { this.main_loop(); }
     do_many_cycles(): void { this.main_loop(); }
 
-    async registerPeImage(name: string, base: number, size: number, file: Uint8Array): Promise<void> {
-        this.peImages.push({ name, base, end: base + size });
-        const options = globalThis as { __wwtPeAot?: boolean | "learn" | "auto" | string[]; __wwtPeAotLinkage?: "page-local" | "full" };
+    async registerPeImage(name: string, base: number, size: number, file: Uint8Array, runtime = false): Promise<void> {
+        const image = { name, base, end: base + size, digest: undefined as string | undefined };
+        this.peImages.push(image);
+        const options = globalThis as {
+            __wwtPeAot?: boolean | "learn" | "auto" | string[];
+            __wwtPeAotLinkage?: "page-local" | "full";
+            __wwtBackgroundDllAot?: boolean;
+        };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
         const hasOpfs = typeof globalThis.navigator?.storage?.getDirectory === "function";
@@ -568,6 +586,7 @@ export class WwtCpu {
         let onStatus: ((status: PeAotStatus) => void) | undefined;
         try {
             const digest = await sha256Hex(file);
+            image.digest = digest;
             const executable = (pc: number) => ranges.some(range => range.start <= pc && pc < range.end);
             const saved = selector === "learn" ? [] : await peProfileEntries(digest, base, size);
             // Keep the canonical RVA order and leave obsolete, non-executable entries
@@ -591,12 +610,22 @@ export class WwtCpu {
             }
             const packed = packMappedPe(this.mem8.subarray(base, base + size), file, base);
             const linkage = fast ? "full" : (options.__wwtPeAotLinkage ?? (selector === "auto" ? "full" : "page-local"));
-            const imageBounds = linkage === "full" ? { base, end: base + size, executableRanges: ranges } : undefined;
-            await this.machine.loadPeAot(packed, name, executable, () => {
+            const prefix = fast ? readOnlyCodePrefix(packed, base, ranges) : undefined;
+            const imageBounds = linkage === "full" ? {
+                base, end: prefix?.end ?? base + size, executableRanges: prefix?.ranges ?? ranges,
+                writableTail: !!prefix,
+            } : undefined;
+            const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
+            const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
+            // A busy background compiler can decline a DLL on every launch. Link
+            // before LoadLibrary returns unless explicitly testing deferred compilation.
+            const build = defaultFast && runtime && options.__wwtBackgroundDllAot === true
+                ? "background" : !learnOnly;
+            await this.machine.loadPeAot(prefix?.file ?? packed, name, canInstall, () => {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, profile, imageBounds, onStatus, bundle, !learnOnly, skipSignal);
+            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, build, skipSignal, inlineProfile);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });
@@ -626,10 +655,14 @@ export class WwtCpu {
         return this.machine.wallClock ? this.mem8.length : Math.min((address & ~(PAGE - 1)) + PAGE + 14, this.mem8.length);
     }
 
+    registerTransientCode(start: number, end: number): void {
+        this.machine.registerTransientCode?.(start, end);
+    }
+
     invalidateCode(start: number, end: number): void {
         if (this.machine.invalidateTranslationPages) {
             const invalidated = this.machine.invalidateTranslationPages(start >>> 12,
-                Math.min(this.pageLimit, Math.ceil(end / PAGE)));
+                Math.min(this.pageLimit, Math.ceil(end / PAGE)), start, end);
             if (invalidated && this.running) this.requestYield();
             return;
         }
@@ -733,34 +766,42 @@ export class WwtCpu {
         this.fpu_simd_dirty[0] = 1;
     }
 
-    private runHotSmc(cpu: number, entry: number): boolean {
-        const { abi } = this.machine;
+    /**
+     * Interprets a page that rewrites itself. A translation of such code lasts for one write.
+     * Going on in the interpreter until the slice ends, and again in the next one, keeps the
+     * translator out of a loop that decrypts megabytes.
+     */
+    private runHotSmc(cpu: number, entry: number): { pc: number; hot: boolean } {
+        const { abi, wallClock, yieldAddress } = this.machine;
         const A = abi.cpu;
-        const directory = this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
+        const directory = A.PAGE_DIRECTORY === undefined ? 0 : this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
         if ((directory && directory !== this.managedPageDirectory) || this.io.mmio.hasApertures ||
-            this.segment_offsets[1] !== 0 || this.segment_offsets[2] !== 0 || this.segment_offsets[3] !== 0) return false;
-        if (this.shouldYield()) return this.preempt(cpu, entry);
-
-        const retired = this.cpuWord(cpu, A.RETIRED_INSNS) >>> 0;
-        const remaining = (this.cpuWord(cpu, A.PREEMPT_AT) - retired) >>> 0;
-        if (remaining === 0 || remaining > 0x7fffffff) return this.preempt(cpu, entry);
+            this.segment_offsets[1] !== 0 || this.segment_offsets[2] !== 0 || this.segment_offsets[3] !== 0) return { pc: entry, hot: false };
         const firstReg = (cpu + A.GPR) >>> 2;
-        const result = runSmcPage(this.data, this.words.subarray(firstReg, firstReg + 8),
-            entry, this.machine.eflags(cpu), Math.min(remaining, 16384),
-            (address, write) => address >= abi.null_limit && address + 4 <= this.mem8.length &&
-                !(write && directory && address >= directory && address < directory + 1025 * PAGE) &&
-                this.translateAddress(address, write) === address);
-        if (!result.retired) return false;
-
-        for (const page of result.writtenPages) {
-            this.invalidateCode(page * PAGE, (page + 1) * PAGE);
+        const canAccess = (address: number, write: boolean) => address >= abi.null_limit && address + 4 <= this.mem8.length &&
+            !(write && directory && address >= directory && address < directory + 1025 * PAGE) &&
+            this.translateAddress(address, write) === address;
+        const counted = !wallClock && A.RETIRED_INSNS !== undefined;
+        for (let pc = entry; ;) {
+            if (this.shouldYield() && this.preempt(cpu, pc)) return { pc: yieldAddress, hot: true };
+            let budget = SMC_BATCH_INSNS;
+            const retired = counted ? this.cpuWord(cpu, A.RETIRED_INSNS!) >>> 0 : 0;
+            if (counted) {
+                const remaining = (this.cpuWord(cpu, A.PREEMPT_AT) - retired) >>> 0;
+                if ((remaining === 0 || remaining > 0x7fffffff) && this.preempt(cpu, pc)) return { pc: yieldAddress, hot: true };
+                budget = Math.min(remaining, budget);
+            }
+            const regs = this.words.subarray(firstReg, firstReg + 8);
+            const result = runSmcPage(this.data, regs, pc, this.machine.eflags(cpu), budget, canAccess);
+            if (!result.retired) return { pc, hot: true };
+            pc = result.pc;
+            for (const page of result.writtenPages) this.invalidateCode(page * PAGE, (page + 1) * PAGE);
+            if (counted) this.setCpuWord(cpu, A.RETIRED_INSNS!, retired + result.retired);
+            this.setCpuWord(cpu, A.FK, 0);
+            this.setCpuWord(cpu, A.FR, result.flags & ARITHMETIC_FLAGS);
+            this.setCpuWord(cpu, A.EIP, pc);
+            if (result.quiet || result.retired < budget) return { pc, hot: !result.quiet };
         }
-        this.setCpuWord(cpu, A.RETIRED_INSNS, retired + result.retired);
-        this.setCpuWord(cpu, A.FK, 0);
-        this.setCpuWord(cpu, A.FR, result.flags & ARITHMETIC_FLAGS);
-        this.setCpuWord(cpu, A.EIP, result.pc);
-        this.publishGuestState(cpu, result.pc);
-        return true;
     }
 
     private shouldYield(): boolean {

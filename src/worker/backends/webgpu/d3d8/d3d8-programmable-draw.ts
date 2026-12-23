@@ -502,47 +502,48 @@ export class D3D8ProgrammableRenderer {
             const zEnable = this.getRS(adapter, D3DRENDERSTATE_ZENABLE) !== 0 ? 1 : 0;
             const zWrite = this.getRS(adapter, D3DRENDERSTATE_ZWRITEENABLE) !== 0 ? 1 : 0;
 
-            gpuDevice.pushErrorScope("validation");
-            let pipeline: GPURenderPipeline;
-            try {
-                pipeline = gpuDevice.createRenderPipeline({
-                    layout: pipelineLayout,
-                    vertex: {
-                        module,
-                        entryPoint: "vs_main",
-                        // One layout per used stream, slot = stream number (null holes kept).
-                        buffers: link.vertexBuffers,
-                    },
-                    fragment: {
-                        module,
-                        entryPoint: "fs_main",
-                        targets: [buildColorTargetState(format, (s) => this.getRS(adapter, s))],
-                    },
-                    primitive: {
-                        topology,
-                        frontFace: "cw",
-                        cullMode,
-                        // WebGPU requires stripIndexFormat for strip topologies used with an
-                        // indexed draw, and it must match the actual index buffer format.
-                        ...(isStrip ? { stripIndexFormat: indexFormat ?? "uint16" } : {}),
-                    },
-                    depthStencil: {
-                        format: depthFormat,
-                        depthWriteEnabled: zWrite !== 0,
-                        depthCompare: zEnable !== 0
-                            ? mapDepthCompareFunction(this.getRS(adapter, D3DRENDERSTATE_ZFUNC) || D3DCMP_LESSEQUAL)
-                            : "always",
-                        ...legacyDepthBias(this.getRS(adapter, D3DRENDERSTATE_ZBIAS), zEnable !== 0, topology),
-                    },
-                });
-            } catch (error) {
-                this.observePipelineValidation(gpuDevice, cacheKey, `d3d8-programmable-pipeline:${shaders.activeVsHandle}`);
-                throw error;
-            }
-            this.observePipelineValidation(gpuDevice, cacheKey, `d3d8-programmable-pipeline:${shaders.activeVsHandle}`);
+            const descriptor: GPURenderPipelineDescriptor = {
+                layout: pipelineLayout,
+                vertex: {
+                    module,
+                    entryPoint: "vs_main",
+                    // One layout per used stream, slot = stream number (null holes kept).
+                    buffers: link.vertexBuffers,
+                },
+                fragment: {
+                    module,
+                    entryPoint: "fs_main",
+                    targets: [buildColorTargetState(format, (s) => this.getRS(adapter, s))],
+                },
+                primitive: {
+                    topology,
+                    frontFace: "cw",
+                    cullMode,
+                    // WebGPU requires stripIndexFormat for strip topologies used with an
+                    // indexed draw, and it must match the actual index buffer format.
+                    ...(isStrip ? { stripIndexFormat: indexFormat ?? "uint16" } : {}),
+                },
+                depthStencil: {
+                    format: depthFormat,
+                    depthWriteEnabled: zWrite !== 0,
+                    depthCompare: zEnable !== 0
+                        ? mapDepthCompareFunction(this.getRS(adapter, D3DRENDERSTATE_ZFUNC) || D3DCMP_LESSEQUAL)
+                        : "always",
+                    ...legacyDepthBias(this.getRS(adapter, D3DRENDERSTATE_ZBIAS), zEnable !== 0, topology),
+                },
+            };
+            const site = `d3d8-programmable-pipeline:${shaders.activeVsHandle}`;
+            const now = (): GPURenderPipeline => {
+                gpuDevice.pushErrorScope("validation");
+                try {
+                    return gpuDevice.createRenderPipeline(descriptor);
+                } finally {
+                    this.observePipelineValidation(gpuDevice, cacheKey, site);
+                }
+            };
             // Per-slot strides from the SAME layouts the pipeline was built with: the executor's
             // vertex-range guard sizes a non-indexed draw by them, and an empty array disables it.
-            pipelineId = this.backendExecutor.registerPipeline(pipeline, link.hasTexture, true, 1,
+            pipelineId = this.backendExecutor.registerPipeline({ device: gpuDevice, descriptor, now }, link.hasTexture, true, 1,
                 link.vertexBuffers.map(b => b?.arrayStride ?? 0));
         } catch (e) {
             this.progPipelineCache.delete(cacheKey);
@@ -742,6 +743,7 @@ export class D3D8ProgrammableRenderer {
 
         this.backendExecutor.execute(frame, uniforms, null, false, {}, {
             colorViews: [colorView],
+            colorExtent: { width: rt.width, height: rt.height },
             depthStencil,
         });
     }

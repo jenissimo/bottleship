@@ -14,14 +14,17 @@
  * the "defer mutates nothing" property of dispatchCxxException itself.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { SEH_SCRATCH_LAYOUT } from "../../src/worker/core/thunking/seh-layout";
 import { ThunkDispatcher } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { exports as exceptions } from "../../src/worker/modules/kernel32/exception";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { WwtCompiler } from "../../src/worker/wwt/translator";
 import {
     classifyCxxFrame,
     dispatchCxxException,
+    dispatchUnwindPass,
     frameCatchesThrow,
     resetSehDispatchState,
 } from "../../src/worker/core/seh-dispatch";
@@ -125,6 +128,54 @@ test("an unwind that returns to the SEH result stub retains its active CONTEXT",
         expect(dv.getUint32(resumeEsp - 4, true)).toBe(resumeEip);
     } finally {
         system.process = savedProcess;
+    }
+});
+
+test("RtlUnwind leaves each frame at FS:[0] until its handler returns", async () => {
+    const artifact = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const limit = 4 << 20, machine = new BottleShipMachine(compiler, limit);
+    await machine.init();
+    const system = spyOn(System, "getInstance").mockReturnValue({ process: {
+        addressSpace: { validateRange: (at: number, n: number) => at + n <= limit },
+        dispatcher: { getThunkMemoryRegions: () => ({ sehStackTop: 0x50000 }) },
+    } } as never);
+    try {
+        const mem = new Uint8Array(machine.memory.buffer, 0, limit), dv = new DataView(mem.buffer);
+        const cpu = machine.newCpu(), { GPR, PREEMPT_AT } = machine.abi.cpu;
+        const reg32 = new Uint32Array(mem.buffer, cpu + GPR, 8);
+        const teb = 0x10000, seen = 0x11000, esp = 0x30100, first = 0x30200, second = 0x30300, target = 0x30400;
+        dv.setUint32(teb, first, true);
+        dv.setUint32(esp, machine.stopAddress, true);
+        writeFrame(dv, first, second, 0x20000, 0, 0);
+        writeFrame(dv, second, target, 0x20020, 0, 0);
+        writeFrame(dv, target, 0xffffffff, 0x20040, 0, 0);
+        for (const [handler, output] of [[0x20000, seen], [0x20020, seen + 4]]) {
+            mem.set([0xa1, 0, 0, 0, 0, 0xa3, 0, 0, 0, 0, 0xc3], handler); // mov eax,[teb]; mov [output],eax; ret
+            dv.setUint32(handler + 1, teb, true);
+            dv.setUint32(handler + 6, output, true);
+        }
+        const published: number[][] = [];
+        const registerTransientCode = (start: number, end: number) => {
+            published.push([start, end]);
+            machine.registerTransientCode(start, end);
+        };
+        reg32[4] = esp;
+        const result = dispatchUnwindPass(mem, { reg32, registerTransientCode }, esp, teb, target, 42, 16);
+        expect(result).toEqual({ value: 0, skipStackCheck: true });
+        expect(dv.getUint32(teb, true)).toBe(first);
+        const entry = dv.getUint32(reg32[4], true);
+        expect(published).toEqual([[entry, entry + 30 + 2 * 37]]);
+        reg32[4] += 20; // stdcall thunk RET 16
+        dv.setUint32(cpu + PREEMPT_AT, 1000, true);
+        expect(machine.run(cpu, entry)).toBe(machine.stopAddress);
+        expect([...new Uint32Array(mem.buffer, seen, 2)]).toEqual([first, second]);
+        expect(dv.getUint32(teb, true)).toBe(target);
+        expect(reg32[0]).toBe(42);
+        expect(reg32[4]).toBe(esp + 20);
+    } finally {
+        system.mockRestore();
+        machine.dispose();
     }
 });
 

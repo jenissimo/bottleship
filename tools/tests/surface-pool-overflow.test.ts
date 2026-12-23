@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { MemoryManager } from "../../src/worker/core/process";
+import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
@@ -18,6 +19,28 @@ test("the CPU tail guard is reserved outside the high heap", () => {
     expect(guard?.kind).toBe("RESERVED");
     expect(guard?.perms).toBe("noaccess");
     expect(space.expandLayoutBucket("HEAP_HIGH", 0x100000)).toBe(0);
+});
+
+test("a full low heap spills every allocation and reports the refusal once", () => {
+    const ram = new Uint8Array(0x400000);
+    const space = new AddressSpace(() => ram);
+    const lowBase = 0x100000, lowSize = 0x10000, highBase = lowBase + lowSize;
+    space.registerRegion({ base: lowBase, size: lowSize, kind: "HEAP", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: highBase, size: 0x80000, kind: "HEAP_HIGH", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    const lines: string[] = [];
+    const tap = (entry: { message: string }) => { if (/expandLayoutBucket|MemoryManager/.test(entry.message)) lines.push(entry.message); };
+    Logger.addLogTap(tap);
+    try {
+        expect(memory.alloc(lowSize, "HEAP")).toBe(lowBase);
+        for (let i = 0; i < 50; i++) expect(memory.alloc(0x1000, "HEAP")).toBe(highBase + i * 0x1000);
+        expect(lines).toEqual([
+            `expandLayoutBucket: HEAP expansion exceeds total memory (0x${(highBase + 0x4000000).toString(16)} > 0x${ram.length.toString(16)})`,
+        ]);
+    } finally {
+        Logger.removeLogTap(tap);
+    }
 });
 
 test("surface backing can use upper RAM while retaining its own lifetime", () => {

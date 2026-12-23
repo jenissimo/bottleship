@@ -353,27 +353,27 @@ test("critical-section release, try-enter and exchange-add stay in Wasm without 
     expect(portable.dispatch(30)).toBe(false);
 
     reset(-1, 0, 0, 0);
-    bind(31, 87, [cs]);
+    bind(31, 95, [cs]);
     expect(portable.dispatch(31)).toBe(true);
     expect(cpu.reg32[0]).toBe(1);
     expect([get32(cs + 4), get32(cs + 8), get32(cs + 12)]).toEqual([0, 1, thread]);
-    bind(31, 87, [cs]);
+    bind(31, 95, [cs]);
     expect(portable.dispatch(31)).toBe(true);
     expect([cpu.reg32[0], get32(cs + 8)]).toEqual([1, 2]);
     for (const recursion of [0, -1]) {
         reset(0, recursion, thread, 0);
-        bind(31, 87, [cs]);
+        bind(31, 95, [cs]);
         expect(portable.dispatch(31)).toBe(false);
         expect([get32(cs + 4), get32(cs + 8) | 0, get32(cs + 12)]).toEqual([0, recursion, thread]);
     }
     reset(0, 1, thread + 1, 0);
-    bind(31, 87, [cs]);
+    bind(31, 95, [cs]);
     expect(portable.dispatch(31)).toBe(false);
     expect(get32(cs + 12)).toBe(thread + 1);
 
     const addend = 0x13100;
     set32(addend, 0xfffffffe);
-    bind(32, 88, [addend, 5]);
+    bind(32, 96, [addend, 5]);
     expect(portable.dispatch(32)).toBe(true);
     expect([cpu.reg32[0] >>> 0, get32(addend)]).toEqual([0xfffffffe, 3]);
 });
@@ -387,4 +387,89 @@ test("native fabs replaces the full marker when reusing an extended slot", () =>
     expect(portable.dispatch(12)).toBe(true);
     expect(view.getFloat64(slot, true)).toBe(3.25);
     expect(get32(slot + 8)).toBe(0x7ffe);
+});
+
+/** What the narrow string leaves have to answer, by handler id. */
+const stringLeaves: Record<number, (a: number, b: number, n: number) => number> = (() => {
+    const length = (p: number, limit = Infinity) => { let n = 0; while (n < limit && bytes[p + n]) n++; return n; };
+    const fold = (c: number) => c >= 65 && c <= 90 ? c + 32 : c;
+    const compare = (a: number, b: number, limit: number, map = (c: number) => c) => {
+        for (let i = 0; i < limit; i++) {
+            const diff = map(bytes[a + i]!) - map(bytes[b + i]!);
+            if (diff || !bytes[a + i]) return Math.sign(diff);
+        }
+        return 0;
+    };
+    const chars = (p: number, c: number) => Array.from({ length: length(p) + 1 }, (_, i) => p + i).filter(at => bytes[at] === (c & 0xff));
+    return {
+        59: (a, b) => compare(a, b, Infinity),
+        61: (a, b) => compare(a, b, Infinity, fold),
+        74: (a, b, n) => compare(a, b, n, fold),
+        87: a => length(a),
+        88: (a, n) => length(a, n),
+        89: (a, n) => a + length(a, n),
+        90: a => a + 1,
+        91: (a, b, n) => compare(a, b, n),
+        93: (a, c) => chars(a, c)[0] ?? 0,
+        94: (a, c) => chars(a, c).at(-1) ?? 0,
+    };
+})();
+
+test("narrow string leaves answer as C does, on both sides of a page boundary", () => {
+    let seed = 1;
+    const random = (n: number) => (seed = Math.imul(seed, 48271) & 0x7fffffff) % n;
+    const alphabet = [65, 97, 66, 98, 0x80, 0xff];
+    const string = (at: number) => {
+        const size = random(12);
+        for (let i = 0; i < size; i++) bytes[at + i] = alphabet[random(alphabet.length)]!;
+        bytes[at + size] = 0;
+    };
+    const comparisons = [59, 61, 74, 91];
+    for (let round = 0; round < 4000; round++) {
+        const a = 0x20ff4 + random(16), b = 0x24ff4 + random(16), n = random(14);
+        string(a);
+        if (random(3)) bytes.copyWithin(b, a, a + 13); else string(b);
+        for (const [id, expected] of Object.entries(stringLeaves)) {
+            const handler = Number(id), second = comparisons.includes(handler) ? b : handler >= 93 ? alphabet[n] ?? 0x100 : n;
+            bind(12, handler, [a, second, n]);
+            expect(portable.dispatch(12)).toBe(true);
+            const answer = cpu.reg32[0]! | 0;
+            expect([handler, comparisons.includes(handler) ? Math.sign(answer) : answer]).toEqual([handler, expected(a, second, n)]);
+        }
+        const dst = 0x28ff4 + random(16), size = stringLeaves[88]!(a, n, 0);
+        bytes.fill(0x7b, dst, dst + 16);
+        bind(12, 92, [dst, a, n]);
+        expect(portable.dispatch(12)).toBe(true);
+        expect(cpu.reg32[0]).toBe(dst);
+        expect([...bytes.subarray(dst, dst + 16)]).toEqual([
+            ...bytes.subarray(a, a + size), ...Array(n - size).fill(0), ...Array(16 - n).fill(0x7b)]);
+    }
+});
+
+test("narrow string leaves leave NULL and absent pages to the host", () => {
+    for (const handler of [87, 91, 93, 94]) {
+        bind(12, handler, [0, 0, 4]);
+        expect(portable.dispatch(12)).toBe(false);
+    }
+    for (const handler of [89, 90]) {
+        bind(12, handler, [0, 4]);
+        expect(portable.dispatch(12)).toBe(true);
+        expect(cpu.reg32[0]).toBe(0);
+    }
+    cpu.cr[0] = 0x80010000;
+    cpu.cr[3] = 0x30000;
+    set32(0x30000, 0x31007);
+    for (const address of [stack, 0x20000, 0x24000]) set32(0x31000 + (address >>> 12) * 4, address | 7);
+    bytes.fill(65, 0x20ffc, 0x21004);
+    bytes.fill(65, 0x24ffc, 0x25004);
+    const ends: Array<[number, number[], number | null]> = [
+        [91, [0x20ffc, 0x24ffc, 4], 0], [91, [0x20ffc, 0x24ffc, 5], null],
+        [88, [0x20ffc, 4], 4], [88, [0x20ffc, 5], null],
+        [93, [0x20ffc, 65], 0x20ffc], [93, [0x20ffc, 66], null], [94, [0x20ffc, 65], null],
+    ];
+    for (const [handler, args, answer] of ends) {
+        bind(12, handler, args);
+        expect(portable.dispatch(12)).toBe(answer !== null);
+        if (answer !== null) expect(cpu.reg32[0]).toBe(answer);
+    }
 });

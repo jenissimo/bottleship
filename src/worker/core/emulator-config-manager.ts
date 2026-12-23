@@ -409,7 +409,6 @@ export class EmulatorConfig {
      * hook validates itself against the original guest function for its first N
      * calls (differential mode) and permanently self-disables on any mismatch.
      * Per-lib keys are indexed by descriptor id, e.g. `simex: { enable: false }`.
-     * The zlib/libpng/libjpeg static-lib hooks were removed as off the hot path.
      */
     public hleLibs: {
         enable: boolean;

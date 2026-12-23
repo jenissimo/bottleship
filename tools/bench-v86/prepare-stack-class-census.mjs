@@ -2,7 +2,7 @@
 // READ traffic a stack-fastmem mode-1 guard could actually cover, split ESP-only / EBP-provable /
 // EBP-unprovable. Shipping source and Wasm stay untouched.
 //
-// WHY. `plan/perf-campaign/v86-emitter-target-architecture.md` §3 lever 2: guards are 18.9% of
+// WHY. Guards are 18.9% of
 // executed wasm bytes and deleting the whole chain is +10.06% frame (unsound). The one sound shape
 // left is a REMOVAL — one guard per translation unit proving a window around ESP, then no check on
 // the covered accesses. Its ceiling is (covered share of executed reads) x 10.06%, discounted /3.

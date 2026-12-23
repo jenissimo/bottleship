@@ -1,6 +1,6 @@
 import type { GammaRampData } from "../../core/gamma-service";
 /**
- * The split engine's render worker (plan/d3d9-threaded/P2-PLAN.md, Stage B).
+ * The split engine's render worker.
  *
  * Replays the fronts' queue — ring entries and recorded calls — into render twins on this
  * worker's one GPUDevice, each built by the twin kind its front's profile names
@@ -11,7 +11,7 @@ import type { GammaRampData } from "../../core/gamma-service";
  */
 
 import { WBUF_ARG_PAYLOAD } from "../../core/thunking/wbuf-format";
-import { walkSplitQueue } from "./queue-walk";
+import { isRingRegistration, walkSplitQueue, type EntryGate } from "./queue-walk";
 import { RENDER_TWIN_KINDS } from "./twin-kinds";
 import { REPLY_LATER, type RenderRequest, type RenderTwinFactory, type RenderTwinHost } from "./render-twin";
 import type { SplitDevice } from "./types";
@@ -20,7 +20,7 @@ import type { SplitQueryResult } from "./remote-state";
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
 
 /** `kinds`: the twin kinds to load before reporting ready (the API that started the worker). */
-interface InitMessage { type: "init"; flags: Record<string, unknown>; kinds: string[] }
+interface InitMessage { type: "init"; webgl2: boolean; flags: Record<string, unknown>; kinds: string[] }
 interface TwinMessage { type: "twin"; slot: number; kind: string; options: Record<string, unknown> }
 interface QueueMessage {
     type: "queue"; batch: number; bytes: ArrayBuffer; end: number; splitRecordId: number;
@@ -30,7 +30,9 @@ interface FlagsMessage { type: "flags"; flags: Record<string, unknown> }
 /** The emulator worker's present target and quality: the internal scale is resolved from them. */
 interface TargetMessage { type: "target"; width: number; height: number; quality: unknown }
 interface GammaMessage { type: "gamma"; ramp: GammaRampData | null }
-type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage;
+/** The running title: this device builds the pipelines it recorded for that title before. */
+interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null }
+type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage;
 
 // Filled by init: the modules are imported only after the flags they read at load are set.
 let replayer: import("./replay").SplitReplayer | null = null;
@@ -40,6 +42,10 @@ const loadedKinds = new Map<string, RenderTwinFactory>();
 const slotKinds = new Map<number, string>();
 const handlersByName = new Map<string, RingHandler>();
 let handlerTable: Array<RingHandler | null> = [];
+// @transient(render-worker lifetime: registered with the ring handlers of the same kind)
+const gatesByName = new Map<string, EntryGate>();
+// @transient(render-worker lifetime: rebuilt with the handler table)
+let gateTable: Array<EntryGate | null> = [];
 let argCounts = new Int32Array(0);
 // @transient(render-worker lifetime: the last handler table shipped, rebuilt when a later kind adds ring handlers)
 let lastHandlers: { entries: Array<[number, string, number]>; splitRecordId: number } | null = null;
@@ -70,6 +76,7 @@ const host: RenderTwinHost = {
         (self as unknown as Worker).postMessage({ type: "frame", slot, bitmap, meta }, [bitmap]);
     },
     captureRingHandlers: (register) => captureRingHandlers(register),
+    gateRingHandler: (name, gate) => { gatesByName.set(name, gate); },
     scheduleQueryResults: () => scheduleQueryResults(),
 };
 
@@ -105,7 +112,8 @@ async function init(msg: InitMessage): Promise<void> {
     const backend = new WebGPUBackend();
     // Resized to the emulator worker's canvas by the first `target` message, before any queue.
     presentCanvas = new OffscreenCanvas(1024, 768);
-    await backend.initialize(presentCanvas);
+    if (msg.webgl2) await backend.initializeWebGL2(presentCanvas, true);
+    else await backend.initialize(presentCanvas);
     renderBackend = backend;
     System.getInstance().services.render.setBackend(backend);
     gpuSnapshot = () => [lifecycle.gpuDeviceLifecycle.status(), lifecycle.gpuDeviceLifecycle.generation()];
@@ -126,15 +134,10 @@ function captureRingHandlers(register: (dispatcher: never) => void): void {
         const handler = rest.find((r) => typeof r === "function") as RingHandler | undefined;
         if (handler) handlersByName.set(`${dll.toLowerCase()}:${name}`, handler);
     };
-    const ringRegistrations = new Set([
-        "registerWriteBufferFunction", "registerShadowedWriteBufferFunction", "registerStructCaptureWriteBufferFunction",
-        "registerShaderConstantWriteBufferFunction", "registerUpDrawWriteBufferFunction",
-        "registerOwnerDisarmWriteBufferFunction", "registerDeferredWriteBufHandler",
-    ]);
     const dispatcher = new Proxy({} as Record<string, unknown>, {
         get: (_t, prop) => {
             if (typeof prop !== "string") return undefined;
-            if (ringRegistrations.has(prop)) return keep;
+            if (isRingRegistration(prop)) return keep;
             // Guest stubs and FastPath traps belong to the front; declining them is the answer.
             if (prop.includes("Guest") || prop.includes("IncRef")) return undefined;
             if (prop === "wbufDeferring") return () => false;
@@ -149,36 +152,45 @@ function rebuildHandlerTable(entries: Array<[number, string, number]>, splitReco
     let max = splitRecordId;
     for (const [id] of entries) if (id > max) max = id;
     handlerTable = new Array(max + 1).fill(null);
+    gateTable = new Array(max + 1).fill(null);
     argCounts = new Int32Array(max + 1);
     for (const [id, name, argCount] of entries) {
         const sep = name.indexOf(":");
-        const handler = handlersByName.get(`${name.slice(0, sep).toLowerCase()}:${name.slice(sep + 1)}`);
+        const key = `${name.slice(0, sep).toLowerCase()}:${name.slice(sep + 1)}`;
+        const handler = handlersByName.get(key);
         if (!handler) { unknownIds.add(id); continue; }
         handlerTable[id] = handler;
+        gateTable[id] = gatesByName.get(key) ?? null;
         argCounts[id] = argCount;
     }
     argCounts[splitRecordId] = WBUF_ARG_PAYLOAD;
+    gateTable[splitRecordId] = (m32, ptr) => replayer!.recordGate(m32, ptr);
 }
 
-function replayQueue(msg: QueueMessage): void {
+async function replayQueue(msg: QueueMessage): Promise<void> {
     if (!replayer) throw new Error("render worker: queue before init");
     if (msg.handlers) rebuildHandlerTable(msg.handlers, msg.splitRecordId);
     for (let i = 0; i < msg.methodNames.length; i++) replayer.methodNames[msg.methodBase + i] = msg.methodNames[i]!;
     const u8 = new Uint8Array(msg.bytes);
     const u32 = new Uint32Array(msg.bytes, 0, msg.bytes.byteLength >>> 2);
     const r = replayer;
-    const result = walkSplitQueue(u8, u32, msg.end, handlerTable, argCounts, msg.splitRecordId,
-        (m8, m32, ptr) => r.replayRecord(m8, m32, ptr));
     walk.batches++;
-    walk.entries += result.entries;
-    walk.records += result.records;
-    walk.unknown += result.unknown;
-    walk.handlerThrows += result.handlerThrows;
-    if (result.malformedAt >= 0) {
-        walk.malformed++;
-        post({ type: "error", message: `queue batch ${msg.batch}: no stride at +${result.malformedAt}; rest of batch dropped` });
+    for (let from = 0; ;) {
+        const result = walkSplitQueue(u8, u32, msg.end, handlerTable, argCounts, msg.splitRecordId,
+            (m8, m32, ptr) => r.replayRecord(m8, m32, ptr), gateTable, from);
+        walk.entries += result.entries;
+        walk.records += result.records;
+        walk.unknown += result.unknown;
+        walk.handlerThrows += result.handlerThrows;
+        if (result.malformedAt >= 0) {
+            walk.malformed++;
+            post({ type: "error", message: `queue batch ${msg.batch}: no stride at +${result.malformedAt}; rest of batch dropped` });
+        }
+        if (result.firstThrow && walk.handlerThrows <= 3) post({ type: "error", message: result.firstThrow });
+        if (!result.paused) break;
+        await result.paused.settled;
+        from = result.paused.offset;
     }
-    if (result.firstThrow && walk.handlerThrows <= 3) post({ type: "error", message: result.firstThrow });
     const errors = pendingGpuErrors.size ? [...pendingGpuErrors.values()] : undefined;
     pendingGpuErrors.clear();
     const results = collectQueryResults();
@@ -307,6 +319,11 @@ async function answer(msg: RenderRequest): Promise<void> {
                 value = census.gpuResourceCensus();
                 break;
             }
+            case "pipelineLibrary": {
+                const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+                value = pipelineLibrary.getStats();
+                break;
+            }
             case "markThread":
                 // harness threadMarks: names this thread in a trace (analyze-trace --thread split-render).
                 performance.mark("bottleship.thread", { detail: "split-render" });
@@ -353,6 +370,11 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
         switch (msg.type) {
             case "init": await init(msg); break;
             case "flags": applyFlags(msg.flags); break;
+            case "pipelineLibrary": {
+                const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+                await pipelineLibrary.open(msg.gameId, "render");
+                break;
+            }
             case "gamma": {
                 if (!renderBackend) throw new Error("render worker: gamma before init");
                 const ramp = msg.ramp;
@@ -376,7 +398,7 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
                 slotKinds.set(msg.slot, msg.kind);
                 break;
             }
-            case "queue": replayQueue(msg); break;
+            case "queue": await replayQueue(msg); break;
             case "request": await answer(msg); break;
         }
     }).catch((err) => {

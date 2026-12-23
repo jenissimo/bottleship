@@ -8,8 +8,7 @@
  *
  *   unavailable / invalid  -> fail. The gate cannot be reporting-only about an answer it never got.
  *   mismatch               -> fail only on a mismatch (or missing vector) that is NOT in the
- *                             recorded baseline below. The recorded ones are the intentional
- *                             divergences of plan/dx9c-review-findings-2026-08-26.md §B2, so
+ *                             recorded baseline below. The recorded ones are intentional, so
  *                             today's state is green and a NEW divergence is red.
  *   pass                   -> pass.
  *
@@ -57,7 +56,7 @@ const mismatches = [...(report.mismatches ?? []).map(m => m.id)].sort();
 
 if (update) {
     const next: Baseline = {
-        note: "Intentional D3D9 native-capture divergences (plan/dx9c-review-findings-2026-08-26.md B2). "
+        note: "Intentional D3D9 native-capture divergences. "
             + "A vector NOT listed here fails the gate; remove rows as they converge.",
         missing, mismatches,
     };

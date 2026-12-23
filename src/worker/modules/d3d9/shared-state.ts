@@ -12,6 +12,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import { clearResourceRegistry } from './resource-registry';
 import { publishTexture9Vtable } from './guest-addref-stub';
 import { publishTexture9ReleaseVtable } from './guest-release-stub';
+import { publishSurface9Vtable } from './guest-surface-ref-stubs';
 import { clearVolumeResources, dropVolumeResourcesForRestore } from './volume-resources';
 import { resetResourceContract } from './resource-contract';
 import type { D3D9StateBlockData } from '../../backends/webgpu/d3d9/d3d9-state-block';
@@ -97,10 +98,28 @@ export const devices = new DeviceRegistry();
 export const D3D9EX_SHADOWED_SETTERS: Readonly<Record<string, string>> = Object.freeze({
     IDirect3DDevice9_SetRenderState: 'IDirect3DDevice9Ex_SetRenderState',
     IDirect3DDevice9_SetSamplerState: 'IDirect3DDevice9Ex_SetSamplerState',
+    IDirect3DDevice9_SetTextureStageState: 'IDirect3DDevice9Ex_SetTextureStageState',
+    IDirect3DDevice9_SetVertexShaderConstantF: 'IDirect3DDevice9Ex_SetVertexShaderConstantF',
+    IDirect3DDevice9_SetPixelShaderConstantF: 'IDirect3DDevice9Ex_SetPixelShaderConstantF',
     IDirect3DDevice9_SetTexture: 'IDirect3DDevice9Ex_SetTexture',
     IDirect3DDevice9_SetVertexShader: 'IDirect3DDevice9Ex_SetVertexShader',
     IDirect3DDevice9_SetPixelShader: 'IDirect3DDevice9Ex_SetPixelShader',
 });
+
+/** Float registers of the shader-constant shadows: the whole hardware banks. */
+export const D3D9_VS_SHADOW_REGISTERS = 256;
+export const D3D9_PS_SHADOW_REGISTERS = 224;
+
+/** SetTextureStageState's shadow slot is (Stage << 6) | Type: eight fixed-function stages, and
+ *  types up to D3DTSS_CONSTANT (32). The trampoline's key parts spell the same fold. */
+export const D3D9_TSS_SHADOW_STAGES = 8;
+export const D3D9_TSS_SHADOW_TYPES = 33;
+export const D3D9_TSS_SHADOW_SLOTS = D3D9_TSS_SHADOW_STAGES << 6;
+/** -1 = outside the shadowed range. */
+export function textureStageShadowSlot(stage: number, type: number): number {
+    return stage >= 0 && stage < D3D9_TSS_SHADOW_STAGES && type >= 0 && type < D3D9_TSS_SHADOW_TYPES
+        ? (stage << 6) | type : -1;
+}
 
 /**
  * Split D3D9 (modules/d3d9/split.ts): while the render twin replays the call stream, the
@@ -202,6 +221,18 @@ export function adoptComObject(objPtr: number): void {
     trackComObject(objPtr, () => freeComObject(process.memory, objPtr));
 }
 
+/**
+ * Tell the guest AddRef/Release stubs which vtables are live. They only trust a `this` whose vptr
+ * is exactly that vtable, so this is what turns them on, and what turns them off once `vtables`
+ * is gone: a stub with no published vtable traps.
+ */
+function publishGuestRefStubVtables(): void {
+    const texture = vtables?.['IDirect3DTexture9']?.address ?? 0;
+    publishTexture9Vtable(texture);
+    publishTexture9ReleaseVtable(texture);
+    publishSurface9Vtable(vtables?.['IDirect3DSurface9']?.address ?? 0);
+}
+
 export function captureVTables(): Array<[string, number, number]> | null {
     return vtables ? Object.entries(vtables).map(([name, v]) => [name, v.address, v.size] as [string, number, number]) : null;
 }
@@ -209,8 +240,7 @@ export function captureVTables(): Array<[string, number, number]> | null {
 export function restoreVTables(list: Array<[string, number, number]> | null): void {
     if (!list) {
         vtables = null;
-        publishTexture9Vtable(0);
-        publishTexture9ReleaseVtable(0);
+        publishGuestRefStubVtables();
         return;
     }
     vtables = {};
@@ -218,8 +248,7 @@ export function restoreVTables(list: Array<[string, number, number]> | null): vo
         vtables[name] = { address, size };
         registerComVtableOwner(address, d3d9Module.name, name);
     }
-    publishTexture9Vtable(vtables['IDirect3DTexture9']?.address ?? 0);
-    publishTexture9ReleaseVtable(vtables['IDirect3DTexture9']?.address ?? 0);
+    publishGuestRefStubVtables();
 }
 
 export function dropD3D9RegistriesForRestore(): D3D9Device[] {
@@ -254,11 +283,7 @@ export function getVTables(): Record<string, VTableInfo> {
             throw new Error('Process not initialized');
         }
         vtables = createVTablesFromDescriptor(process, d3d9Module);
-        // The guest-side AddRef/Release stubs only trust a `this` whose vptr is this exact vtable;
-        // publishing it here is what turns the stub on, and clearing it (below, on reset) is
-        // what turns it off — a stub with no published vtable simply traps as it always did.
-        publishTexture9Vtable(vtables['IDirect3DTexture9']?.address ?? 0);
-        publishTexture9ReleaseVtable(vtables['IDirect3DTexture9']?.address ?? 0);
+        publishGuestRefStubVtables();
         Logger.verbose(LogCategory.D3D9, 'Created D3D9 vtables (shared)');
     }
     return vtables;
@@ -280,8 +305,7 @@ export function resetD3D9SharedState(): void {
     drainComFinalizers();
     resetD3D9Perf();
     vtables = null;
-    publishTexture9Vtable(0);
-    publishTexture9ReleaseVtable(0);
+    publishGuestRefStubVtables();
     devices.clear();
     deviceToD3D9.clear();
     deviceCreationParams.clear();

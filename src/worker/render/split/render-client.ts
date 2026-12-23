@@ -1,5 +1,5 @@
 /**
- * The split engine's render worker, emulator-worker side (plan/d3d9-threaded/P2-PLAN.md, Stage B).
+ * The split engine's render worker, emulator-worker side.
  *
  * Front devices record into the WBUF queue as in the in-process split; at every fence the
  * queue's bytes go here instead of being executed, and the render worker replays them into its
@@ -16,6 +16,8 @@ import type { SplitReplayStats } from "./replay";
 import { Logger, type LogCategory } from "../../core/logger";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { recordGpuError, type GpuErrorKind } from "../../core/gpu-error-log";
+import { pipelineLibrary } from "../../backends/webgpu/shared/pipeline-library";
+import { hostStall } from "../../runtime/host-stall";
 import {
     RemoteGpuLifecycle, SplitQueryResultTable, type RemoteGpuStatus, type SplitQueryResult,
 } from "./remote-state";
@@ -169,7 +171,18 @@ export class SplitRenderClient implements SplitRemote {
             Logger.error(this.log, `[split] render worker error: ${this.lastError}`);
             this.settleReady(false);
         };
-        this.worker.postMessage({ type: "init", flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
+        const webgl2 = System.getInstance().services.render.getBackend()?.kind === "webgl2";
+        this.worker.postMessage({ type: "init", webgl2, flags: snapshotFlags(), kinds: owner.packetOnly ? [] : [owner.kind] });
+        this.syncPipelineLibrary();
+    }
+
+    /** The title whose pipelines the worker's device should build ahead: this worker's own. */
+    private sentLibraryTitle: string | null = null;
+
+    private syncPipelineLibrary(): void {
+        if (pipelineLibrary.title === this.sentLibraryTitle) return;
+        this.sentLibraryTitle = pipelineLibrary.title;
+        this.worker.postMessage({ type: "pipelineLibrary", gameId: this.sentLibraryTitle });
     }
 
     /** True once the worker reported a live GPU device; false on an init failure or timeout. */
@@ -197,6 +210,7 @@ export class SplitRenderClient implements SplitRemote {
     createTwin<F extends SplitDevice>(slot: number, profile: SplitProfile<F>, front: F): RemoteTwinScreen {
         const screen = this.screenFactories.get(profile.kind) as ((front: F) => SplitScreenLayer) | undefined;
         if (!screen) throw new Error(`[split] no screen registered for ${profile.kind}`);
+        this.syncPipelineLibrary();
         this.worker.postMessage({ type: "twin", slot, kind: profile.kind, options: profile.twinOptions(front) });
         const layer = screen(front);
         this.screens.set(slot, layer);
@@ -331,7 +345,11 @@ export class SplitRenderClient implements SplitRemote {
         return true;
     }
 
-    async waitForPresentBacklog(depth: number): Promise<void> {
+    waitForPresentBacklog(depth: number): Promise<void> {
+        return hostStall.during(this.backlogRetired(depth));
+    }
+
+    private async backlogRetired(depth: number): Promise<void> {
         while (this.presents.inFlight() > depth) {
             this.counters.backpressureWaits++;
             await new Promise<void>((resolve) => this.retireWaiters.push(resolve));
@@ -348,6 +366,7 @@ export class SplitRenderClient implements SplitRemote {
     /** Submit an API packet in the same order as twin calls. */
     packet(api: string, slot: number, command: unknown, transfer: Transferable[] = []): Promise<unknown> {
         this.syncPresentTarget();
+        this.syncPipelineLibrary();
         this.syncGammaRamp();
         return this.request("packet", { api, slot, command }, transfer);
     }

@@ -78,6 +78,12 @@ export class SplitReplayer {
         this.categories.set(slot, category);
     }
 
+    /** What the twin of the record at `ptr` waits for before replaying it (see EntryGate). */
+    recordGate(m32: Uint32Array, ptr: number): Promise<void> | null {
+        const twin = this.twins.get(m32[(ptr + 4) >> 2]);
+        return twin?.splitReplayGate?.(this.methodNames[m32[ptr >> 2]]) ?? null;
+    }
+
     replayRecord(m8: Uint8Array, m32: Uint32Array, ptr: number): void {
         const methodIndex = m32[ptr >> 2];
         const name = this.methodNames[methodIndex];

@@ -1,3 +1,5 @@
+import { MSS32 } from "../../src/worker/modules/mss32";
+import { createStreamExports } from "../../src/worker/modules/mss32/stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { encodeValue, decodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
 import { savestateParticipants } from "../../src/worker/savestate/participant";
@@ -27,7 +29,7 @@ import {
 
 const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
 const rings = new Map<number, SharedArrayBuffer>();
-const posted: Array<{ type: string; payload?: { id?: number } }> = [];
+const posted: Array<{ type: string; payload?: { id?: number; loopCount?: number; generation?: number } }> = [];
 const system = System.getInstance();
 const savedSystem = { fileSystem: system.fileSystem };
 
@@ -277,7 +279,7 @@ describe("mss32 participant", () => {
         const streamValues: Partial<MSSStream> = {
             id: 0x10009, handle: 0x6a00, filename: "intro.wav", fileFormat: "wav", sampleRate: 44100, channels: 1, bitsPerSample: 8,
             formatTag: 2, blockAlign: 2, streamMemory: 0x5000, volume: 50, pan: 10, playbackRate: 0.5, playbackRateHz: 11025, loopCount: 0,
-            pcmBytes: 8000, streamDummyBuffer: 0x5200, isPlaying: true, isPaused: true, position: 512, pendingStart: true, encodedDurationMs: 900,
+            pcmBytes: 8000, remainingPasses: 1, streamDummyBuffer: 0x5200, isPlaying: true, isPaused: true, position: 512, pendingStart: true, encodedDurationMs: 900,
             embedded: { at: 40, length: 200 },
         };
         expect(Object.keys(streamValues).sort()).toEqual(saved(MSS_STREAM_FIELDS));
@@ -570,18 +572,23 @@ describe("mss32 participant", () => {
             const p = savestateParticipants.all().find(x => x.id === "mss32")!;
             expect(p.covers).toEqual(["mss32"]);
             expect(savestateParticipants.coveredModules().has("mss32")).toBe(true);
-            expect(savestateParticipants.schemas().mss32).toEqual({ version: 4, schemaHash: "e800b1f2fcaa2fb0" });
+            expect(savestateParticipants.schemas().mss32).toEqual({ version: 6, schemaHash: "fc2743f2e59f6492" });
             const current = savestateParticipants.schemas();
             const withMss32 = (saved: { version: number; schemaHash: string }) => ({
                 buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: saved },
             }) as never;
             const only = { buildSha: "b", contentHash: "c", configHash: "k", bootLayout: "l", participants: { mss32: current.mss32! } } as never;
             const canMigrate = (id: string, schema: { version: number; schemaHash: string }) => !!savestateParticipants.migrationFor(id, schema);
+            expect(canMigrate("mss32", { version: 5, schemaHash: "bbf220ec95a19b44" })).toBe(true);
+            expect(canMigrate("mss32", { version: 4, schemaHash: "unknown" })).toBe(false);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only, canMigrate)).toEqual([]);
+            expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb0" }), only, canMigrate)).toEqual([]);
+            expect(incompatibilities(withMss32({ version: 4, schemaHash: "e800b1f2fcaa2fb1" }), only, canMigrate))
+                .toEqual(["participant mss32 is v6, snapshot has v4"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "e14dc5add5c06465" }), only, canMigrate))
-                .toEqual(["participant mss32 is v4, snapshot has v3"]);
+                .toEqual(["participant mss32 is v6, snapshot has v3"]);
             expect(incompatibilities(withMss32({ version: 3, schemaHash: "1ed07c699b5ae2a7" }), only))
-                .toEqual(["participant mss32 is v4, snapshot has v3"]);
+                .toEqual(["participant mss32 is v6, snapshot has v3"]);
             ctx.insideAilServe = true;
             expect(() => p.capture({} as never)).toThrow(CaptureRefusal);
         } finally {
@@ -589,4 +596,110 @@ describe("mss32 participant", () => {
         }
         expect(savestateParticipants.all().some(x => x.id === "mss32")).toBe(false);
     });
+});
+
+describe("MP3 stream resumption", () => {
+    test("restore an active callback-backed MP3 from an immutable blob at the saved offset", async () => {
+        const original = context();
+        const data = new Uint8Array([0x49, 0x44, 0x33, 1, 2, 3]);
+        stream(original, 0x10005, {
+            filename: null, fileFormat: "mp3", fileData: data, isPlaying: true, position: 88200,
+            loopCount: 0, playbackRate: 1.25, encodedDurationMs: 9000,
+        });
+        let blob: Uint8Array | undefined;
+        const saved = throughCodec(captureMssSavestate(original, bytes => { blob = bytes; return "song"; }));
+        await expect(restoreMssSavestate(context(), saved, () => new Uint8Array(1))).rejects.toThrow("invalid MP3 stream image");
+        data.fill(0);
+        const fresh = context();
+        await restoreMssSavestate(fresh, saved, key => { expect(key).toBe("song"); return blob!; });
+        const s = fresh.streamsById.get(0x10005)!;
+        expect([...s.fileData!]).toEqual([0x49, 0x44, 0x33, 1, 2, 3]);
+        expect(s.position).toBe(88200);
+        const play = posted.filter(m => m.type === "audio_play_encoded");
+        expect(play.length).toBe(1);
+        expect(play[0].payload).toMatchObject({ id: 0x10005, startOffsetMs: 1000, loopCount: 0, playbackRate: 1.25 });
+    });
+
+    test("leave paused music silent until the game requests resume", async () => {
+        const original = context();
+        const s = stream(original, 0x10005, {
+            filename: "intro.mp3", fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]),
+            isPlaying: true, isPaused: true, position: 44100, encodedDurationMs: 9000,
+        });
+        const fresh = context();
+        await restoreMssSavestate(fresh, throughCodec(captureMssSavestate(original)));
+        expect(posted.filter(m => m.type === "audio_play_encoded")).toHaveLength(0);
+        const api = createStreamExports(fresh);
+        api["_AIL_pause_stream@8"]({} as never, fresh.memory, [s.handle, 0]);
+        expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload)).toMatchObject([{ startOffsetMs: 500 }]);
+    });
+});
+
+test("save during the second MP3 pass and resume only the remaining pass", async () => {
+    const original = context();
+    const s = stream(original, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), isPlaying: true,
+        loopCount: 2, encodedDurationMs: 9000,
+    });
+    const module = Object.assign(Object.create(MSS32.prototype), { ctx: original }) as MSS32;
+    module.handleAudioPosition(s.id, 22050, 1);
+    const fresh = context();
+    await restoreMssSavestate(fresh, throughCodec(captureMssSavestate(original)));
+    expect(fresh.streamsById.get(s.id)?.loopCount).toBe(2);
+    expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload))
+        .toMatchObject([{ startOffsetMs: 1000, loopCount: 1 }]);
+});
+
+test("paused MP3 restore distinguishes resume from an explicit new start", async () => {
+    const original = context();
+    const s = stream(original, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), isPlaying: true, isPaused: true,
+        loopCount: 2, remainingPasses: 1, position: 44100, encodedDurationMs: 9000,
+    });
+    const saved = throughCodec(captureMssSavestate(original));
+    for (const name of ["_AIL_resume_stream@4", "_AIL_start_stream@4"]) {
+        const fresh = context();
+        await restoreMssSavestate(fresh, saved);
+        createStreamExports(fresh)[name]({} as never, fresh.memory, [s.handle]);
+    }
+    expect(posted.filter(m => m.type === "audio_play_encoded").map(m => m.payload.loopCount)).toEqual([1, 2]);
+});
+
+test("Miles parameter updates leave the host pass count alone", () => {
+    const ctx = context();
+    const s = stream(ctx, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), isPlaying: true, loopCount: 2,
+    });
+    const api = createStreamExports(ctx);
+    for (const [param, value] of [["volume", 80], ["pan", 40], ["playback_rate", 11025]] as const) {
+        api[`_AIL_set_stream_${param}@8`]({} as never, ctx.memory, [s.handle, value]);
+    }
+    const updates = posted.filter(m => m.type === "audio_update");
+    expect(updates).toHaveLength(3);
+    for (const { payload } of updates) expect(payload).not.toHaveProperty("loopCount");
+});
+
+test("queued MP3 positions cannot undo a loop reset or a new start", async () => {
+    const ctx = context();
+    const s = stream(ctx, 0x10005, {
+        fileFormat: "mp3", fileData: new Uint8Array([1, 2, 3]), loopCount: 2, encodedDurationMs: 9000,
+    });
+    const module = Object.assign(Object.create(MSS32.prototype), { ctx }) as MSS32;
+    const api = createStreamExports(ctx);
+    const start = () => api["_AIL_start_stream@4"]({} as never, ctx.memory, [s.handle]);
+    start();
+    const first = posted.at(-1)!.payload!.generation;
+    module.handleAudioPosition(s.id, 22050, 1, first);
+    api["_AIL_set_stream_loop_count@8"]({} as never, ctx.memory, [s.handle, 3]);
+    const reset = posted.at(-1)!.payload!;
+    expect(reset.loopCount).toBe(3);
+    module.handleAudioPosition(s.id, 11025, 1, first);
+    const snapshot = throughCodec(captureMssSavestate(ctx));
+    await restoreMssSavestate(context(), snapshot);
+    expect(posted.at(-1)!.payload).toMatchObject({ startOffsetMs: 1000, loopCount: 3 });
+    module.handleAudioPosition(s.id, 11025, 2, reset.generation);
+    expect(s.remainingPasses).toBe(2);
+    start();
+    module.handleAudioPosition(s.id, 22050, 1, reset.generation);
+    expect(s.remainingPasses).toBeUndefined();
 });

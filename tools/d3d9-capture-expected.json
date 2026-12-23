@@ -1,5 +1,5 @@
 {
-  "note": "Intentional D3D9 native-capture divergences (plan/dx9c-review-findings-2026-08-26.md B2). A vector NOT listed here fails the gate; remove rows as they converge.",
+  "note": "Intentional D3D9 native-capture divergences. A vector NOT listed here fails the gate; remove rows as they converge.",
   "missing": [
     "resource-stretchrect-rt-to-offscreen-stretch",
     "sampler-anisotropic-mip-filter",

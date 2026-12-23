@@ -383,6 +383,16 @@ type DispatchAction =
     | { kind: 'thisCall'; fn: number; obj: number }          // MOV ECX, obj; CALL fn  (__thiscall, 0 args)
     | { kind: 'copyCtor'; fn: number; src: number; dst: number }; // PUSH src; MOV ECX, dst; CALL fn
 
+interface TrampolineCpu {
+    registerTransientCode?(start: number, end: number): void;
+}
+
+/** Publish the exact bytes before handing the guest its return address. */
+export function publishStackTrampoline(cpu: TrampolineCpu, start: number, end: number): void {
+    invalidateGuestCode(start, end - start);
+    cpu.registerTransientCode?.(start, end);
+}
+
 /**
  * Tiny x86-32 code emitter for the dispatch trampolines. Every instruction we emit
  * is absolute-immediate or rel32, so the encodings stay trivial and auditable.
@@ -402,10 +412,7 @@ class X86Emit {
     callAbs(target: number): void { this.dv.setUint8(this.off, 0xE8); this.dv.setInt32(this.off + 1, (target - (this.off + 5)) | 0, true); this.off += 5; }
     jmpAbs(target: number): void { this.dv.setUint8(this.off, 0xE9); this.dv.setInt32(this.off + 1, (target - (this.off + 5)) | 0, true); this.off += 5; }
     jmpEax(): void { this.dv.setUint8(this.off, 0xFF); this.dv.setUint8(this.off + 1, 0xE0); this.off += 2; }
-    size(): number { return this.off - this.base; }
-    /** Publish the emitted bytes: these trampolines live on the guest stack, so the same
-     *  address carries different code on every dispatch — v86 must drop the old block. */
-    commit(): number { invalidateGuestCode(this.base, this.off - this.base); return this.size(); }
+    commit(cpu: TrampolineCpu): void { publishStackTrampoline(cpu, this.base, this.off); }
 }
 
 /** Emit the action sequence (inside a PUSHAD/POPAD window when non-empty). */
@@ -1172,7 +1179,7 @@ const DTOR_STUB_HOME_SIZE = 36;
  *
  * NEVER place trampoline code near the catching frame's registration node — that
  * region is the frame's LIVE LOCALS; destructors and the funclet write them via
- * [EBP-x] and shred the code mid-flight (the historical Max Payne wild-EIP crash).
+ * [EBP-x] and shred the code mid-flight.
  *
  * Returns null when the window is not committed writable memory.
  */
@@ -1229,7 +1236,7 @@ function emitCatchDispatch(
             e.jmpAbs(d.target);
         }
     }
-    e.commit();
+    e.commit(cpu);
 
     // Thunk RET N lands here: EIP = [retSlot] = codeBase, ESP = retSlot+4+N (< codeBase,
     // irrelevant — the first trampoline instruction re-bases ESP).
@@ -1240,7 +1247,6 @@ function emitCatchDispatch(
         result: {
             value: 0,
             skipStackCheck: true,
-            sehTrampoline: { base: codeBase, end: codeBase + e.size() },
         },
         codeBase,
         stubHome,
@@ -1329,7 +1335,7 @@ export function sehOnCatchCompletion(cpu: any): void {
     e.movEbpImm(rec.catchEbp);
     e.movEaxImm(continuation);
     e.jmpEax();
-    e.commit();
+    e.commit(cpu);
     guardStackWrite(esp, 4, 'seh:completionEaxPatch', rec.stubHome);
     dv.setUint32(esp, rec.stubHome >>> 0, true); // gadget pops this into EAX → jmp stub
 
@@ -1620,9 +1626,8 @@ export function dispatchUnwindPass(
     const truncated = frameCount >= 64 && frame !== targetFrame;
     const targetUsable = targetFrame !== 0 && targetFrame !== 0xFFFFFFFF;
     const finalHead = (aborted || truncated) && targetUsable ? targetFrame : frame;
-    dv.setUint32(tebAddr, finalHead, true);
-
     if (steps.length === 0) {
+        dv.setUint32(tebAddr, finalHead, true);
         recordSehUnwindTrace(`  => NO STEPS in ${frameCount} frame(s) — nothing runs`);
         Logger.log(LogCategory.SYSTEM,
             `[SEH-UNWIND] Nothing to unwind in ${frameCount} frame(s), returning normally`);
@@ -1633,18 +1638,8 @@ export function dispatchUnwindPass(
     // After stdcall RET thunkCleanupBytes: ESP = ctx_esp + 4 + thunkCleanupBytes
     const callerEsp = (ctx_esp + 4 + thunkCleanupBytes) >>> 0;
 
-    // Place the trampoline BELOW the RtlUnwind frame, not above callerEsp. "Above the
-    // caller's stack pointer" is not reliably dead: lj_vm_rtlunwind parks the unwinder
-    // address and errcode there on purpose and pops them with the RET that follows
-    // RtlUnwind, so a trampoline written at callerEsp ate its continuation. Everything
-    // below ctx_esp is genuinely free — the trampoline's first instruction moves ESP to
-    // the SEH scratch stack, so no handler call ever pushes into the guest stack.
-    //
-    // Per step: 4 pushes (2+5+5+5) + MOV EAX,imm32 + CALL EAX + ADD ESP,16 +
-    // MOV [teb],imm32 (5+2+3+10) = 37. Prologue 5 + epilogue 25. The first 32 bytes of the
-    // block hold a synthesized EXCEPTION_RECORD when the caller passed none, so the depth
-    // is derived from the step count rather than a fixed reservation that a deep chain
-    // would silently overrun.
+    // Caller locals above ESP can contain the continuation. The first instruction
+    // switches to scratch before handler calls can overwrite the block below ESP.
     // sizeof(EXCEPTION_RECORD) on 32-bit: 5 DWORDs + ExceptionInformation[15] = 0x50.
     // Under-reserving it puts the trampoline's own bytes inside the record a handler is
     // entitled to read in full.
@@ -1653,7 +1648,7 @@ export function dispatchUnwindPass(
     // Folding it into the record's tail would write machine code into
     // ExceptionInformation, which is only invisible while NumberParameters is 0.
     const RET_SLOT = 4;
-    const trampolineSize = 30 + steps.length * 37;
+    const trampolineSize = 30 + steps.length * 37; // prologue + epilogue, then one call and unlink per frame
     const scratchBase = ((ctx_esp - (RECORD_SLOT + RET_SLOT + trampolineSize + 16)) & ~3) >>> 0;
     const trampolineAddr = (scratchBase + RECORD_SLOT + RET_SLOT) >>> 0;
 
@@ -1739,7 +1734,7 @@ export function dispatchUnwindPass(
 
     // JMP retAddr (rel32) — return to caller of RtlUnwind
     dv.setUint8(off, 0xE9); dv.setInt32(off + 1, retAddr - (off + 5), true); off += 5;
-    invalidateGuestCode(trampolineAddr, off - trampolineAddr);
+    publishStackTrampoline(cpu, trampolineAddr, off);
 
     Logger.warn(LogCategory.SYSTEM,
         `[SEH-UNWIND] Trampoline at 0x${trampolineAddr.toString(16)} size=${off - trampolineAddr} ` +
@@ -1756,7 +1751,6 @@ export function dispatchUnwindPass(
     return {
         value: 0,
         skipStackCheck: true,
-        sehTrampoline: { base: trampolineAddr, end: trampolineAddr + trampolineSize },
     };
 }
 
@@ -1769,11 +1763,8 @@ export function dispatchUnwindPass(
  * frames being unwound between the current SEH head and that Registration frame, then
  * return normally (the caller performs the actual longjmp() afterwards).
  *
- * Unlike RtlUnwind/dispatchUnwindPass (which only understands trylevel/scopetable
- * __finally frames), this walks BOTH VC5/6 (__except_handler3 FuncInfo) and VC7+
- * (__CxxFrameHandler3 funclet) EH frames — mirroring dispatchCxxException's frame
- * recognition — and fully unwinds each frame's own unwind map (every destructor reachable
- * from its current state), since the frame is being torn down entirely, not just partially.
+ * Use the VC5/6 and VC7+ frame layouts recognized by dispatchCxxException to run
+ * every destructor reachable from each frame's current unwind state.
  */
 export function dispatchLongjmpUnwind(
     mem: Uint8Array,
@@ -1785,11 +1776,7 @@ export function dispatchLongjmpUnwind(
 ): ThunkResult | null {
     const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
 
-    // longjmp unwinds frames strictly below the setjmp-time registration frame —
-    // catch funclets registered on them can never complete; clean their records up.
-    if (targetFrame !== 0 && targetFrame !== 0xFFFFFFFF) {
-        sweepCatchRecordsBelowFrame(dv, mem, tebAddr, targetFrame >>> 0);
-    }
+    if (!targetFrame || targetFrame + 8 > mem.length || !tebAddr || tebAddr + 4 > mem.length) return null;
 
     const actions: Array<{ action: number; frameEbp: number }> = [];
     let sehHead = dv.getUint32(tebAddr, true) >>> 0;
@@ -1847,37 +1834,32 @@ export function dispatchLongjmpUnwind(
         sehHead = next;
     }
 
-    // Unlink unwound frames — FS:[0] = targetFrame. The setjmp-time frame stays in the
-    // chain (same Win32 contract as RtlUnwind): execution resumes inside it via longjmp.
-    if (targetFrame !== 0 && targetFrame !== 0xFFFFFFFF) {
+    if (sehHead !== targetFrame) return null;
+    // Commit the unwind only once all the required stack storage is available.
+    const unlink = () => {
+        sweepCatchRecordsBelowFrame(dv, mem, tebAddr, targetFrame);
         dv.setUint32(tebAddr, targetFrame, true);
-    }
+    };
 
     if (actions.length === 0) {
+        unlink();
         Logger.log(LogCategory.SYSTEM,
             `[CXX-LONGJMP] No destructors in ${frameCount} frame(s), returning normally`);
         return null;
     }
 
-    const retAddr = dv.getUint32(ctx_esp, true) >>> 0;
-    // cdecl: after our simulated RET the pushed jmp_buf arg is left for the caller's own
-    // stack cleanup, so callerEsp only pops the return address (+ thunkCleanupBytes, 0 here).
-    const callerEsp = (ctx_esp + 4 + thunkCleanupBytes) >>> 0;
-    const trampolineAddr = (callerEsp + 3) & ~3;
+    // The cdecl argument, jmp_buf and destructor inputs above ESP are still live.
+    // Place both the thunk's RET slot and its target below the incoming frame.
+    const callerEsp = ctx_esp + 4 + thunkCleanupBytes;
     // Preamble MOV ESP(5) + PUSHAD(1) + N×{MOV EBP(5)+CALL(5)} + POPAD(1) + MOV ESP(5) + JMP(5)
     const trampolineSize = 5 + 1 + actions.length * 10 + 1 + 5 + 5;
-
-    if (targetFrame === 0 || targetFrame === 0xFFFFFFFF) {
+    const trampolineAddr = Math.floor((ctx_esp - trampolineSize - 16) / 4) * 4;
+    const retSlot = trampolineAddr - 4;
+    if (retSlot < 0x10000 || ctx_esp - retSlot > 0x2000 || callerEsp > mem.length
+        || !isValidAddress(mem, retSlot, 4 + trampolineSize, 'rw')
+        || !isValidAddress(mem, ctx_esp, 4, 'r')) {
         Logger.warn(LogCategory.SYSTEM,
-            `[CXX-LONGJMP] Invalid target frame — skipping ${actions.length} destructor(s)`);
-        return null;
-    }
-
-    const deadSpace = targetFrame - trampolineAddr;
-    if (deadSpace < trampolineSize + 16) {
-        Logger.warn(LogCategory.SYSTEM,
-            `[CXX-LONGJMP] Dead stack too small for trampoline: need ${trampolineSize + 16}, have ${deadSpace} ` +
-            `(trampolineAddr=0x${trampolineAddr.toString(16)} targetFrame=0x${targetFrame.toString(16)})`);
+            `[CXX-LONGJMP] No room below ESP for a ${trampolineSize}-byte trampoline`);
         return null;
     }
 
@@ -1887,6 +1869,8 @@ export function dispatchLongjmpUnwind(
         return null;
     }
 
+    const retAddr = dv.getUint32(ctx_esp, true);
+    guardStackWrite(retSlot, 4 + trampolineSize, 'seh:longjmp');
     let off = trampolineAddr;
 
     // MOV ESP, sehStackTop — run destructors on the scratch stack, not the dead game stack.
@@ -1907,7 +1891,7 @@ export function dispatchLongjmpUnwind(
     dv.setUint8(off, 0xBC); dv.setUint32(off + 1, callerEsp, true); off += 5;
     // JMP retAddr — resume the caller (which will perform the actual longjmp).
     dv.setUint8(off, 0xE9); dv.setInt32(off + 1, retAddr - (off + 5), true); off += 5;
-    invalidateGuestCode(trampolineAddr, off - trampolineAddr);
+    publishStackTrampoline(cpu, trampolineAddr, off);
 
     Logger.warn(LogCategory.SYSTEM,
         `[CXX-LONGJMP] Trampoline at 0x${trampolineAddr.toString(16)} size=${off - trampolineAddr} ` +
@@ -1920,14 +1904,10 @@ export function dispatchLongjmpUnwind(
             `EBP=0x${act.frameEbp.toString(16)}`);
     }
 
-    dv.setUint32(trampolineAddr - 4, trampolineAddr, true);
-    cpu.reg32[4] = trampolineAddr - 4;
-
-    return {
-        value: 0,
-        skipStackCheck: true,
-        sehTrampoline: { base: trampolineAddr, end: trampolineAddr + trampolineSize },
-    };
+    unlink();
+    dv.setUint32(retSlot, trampolineAddr, true);
+    cpu.reg32[4] = retSlot;
+    return { value: 0, skipStackCheck: true };
 }
 
 /**

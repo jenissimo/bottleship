@@ -8,7 +8,8 @@ import { getPresentRect, type PublishedPresentRect } from "../../backends/webgpu
 export type OpenGLPacket =
     | { type: "frame"; width: number; height: number; present: boolean; audit: boolean;
         count: number; i32: Int32Array; f32: Float32Array; vertices: Float32Array;
-        changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean }
+        changed: GLTextureObject[]; removed: number[]; resetTextures?: boolean; redefinitions?: GLCommandStream["redefinitions"] }
+    | { type: "texture-read"; id: number }
     | { type: "read"; x: number; y: number; width: number; height: number }
     | { type: "seed"; rgba: Uint8Array; width: number; height: number }
     | { type: "drop" };
@@ -48,8 +49,8 @@ export async function replayOpenGLPacket(
         executor.seedColor(packet.rgba, packet.width, packet.height);
         return { value: true, transfer: [] };
     }
-    if (packet.type === "read") {
-        const rgba = await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
+    if (packet.type === "read" || packet.type === "texture-read") {
+        const rgba = packet.type === "texture-read" ? await executor.readTexture(packet.id) : await executor.readPixels(packet.x, packet.y, packet.width, packet.height);
         return { value: rgba, transfer: rgba?.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
 
@@ -57,6 +58,7 @@ export async function replayOpenGLPacket(
     for (const id of packet.removed) textures.delete(id);
     for (const tex of packet.changed) textures.set(tex.id, tex);
     commands.restore(packet.count, packet.i32, packet.f32);
+    if (packet.redefinitions) commands.redefinitions.push(...packet.redefinitions);
     executor.setDrawableSize(packet.width, packet.height);
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }

@@ -370,7 +370,7 @@ export function registerDeviceFinalizer(devicePtr: number, device: D3D9Device, d
 export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean, dispatcher: unknown): Promise<D3D9Device> {
     const device = new D3D9Device(backend, getD3D9MsaaCapabilityContract());
     device.isExtended = isExtended;
-    if (d3d9SplitWanted() && dispatcher) {
+    if (d3d9SplitWanted() && dispatcher && (backend.kind !== "webgl2" || d3d9SplitWorkerWanted())) {
         const source = dispatcher as Parameters<typeof attachD3D9Split>[2] & RenderHandlerSource;
         const remote = d3d9SplitWorkerWanted() ? await acquireD3D9RenderClient(source) : null;
         if (remote) {
@@ -392,6 +392,7 @@ export async function newD3D9Device(backend: WebGPUBackend, isExtended: boolean,
 }
 
 export function bindD3D9DevicePointer(device: D3D9Device, devicePtr: number): void {
+    device.guestPointer = devicePtr >>> 0;
     splitBindDevicePointer(device, devicePtr);
     registerLossTrackedDevice(devicePtr, device.getSplitLossSource() ?? undefined);
 }
@@ -633,7 +634,7 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
 
             // Get or create WebGPU backend
             let backend = system.services.render.getBackend() as WebGPUBackend | null;
-            if (!backend || backend.kind !== 'webgpu') {
+            if (!WebGPUBackend.supports(backend)) {
                 backend = new WebGPUBackend();
                 await backend.initialize(process.canvas);
                 system.services.render.setBackend(backend);
@@ -921,7 +922,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (result !== D3D_OK) return result;
             setDeviceRenderTarget(devicePtr, renderTargetIndex, 0);
             releaseSurfaceSlot(devicePtr, renderTargetSlot(renderTargetIndex));
-            Logger.verbose(LogCategory.D3D9, `SetRenderTarget(index=${renderTargetIndex}, surface=NULL)`);
             return D3D_OK;
         }
 
@@ -945,7 +945,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         // A cube-face surface carries its face index (GetCubeMapSurface recorded it); -1 = 2D RT.
         const face = meta?.face ?? -1;
         device.noteRtResolve(surfacePtr, true, texturePtr);
-        Logger.verboseLazy(LogCategory.D3D9, () => `SetRenderTarget(index=${renderTargetIndex}, surface=0x${surfacePtr.toString(16)} -> tex=0x${texturePtr.toString(16)} face=${face})`);
         const result = device.setRenderTarget(renderTargetIndex, texturePtr >>> 0, face, meta.multiSampleType);
         if (result !== D3D_OK) return result;
         if (getDeviceRenderTarget(devicePtr, renderTargetIndex) !== surfacePtr) {
@@ -1537,7 +1536,6 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
             if (pNewZStencil) deviceBoundDepthStencil.set(pDevice, pNewZStencil);
             else deviceBoundDepthStencil.delete(pDevice);
         }
-        Logger.verbose(LogCategory.D3D9, `SetDepthStencilSurface(0x${pNewZStencil.toString(16)})`);
         return D3D_OK;
     };
 

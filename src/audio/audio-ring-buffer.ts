@@ -40,7 +40,7 @@ export const CTRL_FREQUENCY = 11;
 export const CTRL_DATA_LENGTH = 12;
 /** Worker sets 1 → worklet stops + resets cursor */
 export const CTRL_STOP_REQUESTED = 13;
-/** Bit 0: FLAG_CIRCULAR (dsound/waveOut/video), Bit 1: FLAG_STREAMING (waveOut/video — worklet silences when caught up) */
+/** Bit 0: FLAG_CIRCULAR (dsound/waveOut/video), Bit 1: FLAG_STREAMING, Bit 2: FLAG_HOST_HOLD (dsound) */
 export const CTRL_FLAGS = 14;
 /** Position seek/reset: producer sets PLAY_CURSOR then stores 1 here → worklet syncs rb.position */
 export const CTRL_RESERVED = 15;
@@ -114,8 +114,11 @@ export const STATE_PAUSED = 2;
 
 /** Flags */
 export const FLAG_CIRCULAR = 1;
-/** Streaming flag: worklet outputs silence when caught up to write cursor instead of wrapping */
+/** The producer keeps CTRL_WRITE_CURSOR at the end of what it wrote. A source that plays a
+ *  finite number of times waits there in silence; a looping one plays on (see FLAG_HOST_HOLD). */
 export const FLAG_STREAMING = 2;
+/** The producer is stopped by the host: a looping FLAG_STREAMING source waits there as well. */
+export const FLAG_HOST_HOLD = 4;
 
 /** Frames BEHIND its read head the ring mixer still reads: its band-limited interpolator's
  *  window (bottleship-audio-worklet.ts) spans this many frames either side of the head. A

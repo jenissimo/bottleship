@@ -1,4 +1,4 @@
-/** Virtual IPv4 UDP multicast envelope; see plan/udp-multicast4-v1.md. */
+/** Virtual IPv4 UDP multicast envelope. */
 export const WIRE_DGRAM_MULTICAST4 = 3;
 export const MULTICAST4_DGRAM_HEADER = 20;
 export interface UdpMulticast4Header {

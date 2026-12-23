@@ -1622,12 +1622,11 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 state = MEM_RESERVE;
             } else {
                 // 3) Generic memory. A backed page (heap/thunk/rom/surface bucket OR a tracked
-                // VirtualAlloc region) stays page-granular COMMIT — exactly what it was before.
+                // VirtualAlloc region) stays page-granular COMMIT.
                 // An UNBACKED page is MEM_FREE and, CRITICALLY, reports a RegionSize spanning the
-                // whole gap to the next allocation. Returning per-page COMMIT for free memory (the
-                // old behaviour) made guest address-space walkers (addr = BaseAddress + RegionSize)
-                // advance 4KB at a time and never see MEM_FREE, scanning the entire 4GB one page at
-                // a time — the BoD VirtualQuery storm (19k+ calls), 2026-06-12.
+                // whole gap to the next allocation. With per-page COMMIT for free memory, guest
+                // address-space walkers (addr = BaseAddress + RegionSize) would advance 4KB at a
+                // time and never see MEM_FREE, scanning the entire 4GB one page at a time.
                 // Tracked VirtualAlloc regions: Win32 reports AllocationBase = the
                 // original VirtualAlloc base for every page in the reservation.
                 // SmartHeap/Shw32 validates interior pointers against that base; page-

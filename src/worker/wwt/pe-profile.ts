@@ -30,6 +30,32 @@ export async function peProfileEntries(digest: string, base: number, size: numbe
         .sort((a, b) => a - b).map(rva => base + rva);
 }
 
+export const MAX_INLINE_EDGES = 512;
+
+export function peInlineProfile(digest: string, base: number, size: number, executable: (pc: number) => boolean,
+    source: unknown = (globalThis as { __wwtPeInlineProfile?: unknown }).__wwtPeInlineProfile): Uint8Array<ArrayBuffer> | undefined {
+    if (!source || typeof source !== "object" || !("version" in source) || source.version !== 1 ||
+        !("images" in source) || !source.images || typeof source.images !== "object" || Array.isArray(source.images)) return;
+    const pairs = (source.images as Record<string, unknown>)[digest];
+    if (!Array.isArray(pairs) || !pairs.length || pairs.length > MAX_INLINE_EDGES) return;
+    const valid = (rva: number) => Number.isSafeInteger(rva) && rva >= 0 && rva < size &&
+        base + rva <= 0xffffffff && executable(base + rva);
+    const seen = new Set<string>();
+    const bytes = new Uint8Array(pairs.length * 8);
+    const view = new DataView(bytes.buffer);
+    for (const pair of pairs) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [caller, callee] = pair;
+        if (caller === callee || !valid(caller) || !valid(callee)) continue;
+        const key = caller + "/" + callee;
+        if (seen.has(key)) continue;
+        view.setUint32(seen.size * 8, base + caller, true);
+        view.setUint32(seen.size * 8 + 4, base + callee, true);
+        seen.add(key);
+    }
+    return seen.size ? bytes.subarray(0, seen.size * 8) : undefined;
+}
+
 /** Record demand translations while the game runs. Disk operations stay outside the miss handler. */
 export class PeProfileRecorder {
     private ranges: Array<CodeRange & { base: number; hash: string }> = [];

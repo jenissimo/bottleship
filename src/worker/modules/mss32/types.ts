@@ -155,6 +155,8 @@ export interface MSSStream {
     playbackRateHz?: number;
     loopCount: number;
     pcmBytes?: number;
+    remainingPasses?: number;
+    playbackGeneration?: number;
     streamDummyBuffer?: number; // Allocated dummy buffer for stream struct
     isPlaying: boolean;
     isPaused: boolean;
@@ -167,6 +169,9 @@ export interface MSSStream {
     encodedDurationMs?: number;
     /** Incremental source (one open handle + a ring), or null for a whole-file stream. */
     source?: MSSStreamSource | null;
+    /** An app archive entry cannot be reopened by VFS, even after callbacks are removed. */
+    viaAppCallbacks?: boolean;
+    deferredMp3?: import("./deferred-mp3").DeferredMp3;
 }
 
 // MIDI/XMIDI sequence handle (stub — no actual playback)

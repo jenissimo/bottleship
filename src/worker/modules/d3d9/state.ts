@@ -23,6 +23,9 @@ import { splitForgetComObject, splitForgetStateBlock, splitRegisterComObject, sp
 import {
     beginStateBlockShadowWindow, endStateBlockShadowWindow,
 } from './state-block-shadow-window';
+import {
+    attachStateBlockShadowList, captureStateBlock, detachStateBlockShadowList, dropRestoredShadowList,
+} from './state-block-shadow-list';
 import { stubRegistry } from '../../core/diagnostics/stub-registry';
 import { RawVertexElement } from '../../backends/webgpu/d3d9/shader';
 import { fvfToRawElements } from '../../backends/webgpu/d3d9/swvp';
@@ -105,9 +108,11 @@ export function registerStateBlockObject(sbPtr: number, devicePtr: number, data:
         coverage.psConstRanges,
     );
     stateBlocks.set(sbPtr, data);
+    dropRestoredShadowList(sbPtr);
     const owner = devices.get(devicePtr);
     if (owner) splitRegisterStateBlock(owner, sbPtr, data);
     registerDeviceChildFinalizer(sbPtr, devicePtr, () => {
+        detachStateBlockShadowList(sbPtr, data);
         disposeStateBlockData(data);
         stateBlocks.delete(sbPtr);
         if (owner) splitForgetStateBlock(owner, sbPtr);
@@ -178,6 +183,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         }
         const sbPtr = createComObject(vtableAddr);
         registerStateBlockObject(sbPtr, devicePtr, data);
+        attachStateBlockShadowList(sbPtr, data);
         return sbPtr;
     }
 
@@ -1170,7 +1176,7 @@ export function createStateExports(): Record<string, ThunkImplementation> {
         const block = stateBlocks.get(pSB);
         const device = block ? devices.get(block.devicePtr) : null;
         if (!block || !device) return D3DERR_INVALIDCALL;
-        return device.captureStateBlockData(block);
+        return captureStateBlock(pSB, block, device);
     };
 
     exports['IDirect3DStateBlock9_Apply'] = (_ctx, _mem, args) => {
