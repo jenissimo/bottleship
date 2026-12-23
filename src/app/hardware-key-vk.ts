@@ -62,3 +62,15 @@ export function hardwareKeyText(event: HardwareKeyText): number {
     const unit = event.key.charCodeAt(0);
     return unit === KEY_TEXT_NONE ? KEY_TEXT_UNKNOWN : unit;
 }
+
+/**
+ * Whether a key typed into the running game must not also act on the browser: F1 opens
+ * Chrome's help, F5 reloads the page and ends the game, Tab moves the focus off the canvas,
+ * a tapped Alt opens the browser menu. Escape leaves fullscreen and F12 opens the developer
+ * tools, so those stay the browser's, and so does any combination with Ctrl, Alt or Meta.
+ */
+export function gameTakesKeyDefault(event: Pick<KeyboardEvent, "code" | "ctrlKey" | "altKey" | "metaKey">): boolean {
+    if (event.code === "AltLeft" || event.code === "AltRight") return !event.ctrlKey && !event.metaKey;
+    if (event.ctrlKey || event.altKey || event.metaKey) return false;
+    return event.code !== "Escape" && event.code !== "F12";
+}

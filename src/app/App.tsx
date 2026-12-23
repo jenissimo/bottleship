@@ -9,7 +9,7 @@ import type { LaunchProgress } from "./launch-progress";
 import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
 import { AudioPauseSync } from "../audio/pause-sync";
 import { ChildSessionSurface } from './child-session-surface';
-import { hardwareKeyText, hardwareKeyVk } from "./hardware-key-vk";
+import { gameTakesKeyDefault, hardwareKeyText, hardwareKeyVk } from "./hardware-key-vk";
 import { cx } from "../ui/cx";
 import s from "./App.module.css";
 import OpfsTool from '../debug/OpfsTool';
@@ -610,6 +610,7 @@ export default function App() {
   // toggling pause does NOT tear down and recreate the whole worker/input/audio
   // effect (see the core-I/O effect's deps) — only this cheap sync effect runs.
   const isPausedRef = useRef(false);
+  const gameRunningRef = useRef(false);
 
   // Patch helper: SettingsDrawer (and the old controls) hand back partial UiSettings updates.
   const handleUiChange = useCallback((patch: Partial<UiSettings>) => {
@@ -997,6 +998,9 @@ export default function App() {
   useEffect(() => {
     isPausedRef.current = isPaused;
   }, [isPaused]);
+  useEffect(() => {
+    gameRunningRef.current = workerStatus === "ready" && !isPaused && !loadingProgress && !errorMessage && !exitInfo;
+  }, [workerStatus, isPaused, loadingProgress, errorMessage, exitInfo]);
 
   // Push the display pacing policy to the worker on change and once the worker is ready.
   // (Re-applied per game load via the loading "done" handler, since present mode resets with
@@ -2287,6 +2291,9 @@ export default function App() {
           event.preventDefault();
           event.stopPropagation();
         }
+      } else if (gameRunningRef.current && (event.target === canvas || event.target === document.body)
+        && gameTakesKeyDefault(event)) {
+        event.preventDefault();
       }
 
       if (!isPausedRef.current && state === 1) {
