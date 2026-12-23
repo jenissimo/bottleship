@@ -3278,6 +3278,8 @@ export class D3D9BackendExecutor {
             multisampleDepth?: { texture: GPUTexture; view: GPUTextureView };
             /** Use an sRGB view of the offscreen attachment for D3DRS_SRGBWRITEENABLE. */
             srgbWrite?: boolean;
+            /** Size of the explicit slot-0 texture; null when slot 0 is the backbuffer. */
+            colorExtent: { width: number; height: number } | null;
             depthExtent?: { width: number; height: number };
             colorSources?: Array<PaddedColorSource|null>;
         } | null,
@@ -3717,8 +3719,10 @@ export class D3D9BackendExecutor {
                     this.preciseOcclusion.begin(frame.commandA[i] >>> 0);
                 countingIds = [...this.preciseOcclusion.active];
                 if (countingIds.length > 0) {
-                    const firstColor = passMultisample?.colorTexture ?? target?.colorSources?.find(t=>t)?.texture ?? this.offscreenTexture!;
-                    countingTexture = this.preciseOcclusion.target(padded?.depthExtent?.width ?? firstColor.width,padded?.depthExtent?.height ?? firstColor.height,passMultisample?.sampleCount ?? 1);
+                    // WebGPU drops the whole submission when attachments differ in size.
+                    const extent = padded?.depthExtent ?? passMultisample?.colorTexture
+                        ?? target?.colorExtent ?? this.offscreenTexture!;
+                    countingTexture = this.preciseOcclusion.target(extent.width, extent.height, passMultisample?.sampleCount ?? 1);
                     colorAttachments.push({view:countingTexture.createView(),loadOp:'clear',storeOp:'store',clearValue:{r:0,g:0,b:0,a:0}});
                 }
             }
