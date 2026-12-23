@@ -906,13 +906,20 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
     /** Mark a retained buffer's rewritten range; `size` 0 means "to the end" (D3D8 Lock). */
     markBufferDirty(kind: "vb" | "ib", ptr: number, offset: number, size: number, totalSize: number): void {
-        const end = size > 0 ? Math.min(offset + size, totalSize) : totalSize;
+        let end = size > 0 ? Math.min(offset + size, totalSize) : totalSize;
         if (end <= offset) return;
         if (kind === "vb") d3d8Census.vbLockWriteBytes += end - offset;
         else d3d8Census.ibLockWriteBytes += end - offset;
         if (this.role !== "render") noteGuestBufferWrite("d3d8", end - offset);
         const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
         if (resource) {
+            // A new buffer is dirty in full, and SizeToLock narrows later updates only: titles
+            // pass a short SizeToLock on the first fill and write past it.
+            if (!resource.everWriteLocked) {
+                resource.everWriteLocked = true;
+                offset = 0;
+                end = totalSize;
+            }
             const locks = D3D8DeviceAdapter.geometryWriteLocks;
             locks.set(resource, (locks.get(resource) ?? 0) + 1);
             if (this.sourceCheck()) noteSourceLock(resource, offset, end, this.getMemoryView());
@@ -4313,8 +4320,8 @@ export function buildFanIndices(
     return out;
 }
 
-export interface D3D8VertexBufferRecord { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number }
-export interface D3D8IndexBufferRecord { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number }
+export interface D3D8VertexBufferRecord { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number; everWriteLocked?: boolean }
+export interface D3D8IndexBufferRecord { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number; everWriteLocked?: boolean }
 
 /** What validation resolved for the draw in flight; the GPU tail draws from it. */
 export class D3D8DrawPlan {
