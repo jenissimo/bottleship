@@ -10,6 +10,7 @@ import { savestateParticipants, savestatesEnabled, type ParticipantRegistry } fr
 import { coverageModules } from './core-participants';
 import { incompatibilities, type CompatibilityKey } from './container';
 import { OpfsDir, SlotStore, type Dir, type SlotInfo } from './slots';
+import { pictureOrNothing } from './picture';
 import { gameIdToContainerDir } from '@bottleship/formats/wgb/container-id';
 import { WGB_BLOCK_INDEX_ENTRY } from '@bottleship/formats/zip';
 
@@ -169,7 +170,7 @@ export async function requestLoadOnNextBoot(slot: string): Promise<void> {
     const game = gameDir();
     checkSlotName(slot);
     await withGameLock(game, async () => {
-        if (!(await (await gameStore(game)).read(slot))) throw new Error(`savestate: slot ${slot} is empty`);
+        await (await gameStore(game)).verify(slot);
         await writePendingLoad(opfsStorage, game, slot, Date.now());
     });
 }
@@ -237,16 +238,19 @@ export function lastLoad(): LastLoad | null {
     return lastLoadOutcome;
 }
 
-export async function listSlots(): Promise<{ gameId: string; game: string; slots: SlotInfo[] }> {
+export async function listSlots(): Promise<{ gameId: string; game: string; storedBytes: number; slots: SlotInfo[] }> {
     const game = gameDir();
     const t = target('');
-    const list = await withGameLock(game, async () => (await gameStore(game)).list((state) => {
-        const reasons = incompatibilities(state.header.key, t.compatibilityKey(),
-            (id, schema) => !!savestateParticipants.migrationFor(id, schema));
-        if (state.header.gameId !== t.gameId()) reasons.unshift('other game');
-        return reasons;
-    }));
-    return { gameId: t.gameId(), game, slots: list };
+    return withGameLock(game, async () => {
+        const store = await gameStore(game);
+        const slots = await store.list((state) => {
+            const reasons = incompatibilities(state.header.key, t.compatibilityKey(),
+                (id, schema) => !!savestateParticipants.migrationFor(id, schema));
+            if (state.header.gameId !== t.gameId()) reasons.unshift('other game');
+            return reasons;
+        });
+        return { gameId: t.gameId(), game, storedBytes: await store.storedBytes(), slots };
+    });
 }
 
 /**
@@ -284,7 +288,9 @@ export interface SaveReport {
     ms: { paused: number; halt: number; prepare: number; ramCopy: number; ramHash: number; blobHash: number; store: number }; sections: Record<string, number>; captureMs: Record<string, number>; ram: unknown;
 }
 
-export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, permanentBlockers: () => string[] = () => []): Promise<SaveReport> {
+export async function saveToSlot(
+    name: string, halt: () => Promise<SafePoint>, permanentBlockers: () => string[] = () => [], takePicture?: () => Promise<string | null>,
+): Promise<SaveReport> {
     checkSlotName(name);
     const game = gameDir();
     const early = coverageRefusal({ touchedModules: coverageModules }) ?? permanentBlockers().map(b => `savestate: ${b}`)[0] ?? null;
@@ -294,6 +300,8 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         await sweepChunks(store.chunkStore);
         const known = new Set(await store.chunkStore.list());
         const t = target(await overlayDigest());
+        const picture = takePicture && await pictureOrNothing(takePicture,
+            why => Logger.warn(LogCategory.SYSTEM, `[SAVESTATE] ${name} is saved without a picture: ${why}`));
         const t0 = performance.now();
         const safe = await halt();
         const haltedAt = performance.now();
@@ -316,7 +324,7 @@ export async function saveToSlot(name: string, halt: () => Promise<SafePoint>, p
         let chunkBytes = 0;
         for (const [, hash] of result.manifest.chunks) chunkBytes += sizes.get(hash) ?? 0;
         for (const [hash] of result.blobs) chunkBytes += sizes.get(hash) ?? 0;
-        await store.save(name, result.bytes, chunkBytes);
+        await store.save(name, result.bytes, chunkBytes, picture);
         const t2 = performance.now();
         return {
             name, bytes: result.bytes.length, chunkBytes, chunkWrites: result.ram.written,

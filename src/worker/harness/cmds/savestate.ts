@@ -13,11 +13,19 @@ import { videoEngine } from "../../../video/video-engine";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
 import { deleteSlot, lastLoad, listSlots, requestLoadOnNextBoot, saveToSlot } from "../../savestate/host";
 import { haltAtSafePoint, type HaltIo } from "../../savestate/halt";
+import { slotPicture } from "../../savestate/picture";
 
 export function registerSavestateCommands(svc: HarnessService): void {
     svc.register("savestateReadiness", () => readiness());
-    svc.register("savestateSave", async (args) => saveToSlot(String(args[0] ?? "quick"), () => haltAtSafePoint(haltIo()), permanentBlockers));
-    svc.register("savestateSlots", async () => listSlots());
+    svc.register("savestateSave", async (args) => {
+        const { picture } = (args[1] ?? {}) as { picture?: boolean };
+        return saveToSlot(String(args[0] ?? "quick"), () => haltAtSafePoint(haltIo()), permanentBlockers, picture ? screenPicture : undefined);
+    });
+    svc.register("savestateSlots", async (args) => {
+        const { pictures } = (args[0] ?? {}) as { pictures?: boolean };
+        const list = await listSlots();
+        return pictures ? list : { ...list, slots: list.slots.map(({ picture: _picture, ...slot }) => slot) };
+    });
     svc.register("savestateDelete", async (args) => deleteSlot(String(args[0] ?? "")));
     svc.register("savestateLoadOnNextBoot", async (args) => {
         await requestLoadOnNextBoot(String(args[0] ?? "quick"));
@@ -57,6 +65,9 @@ function haltIo(): HaltIo {
         sleep: (ms) => new Promise(r => setTimeout(r, ms)),
     };
 }
+
+const screenPicture = (): Promise<string | null> =>
+    slotPicture(async () => await System.getInstance().services?.render.captureScreen() ?? null);
 
 function permanentBlockers(): string[] {
     const out: string[] = [];

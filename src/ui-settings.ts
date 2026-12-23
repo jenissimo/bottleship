@@ -45,6 +45,8 @@ export type UiSettings = {
   touchHaptics: boolean;
   /** Fade the on-screen controls down while nothing is being touched. */
   touchIdleFade: boolean;
+  /** Offer Save / Load while playing. Applies to games started after it is switched on. */
+  savestates: boolean;
 };
 
 export const UI_SETTINGS_STORAGE_KEY = "bottleship_ui_settings_v1";
@@ -63,6 +65,7 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   touchCursorAid: true,
   touchHaptics: true,
   touchIdleFade: true,
+  savestates: false,
 };
 
 const clamp01 = (n: number): number => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1);
@@ -102,6 +105,7 @@ export function loadUiSettings(): UiSettings {
     const touchCursorAid = parsed.touchCursorAid ?? DEFAULT_UI_SETTINGS.touchCursorAid;
     const touchHaptics = parsed.touchHaptics ?? DEFAULT_UI_SETTINGS.touchHaptics;
     const touchIdleFade = parsed.touchIdleFade ?? DEFAULT_UI_SETTINGS.touchIdleFade;
+    const savestates = parsed.savestates === true;
 
     return {
       lockFullscreenAspect,
@@ -117,6 +121,7 @@ export function loadUiSettings(): UiSettings {
       touchCursorAid,
       touchHaptics,
       touchIdleFade,
+      savestates,
     };
   } catch {
     return DEFAULT_UI_SETTINGS;
