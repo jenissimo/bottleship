@@ -1412,7 +1412,6 @@ export class VirtualFileSystem {
 
     /** A write always changes the last-write time; it changes the size only past the old EOF. */
     private publishWrite(path: string, sizeBefore: number, end: number): void {
-        if (!fsChangeWatched()) return;
         publishFsChange(path, FILE_NOTIFY_CHANGE_LAST_WRITE | (end > sizeBefore ? FILE_NOTIFY_CHANGE_SIZE : 0));
     }
 
@@ -1421,11 +1420,15 @@ export class VirtualFileSystem {
         const overlay = this.overlay;
         if (!overlay || !this.parentDirectoryExists(full)) return false;
         const existsInRom = this.romIndex.has(this.relRomPath(full).toLowerCase());
-        if (!overwrite && existsInRom && !this.isRomWhiteout(full)) return false;
+        const visibleInRom = existsInRom && !this.isRomWhiteout(full);
+        if (!overwrite && visibleInRom) return false;
+        const existed = visibleInRom || overlay.hasFile(full);
         if (!await overlay.replaceFile(full, bytes, overwrite)) return false;
         this.bumpWindowEpoch(full);
         this.clearRomWhiteout(full);
         if (existsInRom) overlay.markShadowed(full);
+        if (existed) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        else publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
         return true;
     }
 
@@ -1490,7 +1493,11 @@ export class VirtualFileSystem {
         const removal = overlay
             ? (async () => {
                 await overlay.settlePendingFlush(full);
-                return await overlay.deleteFile(full);
+                const removed = await overlay.deleteFile(full);
+                // Here, not after the race: a removal that outlasts the timeout still changes the file.
+                if (removed && romExists) publishFsChange(full, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+                else if (removed) publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_REMOVED);
+                return removed;
             })().catch((e: unknown) => {
                 // The running guest still has the file open, so OPFS refuses removeEntry.
                 blocked = String((e as { name?: string })?.name ?? e);
@@ -1501,7 +1508,10 @@ export class VirtualFileSystem {
             removal,
             new Promise<boolean>((resolve) => setTimeout(() => { blocked = "timeout"; resolve(false); }, timeoutMs)),
         ]);
-        if (hadWhiteout && !blocked) this.romWhiteouts.delete(rel);
+        if (hadWhiteout && !blocked) {
+            this.romWhiteouts.delete(rel);
+            publishFsChange(full, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
+        }
         return {
             reverted: !blocked && romExists && (hadOverlay || hadWhiteout),
             hadOverlay, hadWhiteout, romExists,

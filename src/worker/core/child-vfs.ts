@@ -1,4 +1,5 @@
 import { VirtualFileSystem, type VfsFileHandle } from '../runtime/filesystem/vfs';
+import { publishContentChange } from '../runtime/filesystem/fs-change';
 import { Logger, LogCategory } from './logger';
 
 // The parent owns the filesystem and file objects; the child owns its cwd and address space.
@@ -20,14 +21,26 @@ const pathMethods = new Set([
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
+// @transient(constant set)
+const mutators = new Set([
+    'write', 'writeSync', 'truncateAt', 'deleteFile', 'removeDirectory',
+    'createDirectory', 'createDirectorySync', 'ensureParentDirsSync', 'ensureDirTreeSync',
+]);
 const asyncMethods = new Set(['open', 'createDirectory', 'deleteFile', 'removeDirectory', 'truncateAt']);
 
 type RemoteHandle = VfsFileHandle & { childHandle: number };
 type Request = { method: string; args: unknown[] };
 
 const CREATE_ALWAYS = 2;
+const OPEN_EXISTING = 3;
 const TRUNCATE_EXISTING = 5;
 const FILE_BEGIN = 0, FILE_CURRENT = 1;
+/** The path a request may change, or null for one that only reads. */
+function mutationTarget(method: string, args: readonly unknown[]): string | null {
+    const creates = (method === 'open' || method === 'openSync') && args[2] !== OPEN_EXISTING;
+    if (!creates && !mutators.has(method)) return null;
+    return typeof args[0] === 'string' ? args[0] : (args[0] as VfsFileHandle).path;
+}
 /** The dispatch has not answered the request; serve it as usual. */
 const NOT_ANSWERED = Symbol('not answered');
 
@@ -227,12 +240,8 @@ export function createChildVfsServer(vfs: VirtualFileSystem, buffer: SharedArray
         const target = method === 'readSync' ? 'read' : method;
         const fn = vfs[target as keyof VirtualFileSystem] as (...args: unknown[]) => unknown;
         const opening = method === 'open' || method === 'openSync';
-        if (['write', 'writeSync', 'truncateAt', 'deleteFile', 'removeDirectory',
-            'createDirectory', 'createDirectorySync', 'ensureParentDirsSync', 'ensureDirTreeSync'].includes(method)
-            || (opening && decoded[2] !== 3)) {
-            const value = decoded[0];
-            onMutation?.(typeof value === 'string' ? value : (value as VfsFileHandle).path);
-        }
+        const changing = mutationTarget(method, decoded);
+        if (changing !== null) onMutation?.(changing);
         if (opening && (decoded[2] === CREATE_ALWAYS || decoded[2] === TRUNCATE_EXISTING)
             && vfs.getFileSize(String(decoded[0])) > 0) {
             return deferTruncation(String(decoded[0]), Number(decoded[1]), Number(decoded[2]));
@@ -328,6 +337,9 @@ export function createChildVfsClient(
             throw new Error(`Child VFS ${method} timed out`);
         }
         const response = JSON.parse(decoder.decode(payload.slice(0, Atomics.load(control, 1))));
+        // The parent's VFS made the change and told the parent's caches; this worker has its own.
+        const changed = mutationTarget(method, args);
+        if (changed !== null) publishContentChange(changed);
         if (response.error) throw new Error(response.error);
         const value = response.value;
         if (value && typeof value === 'object' && 'childHandle' in value) {
