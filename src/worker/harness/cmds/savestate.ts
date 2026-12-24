@@ -9,6 +9,7 @@ import { sehDispatchInFlight } from "../../core/seh-dispatch";
 import { liveChildProcessCount } from "../../core/child-process";
 import { pendingMessageBoxes } from "../../runtime/dialog-bridge";
 import { hasWaitingModalPump } from "../../modules/user32/modal-dialog-state";
+import { d3d9SavestateBlocker } from "../../modules/d3d9/savestate";
 import { videoEngine } from "../../../video/video-engine";
 import { assessReadiness, type Readiness } from "../../savestate/readiness";
 import { deleteSlot, lastLoad, listSlots, requestLoadOnNextBoot, saveToSlot } from "../../savestate/host";
@@ -47,6 +48,7 @@ function readiness(): Readiness {
         writeBufferPendingBytes: () => dispatcher?.writeBufferPendingBytes() ?? 0,
         sehDispatchInFlight,
         activeLeases: () => leaseRegistry.activeLeaseCount(),
+        graphicsCaptureBlocker: d3d9SavestateBlocker,
         pendingOverlayWrites: () => system.fileSystem.pendingOverlayWrites(),
         liveChildProcesses: liveChildProcessCount,
         videoSessions: () => videoEngine.activeSessionCount(),

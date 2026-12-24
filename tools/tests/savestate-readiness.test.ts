@@ -19,6 +19,16 @@ describe("savestate readiness", () => {
         expect(assessReadiness(idle)).toEqual({ ready: true, blockers: [], restartableParks: 0 });
     });
 
+    test("a locked index buffer delays the safe point until it is unlocked", () => {
+        let locked = true;
+        const probe = { ...idle, graphicsCaptureBlocker: () => locked ? 'd3d9: index buffer 0x1234 is locked' : null };
+        expect(assessReadiness(probe).blockers).toEqual([
+            { kind: 'graphics-capture', detail: 'd3d9: index buffer 0x1234 is locked' },
+        ]);
+        locked = false;
+        expect(assessReadiness(probe).ready).toBe(true);
+    });
+
     test("a thread parked in a restartable call does not block; any other park does", () => {
         const r = assessReadiness({
             ...idle,

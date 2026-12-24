@@ -200,18 +200,24 @@ export function describeDevice(devicePtr: number): string {
     return `device 0x${(devicePtr >>> 0).toString(16)}`;
 }
 
-export function refuseIfLocked(device: D3D9Device, devicePtr: number): void {
+export function d3d9CaptureBlocker(device: D3D9Device, devicePtr: number): string | null {
     const d = priv(device);
     const who = describeDevice(devicePtr);
-    if (d.mipLevelLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a texture mip level locked`);
-    if (d.cubeFaceLocks.size > 0) throw new CaptureRefusal(`d3d9: ${who} has a cube face locked`);
-    if (d.suppressStateBlockRecording === true) throw new CaptureRefusal(`d3d9: ${who} is applying a state block`);
+    if (d.mipLevelLocks.size > 0) return `d3d9: ${who} has a texture mip level locked`;
+    if (d.cubeFaceLocks.size > 0) return `d3d9: ${who} has a cube face locked`;
+    if (d.suppressStateBlockRecording === true) return `d3d9: ${who} is applying a state block`;
     for (const [handle, index] of liveStoreEntries(d.vertexBuffers)) {
-        if (d.vertexBuffers.isLocked(index)) throw new CaptureRefusal(`d3d9: vertex buffer 0x${handle.toString(16)} is locked`);
+        if (d.vertexBuffers.isLocked(index)) return `d3d9: vertex buffer 0x${handle.toString(16)} is locked`;
     }
     for (const [handle, index] of liveStoreEntries(d.indexBuffers)) {
-        if (d.indexBuffers.lockedRange(index) !== null) throw new CaptureRefusal(`d3d9: index buffer 0x${handle.toString(16)} is locked`);
+        if (d.indexBuffers.lockedRange(index) !== null) return `d3d9: index buffer 0x${handle.toString(16)} is locked`;
     }
+    return null;
+}
+
+export function refuseIfLocked(device: D3D9Device, devicePtr: number): void {
+    const blocker = d3d9CaptureBlocker(device, devicePtr);
+    if (blocker) throw new CaptureRefusal(blocker);
 }
 
 export function liveStoreEntries(store: VertexBufferStore | IndexBufferStore | TextureStore): Array<[number, number]> {
