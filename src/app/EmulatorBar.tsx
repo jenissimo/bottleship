@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowsIn, ArrowsOut, ChartLine, GearSix, Pause, Play, TerminalWindow } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowsIn, ArrowsOut, ChartLine, FloppyDisk, GearSix, Pause, Play, TerminalWindow } from "@phosphor-icons/react";
 import type { MouseEvent, ReactNode } from "react";
 import type { WwtMode } from "../worker/wwt/mode";
 import s from "./App.module.css";
@@ -26,6 +26,9 @@ interface ToolbarProps {
   stats: boolean;
   tools: boolean;
   network?: ReactNode;
+  canSave: boolean;
+  /** Absent while savestates are switched off in the settings. */
+  onSaves?: () => void;
   onPause: () => void;
   onFullscreen: () => void;
   onStats: () => void;
@@ -53,6 +56,11 @@ export function EmulatorToolbar(props: ToolbarProps) {
           {props.paused ? <Play weight="fill" aria-hidden /> : <Pause weight="fill" aria-hidden />}
           <span>{pause}</span>
         </button>
+        {props.onSaves && (
+          <button className={btn} onClick={props.onSaves} disabled={!props.canSave} title="Save and load" aria-label="Saves">
+            <FloppyDisk aria-hidden /><span>Saves</span>
+          </button>
+        )}
         <button className={btn} onClick={props.onStats} aria-pressed={props.stats} aria-label="Performance overlay"
           title={props.engine === "fast" ? "Guest FPS and worker activity. WWT fast does not count retired instructions for MIPS." : "Guest FPS and busy MIPS"}>
           <ChartLine aria-hidden /><span>FPS</span>

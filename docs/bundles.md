@@ -186,7 +186,10 @@ BottleShip is the engine; you supply games you legally own. Three ways to get a 
 
 ## Other installer payloads
 
-`bun tools/iso-to-wgb.ts image.iso output.wgb --exe bin/game.exe` converts a disc image.
+`bun tools/iso-to-wgb.ts image.iso output.wgb --exe bin/game.exe` converts a disc image
+(ISO9660, or UDF 1.02 as on many DVDs). It holds an installer it finds in memory; for one of
+several GB, write the disc to a directory with `bun tools/iso-extract.ts image.iso out` and
+unpack the installer from there.
 Use `--list` to inspect the disc first. When a detected installer omits the original
 executable from its payload and the file lives separately on the disc, specify its disc
 path with `--disc-exe Protect/bin/game.exe`. The converter adds that file at the explicit

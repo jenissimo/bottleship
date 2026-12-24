@@ -21,6 +21,7 @@
  */
 
 import { Md5 } from "../unpack/checksums";
+import { BufferSource, type RandomAccessSource } from "../unpack/source";
 import { asBufferSource } from "../dom-buffer";
 import { dosDateTimeToUnix } from "../zip/dos-time";
 
@@ -481,9 +482,15 @@ function parseComponentLayout(
     return { fileGroups, components, installDirByIndex, groupDirByIndex };
 }
 
-/** Read a v5 (40-byte) or v6 (64-byte) volume header from a `.cab` buffer. */
-function readVolumeHeader(cab: Uint8Array, major: number): VolumeHeaderView {
-    const r = reader(cab);
+/** Cabinet volumes by number. They are only read by range, so a DVD set need not fit in memory. */
+export type InstallShieldVolumes = Map<number, RandomAccessSource>;
+
+/** Bytes read from a volume at a time. */
+const READ_CHUNK = 1 << 20;
+
+/** Read a v5 (40-byte) or v6 (64-byte) volume header. */
+function readVolumeHeader(cab: RandomAccessSource, major: number): VolumeHeaderView {
+    const r = reader(cab.readRangeSync(0, COMMON_HEADER_SIZE + (major <= 5 ? VOLUME_HEADER_SIZE_V5 : VOLUME_HEADER_SIZE_V6)));
     const p = COMMON_HEADER_SIZE;
     if (major <= 5) {
         // VOLUME_HEADER_SIZE_V5 = 40 (no _high fields, one "unknown" dword @+4)
@@ -515,9 +522,11 @@ function readVolumeHeader(cab: Uint8Array, major: number): VolumeHeaderView {
     };
 }
 
-/** unshield_deobfuscate: ror8(b ^ 0xd5, 2) - (seed % 0x47), seed advances per byte. */
-function deobfuscate(buf: Uint8Array): void {
-    let seed = 0;
+/**
+ * unshield_deobfuscate: ror8(b ^ 0xd5, 2) - (seed % 0x47), seed advances per byte.
+ * `seed` is the position of `buf` in the file.
+ */
+function deobfuscate(buf: Uint8Array, seed: number): void {
     for (let i = 0; i < buf.length; i++, seed++) {
         const x = buf[i]! ^ 0xd5;
         const ror = ((x >>> 2) | (x << 6)) & 0xff;
@@ -555,53 +564,86 @@ async function inflateRawPlatform(chunk: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Read `size` raw (possibly split across volumes, possibly de-obfuscated)
- * bytes for a file. `compressed` selects which volume-header size field to
- * follow for split continuation.
+ * The `size` stored bytes of a file, in pieces: possibly split across volumes, possibly
+ * obfuscated. `compressed` selects which volume-header size field a split file follows.
  */
-function readRaw(
+function* rawPieces(
     fd: InstallShieldFile,
     size: number,
     compressed: boolean,
-    volumes: Map<number, Uint8Array>,
+    volumes: InstallShieldVolumes,
     major: number,
-    ignoreObfuscation = false,
-): Uint8Array {
-    const out = new Uint8Array(size);
-    let written = 0;
+    ignoreObfuscation: boolean,
+): Generator<Uint8Array> {
+    const scrambled = !ignoreObfuscation && (fd.flags & FILE_OBFUSCATED) !== 0;
+    let done = 0;
     let vol = fd.volume;
-
-    let pos: number;
-    let volLeft: number;
+    let pos = fd.dataOffset;
+    let volLeft = size;
     if (fd.flags & FILE_SPLIT) {
         const vh = readVolumeHeader(getVol(volumes, vol), major);
         pos = vh.lastFileOffset;
         volLeft = compressed ? vh.lastFileSizeCompressed : vh.lastFileSizeExpanded;
-    } else {
-        pos = fd.dataOffset;
-        volLeft = size;
     }
 
-    while (written < size) {
-        const b = getVol(volumes, vol);
-        const want = Math.min(size - written, volLeft);
-        if (pos < 0 || pos + want > b.length) throw new Error(`Truncated cabinet volume ${vol} (${fd.name})`);
-        out.set(b.subarray(pos, pos + want), written);
-        written += want;
+    while (done < size) {
+        if (volLeft === 0) {
+            const vh = readVolumeHeader(getVol(volumes, ++vol), major);
+            pos = vh.firstFileOffset;
+            volLeft = compressed ? vh.firstFileSizeCompressed : vh.firstFileSizeExpanded;
+            continue;
+        }
+        const want = Math.min(size - done, volLeft, READ_CHUNK);
+        let piece = getVol(volumes, vol).readRangeSync(pos, pos + want);
+        if (piece.length !== want) throw new Error(`Truncated cabinet volume ${vol} (${fd.name})`);
+        if (scrambled) {
+            piece = piece.slice(); // an in-memory source hands out views of the volume itself
+            deobfuscate(piece, done);
+        }
+        done += want;
         pos += want;
         volLeft -= want;
-        if (written >= size) break;
-        vol++;
-        const vh = readVolumeHeader(getVol(volumes, vol), major);
-        pos = vh.firstFileOffset;
-        volLeft = compressed ? vh.firstFileSizeCompressed : vh.firstFileSizeExpanded;
+        yield piece;
     }
+}
 
-    if (!ignoreObfuscation && (fd.flags & FILE_OBFUSCATED)) deobfuscate(out);
+/** Takes exact byte counts out of a sequence of pieces, holding no more than it was asked for. */
+class PieceReader {
+    private held: Uint8Array = new Uint8Array(0);
+
+    constructor(private readonly pieces: Iterator<Uint8Array>) {}
+
+    /** The next `count` bytes, or null when fewer are left. */
+    take(count: number): Uint8Array | null {
+        if (this.held.length < count) {
+            const parts = [this.held];
+            let have = this.held.length;
+            while (have < count) {
+                const next = this.pieces.next();
+                if (next.done) return null;
+                parts.push(next.value);
+                have += next.value.length;
+            }
+            this.held = concat(parts, have);
+        }
+        const out = this.held.subarray(0, count);
+        this.held = this.held.subarray(count);
+        return out;
+    }
+}
+
+function concat(parts: Uint8Array[], length: number): Uint8Array {
+    if (parts.length === 1) return parts[0]!;
+    const out = new Uint8Array(length);
+    let at = 0;
+    for (const part of parts) {
+        out.set(part, at);
+        at += part.length;
+    }
     return out;
 }
 
-function getVol(volumes: Map<number, Uint8Array>, vol: number): Uint8Array {
+function getVol(volumes: InstallShieldVolumes, vol: number): RandomAccessSource {
     const b = volumes.get(vol);
     if (!b) throw new Error(`Missing cabinet volume ${vol}`);
     return b;
@@ -612,12 +654,12 @@ function getVol(volumes: Map<number, Uint8Array>, vol: number): Uint8Array {
  * each volume's header, as the range of file indices it carries (a file split across a
  * boundary is the LAST of one volume and the FIRST of the next, and starts in the former).
  */
-function assignV5Volumes(files: InstallShieldFile[], volumes: Map<number, Uint8Array>, major: number): void {
-    if (volumes.size < 2) return;
+export function assignV5Volumes(files: InstallShieldFile[], volumes: InstallShieldVolumes, major: number): void {
+    if (major > 5 || volumes.size < 2) return;
     const ranges: { vol: number; first: number; last: number }[] = [];
     for (const vol of [...volumes.keys()].sort((a, b) => a - b)) {
         const b = volumes.get(vol)!;
-        if (b.length < COMMON_HEADER_SIZE + VOLUME_HEADER_SIZE_V5) continue;
+        if (b.size < COMMON_HEADER_SIZE + VOLUME_HEADER_SIZE_V5) continue;
         const vh = readVolumeHeader(b, major);
         if (vh.lastFileIndex >= vh.firstFileIndex) ranges.push({ vol, first: vh.firstFileIndex, last: vh.lastFileIndex });
     }
@@ -627,51 +669,74 @@ function assignV5Volumes(files: InstallShieldFile[], volumes: Map<number, Uint8A
     }
 }
 
-/** Extract a single file's bytes (following LINK_PREV for v6+). */
-async function extractFile(
+/**
+ * Extract one file piece by piece (following LINK_PREV for v6+), so that its size does not
+ * matter. Returns the byte count, or null when the cabinet does not hold the file.
+ *
+ * Size and MD5 are checked against the descriptor once the last piece is out: a mismatch
+ * throws after `write` has seen the bytes, and the caller discards what it wrote.
+ */
+export async function streamInstallShieldFile(
     fd: InstallShieldFile,
-    files: InstallShieldFile[],
-    volumes: Map<number, Uint8Array>,
-    major: number,
-    inflate: (c: Uint8Array) => Promise<Uint8Array> | Uint8Array,
-    ignoreObfuscation: boolean,
-): Promise<Uint8Array | null> {
-    if ((fd.flags & FILE_INVALID) || fd.dataOffset === 0 || !fd.name) return null;
-    if (fd.linkFlags & LINK_PREV) {
-        const prev = files[fd.linkPrev];
-        return prev ? extractFile(prev, files, volumes, major, inflate, ignoreObfuscation) : null;
+    info: Pick<InstallShieldInfo, "files" | "major">,
+    volumes: InstallShieldVolumes,
+    opts: Pick<ExtractOptions, "ignoreObfuscation" | "verifySize" | "verifyMd5" | "inflateRaw">,
+    write: (piece: Uint8Array) => void,
+): Promise<number | null> {
+    let stored: InstallShieldFile | undefined = fd;
+    for (let hops = 0; stored && !isAbsent(stored) && stored.linkFlags & LINK_PREV; hops++) {
+        if (hops > info.files.length) throw new Error(`Cyclic file links (${fd.name})`);
+        stored = info.files[stored.linkPrev];
     }
+    if (!stored || isAbsent(stored)) return null;
 
-    if (!(fd.flags & FILE_COMPRESSED)) {
-        return readRaw(fd, fd.expanded, false, volumes, major, ignoreObfuscation);
-    }
-
-    // compressed: stream of [u16 len][len bytes raw-deflate] chunks
-    // (the default `unshield_file_save` path — applies to both v5 and v6).
-    const raw = readRaw(fd, fd.compressed, true, volumes, major, ignoreObfuscation);
-    const rv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-    const parts: Uint8Array[] = [];
-    let off = 0;
+    const inflate = opts.inflateRaw ?? inflateRawPlatform;
+    const ignoreObfuscation = opts.ignoreObfuscation ?? false;
+    const md5 = (opts.verifyMd5 ?? true) && fd.md5 && !isZeroMd5(fd.md5) ? new Md5() : null;
     let produced = 0;
-    while (produced < fd.expanded) {
-        if (off + 2 > raw.length) throw new Error(`chunk header past end (${fd.name})`);
-        const len = rv.getUint16(off, true);
-        off += 2;
-        if (len === 0) throw new Error(`zero chunk len (${fd.name})`);
-        if (off + len > raw.length) throw new Error(`chunk data past end (${fd.name})`);
-        const chunk = raw.subarray(off, off + len);
-        off += len;
-        const dec = await inflate(chunk);
-        parts.push(dec);
-        produced += dec.length;
+    const emit = (piece: Uint8Array) => {
+        produced += piece.length;
+        md5?.update(piece);
+        write(piece);
+    };
+
+    if (stored.flags & FILE_COMPRESSED) {
+        // [u16 len][len bytes raw-deflate] chunks (the default `unshield_file_save` path, v5 and v6).
+        const raw = new PieceReader(rawPieces(stored, stored.compressed, true, volumes, info.major, ignoreObfuscation));
+        while (produced < stored.expanded) {
+            const head = raw.take(2);
+            if (!head) throw new Error(`chunk header past end (${stored.name})`);
+            const len = head[0]! | (head[1]! << 8);
+            if (len === 0) throw new Error(`zero chunk len (${stored.name})`);
+            const chunk = raw.take(len);
+            if (!chunk) throw new Error(`chunk data past end (${stored.name})`);
+            emit(await inflate(chunk));
+        }
+    } else {
+        for (const piece of rawPieces(stored, stored.expanded, false, volumes, info.major, ignoreObfuscation)) emit(piece);
     }
-    const out = new Uint8Array(produced);
-    let o = 0;
-    for (const part of parts) {
-        out.set(part, o);
-        o += part.length;
+
+    if ((opts.verifySize ?? true) && produced !== fd.expanded) {
+        throw new Error(`Size mismatch ${fileRelPath(fd)}: got ${produced} want ${fd.expanded}`);
     }
-    return out;
+    if (md5 && !bytesEqual(md5.finalize(), fd.md5!)) throw new Error(`MD5 mismatch ${fileRelPath(fd)}`);
+    return produced;
+}
+
+/** Check a whole file against its descriptor; throws on a mismatch. */
+function verifyFile(fd: InstallShieldFile, data: Uint8Array, opts: Pick<ExtractOptions, "verifySize" | "verifyMd5">): void {
+    if ((opts.verifySize ?? true) && data.length !== fd.expanded) {
+        throw new Error(`Size mismatch ${fileRelPath(fd)}: got ${data.length} want ${fd.expanded}`);
+    }
+    if ((opts.verifyMd5 ?? true) && fd.md5 && !isZeroMd5(fd.md5)) {
+        const h = new Md5();
+        h.update(data);
+        if (!bytesEqual(h.finalize(), fd.md5)) throw new Error(`MD5 mismatch ${fileRelPath(fd)}`);
+    }
+}
+
+function isAbsent(fd: InstallShieldFile): boolean {
+    return (fd.flags & FILE_INVALID) !== 0 || fd.dataOffset === 0 || !fd.name;
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -741,11 +806,9 @@ export async function extractInstallShield(
     volumes: Map<number, Uint8Array>,
     opts: ExtractOptions = {},
 ): Promise<Map<string, Uint8Array>> {
-    const verifySize = opts.verifySize ?? true;
-    const verifyMd5 = opts.verifyMd5 ?? true;
-    const inflate = opts.inflateRaw ?? inflateRawPlatform;
     const info = parseInstallShieldHeader(headerBytes);
-    if (info.major <= 5) assignV5Volumes(info.files, volumes, info.major);
+    const sources: InstallShieldVolumes = new Map([...volumes].map(([n, bytes]) => [n, new BufferSource(bytes)]));
+    assignV5Volumes(info.files, sources, info.major);
 
     const result = new Map<string, Uint8Array>();
     // An install file is a candidate whether its bytes live in the cabinet
@@ -763,12 +826,22 @@ export async function extractInstallShield(
         const outPath = resolveInstallPath(fd, info);
         if (outPath === null) continue; // InstallShield runtime file — not game data
 
-        let data: Uint8Array | null;
+        let data: Uint8Array | null = null;
         if (fd.dataOffset === 0 && !(fd.linkFlags & LINK_PREV)) {
             // External/loose media file — bytes are not in the cabinet; ask the caller.
             data = opts.resolveExternal ? await opts.resolveExternal(fd, outPath) : null;
+            if (data) verifyFile(fd, data, opts);
         } else {
-            data = await extractFile(fd, info.files, volumes, info.major, inflate, opts.ignoreObfuscation ?? false);
+            const parts: Uint8Array[] = [];
+            const length = await streamInstallShieldFile(fd, info, sources, opts, (piece) => parts.push(piece));
+            if (length !== null) {
+                data = new Uint8Array(length);
+                let at = 0;
+                for (const part of parts) {
+                    data.set(part, at);
+                    at += part.length;
+                }
+            }
         }
         if (!data) {
             // Unresolved external file (no resolveExternal hook, or not found on media):
@@ -777,18 +850,6 @@ export async function extractInstallShield(
             done++;
             opts.onProgress?.(done, live.length, outPath);
             continue;
-        }
-        if (verifySize && data.length !== fd.expanded) {
-            throw new Error(
-                `Size mismatch ${outPath}: got ${data.length} want ${fd.expanded}`,
-            );
-        }
-        if (verifyMd5 && fd.md5 && !isZeroMd5(fd.md5)) {
-            const h = new Md5();
-            h.update(data);
-            if (!bytesEqual(h.finalize(), fd.md5)) {
-                throw new Error(`MD5 mismatch ${outPath}`);
-            }
         }
         result.set(outPath, data);
         if (fd.modified !== undefined) opts.fileTimes?.set(outPath, fd.modified);

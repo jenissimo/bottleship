@@ -1,5 +1,5 @@
 /**
- * ISO9660 / BIN+CUE disc-image reading for WGB repacking.
+ * ISO9660 / UDF / BIN+CUE disc-image reading for WGB repacking.
  *
  * Environment-agnostic: feed any `RandomAccessSource` (in-memory `BufferSource`,
  * or a file-backed source in tooling). See `tools/iso-to-wgb.ts` for the headless
@@ -15,6 +15,8 @@ export {
     LAYOUT_MODE2_2352,
     LAYOUT_MODE2_2336,
     detectSectorLayout,
+    type DiscExtent,
+    type DiscFile,
     IsoImage,
 } from "./sector-source";
 
@@ -23,8 +25,10 @@ export {
     type IsoFilesystem,
     parseIso9660,
     readVolumeLabel,
-    extractIsoToMap,
 } from "./iso9660";
+
+export { parseUdf } from "./udf";
+export { readDisc, extractIsoToMap } from "./disc";
 
 export {
     type CueTrack,
