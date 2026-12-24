@@ -49,6 +49,7 @@ import {
 } from "../../audio/audio-ring-buffer";
 import { ensureAudioStatsSab } from "./audio-stats-sab";
 import type { VfsFileHandle, VirtualFileSystem } from "../runtime/filesystem/vfs";
+import { registerHostRing, reportSoundFailure, type SoundOrigin } from "../core/audio/host-audio";
 
 const MMSYSERR_NOERROR = 0;
 const MMSYSERR_BADDEVICEID = 2;
@@ -717,7 +718,7 @@ export class WinMM implements IModule {
             startTime: 0, sab, registered: true,
         };
         ensureAudioStatsSab();
-        self.postMessage({ type: "audio_register", payload: { id: device.id, sab } });
+        registerHostRing(device.id, sab, { api: "waveOut" });
         return device;
     }
 
@@ -745,7 +746,7 @@ export class WinMM implements IModule {
         setCtrl(sab, CTRL_LOOP_MODE, st.loop ? -1 : 1);
         setCtrl(sab, CTRL_PLAY_CURSOR, st.playCursor);
         setCtrl(sab, CTRL_RESET_POSITION, 1);
-        self.postMessage({ type: "audio_register", payload: { id: st.id, sab } });
+        registerHostRing(st.id, sab, { api: "PlaySound" });
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
         this.playSoundId = st.id;
         this.playSoundSab = sab;
@@ -1616,6 +1617,7 @@ export class WinMM implements IModule {
         this.stopPlaySound();
 
         let wavInfo: ReturnType<WinMM['parseWavFromMemory']> = null;
+        const origin: SoundOrigin = { api: "PlaySound" };
 
         if (fdwSound & SND_MEMORY) {
             // pszSound points directly to WAV data in memory
@@ -1623,6 +1625,7 @@ export class WinMM implements IModule {
             wavInfo = this.parseWavFromMemory(mem, pszSound, 16 * 1024 * 1024);
             if (!wavInfo) {
                 Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_MEMORY — failed to parse WAV at 0x${pszSound.toString(16)}`);
+                reportSoundFailure(origin, "not a PCM wave");
                 return (fdwSound & SND_NODEFAULT) ? 0 : 1;
             }
         } else if (fdwSound & SND_RESOURCE) {
@@ -1640,11 +1643,13 @@ export class WinMM implements IModule {
             } else {
                 resourceName = nameOverride ?? this.readAnsiString(pszSound, 256);
             }
+            origin.name = `resource ${resourceName}`;
 
             // RT_RCDATA (10) is where WAVE resources are typically stored
             const entry = findResourceInPE(mem, moduleBase, RT_WAVE, resourceName);
             if (!entry) {
                 Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_RESOURCE — resource "${resourceName}" not found`);
+                reportSoundFailure(origin, "resource not found");
                 return (fdwSound & SND_NODEFAULT) ? 0 : 1;
             }
 
@@ -1652,6 +1657,7 @@ export class WinMM implements IModule {
             wavInfo = this.parseWavFromMemory(mem, dataPtr, entry.size);
             if (!wavInfo) {
                 Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_RESOURCE — WAV parse failed for "${resourceName}"`);
+                reportSoundFailure(origin, "not a PCM wave");
                 return (fdwSound & SND_NODEFAULT) ? 0 : 1;
             }
         } else {
@@ -1665,6 +1671,8 @@ export class WinMM implements IModule {
                 soundName = this.readAnsiString(pszSound, 256);
             }
             Logger.verbose(LogCategory.SYSTEM, `PlaySound: file/alias "${soundName}" — not supported yet`);
+            origin.name = soundName;
+            reportSoundFailure(origin, "playing a file or an alias is not supported");
             return (fdwSound & SND_NODEFAULT) ? 0 : 1;
         }
 
@@ -1690,7 +1698,7 @@ export class WinMM implements IModule {
         }
 
         // Register and play
-        self.postMessage({ type: "audio_register", payload: { id, sab } });
+        registerHostRing(id, sab, origin);
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
 
         this.playSoundId = id;
@@ -1957,7 +1965,7 @@ export class WinMM implements IModule {
 
             // Register with audio engine
             ensureAudioStatsSab();
-            self.postMessage({ type: "audio_register", payload: { id: device.id, sab } });
+            registerHostRing(device.id, sab, { api: "waveOut" });
             device.registered = true;
 
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);

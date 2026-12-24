@@ -19,6 +19,7 @@ import { toPlainGuestMemory } from "../core/memory/guest-memory";
 import { MemoryGuard } from "../core/memory/mem-guard";
 import { pickDefined, savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import type { SaveValue } from "../savestate/value-codec";
+import { playHostEncoded, reportSoundFailure } from "../core/audio/host-audio";
 
 // BASS_ACTIVE constants
 const BASS_ACTIVE_STOPPED  = 0;
@@ -370,6 +371,7 @@ export class Bass implements IModule {
                     const fileData = await self.readFileFromVfs(normalized);
                     if (!fileData) {
                         Logger.warn(LogCategory.SYSTEM, `BASS_StreamCreateFile: not found "${normalized}"`);
+                        reportSoundFailure({ api: "BASS", name: normalized }, "no such file");
                         return 0;
                     }
                     const detected = self.detectAudioPayload(fileData, normalized);
@@ -383,6 +385,7 @@ export class Bass implements IModule {
                     return handle;
                 } catch (e) {
                     Logger.error(LogCategory.SYSTEM, `BASS_StreamCreateFile failed: ${e}`);
+                    reportSoundFailure({ api: "BASS", name: normalized }, e);
                     return 0;
                 }
             })();
@@ -677,6 +680,7 @@ export class Bass implements IModule {
                         const fileData = await self.readFileFromVfs(sourceHint);
                         if (!fileData) {
                             Logger.warn(LogCategory.SYSTEM, `BASS_SampleLoad: not found "${sourceHint}"`);
+                            reportSoundFailure({ api: "BASS", name: sourceHint }, "no such file");
                             return 0;
                         }
                         const loaded = self.detectAudioPayload(fileData, sourceHint);
@@ -822,35 +826,32 @@ export class Bass implements IModule {
     // Helper: play audio payload via main thread AudioEngine
     // -----------------------------------------------------------------------
     private playEncoded(stream: BASSStream): void {
-        this.postEncoded(stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, null);
+        this.postEncoded(stream.source, stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, null);
         stream.isPlaying = true;
         stream.isPaused = false;
         stream.startTime = performance.now();
     }
 
     private playSampleEncoded(sample: BASSSample, channelId: number, freq: number, vol: number, pan: number, loop: boolean): void {
-        this.postEncoded(channelId, sample.fileData, sample.mimeType, freq, sample.nativeFrequency, vol, pan, loop, null);
+        this.postEncoded(sample.source, channelId, sample.fileData, sample.mimeType, freq, sample.nativeFrequency, vol, pan, loop, null);
     }
 
     private postEncoded(
-        id: number, data: Uint8Array, mimeType: string, freq: number, nativeFreq: number, vol: number, pan: number, loop: boolean,
+        source: BASSSource, id: number, data: Uint8Array, mimeType: string, freq: number, nativeFreq: number, vol: number, pan: number, loop: boolean,
         startOffsetMs: number | null,
     ): void {
-        const payloadData = data.slice();
-        self.postMessage({
-            type: "audio_play_encoded",
-            payload: {
-                id,
-                data: payloadData,
-                mimeType,
-                playbackRate: this.computePlaybackRate(freq, nativeFreq),
-                playbackRateHz: freq,
-                volume: vol / 100,
-                pan: pan / 100,
-                loopCount: loop ? 0 : 1, // 0 = loop forever in MSS convention
-                ...(startOffsetMs !== null && { startOffsetMs, loopRestartMs: 0, ...(loop && { stream: true }) }),
-            }
-        } as any, [payloadData.buffer] as any);
+        playHostEncoded({
+            id,
+            data: data.slice(),
+            mimeType,
+            playbackRate: this.computePlaybackRate(freq, nativeFreq),
+            playbackRateHz: freq,
+            volume: vol / 100,
+            pan: pan / 100,
+            loopCount: loop ? 0 : 1, // 0 = loop forever in MSS convention
+            ...(startOffsetMs !== null && { startOffsetMs, loopRestartMs: 0, ...(loop && { stream: true }) }),
+            origin: { api: "BASS", name: source.kind === "file" ? source.path : undefined },
+        });
     }
 
     private resumeOffsetMs(data: Uint8Array, freq: number, nativeFreq: number, loop: boolean, playedMs: number): number | null {
@@ -952,7 +953,7 @@ export class Bass implements IModule {
                 stream.isPlaying = false;
                 continue;
             }
-            this.postEncoded(stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, at);
+            this.postEncoded(stream.source, stream.id, stream.fileData, stream.mimeType, stream.frequency, stream.nativeFrequency, stream.volume, stream.pan, stream.loop, at);
         }
         for (const st of s.channels) {
             const ch = channels.get(st.fields.audioId)!;
@@ -963,7 +964,7 @@ export class Bass implements IModule {
                 ch.isPlaying = false;
                 continue;
             }
-            this.postEncoded(ch.audioId, sample.fileData, sample.mimeType, ch.frequency, sample.nativeFrequency, ch.volume, ch.pan, ch.loop, at);
+            this.postEncoded(sample.source, ch.audioId, sample.fileData, sample.mimeType, ch.frequency, sample.nativeFrequency, ch.volume, ch.pan, ch.loop, at);
         }
     }
 

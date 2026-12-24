@@ -15,6 +15,7 @@ import { probeAudio } from "@bottleship/formats/audio";
 import { Logger, LogCategory } from "../logger";
 import { System } from "../system";
 import { VfsAudioSource } from "./vfs-audio-source";
+import { playHostEncoded, reportSoundFailure } from "./host-audio";
 
 const GENERIC_READ = 0x80000000;
 const OPEN_EXISTING = 3;
@@ -546,6 +547,7 @@ export class VirtualCdAudio {
         if (generation !== this.loadGeneration || this.audioId !== audioId) return;
         if (!data || data.length === 0) {
             Logger.warn(LogCategory.SYSTEM, `VirtualCd: no data for track ${track.number} ("${track.file}")`);
+            reportSoundFailure({ api: "CD audio", name: track.file }, "no data");
             this.finishActive("aborted");
             return;
         }
@@ -573,27 +575,25 @@ export class VirtualCdAudio {
         const payloadData = data.byteLength === data.buffer.byteLength ? data : data.slice();
         // Read before the post: transferring the buffer detaches it (length 0 afterwards).
         const byteLength = payloadData.byteLength;
-        self.postMessage({
-            type: "audio_play_encoded",
-            payload: {
-                id: audioId,
-                data: payloadData,
-                mimeType: track.mimeType,
-                playbackRate: 1.0,
-                volume: this.volume,
-                pan: 0,
-                loopCount: 1,
-                startOffsetMs,
-                endOffsetMs: endOffsetMs > startOffsetMs ? endOffsetMs : undefined,
-                // A CD track is tens of MB decoded; keep it on the host's streaming
-                // path instead of decoding it into a PCM buffer.
-                stream: true,
-                // Report audio_position in ms rather than sample frames — the drive's
-                // whole currency is milliseconds and it has no way to learn the host's
-                // decoded sample rate.
-                positionRateHz: CD_POSITION_RATE_HZ,
-            },
-        } as any, [payloadData.buffer] as any);
+        playHostEncoded({
+            id: audioId,
+            data: payloadData,
+            mimeType: track.mimeType,
+            playbackRate: 1.0,
+            volume: this.volume,
+            pan: 0,
+            loopCount: 1,
+            startOffsetMs,
+            endOffsetMs: endOffsetMs > startOffsetMs ? endOffsetMs : undefined,
+            // A CD track is tens of MB decoded; keep it on the host's streaming
+            // path instead of decoding it into a PCM buffer.
+            stream: true,
+            // Report audio_position in ms rather than sample frames — the drive's
+            // whole currency is milliseconds and it has no way to learn the host's
+            // decoded sample rate.
+            positionRateHz: CD_POSITION_RATE_HZ,
+            origin: { api: "CD audio", name: track.file },
+        });
         this.hostAudioPosted = true;
 
         // Re-anchor on the post so the transport clock starts with the audio, not

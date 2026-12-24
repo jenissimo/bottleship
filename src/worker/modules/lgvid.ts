@@ -31,6 +31,7 @@ import { createVTablesFromDescriptor, VTableInfo } from "../api/adapters/module-
 import { lgvidModule } from "../api/lgvid.api";
 import { Mem } from "../core/memory/mem-accessor";
 import { isValidAddress } from "../core/memory/address-guard";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** Host vtable slots lgvid uses (byte offsets, __stdcall, `this` pushed first). */
 const HOST_GET_PIXEL_FORMAT = 0x24;
@@ -241,11 +242,12 @@ export class Lgvid implements IModule {
             if (!stillLive()) return;
             if (!bytes) {
                 Logger.warn(LogCategory.SYSTEM, `lgvid: movie not found: ${s.path}`);
+                reportSoundFailure({ api: "LG video", name: s.path }, "no such file");
                 s.opened = false;
                 s.done = true;
                 return;
             }
-            const handle = await videoEngine.open(bytes);
+            const handle = await videoEngine.open(bytes, { api: "LG video", name: s.path });
             if (!stillLive()) { videoEngine.close(handle); return; }
             const info = videoEngine.getInfo(handle);
             if (!info) {

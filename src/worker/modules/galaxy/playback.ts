@@ -12,6 +12,9 @@ import {
 import { ensureAudioStatsSab } from '../audio-stats-sab';
 import { Logger, LogCategory } from '../../core/logger';
 import type { GuestWaveInfo } from './structs';
+import { registerHostRing, reportSoundFailure, type SoundOrigin } from "../../core/audio/host-audio";
+
+const GALAXY_ORIGIN: SoundOrigin = { api: "Galaxy" };
 
 const ringBuffers = new Map<number, { sab: SharedArrayBuffer }>();
 
@@ -29,14 +32,17 @@ export function playGuestWave(id: number, wave: GuestWaveInfo, mem: Uint8Array, 
     // the sound, never crash the whole emulator with "Array buffer allocation failed".
     if (!Number.isFinite(wave.dataSize) || wave.dataSize <= 0 || wave.dataSize > MAX_WAVE_BYTES) {
         Logger.warn(LogCategory.SYSTEM, `[Galaxy] skip play id=${id}: bad wave dataSize=${wave.dataSize}`);
+        reportSoundFailure(GALAXY_ORIGIN, "bad wave size");
         return;
     }
     if (wave.dataPtr <= 0 || wave.dataPtr + wave.dataSize > mem.length) {
         Logger.warn(LogCategory.SYSTEM, `[Galaxy] skip play id=${id}: wave OOB ptr=0x${(wave.dataPtr >>> 0).toString(16)} size=${wave.dataSize}`);
+        reportSoundFailure(GALAXY_ORIGIN, "wave data out of bounds");
         return;
     }
     if (ringBuffers.size >= MAX_RING_BUFFERS) {
         Logger.warn(LogCategory.SYSTEM, `[Galaxy] skip play id=${id}: ring-buffer cap (${MAX_RING_BUFFERS}) reached`);
+        reportSoundFailure(GALAXY_ORIGIN, "too many voices");
         return;
     }
 
@@ -60,7 +66,7 @@ export function playGuestWave(id: number, wave: GuestWaveInfo, mem: Uint8Array, 
     setCtrl(sab, CTRL_VOLUME, centibels);
 
     ensureAudioStatsSab();
-    self.postMessage({ type: 'audio_register', payload: { id, sab } });
+    registerHostRing(id, sab, GALAXY_ORIGIN);
     setCtrl(sab, CTRL_STATE, STATE_PLAYING);
     ringBuffers.set(id, { sab });
 }

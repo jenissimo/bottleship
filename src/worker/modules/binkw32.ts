@@ -48,6 +48,7 @@ import {
     BINK_HEADER_VIDEOFLAGS_OFFSET, bgraToBinkPlanes, binkPlaneGeometry, planeOffset,
     type BinkPlaneGeometry,
 } from "./bink-frame-buffers";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** The one export whose argument list RAD changed without changing its decorated name. */
 const BINK_SET_VOLUME_EXPORT = "_BinkSetVolume@8";
@@ -1433,6 +1434,7 @@ export class BinkW32 implements IModule {
 
             let bytes: Uint8Array | null = null;
             let label: string;
+            let soundName: string;
 
             if (isFileHandle) {
                 console.log(`[BINK] BinkOpen(HANDLE=0x${namePtr.toString(16)}, flags=0x${flags.toString(16)}) ← BINKFILEHANDLE`);
@@ -1447,6 +1449,7 @@ export class BinkW32 implements IModule {
                 const filePath = wrapper.vfsHandle.path;
                 const startPos = wrapper.position;
                 label = `HANDLE=0x${namePtr.toString(16)} (${filePath}@${startPos})`;
+                soundName = `${filePath}@${startPos}`;
 
                 // Open a FRESH VFS handle to avoid shared buffer/prefetch state issues
                 // with the game's handle. The game seeked to the Bink offset; we read from there.
@@ -1498,6 +1501,7 @@ export class BinkW32 implements IModule {
                 if (!namePtr) return 0;
                 const rawName = this.readCString(mem, namePtr);
                 label = `"${rawName}"`;
+                soundName = rawName;
 
                 if (!rawName) {
                     Logger.warn(LogCategory.SYSTEM, `BinkOpen: empty filename`);
@@ -1510,6 +1514,7 @@ export class BinkW32 implements IModule {
                 if (!bytes) {
                     Logger.warn(LogCategory.SYSTEM,
                         `BinkOpen("${rawName}"): file not found, skipping video`);
+                    reportSoundFailure({ api: "Bink", name: rawName }, "no such file");
                     return 0;
                 }
             }
@@ -1519,7 +1524,7 @@ export class BinkW32 implements IModule {
                 Logger.log(LogCategory.SYSTEM,
                     `BinkOpen(${label}): variant="${binkTag}", size=${bytes.length}`);
 
-                const engineHandle = await videoEngine.open(bytes);
+                const engineHandle = await videoEngine.open(bytes, { api: "Bink", name: soundName });
 
                 const info = videoEngine.getInfo(engineHandle);
                 if (!info) { videoEngine.close(engineHandle); return 0; }

@@ -146,6 +146,9 @@ export class HarnessChain {
     }
     /** Host-side snapshot of the published input record (the other half of state(["input"])). */
     inputSab(): this { return this.push("inputSab", []); }
+    /** Per audio API and per file: what was started, what was really heard and how loud, and
+     *  what failed to open or decode. Arm with "start" before openWgb; it survives the reload. */
+    soundLedger(action: "start" | "read" | "stop" = "read"): this { return this.push("soundLedger", [action]); }
     /** Press + hold at guest coords, release on a timer — for low-fps state-polling guests that miss a synchronous click. */
     clickHold(x: number, y: number, holdMs?: number, button?: number): this { return this.push("clickHold", [x, y, holdMs, button]); }
     key(vk: number | string, opts?: { down?: boolean; up?: boolean }): this { return this.push("key", [vk, opts]); }

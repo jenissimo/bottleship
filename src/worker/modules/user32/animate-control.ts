@@ -367,7 +367,7 @@ async function startPlayback(hwnd: number, win: WindowInfo): Promise<void> {
             return;
         }
 
-        const engineHandle = await videoEngine.open(fileBytes);
+        const engineHandle = await videoEngine.open(fileBytes, { api: "Animation control", name: vfsPath });
         const info = videoEngine.getInfo(engineHandle);
         if (!info) {
             videoEngine.close(engineHandle);

@@ -47,6 +47,7 @@ import {
 } from "./webcodecs-backend";
 import { WebmVideoSource, looksLikeWebm } from "./webm-source";
 import type { QualityConfig } from "../worker/core/quality-config";
+import { registerHostRing, reportSoundFailure, type SoundOrigin } from "../worker/core/audio/host-audio";
 
 export type { I420Frame, WebCodecsStats, EncodedStreamConfig };
 
@@ -330,7 +331,7 @@ export class VideoEngine {
      * Open a video file.  `fileBytes` must be a Uint8Array with the complete
      * file contents.  Returns a JS handle (> 0) or throws.
      */
-    async open(fileBytes: Uint8Array): Promise<number> {
+    async open(fileBytes: Uint8Array, origin: SoundOrigin): Promise<number> {
         // Matroska/WebM: the WASM build has no matroska demuxer and no VP8/VP9/H.264 decoder, so
         // this is not a preference between backends — it is the only backend that can serve it.
         if (looksLikeWebm(fileBytes) && webCodecsAvailable()) {
@@ -340,7 +341,7 @@ export class VideoEngine {
                 "[VideoEngine] WebM/WebCodecs open failed — falling through to the WASM decoder, which has no matroska demuxer");
         }
         await this.ensureLoaded();
-        return this.openLoaded(fileBytes);
+        return this.openLoaded(fileBytes, origin);
     }
 
     /**
@@ -348,7 +349,16 @@ export class VideoEngine {
      * thunk reopening a clip it has played before. WebM needs the async WebCodecs route,
      * so it is refused here.
      */
-    openLoaded(fileBytes: Uint8Array): number {
+    openLoaded(fileBytes: Uint8Array, origin: SoundOrigin): number {
+        try {
+            return this._openLoaded(fileBytes, origin);
+        } catch (error) {
+            reportSoundFailure(origin, error);
+            throw error;
+        }
+    }
+
+    private _openLoaded(fileBytes: Uint8Array, origin: SoundOrigin): number {
         if (!this.instance) throw new Error("[VideoEngine] openLoaded before ensureLoaded");
         if (looksLikeWebm(fileBytes)) throw new Error("[VideoEngine] openLoaded cannot open WebM");
         const exp  = this.exp();
@@ -402,10 +412,7 @@ export class VideoEngine {
             setCtrl(sab, CTRL_DATA_LENGTH, AUDIO_SAB_BYTES);
             audioId = audioIdCounter++;
             /* Register with AudioWorklet (same protocol as DSound) */
-            self.postMessage({
-                type: "audio_register",
-                payload: { id: audioId, sab },
-            });
+            registerHostRing(audioId, sab, origin);
         }
 
         const blockAlign = channels * 2;
