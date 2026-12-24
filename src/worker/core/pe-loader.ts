@@ -1496,6 +1496,14 @@ export class PELoader {
         return entry?.kind === 'file' ? entry.path : null;
     }
 
+    /** The file image of a DLL the bundle ships, also when an HLE module answers for it. */
+    async readShippedDll(dllName: string, searchDirectories?: readonly string[]): Promise<{ path: string; image: Uint8Array } | null> {
+        const path = this.findDllPath(dllName, 0, searchDirectories);
+        const handle = path ? await this.vfs?.open(path, 0x80000000, 3) : null;
+        if (!this.vfs || !path || !handle) return null;
+        return { path, image: await this.vfs.read(handle, this.vfs.getFileSize(path)) };
+    }
+
     /**
      * Ordinal-only imports of a thunked module take the export name of the DLL the bundle
      * ships: ordinals differ between builds of the same DLL, so only that build's export
@@ -1508,16 +1516,12 @@ export class PELoader {
         if (!this.apiRegistry.hasModule(moduleName)) return;
         let directory = shippedExportNames.get(moduleName);
         if (!directory) {
-            const path = this.findDllPath(dllNameRaw.toLowerCase(), 0, searchDirectories);
-            if (!path) return;
-            const handle = await this.vfs.open(path, 0x80000000, 3);
-            if (!handle) return;
-            const image = await this.vfs.read(handle, this.vfs.getFileSize(path));
-            const parsed = readExportNameDirectory(image);
+            const shipped = await this.readShippedDll(dllNameRaw.toLowerCase(), searchDirectories);
+            const parsed = shipped && readExportNameDirectory(shipped.image);
             if (!parsed) return;
             directory = parsed;
             shippedExportNames.set(moduleName, directory);
-            Logger.log(LogCategory.SYSTEM, `[PE] ${path}: ${directory.names.size} named exports ` +
+            Logger.log(LogCategory.SYSTEM, `[PE] ${shipped.path}: ${directory.names.size} named exports ` +
                 `(timestamp 0x${directory.timeDateStamp.toString(16)}) resolve ordinal imports of ${moduleName}`);
         }
         const named = nameOrdinalImports(functions, directory,

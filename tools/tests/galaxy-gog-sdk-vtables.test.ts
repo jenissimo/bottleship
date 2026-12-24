@@ -17,7 +17,9 @@ import {
     GOG_GALAXY_INIT_OPTIONS_SIZE,
     GOG_GALAXY_INTERFACE_LAYOUTS,
     GOG_GALAXY_INTERFACES,
+    GOG_GALAXY_RELEASES,
     GOG_GALAXY_SLOT_RETURNS,
+    gogGalaxyReleaseFor,
 } from "../../src/worker/modules/galaxy/gog-sdk";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
 
@@ -47,10 +49,25 @@ const API_LAYOUTS: Record<string, number[]> = {
     ],
     IUtilsFacade: [1, 3, 3, 1, 7, 1, 0, 0, 1, 0],
     IAppsFacade: [1, 2, 3, 2, 4, 2, 4],
+    IFriendsFacade: [
+        1, 0, 1, 4, 2, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 1, 2, 0, 2, 3,
+        1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 3, 5, 1, 4, 2, 2,
+    ],
 };
 
+/** The same generation, SDK 1.139.2 — Galaxy.dll of Batman: Arkham Asylum GOTY. */
+const API_139_LAYOUTS: Record<string, number[]> = {
+    IUserFacade139: [1, 0, 1, 3, 2, 4, 2, 0, 0, 0, 1, 2, 0, 3, 2, 3, 5, 3, 2, 7, 2, 0, 3, 3, 0, 0, 2, 2],
+    IAppsFacade139: [1, 2, 2, 4],
+    IFriendsFacade139: [
+        1, 0, 1, 4, 2, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 1, 2, 0, 2, 3,
+        1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 1, 4, 2, 2,
+    ],
+};
+const ALL_LAYOUTS = { ...FACTORY_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS };
+
 describe("GOG Galaxy vtable layouts", () => {
-    for (const [name, args] of Object.entries({ ...FACTORY_LAYOUTS, ...API_LAYOUTS })) {
+    for (const [name, args] of Object.entries(ALL_LAYOUTS)) {
         test(`${name} publishes ${args.length} slots with the measured arities`, () => {
             const published = GOG_GALAXY_INTERFACE_LAYOUTS[name];
             expect(published).toBeDefined();
@@ -61,7 +78,7 @@ describe("GOG Galaxy vtable layouts", () => {
 
     test("every published interface is pinned here", () => {
         expect(Object.keys(GOG_GALAXY_INTERFACE_LAYOUTS).sort())
-            .toEqual([...Object.keys(FACTORY_LAYOUTS), ...Object.keys(API_LAYOUTS)].sort());
+            .toEqual(Object.keys(ALL_LAYOUTS).sort());
     });
 
     test("slot 0 is MSVC's scalar deleting destructor everywhere — one pushed flag", () => {
@@ -75,6 +92,42 @@ describe("GOG Galaxy vtable layouts", () => {
     test("the api generation's IUser is not the factory generation's", () => {
         expect(GOG_GALAXY_INTERFACE_LAYOUTS.IUserFacade)
             .not.toEqual(GOG_GALAXY_INTERFACE_LAYOUTS.IUser as number[]);
+    });
+});
+
+describe("GOG Galaxy SDK releases", () => {
+    const at = (major: number, minor: number, build = 0) => gogGalaxyReleaseFor({ major, minor, build, revision: 0 });
+    const slot = (iface: string, index: number) => {
+        const method = GOG_GALAXY_INTERFACES.find((d) => d.name === iface)!.methods[index]!;
+        return [method.name, method.params.length];
+    };
+
+    test("each measured DLL gets its own layouts", () => {
+        expect(at(1, 139, 2).user).toBe("IUserFacade139");
+        expect(at(1, 152, 6).user).toBe("IUserFacade");
+    });
+
+    test("an unmeasured release takes the newest measured one before it", () => {
+        expect(at(1, 145).user).toBe("IUserFacade139");
+        expect(at(1, 160).user).toBe("IUserFacade");
+        expect(at(2, 0).user).toBe("IUserFacade");
+        expect(at(1, 100).user).toBe("IUserFacade139");
+        expect(gogGalaxyReleaseFor(null).user).toBe("IUserFacade");
+    });
+
+    test("every release names published interfaces", () => {
+        for (const { user, apps, friends, stats, utils } of GOG_GALAXY_RELEASES) {
+            for (const name of [user, apps, friends, stats, utils]) expect(GOG_GALAXY_INTERFACE_LAYOUTS[name]).toBeDefined();
+        }
+    });
+
+    // The two calls of a real 1.139 client whose slot belongs to another method in 1.152.
+    test("the slots a 1.139 client calls are the methods it means", () => {
+        const old = at(1, 139, 2), current = at(1, 152, 6);
+        expect(slot(old.user, 6)).toEqual(["SignInGalaxy", 2]);
+        expect(slot(current.user, 6)).toEqual(["SignInSteam", 4]);
+        expect(slot(old.apps, 2)).toEqual(["GetCurrentGameLanguage", 2]);
+        expect(slot(current.apps, 2)).toEqual(["IsDlcOwned", 3]);
     });
 });
 
@@ -107,6 +160,18 @@ const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: numbe
     // site in the image, and this is it.
     IAppsFacade_GetCurrentGameLanguage: { kind: "str", text: "english" },
     IAppsFacade_GetCurrentGameLanguageCode: { kind: "str", text: "en-US" },
+    IUserFacade139_GetGalaxyID: { kind: "sret", bytes: 8 },
+    IUserFacade139_GetUserData: { kind: "str", text: "" },
+    IUserFacade139_GetAccessToken: { kind: "str", text: "" },
+    IAppsFacade139_GetCurrentGameLanguage: { kind: "str", text: "english" },
+    ...Object.fromEntries(["IFriendsFacade", "IFriendsFacade139"].flatMap((iface) => [
+        [`${iface}_GetPersonaName`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendPersonaName`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendAvatarUrl`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendByIndex`, { kind: "sret", bytes: 8 }],
+        [`${iface}_GetRichPresence`, { kind: "str", text: "" }],
+    ])),
+    IFriendsFacade_GetRichPresenceKeyByIndex: { kind: "str", text: "" },
 };
 
 describe("GOG Galaxy slot return kinds", () => {
@@ -146,10 +211,12 @@ describe("GOG Galaxy slot return kinds", () => {
 describe("GOG Galaxy exports", () => {
     const declared = new Map(galaxyModule.functions.map((f) => [f.name, f]));
 
-    test("the 7 free-function names the api generation imports are declared", () => {
+    test("the 9 free-function names the api generation imports are declared", () => {
         expect(Object.values(GOG_GALAXY_API_EXPORTS).sort()).toEqual([
             "?Apps@api@galaxy@@YAPAVIApps@12@XZ",
+            "?Friends@api@galaxy@@YAPAVIFriends@12@XZ",
             "?Init@api@galaxy@@YAXABUInitOptions@12@@Z",
+            "?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ",
             "?ProcessData@api@galaxy@@YAXXZ",
             "?Shutdown@api@galaxy@@YAXXZ",
             "?Stats@api@galaxy@@YAPAVIStats@12@XZ",

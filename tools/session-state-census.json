@@ -921,6 +921,7 @@
     "apiInitialized",
     "galaxyInstance",
     "lastCallFailed",
+    "release",
     "singletons",
     "slotReturns",
     "stringPool",
