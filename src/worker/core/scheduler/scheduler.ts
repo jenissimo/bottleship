@@ -24,7 +24,7 @@ import { TimeService } from '../../runtime/time';
 import { clearAllActiveExceptions } from '../seh-dispatch';
 import { cpuViews, readEip, readEsp, readRetiredInsns, PROXY_BASELINE } from '../cpu/cpu-views';
 import { Mem } from '../memory/mem-accessor';
-import { ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES } from '../thunking/thunk-errors';
+import { ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES, ERROR_TIMEOUT } from '../thunking/thunk-errors';
 import { setParkedStackProvider, guardStackWrite } from '../memory/stack-write-guard';
 import { TebManager, TLS_INDEX_LIMIT, IMPLICIT_TLS_FIRST, IMPLICIT_TLS_LIMIT, TEB_OFFSETS } from '../teb-manager';
 import {
@@ -84,6 +84,9 @@ import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../m
 // Max virtual-time advance per idle pollTimeouts() pump. Bounds the jump when the
 // idle anchor is stale after a pause / background-throttle gap. See pollTimeouts().
 const IDLE_PUMP_MAX_MS = 250;
+
+/** The lock a condition-variable wait gives up and returns with. */
+type ConditionLock = WaitReason.CRITICAL_SECTION | WaitReason.SRW_LOCK;
 
 
 /** Sole-runnable Sleep(ms): credit+yield only for short pump sleeps; longer → blockThread. */
@@ -3572,10 +3575,7 @@ export class Scheduler {
         if (decision.ready) {
             // Event already signaled — acquire CS directly, no state transitions needed
             this.syncObjects.consumeWait(decision, thread.id);
-            Mem.writeUint32((lpCriticalSection + 4) >>> 0, 0);          // LockCount = 0 (locked)
-            Mem.writeUint32((lpCriticalSection + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((lpCriticalSection + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(lpCriticalSection, thread.id);
+            this.takeCriticalSection(lpCriticalSection, thread.id);
             return true;
         }
 
@@ -3667,62 +3667,10 @@ export class Scheduler {
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
     ): number {
-        const thread = this.getCurrentThread();
-        if (!thread) return 0;
-
-        const wantExclusive = !sharedHeld;
-        const reacquire = (): boolean =>
-            wantExclusive
-                ? grantSrwOnWake(lockPtr, thread.id, true)
-                : grantSrwOnWake(lockPtr, thread.id, false);
-
-        const decision = this.syncObjects.checkWait(
-            [cvEvent], false, thread.id,
-            (tid) => this.threads.get(tid) ?? null,
-        );
-        if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
-            return reacquire() ? 1 : 0;
-        }
-
-        if (timeoutMs === 0) {
-            return reacquire() ? 0 : 0;
-        }
-
-        if (!isValidGuestEip(returnAddr)) {
-            Logger.error(LogCategory.THREAD,
-                `sleepConditionVariableSrwWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            return reacquire() ? 0 : 0;
-        }
-
-        const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        this.blockThread(
-            thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
-            timeoutMs === INFINITE ? null : timeoutMs,
-            false, lockPtr, context, wantExclusive, true,
-        );
-
-        if (!this.hasOtherRunnableThreads(thread.id)) {
-            // The thread is already parked (blockThread above) — the guest must NOT
-            // keep executing past the wait, or the eventual wake would rewind it onto
-            // a stack it has since overwritten. Always report the park; the timeout
-            // wheel delivers the timed-out wake.
-            this.requestYieldToHost(this.computeYieldMs(timeoutMs), "sleepCV");
-            return WAIT_BLOCKED_NO_SWITCH;
-        }
-
-        this.requestSwitch();
-        return WAIT_BLOCKED_NO_SWITCH;
+        return this.sleepConditionVariable(
+            cvEvent, WaitReason.SRW_LOCK, lockPtr, !sharedHeld, timeoutMs, returnAddr, postReturnEsp, callerCtx);
     }
 
-    /**
-     * SleepConditionVariableCS: block on the CV event after the caller released the CS,
-     * re-acquiring the CS on wake. Mirrors sleepConditionVariableSrwWithContext, but blocks
-     * with reason=CRITICAL_SECTION so wakeThread's CS branch transfers ownership back to the
-     * woken thread. Re-acquire uses the uncontended fast path — under the cooperative model
-     * the CS is normally free at the wake instant. Returns 1 (TRUE) on signal, 0 on timeout;
-     * WAIT_BLOCKED_NO_SWITCH when parked.
-     */
     sleepConditionVariableCsWithContext(
         cvEvent: number,
         csPtr: number,
@@ -3730,56 +3678,95 @@ export class Scheduler {
         returnAddr: number, postReturnEsp: number,
         callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
     ): number {
+        return this.sleepConditionVariable(
+            cvEvent, WaitReason.CRITICAL_SECTION, csPtr, false, timeoutMs, returnAddr, postReturnEsp, callerCtx);
+    }
+
+    /**
+     * Block on the CV event after the caller released its lock, and return only with that lock
+     * re-taken: 1 (TRUE) on a signal, 0 with ERROR_TIMEOUT on a timeout, WAIT_BLOCKED_NO_SWITCH
+     * when parked. The lock may be busy by then: the usual waker still holds it.
+     */
+    private sleepConditionVariable(
+        cvEvent: number,
+        lockKind: ConditionLock, lockPtr: number, exclusive: boolean,
+        timeoutMs: number,
+        returnAddr: number, postReturnEsp: number,
+        callerCtx: { ecx: number; edx: number; ebx: number; ebp: number; esi: number; edi: number; eflags: number },
+    ): number {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
-
-        const reacquireCs = (): void => {
-            Mem.writeUint32((csPtr + 4) >>> 0, 0);                 // LockCount = 0 (locked)
-            Mem.writeUint32((csPtr + 8) >>> 0, 1);                 // RecursionCount = 1
-            Mem.writeUint32((csPtr + 12) >>> 0, thread.id >>> 0);  // OwningThread
-            this.registerCriticalSectionOwner(csPtr, thread.id);
-        };
 
         const decision = this.syncObjects.checkWait(
             [cvEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null,
         );
+        let result: number | undefined;
         if (decision.ready) {
             this.syncObjects.consumeWait(decision, thread.id);
-            reacquireCs();
-            return 1;
+            result = 1;
+        } else if (timeoutMs === 0) {
+            this.setThreadLastError(thread, ERROR_TIMEOUT);
+            result = 0;
         }
-
-        if (timeoutMs === 0) {
-            reacquireCs();
-            return 0;
-        }
+        if (result !== undefined && this.retakeLock(lockKind, lockPtr, exclusive, thread.id)) return result;
 
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
-                `sleepConditionVariableCsWithContext: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
-            reacquireCs();
+                `sleepConditionVariable: invalid returnAddr=0x${returnAddr.toString(16)} T${thread.id}`);
+            this.retakeLock(lockKind, lockPtr, exclusive, thread.id);
             return 0;
         }
 
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        // reason=SINGLE_OBJECT (registers on cvEvent); boolReturn + cvReacquireCs make
-        // wakeThread re-take the CS and normalise the BOOL result on wake.
-        this.blockThread(
-            thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
-            timeoutMs === INFINITE ? null : timeoutMs,
-            false, csPtr, context, false, true, true,
-        );
+        if (result === undefined) {
+            this.blockThread(
+                thread, WaitReason.SINGLE_OBJECT, [cvEvent], false,
+                timeoutMs === INFINITE ? null : timeoutMs,
+                false, lockPtr, context, exclusive, true, lockKind === WaitReason.CRITICAL_SECTION,
+            );
+        } else {
+            // Releasing the lock handed it to a queued thread: only that wait is left.
+            this.blockThread(
+                thread, lockKind, [this.lockWaitEvent(lockKind, lockPtr)], false, null,
+                false, lockPtr, context, exclusive, false, false, undefined, undefined, result,
+            );
+        }
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
-            // Same park contract as the SRW variant: the thread is already blocked,
-            // so the guest must not run past the wait.
-            this.requestYieldToHost(this.computeYieldMs(timeoutMs), "sleepCVcs");
+            // The thread is already parked (blockThread above) — the guest must NOT
+            // keep executing past the wait, or the eventual wake would rewind it onto
+            // a stack it has since overwritten. Always report the park; the timeout
+            // wheel delivers the timed-out wake.
+            this.requestYieldToHost(this.computeYieldMs(result === undefined ? timeoutMs : 50), "sleepCV");
             return WAIT_BLOCKED_NO_SWITCH;
         }
 
         this.requestSwitch();
         return WAIT_BLOCKED_NO_SWITCH;
+    }
+
+    private lockWaitEvent(kind: ConditionLock, lockPtr: number): number {
+        return kind === WaitReason.CRITICAL_SECTION
+            ? this.ensureCsLockSemaphore(lockPtr) : ensureSrwWaitEvent(lockPtr, this);
+    }
+
+    /** Take the lock back for a finished CV wait; false while another thread holds it. */
+    private retakeLock(kind: ConditionLock, lockPtr: number, exclusive: boolean, threadId: number): boolean {
+        if (!lockPtr) return true;
+        if (kind === WaitReason.SRW_LOCK) return grantSrwOnWake(lockPtr, threadId, exclusive);
+
+        const owner = Mem.readUint32((lockPtr + 12) >>> 0) ?? 0;
+        if (owner !== 0 && this.isThreadAlive(owner)) {
+            // A release that found only suspended waiters keeps the old owner in the section and
+            // leaves the event signalled: that section is free to whoever consumes the signal.
+            const handover = this.syncObjects.checkWait(
+                [this.ensureCsLockSemaphore(lockPtr)], false, threadId, (tid) => this.threads.get(tid) ?? null);
+            if (handover.ready) this.syncObjects.consumeWait(handover, threadId);
+            else if (owner !== threadId) return false;
+        }
+        this.takeCriticalSection(lockPtr, threadId);
+        return true;
     }
 
     /**
@@ -3843,6 +3830,32 @@ export class Scheduler {
 
     registerCriticalSectionOwner(address: number, ownerThreadId: number): void {
         this.criticalSectionOwners.set(address >>> 0, ownerThreadId >>> 0);
+    }
+
+    /** `threadId` owns the section from here on, entered once. */
+    private takeCriticalSection(address: number, threadId: number): void {
+        Mem.writeUint32((address + 4) >>> 0, 0);                // LockCount = 0 (locked)
+        Mem.writeUint32((address + 8) >>> 0, 1);                // RecursionCount = 1
+        Mem.writeUint32((address + 12) >>> 0, threadId >>> 0);  // OwningThread
+        this.registerCriticalSectionOwner(address, threadId);
+    }
+
+    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). It is there
+     *  only while a thread may be waiting: see releaseCriticalSection (kernel32/sync.ts). */
+    ensureCsLockSemaphore(address: number): number {
+        const field = (address + 16) >>> 0;
+        const valid = (handle: number): boolean =>
+            handle !== 0 && handle !== 0xffffffff && this.resourceProvider.isValidHandle(handle);
+        // Uninitialized CS memory (e.g. 0xAAAAAAAA) is not a kernel handle.
+        let handle = Mem.readUint32(field) ?? 0;
+        if (!valid(handle)) {
+            const kept = this.getCsLockSemaphore(address);
+            handle = valid(kept) ? kept : this.createEvent(false, false);
+            Mem.writeUint32(field, handle >>> 0);
+        }
+        // Registered so the thread-termination sweep finds WASM-acquired ownership of this CS.
+        this.registerCsLockSemaphore(address, handle);
+        return handle;
     }
 
     /** Track every CS that ever grew a LockSemaphore (i.e. ever had contention).
@@ -5663,6 +5676,7 @@ export class Scheduler {
         cvReacquireCs = false,
         messageWakeResult?: number,
         onWake?: WaitCompletion,
+        pendingEax?: number,
     ): void {
         // Create timeout timer if needed
         let timerId = 0;
@@ -5679,6 +5693,7 @@ export class Scheduler {
             cvReacquireCs: cvReacquireCs || undefined,
             messageWakeResult,
             onWake,
+            pendingEax,
         };
 
         this.transitionTo(thread, ThreadState.WAITING, waitInfo, context);
@@ -5714,15 +5729,14 @@ export class Scheduler {
         }
     }
 
-    /** A woken thread whose SRW lock is contended stays WAITING, re-registered
-     *  on the lock's wait event; the eventual ReleaseSRWLock* wake retries the
-     *  grant. `pendingEax` preserves a CV BOOL result across the second wait. */
-    private requeueSrwWait(thread: Thread, lockPtr: number, exclusive: boolean, pendingEax?: number): void {
+    /** A woken thread whose lock is contended stays WAITING, re-registered on the lock's
+     *  wait event; the eventual release wakes it again. `pendingEax` preserves a CV BOOL
+     *  result across the second wait. */
+    private requeueForLock(thread: Thread, kind: ConditionLock, lockPtr: number, exclusive: boolean, pendingEax?: number): void {
         this.waitEngine.unregisterWait(thread);
-        const waitEvent = ensureSrwWaitEvent(lockPtr, this);
         thread.waitInfo = {
-            reason: WaitReason.SRW_LOCK,
-            handles: [waitEvent],
+            reason: kind,
+            handles: [this.lockWaitEvent(kind, lockPtr)],
             waitAll: false,
             timeoutTimerId: 0,
             alertable: false,
@@ -5732,7 +5746,7 @@ export class Scheduler {
         };
         this.waitEngine.registerWait(thread);
         Logger.verbose(LogCategory.THREAD,
-            `wakeThread: SRW contended on wake — T${thread.id} requeued on lock=0x${lockPtr.toString(16)} (exclusive=${exclusive})`);
+            `wakeThread: ${WAIT_REASON_NAMES[kind]} contended on wake — T${thread.id} requeued on lock=0x${lockPtr.toString(16)} (exclusive=${exclusive})`);
     }
 
     private wakeThread(thread: Thread, result: number): void {
@@ -5750,38 +5764,27 @@ export class Scheduler {
         // Transfer CS ownership BEFORE unregistering wait
         const reason = thread.waitInfo?.reason;
         if (reason === WaitReason.CRITICAL_SECTION && thread.waitInfo?.csAddress) {
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);          // LockCount = 0
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);          // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+            this.takeCriticalSection(thread.waitInfo.csAddress, thread.id);
+            if (thread.waitInfo.pendingEax !== undefined) result = thread.waitInfo.pendingEax;
         } else if (reason === WaitReason.SRW_LOCK && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
             const exclusive = thread.waitInfo.srwWantExclusive;
             if (!grantSrwOnWake(lockPtr, thread.id, exclusive)) {
-                this.requeueSrwWait(thread, lockPtr, exclusive);
+                this.requeueForLock(thread, reason, lockPtr, exclusive);
                 return;
             }
             if (thread.waitInfo.pendingEax !== undefined) result = thread.waitInfo.pendingEax;
-        } else if (thread.waitInfo?.cvReacquireCs && thread.waitInfo?.csAddress) {
-            // SleepConditionVariableCS wake: re-take the critical section (uncontended fast
-            // path) and return TRUE on signal / FALSE on timeout.
-            const csAddr = thread.waitInfo.csAddress;
-            Mem.writeUint32((csAddr + 4) >>> 0, 0);           // LockCount = 0 (locked)
-            Mem.writeUint32((csAddr + 8) >>> 0, 1);           // RecursionCount = 1
-            Mem.writeUint32((csAddr + 12) >>> 0, thread.id >>> 0); // OwningThread
-            this.registerCriticalSectionOwner(csAddr, thread.id);
+        } else if (thread.waitInfo?.boolReturn) {
+            // SleepConditionVariable* returns only WITH its lock re-taken: under contention the
+            // CV wake turns into a wait for the lock, carrying the BOOL.
+            const { csAddress: lockPtr, srwWantExclusive: exclusive, cvReacquireCs } = thread.waitInfo;
+            const kind = cvReacquireCs ? WaitReason.CRITICAL_SECTION : WaitReason.SRW_LOCK;
+            if (result !== WAIT_OBJECT_0) this.setThreadLastError(thread, ERROR_TIMEOUT);
             result = result === WAIT_OBJECT_0 ? 1 : 0;
-        } else if (thread.waitInfo?.boolReturn && thread.waitInfo?.csAddress) {
-            const lockPtr = thread.waitInfo.csAddress;
-            const exclusive = thread.waitInfo.srwWantExclusive;
-            if (!grantSrwOnWake(lockPtr, thread.id, exclusive)) {
-                // SleepConditionVariableSRW returns only WITH the lock re-taken:
-                // morph the CV wake into a contended SRW acquire, carrying the BOOL.
-                this.requeueSrwWait(thread, lockPtr, exclusive, result === WAIT_OBJECT_0 ? 1 : 0);
+            if (!this.retakeLock(kind, lockPtr, exclusive, thread.id)) {
+                this.requeueForLock(thread, kind, lockPtr, exclusive, result);
                 return;
             }
-            result = result === WAIT_OBJECT_0 ? 1 : 0;
         }
 
         const onWake = thread.waitInfo?.onWake;

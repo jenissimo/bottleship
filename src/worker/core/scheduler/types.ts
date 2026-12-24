@@ -122,13 +122,13 @@ export interface WaitInfo {
     alertable: boolean;
     csAddress: number;       // For CRITICAL_SECTION / SRW_LOCK waits
     srwWantExclusive: boolean; // For SRW_LOCK waits
-    /** SleepConditionVariableSRW: map WAIT_OBJECT_0→1, WAIT_TIMEOUT→0 after wake. */
+    /** SleepConditionVariable*: map WAIT_OBJECT_0→1, WAIT_TIMEOUT→0 after wake. */
     boolReturn?: boolean;
-    /** SleepConditionVariableCS: on wake, re-acquire the critical section at csAddress
-     *  (instead of the SRW lock) and map WAIT_OBJECT_0→1, WAIT_TIMEOUT→0. */
+    /** SleepConditionVariableCS: the lock to re-take at csAddress is a critical section,
+     *  not an SRW lock. */
     cvReacquireCs?: boolean;
-    /** EAX to deliver on the FINAL wake when a CV wake was requeued as a contended
-     *  SRW acquire (the CV BOOL result must survive the second wait). */
+    /** EAX to deliver on the FINAL wake when a CV wait turned into a wait for its
+     *  contended lock (the CV BOOL result must survive the second wait). */
     pendingEax?: number;
     /** MsgWaitForMultipleObjects*: the thread's message queue is an extra wait slot
      *  alongside `handles`, and this is the result its leg delivers (WAIT_OBJECT_0 +
