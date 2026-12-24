@@ -9,6 +9,7 @@ export const ERROR_INVALID_FUNCTION = 1;
 export const ERROR_INVALID_HANDLE = 6;
 export const ERROR_INSUFFICIENT_BUFFER = 122;
 export const ERROR_NO_SYSTEM_RESOURCES = 1450;
+export const ERROR_TIMEOUT = 1460;
 
 /**
  * Base error class for thunk system errors

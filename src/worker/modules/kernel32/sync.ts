@@ -407,30 +407,6 @@ const syncModule = (() => {
         }
     };
 
-    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). It is there
-     *  only while a thread may be waiting: see releaseCriticalSection. */
-    const ensureLockSemaphore = (lpCriticalSection: number): number => {
-        const sched = getScheduler();
-        const existing = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-        if (existing !== 0) {
-            if (isValidSyncHandle(existing)) {
-                // Keep the scheduler registry current even if the entry predates this session
-                (sched as any).registerCsLockSemaphore?.(lpCriticalSection, existing);
-                return existing;
-            }
-            // Uninitialized CS memory (e.g. 0xAAAAAAAA) — do not treat as a kernel handle
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-        }
-        const kept = sched.getCsLockSemaphore?.(lpCriticalSection) ?? 0;
-        const handle = kept !== 0 && isValidSyncHandle(kept)
-            ? kept
-            : sched.createEvent(false /* manualReset=false → auto-reset */, false /* initialState=false */);
-        Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, handle >>> 0);
-        // Register so thread-termination sweep can find WASM-acquired ownership of this CS
-        (sched as any).registerCsLockSemaphore?.(lpCriticalSection, handle);
-        return handle;
-    };
-
     /**
      * The last release of an owned section: hand it to a waiter, or free it. A section nobody
      * waits for loses its LockSemaphore, because the guest stub (sync-stubs.ts) and the Wasm
@@ -675,7 +651,7 @@ const syncModule = (() => {
 
             // CONTENTION: CS is held by another thread — block until released.
             // Use LockSemaphore event for proper auto-reset wake signaling.
-            const lockSemHandle = ensureLockSemaphore(lpCriticalSection);
+            const lockSemHandle = sched.ensureCsLockSemaphore(lpCriticalSection);
             const system = System.getInstance();
             const cpu = system.process?.v86?.cpu || system.process?.v86?.v86?.cpu;
             if (cpu) {
