@@ -1,5 +1,6 @@
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
+import { isQuietTab, silenceContext } from "../harness/quiet-tab";
 
 export type AudioPlayPayload = {
   id: number;
@@ -183,6 +184,7 @@ export class AudioEngine {
   private ensureContext(): AudioContext {
     if (!this.context) {
       this.context = new AudioContext();
+      if (isQuietTab()) silenceContext(this.context);
       // Auto-recover from a browser-initiated suspension (autoplay policy, tab
       // visibility/idle, focus loss). Browsers fire `statechange` on these; if the
       // page has already had a user gesture, resume() succeeds and the AudioWorklet
