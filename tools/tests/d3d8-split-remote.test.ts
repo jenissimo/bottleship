@@ -24,6 +24,7 @@ function dispatcher() {
         registerQueuePayloadHandler: () => 1,
         setWbufSplitClient: (c: WbufSplitClient | null) => { client = c; },
         enqueuePayloadById: () => { queued++; return true; },
+        queuedWbufBytes: () => 0,
         executeWbufQueue: () => { client!.ship?.(new Uint8Array(queued), queued); queued = 0; },
     };
 }

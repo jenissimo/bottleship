@@ -468,7 +468,7 @@ describe("schema pin and mutation", () => {
         for (const u of undo) u();
         expect(schemas).toEqual({
             "kernel32": { version: 5, schemaHash: "6bbba5ed115386df" },
-            "module-images": { version: 3, schemaHash: "f34a9f3e18dd9b62" },
+            "module-images": { version: 4, schemaHash: "cff2bde106adeef1" },
             "time": { version: 1, schemaHash: "728d1b2522148901" },
             "address-space": { version: 1, schemaHash: "a1c4ce059654c36f" },
             "memory-manager": { version: 1, schemaHash: "4a5dbc8ebbd40e94" },
@@ -495,7 +495,7 @@ describe("schema pin and mutation", () => {
             "gdi32-palettes": { version: 1, schemaHash: "fdca280b054649f9" },
             "ddraw": { version: 2, schemaHash: "9673b904cc729afe" },
             "opengl32": { version: 5, schemaHash: "2ca1f5508ce65350" },
-            "d3d9": { version: 7, schemaHash: "050fd717f1b9600f" },
+            "d3d9": { version: 8, schemaHash: "6439ff8a3e14ed28" },
             "d3dxof": { version: 1, schemaHash: "0dd3c3a29dbb0efe" },
             "dsound": { version: 5, schemaHash: "9d6fb14406d296aa" },
             "dinput": { version: 3, schemaHash: "f296a7d6f3e0cd3a" },

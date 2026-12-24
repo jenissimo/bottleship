@@ -52,6 +52,8 @@ export class SplitQueryResultTable {
     private nextToken = 1;
     /** Awaited token -> its result, or null until it arrives. */
     private readonly awaited = new Map<number, SplitQueryResult | null>();
+    /** Guest threads parked in GetData. */
+    private sleepers: Array<{ token: number; wake: () => void }> = [];
     readonly counters: SplitQueryCounters = {
         ends: 0, shipReadyEnds: 0, arrived: 0, stale: 0, answered: 0, shipReadyAnswered: 0,
         flushes: 0, unrecorded: 0, ready: 0, fallback: 0, unavailable: 0,
@@ -74,13 +76,16 @@ export class SplitQueryResultTable {
 
     /** The generation will never be asked about again (re-issued, released). */
     forget(token: number): void {
-        if (token) this.awaited.delete(token);
+        if (!token) return;
+        this.awaited.delete(token);
+        this.wakeSleepers();
     }
 
     /** Settle a generation locally: its boundary never reached the worker. */
     settle(result: SplitQueryResult): void {
         if (!this.awaited.has(result.token)) return;
         this.awaited.set(result.token, result);
+        this.wakeSleepers();
     }
 
     /** Results from the worker, in any order. Each generation is final once it has one. */
@@ -94,6 +99,28 @@ export class SplitQueryResultTable {
             this.counters.arrived++;
             this.counters[r.state]++;
         }
+        this.wakeSleepers();
+    }
+
+    /** Resolves when the generation is no longer waiting for its result, or after `ms`. */
+    settledWithin(token: number, ms: number): Promise<void> {
+        return new Promise((resolve) => {
+            const sleeper = { token, wake: () => { clearTimeout(timer); resolve(); } };
+            const timer = setTimeout(() => {
+                this.sleepers = this.sleepers.filter((s) => s !== sleeper);
+                resolve();
+            }, ms);
+            this.sleepers.push(sleeper);
+            this.wakeSleepers();
+        });
+    }
+
+    private wakeSleepers(): void {
+        if (this.sleepers.length === 0) return;
+        const done = this.sleepers.filter((s) => this.awaited.get(s.token) !== null);
+        if (done.length === 0) return;
+        this.sleepers = this.sleepers.filter((s) => !done.includes(s));
+        for (const s of done) s.wake();
     }
 
     /** undefined while the generation's result has not arrived. */
@@ -137,6 +164,8 @@ export interface SplitQueryChannel {
     shipped(mark: number): boolean;
     release(queryPtr: number, token: number): void;
     result(token: number): SplitQueryResult | undefined;
+    /** Resolves when the generation's result is there (or never will be), or after `ms`. */
+    settledWithin(token: number, ms: number): Promise<void>;
     noteAnswered(): void;
     noteShipReadyAnswered(): void;
 }

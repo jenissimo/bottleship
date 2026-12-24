@@ -223,6 +223,36 @@ export function writeShadowTrampoline(
 }
 
 /**
+ * A method that returns `value` in guest code while the dword at `gateAddr` is non-zero, and
+ * takes the OUT trap otherwise. EAX holds the functionId on entry, as the stub's first
+ * instruction left it.
+ */
+export function writeGatedReturnTrampoline(
+    allocator: StubAllocator,
+    getMemory: () => Uint8Array,
+    spec: { gateAddr: number; value: number; popBytes: number },
+): number {
+    const CODE_SIZE = 40;
+    const base = allocator.alloc(CODE_SIZE, 'THUNK_CODE', 'rx');
+    const mem = getMemory();
+    const pf = stubsPreserveEflags();
+    const u32 = (v: number) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
+    const popfd = pf ? [0x9D] : [];
+    const ret = [0xC2, spec.popBytes & 0xFF, (spec.popBytes >> 8) & 0xFF];
+    const answer = [...popfd, 0xB8, ...u32(spec.value), ...ret];              // mov eax, value ; ret N
+    const code = [
+        ...(pf ? [0x9C] : []),                                                 // pushfd
+        0x83, 0x3D, ...u32(spec.gateAddr), 0x00,                               // cmp dword [gate], 0
+        0x74, answer.length,                                                   // jz .trap
+        ...answer,
+        ...popfd, 0xBA, ...u32(0xB077), 0xEF, ...ret,                          // .trap: mov edx, 0xB077 ; out dx, eax
+    ];
+    if (code.length > CODE_SIZE) throw new Error('writeGatedReturnTrampoline: code overflow');
+    mem.set(code, base);
+    return base;
+}
+
+/**
  * GENERIC guest-side INC-AND-RETURN trampoline for a COM AddRef whose refcount lives in the
  * object itself (`this[fieldOffset]`), the layout real COM uses. The whole method becomes
  * `inc [this+off]; mov eax,[this+off]; ret 4` in guest code — no OUT trap, no JS at all —

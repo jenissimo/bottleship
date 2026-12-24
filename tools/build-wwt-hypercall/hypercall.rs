@@ -34,6 +34,12 @@ const CR0_PG: u32 = 1 << 31;
 const CR0_WP: u32 = 1 << 16;
 const SCAN_LIMIT: u32 = 0x10000;
 
+#[link(wasm_import_module = "env")]
+extern "C" {
+    /// The host republishes the guest clock in the hypercall page if it has aged.
+    fn refresh_clock();
+}
+
 unsafe fn u32_at(address: u32) -> u32 {
     read_unaligned(address as *const u32)
 }
@@ -1018,10 +1024,7 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
         return 0;
     }
     let handler = lookup_handler(page, u32_at(regs));
-    // ABI11 calibrates RDTSC against the Win32 clocks. The host refreshes both
-    // clocks on these reads, including when Chromium throttles the ticker.
-    let refresh_wall_clock = u32_at(config + 20) != 0 && matches!(handler, 1 | 3);
-    if refresh_wall_clock || matches!(handler, 0 | 17..=45) {
+    if matches!(handler, 0 | 17..=45) {
         return 0;
     }
     let store_map = u32_at(config + 4);
@@ -1029,6 +1032,13 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
     let retired = wwt_cpu + u32_at(config + 16);
     let before = u32_at(retired);
     put_u32(retired, before.wrapping_add(1));
+    // ABI11 calibrates RDTSC against the Win32 clocks. The host refreshes both
+    // clocks on these reads, including when Chromium throttles the ticker. It
+    // anchors them to the retired count of the compatibility state.
+    if u32_at(config + 20) != 0 && matches!(handler, 1 | 3) {
+        put_u32(cpu_base + RETIRED, u32_at(retired));
+        refresh_clock();
+    }
     if handler == 1 {
         record_success(page, handler, regs, tick_count(page, retired));
         return 1;

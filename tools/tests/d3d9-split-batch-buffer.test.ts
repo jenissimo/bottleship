@@ -32,7 +32,7 @@ describe("split batch buffer", () => {
         expect(counters.recycledBatches).toBe(1);
     });
 
-    test("a returned buffer too small is dropped, never written short", () => {
+    test("a returned buffer too small is never written short, and waits for a smaller batch", () => {
         const counters = { recycledBatches: 0 };
         const small = new ArrayBuffer(100);
         const pool = [small];
@@ -40,10 +40,21 @@ describe("split batch buffer", () => {
         const out = fillSplitBatchBuffer(pool, q, 400, true, counters);
         expect(out.buffer).not.toBe(small);
         expect([...out.subarray(0, 400)]).toEqual([...q.subarray(0, 400)]);
-        expect(pool).toHaveLength(0);
+        expect(pool).toEqual([small]);
         expect(counters.recycledBatches).toBe(0);
+        expect(fillSplitBatchBuffer(pool, q, 80, true, counters).buffer).toBe(small);
+        expect(counters.recycledBatches).toBe(1);
     });
 
+    test("the closest fit is taken, and a full pool without one gives up its smallest buffer", () => {
+        const counters = { recycledBatches: 0 };
+        const pool = [4000, 700, 900, 200, 210, 220, 230, 240].map((n) => new ArrayBuffer(n));
+        const q = queue(5000, 2);
+        expect(fillSplitBatchBuffer(pool, q, 600, true, counters).buffer.byteLength).toBe(700);
+        pool.push(new ArrayBuffer(250));
+        fillSplitBatchBuffer(pool, q, 5000, true, counters);
+        expect(pool.map((b) => b.byteLength)).toEqual([4000, 900, 210, 220, 230, 240, 250]);
+    });
     test("recycling off: an exact copy, and the pool is released", () => {
         const counters = { recycledBatches: 0 };
         const pool = [new ArrayBuffer(4096)];

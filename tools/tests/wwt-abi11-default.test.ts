@@ -367,7 +367,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
     // With `timer`, every HLE call advances the WWT clock 1 ms and the timer wheel shortens
     // each slice to `sliceMs`; `budget` is what serving the due timers in place answers.
     async function runHleCalls(flags: { __wwtNoInlineReturn?: boolean; __wwtNoJumpAlias?: boolean; __wwtNoInbandTimers?: boolean },
-        timer?: { sliceMs: number; budget: number }) {
+        timer?: { sliceMs: number; budget: number; capMs?: number }) {
         const { machine } = await fastMachine();
         const g = globalThis as typeof flags;
         Object.assign(g, flags);
@@ -412,6 +412,7 @@ describe("fast ABI11 in the BottleShip runtime", () => {
                 const arg = view.getUint32((core.reg32[4] >>> 0) + 4, true);
                 doubled.push(arg);
                 core.reg32[0] = arg * 2;
+                if (timer?.capMs) core.capRunningSlice(timer.capMs);
                 if (timer) Atomics.add(tick, 0, 1);
             });
             const reported: number[] = [];
@@ -479,5 +480,18 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         expect(woken.slices).toBeGreaterThan(3);
         expect(woken.polls).toBeGreaterThan(0);
         expect(woken.core.getTranslationStats().contract.timerExtensions).toBe(0);
+    });
+
+    test("the scheduler can bring the running slice's deadline forward", async () => {
+        const plain = await runHleCalls({}, { sliceMs: 5, budget: -1 });
+        expect(plain.slices).toBe(3);
+        const capped = await runHleCalls({}, { sliceMs: 5, budget: -1, capMs: 1 });
+        expect(capped.reported).toEqual([420]);
+        expect(capped.slices).toBeGreaterThan(plain.slices);
+        // Nothing left to do at the earlier deadline: the slice goes on to its normal end.
+        const served = await runHleCalls({}, { sliceMs: 5, budget: 0, capMs: 1 });
+        expect(served.reported).toEqual([420]);
+        expect(served.slices).toBe(3);
+        expect(served.polls).toBeGreaterThan(0);
     });
 });

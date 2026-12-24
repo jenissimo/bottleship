@@ -1,5 +1,5 @@
 /**
- * IDirect3DSurface9::AddRef/Release answered in guest code (guest-surface-ref-stubs.ts), EXECUTED
+ * D3D9 AddRef/Release answered in guest code (guest-ref-stubs.ts), EXECUTED
  * as translated x86 against a plain model of the counts. The same script runs a second time with
  * every call trapping to the JS handlers, so both routes are held to the same answers, the same
  * destruction order and the same final state.
@@ -11,7 +11,7 @@ import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { writeDecRefStubTrampoline, writeIncRefStubTrampoline } from "../../src/worker/modules/d3d9/capture-trampolines";
 import { registerFastPathD3D9Functions } from "../../src/worker/modules/d3d9/fast-path";
-import { publishSurface9Vtable, registerGuestSurfaceRefStubs, resetGuestSurfaceRefStubsForTests } from "../../src/worker/modules/d3d9/guest-surface-ref-stubs";
+import { publishGuestRefVtables, registerGuestRefStubs, resetGuestRefStubsForTests } from "../../src/worker/modules/d3d9/guest-ref-stubs";
 import { resetGuestAddRefStubForTests } from "../../src/worker/modules/d3d9/guest-addref-stub";
 import { resetGuestReleaseStubForTests } from "../../src/worker/modules/d3d9/guest-release-stub";
 import {
@@ -27,14 +27,18 @@ const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.
 const RAM = 4 << 20, STACK = 0x40000, DONE = 0x21000, GATES = 0x22000;
 const SURFACE_VT = 0x51000, TEXTURE_VT = 0x52000;
 const ADD = 1, RELEASE = 2;
-const FN = { [ADD]: "IDirect3DSurface9_AddRef", [RELEASE]: "IDirect3DSurface9_Release" } as Record<number, string>;
+/** The interfaces that count themselves; their methods follow the surface's in FN. */
+const OWN_COUNT = ["CubeTexture9", "VertexBuffer9", "IndexBuffer9", "VertexDeclaration9", "VertexShader9", "PixelShader9", "StateBlock9"];
+const FN = Object.fromEntries(["Surface9", ...OWN_COUNT].flatMap((name, i) =>
+    [[ADD + i * 2, `IDirect3D${name}_AddRef`], [RELEASE + i * 2, `IDirect3D${name}_Release`]])) as Record<number, string>;
+const vtableOf = (iface: string) => iface === "IDirect3DSurface9" ? SURFACE_VT : 0x53000 + OWN_COUNT.indexOf(iface.slice(9)) * 0x100;
 
 const flags = globalThis as Record<string, unknown>;
 const FLAGS = ["__d3d9NoGuestComStubs", "__d3d9MirrorRefcount", "__d3d9AddRefStubVerify", "__d3d9ReleaseStubVerify", "__stubsPreserveEflags"];
 const reset = () => {
     for (const f of FLAGS) delete flags[f];
     resetD3D9SharedState();
-    resetGuestSurfaceRefStubsForTests();
+    resetGuestRefStubsForTests();
     resetGuestAddRefStubForTests();
     resetGuestReleaseStubForTests();
     unpinGuestRefcountStoreForTests();
@@ -80,7 +84,7 @@ async function guest(inGuestCode: boolean) {
         mem.set([0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], at);      // mov edx,0xB077; out dx,eax; ret 4
         stubs.set(fn, at);
     }
-    publishSurface9Vtable(SURFACE_VT);
+    publishGuestRefVtables(vtableOf);
     mem.set([0xba, 0x34, 0x12, 0, 0, 0xef], DONE);                    // mov edx,0x1234; out dx,eax
 
     let answer: number | null = null, traps = 0;
@@ -192,13 +196,42 @@ describe("Surface9 AddRef/Release in guest code", () => {
         });
     }
 
+    test("objects that count themselves: no trap until the last Release, and only through their own interface", async () => {
+        for (const inGuestCode of [true, false]) {
+            reset();
+            const g = await guest(inGuestCode);
+            try {
+                const destroyed: string[] = [];
+                for (const [i, name] of OWN_COUNT.entries()) {
+                    const self = 0x60000 + i * 0x200, add = ADD + (i + 1) * 2, release = add + 1;
+                    g.view.setUint32(self, vtableOf(`IDirect3D${name}`), true);
+                    trackComObject(self, () => destroyed.push(name));
+                    const before = g.traps();
+                    expect([g.call(add, self), g.call(add, self), g.call(release, self), g.call(release, self)]).toEqual([2, 3, 2, 1]);
+                    expect(getComRefCount(self)).toBe(1);
+                    expect(g.traps() - before).toBe(inGuestCode ? 0 : 4);
+                    // Another interface's method leaves the object to JS.
+                    expect([g.call(ADD, self), g.call(RELEASE, self)]).toEqual([2, 1]);
+                    expect(g.traps() - before).toBe(inGuestCode ? 2 : 6);
+                    expect(g.call(release, self)).toBe(0);
+                    expect(g.traps() - before).toBe(inGuestCode ? 3 : 7);
+                    expect(destroyed.at(-1)).toBe(name);
+                }
+                expect(destroyed).toEqual(OWN_COUNT);
+            } finally {
+                Mem.bind(() => plain);
+                g.dispose();
+            }
+        }
+    });
+
     test("nothing is answered in guest code once the vtable is withdrawn", async () => {
         const g = await guest(true);
         try {
             populate(g.view, []);
             expect(g.call(ADD, LEVEL0)).toBe(2);
             expect(g.traps()).toBe(0);
-            publishSurface9Vtable(0);
+            publishGuestRefVtables(() => 0);
             expect(g.call(ADD, LEVEL0)).toBe(3);
             expect(g.traps()).toBe(1);
         } finally {
@@ -210,11 +243,11 @@ describe("Surface9 AddRef/Release in guest code", () => {
     for (const flag of FLAGS.slice(0, 4)) test(`stays off under ${flag}`, () => {
         flags[flag] = true;
         const asked: string[] = [];
-        registerGuestSurfaceRefStubs({ registerGuestIncRefStub: (_d: string, fn: string) => { asked.push(fn); } });
+        registerGuestRefStubs({ registerGuestIncRefStub: (_d: string, fn: string) => { asked.push(fn); } });
         expect(asked).toEqual([]);
         delete flags[flag];
-        registerGuestSurfaceRefStubs({ registerGuestIncRefStub: (_d: string, fn: string) => { asked.push(fn); } });
-        expect(asked).toEqual([FN[ADD]!, FN[RELEASE]!]);
+        registerGuestRefStubs({ registerGuestIncRefStub: (_d: string, fn: string) => { asked.push(fn); } });
+        expect(asked.sort()).toEqual(Object.values(FN).sort());
     });
 });
 
@@ -224,9 +257,9 @@ describe("installation", () => {
         const both = (addr: number) => ({ [FN[ADD]!]: addr, [FN[RELEASE]!]: addr });
         restoreVTables([["IDirect3DTexture9", TEXTURE_VT, 88], ["IDirect3DSurface9", SURFACE_VT, 68]]);
         expect(d3d9RefcountStorageStats().guestStorePinned).toBe(false);
-        registerGuestSurfaceRefStubs({
+        registerGuestRefStubs({
             registerGuestIncRefStub() { },
-            setIncRefExpectedVtable: (_d: string, fn: string, addr: number) => { gates[fn] = addr; },
+            setIncRefExpectedVtable: (_d: string, fn: string, addr: number) => { if (fn.includes("Surface9")) gates[fn] = addr; },
         });
         expect(d3d9RefcountStorageStats().guestStorePinned).toBe(true);
         // Published before the stubs existed, and still theirs.

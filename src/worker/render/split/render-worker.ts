@@ -193,6 +193,7 @@ async function replayQueue(msg: QueueMessage): Promise<void> {
     }
     const errors = pendingGpuErrors.size ? [...pendingGpuErrors.values()] : undefined;
     pendingGpuErrors.clear();
+    for (const twin of r.twins.values()) twin.submitSplitQueries?.();
     const results = collectQueryResults();
     // The batch's buffer goes back for the next ship to fill: a fresh megabyte-sized buffer per
     // frame costs its page faults on the guest thread. Transferring detaches it here, so a view a

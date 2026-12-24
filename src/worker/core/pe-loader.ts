@@ -29,6 +29,7 @@ import { serializeLocaleStubTable, writeLocaleStubDestLimit } from '../modules/k
 import { writeMbwcStubs, resetMbwcInlineStubs, type MbwcInlineStubs } from '../modules/kernel32/mbwc-stubs';
 import { serializeMbwcStubTable, writeMbwcStubDestLimit } from '../modules/kernel32/codepage-lut';
 import { writeTebStubs, TEB_STUB_EXPORTS, type TebInlineStubs } from '../modules/kernel32/teb-stubs';
+import { writeSyncStubs, SYNC_STUB_EXPORTS, type SyncInlineStubs } from '../modules/kernel32/sync-stubs';
 import { writeThreadInformationStub } from '../modules/ntdll/thread-information';
 import { loadDiagnostics } from './diagnostics/load-diagnostics';
 import { writeGuestCode, invalidateGuestCode } from './memory/guest-code';
@@ -82,6 +83,7 @@ export interface InlineStubState {
     mbwcDeclined: boolean;
     math: CrtMathStubs | null;
     teb: TebInlineStubs | null;
+    sync: SyncInlineStubs | null;
 }
 
 export class PELoader {
@@ -279,6 +281,9 @@ export class PELoader {
     /** Trap-free kernel32 LastError/TLS/FLS accessors over the TEB. Emitted on the first
      *  kernel32 import; see kernel32/teb-stubs writeTebStubs. */
     private tebInlineStubs: TebInlineStubs | null = null;
+    /** Trap-free critical sections, Interlocked* and pseudo handles. Emitted on the first
+     *  kernel32 import; see kernel32/sync-stubs writeSyncStubs. */
+    private syncInlineStubs: SyncInlineStubs | null = null;
     /** Guest NtQueryInformationThread stub (ntdll/thread-information); 0 until emitted.
      *  Not part of InlineStubState: after a restore the redirect and the stub are both in
      *  guest memory already, and a later emission would only point the export at a copy. */
@@ -342,7 +347,7 @@ export class PELoader {
         return structuredClone({
             heap: this.heapInlineStubs, crt: this.crtInlineStubs, caseFold: this.caseFoldInlineStubs,
             locale: this.localeInlineStubs, mbwc: this.mbwcInlineStubs, mbwcDeclined: this.mbwcStubsDeclined,
-            math: this.mathInlineStubs, teb: this.tebInlineStubs,
+            math: this.mathInlineStubs, teb: this.tebInlineStubs, sync: this.syncInlineStubs,
         });
     }
 
@@ -356,10 +361,12 @@ export class PELoader {
         this.mbwcStubsDeclined = saved.mbwcDeclined;
         this.mathInlineStubs = saved.math;
         this.tebInlineStubs = saved.teb ?? null;
+        this.syncInlineStubs = saved.sync ?? null;
         const scheduler = System.getInstance().scheduler;
         for (const stubs of [saved.heap, saved.crt]) {
             if (stubs) scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.regionEnd);
         }
+        if (saved.sync) scheduler?.registerNonPreemptibleRange(saved.sync.regionBase, saved.sync.atomicEnd);
     }
 
     async readImageFile(path: string): Promise<Uint8Array | null> {
@@ -392,6 +399,7 @@ export class PELoader {
         resetMbwcInlineStubs();
         this.mathInlineStubs = null;
         this.tebInlineStubs = null;
+        this.syncInlineStubs = null;
         hypercallDataManager.setTebStubsBound(false);
         this.threadInfoStub = 0;
         this.threadInfoStubBound = false;
@@ -425,19 +433,10 @@ export class PELoader {
     private emitTebStubs(exportTable: Map<string, number>): TebInlineStubs | null {
         const tmm = System.getInstance().process?.thunkMemoryManager;
         const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
-        const functionIdOf = (name: string): number | undefined => {
-            const lower = name.toLowerCase();
-            for (const addr of [hleExportBindingAddress(this.thunkGenerator, 'kernel32', lower, allowImage),
-                exportTable.get(lower)]) {
-                const id = addr === undefined ? undefined : this.thunkGenerator.getStubByAddress(addr)?.functionId;
-                if (id) return id;
-            }
-            return this.thunkGenerator.findStubsByName('kernel32', name)[0]?.functionId;
-        };
         const traps = {
-            tlsGetValue: functionIdOf('TlsGetValue'),
-            tlsSetValue: functionIdOf('TlsSetValue'),
-            flsSetValue: functionIdOf('FlsSetValue'),
+            tlsGetValue: this.kernel32FunctionId(exportTable, 'TlsGetValue'),
+            tlsSetValue: this.kernel32FunctionId(exportTable, 'TlsSetValue'),
+            flsSetValue: this.kernel32FunctionId(exportTable, 'FlsSetValue'),
         };
         if (!tmm || !traps.tlsGetValue || !traps.tlsSetValue || !traps.flsSetValue) {
             Logger.warn(LogCategory.SYSTEM,
@@ -452,6 +451,41 @@ export class PELoader {
                 hleExportBindingAddress(this.thunkGenerator, 'kernel32', exportKey, allowImage));
         }
         hypercallDataManager.setTebStubsBound(true);
+        return stubs;
+    }
+
+    /** The id a kernel32 export traps with, whichever of its bodies the guest was given. */
+    private kernel32FunctionId(exportTable: Map<string, number>, name: string): number | undefined {
+        const lower = name.toLowerCase();
+        const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
+        for (const addr of [hleExportBindingAddress(this.thunkGenerator, 'kernel32', lower, allowImage),
+            exportTable.get(lower)]) {
+            const id = addr === undefined ? undefined : this.thunkGenerator.getStubByAddress(addr)?.functionId;
+            if (id) return id;
+        }
+        return this.thunkGenerator.findStubsByName('kernel32', name)[0]?.functionId;
+    }
+
+    /** Emit the critical-section, Interlocked* and pseudo-handle stubs and point the image bodies
+     *  at them, as emitTebStubs does. */
+    private emitSyncStubs(exportTable: Map<string, number>): SyncInlineStubs | null {
+        const sys = System.getInstance();
+        const tmm = sys.process?.thunkMemoryManager;
+        const enter = this.kernel32FunctionId(exportTable, 'EnterCriticalSection');
+        const tryEnter = this.kernel32FunctionId(exportTable, 'TryEnterCriticalSection');
+        const leave = this.kernel32FunctionId(exportTable, 'LeaveCriticalSection');
+        if (!tmm || !enter || !tryEnter || !leave) {
+            Logger.warn(LogCategory.SYSTEM,
+                `[PE] sync stubs skipped: tmm=${!!tmm} traps=${JSON.stringify({ enter, tryEnter, leave })}`);
+            return null;
+        }
+        const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, { enter, tryEnter, leave });
+        sys.scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd);
+        const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
+        for (const [exportKey, field] of Object.entries(SYNC_STUB_EXPORTS)) {
+            redirectHleImageExport(this.thunkGenerator, 'kernel32', exportKey, stubs[field],
+                hleExportBindingAddress(this.thunkGenerator, 'kernel32', exportKey, allowImage));
+        }
         return stubs;
     }
 
@@ -1882,6 +1916,18 @@ export class PELoader {
                     }
                 }
 
+                // One-time trap-free critical sections and Interlocked*: engines take them
+                // thousands of times a frame, nearly always uncontended. DEFAULT-ON; set
+                // window.__noSyncStubs=true BEFORE loading a game for the A/B.
+                if (dllName === 'kernel32' && !this.syncInlineStubs
+                    && !(globalThis as { __noSyncStubs?: boolean }).__noSyncStubs) {
+                    try {
+                        this.syncInlineStubs = this.emitSyncStubs(stubDll.exportTable);
+                    } catch (e) {
+                        Logger.warn(LogCategory.SYSTEM, `[PE] sync stubs unavailable: ${e}`);
+                    }
+                }
+
                 // NtQueryInformationThread(GetCurrentThread(), ThreadBasicInformation) answered
                 // in guest code (ntdll/thread-information). DEFAULT-ON; window.__noNtQitStub=true
                 // before loading a game for the A/B.
@@ -2041,6 +2087,12 @@ export class PELoader {
                             && !(globalThis as { __noTebStubs?: boolean }).__noTebStubs) {
                             const field = TEB_STUB_EXPORTS[funcKey];
                             if (field) inlineTarget = this.tebInlineStubs[field];
+                        }
+                        // Critical sections, Interlocked* and the pseudo handles.
+                        if (this.syncInlineStubs && dllName === 'kernel32'
+                            && !(globalThis as { __noSyncStubs?: boolean }).__noSyncStubs) {
+                            const field = SYNC_STUB_EXPORTS[funcKey];
+                            if (field) inlineTarget = this.syncInlineStubs[field];
                         }
                         // Pure-compute math: real x86 in guest memory, no trap at all.
                         if (this.mathInlineStubs && PELoader.CRT_MATH_MODULES.has(dllName)) {

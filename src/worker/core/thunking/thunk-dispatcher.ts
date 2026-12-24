@@ -1,6 +1,7 @@
 import { ThunkGenerator, ThunkStub } from './thunk-generator';
 import { restartableCheck } from './restartable';
 import { CallbackManager } from './callback-manager';
+import { ringDrainBegin, ringDrainEnd } from './ring-drain';
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { profiler } from '../profiler';
@@ -16,6 +17,7 @@ import {
     MAPPED_LOCK_ARGS,
     writeUpDrawCaptureTrampoline,
     writeCountedCaptureTrampoline,
+    writeGatedReturnTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
 } from '../../modules/d3d9/capture-trampolines';
@@ -134,6 +136,8 @@ export interface WbufSplitClient {
     /** Bracket the front's own drain of the guest ring: calls it makes are not recorded. */
     drainBegin(): void;
     drainEnd(): void;
+    /** The drained range is in the queue. */
+    drainQueued?(): void;
     /** Bracket queue execution: registries resolve the render twin's objects. */
     replayBegin(): void;
     replayEnd(): void;
@@ -588,6 +592,9 @@ export class ThunkDispatcher {
     private pendingFastPathRegistrations: Map<string, { impl: FastPathImplementation; dllName: string; functionName: string; trivial?: boolean }> = new Map();
     private pendingWriteBufRegistrations: Map<string, { handler: WriteBufHandler; dllName: string; functionName: string; argCount: number; isStdcall: boolean; zeroArg?: boolean; ptrDeref?: boolean; floatCount?: number; shaderConstant?: boolean; shadowRegisters?: number; coalesceArgMask?: number; shadowSpec?: ShadowTrampolineSpec; barrier?: boolean; structCapture?: { ptrArgIndex: number; payloadDwords: number }; multiStructCapture?: { ptrArgIndices: number[]; payloadDwords: number }; upDraw?: boolean; countedCapture?: CountedCaptureSpec; shadowList?: ShadowListBinding; mappedLock?: MappedLockSpec; readsGuest?: boolean }> = new Map();
     private pendingConstStubRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
+    private pendingGatedReturnRegistrations: Map<string, { dllName: string; functionName: string; value: number; popBytes: number }> = new Map();
+    /** Per-(dll:func) guest dword a gated-return stub reads, and the stub's code. */
+    private gatedReturnHandles = new Map<string, { trampAddr: number; gateAddr: number }>();
     private pendingIncRefStubRegistrations: Map<string, { dllName: string; functionName: string; spec: IncRefStubSpec }> = new Map();
 
     /** Per-(dll:func) guest refcount stub handles (inc and dec), for status/oracle readout. */
@@ -1900,6 +1907,10 @@ export class ThunkDispatcher {
         return ring + this.wbufQueueEnd;
     }
 
+    queuedWbufBytes(): number {
+        return this.wbufQueueEnd;
+    }
+
     /** Run everything queued, in order. Public so a reader of back-end state outside a trap
      *  (a harness verb, a diagnostic) can bring it current first. */
     executeWbufQueue(): void {
@@ -1943,6 +1954,18 @@ export class ThunkDispatcher {
      * transport-safe is handed the guest ring instead (guestMem8/guestMem32 at the ring base).
      */
     private applyWriteBufEntries(
+        rMem8: Uint8Array, rMem32: Uint32Array, rBase: number, offset: number, head: number,
+        transport: boolean, guestMem8: Uint8Array, mem32: Uint32Array, verbose: boolean,
+    ): number {
+        ringDrainBegin();
+        try {
+            return this.applyEntriesInOrder(rMem8, rMem32, rBase, offset, head, transport, guestMem8, mem32, verbose);
+        } finally {
+            ringDrainEnd();
+        }
+    }
+
+    private applyEntriesInOrder(
         rMem8: Uint8Array, rMem32: Uint32Array, rBase: number, offset: number, head: number,
         transport: boolean, guestMem8: Uint8Array, mem32: Uint32Array, verbose: boolean,
     ): number {
@@ -2227,6 +2250,7 @@ export class ThunkDispatcher {
             this.queueDrainedRun(mem32, rBase, offset);
             this.wbufTail = offset;
             this.tryResetWbufHead(mem32, headWordIdx, mem32[headWordIdx]);
+            split.drainQueued?.();
             return;
         }
         const transport = this.wbufTransportArmed();
@@ -5727,6 +5751,44 @@ export class ThunkDispatcher {
     }
 
     /**
+     * registerConstantReturnStub for an answer that can change: the stub returns `value` in guest
+     * code only while its gate is open (setGatedReturn), and traps to the handler otherwise. A new
+     * stub starts closed. Survives Process.reset() via pendingGatedReturnRegistrations.
+     */
+    registerGatedReturnStub(dllName: string, funcName: string, value: number, popBytes: number): void {
+        const key = `${dllName}:${funcName}`.toLowerCase();
+        this.pendingGatedReturnRegistrations.set(key, { dllName, functionName: funcName, value, popBytes });
+        const stubs = this.findStubsByName(dllName, funcName)
+            .filter(stub => typeof stub.argCount !== 'number' || stub.argCount * 4 === popBytes);
+        if (!this.thunkMemoryManager || !this.getMemory || stubs.length === 0) return;
+        let handle = this.gatedReturnHandles.get(key);
+        if (!handle) {
+            const allocator = this.thunkMemoryManager.stubAllocator;
+            const gateAddr = allocator.alloc(4, 'THUNK_DATA', 'rw');
+            handle = { gateAddr, trampAddr: writeGatedReturnTrampoline(allocator, this.getMemory, { gateAddr, value, popBytes }) };
+            this.gatedReturnHandles.set(key, handle);
+            this.setGatedReturn(dllName, funcName, false);
+        }
+        const mem = this.getMemory();
+        for (const stub of stubs) {
+            // The stub's first instruction (mov eax, functionId) and its OUT + RET N tail stay.
+            const rel32 = (handle.trampAddr - (stub.address + 10)) | 0;
+            const jump = [0xE9, rel32 & 0xFF, (rel32 >> 8) & 0xFF, (rel32 >> 16) & 0xFF, (rel32 >> 24) & 0xFF];
+            mem.set(jump, stub.address + 5);
+            invalidateGuestCode(stub.address, 16);
+            Logger.log(LogCategory.THUNK,
+                `[WBUF] Gated-return stub [${stub.functionId}] ${dllName}:${funcName} -> 0x${handle.trampAddr.toString(16)}`);
+        }
+    }
+
+    /** Let a gated-return stub answer on its own (open), or send every call to the handler. */
+    setGatedReturn(dllName: string, funcName: string, open: boolean): void {
+        const handle = this.gatedReturnHandles.get(`${dllName}:${funcName}`.toLowerCase());
+        const mem = handle && this.getMemory?.();
+        if (mem) mem.fill(0, handle.gateAddr, handle.gateAddr + 4)[handle.gateAddr] = open ? 1 : 0;
+    }
+
+    /**
      * Answer a COM AddRef in GUEST CODE: `inc [this+off]; mov eax,[this+off]; ret N`, gated on
      * the object's vptr still being the interface's live vtable (spec.expectVtableAddr names a
      * guest dword the module publishes; anything else falls back to the OUT trap, which is
@@ -8652,6 +8714,11 @@ export class ThunkDispatcher {
         this.registerConstantReturnStub(pending.dllName, pending.functionName, pending.value, pending.popBytes);
     }
 
+    private applyPendingGatedReturnForStub(stub: ThunkStub): void {
+        const pending = this.pendingGatedReturnRegistrations.get(`${stub.dllName}:${stub.functionName}`.toLowerCase());
+        if (pending) this.registerGatedReturnStub(pending.dllName, pending.functionName, pending.value, pending.popBytes);
+    }
+
     private applyPendingIncRefStubForStub(stub: ThunkStub): void {
         const exactKey = `${stub.dllName}:${stub.functionName}`.toLowerCase();
         const normalizedKey = `${stub.dllName}:${normalizeApiName(stub.functionName)}`.toLowerCase();
@@ -8781,6 +8848,7 @@ export class ThunkDispatcher {
             this.applyPendingFastPathForStub(functionId, stub);
             this.applyPendingWriteBufferForStub(stub);
             this.applyPendingConstStubForStub(stub);
+        this.applyPendingGatedReturnForStub(stub);
             this.applyPendingIncRefStubForStub(stub);
 
             Logger.info(LogCategory.THUNK,
@@ -8799,6 +8867,7 @@ export class ThunkDispatcher {
                     this.applyPendingFastPathForStub(functionId, stub);
                     this.applyPendingWriteBufferForStub(stub);
                     this.applyPendingConstStubForStub(stub);
+        this.applyPendingGatedReturnForStub(stub);
             this.applyPendingIncRefStubForStub(stub);
                     Logger.info(LogCategory.THUNK,
                         `Late pending registration (normalized): ${stub.dllName}:${stub.functionName} id=${functionId}`);
@@ -9051,6 +9120,13 @@ export class ThunkDispatcher {
             }
         }
 
+        for (const [, pending] of this.pendingGatedReturnRegistrations.entries()) {
+            if (this.findStubsByName(pending.dllName, pending.functionName)[0]) {
+                this.registerGatedReturnStub(pending.dllName, pending.functionName, pending.value, pending.popBytes);
+                applied++;
+            }
+        }
+
         // Apply pending guest inc-refcount stubs — same reason: new stubs, new addresses.
         for (const [, pending] of this.pendingIncRefStubRegistrations.entries()) {
             if (this.findStubsByName(pending.dllName, pending.functionName)[0]) {
@@ -9283,6 +9359,7 @@ export class ThunkDispatcher {
         this.shadowOwnerGlobal = 0;
         this.shadowOwnerPtr = 0;
         this.incRefStubHandles.clear();
+        this.gatedReturnHandles.clear();
         this.refStubPredictSlots.clear();
         this.argCountsTable.fill(-1);
         this.unimplementedReturnCache.clear();

@@ -12,7 +12,7 @@ import { devices, deviceBoundDepthStencil, addComRef, isComObjectLive, deviceRen
 import { ensureBackBufferSurface } from './device-lifecycle';
 import type { D3D8DeviceAdapter } from '../../backends/webgpu/d3d8/d3d8-device-adapter';
 import { writeDeviceCaps8 } from './caps';
-import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
+import { deviceCooperativeLevel, openCooperativeGate } from '../../core/gpu/gpu-device-loss-contract';
 import { createPresentRegion, type PresentRect } from '../../backends/webgpu/shared/present-region';
 import { deviceWindowClientExtent, publishPresentedClient } from '../../runtime/windowing/fullscreen-window';
 
@@ -204,7 +204,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         switch (deviceCooperativeLevel(devicePtr)) {
             case "lost": return D3DERR_DEVICELOST;
             case "notreset": return D3DERR_DEVICENOTRESET;
-            default: return D3D_OK;
+            default:
+                openCooperativeGate('d3d8');
+                return D3D_OK;
         }
     };
     exports['IDirect3DDevice8_GetAvailableTextureMem'] = () => 256 * 1024 * 1024; // 256MB

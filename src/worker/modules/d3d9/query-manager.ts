@@ -81,6 +81,8 @@ export interface QueryManagerOptions {
     queue: QueryManagerQueue;
     /** Number of slots in each lazily-created query set. */
     querySetCapacity?: number;
+    /** Occlusion results are counts the executor makes (occlusion-counters.ts), not the
+     *  predicates of a query set: such queries have no slot in one. */
     requireCountedOcclusion?: boolean;
     fallback?: QueryFallbackContext;
 }
@@ -104,6 +106,12 @@ export type QueryOperationResult =
     | { ok: true; mode: 'gpu'; index: number }
     | { ok: true; mode: 'fallback'; reason: string; value?: bigint }
     | { ok: false; reason: string };
+
+/** Where the executor keeps the counts it made, for the readback copy. */
+export interface CountedOcclusionResults {
+    buffer(): GPUBuffer;
+    offsetOf(id: number): number | undefined;
+}
 
 export type QueryReadback =
     | { state: 'pending'; submissionSerial: number }
@@ -263,6 +271,7 @@ export class D3D9QueryManager {
         displacedGenerations: 0, displacedLost: 0,
     };
     private readonly inflight = new Set<Promise<void>>();
+    private settleWaiters: Array<() => void> = [];
     /**
      * Resolve/readback buffers of settled batches, by kind and size. A batch used to create and
      * destroy its own pair; at dozens of batches a frame that churn is GPU-process work for
@@ -324,6 +333,7 @@ export class D3D9QueryManager {
 
     /** True when an occlusion BEGIN crossed a command-buffer submission boundary. */
     needsRebegin(id: QueryId): boolean {
+        if (this.requireCountedOcclusion) return false;
         const state = this.records.get(keyOf(id));
         return !state?.precise && state?.splitSubmission !== undefined;
     }
@@ -347,6 +357,7 @@ export class D3D9QueryManager {
         this.reservedSerial = Math.max(this.reservedSerial, serial);
         if (serial <= this.submittedSerial) return;
         this.submittedSerial = serial;
+        if (this.requireCountedOcclusion) return; // counters go on across submissions
         // WebGPU query begin/end are render-pass scoped. If a helper or an otherwise
         // query-free frame submits while an occlusion query is open, the pair cannot be
         // continued in the next command buffer. Mark it for a fresh begin at END instead
@@ -401,21 +412,25 @@ export class D3D9QueryManager {
             return this.handleFor(state);
         }
 
-        const slot = this.allocateSlot(kind);
-        if (!slot) {
+        const slot = this.isCounted(kind) ? undefined : this.allocateSlot(kind);
+        if (slot === null) {
             const reason = this.capabilityFailures.get(kind) ?? 'query-set-allocation-failed';
             const state = this.createFallbackState(id, key, kind, record, reason);
             this.records.set(key, state);
             return this.handleFor(state);
         }
 
-        const index = slot.free.pop()!;
+        const index = slot?.free.pop();
         const state: RecordState = {
             id, key, kind, record, mode: 'gpu', pool: slot, index,
             began: false, recorded: false, encoded: false, submitted: false, releaseRequested: false,
         };
         this.records.set(key, state);
         return this.handleFor(state);
+    }
+
+    private isCounted(kind: QueryKind): boolean {
+        return kind === 'occlusion' && this.requireCountedOcclusion;
     }
 
     /** Re-arm a D3D9 query object for a fresh BEGIN/END interval. A guest may issue a
@@ -436,14 +451,15 @@ export class D3D9QueryManager {
             // WebGPU binds ONE occlusion set per render pass, so a generation that lands in
             // a different pool would cost the whole pass its queries. Prefer the displaced
             // generation's own pool and, when it is full, demote this one query instead.
-            const slot = state.kind === 'occlusion' && state.pool
+            const slot = this.isCounted(state.kind) ? undefined
+                : state.kind === 'occlusion' && state.pool
                 ? (state.pool.free.length > 0 ? state.pool : null)
                 : this.allocateSlot(state.kind);
-            if (!slot) {
+            if (slot === null) {
                 this.counters.poolExhaustedFallbacks++;
                 return this.replaceWithFallback(id, key, state, record, 'query-pool-exhausted-in-pass');
             }
-            const index = slot.free.pop()!;
+            const index = slot?.free.pop();
 
             // The old state is still referenced by its BatchEntry. Retire that
             // generation after readback, while making the replacement immediately
@@ -581,11 +597,31 @@ export class D3D9QueryManager {
         state.sampleScale = scale;
     }
 
+    /** The interval goes on in another pass, which may render at another scale. */
+    continueCountedOcclusion(id: QueryId, scale: number): void {
+        const state = this.records.get(keyOf(id));
+        if (state?.precise && state.began && state.sampleScale !== scale) state.sampleScaleMixed = true;
+    }
+
+    /** An END was issued and the frame that holds the interval is not submitted yet. */
+    awaitsSubmission(id: QueryId): boolean {
+        const state = this.records.get(keyOf(id));
+        return state !== undefined && state.mode === 'gpu' && state.record.issued
+            && !state.encoded && !state.submitted && state.value === undefined && !state.error;
+    }
+
     endCountedOcclusion(id: QueryId): void {
         const state = this.records.get(keyOf(id));
         if (!state?.precise || !state.began) return;
         state.began = false;
         state.recorded = true;
+    }
+
+    /** The executor cannot measure the current interval of `id`: GetData has to say so rather
+     *  than wait for a count that will never come. */
+    failOcclusion(id: QueryId, reason: string): void {
+        const state = this.records.get(keyOf(id));
+        if (state?.kind === 'occlusion' && state.mode === 'gpu' && !state.encoded && !state.submitted) this.failState(state, reason);
     }
 
     /** End an occlusion query in the caller's active render pass. */
@@ -646,7 +682,7 @@ export class D3D9QueryManager {
         encoder: QueryCommandEncoder,
         ids: readonly QueryId[],
         submissionSerial: number,
-        preciseResults?: ReadonlyMap<QueryId, GPUBuffer>,
+        counted?: CountedOcclusionResults,
     ): QueryResolveBatch {
         if (!validSerial(submissionSerial)) {
             return this.rejectedBatch(submissionSerial, 'invalid-submission-serial');
@@ -662,6 +698,7 @@ export class D3D9QueryManager {
             if (!validSerial(state.record.issueSerial) || state.record.issueSerial > submissionSerial) {
                 continue;
             }
+            if (state.precise && counted?.offsetOf(Number(id)) === undefined) continue;
             state.error = undefined;
             entries.push({ state, byteOffset: entries.length * RESULT_BYTES });
         }
@@ -673,7 +710,7 @@ export class D3D9QueryManager {
         }
 
         const byteLength = entries.length * RESULT_BYTES;
-        let resolveBuffer: GPUBuffer;
+        let resolveBuffer: GPUBuffer | undefined;
         let readbackBuffer: GPUBuffer;
         let scopePushed = false;
         const push = this.device.pushErrorScope;
@@ -683,45 +720,47 @@ export class D3D9QueryManager {
                 push.call(this.device, 'validation');
                 scopePushed = true;
             }
-            const resolveSize = (entries.length - 1) * RESOLVE_ALIGNMENT + RESULT_BYTES;
-            resolveBuffer = this.takeSpareBuffer('resolve', resolveSize) ?? this.device.createBuffer({
-                label: 'D3D9 query resolve',
-                size: resolveSize,
-                usage: QUERY_MANAGER_BUFFER_USAGE.QUERY_RESOLVE | QUERY_MANAGER_BUFFER_USAGE.COPY_SRC,
-            });
-            readbackBuffer = this.takeSpareBuffer('readback', byteLength) ?? this.device.createBuffer({
+            if (entries.some((entry) => !entry.state.precise)) {
+                const resolveSize = (entries.length - 1) * RESOLVE_ALIGNMENT + RESULT_BYTES;
+                resolveBuffer = this.takeSpareBuffer('resolve', resolveSize) ?? this.device.createBuffer({
+                    label: 'D3D9 query resolve',
+                    size: resolveSize,
+                    usage: QUERY_MANAGER_BUFFER_USAGE.QUERY_RESOLVE | QUERY_MANAGER_BUFFER_USAGE.COPY_SRC,
+                });
+            }
+            // Counted batches hold as many queries as fit a pass: a size class makes them reusable.
+            const readbackSize = resolveBuffer ? byteLength : 2 ** Math.ceil(Math.log2(byteLength));
+            readbackBuffer = this.takeSpareBuffer('readback', readbackSize) ?? this.device.createBuffer({
                 label: 'D3D9 query readback',
-                size: byteLength,
+                size: readbackSize,
                 usage: QUERY_MANAGER_BUFFER_USAGE.COPY_DST | QUERY_MANAGER_BUFFER_USAGE.MAP_READ,
             });
             for (let i = 0; i < entries.length; i++) {
-                const entry = entries[i];
-                const resolveOffset = i * RESOLVE_ALIGNMENT;
-                const precise = preciseResults?.get(entry.state.id);
-                if (precise) {
-                    encoder.copyBufferToBuffer(precise, 0, readbackBuffer, entry.byteOffset, RESULT_BYTES);
-                } else {
-                encoder.resolveQuerySet(
-                    entry.state.pool!.querySet,
-                    entry.state.index!,
-                    1,
-                    resolveBuffer,
-                    resolveOffset,
-                );
-                encoder.copyBufferToBuffer(
-                    resolveBuffer,
-                    resolveOffset,
-                    readbackBuffer,
-                    entry.byteOffset,
-                    RESULT_BYTES,
-                );
+                const { state, byteOffset } = entries[i]!;
+                if (state.precise) {
+                    // Neighbours in the totals and in the readback go as one copy.
+                    const from = counted!.offsetOf(Number(state.id))!;
+                    let bytes = RESULT_BYTES;
+                    state.encoded = true;
+                    state.submissionSerial = submissionSerial;
+                    for (; i + 1 < entries.length; i++, bytes += RESULT_BYTES) {
+                        const next = entries[i + 1]!.state;
+                        if (!next.precise || counted!.offsetOf(Number(next.id)) !== from + bytes) break;
+                        next.encoded = true;
+                        next.submissionSerial = submissionSerial;
+                    }
+                    encoder.copyBufferToBuffer(counted!.buffer(), from, readbackBuffer, byteOffset, bytes);
+                    continue;
                 }
-                entry.state.encoded = true;
-                entry.state.submissionSerial = submissionSerial;
+                const resolveOffset = i * RESOLVE_ALIGNMENT;
+                encoder.resolveQuerySet(state.pool!.querySet, state.index!, 1, resolveBuffer!, resolveOffset);
+                encoder.copyBufferToBuffer(resolveBuffer!, resolveOffset, readbackBuffer, byteOffset, RESULT_BYTES);
+                state.encoded = true;
+                state.submissionSerial = submissionSerial;
             }
         } catch {
             if (scopePushed && typeof pop === 'function') void pop.call(this.device).catch(() => undefined);
-            destroyGpuObject(resolveBuffer!);
+            destroyGpuObject(resolveBuffer);
             destroyGpuObject(readbackBuffer!);
             for (const entry of entries) entry.state.encoded = false;
             return this.rejectedBatch(submissionSerial, 'query-resolve-encoding-failed');
@@ -754,7 +793,7 @@ export class D3D9QueryManager {
 
     /** Submit a previously encoded batch and start its asynchronous availability transition. */
     submit(encoder: QueryCommandEncoder, batch: QueryResolveBatch): void {
-        if (batch.status !== 'encoded' || !batch.resolveBuffer || !batch.readbackBuffer) return;
+        if (batch.status !== 'encoded' || !batch.readbackBuffer) return;
         try {
             this.queue.submit([encoder.finish()]);
         } catch {
@@ -784,7 +823,7 @@ export class D3D9QueryManager {
      * would incorrectly queue a second buffer; this hook preserves ordering while reusing
      * the same asynchronous readback transition. */
     markSubmitted(batch: QueryResolveBatch): void {
-        if (batch.status !== 'encoded' || !batch.resolveBuffer || !batch.readbackBuffer) return;
+        if (batch.status !== 'encoded' || !batch.readbackBuffer) return;
         batch.status = 'submitted';
         this.notifySubmitted(batch.submissionSerial);
         for (const entry of batch.entries) entry.state.submitted = true;
@@ -819,6 +858,14 @@ export class D3D9QueryManager {
     /** A resolve readback is still in flight: a result that will arrive without new work. */
     hasInflight(): boolean {
         return this.inflight.size > 0;
+    }
+
+    /** Resolves when the next batch settles, or after `ms`. */
+    nextSettled(ms: number): Promise<void> {
+        return new Promise((resolve) => {
+            const timer = setTimeout(resolve, ms);
+            this.settleWaiters.push(() => { clearTimeout(timer); resolve(); });
+        });
     }
 
     /** Resolve once every readback submitted so far has settled. */
@@ -1065,7 +1112,7 @@ export class D3D9QueryManager {
     private async completeBatch(batch: QueryResolveBatch): Promise<void> {
         const resolveBuffer = batch.resolveBuffer;
         const readbackBuffer = batch.readbackBuffer;
-        if (!resolveBuffer || !readbackBuffer) return;
+        if (!readbackBuffer) return;
         let failureReason = 'query-readback-failed';
         let reusable = false;
         try {
@@ -1117,12 +1164,13 @@ export class D3D9QueryManager {
         } finally {
             batch.status = 'completed';
             if (reusable) {
-                this.recycleBuffer('resolve', resolveBuffer);
+                if (resolveBuffer) this.recycleBuffer('resolve', resolveBuffer);
                 this.recycleBuffer('readback', readbackBuffer);
             } else {
                 destroyGpuObject(resolveBuffer);
                 destroyGpuObject(readbackBuffer);
             }
+            for (const wake of this.settleWaiters.splice(0)) wake();
             for (const observer of batchSettledObservers) {
                 try { observer(); } catch { /* an observer cannot fail the batch */ }
             }

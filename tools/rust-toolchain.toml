@@ -1,0 +1,5 @@
+# The compiler of every Wasm module built from Rust under tools/. rustup reads this file.
+[toolchain]
+channel = "1.99.0"
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

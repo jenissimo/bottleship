@@ -705,7 +705,7 @@ describe("field policies", () => {
         }
         system.implicitTlsEntries = [];
         expect(snapshot(a)).toBe(free);
-        const stubs = { heap: STUBS(1), crt: STUBS(2), caseFold: STUBS(3), locale: STUBS(4), mbwc: STUBS(5), mbwcDeclined: false, math: STUBS(6), teb: STUBS(7) } as unknown as InlineStubState;
+        const stubs = { heap: STUBS(1), crt: STUBS(2), caseFold: STUBS(3), locale: STUBS(4), mbwc: STUBS(5), mbwcDeclined: false, math: STUBS(6), teb: STUBS(7), sync: STUBS(8) } as unknown as InlineStubState;
         a.loader.restoreInlineStubs(stubs);
         expect(a.loader.captureInlineStubs()).toEqual(stubs);
         const withStubs = snapshot(a);
@@ -716,7 +716,7 @@ describe("field policies", () => {
     });
 
     test("the schema is pinned", () => {
-        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("f34a9f3e18dd9b62");
+        expect(schemaHash(MODULE_IMAGES_SCHEMA as unknown as SaveValue)).toBe("cff2bde106adeef1");
     });
 
     test("a snapshot from before the last bases were kept still loads", () => {

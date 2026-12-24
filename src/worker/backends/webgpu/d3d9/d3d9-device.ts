@@ -36,6 +36,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
+import { OcclusionPlanner, counterTargetsBeside } from "./occlusion-plan";
 import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
@@ -60,8 +61,9 @@ import {
     D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDFACTOR,
     D3DRS_BLENDOP, D3DRS_BLENDOPALPHA, D3DRS_SEPARATEALPHABLENDENABLE,
     isD3D9BlendStateRepresentable, unrepresentableD3D9DepthStencilState,
-    hasUnsupportedStencilState, D3DRS_STENCILREF, d3dColorToGpu,
+    hasUnsupportedStencilState, D3DRS_STENCILREF, D3DRS_DEPTHBIAS, d3dColorToGpu,
 } from "./d3d9-blend";
+import { clipSpaceDepthBias, D3D_DEPTH_BIAS_WGSL, topologyTakesDepthBias } from "./depth-bias";
 import { d3dTextureMipUploadPlan, effectiveCubeMipLevels, effectiveMipLevels } from "../shared/mip-utils";
 import {
     blockCompressedCopyDim,
@@ -730,6 +732,9 @@ export class D3D9Device {
     private unregisterGpuObserver: (() => void) | null = null;
     /** On a render twin in the worker: the GPU half of the front's queries. */
     private splitQueryHost: SplitQueryHost | null = null;
+    /** The occlusion intervals of the frame being recorded; null while it has none. Only their
+     *  draws go into such a frame: it renders with counting pipelines into extra attachments. */
+    private occlusionRun: OcclusionPlanner | null = null;
     // A hardware-3D presenter owns the screen: GDI window-background paints must NOT composite
     // over (and black out) the rendered 3D frame. Matches D3D8/Glide/OpenGL (RenderActive contract).
     readonly suppressGdiOverlay = true;
@@ -2309,17 +2314,52 @@ export class D3D9Device {
 
     flushQueryCommands(): void { this.submitFrame(false); }
     releaseQueryCommands(queryPtr: number): void {
-        this.submitFrame(false);
+        if (this.occlusionRun?.has(queryPtr)) {
+            this.occlusionRun.end(queryPtr);
+            this.submitFrame(false);
+        }
         this.backendExecutor.retireCountedQuery(queryPtr);
     }
 
+    private countsOcclusion(): boolean {
+        return this.getQueryManager()?.getCapability("occlusion").supported === true;
+    }
+
     recordQueryBegin(queryPtr: number): void {
-        this.submitFrame(false);
+        if (!this.countsOcclusion()) return;
+        // Draws outside any interval stay in a frame of their own, and so does the interval a
+        // re-issued query replaces: a frame knows a query by its pointer.
+        if (!this.occlusionRun || this.occlusionRun.has(queryPtr) || this.occlusionRun.isFull()) this.submitFrame(false);
+        const run = this.occlusionRun ??= new OcclusionPlanner();
+        run.begin(queryPtr);
         this.commandRecorder.recordBeginOcclusionQuery(queryPtr);
     }
     recordQueryEnd(queryPtr: number): void {
+        if (!this.occlusionRun?.has(queryPtr)) return;
+        this.occlusionRun.end(queryPtr);
         this.commandRecorder.recordEndOcclusionQuery(queryPtr);
+    }
+
+    /** Before a draw of `primitives` resolves its state: the frame may have to go out first,
+     *  because the draw is outside the intervals recorded in it or its counters are full.
+     *  Called after prepareColorFeedback, whose submit starts a frame with nothing counted. */
+    private noteOcclusionDraw(primitives: number, instanced = false): void {
+        const run = this.occlusionRun!;
+        if (!run.hasOpen()) {
+            this.submitFrame(false);
+            return;
+        }
+        if (instanced) primitives *= planInstancing(this.streams.freq, this.activeSlotMask()).instanceCount;
+        if (this.npatchMode > 1) primitives *= Math.ceil(this.npatchMode + 1) ** 2;
+        const count = (planner: OcclusionPlanner): boolean => {
+            if (planner.isEmpty()) {
+                planner.setTargets(counterTargetsBeside(this.activeColorTargetFormats() ?? [this.backend.getFormat()!], this.backend.getDevice()?.limits));
+            }
+            return planner.add(primitives);
+        };
+        if (count(run)) return;
         this.submitFrame(false);
+        count(this.occlusionRun!);
     }
     recordQueryTimestamp(queryPtr: number): void { this.commandRecorder.recordTimestampQuery(queryPtr); }
 
@@ -4708,6 +4748,11 @@ export class D3D9Device {
         (this.splitQueryHost ??= new SplitQueryHost(this)).apply(op, queryPtr, arg);
     }
 
+    /** The render worker replayed a shipped batch: the queries that ended in it go to the GPU. */
+    submitSplitQueries(): void {
+        this.splitQueryHost?.submitEnded();
+    }
+
     /** Query generations that became answerable since the last call (render worker). */
     collectSplitQueryResults(): SplitQueryResult[] {
         return this.splitQueryHost?.collect() ?? [];
@@ -6477,6 +6522,7 @@ export class D3D9Device {
         params.viewportW = vpW;
         params.viewportH = vpH;
         params.renderScale = this.activeRenderScale();
+        params.depthBias = this.currentDepthBias();
         params.mvp = paletteBlend
             ? multiplyD3dMatrices(this.stateTracker.getViewMatrix(), this.stateTracker.getProjectionMatrix())
             : this.stateTracker.getMVP();
@@ -6912,6 +6958,11 @@ export class D3D9Device {
     private rhwDrawViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
     private drawRects: { scissorRect: { left: number; top: number; width: number; height: number }; viewport: D3D9ViewportValues }
         = { scissorRect: this.scissorDrawRect, viewport: this.viewport };
+
+    /** D3DRS_DEPTHBIAS for the vertex constants of a draw into the current viewport. */
+    private currentDepthBias(): number {
+        return clipSpaceDepthBias(this.getRS(D3DRS_DEPTHBIAS), this.viewport.minZ, this.viewport.maxZ);
+    }
 
     /** Resolve the scissor rectangle and the viewport a draw records, deciding the
      *  pre-transformed sub-viewport case once for both. WebGPU keeps scissor state on the pass,
@@ -7931,6 +7982,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount, true);
         if (this.npatchMode > 1.0) {
             if (primitiveType !== D3DPT_TRIANGLELIST) return d3d9DropDraw("drawPrimitive:npatchTopology");
             const streamSource = this.stateTracker.getStreamSource();
@@ -8439,6 +8491,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount);
         if (this.npatchMode > 1.0) {
             // Indexed NPatch requires the hardware patch evaluator's control-point and edge
             // sharing rules. The bounded path only handles a contiguous non-indexed FVF list;
@@ -8528,10 +8581,7 @@ export class D3D9Device {
         }
 
         const finalData = this.ensureConversionBuffer(finalVertexCount * stride);
-        for (let i = 0; i < finalVertexCount; i++) {
-            const src = vertexDataPtr + scratch[o + i]! * stride;
-            finalData.set(guestMem.subarray(src, src + stride), i * stride);
-        }
+        gatherVertices(finalData, guestMem, vertexDataPtr, scratch.subarray(o, o + finalVertexCount), finalVertexCount, stride);
 
         this.frameSnapshot.drawCalls++;
         this.frameSnapshot.frameId = ++this.frameIdCounter;
@@ -8597,6 +8647,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount);
 
         const fvf = this.stateTracker.getFVF();
         const device = this.backend.getDevice()!;
@@ -8862,6 +8913,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount, true);
         if (this.npatchMode > 1.0) {
             // The bounded tessellator accepts contiguous non-indexed control points only.
             // Refuse indexed patches until control-point sharing and edge tessellation are
@@ -9121,6 +9173,7 @@ export class D3D9Device {
 
         // Only the dominant single-stream, non-instanced programmable list shape is
         // accepted. Every excluded shape resumes unchanged.
+        if (this.occlusionRun !== null) return false;
         if (!this.isProgrammable() || this.getActivePsShader() === null
             || this.activeDeclIsPreTransformed() || this.activeSlotMask() !== 1
             || !this.arenaCanRepresentCurrentSamplerBank()) return false;
@@ -10695,6 +10748,7 @@ export class D3D9Device {
             fvfOverride !== undefined ? 1 : this.activeStageCount());
         // D3DRS_LIGHTING bit (24) of the pipeline key selects the lit FFP shader variant.
         const lit = ((key >> 24) & 1) !== 0;
+        const takesDepthBias = topologyTakesDepthBias(topology, fvfOverride !== undefined);
         if (fvfOverride !== undefined) {
             // Point-sprite synthetic FVF: pre-transformed (XYZRHW) quads, never lit; build the
             // shader + tightly-packed layout straight from the synthetic FVF (ignore decl/stream).
@@ -10718,7 +10772,7 @@ export class D3D9Device {
             ffpStageCount = this.activeStageCount();
             const strides = this.slotStrides(stride0Override);
             const built = buildShaderFromDecl(declElements, alphaTest, lit, ffpStageCount, strides, slotMask,
-                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask);
+                this.texGenActive(ffpStageCount), ffpSamplerStates, this.flatShadingEnabled(), cubeMask, takesDepthBias);
             shaderModule = gpuDevice.createShaderModule({ code: countingSource = built.wgsl });
             this.observeShaderCompilation(shaderModule, null, "ffp-declaration");
             vertexBuffers = built.buffers;
@@ -10736,7 +10790,7 @@ export class D3D9Device {
             const texGen = this.texGenActive(ffpStageCount);
             shaderModule = gpuDevice.createShaderModule({
                 code: countingSource = buildShader(fvf, alphaTest, lit, ffpStageCount, texGen, boundStride, ffpSamplerStates,
-                    this.flatShadingEnabled(), cubeMask),
+                    this.flatShadingEnabled(), cubeMask, takesDepthBias),
             });
             this.observeShaderCompilation(shaderModule, null, "ffp-fvf");
             vertexBuffers = [{ arrayStride: layout.arrayStride, attributes: layout.attributes }];
@@ -10785,7 +10839,7 @@ export class D3D9Device {
                     count: this.activeRenderTargetSampleCount(),
                     mask: this.getRS(D3DRS_MULTISAMPLEMASK) >>> 0,
                 },
-                depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS),
+                depthStencil: buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS, takesDepthBias),
             };
             // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
             // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
@@ -11179,10 +11233,11 @@ export class D3D9Device {
         arenaIdentity?: string,
     ): number {
         const pair = this.beginShaderPair(vs, ps);
+        const depthBias = topologyTakesDepthBias(topology, pointExpansion);
         try {
             const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, boundColorTargets });
+            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets });
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -11222,7 +11277,7 @@ export class D3D9Device {
                     attributes: link.vertexAttributes,
                 }], this.streams.freq);
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
-            const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS);
+            const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS, depthBias);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
             const descriptor: GPURenderPipelineDescriptor = {
                 layout: pipelineLayout,
@@ -11257,7 +11312,7 @@ export class D3D9Device {
                     vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
                     cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
                     projectedStages, ffpStageCount: hybridStages || undefined,
-                    pointSpriteEnable, clipPlanes, boundColorTargets, vsConstantMode: "instance-storage",
+                    pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, vsConstantMode: "instance-storage",
                 };
                 this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
                     // MegaBatch is an optional companion to the exact programmable pipeline.
@@ -11736,6 +11791,8 @@ export class D3D9Device {
     private lastCaptureSamplerGen = -1;
     private lastCaptureViewportW = -1;
     private lastCaptureViewportH = -1;
+    /** The depth bias depends on the viewport's depth range, which no generation covers. */
+    private lastCaptureDepthBias = 0;
     private constCaptureFrame: RenderFrame | null = null;
     private constCaptureAttachment = -1;
     private constCaptureResources = -1;
@@ -11772,7 +11829,8 @@ export class D3D9Device {
                 && this.lastCaptureBankGen === this.arenaSamplerBankGeneration
                 && this.lastCaptureSamplerGen === this.samplerStateGeneration
                 && this.lastCaptureViewportW === this.viewport.width
-                && this.lastCaptureViewportH === this.viewport.height) {
+                && this.lastCaptureViewportH === this.viewport.height
+                && this.lastCaptureDepthBias === this.currentDepthBias()) {
                 d3d9PerfBackendInc("captureMemoHits");
                 return this.lastCaptureIndex;
             }
@@ -11785,7 +11843,8 @@ export class D3D9Device {
                 && this.lastCaptureBankGen === this.arenaSamplerBankGeneration
                 && this.lastCaptureSamplerGen === this.samplerStateGeneration
                 && this.lastCaptureViewportW === this.viewport.width
-                && this.lastCaptureViewportH === this.viewport.height) {
+                && this.lastCaptureViewportH === this.viewport.height
+                && this.lastCaptureDepthBias === this.currentDepthBias()) {
                 d3d9PerfBackendInc("captureConstOnly");
                 if (vs && (globalThis as { __d3d9ConstOnlyCapture?: boolean }).__d3d9ConstOnlyCapture) {
                     const frame = this.commandRecorder.getCurrentFrame();
@@ -11805,7 +11864,7 @@ export class D3D9Device {
         }
         d3d9PerfBackendInc("captureMemoMisses");
         const vsConstantLen = Math.min(vs ? vs.analysis.constantCount : 0, VS_FLOAT_REGISTER_COUNT) * 4;
-        // Hidden c[] tail: pixel-centre correction, point-size/default/min/max sidecar, and
+        // Hidden c[] tail: pixel-centre correction, point size/min/max + depth bias, and
         // six programmable user clip-plane equations when enabled. All remain in c[] so the
         // shader's dynamic-offset snapshot and content hash cover state changes atomically.
         const programmableClipPlanes = !!vs
@@ -11868,6 +11927,7 @@ export class D3D9Device {
         state.vsConst[vsConstantLen + 4] = this.rsFloat(this.getRS(D3DRS_POINTSIZE));
         state.vsConst[vsConstantLen + 5] = this.rsFloat(this.getRS(D3DRS_POINTSIZE_MIN));
         state.vsConst[vsConstantLen + 6] = this.rsFloat(this.getRS(D3DRS_POINTSIZE_MAX));
+        state.vsConst[vsConstantLen + 7] = this.currentDepthBias();
         if (programmableClipPlanes) {
             const clipEnable = this.getRS(D3DRS_CLIPPLANEENABLE) >>> 0;
             const clipBase = vsConstantLen + 8;
@@ -12172,9 +12232,9 @@ export class D3D9Device {
             this.activeVertexDecl, this.psConstantsVersion,
             this.arenaSamplerBankGeneration, this.samplerStateGeneration,
             this.attachmentGeneration, this.gpuResourceGeneration,
-            this.viewport.width, this.viewport.height,
+            this.viewport.width, this.viewport.height, this.viewport.minZ, this.viewport.maxZ,
             this.getRS(D3DRS_POINTSIZE), this.getRS(D3DRS_POINTSIZE_MIN),
-            this.getRS(D3DRS_POINTSIZE_MAX), this.getRS(D3DRS_FOGCOLOR),
+            this.getRS(D3DRS_POINTSIZE_MAX), this.getRS(D3DRS_DEPTHBIAS), this.getRS(D3DRS_FOGCOLOR),
             this.getRS(D3DRS_FOGSTART), this.getRS(D3DRS_FOGEND),
             this.getRS(D3DRS_FOGDENSITY), this.getRS(D3DRS_FOGENABLE),
             this.getRS(D3DRS_FOGTABLEMODE),
@@ -12254,6 +12314,7 @@ export class D3D9Device {
         this.lastCaptureSamplerGen = this.samplerStateGeneration;
         this.lastCaptureViewportW = this.viewport.width;
         this.lastCaptureViewportH = this.viewport.height;
+        this.lastCaptureDepthBias = this.currentDepthBias();
         if ((globalThis as { __d3d9ConstOnlyCapture?: boolean }).__d3d9ConstOnlyCapture) {
             this.constCaptureFrame = this.commandRecorder.getCurrentFrame();
             this.constCaptureAttachment = this.attachmentGeneration;
@@ -12435,6 +12496,11 @@ export class D3D9Device {
         this.backendExecutor.ensureBackbufferTarget();
         this.frameCount++;
         const frame = this.commandRecorder.finalize();
+        if (this.occlusionRun !== null) {
+            frame.occlusionPlan = this.occlusionRun.finish();
+            const open = this.occlusionRun.openIds();
+            this.occlusionRun = open.length > 0 ? new OcclusionPlanner(open) : null;
+        }
         // Read-only, default-OFF eligibility census. This is the one lifecycle point where
         // RenderFrame is finalized while its referenced WASM-arena rows are still live.
         if ((globalThis as { __d3d9MegaBatchCensus?: boolean }).__d3d9MegaBatchCensus === true
@@ -12457,6 +12523,7 @@ export class D3D9Device {
         // without its accounting.
         const refuseFrame = (reason: string): void => {
             this.backendExecutor.noteFrameDiscardedBeforeExecute(frame, reason);
+            for (const { id } of frame.occlusionPlan?.intervals ?? []) this.gpuQueryManager?.failOcclusion(id, `frame-refused:${reason}`);
             frame.releaseTemporaryBuffers();
             releasePooledBuffers();
             this.resetArenaAfterSubmit();
@@ -13672,6 +13739,8 @@ export function emitFfpShader(d: {
     /** D3DRS_SHADEMODE == D3DSHADE_FLAT: the colour varyings take the provoking vertex
      *  unchanged instead of being interpolated. Part of the pipeline key (rasterStateKey). */
     flatShading?: boolean;
+    /** The draw's polygons take the depth bias in u.viewport.w (depth-bias.ts). */
+    depthBias?: boolean;
 }): string {
     const objectPosition = d.positionExpr ?? "input.pos";
     const objectPositionW = d.positionWExpr ?? "1.0";
@@ -13975,6 +14044,7 @@ ${FFP_UNPACK_COLOR_WGSL}
 ${FFP_FOG_WGSL}
 ${samples ? FFP_TEXGEN_WGSL : ""}
 ${d.lit ? FFP_SELECT_COLOR_WGSL + "\n" + emitFfpComputeLighting("u.lights") : ""}
+${d.depthBias ? D3D_DEPTH_BIAS_WGSL : ""}
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
@@ -13993,6 +14063,7 @@ ${texCoordBody}
         out.fog = ffpFogFactor(u.fogParams.w, u.fogParams.x, u.fogParams.y, u.fogParams.z,
             out.position.z, abs(_ecPos.z), (${d.specularExpr}).a, length(_ecPos));
     }
+    ${d.depthBias ? "out.position = d3dDepthBias(out.position, u.viewport.w);" : ""}
     return out;
 }
 
@@ -14026,7 +14097,7 @@ ${stageBody}
 function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequested = false, stageCount = 1,
                      texGen = false, boundStride = 0,
                      samplerStates?: ReadonlyMap<number, SamplerSpec>, flatShading = false,
-                     cubeStageMask = 0): string {
+                     cubeStageMask = 0, depthBias = false): string {
     const f = planFvf(fvf, boundStride);
     const lit = litRequested && !f.hasRhw;
 
@@ -14083,6 +14154,7 @@ function buildShader(fvf: number, alphaTest: AlphaTest | null = null, litRequest
         samplerStates,
         alphaTest,
         flatShading,
+        depthBias,
     });
 }
 
@@ -14237,6 +14309,7 @@ function buildShaderFromDecl(
     flatShading = false,
     /** Stages whose bound texture is a cube map — see emitFfpShader.cubeStageMask. */
     cubeStageMask = 0,
+    depthBias = false,
 ): {
     wgsl: string;
     /** One layout per stream slot, indexed by stream number; null for slots the
@@ -14473,6 +14546,7 @@ function buildShaderFromDecl(
         samplerStates,
         alphaTest,
         flatShading,
+        depthBias,
     });
 
     return { wgsl, buffers, hasTexture: hasTex || texGen };

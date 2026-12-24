@@ -2040,7 +2040,7 @@ export class HypercallDataManager {
     /**
      * Update the "has runnable peers" flag in shared page.
      * WASM Sleep(0) handler reads this: if 0, Sleep(0) is a no-op (stay in WASM).
-     * Called by scheduler on every thread state transition.
+     * The scheduler calls it on every change of its queue of ready threads.
      */
     updateRunnablePeersFlag(hasRunnablePeers: boolean): void {
         if (!this.initialized || !this.view) return;

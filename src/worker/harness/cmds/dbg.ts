@@ -26,7 +26,7 @@ import { d3d9BindingRefStats, d3d9RefcountStorageStats } from "../../modules/d3d
 import { d3d9GuestAddRefStats } from "../../modules/d3d9/guest-addref-stub";
 import { d3d9StateBlockShadowStats } from "../../modules/d3d9/state-block-shadow-window";
 import { d3d9GuestReleaseStats } from "../../modules/d3d9/guest-release-stub";
-import { d3d9GuestSurfaceRefStats } from "../../modules/d3d9/guest-surface-ref-stubs";
+import { d3d9GuestRefStubStats } from "../../modules/d3d9/guest-ref-stubs";
 import { d3d9StreamRingEnabled } from "../../modules/d3d9/stream-ring";
 import { d3d9PipelineMemoProfileStats, d3d9PipelineMemoStats } from "../../backends/webgpu/d3d9/d3d9-pipeline-memo";
 import type { RegionKind } from "../../core/memory/address-space";
@@ -554,21 +554,13 @@ export function registerDbgCommands(svc: HarnessService): void {
      *  object either never dies or dies while the guest still holds it. Setting them one at a
      *  time is the footgun this verb removes.
      *
-     *  IT ALSO NAMES THE TRADE. `__d3d9StreamRing` defers SetStreamSource/SetIndices onto the
-     *  WBUF ring and rides on Buffer9::Release being the OUT trap that drains it first; the two
-     *  cannot both be on. Measured, the stubs are worth ~5-6.5 ms a frame against the ring's
-     *  ~1.3, so `on` turns the ring OFF and says so rather than letting the Release stub refuse
-     *  itself at registration and leave half the pair installed.
-     *
      *  BOOT-TIME: a patched stub has no unpatch path, so this sets the NEXT boot's state while
      *  the returned `addRef`/`release` report what is installed right now. */
     svc.register("d3d9GuestComStubs", (args) => {
         const opts = (args[0] ?? {}) as { on?: boolean; verify?: boolean; reset?: boolean };
         const g = globalThis as Record<string, unknown>;
-        let ringDisabled = false;
         if (opts.on !== undefined) {
             const on = !!opts.on;
-            if (on && d3d9StreamRingEnabled()) { g.__d3d9StreamRing = false; ringDisabled = true; }
             g.__d3d9MirrorRefcount = !on;
             g.__d3d9NoGuestComStubs = !on || !!opts.verify;
             g.__d3d9AddRefStubVerify = on && !!opts.verify;
@@ -580,7 +572,7 @@ export function registerDbgCommands(svc: HarnessService): void {
         return {
             addRef: d3d9GuestAddRefStats(!!opts.reset),
             release: d3d9GuestReleaseStats(!!opts.reset),
-            surface: d3d9GuestSurfaceRefStats(),
+            others: d3d9GuestRefStubStats(),
             storage: d3d9RefcountStorageStats(!!opts.reset),
             requested: {
                 guestRefcount: !g.__d3d9MirrorRefcount,
@@ -589,7 +581,6 @@ export function registerDbgCommands(svc: HarnessService): void {
                 verify: !!g.__d3d9AddRefStubVerify || !!g.__d3d9ReleaseStubVerify,
                 streamRing: d3d9StreamRingEnabled(),
             },
-            ringDisabled,
             appliesAt: "next boot (a patched stub has no unpatch path)",
         };
     });

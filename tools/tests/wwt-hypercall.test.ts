@@ -312,6 +312,7 @@ test("clock reads republish the guest clock as real time passes, not on the tick
     set32(native + 32, 11);
     set32(native + 40, 0xb077);
     set32(native + 48, stack);
+    set32(timed.pageAddress + 8, 0);
     expect(direct.dispatch(direct.configAddress, native)).toBe(0);
     expect(get32(native + 128)).toBe(0);
     set32(timed.pageAddress + 8, 1);
@@ -330,6 +331,22 @@ test("clock reads republish the guest clock as real time passes, not on the tick
     expect(refreshes).toBe(before + 1);
     expect(ticks).toHaveLength(refreshes);
     expect(ticks.at(-1)!).toBeGreaterThan(ticks[0]);
+
+    // A translated OUT is served without leaving Wasm, by the same rule: one publish once the
+    // clock has aged, anchored to the instruction count of the translated CPU.
+    const wait = performance.now() + 0.2;
+    while (performance.now() < wait) { /* let the published clock age */ }
+    set32(native + 128, 500);
+    set32(native + 52, 0);
+    expect(direct.dispatch(direct.configAddress, native)).toBe(1);
+    expect(refreshes).toBe(before + 2);
+    expect(cpu.instructionCounter[0]).toBe(501);
+    expect(get32(native + 32)).toBe(1);
+    // A pointer the handler declines goes to the host with the count as it was.
+    set32(native + 32, 11);
+    set32(stack + 4, 0xfffffff0);
+    expect(direct.dispatch(direct.configAddress, native)).toBe(-1);
+    expect(get32(native + 128)).toBe(501);
 });
 
 test("native fabs replaces the full marker when reusing an extended slot", () => {

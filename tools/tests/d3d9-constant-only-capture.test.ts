@@ -85,6 +85,20 @@ describe('constant-only snapshot', () => {
         }
     });
 
+    test('a new depth bias or viewport depth range reaches the vertex constants of the next draw', () => {
+        const { d, frame, rs, vs } = fixture();
+        const biasOf = (index: number): number => frame.drawStates[index]!.vsConst[vs.analysis.constantCount * 4 + 7]!;
+        d.viewport.minZ = 0; d.viewport.maxZ = 1;
+        const plain = d.captureDrawState();
+        rs.set(195, 0xbe800000); d.pipelineStateGeneration++; // D3DRS_DEPTHBIAS = -0.25f
+        const biased = d.captureDrawState();
+        d.viewport.minZ = 0.5; // SetViewport moves no generation
+        const halfRange = d.captureDrawState();
+        expect([plain, biased, halfRange].map(biasOf)).toEqual([0, -0.25, -0.5]);
+        expect(frame.drawStates[biased]!.vsVersion).not.toBe(frame.drawStates[plain]!.vsVersion);
+        expect(d.captureDrawState()).toBe(halfRange);
+    });
+
     test('material, resource, target, declaration, scale and frame changes decline reuse', () => {
         for (const key of ['pipelineStateGeneration', 'samplerStateGeneration', 'arenaSamplerBankGeneration',
             'attachmentGeneration', 'gpuResourceGeneration', 'activeVertexDecl', 'scale', 'frame', 'viewport']) {

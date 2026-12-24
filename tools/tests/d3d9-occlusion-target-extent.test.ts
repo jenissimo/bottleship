@@ -3,6 +3,7 @@
 
 import { expect, test } from "bun:test";
 import { D3D9BackendExecutor } from "../../src/worker/backends/webgpu/d3d9/d3d9-backend-executor";
+import { OcclusionPlanner } from "../../src/worker/backends/webgpu/d3d9/occlusion-plan";
 import { RenderFrame } from "../../src/worker/backends/webgpu/render-frame";
 import { D3D9QueryManager } from "../../src/worker/modules/d3d9/query-manager";
 import { getGpuErrorReport } from "../../src/worker/core/gpu-error-log";
@@ -43,7 +44,7 @@ function setup(backbuffer: Extent, validationError: string | null = null) {
                     .map((a: Any) => ({ width: a.view.width, height: a.view.height })));
                 return renderPass;
             },
-            beginComputePass: () => computePass, copyBufferToBuffer() {}, resolveQuerySet() {}, finish: () => ({}),
+            beginComputePass: () => computePass, clearBuffer() {}, copyBufferToBuffer() {}, resolveQuerySet() {}, finish: () => ({}),
         }),
     };
     const executor = new D3D9BackendExecutor({
@@ -67,6 +68,11 @@ function queryFrame(): RenderFrame {
     const frame = new RenderFrame();
     frame.pushBeginOcclusionQuery(0x1000);
     frame.pushEndOcclusionQuery(0x1000);
+    const planner = new OcclusionPlanner();
+    planner.begin(0x1000);
+    planner.add(1);
+    planner.end(0x1000);
+    frame.occlusionPlan = planner.finish();
     return frame;
 }
 

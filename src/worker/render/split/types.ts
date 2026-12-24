@@ -45,6 +45,8 @@ export interface SplitDevice {
     readSavestateBackbuffer?(): Promise<SplitPresentedRgba | null>;
     /** On a front: readSavestateBackbuffer, answered by the twin once it is current. */
     splitReadSavestateBackbuffer?: (() => Promise<SplitPresentedRgba | null>) | null;
+    /** Render worker: a shipped batch is replayed, so the queries that ended in it go to the GPU. */
+    submitSplitQueries?(): void;
     /** Render worker: query generations this twin resolved since the last call, each once. */
     collectSplitQueryResults?(): SplitQueryResult[];
     splitQueryHostCounters?(): Record<string, unknown> | null;
@@ -169,5 +171,7 @@ export interface SplitDispatcher {
     enqueuePayloadById(id: number, h0: number, h1: number, h2: number, h3: number,
         src: Uint8Array, srcOffset: number, byteCount: number, tail?: Uint8Array | null): boolean;
     executeWbufQueue(): void;
+    /** Bytes queued and not executed or shipped yet. */
+    queuedWbufBytes(): number;
     setWbufSplitClient(client: import("../../core/thunking/thunk-dispatcher").WbufSplitClient | null): void;
 }

@@ -25,6 +25,7 @@ import { SplitQueryResultTable, type SplitQueryChannel } from "../../src/worker/
 const D3D_OK = 0;
 const S_FALSE = 1;
 const D3DERR_NOTAVAILABLE = 0x8876086a;
+const D3DERR_INVALIDCALL = 0x8876086c;
 const EVENT = 8;
 const OCCLUSION = 9;
 const VCACHE = 4;
@@ -69,10 +70,18 @@ class FakeWorker {
     readonly gpu = new FakeGpu();
     readonly manager = new D3D9QueryManager({ device: this.gpu as unknown as QueryManagerDevice, queue: fakeQueue });
     readonly frame: Array<[string, number]> = [];
+    /** Submits the host asked for before the frame ended on its own. */
     flushes = 0;
+    /** Commands recorded at each of them. */
+    readonly flushedFrames: number[] = [0];
     readonly host = new SplitQueryHost({
         getQueryManager: () => this.manager,
-        flushQueryCommands: () => { this.flushes++; },
+        flushQueryCommands: () => {
+            const recorded = this.frame.length;
+            if (recorded === this.flushedFrames.at(-1)) return;
+            this.flushes++;
+            this.flushedFrames.push(recorded);
+        },
         recordQueryBegin: (q) => { this.frame.push(["begin", q]); },
         recordQueryEnd: (q) => { this.frame.push(["end", q]); },
         recordQueryTimestamp: (q) => { this.frame.push(["timestamp", q]); },
@@ -88,6 +97,7 @@ class FakeWorker {
     submitFrameNoWait(samples: Map<number, bigint>, hold: Promise<void> | null = null): void {
         const serial = this.manager.allocateSubmissionSerial();
         const ids: number[] = [];
+        this.flushedFrames.push(0);
         for (const [op, q] of this.frame.splice(0)) {
             if (op === "begin") this.manager.beginOcclusion(q, fakePass);
             else if (op === "end") { this.manager.endOcclusion(q, fakePass); ids.push(q); }
@@ -123,6 +133,7 @@ function call(name: string, ...args: number[]): number {
 function ship(): void {
     shipSerial++;
     for (const [op, ptr, arg] of stream.splice(0)) worker.host.apply(op, ptr, arg);
+    worker.host.submitEnded();
 }
 
 /** The worker posts whatever became answerable; the front's table takes it. */
@@ -146,6 +157,7 @@ function channel(): SplitQueryChannel {
         shipped: (mark) => shipSerial >= mark,
         release: (q, token) => { table.forget(token); stream.push(["release", q, 0]); },
         result: (token) => table.result(token),
+        settledWithin: (token, ms) => table.settledWithin(token, ms),
         noteAnswered: () => table.noteAnswered(),
         noteShipReadyAnswered: () => table.noteShipReadyAnswered(),
     };
@@ -206,11 +218,13 @@ describe("split D3D9 query results (render-worker arm)", () => {
 
         ship();
         // No result delivered and no worker submit: the ship alone is the fence.
-        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBeNull();
-        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
-        expect(Mem.readUint32(DATA_OUT)).toBe(1);
-        expect(table.counters.answered).toBe(0);
-        expect(table.counters.shipReadyAnswered).toBe(1);
+        for (const [i, poll] of [() => tryFastGetData(q, DATA_OUT, 4, 0), () => call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)].entries()) {
+            Mem.writeUint32(DATA_OUT, 0);
+            expect(poll()).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(1);
+            expect(table.counters.answered).toBe(0);
+            expect(table.counters.shipReadyAnswered).toBe(i + 1);
+        }
     });
 
     test("EVENT generations are never awaited and the worker posts no result for them: stale stays 0", async () => {
@@ -246,87 +260,125 @@ describe("split D3D9 query results (render-worker arm)", () => {
         call("IDirect3DQuery9_Issue", q, ISSUE_END);
         ship();
         expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        expect(await call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
         await worker.submitFrame(new Map([[q, 55n]]));
         deliverResults();
         expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
         expect(Mem.readUint32(DATA_OUT)).toBe(55);
     });
 
-    test("a repeated poll of a shipped, unmeasured OCCLUSION yields to the host so the result can arrive", async () => {
-        const system = System.getInstance() as unknown as { scheduler: unknown };
-        const saved = system.scheduler;
-        const yields: Array<[number, string]> = [];
-        system.scheduler = { requestYieldToHost: (ms: number, source: string) => { yields.push([ms, source]); } };
-        let exits = 0;
-        Object.assign(System.getInstance().process!, { v86: { cpu: { requestYield: () => { exits++; } } } });
-        try {
-            const q = createQuery(OCCLUSION);
-            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
-            call("IDirect3DQuery9_Issue", q, ISSUE_END);
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-            expect(yields).toEqual([]);
-            ship();
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-            expect(yields).toEqual([]);
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-            expect(yields).toEqual([[1, "queryWait"]]);
-            expect(exits).toBe(1);
-            await worker.submitFrame(new Map([[q, 7n]]));
-            deliverResults();
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBeNull();
-            expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
-            expect(Mem.readUint32(DATA_OUT)).toBe(7);
-            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
-            call("IDirect3DQuery9_Issue", q, ISSUE_END);
-            ship();
-            expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-            expect(yields.length).toBe(1);
-            expect(exits).toBe(1);
-            expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
-            expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
-            expect(exits).toBe(1);
-            expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
-            expect(exits).toBe(2);
-            expect(worker.flushes).toBe(1);
-            expect(getD3D9QueryLedger().hostYields).toBe(2);
-        } finally {
-            system.scheduler = saved;
-        }
+    test("a repeated poll of a shipped, unmeasured OCCLUSION sleeps until its result arrives", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        // Nothing to wait for before the END has left: only this thread can send it.
+        for (let i = 0; i < 3; i++) expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        ship();
+        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBeNull();
+        expect(getD3D9QueryLedger().waits).toBe(0);
+        const answer = call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0) as unknown as Promise<number>;
+        expect(answer).toBeInstanceOf(Promise);
+        await worker.submitFrame(new Map([[q, 7n]]));
+        deliverResults();
+        expect(await answer).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(7);
+        expect(getD3D9QueryLedger()).toMatchObject({ waits: 1, pending: 5, ready: 1 });
+
+        // The next generation starts over, and a result that stays away ends the wait with S_FALSE.
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        ship();
+        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        expect(await call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        expect(getD3D9QueryLedger().waits).toBe(2);
     });
 
-    test("polling pending OCCLUSION queries once per shipped frame never yields, a spin over them does", () => {
-        const system = System.getInstance() as unknown as { scheduler: unknown };
-        const saved = system.scheduler;
-        let exits = 0;
-        system.scheduler = { requestYieldToHost: () => undefined };
-        Object.assign(System.getInstance().process!, { v86: { cpu: { requestYield: () => { exits++; } } } });
-        try {
-            const qs = Array.from({ length: 8 }, (_, i) => createQuery(OCCLUSION, QUERY_OUT + i * 4));
-            for (const q of qs) {
-                call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
-                call("IDirect3DQuery9_Issue", q, ISSUE_END);
-            }
-            ship();
-            const frames = (spin: boolean): number[] => {
-                const perFrame: number[] = [];
-                for (let frame = 0; frame < 4; frame++) {
-                    const before = exits;
-                    for (const q of qs) expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
-                    perFrame.push(exits - before);
-                    if (!spin) ship();
-                }
-                return perFrame;
-            };
-            expect(frames(false)).toEqual([0, 0, 0, 0]);
-            expect(frames(true)).toEqual([0, 8, 8, 8]);
-            expect(getD3D9QueryLedger().hostYields).toBe(24);
-        } finally {
-            system.scheduler = saved;
-        }
+    test("a query released by another thread ends the wait", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        ship();
+        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        const answer = call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0) as unknown as Promise<number>;
+        call("IDirect3DQuery9_Release", q);
+        expect(await answer).toBe(D3DERR_INVALIDCALL);
     });
 
+    test("polling pending OCCLUSION queries once per shipped frame never sleeps, a spin over them does", () => {
+        const qs = Array.from({ length: 8 }, (_, i) => createQuery(OCCLUSION, QUERY_OUT + i * 4));
+        for (const q of qs) {
+            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+            call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        }
+        const poll = (): Array<number | null> => qs.map((q) => tryFastGetData(q, DATA_OUT, 4, 0));
+        for (let frame = 0; frame < 4; frame++) {
+            ship();
+            expect(poll()).toEqual(Array(8).fill(S_FALSE));
+        }
+        expect(poll()).toEqual(Array(8).fill(null));
+    });
+
+    test("reading a pass of queries with FLUSH ships and submits once", () => {
+        const qs = Array.from({ length: 100 }, (_, i) => createQuery(OCCLUSION, QUERY_OUT + i * 4 + 0x200));
+        for (const q of qs) {
+            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+            call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        }
+        for (const q of qs) expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        expect(ships).toBe(1);
+        expect(worker.flushes).toBe(1);
+    });
+
+    test("an END that shipped for another reason is submitted too, so a FLUSH finds it on its way", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        ship();
+        expect(worker.flushes).toBe(1);
+        // With nothing left to send, the fast path answers the FLUSH too.
+        expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBeInstanceOf(Promise);
+        expect(ships).toBe(0);
+        await worker.submitFrame(new Map([[q, 3n]]));
+        ship();
+        expect(worker.flushes).toBe(1);
+    });
+
+    test("a query issued again inside one frame has its first interval submitted before the second", () => {
+        const q = createQuery(OCCLUSION);
+        for (let i = 0; i < 2; i++) {
+            call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+            call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        }
+        for (const [op, ptr, arg] of stream.splice(0)) worker.host.apply(op, ptr, arg);
+        expect(worker.flushedFrames).toEqual([0, 2]);
+    });
+
+    test("on one device the wait ends when the readback lands", async () => {
+        devices.set(DEVICE, {
+            getQueryManager: () => worker.manager,
+            splitQueries: null,
+            flushQueryCommands: () => undefined,
+            recordQueryBegin: (q: number) => { worker.frame.push(["begin", q]); },
+            recordQueryEnd: (q: number) => { worker.frame.push(["end", q]); },
+            getViewport: () => ({ width: 64, height: 32 }),
+            getDrawCount: () => 0,
+            resetSubsystemPerf: () => undefined,
+        } as any);
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        let release!: () => void;
+        worker.submitFrameNoWait(new Map([[q, 9n]]), new Promise<void>((r) => { release = r; }));
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        const answer = call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH) as unknown as Promise<number>;
+        expect(answer).toBeInstanceOf(Promise);
+        release();
+        expect(await answer).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(9);
+    });
     test("FLUSH reaches the device executor without fabricating submission or a result", () => {
         const q = createQuery(OCCLUSION);
         call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);

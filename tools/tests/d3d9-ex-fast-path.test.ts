@@ -118,7 +118,7 @@ describe('the Ex inherited pass mirrors the base registrations', () => {
     it('TestCooperativeLevel is a constant for an Ex device and a call for a base one', async () => {
         const { base, exConstant } = await passes();
         expect(exConstant).toEqual([{ method: 'registerConstantReturnStub', name: EX_CONSTANT, args: ['d3d9', D3D_OK, 4] }]);
-        expect(base.filter((c) => c.name === 'IDirect3DDevice9_TestCooperativeLevel').map((c) => c.method)).toEqual(['registerFastPath']);
+        expect(base.filter((c) => c.name === 'IDirect3DDevice9_TestCooperativeLevel').map((c) => c.method)).toEqual(['registerFastPath', 'registerGatedReturnStub']);
         const { createExExports } = await import('../../src/worker/modules/d3d9/ex');
         devices.set(DEVICE, {} as never);
         expect((createExExports({})[EX_CONSTANT] as AnyFn)({}, new Uint8Array(16), [DEVICE])).toBe(D3D_OK);

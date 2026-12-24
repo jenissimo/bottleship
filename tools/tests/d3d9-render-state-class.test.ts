@@ -51,7 +51,7 @@ const EXPECTED: ReadonlyArray<readonly [number, string, number]> = [
     [187, "CCW_STENCILZFAIL", D],
     [188, "CCW_STENCILPASS", D],
     [189, "CCW_STENCILFUNC", D],
-    [195, "DEPTHBIAS", D],
+    [195, "DEPTHBIAS", U],
     // blend / output merger
     [19, "SRCBLEND", B],
     [20, "DESTBLEND", B],
@@ -275,7 +275,7 @@ describe("cross-check against the states the backend already keys on", () => {
             D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL, D3DRS_STENCILPASS, D3DRS_STENCILFUNC,
             D3DRS_STENCILMASK, D3DRS_STENCILWRITEMASK, D3DRS_TWOSIDEDSTENCILMODE,
             D3DRS_CCW_STENCILFAIL, D3DRS_CCW_STENCILZFAIL, D3DRS_CCW_STENCILPASS,
-            D3DRS_CCW_STENCILFUNC, D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_DEPTHBIAS,
+            D3DRS_CCW_STENCILFUNC, D3DRS_SLOPESCALEDEPTHBIAS,
         ]) {
             expect(d3d9RenderStateClass(state) & D3D9_RS_DEPTH_STENCIL).toBe(D3D9_RS_DEPTH_STENCIL);
         }
@@ -298,5 +298,7 @@ describe("cross-check against the states the backend already keys on", () => {
         expect(d3d9RenderStateIsUniform(34 /* D3DRS_FOGCOLOR */)).toBe(true);
         // A point SIZE is a uniform; the point SPRITE enable is a shader permutation.
         expect(d3d9RenderStateIsUniform(D3DRS_POINTSIZE)).toBe(true);
+        // Engines derive a new depth bias for every draw; it travels with the vertex constants.
+        expect(d3d9RenderStateIsUniform(D3DRS_DEPTHBIAS)).toBe(true);
     });
 });

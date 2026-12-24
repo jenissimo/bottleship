@@ -4,13 +4,10 @@ The graphics worker first tries WebGPU. If it cannot acquire an adapter or creat
 
 The translator takes a JSON pair of WGSL source and entry point, validates the module with Naga and generates GLSL ES 3.00. The return value also maps uniform blocks and combined samplers to the original bind groups. The worker caches up to 256 translations per device. The client must read the result before the next call to reserve.
 
-Rebuild from this directory with Rust and Cargo.
+Rebuild from the repository root. rustup installs the compiler that `tools/rust-toolchain.toml` pins.
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo build --locked --target wasm32-unknown-unknown --release
-cp target/wasm32-unknown-unknown/release/webgl2_shaders.wasm ../../public/webgl2-shaders.wasm
-cd ../..
+bun tools/build-rust-wasm.mjs webgl2-shaders
 bun test tools/tests/webgl2-fallback.test.ts
 ```
 

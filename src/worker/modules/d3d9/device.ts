@@ -34,6 +34,7 @@ import {
     acknowledgeDeviceReset,
     deviceCooperativeLevel,
     forgetLossTrackedDevice,
+    openCooperativeGate,
     registerLossTrackedDevice,
 } from '../../core/gpu/gpu-device-loss-contract';
 import { writeDeviceCaps9 } from './caps';
@@ -561,7 +562,9 @@ export function createDeviceExports(): Record<string, ThunkImplementation> {
         switch (cooperative) {
             case "lost": return D3DERR_DEVICELOST;
             case "notreset": return D3DERR_DEVICENOTRESET;
-            default: return D3D_OK;
+            default:
+                openCooperativeGate('d3d9');
+                return D3D_OK;
         }
     };
 

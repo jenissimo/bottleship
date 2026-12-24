@@ -9,6 +9,7 @@
 import { describe, expect, test } from "bun:test";
 import {
     Scheduler, SYNC_OBJECT_INCREMENT, GUI_WAKE_INCREMENT, FOREGROUND_PRIORITY_SEPARATION, SYSCALL_QUANTUM_CHARGE_INSNS,
+    WAKE_PREEMPT_QUANTUM_SHARE,
 } from "../../src/worker/core/scheduler/scheduler";
 import { ThunkBoundaryKind } from "../../src/worker/core/scheduler/types";
 import {
@@ -17,6 +18,7 @@ import {
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
 import { createInitialContext } from "../../src/worker/core/scheduler/scheduler-context";
 import { TARGET_INSN_PER_MS } from "../../src/worker/core/scheduler/timing";
+import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 const QUANTUM = DEFAULT_SCHEDULER_CONFIG.minQuantumMs * TARGET_INSN_PER_MS;
@@ -218,6 +220,93 @@ describe("scheduler/NT dispatch — readying and wait boosts", () => {
         const rt = sc.waiting(mkThread(4, ThreadState.READY, 0), [h]);
         sc.s.setEvent(h);
         expect(sc.cur(rt)).toBe(24);
+    });
+});
+
+describe("scheduler/NT dispatch — a wait boost alone does not take the CPU item by item", () => {
+    const SHARE = QUANTUM * WAKE_PREEMPT_QUANTUM_SHARE;
+    /** A producer that has just been switched in, and a consumer waiting on the event it signals. */
+    function pair(consumerPriority = 0) {
+        const sc = scene();
+        sc.any.process.v86 = { cpu: sc.cpu };
+        const producer = sc.run(mkThread(1, ThreadState.RUNNING, 0));
+        sc.any.stintStartInsn = T0;
+        const h = sc.s.createEvent(false, false);
+        const consumer = sc.waiting(mkThread(2, ThreadState.READY, consumerPriority), [h]);
+        sc.any.switchRequested = false;
+        const signal = () => { sc.s.setEvent(h); sc.s.onThunkBoundary(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0); };
+        return { ...sc, producer, consumer, signal };
+    }
+
+    test("the producer keeps the CPU until it has used its share, then the consumer runs", () => {
+        const sc = pair();
+        sc.signal();
+        expect(sc.consumer.state).toBe(ThreadState.READY);
+        expect(sc.producer.state).toBe(ThreadState.RUNNING);
+        expect(sc.s.dispatchStats.preemptsDeferred).toBe(1);
+        sc.cpu.instruction_counter[0] = T0 + SHARE / 2;
+        sc.tick();
+        expect(sc.producer.state).toBe(ThreadState.RUNNING);
+        sc.cpu.instruction_counter[0] = T0 + SHARE;
+        sc.tick();
+        expect(sc.consumer.state).toBe(ThreadState.RUNNING);
+    });
+
+    test("calls count towards the share", () => {
+        const sc = pair();
+        sc.signal();
+        for (let i = 0; i < SHARE / SYSCALL_QUANTUM_CHARGE_INSNS && sc.producer.state === ThreadState.RUNNING; i++)
+            sc.s.onThunkBoundary(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0);
+        expect(sc.consumer.state).toBe(ThreadState.RUNNING);
+    });
+
+    test("a consumer of higher base priority runs at once", () => {
+        const sc = pair(2);
+        sc.signal();
+        expect(sc.consumer.state).toBe(ThreadState.RUNNING);
+        expect(sc.s.dispatchStats.preemptsDeferred).toBe(0);
+    });
+
+    test("the running slice is shortened so that a thread making no calls gives way in time", () => {
+        const sc = pair();
+        const caps: number[] = [];
+        Object.assign(sc.cpu, { capRunningSlice: (ms: number) => caps.push(ms) });
+        sc.signal();
+        expect(caps).toEqual([DEFAULT_SCHEDULER_CONFIG.minQuantumMs * WAKE_PREEMPT_QUANTUM_SHARE]);
+    });
+
+    test("a producer that blocks lets the consumer in without waiting", () => {
+        const sc = pair();
+        sc.signal();
+        sc.any.blockThread(sc.producer, WaitReason.SINGLE_OBJECT, [sc.s.createEvent(false, false)], false, null, false, 0,
+            sc.any.saveCurrentThreadContext(sc.cpu));
+        sc.any.performSwitch(sc.cpu, ThunkBoundaryKind.THUNK_STUB, 0);
+        expect(sc.consumer.state).toBe(ThreadState.RUNNING);
+        expect(sc.any.wakePreemptPending).toBe(false);
+    });
+});
+
+describe("scheduler — the WASM Sleep(0) handler is told when a peer is ready", () => {
+    test("every change of the ready queue publishes the flag", () => {
+        const published: boolean[] = [];
+        const original = hypercallDataManager.updateRunnablePeersFlag;
+        hypercallDataManager.updateRunnablePeersFlag = ready => { published.push(ready); };
+        try {
+            const sc = scene();
+            sc.run(mkThread(1, ThreadState.RUNNING, 0));
+            const h = sc.s.createEvent(false, false);
+            const waiter = sc.waiting(mkThread(2, ThreadState.READY, 0), [h]);
+            sc.s.setEvent(h);
+            expect(published.at(-1)).toBe(true);
+            sc.s.suspendThread(waiter.handle);
+            expect(published.at(-1)).toBe(false);
+            sc.s.resumeThread(waiter.handle);
+            expect(published.at(-1)).toBe(true);
+            sc.s.reset();
+            expect(published.at(-1)).toBe(false);
+        } finally {
+            hypercallDataManager.updateRunnablePeersFlag = original;
+        }
     });
 });
 

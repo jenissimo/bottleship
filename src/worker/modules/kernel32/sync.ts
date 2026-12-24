@@ -274,8 +274,7 @@ const syncModule = (() => {
     const registeredWaits = new Set<number>();
     let nextTimerQueueHandle = 0x00060000;
     let nextTimerQueueTimerHandle = 0x00070000;
-    let cachedSystem = System.getInstance();
-    let cachedScheduler = cachedSystem.scheduler;
+    let cachedScheduler = System.getInstance().scheduler;
     let lastWaitLog = 0;
     let waitSingleCount = 0;
     let waitMultipleCount = 0;
@@ -355,11 +354,7 @@ const syncModule = (() => {
     };
 
     const getScheduler = () => {
-        const system = System.getInstance();
-        if (system !== cachedSystem) {
-            cachedSystem = system;
-            cachedScheduler = system.scheduler;
-        }
+        cachedScheduler = System.getInstance().scheduler;
         return cachedScheduler;
     };
 
@@ -412,7 +407,8 @@ const syncModule = (() => {
         }
     };
 
-    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). */
+    /** Lazily create or get the auto-reset event stored at CS+16 (LockSemaphore). It is there
+     *  only while a thread may be waiting: see releaseCriticalSection. */
     const ensureLockSemaphore = (lpCriticalSection: number): number => {
         const sched = getScheduler();
         const existing = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
@@ -425,11 +421,40 @@ const syncModule = (() => {
             // Uninitialized CS memory (e.g. 0xAAAAAAAA) — do not treat as a kernel handle
             Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
         }
-        const handle = sched.createEvent(false /* manualReset=false → auto-reset */, false /* initialState=false */);
+        const kept = sched.getCsLockSemaphore?.(lpCriticalSection) ?? 0;
+        const handle = kept !== 0 && isValidSyncHandle(kept)
+            ? kept
+            : sched.createEvent(false /* manualReset=false → auto-reset */, false /* initialState=false */);
         Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, handle >>> 0);
         // Register so thread-termination sweep can find WASM-acquired ownership of this CS
         (sched as any).registerCsLockSemaphore?.(lpCriticalSection, handle);
         return handle;
+    };
+
+    /**
+     * The last release of an owned section: hand it to a waiter, or free it. A section nobody
+     * waits for loses its LockSemaphore, because the guest stub (sync-stubs.ts) and the Wasm
+     * handler release on their own only while that field is 0; the scheduler keeps the event.
+     */
+    const releaseCriticalSection = (lpCriticalSection: number, ownerThread: number): void => {
+        const sched = getScheduler();
+        const lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
+        const valid = lockSem !== 0 && isValidSyncHandle(lockSem);
+        Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
+        if (valid && sched.hasWaitersForHandle(lockSem)) {
+            // OwnerThread and LockCount stay: wakeThread transfers the ownership atomically.
+            clearCsOwner(lpCriticalSection, ownerThread);
+            sched.setEvent(lockSem);
+            return;
+        }
+        if (lockSem !== 0) {
+            // A signal left on the event would let the next contender take an owned section.
+            if (valid) sched.resetEvent(lockSem);
+            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
+        }
+        Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
+        Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, 0);
+        clearCsOwner(lpCriticalSection, ownerThread);
     };
 
     const setCriticalSectionUnlocked = (mem: Uint8Array, lpCriticalSection: number): void => {
@@ -568,7 +593,8 @@ const syncModule = (() => {
 
         if (lpCriticalSection !== 0 && lpCriticalSection + 24 <= mem.length) {
             // Close LockSemaphore event if it exists
-            const lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
+            const lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0)
+                || (getScheduler().getCsLockSemaphore?.(lpCriticalSection) ?? 0);
             if (lockSem !== 0) {
                 try {
                     System.getInstance().resourceProvider.unregisterKernelObject(lockSem);
@@ -732,29 +758,7 @@ const syncModule = (() => {
             return { value: 0, stackCleanup: 4 };
         }
 
-        // LockSemaphore event at CS+16 persists across contentions. Check for actual
-        // WAITING threads, not just event existence, to decide release strategy.
-        let lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-        if (lockSem !== 0 && !isValidSyncHandle(lockSem)) {
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-            lockSem = 0;
-        }
-        const hasWaiters = lockSem !== 0 && sched.hasWaitersForHandle(lockSem);
-
-        if (hasWaiters) {
-            // Active waiters — keep CS locked (don't write OwnerThread=0 or LockCount=-1).
-            // wakeThread does atomic ownership transfer: LockCount=0, RecursionCount=1, OwnerThread=waiter.
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
-            clearCsOwner(lpCriticalSection, ownerThread);
-            sched.setEvent(lockSem);
-        } else {
-            // No waiters — fully release
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
-            Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, 0);
-            clearCsOwner(lpCriticalSection, ownerThread);
-        }
-
+        releaseCriticalSection(lpCriticalSection, ownerThread);
         return { value: 0, stackCleanup: 4 };
     };
 
@@ -1784,21 +1788,7 @@ const syncModule = (() => {
         if (csPtr && csPtr + CS_SIZE <= mem.length) {
             const ownerThread = Mem.readUint32((csPtr + CS_OFFSET_OWNER) >>> 0) ?? 0;
             if (ownerThread === currentThreadId || ownerThread === 0) {
-                let lockSem = Mem.readUint32((csPtr + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
-                if (lockSem !== 0 && !isValidSyncHandle(lockSem)) {
-                    Mem.writeUint32((csPtr + CS_OFFSET_LOCKSEMAPHORE) >>> 0, 0);
-                    lockSem = 0;
-                }
-                const hasWaiters = lockSem !== 0 && sched.hasWaitersForHandle(lockSem);
-                Mem.writeUint32((csPtr + CS_OFFSET_RECURSION) >>> 0, 0);
-                if (hasWaiters) {
-                    clearCsOwner(csPtr, ownerThread);
-                    sched.setEvent(lockSem);
-                } else {
-                    Mem.writeUint32((csPtr + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
-                    Mem.writeUint32((csPtr + CS_OFFSET_OWNER) >>> 0, 0);
-                    clearCsOwner(csPtr, ownerThread);
-                }
+                releaseCriticalSection(csPtr, ownerThread);
             }
         }
 

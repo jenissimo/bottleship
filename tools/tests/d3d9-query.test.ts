@@ -602,11 +602,23 @@ describe("GetData fast path defers unless the answer is the free S_FALSE", () =>
         expect(getD3D9QueryLedger().pending).toBe(pending + 2);
         expect(front.flushes).toBe(1);
 
-        // The measured result arrived: the fast path steps aside and the thunk answers it.
-        front.results.set(1, { token: 1, state: "ready", value: 37n });
+        // A measurement that failed is the thunk's to report.
+        front.results.set(1, { token: 1, state: "unavailable" });
         expect(tryFastGetData(query, DATA_OUT, 4, D3DGETDATA_FLUSH)).toBe(null);
-        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, D3DGETDATA_FLUSH)).toBe(D3D_OK);
-        expect(Mem.readUint32(DATA_OUT)).toBe(37);
+
+        // The measured result arrived: both answer it, by the same rules and in the same ledger.
+        front.results.set(1, { token: 1, state: "ready", value: 37n });
+        const ready = getD3D9QueryLedger().ready;
+        for (const [i, poll] of [tryFastGetData, (...args: [number, number, number, number]) => call("IDirect3DQuery9_GetData", ...args)].entries()) {
+            Mem.writeUint32(DATA_OUT, 0xffffffff);
+            expect(poll(query, 0, 0, D3DGETDATA_FLUSH)).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(0xffffffff);
+            expect(poll(query, DATA_OUT, 2, D3DGETDATA_FLUSH)).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(0xffff0025);
+            expect(poll(query, DATA_OUT, 4, 0)).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(37);
+            expect(getD3D9QueryLedger().ready).toBe(ready + 3 * (i + 1));
+        }
 
         // A new generation needs its own ship: its first FLUSH goes to the thunk again.
         expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_BEGIN)).toBe(D3D_OK);

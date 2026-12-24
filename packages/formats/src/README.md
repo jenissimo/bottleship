@@ -32,8 +32,8 @@ synthesis) lives in the host (`worker/runtime/gog-import/`) and is injected via 
 ## Native codecs (WASM)
 
 Heavy decompression runs in `public/unpack-streaming.wasm` (Rust, `tools/build-unpack-streaming`), shared by
-all readers. Rebuild with `bun run build:unpack-streaming` (needs `rustup target add
-wasm32-unknown-unknown`); the artifact is committed. Supported: LZMA1/LZMA2 (Inno) and
+all readers. Rebuild with `bun run build:unpack-streaming` (needs rustup, which installs the
+pinned compiler); the artifact is committed. Supported: LZMA1/LZMA2 (Inno) and
 **srep** — FreeArc's long-range dedup filter (Bulat Ziganshin's SREP, FUTURE_LZ v3).
 
 The srep + LZMA decode is verified byte-exact against references compiled with MSVC: the
