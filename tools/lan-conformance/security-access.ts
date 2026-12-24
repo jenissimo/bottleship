@@ -49,6 +49,12 @@ async function joined(port:number,room:string,node:number){
 async function floodClose(c:Socket) {
     const closed=event(c,"disconnect");for(let i=0;i<6;i++)c.emit("unknown",i);await closed;
 }
+/** Poll until a packet with this event arrives: one response may hold only the packets queued so far. */
+async function pollFor(url:string,name:string):Promise<void>{
+    const poll=async()=>{const r=await fetch(url);assert.equal(r.status,200,"Polling for "+name);return r.text();};
+    const seen=async()=>{while(!(await poll()).includes(name));};
+    await finite(seen(),"Polled "+name);
+}
 async function resourceChecks(port:number) {
     const live=await joined(port,"live",10);
     for(let i=0;i<12;i++){const c=await joined(port,"flood-"+i,11);await floodClose(c);}
@@ -76,13 +82,13 @@ async function resourceChecks(port:number) {
     const open=await(await fetch(base)).text(),sid=JSON.parse(open.slice(1)).sid,url=base+"&sid="+encodeURIComponent(sid);
     const auth={version:1,room:"slow",clientId:"synthetic-slow-receiver",node:[2,0,0,0,0,20]};
     assert.equal((await fetch(url,{method:"POST",body:"40"+JSON.stringify(auth)})).status,200);
-    assert((await(await fetch(url)).text()).includes("ready"));
+    await pollFor(url,"ready");
     const sender=await joined(port,"slow",21),gone=event(sender,"disconnect");
     const frame=encodeDatagram(2,Uint8Array.from(auth.node),4000,5000,new Uint8Array(512));
     for(let i=0;i<4;i++)sender.emit("frame",frame);await gone;
-    assert((await(await fetch(url)).text()).includes("peerLeft"),"reserved departure behind a full data queue");
+    await pollFor(url,"peerLeft"); // reserved departure behind a full data queue
     const third=await joined(port,"slow",22);third.emit("frame",frame);
-    assert((await(await fetch(url)).text()).includes("frame"),"slow receiver must accept later traffic");
+    await pollFor(url,"frame"); // a slow receiver must accept later traffic
     for(const c of clients.splice(0))c.disconnect();
     await fetch(url,{method:"POST",body:"1"});
 }
