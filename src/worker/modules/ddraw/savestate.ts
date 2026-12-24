@@ -1,4 +1,5 @@
 import { System } from '../../core/system';
+import { gammaService, type GammaRampData } from '../../core/gamma-service';
 import { savestateParticipants, stateKeys, type FieldPolicy } from '../../savestate/participant';
 import { CaptureRefusal, objectCodecs } from '../../savestate/object-codecs';
 import type { SaveValue } from '../../savestate/value-codec';
@@ -38,7 +39,7 @@ export interface DDrawState {
     textureHandles: Array<{ keys: number[]; entry: SavedTextureHandle }>;
     matrices: number[];
     suppressPresent: boolean;
-    gammaRamp: { red: Float32Array; green: Float32Array; blue: Float32Array; isIdentity: boolean } | null;
+    gammaRamp: GammaRampData | null;
     deferredSurfacePtrFrees: number[];
     bitmapSurfaces: Array<[number, number]>;
 }
@@ -137,9 +138,7 @@ export function captureDDrawState(host: DDrawHost): DDrawState {
             return { keys, entry: structuredClone({ handle, width, height, pitch, format, ...(srcColorKey && { srcColorKey }) }) };
         }),
         suppressPresent: c.suppressPresent,
-        gammaRamp: c.gammaRamp
-            ? { red: c.gammaRamp.red.slice(), green: c.gammaRamp.green.slice(), blue: c.gammaRamp.blue.slice(), isIdentity: c.gammaRamp.isIdentity }
-            : null,
+        gammaRamp: gammaService.captureRamp(),
         deferredSurfacePtrFrees: [...c.deferredSurfacePtrFrees],
         bitmapSurfaces: [...host.bitmapSurfaces()],
     };
@@ -176,9 +175,7 @@ export function restoreDDrawState(host: DDrawHost, s: DDrawState): void {
         }
     }
     c.suppressPresent = s.suppressPresent;
-    c.gammaRamp = s.gammaRamp
-        ? { red: s.gammaRamp.red.slice(), green: s.gammaRamp.green.slice(), blue: s.gammaRamp.blue.slice(), isIdentity: s.gammaRamp.isIdentity }
-        : undefined;
+    if (s.gammaRamp) gammaService.restoreRamp(s.gammaRamp);
     c.deferredSurfacePtrFrees = [...s.deferredSurfacePtrFrees];
     const bitmaps = host.bitmapSurfaces();
     bitmaps.clear();
