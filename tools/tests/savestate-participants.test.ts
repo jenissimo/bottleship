@@ -38,6 +38,8 @@ import { resetPointerCookie } from "../../src/worker/modules/kernel32/exception"
 import { resetIoCompletionWaiters, resetSyncState } from "../../src/worker/modules/kernel32/sync";
 import { resetVistaRuntimeState } from "../../src/worker/modules/kernel32/vista-runtime";
 import { resetProcessApiState } from "../../src/worker/modules/kernel32/process/process";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { exports as fileIoExports } from "../../src/worker/modules/kernel32/file-io";
 import { resetVistaSystemState } from "../../src/worker/modules/kernel32/process/vista-system";
 import { resetActCtxState } from "../../src/worker/modules/kernel32/process/actctx";
 import { getVirtualProcessManager } from "../../src/worker/modules/kernel32/process/virtual-process-manager";
@@ -348,6 +350,18 @@ describe("kernel32 refusals", () => {
         expect(handle).not.toBe(0xffffffff);
         expect(() => captureKernel32State()).toThrow("toolhelp snapshots");
         resetProcessApiState();
+        expect(() => captureKernel32State()).not.toThrow();
+    });
+
+    test("a toolhelp snapshot stays open until its last handle closes", () => {
+        resetProcessApiState();
+        const mem = new Uint8Array(0x1000);
+        const provider = SystemResourceProvider.getInstance();
+        const handle = processExports.CreateToolhelp32Snapshot!({} as never, mem, [2, 0]) as number;
+        const alias = provider.registerKernelObject(provider.getKernelObject(handle));
+        expect(fileIoExports.CloseHandle!({} as never, mem, [handle])).toBe(1);
+        expect(() => captureKernel32State()).toThrow("toolhelp snapshots");
+        expect(fileIoExports.CloseHandle!({} as never, mem, [alias])).toBe(1);
         expect(() => captureKernel32State()).not.toThrow();
     });
 });

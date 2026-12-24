@@ -111,9 +111,9 @@ interface ToolhelpSnapshot {
     moduleIdx: number;
 }
 
-/** Active snapshots keyed by handle. Cleaned up on access if handle was closed. */
+/** Open snapshots keyed by their kernel object, which every duplicated handle shares. */
 // @refuse(open toolhelp snapshots are not part of a v1 savestate)
-const toolhelpSnapshots = new Map<number, ToolhelpSnapshot>();
+const toolhelpSnapshots = new Map<object, ToolhelpSnapshot>();
 
 export function resetProcessApiState(): void {
     currentPriorityClass = NORMAL_PRIORITY_CLASS;
@@ -138,11 +138,13 @@ export function restoreProcessApiState(state: { priorityClass: number; execution
 }
 
 function getSnapshot(handle: number): ToolhelpSnapshot | null {
-    const snap = toolhelpSnapshots.get(handle);
-    if (snap) return snap;
-    // Handle may have been closed via CloseHandle — clean up stale entry
-    toolhelpSnapshots.delete(handle);
-    return null;
+    const object = SystemResourceProvider.getInstance().getKernelObject(handle);
+    return (object && toolhelpSnapshots.get(object)) ?? null;
+}
+
+/** CloseHandle: the snapshot goes with the last handle to it. */
+export function forgetClosedToolhelpSnapshot(object: object): void {
+    if (SystemResourceProvider.getInstance().kernelObjectReferenceCount(object) === 0) toolhelpSnapshots.delete(object);
 }
 
 /** Write PROCESSENTRY32 to guest memory. Returns TRUE/FALSE ThunkResult. */
@@ -2422,12 +2424,13 @@ export const exports: Record<string, ThunkImplementation> = {
         };
 
         const resourceProvider = SystemResourceProvider.getInstance();
-        const handle = resourceProvider.registerKernelObject({ kind: 'toolhelp_snapshot' });
+        const object = { kind: 'toolhelp_snapshot' as const };
+        const handle = resourceProvider.registerKernelObject(object);
         if (!handle) {
             System.getInstance().scheduler.setLastError(ERROR_NO_SYSTEM_RESOURCES);
             return 0xFFFFFFFF;
         }
-        toolhelpSnapshots.set(handle, snap);
+        toolhelpSnapshots.set(object, snap);
 
         Logger.log(LogCategory.KERNEL32,
             `CreateToolhelp32Snapshot(flags=0x${dwFlags.toString(16)}, pid=${th32ProcessID}) -> 0x${handle.toString(16)} ` +
