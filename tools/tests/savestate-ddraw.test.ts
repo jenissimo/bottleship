@@ -18,6 +18,7 @@ import {
     restoreDDrawState, type DDrawHost, type DDrawState,
 } from "../../src/worker/modules/ddraw/savestate";
 import type { DDrawContext } from "../../src/worker/modules/ddraw/context";
+import { gammaService } from "../../src/worker/core/gamma-service";
 import { BaseComObject } from "../../src/worker/core/com/base-com-object";
 import { System } from "../../src/worker/core/system";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
@@ -330,8 +331,16 @@ describe("ddraw participant", () => {
     // makes it THE emulated display mode for the whole process. Left behind, every later
     // file that asks for the screen size (GetSystemMetrics, the ClipCursor clamp) reads 640x480.
     let savedMode: System["emulatedDisplayMode"] = null;
-    beforeEach(() => { savedMode = System.getInstance().emulatedDisplayMode; });
-    afterEach(() => { System.getInstance().emulatedDisplayMode = savedMode; });
+    let savedRamp: ReturnType<typeof gammaService.captureRamp> = null;
+    beforeEach(() => {
+        savedMode = System.getInstance().emulatedDisplayMode;
+        savedRamp = gammaService.captureRamp();
+        gammaService.restoreRamp(null);
+    });
+    afterEach(() => {
+        System.getInstance().emulatedDisplayMode = savedMode;
+        gammaService.restoreRamp(savedRamp);
+    });
 
     function host(extra: Partial<DDrawContext> = {}, states: DirectDrawSurfaceState[] = []): DDrawHost & { ctx: DDrawContext } {
         const ctx = {
@@ -358,6 +367,37 @@ describe("ddraw participant", () => {
         const h = fresh();
         restoreDDrawState(h, structuredClone(first));
         expect(bytes(captureDDrawState(h))).toBe(bytes(first));
+    });
+
+    const guestRamp = () => {
+        const mem = new Uint8Array(16 + 1536);
+        const words = new Uint16Array(mem.buffer, 16, 768);
+        for (let i = 0; i < 768; i++) words[i] = Math.min(65535, (i & 255) * 200 + (i >> 8) * 1000);
+        return mem;
+    };
+
+    const readRamp = () => {
+        const mem = new Uint8Array(16 + 1536);
+        expect(gammaService.writeToGuest(mem, 16)).toBe(true);
+        return mem;
+    };
+
+    test("a gamma ramp the guest set comes back after a restore into a fresh worker", () => {
+        const ramp = guestRamp();
+        expect(gammaService.applyFromGuest(ramp, 16)).toBe(true);
+        const saved = structuredClone(captureDDrawState(host()));
+        gammaService.restoreRamp(null);
+        restoreDDrawState(fresh(), saved);
+        expect(readRamp()).toEqual(ramp);
+    });
+
+    test("a save without a gamma ramp leaves the current ramp alone", () => {
+        const saved = structuredClone(captureDDrawState(host()));
+        expect(saved.gammaRamp).toBeNull();
+        const ramp = guestRamp();
+        gammaService.applyFromGuest(ramp, 16);
+        restoreDDrawState(fresh(), saved);
+        expect(readRamp()).toEqual(ramp);
     });
 
     test("the session loader migrates a DirectDraw v1 section within the same build", async () => {
