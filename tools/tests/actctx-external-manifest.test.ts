@@ -1,31 +1,23 @@
-import { afterEach, expect, test } from "bun:test";
-import { System } from "../../src/worker/core/system";
-import { readExternalManifest } from "../../src/worker/modules/kernel32/process/actctx";
-
-const system = System.getInstance() as any;
-const saved = { process: system.process, fileSystem: system.fileSystem };
-afterEach(() => { system.process = saved.process; system.fileSystem = saved.fileSystem; });
+import { expect, test } from "bun:test";
+import { readManifestBeside } from "../../src/worker/core/side-by-side";
 
 function install(files: Record<string, string>) {
     const opened: string[] = [];
-    system.process = { moduleRegistry: { getByBase: (base: number) => (base === 0x400000 ? { path: "C:\\Game.exe" } : undefined) } };
-    system.fileSystem = {
+    const vfs = {
         open: async (path: string) => { opened.push(path); return path in files ? { path } : null; },
         getFileSize: (path: string) => files[path]?.length ?? 0,
         read: async (h: { path: string }) => new TextEncoder().encode(files[h.path]),
-    };
-    return opened;
+    } as unknown as Parameters<typeof readManifestBeside>[0];
+    return { vfs, opened };
 }
 
 test("the manifest beside the executable is read when the image embeds none", async () => {
     const xml = '\uFEFF<assembly><dependency><dependentAssembly><assemblyIdentity name="Microsoft.VC80.CRT"/></dependentAssembly></dependency></assembly>';
-    const opened = install({ "C:/Game.exe.manifest": xml });
-    expect(await readExternalManifest(0x400000)).toBe(xml.slice(1));
+    const { vfs, opened } = install({ "C:/Game.exe.manifest": xml });
+    expect(await readManifestBeside(vfs, "C:\\Game.exe")).toBe(xml.slice(1));
     expect(opened).toEqual(["C:/Game.exe.manifest"]);
 });
 
-test("no file, or an unknown module, gives no manifest", async () => {
-    install({});
-    expect(await readExternalManifest(0x400000)).toBeUndefined();
-    expect(await readExternalManifest(0x10000000)).toBeUndefined();
+test("no file gives no manifest", async () => {
+    expect(await readManifestBeside(install({}).vfs, "C:\\Game.exe")).toBeUndefined();
 });

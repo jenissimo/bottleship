@@ -43,6 +43,7 @@ import { applyBaseRelocations } from './pe-relocations';
 import { nameOrdinalImports, readExportNameDirectory, shippedExportNames } from './pe-export-names';
 import { normalizeDllBaseName, resolveThunkedDllAlias } from './dll-aliases';
 import { dllSearchDirectories } from './dll-search-order';
+import { SideBySideAssemblies, readManifestBeside, readManifestFromModule } from './side-by-side';
 
 export interface LoadedModule {
     baseAddress: number;
@@ -125,6 +126,7 @@ export class PELoader {
     private apiRegistry: APIRegistry;
     private moduleRegistry: ModuleRegistry | null = null;
     private vfs: VirtualFileSystem | null = null;
+    private readonly sideBySide = new SideBySideAssemblies();
 
     /**
      * DLLs that must NOT be loaded as real x86 code. Their native code uses OS features
@@ -678,6 +680,10 @@ export class PELoader {
 
         // Process Imports (now async to support real DLL loading)
         const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
+        this.sideBySide.reset();
+        const exePath = system.executablePath || `C:\\${system.executableName}`;
+        this.bindManifest(readManifestFromModule(this.memory, baseAddress)
+            ?? (this.vfs && await readManifestBeside(this.vfs, exePath)), exePath);
         // One C runtime for the whole process, decided before the first import is bound.
         await this.planProcessCrtBinding(system.executableName || 'exe', peData);
         if (importDirRVA !== 0) {
@@ -1014,6 +1020,7 @@ export class PELoader {
             // Process DLL's own imports (recursive)
             // Native DLLs importing thunked modules (kernel32, user32, dinput, etc.)
             // get HLE thunk stubs patched into their IAT.
+            this.bindManifest(readManifestFromModule(this.memory, baseAddress), dllPath);
             const importDirRVA = peView.getUint32(optHeaderPtr + 104, true);
             if (importDirRVA !== 0) {
                 Logger.warn(LogCategory.SYSTEM,
@@ -1416,9 +1423,21 @@ export class PELoader {
         return null;
     }
 
+    /** Side-by-side DLLs of one image, bound before its imports are. */
+    private bindManifest(manifestXml: string | null | undefined, imagePath: string): void {
+        if (!manifestXml || !this.vfs) return;
+        this.sideBySide.add(manifestXml, imagePath.slice(0, imagePath.lastIndexOf('\\') + 1), this.vfs);
+    }
+
+    /** The shipped file a manifest redirects this DLL name to, or null. */
+    sideBySidePath(dllFileName: string): string | null {
+        return this.sideBySide.find(dllFileName);
+    }
+
     /**
      * Find DLL path in VFS (case-insensitive search)
-     * Search order: 1. Application directory (same as EXE), 2. C:\ root, 3. Windows system directories
+     * Search order: 1. The side-by-side assembly a manifest names, 2. Application directory (same as EXE),
+     * 3. C:\ root, 4. Windows system directories
      */
     /** VFS path of a DLL by the Windows search order, or null. Public because HLE
      *  modules that shadow a shipped DLL still need the file (e.g. to read its
@@ -1455,6 +1474,12 @@ export class PELoader {
             Logger.verbose(LogCategory.SYSTEM,
                 `[PE] findDllPath("${dllName}"): absolute path ${candidatePath} not found`);
             return null;
+        }
+
+        const assemblyFile = this.sideBySide.find(dllFileName);
+        if (assemblyFile) {
+            Logger.log(LogCategory.SYSTEM, `[PE] findDllPath("${dllName}"): side-by-side ${assemblyFile}`);
+            return assemblyFile;
         }
 
         const searchPaths = (searchDirectories ?? this.getDllSearchDirectories(loadFlags))
