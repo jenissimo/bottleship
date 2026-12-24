@@ -6,7 +6,7 @@ import { deflate } from "pako";
 import { writeZipStream } from "@bottleship/formats/wgb/zip-stream";
 import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { UnpackDecoder, UNPACK_STORE, UNPACK_LZMA1 } from "@bottleship/formats/unpack";
-import { extractInno, type InnoParseResult } from "@bottleship/formats/inno";
+import { extractInno, MultiSliceReader, parseSliceFile, type InnoParseResult } from "@bottleship/formats/inno";
 import { CompressionMethod } from "@bottleship/formats/inno/header";
 import { decompressChunkStream } from "@bottleship/formats/inno/chunk-reader";
 import { ExtractionArena, orderInstallerParts } from "../../src/worker/runtime/filesystem/installer-opfs";
@@ -150,6 +150,24 @@ test("Galaxy segment assembly streams zlib, hashes in file order, and fans out d
     expect(maxRead).toBeLessThanOrEqual(256 * 1024); expect(closed).toBe(1);
 });
 
+test("a chunk longer than its first slice is read on through the following slices", () => {
+    const payload = new Uint8Array(900_001).map((_, i) => i * 31 & 255);
+    const chunk = Buffer.concat([new Uint8Array([0x7a, 0x6c, 0x62, 0x1a]), payload]);
+    // Cuts away from the 256 KiB read blocks: reads start before, across and behind each border.
+    const cuts = [0, 100_000, 300_007, 700_000, chunk.length];
+    const slices = cuts.slice(1).map((end, i) => {
+        const header = Buffer.alloc(12); header.write("idska32\x1a", "latin1"); header.writeUInt32LE(12 + end - cuts[i]!, 8);
+        return parseSliceFile(Buffer.concat([header, chunk.subarray(cuts[i]!, end)]));
+    });
+    const reader = new MultiSliceReader(slices), out: Uint8Array[] = [];
+    decompressChunkStream(reader, { firstSlice: 0, sortOffset: 12, chunkSize: payload.length,
+        compression: CompressionMethod.Stored, encrypted: false }, decoder, bytes => { out.push(bytes.slice()); return true; });
+    expect(Buffer.concat(out).equals(Buffer.from(payload))).toBe(true);
+    for (const at of [99_999, 100_000, 100_001, 300_006, 300_007, 300_008, 700_000, chunk.length - 5]) {
+        expect([...reader.readSpan(0, 12 + at, 5)]).toEqual([...chunk.subarray(at, at + 5)]);
+    }
+    expect(() => reader.readSpan(0, 12 + chunk.length, 1)).toThrow("missing data slice 4");
+});
 function innoZlibChunk(payload: Uint8Array, declaredSize = payload.length) {
     const bytes = Buffer.concat([new Uint8Array([0x7a, 0x6c, 0x62, 0x1a]), payload]);
     const reads: number[] = [];

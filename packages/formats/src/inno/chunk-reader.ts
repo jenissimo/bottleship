@@ -104,6 +104,8 @@ export function parseSliceFile(bytes: Uint8Array): SliceData {
  * Multi-part reader over external `.bin` slices (slice.cpp `slice_reader::read`):
  * data in slice N lives at [SLICE_HEADER_SIZE, sliceSize); when a span exhausts the
  * current slice it continues at the data start (after the header) of slice N+1.
+ * `offset` counts from the chunk's first slice, so for a later part of a long chunk it
+ * may lie past that slice's end; the excess carries over into the following slices.
  */
 export class MultiSliceReader implements SliceSource {
     constructor(private readonly slices: SliceData[]) {}
@@ -120,13 +122,10 @@ export class MultiSliceReader implements SliceSource {
                     `missing data slice ${slice} (drop all installer parts: setup.exe + every setup-*.bin)`,
                 );
             }
-            if (pos > s.sliceSize) {
-                throw new InnoFormatError(`slice read out of bounds: ${pos} > ${s.sliceSize} (slice ${slice})`);
-            }
             const remaining = s.sliceSize - pos;
             if (remaining <= 0) {
                 slice++;
-                pos = SLICE_HEADER_SIZE;
+                pos = SLICE_HEADER_SIZE - remaining;
                 continue;
             }
             const take = Math.min(remaining, length - written);
