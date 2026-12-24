@@ -52,7 +52,7 @@ import {
     captureRecordingDevices, registerPixelShaderObject, registerStateBlockObject, registerVertexDeclObject,
     registerVertexShaderObject, restoreRecordingDevices,
 } from "./state";
-import { captureQueries, restoreQuery, type SavedQuery } from "./query";
+import { captureQueries, isMeasured, restoreQuery, settleQueries, verifySavedQuery, type SavedQuery } from "./query";
 import { captureSwapChains, restoreSwapChains, type SavedSwapChains } from "./swapchain";
 import { captureExState, restoreExState, type SavedExState } from "./ex";
 import { captureResourceContract, restoreResourceContract, type SavedContract } from "./resource-contract";
@@ -276,7 +276,7 @@ export const D3D9_SCHEMA = {
         stateBlock: stateKeys<SavedStateBlock>({ ptr: true, devicePtr: true, blockType: true, entries: true }),
         query: stateKeys<SavedQuery>({
             ptr: true, devicePtr: true, type: true, issued: true, occlusionBeginDraws: true, occlusionEndDraws: true,
-            disjointBeginTime: true, disjointEndTime: true,
+            disjointBeginTime: true, disjointEndTime: true, measurement: true,
         }),
         swapChains: stateKeys<SavedSwapChains>({ chains: true, presentation: true }),
         ex: stateKeys<SavedExState>({ maxFrameLatencies: true, objects: true, devices: true }),
@@ -315,6 +315,8 @@ function name32(ptr: number): string {
     return `0x${(ptr >>> 0).toString(16)}`;
 }
 
+const QUERY_RESULT_WAIT_MS = 1000;
+
 export async function prepareD3D9(): Promise<void> {
     readbackResult = null;
     d3d9SplitFlush();
@@ -329,6 +331,7 @@ export async function prepareD3D9(): Promise<void> {
             result.problems.push({ devicePtr, what: "the GPU contents", why: e instanceof Error ? e.message : String(e) });
         }
     }
+    await settleQueries(QUERY_RESULT_WAIT_MS);
     readbackResult = result;
 }
 
@@ -596,6 +599,7 @@ export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes
 }
 
 export function verifyD3D9(state: D3D9SavedState, blob: BlobSource): void {
+    for (const q of state.queries) verifySavedQuery(q);
     eachSavedBlob(state, (hash, bytes, what) => {
         let data: Uint8Array;
         try {
@@ -856,15 +860,24 @@ function splitEncodeErrors(): number {
     return n;
 }
 
+/** Before v11 only a result the guest had already read could be saved, and its value was dropped:
+ *  reading it again answers NOTAVAILABLE instead of waiting for a GPU that was never asked. */
+function withoutQueryResults(saved: SaveValue): SaveValue {
+    const state = saved as Record<string, SaveValue>;
+    return { ...state, queries: (state.queries as Array<Record<string, SaveValue>>).map(q => (
+        { ...q, measurement: q.issued === true && isMeasured(q.type as number) ? false : null }
+    )) };
+}
+
 /** Before v10 a device with depth-stencil contents was refused, so no older section has any. */
 function withoutDepthContents(saved: SaveValue): SaveValue {
-    const state = saved as Record<string, SaveValue>;
+    const state = withoutQueryResults(saved) as Record<string, SaveValue>;
     return { ...state, devices: (state.devices as Array<Record<string, SaveValue>>).map(d => ({ ...d, depthContents: [] })) };
 }
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 10, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 11, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
         migrations: {
@@ -883,6 +896,7 @@ export function registerD3D9Participant(): () => void {
             // v9 classified the pipeline variants and the per-slot sampler values, all derived.
             8: { schemaHash: "6439ff8a3e14ed28", migrate: withoutDepthContents },
             9: { schemaHash: "739cb597ecc952eb", migrate: withoutDepthContents },
+            10: { schemaHash: "36436ef963f14a5d", migrate: withoutQueryResults },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),
