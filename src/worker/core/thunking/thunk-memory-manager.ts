@@ -58,7 +58,7 @@ export interface ThunkMemoryRegions {
     /** Tier-0 write-buffer ring (THUNK_DATA): filled by JMP trampolines, drained at flush triggers */
     writeBufControlAddr: number;      // WBUF_HEAD u32 at [+0], WBUF_OVERFLOW u32 at [+4]
     writeBufDataBase: number;         // ring buffer data (writeBufControlAddr + 16)
-    writeBufCapacity: number;         // 256 * 1024 bytes
+    writeBufCapacity: number;         // bytes
     writeBufTrampolineBase: number;   // base of trampolines in spin loop page at +0x400
     /** Per-(argCount,convention) trampoline addresses: idx = (argCount-1)*2 + (isStdcall ? 0 : 1) */
     writeBufTrampolineAddrs: number[];
@@ -205,9 +205,10 @@ export class ThunkMemoryManager {
         }
 
         // Allocate Tier-0 write-buffer ring in THUNK_DATA.
-        // Control block (16B) + ring data (256KB) are adjacent.
+        // Control block (16B) + ring data are adjacent. A full ring traps and is drained, so its
+        // size bounds how long recorded calls stay out of the render worker's reach.
         const WBUF_CTRL_ALIGN = 16;
-        const WBUF_DATA_CAP = 512 * 1024;
+        const WBUF_DATA_CAP = 128 * 1024;
         const writeBufControlAddr = memoryManager.alloc(WBUF_CTRL_ALIGN + WBUF_DATA_CAP, 'THUNK_DATA');
         const writeBufDataBase = writeBufControlAddr + WBUF_CTRL_ALIGN;
         const writeBufTrampolineBase = spinLoopAddress + 0x400; // spare space in spin-loop page
