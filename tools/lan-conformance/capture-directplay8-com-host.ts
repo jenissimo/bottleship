@@ -137,7 +137,7 @@ try{
  const game=join(root,"game");mkdirSync(game);copyFileSync(exe,join(game,"lan-oracle.exe"));
  for(const mode of ["accept","reject"]){
   const bundle=join(root,"host-"+mode+"-"+nonce+".wgb");
-  const pack=Bun.spawnSync([process.execPath,"tools/make-wgb.ts",game,bundle,"--exe","lan-oracle.exe","--args",mode==="reject"?"--host --reject":"--host","--name","DP8 COM Host "+mode,"--game-id","app:lan-conformance","--ram","128","--os","winxp"],{stdout:"pipe",stderr:"pipe"});
+  const pack=Bun.spawnSync([process.execPath,"tools/make-wgb.ts",game,bundle,"--install-dir", "C:\\", "--exe","lan-oracle.exe","--args",mode==="reject"?"--host --reject":"--host","--name","DP8 COM Host "+mode,"--game-id","app:lan-conformance","--ram","128","--os","winxp"],{stdout:"pipe",stderr:"pipe"});
   writeFileSync(join(root,"pack-"+mode+".stdout.txt"),pack.stdout);writeFileSync(join(root,"pack-"+mode+".stderr.txt"),pack.stderr);
   if(pack.exitCode)throw Error("COM Host bundle failed: "+mode);
   const deleteOnBoot=["lan-oracle.bin","host-progress.bin","callback-header.bin","callback-rows.bin","host-ready.bin","host-admission-done.bin","peer-admission-done.bin","exchange-ready.bin","send-go.bin","exchange-done.bin","peer-close-go.bin","host-peer-closed.bin","host-close-go.bin","done.bin","watchdog.bin"].map(name=>"C:\\\\"+name);

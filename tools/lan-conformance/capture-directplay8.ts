@@ -234,7 +234,7 @@ try {
                 if (compileGuest.exitCode) throw new Error(new TextDecoder().decode(compileGuest.stderr));
                 const bundle = join(directory, "native-discovery-" + transport + ".wgb");
                 for (const command of [
-                    [process.execPath, "tools/make-wgb.ts", game, bundle, "--exe", "lan-oracle.exe", "--name", "Native DP8 " + transport, "--game-id", "app:lan-conformance", "--ram", "128"],
+                    [process.execPath, "tools/make-wgb.ts", game, bundle, "--install-dir", "C:\\", "--exe", "lan-oracle.exe", "--name", "Native DP8 " + transport, "--game-id", "app:lan-conformance", "--ram", "128"],
                     [process.execPath, "tools/wgb.ts", "patch-manifest", bundle, "emulator.deleteOnBoot", JSON.stringify(["C:\\\\lan-oracle.bin"])],
                 ]) { const result = Bun.spawnSync(command, { stdout: "inherit", stderr: "inherit" }); if (result.exitCode) throw new Error("Native discovery guest bundle failed"); }
                 const buildPath = join(game, "build.json"), reference = join(directory, process.argv.includes("--guest-connect") ? "wire-connect.bin" : "wire-client.bin");

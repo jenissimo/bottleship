@@ -43,7 +43,7 @@ export async function main(args:string[]):Promise<void> {
             if(answer.exitCode!==0)throw Error(name+" failed with exit "+answer.exitCode);
             return answer;
         };
-        await run("pack",["tools/make-wgb.ts",game,bundle,"--exe","lan-oracle.exe","--name",config.name+" conformance","--game-id","app:lan-conformance","--ram","128","--os",guestOs]);
+        await run("pack",["tools/make-wgb.ts",game,bundle,"--install-dir", "C:\\", "--exe","lan-oracle.exe","--name",config.name+" conformance","--game-id","app:lan-conformance","--ram","128","--os",guestOs]);
         await run("patch",["tools/wgb.ts","patch-manifest",bundle,"emulator.deleteOnBoot",JSON.stringify(["C:\\lan-oracle.bin","C:\\checkpoint.bin","C:\\udp-port-audit.bin"])]);
         const embedded=await run("embedded-pe",["tools/wgb.ts","cat",bundle,"rom/lan-oracle.exe"]);
         if(sha256(embedded.stdout)!==proof.executableSha256)throw Error("Embedded PE differs from native PE");

@@ -312,7 +312,7 @@ test('iso-to-wgb discovers MSI media and packs installed filenames', async () =>
         const result = Bun.spawnSync([process.execPath, 'tools/iso-to-wgb.ts', image, output, '--exe', 'Binaries/Demo.exe', '--name', 'Test MSI'], {stdout: 'pipe', stderr: 'pipe'});
         expect({exitCode: result.exitCode, stderr: result.exitCode ? new TextDecoder().decode(result.stderr) : ''}).toEqual({exitCode: 0, stderr: ''});
         const zip = new ZipArchive(new BufferSource(readFileSync(output))); await zip.init();
-        expect(await zip.readEntry(zip.getEntry('rom/Binaries/Demo.exe')!)).toEqual(payload);
-        expect(zip.getEntry('rom/GAME.MSI')).toBeUndefined();
+        expect(await zip.readEntry(zip.getEntry('rom/Games/app-test-msi/Binaries/Demo.exe')!)).toEqual(payload);
+        expect(zip.listEntries().some(e => /GAME\.MSI$/i.test(e.name))).toBe(false);
     } finally {rmSync(dir, {recursive: true, force: true});}
 });

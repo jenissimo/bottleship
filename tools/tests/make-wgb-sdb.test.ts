@@ -32,7 +32,7 @@ function cleanup(root: string): void {
 }
 
 async function makeWgb(game: string, output: string, extra: string[]) {
-    const child = Bun.spawn(["bun", "tools/make-wgb.ts", game, output, "--game-id", "app:sdb-fixture", "--exe", "Game.exe", ...extra],
+    const child = Bun.spawn(["bun", "tools/make-wgb.ts", game, output, "--install-dir", "C:\\", "--game-id", "app:sdb-fixture", "--exe", "Game.exe", ...extra],
         { stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr };

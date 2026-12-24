@@ -18,6 +18,17 @@ export function normalizeInstallDir(value: string): string {
     return "C:\\" + parts.join("\\");
 }
 
+/** Where a game goes that comes without an installer record. Named by its stable id, so a
+ *  repack keeps the paths its saves and registry values hold. */
+export function defaultGameDir(gameId: string): string {
+    return normalizeInstallDir("C:\\Games\\" + gameId.replace(/[^a-z0-9._-]+/gi, "-"));
+}
+
+/** The bundle folder of a guest directory on C:, with its trailing slash. */
+export function romPrefixOf(installDir: string): string {
+    return "rom/" + (installDir.length > 3 ? installDir.slice(3).replace(/\\/g, "/") + "/" : "");
+}
+
 function defaultInstallDir(opts: SynthOptions): string {
     const gog = parseGogGameInfo(opts.gameFiles);
     if (gog.gameId && /^\d+$/.test(gog.gameId)) return "C:\\Games\\gog-" + gog.gameId;
@@ -41,7 +52,7 @@ export function synthesizeInstallerManifest(opts: SynthOptions) {
     // root payload layout unless it also opts into --install-dir.
     const installDir = normalizeInstallDir(opts.cli?.installDir
         ?? (opts.cli?.regInstall !== undefined ? "C:\\" : defaultInstallDir(opts)));
-    const romPrefix = "rom/" + (installDir.length > 3 ? installDir.slice(3).replace(/\\/g, "/") + "/" : "");
+    const romPrefix = romPrefixOf(installDir);
     const synth = synthesizeManifest({ ...opts, cli: { ...opts.cli, regInstall: opts.cli?.regInstall ?? installDir } });
     const entry = String(synth.manifest.entrypoint);
     if (!entry.startsWith("rom/")) throw new Error("Installer entrypoint must be below rom/");

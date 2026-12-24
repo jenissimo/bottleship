@@ -17,6 +17,6 @@ foreach ($probeMode in 0,1,2,3) {
     if ($LASTEXITCODE) { throw "link failed for $probeName" }
 }
 foreach ($probe in @(@('waiting', 'parent'), @('exiting', 'parent-exit'), @('chain', 'parent-chain'))) {
-    & bun "$PSScriptRoot\make-wgb.ts" $probeDir "$probeRoot\$($probe[0]).wgb" --exe "$($probe[1]).exe" --name "Live child $($probe[0]) probe" --game-id "app:live-child-$($probe[0])-v1" --ram 1024
+    & bun "$PSScriptRoot\make-wgb.ts" $probeDir "$probeRoot\$($probe[0]).wgb" --install-dir 'C:\' --exe "$($probe[1]).exe" --name "Live child $($probe[0]) probe" --game-id "app:live-child-$($probe[0])-v1" --ram 1024
     if ($LASTEXITCODE) { throw "packing failed for $($probe[0])" }
 }

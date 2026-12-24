@@ -172,7 +172,7 @@ async function packBundle(caseId: string, scriptPath: string, work: string, dele
     cpSync(exe, join(gameDir, "lanprobe.exe"));
     cpSync(scriptPath, join(gameDir, "case.lp"));
     const gameId = fsTag ? `app:lan-conformance-${fsTag}` : "app:lan-conformance";
-    const pack = Bun.spawnSync([bun, "tools/make-wgb.ts", gameDir, bundle,
+    const pack = Bun.spawnSync([bun, "tools/make-wgb.ts", gameDir, bundle, "--install-dir", "C:\\",
         "--exe", "lanprobe.exe", "--name", `lanprobe ${caseId}`, "--game-id", gameId,
         "--ram", "128", "--args", "C:\\case.lp C:\\case.log",
     ], { cwd: root, stdout: "inherit", stderr: "inherit" });

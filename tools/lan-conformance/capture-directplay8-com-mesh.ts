@@ -100,7 +100,7 @@ try{
  if(!previous){
   await compile();const ref=await phase("native-reference",false);
   const bundle=join(root,"com-mesh-"+nonce+".wgb");
-  for(const args of [[process.execPath,"tools/make-wgb.ts",join(root,"game"),bundle,"--exe","lan-oracle.exe","--name","Native DP8 COM mesh","--game-id","app:lan-conformance","--ram","128"],[process.execPath,"tools/wgb.ts","patch-manifest",bundle,"emulator.deleteOnBoot",JSON.stringify(["C:\\lan-oracle.bin","C:\\lan-oracle-progress.bin"])]]){const r=Bun.spawnSync(args,{stdout:"inherit",stderr:"inherit"});if(r.exitCode)throw Error("Bundle creation failed");}
+  for(const args of [[process.execPath,"tools/make-wgb.ts",join(root,"game"),bundle,"--install-dir", "C:\\", "--exe","lan-oracle.exe","--name","Native DP8 COM mesh","--game-id","app:lan-conformance","--ram","128"],[process.execPath,"tools/wgb.ts","patch-manifest",bundle,"emulator.deleteOnBoot",JSON.stringify(["C:\\lan-oracle.bin","C:\\lan-oracle-progress.bin"])]]){const r=Bun.spawnSync(args,{stdout:"inherit",stderr:"inherit"});if(r.exitCode)throw Error("Bundle creation failed");}
   const build={fixture:"directplay8-native-com-mesh",root,nonce,ports,bundle,reference:ref.reference,executableSha256:sha(readFileSync(guestExe)),referenceSha256:sha(readFileSync(ref.reference!)),nativePeerExecutableSha256:sha(readFileSync(peerExe)),sourceSha256:sha(readFileSync("tools/lan-conformance/directplay8-com-mesh.c")),peerSourceSha256:sha(readFileSync("tools/lan-conformance/directplay8-com-mesh-peer.c"))};
   save(join(root,"build.json"),build);console.log(JSON.stringify({prepared:join(root,"build.json"),nonce,ports,observations:wordFile(ref.reference!).length-3}));
  }else{

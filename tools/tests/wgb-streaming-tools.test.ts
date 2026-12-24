@@ -103,7 +103,7 @@ test("make-wgb applies filename order and emits a content-addressed copy", async
     writeFileSync(profile, JSON.stringify({ version: 1, size: 1000, granuleBytes: 65536, accesses: [],
         files: [{ entryName: "rom/b.bin", ms: 0, phase: "loading" }, { entryName: "rom/game.exe", ms: 1, phase: "loading" }] }));
     try {
-        const process = Bun.spawn(["bun", "tools/make-wgb.ts", game, output, "--game-id", "app:io-fixture",
+        const process = Bun.spawn(["bun", "tools/make-wgb.ts", game, output, "--install-dir", "C:\\", "--game-id", "app:io-fixture",
             "--order", profile, "--content-addressed"], { stdout: "pipe", stderr: "pipe" });
         const [code, stdout, stderr] = await Promise.all([process.exited, new Response(process.stdout).text(), new Response(process.stderr).text()]);
         expect(code, stderr).toBe(0);

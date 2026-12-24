@@ -19,8 +19,12 @@
  * --disc-dirs to keep each disc under disc1/ disc2/ … instead.
  *
  * Options:
+ *   --install-dir <path>  Guest directory of an installed game: what a detected installer
+ *                         unpacks goes there (default: C:\Games\<game id>). A disc packed
+ *                         as it is stays the root of C:, as it is the root of its drive.
+ *                         `{app}` in --args, --cd-path and --reg-install stands for it.
  *   --name <str>          Display name        (default: volume label of disc 1)
- *   --exe  <str>          Entrypoint exe relative to rom/ (default: auto-detect)
+ *   --exe  <str>          Entrypoint exe relative to the game's directory (default: auto-detect)
  *   --disc-exe <path>    Copy an original executable from the disc to the explicit --exe path
  *                        when an installer stores the rest of the game payload separately
  *   --codepage/--lcid    Guest code page / locale ID (decimal, as in make-wgb)
@@ -31,7 +35,8 @@
  *   --skip-video          Set emulator.skipVideo=true
  *   --cd-path <str>       Guest path the CD-ROM drive (D:\) aliases to, for a title that
  *                         checks for its disc: "C:\" (the disc root), or "C:\discN" with
- *                         --disc-dirs. D: then reports that disc's own volume label.
+ *                         --disc-dirs, or "{app}" for an installed game. D: then reports
+ *                         that disc's own volume label.
  *   --cd-label <str>      Override the volume label D: reports
  *   --disc-dirs           Keep each disc in its own rom/discN/ subtree
  *   --list                Parse + list disc contents, do not pack
@@ -49,6 +54,7 @@ import { IsoImage, readDisc, parseCue, type IsoFileEntry } from "@bottleship/for
 import { detectExeFromPaths } from "@bottleship/repack/gog-filter";
 import { discLabelForCdPath } from "@bottleship/repack/disc-label";
 import { detectInstallShield, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
+import { defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from "@bottleship/repack/installer-layout";
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from "@bottleship/formats/wgb/container-id";
 
 // ---------------------------------------------------------------------------
@@ -338,7 +344,7 @@ function parseArgs(argv: string[]) {
     }
     const flagsWithValue = new Set([
         "--name", "--exe", "--args", "--width", "--height", "--bpp", "--ram", "--os",
-        "--game-id", "--reg-hive", "--reg-path", "--reg-install", "--cd-path", "--cd-label",
+        "--game-id", "--reg-hive", "--reg-path", "--reg-install", "--install-dir", "--cd-path", "--cd-label",
         "--disc-exe", "--codepage", "--lcid",
     ]);
     const positionals: string[] = [];
@@ -556,19 +562,31 @@ const osKey = get("--os") ?? "win98";
 const osVer = OS_PRESETS[osKey];
 if (!osVer) { console.error(`Error: unknown --os "${osKey}" (valid: ${Object.keys(OS_PRESETS).join(", ")})`); process.exit(1); }
 
-// A title that checks its disc reads D:'s label, so D: carries the label of the disc it is.
-const cdPath = get("--cd-path");
-const cdLabel = get("--cd-label")
-    ?? (cdPath ? discLabelForCdPath(cdPath, discs.map((d) => d.volumeLabel), discDirs) : undefined);
-if (cdPath) console.log(`  D: → ${cdPath}${cdLabel ? `, label "${cdLabel}"` : " (not a disc root: no label)"}`);
-
-const entrypoint = `rom/${exeName.replace(/\\/g, "/")}`;
 let gameId = get("--game-id");
 if (gameId && !isValidGameId(gameId)) {
     console.error(`Error: invalid --game-id "${gameId}". Use "<scheme>:<id>" with scheme in {${KNOWN_GAME_ID_SCHEMES.join(", ")}}.`);
     process.exit(1);
 }
-if (!gameId) gameId = deriveGameId({ name, entrypoint });
+if (!gameId) gameId = deriveGameId({ name, entrypoint: `rom/${exeName.replace(/\\/g, "/")}` });
+
+// A disc is the root of a drive; what its installer unpacks never is. A recipe that names a
+// registry install path but no directory was written for the root layout, and keeps it.
+const installDir = normalizeInstallDir(get("--install-dir")
+    ?? (installed && get("--reg-install") === undefined ? defaultGameDir(gameId) : "C:\\"));
+const romPrefix = romPrefixOf(installDir);
+const entrypoint = romPrefix + exeName.replace(/\\/g, "/");
+const expandApp = (text: string) => text.replace(/\{app\}/gi, () => installDir.replace(/\\$/, ""));
+
+// A title that checks its disc reads D:'s label, so D: carries the label of the disc it is.
+// An installed game's directory stands in for its first disc.
+const cdPathFlag = get("--cd-path");
+const cdPath = cdPathFlag === undefined ? undefined : installerGuestPath(installDir, cdPathFlag);
+if (cdPath && installDir !== "C:\\" && /^c:\\*$/i.test(cdPath)) {
+    throw new Error(`--cd-path ${cdPath}: the game is in ${installDir}, not in the root; pass --cd-path "{app}"`);
+}
+const cdLabel = get("--cd-label")
+    ?? (cdPath ? discLabelForCdPath(cdPath === installDir ? "C:\\" : cdPath, discs.map((d) => d.volumeLabel), discDirs) : undefined);
+if (cdPath) console.log(`  D: → ${cdPath}${cdLabel ? `, label "${cdLabel}"` : " (not a disc root: no label)"}`);
 
 const manifest: Record<string, unknown> = {
     formatVersion: 2,
@@ -593,11 +611,11 @@ const manifest: Record<string, unknown> = {
     },
 };
 const gameArgs = get("--args");
-if (gameArgs) manifest.args = gameArgs;
+if (gameArgs) manifest.args = expandApp(gameArgs);
 
 const regPath = get("--reg-path");
 const registry = regPath
-    ? { root: get("--reg-hive") ?? "HKLM", path: regPath, values: [{ name: "InstallPath", type: "REG_SZ", data: get("--reg-install") ?? "C:\\" }] }
+    ? { root: get("--reg-hive") ?? "HKLM", path: regPath, values: [{ name: "InstallPath", type: "REG_SZ", data: expandApp(get("--reg-install") ?? installDir) }] }
     : { root: "HKLM", path: "Software", values: [] };
 
 // --- stream-pack ---
@@ -613,7 +631,7 @@ zip.addBuffer("registry.json", new TextEncoder().encode(JSON.stringify(registry,
 let doneBytes = 0;
 let lastPct = -1;
 for (const e of entries) {
-    zip.addStreaming(`rom/${e.romPath}`, e.size, (writeChunk) => {
+    zip.addStreaming(romPrefix + e.romPath, e.size, (writeChunk) => {
         e.write((chunk) => {
             writeChunk(chunk);
             doneBytes += chunk.length;
@@ -631,6 +649,7 @@ const finalSize = statSync(output!).size;
 console.log(`\n\nCreated ${output}`);
 console.log(`  name:       ${name}`);
 console.log(`  entrypoint: ${entrypoint}`);
+console.log(`  guest dir:  ${installDir}`);
 console.log(`  gameId:     ${gameId}`);
 console.log(`  source:     ${installed ? `${installed.via} installer` : "raw disc filesystem"}`);
 console.log(`  files:      ${entries.length + 2}`);

@@ -54,7 +54,7 @@ run(path.join(sdk,'upstream/bin/wasm-dis.exe'),[path.join(out,'web','pair.wasm')
 fs.writeFileSync(path.join(out,'out','pair.disasm.txt'),run(path.join(sdk,'upstream/bin/llvm-objdump.exe'),['-d','--x86-asm-syntax=intel',path.join(out,'rom','pair.exe')]));
 fs.writeFileSync(path.join(out,'out','pair.headers.txt'),run(path.join(sdk,'upstream/bin/llvm-readobj.exe'),['--file-headers','--sections','--coff-exports','--coff-imports',path.join(out,'rom','pair.exe')]));
 fs.writeFileSync(path.join(out,'rom','pair-service.bin'),'source-pair service fixture\n');
-run(process.env.BUN_EXE || 'bun',['tools/make-wgb.ts',path.join(out,'rom'),path.join(out,'pair.wgb'),
+run(process.env.BUN_EXE || 'bun',['tools/make-wgb.ts',path.join(out,'rom'),path.join(out,'pair.wgb'),'--install-dir','C:\\',
     '--name','Source Pair Lab','--exe','pair.exe','--ram','128','--os','winnt','--args','73 16384 256 0 1 1'],repo);
 const artifacts = ['rom/pair.exe','pair.wgb','web/pair.mjs','web/pair.wasm','web/pair.wat','out/pair.map','out/pair.disasm.txt','out/pair.headers.txt'];
 const manifest = {schema:1,builtAt:new Date().toISOString(),repo,out,emsdk:sdk,msvc:vc,windowsSdk:kv,

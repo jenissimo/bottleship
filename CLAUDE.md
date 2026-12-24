@@ -506,6 +506,10 @@ Tooling:
     packs everything in one step. Use this instead of wgb.ts for creating new bundles.
     Usage: bun tools/make-wgb.ts <game-dir> <output.wgb> [flags: name/exe/resolution/bpp/ram/
            os/registry/args/skip-video/codepages/lcid/create-dirs — see the tool header].
+    INSTALL DIR: a game goes to its own folder (`--install-dir`, default `C:\Games\<game id>`),
+    never to the root of `C:\` — a game that recognizes its folder by a path prefix takes the
+    whole disk for its own there. What belongs to the drive (`Windows\System32`,
+    `Program Files`, `My Documents`) goes in through `--drive <dir>`.
     CRITICAL: Never write registry.json manually with shell heredocs or Write tool —
     backslash escaping is unreliable across editors/linters/hooks. Always use make-wgb
     or JSON.stringify in a script.
