@@ -1,0 +1,135 @@
+/**
+ * Runs bundles one after another, records what each game really played and names what it
+ * lost against earlier runs. Each game gets a new browser profile, the same key presses and
+ * the same time after its first frame, so that two runs reach about the same scenes.
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, parse, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { SOUND_APIS, type SoundRecord } from "../../../src/audio/sound-ledger";
+import { CdpSession, DEFAULT_CDP_PORT, MUTE_SMOKE_RUNS, findTab, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
+import { hostKey } from "../../cdp-keyboard";
+import { hostClick } from "../../cdp-mouse";
+import { describeSound, reportSound, soundFile, type SoundRun } from "../sound-check";
+
+const USAGE = `Usage: bun tools/harness/regression/library-smoke.ts DEV_URL OUTPUT_DIR <bundle.wgb> [...]
+  --before <dir>    an earlier OUTPUT_DIR to compare with; repeat it for several runs
+  --seconds <n>     how long each game runs after its first frame (default 75)
+  --mute-api <api>  drop every sound of this API, to see that the check reports it
+BS_CDP_PORT picks the browser's debugging port. BS_AUDIBLE=1 lets the games be heard.`;
+const { values, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+        before: { type: "string", multiple: true, default: [] },
+        seconds: { type: "string", default: "75" },
+        "mute-api": { type: "string" },
+    },
+});
+const [originArg, out, ...bundles] = positionals;
+const seconds = Number(values.seconds), muteApi = values["mute-api"];
+if (!originArg || !out || bundles.length === 0 || !(seconds > 0)) throw Error(USAGE);
+if (muteApi && !(SOUND_APIS as readonly string[]).includes(muteApi)) throw Error(`--mute-api takes one of: ${SOUND_APIS.join(", ")}`);
+const origin = new URL(originArg).origin;
+const FIRST_FRAME_MS = 240_000;
+const STEP_MS = 5000;
+/** Every second step a click in the corner, where no menu has a button but a film ends, and
+ *  one of these keys. */
+const KEYS = ["Enter", "Enter", "Escape"];
+mkdirSync(out, { recursive: true });
+
+const startLedger = `(async () => {
+    if (!window.__BS__?.harness || !window.__BS__.audioEngine || typeof window.loadApp !== "function") return false;
+    await window.__BS__.harness.soundLedger("start");
+    return true;
+})()`;
+
+/** The engine drops the API's sounds, so every counter behind it sees what a broken path would. */
+const muteApiInPage = `(() => {
+    const engine = window.__BS__.audioEngine, muted = ${JSON.stringify(muteApi)};
+    const { registerBuffer, playEncoded } = engine;
+    engine.registerBuffer = function (id, sab, origin) { return origin?.api === muted ? Promise.resolve() : registerBuffer.call(this, id, sab, origin); };
+    engine.playEncoded = function (payload) { return payload.origin?.api === muted ? Promise.resolve() : playEncoded.call(this, payload); };
+})()`;
+
+const readState = `(async () => {
+    [...document.querySelectorAll("button")].find(b => b.textContent.trim() === "Not now")?.click();
+    const h = window.__BS__?.harness;
+    if (!h) return null;
+    const event = name => { const e = h.lastEvent(name); return e ? name + " " + JSON.stringify(e).slice(0, 300) : undefined; };
+    const state = await h.rpc("state", [["screen"]], { timeoutMs: 3000 }).catch(() => null);
+    return { ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, sound: await h.soundLedger("read") };
+})()`;
+
+async function play(bundle: string, game: string): Promise<SoundRun & { firstFrameMs: number | null }> {
+    const profile = mkdtempSync(join(tmpdir(), "bs-library-smoke-"));
+    const version = await launchOrAttachChrome({ profile, mute: MUTE_SMOKE_RUNS });
+    const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
+    let page: CdpSession | undefined;
+    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, sound: null as SoundRecord | null };
+    try {
+        page = await CdpSession.connect((await findTab("about:blank")).webSocketDebuggerUrl, { timeoutMs: 8000 });
+        await page.send("Page.navigate", { url: origin + "/?game=dev" }, undefined, { timeoutMs: 15_000 });
+        // The dev server may reload the page while it still bundles, which fails the call.
+        for (let left = 120; !await pageEval(page, startLedger, { timeoutMs: 5000 }).catch(() => false); left--) {
+            if (left === 0) throw Error("the page did not come up");
+            await Bun.sleep(500);
+        }
+        if (muteApi) await pageEval(page, muteApiInPage);
+        await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
+        const start = Date.now();
+        let steps = 0;
+        const lastStep = Math.ceil(seconds * 1000 / STEP_MS);
+        while (steps < lastStep && !run.ended) {
+            await Bun.sleep(run.firstFrameMs === null ? 1000 : STEP_MS);
+            const state = await pageEval(page, readState, { timeoutMs: 20_000 });
+            if (!state) continue; // the page reloads when a launcher starts the game itself
+            run.sound = state.sound ?? run.sound;
+            run.ended = state.ended;
+            if (run.firstFrameMs === null) {
+                if (state.frames > 0) run.firstFrameMs = Date.now() - start;
+                else if (Date.now() - start > FIRST_FRAME_MS) run.ended ??= "no frame was drawn";
+                continue;
+            }
+            steps++;
+            if (steps % Math.ceil(lastStep / 3) === 0 || steps === lastStep) await savePicture(page, join(out!, `${game}-${steps * STEP_MS / 1000}s.png`));
+            if (steps % 2 !== 0) continue;
+            await hostClick(page, { x: 2, y: 2 });
+            await hostKey(page, KEYS[(steps / 2 - 1) % KEYS.length]!, 120);
+        }
+    } catch (error) {
+        run.ended ??= String(error).slice(0, 300);
+    } finally {
+        page?.close();
+        await browser.send("Browser.close", {}, undefined, { timeoutMs: 8000 }).catch(() => {});
+        browser.close();
+        await removeProfile(profile);
+    }
+    return run;
+}
+
+async function savePicture(page: CdpSession, file: string): Promise<void> {
+    await screenshot(page, { timeoutMs: 10_000 }).then(data => writeFileSync(file, Buffer.from(data, "base64")), error => console.log(`     no picture: ${error}`));
+}
+
+/** Chrome lets go of its files a little after it has closed the connection. */
+async function removeProfile(profile: string): Promise<void> {
+    for (let left = 10; ; left--) {
+        try { return rmSync(profile, { recursive: true, force: true }); }
+        catch (error) { if (left === 0) return console.log(`     profile left behind: ${error}`); }
+        await Bun.sleep(1000);
+    }
+}
+
+const busy = await fetch(`http://localhost:${DEFAULT_CDP_PORT}/json/version`).then(() => true, () => false);
+if (busy) throw Error(`port ${DEFAULT_CDP_PORT} already belongs to a browser; set BS_CDP_PORT to a free one`);
+for (const bundle of bundles) {
+    const game = parse(bundle).name;
+    const run = await play(resolve(bundle), game);
+    writeFileSync(soundFile(out, game), JSON.stringify(run, null, 2));
+    console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms`);
+    for (const line of describeSound(run.sound)) console.log(`     ${line}`);
+    if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
+}
+console.log(`\nRecords and pictures: ${resolve(out)}`);

@@ -296,6 +296,13 @@ describe("MCI audio files", () => {
         expect(text("open broken.wav alias b")).toBe(296);
         expect(text("open missing.wav alias b")).toBe(275);
         expect(text("status b mode")).toBe(263);
+        const failed = take().filter((message) => message.type === "audio_failure").map((message) => message.payload);
+        expect(failed).toEqual([
+            { origin: { api: "MCI", name: "C:\\music\\broken.mp3" }, reason: "open failed: MCI error 296" },
+            { origin: { api: "MCI", name: "C:\\music\\missing.mp3" }, reason: "open failed: MCI error 275" },
+            { origin: { api: "MCI", name: "broken.wav" }, reason: "open failed: MCI error 296" },
+            { origin: { api: "MCI", name: "missing.wav" }, reason: "open failed: MCI error 275" },
+        ]);
         const [, id] = openFile("song.mp3");
         send(id, PLAY, NOTIFY, [HWND]);
         event("audio_error", played().id, { error: "media error 4" });

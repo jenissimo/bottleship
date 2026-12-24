@@ -85,6 +85,19 @@ const MUSIC = wav(2, 22050, 37);
 const CLICK = wav(0.25, 11025, 11);
 const GUEST_IMAGE = wav(0.5, 44100, 5);
 
+test("a file that is not there is reported with its name", async () => {
+    fileSystem({});
+    const guest = new Guest();
+    await guest.call("BASS_Init", 1, 44100, 0, 0, 0);
+    posted.length = 0;
+    expect(await guest.call("BASS_StreamCreateFile", 0, guest.name("data\\gone.ogg"), 0, 0, 0)).toBe(0);
+    expect(await guest.call("BASS_SampleLoad", 0, guest.name("data\\gone.wav"), 0, 0, 3, 0)).toBe(0);
+    expect(posted).toEqual([
+        { type: "audio_failure", payload: { origin: { api: "BASS", name: "data/gone.ogg" }, reason: "no such file" } },
+        { type: "audio_failure", payload: { origin: { api: "BASS", name: "data/gone.wav" }, reason: "no such file" } },
+    ] as never);
+});
+
 async function played(): Promise<{ guest: Guest; music: number; image: number; click: number; voice: number; once: number }> {
     fileSystem({ "data/music.wav": MUSIC, "data/click.wav": CLICK });
     const guest = new Guest();

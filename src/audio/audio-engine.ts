@@ -434,14 +434,16 @@ export class AudioEngine {
 
   async play(payload: AudioPlayPayload): Promise<void> {
     this.guestPaused.delete(payload.id);
-    await this.startSamples(payload);
+    await this.startSamples({ ...payload, origin: undefined });
   }
 
-  private async startSamples(payload: AudioPlayPayload): Promise<void> {
+  private async startSamples(payload: AudioPlayPayload & { origin: SoundOrigin | undefined }): Promise<void> {
     this.sampleMeta.set(payload.id, { sampleRate: payload.sampleRate });
     await this.ensureReady();
     if (!this.node) return;
-    const origin = this.origins.get(payload.id) ?? UNKNOWN_ORIGIN;
+    // Set again: the end of an earlier play under this id may have cleared it meanwhile.
+    const origin = payload.origin ?? UNKNOWN_ORIGIN;
+    this.origins.set(payload.id, origin);
     this.node.port.postMessage(
       {
         type: "play",
@@ -562,6 +564,7 @@ export class AudioEngine {
           volume: pending.volume,
           pan: pending.pan,
           loopCount: pending.loopCount,
+          origin: pending.origin,
         });
         console.log("BottleShip: Audio decode finished (from cache)", { id: payload.id });
         if (this.onStatusChange) {
@@ -602,6 +605,7 @@ export class AudioEngine {
         volume: pending.volume,
         pan: pending.pan,
         loopCount: pending.loopCount,
+        origin: pending.origin,
       });
       console.log("BottleShip: Audio decode finished (from decode)", { id: payload.id });
       if (this.onStatusChange) {

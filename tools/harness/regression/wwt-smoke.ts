@@ -1,7 +1,7 @@
 /** Boot the migration smoke set from one Vite dev server in an isolated Chrome context. */
 import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CdpSession, DEFAULT_CDP_PORT, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
+import { CdpSession, DEFAULT_CDP_PORT, MUTE_SMOKE_RUNS, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
 import { readBlackwellTitle } from "./blackwell-title";
 
 const titles = [
@@ -22,7 +22,7 @@ const listing = await listingResponse.json();
 const port = DEFAULT_CDP_PORT;
 mkdirSync(outputRoot, { recursive: true });
 const out = mkdtempSync(join(outputRoot, engine + "-"));
-const version = await launchOrAttachChrome({ port });
+const version = await launchOrAttachChrome({ port, mute: MUTE_SMOKE_RUNS });
 const report = { engine, origin, browser: version.Browser, results: [] as Record<string, unknown>[] };
 const titleReference = (await Bun.file(join(import.meta.dir, "../../bench-v86/source-pair/nfsu-entry-templates.json")).json()).title;
 const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
