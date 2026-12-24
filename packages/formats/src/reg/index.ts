@@ -320,6 +320,28 @@ function parseValue(name: string, spec: string, opts: ParseRegOptions, wine = fa
     return null;
 }
 
+/** The seeds as `.reg` text that parseRegFile reads back unchanged. */
+export function formatRegFile(seeds: RegSeed[]): string {
+    const quote = (text: string) => `"${text.replace(/[\\"]/g, "\\$&")}"`;
+    const fromHex = (hex: string) => hex.match(/../g) ?? [];
+    const data = (value: RegSeedValue): string => {
+        switch (value.type) {
+            case "REG_SZ": return quote(String(value.data));
+            case "REG_DWORD": return `dword:${Number(value.data).toString(16).padStart(8, "0")}`;
+            case "REG_BINARY": return `hex:${fromHex(String(value.data)).join(",")}`;
+            case "REG_MULTI_SZ": return `hex(7):${fromHex(String(value.data)).map((b) => `${b},00`).join(",")}`;
+        }
+    };
+    const root = (short: string) => Object.keys(ROOT_ALIASES).find((name) => ROOT_ALIASES[name] === short) ?? short;
+    const lines = ["Windows Registry Editor Version 5.00", ""];
+    for (const seed of seeds) {
+        lines.push(`[${root(seed.root)}\\${seed.path}]`);
+        for (const value of seed.values) lines.push(`${value.name ? quote(value.name) : "@"}=${data(value)}`);
+        lines.push("");
+    }
+    return lines.join("\r\n");
+}
+
 /** Merge seeds that name the same key, so one key is seeded once. */
 export function mergeRegSeeds(seeds: RegSeed[]): RegSeed[] {
     const byKey = new Map<string, RegSeed>();

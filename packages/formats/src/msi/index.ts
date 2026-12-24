@@ -4,6 +4,7 @@
  */
 import {readCompoundStreams} from './compound';
 import {payloadPath} from '../installer/binary';
+import type {RegSeed, RegSeedValue} from '../reg';
 import {decodeMsi1251} from './codepage';
 export {readCompoundStreams} from './compound';
 const ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._';
@@ -100,6 +101,7 @@ export class MsiDatabase {
         }
         return rows;
     }
+    has(name: string): boolean {return this.columns.has(name);}
     table(name: string): MsiRow[] {
         const schema = this.columns.get(name); if (!schema) throw new Error(`MSI table schema missing: ${name}`);
         return this.readWithSchema(name, schema);
@@ -111,16 +113,103 @@ function targetName(value: string): string {
     const target = value.split(':')[0]!;
     return target.includes('|') ? target.split('|')[1]! : target;
 }
-/** Resolve beneath an install directory, whose ancestors (ProgramFilesFolder etc.) are omitted. */
-export function msiFilePaths(db: MsiDatabase, installDirectory: string, sourcePaths = false): MsiFilePath[] {
-    const dirs = new Map(db.table('Directory').map(row => [row.Directory as string, row]));
+type MsiTables = Pick<MsiDatabase, 'has' | 'table'>;
+
+/** The whole C: drive as the root to install to: files land where Windows Installer puts them. */
+export const MSI_DRIVE = Symbol('C:');
+
+/** Standard directory properties on a guest's C: drive (runtime/filesystem/special-folders.ts). */
+const STANDARD_DIRECTORIES: ReadonlyMap<string, string> = new Map([
+    ['TARGETDIR', ''],
+    ['WindowsFolder', 'Windows'],
+    ['SystemFolder', 'Windows/System32'],
+    ['System16Folder', 'Windows/System'],
+    ['ProgramFilesFolder', 'Program Files'],
+    ['CommonFilesFolder', 'Program Files/Common Files'],
+    ['PersonalFolder', 'My Documents'],
+    ['AppDataFolder', 'Windows/Application Data'],
+    ['LocalAppDataFolder', 'Windows/Local Settings/Application Data'],
+]);
+
+/** A merge module calls its copy of a standard directory `<Property>.<module id>`; both are one folder. */
+const standardDirectory = (id: string) => STANDARD_DIRECTORIES.get(id.split('.', 1)[0]!);
+
+/**
+ * Resolve beneath an install directory, whose ancestors (ProgramFilesFolder etc.) are omitted,
+ * or with `MSI_DRIVE` on the whole C: drive. Component conditions are not evaluated.
+ */
+export function msiFilePaths(db: MsiTables, installDirectory: string | typeof MSI_DRIVE, sourcePaths = false): MsiFilePath[] {
     const components = new Map(db.table('Component').map(row => [row.Component as string, row.Directory_ as string]));
-    if (!dirs.has(installDirectory)) throw new Error(`MSI install directory missing: ${installDirectory}`);
+    const {resolveDir, sourceDir, sourceName} = msiDirectories(db, installDirectory);
+    return db.table('File').flatMap(row => {
+        const componentDir = components.get(row.Component_ as string);
+        if (!componentDir) throw new Error(`MSI component missing for file ${row.File}`);
+        const dir = resolveDir(componentDir);
+        if (dir === null) return []; // system prerequisites are outside the chosen installed tree
+        const filename = targetName(row.FileName as string);
+        if (!filename || filename === '.' || filename === '..' || /[\\/]/.test(filename)) throw new Error('Unsafe MSI filename');
+        if (typeof row.File !== 'string' || !row.File || typeof row.FileSize !== 'number' || row.FileSize < 0 || typeof row.Sequence !== 'number' || row.Sequence < 1) throw new Error('Invalid MSI File table');
+        const source = (short: boolean) => payloadPath([sourceDir(componentDir, short), sourceName(row.FileName as string, short)].filter(Boolean).join('/'));
+        return [{key: row.File as string, path: dir ? `${dir}/${filename}` : filename, size: row.FileSize, sequence: row.Sequence,
+            ...(sourcePaths ? {sourcePath: source(false), sourceShortPath: source(true), attributes: Number(row.Attributes ?? 0)} : {})}];
+    });
+}
+
+const REGISTRY_ROOTS: Record<string, string> = {'-1': 'HKLM', '0': 'HKCR', '1': 'HKCU', '2': 'HKLM', '3': 'HKU'};
+
+/** The Registry table with its references resolved for an installation on C:. */
+export function msiRegistry(db: MsiTables): RegSeed[] {
+    if (!db.has('Registry')) return [];
+    const {resolveDir, ids} = msiDirectories(db, MSI_DRIVE);
+    const folder = (id: string) => {const dir = resolveDir(id); return dir ? `C:\\${dir.replace(/\//g, '\\')}\\` : 'C:\\';};
+    const files = new Map(msiFilePaths(db, MSI_DRIVE).map(file => [file.key, `C:\\${file.path.replace(/\//g, '\\')}`]));
+    const components = new Map(db.table('Component').map(row => [row.Component as string, row.Directory_ as string]));
+    const properties = new Map(db.has('Property') ? db.table('Property').map(row => [row.Property as string, String(row.Value ?? '')]) : []);
+    // Formatted text: an unknown property is empty, as in Windows Installer.
+    const format = (text: string) => text.replace(/\[([^[\]]+)\]/g, (_, name: string) => {
+        if (name === '~') return '\0';
+        if (name[0] === '\\') return name.slice(1, 2);
+        if (name[0] === '#' || name[0] === '!') return files.get(name.slice(1)) ?? '';
+        if (name[0] === '$') {const dir = components.get(name.slice(1)); return dir ? folder(dir) : '';}
+        return ids.has(name) ? folder(name) : properties.get(name) ?? '';
+    });
+    const seeds = new Map<string, RegSeed>();
+    for (const row of db.table('Registry')) {
+        const root = REGISTRY_ROOTS[String(row.Root)];
+        if (!root || typeof row.Key !== 'string') throw new Error('Invalid MSI Registry row');
+        // A value-less row with one of these names is about the key: `-` removes it on uninstall.
+        const keyOnly = row.Value === null && (row.Name === null || row.Name === '+' || row.Name === '*');
+        if (row.Value === null && row.Name === '-') continue;
+        const path = format(row.Key);
+        const id = `${root}\\${path}`.toLowerCase();
+        let seed = seeds.get(id);
+        if (!seed) seeds.set(id, seed = {root, path, values: []});
+        if (!keyOnly) seed.values.push(registryValue(format(String(row.Name ?? '')), format(String(row.Value ?? ''))));
+    }
+    return [...seeds.values()];
+}
+
+function registryValue(name: string, value: string): RegSeedValue {
+    const hex = (bytes: Iterable<number>) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    if (value.startsWith('#x')) return {name, type: 'REG_BINARY', data: value.slice(2).toLowerCase()};
+    if (value.startsWith('#%')) return {name, type: 'REG_SZ', data: value.slice(2)}; // REG_EXPAND_SZ, see reg/index.ts
+    if (value.startsWith('##')) return {name, type: 'REG_SZ', data: value.slice(1)};
+    if (/^#[+-]?\d+$/.test(value)) return {name, type: 'REG_DWORD', data: Number(value.slice(1)) >>> 0};
+    if (value.includes('\0')) {
+        const items = value.split('\0').filter(Boolean).map(item => item + '\0').join('') + '\0';
+        return {name, type: 'REG_MULTI_SZ', data: hex(Array.from(items, char => char.charCodeAt(0) & 0xff))};
+    }
+    return {name, type: 'REG_SZ', data: value};
+}
+
+function msiDirectories(db: MsiTables, installDirectory: string | typeof MSI_DRIVE) {
+    const dirs = new Map(db.table('Directory').map(row => [row.Directory as string, row]));
+    if (installDirectory !== MSI_DRIVE && !dirs.has(installDirectory)) throw new Error(`MSI install directory missing: ${installDirectory}`);
     // INSTALLDIR can be an alias (DefaultDir='.') beneath the real target root.
     // Sibling components then resolve into the same physical installed directory.
     let rootDirectory = installDirectory;
     const aliases = new Set<string>();
-    while (targetName(dirs.get(rootDirectory)!.DefaultDir as string) === '.') {
+    while (rootDirectory !== MSI_DRIVE && targetName(dirs.get(rootDirectory)!.DefaultDir as string) === '.') {
         if (aliases.has(rootDirectory)) throw new Error('Cyclic MSI Directory alias'); aliases.add(rootDirectory);
         const parent = dirs.get(rootDirectory)!.Directory_Parent;
         if (typeof parent !== 'string' || !dirs.has(parent)) throw new Error('Invalid MSI Directory alias');
@@ -131,7 +220,9 @@ export function msiFilePaths(db: MsiDatabase, installDirectory: string, sourcePa
         if (visited.has(id)) throw new Error('Cyclic MSI Directory table'); visited.add(id);
         const row = dirs.get(id);
         if (!row) throw new Error(`MSI Directory row missing: ${id}`);
-        if (!row.Directory_Parent) return null;
+        const standard = rootDirectory === MSI_DRIVE ? standardDirectory(id) : undefined;
+        if (standard !== undefined) return standard;
+        if (!row.Directory_Parent) return rootDirectory === MSI_DRIVE ? '' : null;
         const parent = resolveDir(row.Directory_Parent as string, visited);
         if (parent === null) return null;
         const leaf = targetName(row.DefaultDir as string);
@@ -159,18 +250,7 @@ export function msiFilePaths(db: MsiDatabase, installDirectory: string, sourcePa
         const leaf = sourceName(row.DefaultDir as string, short, true);
         return [parent, leaf].filter(Boolean).join('/');
     };
-    return db.table('File').flatMap(row => {
-        const componentDir = components.get(row.Component_ as string);
-        if (!componentDir) throw new Error(`MSI component missing for file ${row.File}`);
-        const dir = resolveDir(componentDir);
-        if (dir === null) return []; // system prerequisites are outside the chosen installed tree
-        const filename = targetName(row.FileName as string);
-        if (!filename || filename === '.' || filename === '..' || /[\\/]/.test(filename)) throw new Error('Unsafe MSI filename');
-        if (typeof row.File !== 'string' || !row.File || typeof row.FileSize !== 'number' || row.FileSize < 0 || typeof row.Sequence !== 'number' || row.Sequence < 1) throw new Error('Invalid MSI File table');
-        const source = (short: boolean) => payloadPath([sourceDir(componentDir, short), sourceName(row.FileName as string, short)].filter(Boolean).join('/'));
-        return [{key: row.File as string, path: dir ? `${dir}/${filename}` : filename, size: row.FileSize, sequence: row.Sequence,
-            ...(sourcePaths ? {sourcePath: source(false), sourceShortPath: source(true), attributes: Number(row.Attributes ?? 0)} : {})}];
-    });
+    return {resolveDir, sourceDir, sourceName, ids: dirs as ReadonlyMap<string, MsiRow>};
 }
 
 export {writeCompoundStreams, compoundNameKey, isCompoundStreamName} from './compound-writer';

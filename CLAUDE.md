@@ -551,7 +551,9 @@ Archive / installer formats — USE OUR OWN READERS, never `apt install` a third
                       Encryption, RAR4 multi-volume and custom VM programs are refused.
     - msi/          — MSI tables + cabinet or loose-media payloads; restores installed long
                       names from the source tree without executing custom actions.
-                      CLI: `tools/msi-extract.ts`; `tools/iso-to-wgb.ts` also detects MSI.
+                      CLI: `tools/msi-extract.ts` (`--drive` + `--registry` turn a runtime's
+                      installer into a tree and a .reg for make-wgb); `tools/iso-to-wgb.ts`
+                      also detects MSI.
                       Hash mismatches fail by default; `--allow-msi-hash-mismatch` on the
                       ISO CLI explicitly keeps source bytes and reports every mismatch.
     - iso/          — ISO9660, UDF 1.02 (DVDs with no ISO9660 tree) and BIN/CUE disc images. CLI:

@@ -1,4 +1,4 @@
-import {MsiDatabase, msiFilePaths} from '@bottleship/formats/msi';
+import {MsiDatabase, msiFilePaths, type MSI_DRIVE} from '@bottleship/formats/msi';
 import {extractCabToMap, type CabInflateBlock} from '@bottleship/formats/cab';
 import {Md5} from '@bottleship/formats/unpack';
 
@@ -7,14 +7,16 @@ export async function extractMsiPayload(
     msi: Uint8Array,
     resolveCabinet: (name: string) => Uint8Array | null | Promise<Uint8Array | null>,
     options: {
-        installDirectory?: string; inflateBlock?: CabInflateBlock;
+        installDirectory?: string | typeof MSI_DRIVE; inflateBlock?: CabInflateBlock;
+        /** Leave files out by installed path; their cabinets are still read for the others. */
+        include?: (path: string) => boolean;
         onProgress?: (done: number, total: number, name: string) => void;
         /** Supplying this callback explicitly accepts and reports stale MSI hash metadata. */
         onHashMismatch?: (path: string, expected: string, actual: string) => void;
     } = {},
 ): Promise<Map<string, Uint8Array>> {
     const db = new MsiDatabase(msi);
-    const paths = msiFilePaths(db, options.installDirectory ?? 'INSTALLDIR', true);
+    const paths = msiFilePaths(db, options.installDirectory ?? 'INSTALLDIR', true).filter(file => options.include?.(file.path) ?? true);
     if (!paths.length) throw new Error('MSI install directory has no payload files');
     const media = db.table('Media').sort((a, b) => Number(a.LastSequence) - Number(b.LastSequence));
     let lastSequence = 0;
