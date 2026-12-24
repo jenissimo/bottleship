@@ -154,7 +154,6 @@ const ROWS: readonly Row[] = [
     [188, "CCW_STENCILPASS", D],
     [189, "CCW_STENCILFUNC", D],
     [175, "SLOPESCALEDEPTHBIAS", D],
-    [195, "DEPTHBIAS", D],
 
     // ── Blend / output merger ───────────────────────────────────────────────────────────
     [19, "SRCBLEND", P],
@@ -258,6 +257,8 @@ const ROWS: readonly Row[] = [
     [154, "POINTSIZE", U],
     [155, "POINTSIZE_MIN", U],
     [166, "POINTSIZE_MAX", U],
+    // So does the constant depth bias; only the slope-scaled half is descriptor state.
+    [195, "DEPTHBIAS", U],
     [158, "POINTSCALE_A", U],
     [159, "POINTSCALE_B", U],
     [160, "POINTSCALE_C", U],

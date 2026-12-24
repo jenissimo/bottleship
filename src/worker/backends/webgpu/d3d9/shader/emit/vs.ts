@@ -201,6 +201,8 @@ export interface VsEmitOptions {
     lightingOverride?: (vsc: string) => string;
     /** Hidden c[] slot carrying D3DRS_POINTSIZE, POINTSIZE_MIN and POINTSIZE_MAX. */
     pointSizeSlot?: number;
+    /** Add the depth bias in the point-size slot's w lane to the position (depth-bias.ts). */
+    depthBias?: boolean;
     /** Census to record this emit's opcode dispositions into. Passing one is how a caller
      *  reads what was actually emitted instead of inferring it from the generated text. */
     census?: Census;
@@ -575,6 +577,7 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
     if (opts.interpFog) {
         body.line(`out.fog = ${a.writesFog ? `clamp((${semanticOutput("fog", 0, "oFog")})[0], 0.0, 1.0)` : "1.0"};`);
     }
+    if (opts.depthBias) body.line(`out.pos = d3dDepthBias(out.pos, ${vsc}.c[${pointSizeSlot}].w);`);
     body.line("return out;");
 
     const builtins = [

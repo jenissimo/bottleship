@@ -135,7 +135,7 @@ export const ffpBlendMatrixOffset = (index: number): number => OFF_BLEND_MATRICE
 export const ffpBlendControlOffset = (): number => OFF_BLEND_CONTROL;
 export const FFP_UNIFORM_BYTES = FFP_UNIFORM_FLOATS * 4;
 
-const OFF_VIEWPORT = 0;        // vec4: w, h, pixelCentreOffsetPx, 0
+const OFF_VIEWPORT = 0;        // vec4: w, h, pixelCentreOffsetPx, clip-space depth bias
 const OFF_MVP = 4;             // mat4x4
 const OFF_WORLDVIEW = 20;      // mat4x4
 const OFF_MAT_DIFFUSE = 36;    // vec4
@@ -211,6 +211,8 @@ export interface FfpUniformParams {
     /** Physical samples per guest pixel for the target this draw lands on; the pixel-centre
      *  offset is half a PHYSICAL pixel and the viewport above is guest-space. */
     renderScale?: number;
+    /** D3DRS_DEPTHBIAS in clip depth (depth-bias.ts). */
+    depthBias?: number;
     /** world × view × projection (D3D row-major, as uploaded for the MVP). */
     mvp: Float32Array;
     /** world × view (D3D row-major). */
@@ -341,6 +343,7 @@ export function packFfpUniforms(out: Float32Array, p: FfpUniformParams): void {
     // of the FFP vertex shader; the transformed branch gets the same shift folded into the
     // matrix below. Both come from webgpu/pixel-center.ts — see it for the equivalence.
     out[OFF_VIEWPORT + 2] = pixelCenterOffsetPx(p.renderScale ?? 1);
+    out[OFF_VIEWPORT + 3] = p.depthBias ?? 0;
     writeMvpWithPixelCenter(out, OFF_MVP, p.mvp, p.viewportW, p.viewportH, p.renderScale ?? 1);
     out.set(p.worldView.subarray(0, 16), OFF_WORLDVIEW);
 
@@ -522,7 +525,8 @@ struct FfpStage {
 }
 
 struct Uniforms {
-    // x,y = viewport width/height; z = pixel-centre offset in pixels (see pixel-center.ts).
+    // x,y = viewport width/height; z = pixel-centre offset in pixels (see pixel-center.ts);
+    // w = the depth bias of polygons (see depth-bias.ts).
     viewport: vec4<f32>,
     mvp: mat4x4<f32>,
     worldView: mat4x4<f32>,

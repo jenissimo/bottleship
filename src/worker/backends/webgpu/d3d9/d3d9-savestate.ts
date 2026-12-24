@@ -111,7 +111,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     stageWindowSamplers: "derive", stageWindowVertexTextures: "derive", stageWindowVertexSamplers: "derive",
     lastCaptureVs: "derive", lastCapturePs: "derive", lastCaptureVsVersion: "derive", lastCapturePsVersion: "derive",
     lastCapturePipelineGen: "derive", lastCaptureBankGen: "derive", lastCaptureSamplerGen: "derive",
-    lastCaptureViewportW: "derive", lastCaptureViewportH: "derive", constCaptureFrame: "derive",
+    lastCaptureViewportW: "derive", lastCaptureViewportH: "derive", lastCaptureDepthBias: "derive", constCaptureFrame: "derive",
     constCaptureAttachment: "derive", constCaptureResources: "derive", constCaptureDecl: "derive",
     constCaptureScale: "derive", compactCaptureCache: "derive",
 };

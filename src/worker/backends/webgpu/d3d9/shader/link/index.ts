@@ -20,6 +20,7 @@ import { analyzePs, emitPsMain, PsAnalysis, type PsInputBinding } from "../emit/
 import { colField, texField, AlphaTest, alphaTestSnippet } from "../emit/expr";
 import { RegType, TexType, Usage } from "../sm-enums";
 import { emitFfpCombinerWgsl } from "../../ffp-combiner";
+import { D3D_DEPTH_BIAS_WGSL } from "../../depth-bias";
 import { Emitter } from "../emitter";
 import { emitInterpStruct, clipPlaneLocations, interpLocationLayout } from "./interp";
 import {
@@ -216,6 +217,8 @@ export interface LinkOptions {
     pointSpriteEnable?: boolean;
     /** Lower enabled D3D9 user clip planes from hidden VS constants to fragment discard. */
     clipPlanes?: boolean;
+    /** The hidden VS constants carry a depth bias for this draw's polygons (depth-bias.ts). */
+    depthBias?: boolean;
     /** Bit n: render target n is bound; outputs without a target are dropped. Default: all. */
     boundColorTargets?: number;
     /** Instance-indexed VS constant transport used by the exact MegaBatch variant. */
@@ -479,6 +482,8 @@ function emitPreTransformedVsMain(
     viewportHeight: number,
     pixelCenterOffset = 0.5,
     needsFog = false,
+    /** WGSL expression of the depth bias to add, when the draw takes one. */
+    depthBias: string | null = null,
 ): string {
     const pos = inputExprs.get(PT_LOC_POSITION) ?? "vec4<f32>(0.0, 0.0, 0.0, 1.0)";
     const vw = Math.max(1, viewportWidth), vh = Math.max(1, viewportHeight);
@@ -493,7 +498,8 @@ function emitPreTransformedVsMain(
     // in guest pixels, so it is no longer the literal 0.5 a one-digit format can carry.
     emitter.line(`    let _clipX = (((_p.x + ${pixelCenterOffset.toFixed(6)}) / ${vw.toFixed(1)}) * 2.0 - 1.0) * _clipW;`);
     emitter.line(`    let _clipY = (1.0 - ((_p.y + ${pixelCenterOffset.toFixed(6)}) / ${vh.toFixed(1)}) * 2.0) * _clipW;`);
-    emitter.line(`    out.pos = vec4<f32>(_clipX, _clipY, clamp(_p.z, 0.0, 1.0) * _clipW, _clipW);`);
+    const clipPos = `vec4<f32>(_clipX, _clipY, clamp(_p.z, 0.0, 1.0) * _clipW, _clipW)`;
+    emitter.line(`    out.pos = ${depthBias === null ? clipPos : `d3dDepthBias(${clipPos}, ${depthBias})`};`);
     for (const i of [0, 1] as const) {
         if (!interpColors[i]) continue;
         const e = inputExprs.get(PT_LOC_COLOR + i);
@@ -698,11 +704,13 @@ export function linkProgram(opts: LinkOptions): LinkResult {
             + `(${position}).xyz)`;
     }
 
+    if (opts.depthBias) emitter.line(D3D_DEPTH_BIAS_WGSL);
     if (opts.fixedFunctionLighting) emitter.line(FFP_VERTEX_LIGHTING_WGSL);
     emitter.line(preTransformed
         ? emitPreTransformedVsMain(interpColors, interpTexcoords, inputExprs,
             preTransformed.viewportWidth, preTransformed.viewportHeight,
-            preTransformed.pixelCenterOffset ?? 0.5, needsProgrammableFog)
+            preTransformed.pixelCenterOffset ?? 0.5, needsProgrammableFog,
+            opts.depthBias ? `vsc.c[${vsConstantCount + 1}].w` : null)
         : emitVsMain(vs.prog, vsA, {
             positionOverride: fixedFunctionPosition,
             lightingOverride: opts.fixedFunctionLighting
@@ -714,6 +722,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
             constantCount: vsConstantCount,
             pixelCentreSlot: vsConstantCount,
             pointSizeSlot: vsConstantCount + 1,
+            depthBias: opts.depthBias,
             volumeMask: vertexVolumeMask,
             samplerStates: opts.samplerStates,
             census: vsCensus,

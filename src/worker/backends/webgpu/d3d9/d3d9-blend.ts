@@ -199,17 +199,9 @@ export const D3DRS_CCW_STENCILFUNC = 189;
 export const D3DRS_SLOPESCALEDEPTHBIAS = 175;
 export const D3DRS_DEPTHBIAS = 195;
 
-/**
- * D3DRS_DEPTHBIAS is a bias in NORMALIZED depth ([0,1] of the buffer's range); WebGPU's
- * `depthBias` counts the smallest representable depth increment of the attachment format.
- * For our 24-bit depth attachment that increment is 2^-24, so the conversion is a plain
- * scale — the same one DXVK applies for UNORM depth formats.
- */
-const DEPTH_BIAS_UNITS_PER_UNORM24 = 1 << 24;
-
 const _biasBuf = new ArrayBuffer(4);
 const _biasView = new DataView(_biasBuf);
-function rsAsFloat(raw: number): number {
+export function rsAsFloat(raw: number): number {
     _biasView.setUint32(0, raw >>> 0, true);
     const v = _biasView.getFloat32(0, true);
     // A DWORD holding a non-float (a game writing an integer into a float render state, or
@@ -300,7 +292,11 @@ export function unrepresentableD3D9DepthStencilState(getRS: GetRenderState): str
  * render states independently); WebGPU does not — depthCompare "always" with
  * depthWriteEnabled still writes — so the AND has to be explicit here.
  */
-export function buildDepthStencilState(format: GPUTextureFormat, getRS: GetRenderState): GPUDepthStencilState {
+export function buildDepthStencilState(
+    format: GPUTextureFormat, getRS: GetRenderState,
+    /** Lines and points take no depth bias, and WebGPU refuses a pipeline that gives them one. */
+    polygons = true,
+): GPUDepthStencilState {
     const zEnable = getRS(D3DRS_ZENABLE) !== 0; // D3DZB_TRUE(1) and D3DZB_USEW(2) both test
     const func = getRS(D3DRS_ZFUNC);
     const stencilEnabled = getRS(D3DRS_STENCILENABLE) !== 0;
@@ -324,12 +320,10 @@ export function buildDepthStencilState(format: GPUTextureFormat, getRS: GetRende
         // We advertise D3DPRASTERCAPS_DEPTHBIAS + SLOPESCALEDEPTHBIAS, and a D3D8 title
         // reaching us through a d3d8to9 wrapper arrives here with its D3DRS_ZBIAS already
         // translated into these two — ignoring them puts every decal, shadow and road
-        // marking back into a z-fight with the surface it was biased off.
-        // Clamped to i32: the bias is a guest-supplied float, and a wild one scaled by 2^24
-        // overflows the descriptor field — which fails pipeline creation and deletes the draw.
-        depthBias: Math.max(-0x7fffffff, Math.min(0x7fffffff,
-            Math.round(rsAsFloat(getRS(D3DRS_DEPTHBIAS)) * DEPTH_BIAS_UNITS_PER_UNORM24))),
-        depthBiasSlopeScale: rsAsFloat(getRS(D3DRS_SLOPESCALEDEPTHBIAS)),
+        // marking back into a z-fight with the surface it was biased off. The constant half
+        // travels with the draw's vertex constants instead (depth-bias.ts).
+        depthBias: 0,
+        depthBiasSlopeScale: polygons ? rsAsFloat(getRS(D3DRS_SLOPESCALEDEPTHBIAS)) : 0,
         depthBiasClamp: 0,
         stencilFront: stencilEnabled ? front : { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
         // D3D9's single-sided stencil state applies to both winding directions.  `back` is
@@ -344,7 +338,7 @@ export function buildDepthStencilState(format: GPUTextureFormat, getRS: GetRende
 export function computeDepthKey(getRS: GetRenderState): string {
     // The bias states key the cache whether or not the z-buffer is on: they live in the
     // pipeline, so a game that biases with ZENABLE off would otherwise reuse an unbiased one.
-    const bias = `${getRS(D3DRS_DEPTHBIAS) >>> 0}.${getRS(D3DRS_SLOPESCALEDEPTHBIAS) >>> 0}`;
+    const bias = `${getRS(D3DRS_SLOPESCALEDEPTHBIAS) >>> 0}`;
     const stencil = `${getRS(D3DRS_STENCILENABLE) !== 0 ? 1 : 0}.${getRS(D3DRS_TWOSIDEDSTENCILMODE) !== 0 ? 1 : 0}` +
         `.${getRS(D3DRS_STENCILFAIL)}.${getRS(D3DRS_STENCILZFAIL)}.${getRS(D3DRS_STENCILPASS)}.${getRS(D3DRS_STENCILFUNC)}` +
         `.${getRS(D3DRS_CCW_STENCILFAIL)}.${getRS(D3DRS_CCW_STENCILZFAIL)}.${getRS(D3DRS_CCW_STENCILPASS)}.${getRS(D3DRS_CCW_STENCILFUNC)}` +
