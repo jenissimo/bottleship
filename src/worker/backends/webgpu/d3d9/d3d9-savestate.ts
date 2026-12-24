@@ -13,12 +13,13 @@ import { getD3DTextureLayout } from "../shared/texture-formats";
 import { isDxDepthStencilFormat } from "../shared/dx-format-support";
 import { releaseReadbackStaging, takeReadbackFailure } from "../shared/gpu-readback";
 import { System } from "../../../core/system";
+import type { SplitDepthImage } from "../../../render/split/types";
 
 export type D3D9FieldPolicy = FieldPolicy | "refuse";
 
 export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
-    splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
+    splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitReadSavestateDepth: "host", splitQueries: "host", splitLossSource: "host",
     unregisterGpuObserver: "host", splitQueryHost: "host", occlusionRun: "transient", suppressGdiOverlay: "derive",
     splitPresentReady: "host", splitReplayGate: "host", skipCleanLockReadback: "host", presentParks: "transient", presentsReleased: "transient",
     renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive",
@@ -735,7 +736,11 @@ export type ReadbackProblem = { what: string; why: string };
 
 export async function readBackDevice(
     device: D3D9Device,
-): Promise<{ problems: ReadbackProblem[]; backbuffer: { rgba: Uint8Array; width: number; height: number } | null }> {
+): Promise<{
+    problems: ReadbackProblem[];
+    backbuffer: { rgba: Uint8Array; width: number; height: number } | null;
+    depth: SplitDepthImage[];
+}> {
     const d = priv(device);
     const problems: ReadbackProblem[] = [];
     const store = d.textures as TextureStore;
@@ -771,10 +776,16 @@ export async function readBackDevice(
     } catch (e) {
         problems.push({ what: "the back buffer", why: lost ? "the GPU device is lost" : e instanceof Error ? e.message : String(e) });
     }
+    let depth: SplitDepthImage[] = [];
+    try {
+        depth = await device.readSavestateDepth();
+    } catch (e) {
+        problems.push({ what: "the depth-stencil contents", why: lost ? "the GPU device is lost" : e instanceof Error ? e.message : String(e) });
+    }
     // A capture is rare: its staging buffers are not worth keeping for the next one.
     releaseReadbackStaging(device);
     if (device.renderTwin) releaseReadbackStaging(device.renderTwin);
-    return { problems, backbuffer };
+    return { problems, backbuffer, depth };
 }
 
 export function retireDevice(device: D3D9Device): void {

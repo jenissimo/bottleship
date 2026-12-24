@@ -46,6 +46,9 @@ import {
     type SamplerSpec,
 } from "../shared/dx-sampler";
 import { isDxDepthStencilFormat } from "../shared/dx-format-support";
+import { getDepthTransfer } from "../ddraw/depth-transfer";
+import type { SplitDepthImage } from "../../../render/split/types";
+import { SPLIT_MAX_TYPED_BYTES } from "../../../render/split/codec";
 import { D3DMULTISAMPLE_NONE, D3DMULTISAMPLE_NONMASKABLE } from "../shared/msaa-policy";
 import {
     makeD3D9FloatUpload,
@@ -219,6 +222,28 @@ import {
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
 // @transient(sampled views are derived from the live GPU textures that weakly key the cache)
 const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
+
+/** Single-sampled depth is sampleable and its stencil copyable, so a savestate can read both back. */
+function depthAttachmentUsage(format: GPUTextureFormat, sampleCount: number): GPUTextureUsageFlags {
+    if (sampleCount !== 1) return GPUTextureUsage.RENDER_ATTACHMENT;
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    return format === "depth24plus-stencil8" ? usage | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST : usage;
+}
+
+function resampleNearest<T extends Float32Array | Uint8Array>(
+    source: T, width: number, height: number, target: { width: number; height: number },
+): T {
+    if (target.width === width && target.height === height) return source;
+    const Ctor = source.constructor as new (length: number) => T;
+    const out = new Ctor(target.width * target.height);
+    for (let y = 0; y < target.height; y++) {
+        const row = Math.floor(((y + 0.5) * height) / target.height) * width;
+        for (let x = 0; x < target.width; x++) {
+            out[y * target.width + x] = source[row + Math.floor(((x + 0.5) * width) / target.width)]!;
+        }
+    }
+    return out;
+}
 
 /** Whether this pixel shader takes D3DSAMP_MIPMAPLODBIAS from a uniform instead of its WGSL. */
 const takesUniformLodBias = (ps: CompiledPs): boolean => ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv;
@@ -733,6 +758,7 @@ export class D3D9Device {
     /** A split front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote = false;
     splitReadSavestateBackbuffer: (() => Promise<{ rgba: Uint8Array; width: number; height: number } | null>) | null = null;
+    splitReadSavestateDepth: (() => Promise<SplitDepthImage[]>) | null = null;
     /** On a split front: the twin's level-0 shadow of a texture after its GPU readbacks settled,
      *  with the answer the twin's `method` gave (see adoptTwinReadback). */
     splitFetchTexture: ((texPtr: number, method: string) => Promise<{ data: Uint8Array | null; answer: unknown }>) | null = null;
@@ -1515,7 +1541,7 @@ export class D3D9Device {
             },
             format: binding.format,
             sampleCount: binding.sampleCount,
-            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            usage: depthAttachmentUsage(binding.format, binding.sampleCount),
         });
         binding.texture = texture;
         binding.view = texture.createView();
@@ -1634,7 +1660,7 @@ export class D3D9Device {
             },
             format,
             mipLevelCount: 1,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+            usage: depthAttachmentUsage(format, 1),
         });
         const attachment = texture.createView();
         this.textures.setGpuTexture(index, texture, attachment);
@@ -1686,7 +1712,7 @@ export class D3D9Device {
                 size: { width, height, depthOrArrayLayers: 1 },
                 format,
                 sampleCount,
-                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                usage: depthAttachmentUsage(format, sampleCount),
             });
             entry = { texture: tex, view: tex.createView() };
             this.rtDepthCache.set(key, entry);
@@ -1775,8 +1801,8 @@ export class D3D9Device {
      *
      * A surface declared at the back buffer's own extent is its companion and must be the
      * same PHYSICAL image size as the supersampled color target, or WebGPU rejects the pass.
-     * That is invisible to the app: D3D9 depth formats are not lockable and we never read one
-     * back. Any other extent belongs to a guest render target, which is always 1:1.
+     * That is invisible to the app: no readback path hands a depth image to the guest (a savestate
+     * keeps the physical image). Any other extent belongs to a guest render target, which is always 1:1.
      *
      * The scale follows the declared extent so binding a smaller color target does not
      * discard depth/stencil contents by reallocating its companion surface.
@@ -4740,6 +4766,48 @@ export class D3D9Device {
     seedBackbufferImage(rgba: Uint8Array, width: number, height: number): boolean {
         if (this.role === "front") return true;
         return this.backendExecutor.seedBackbuffer(rgba, width, height);
+    }
+
+    /** Write a saved depth-stencil image back. A different internal scale resamples it. */
+    seedDepthContents(image: SplitDepthImage): boolean {
+        if (this.role === "front") return true;
+        const device = this.backend.getDevice();
+        const { imageWidth, imageHeight, format, depth, stencil } = image;
+        const texels = imageWidth * imageHeight;
+        if (!device || depth.length !== texels || (stencil !== null && stencil.length !== texels)) return false;
+        // The scale of the back buffer decides the size of its depth companion.
+        this.backendExecutor.ensureBackbufferTarget();
+        const target = this.depthImageForSeed(image, device);
+        const hasStencil = format === "depth24plus-stencil8";
+        if (!target || target.texture.format !== format || hasStencil !== (stencil !== null)) return false;
+        const { texture, view } = target;
+        const transfer = getDepthTransfer(device);
+        transfer.restore({
+            view, depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store",
+            ...(hasStencil ? { stencilClearValue: 0, stencilLoadOp: "clear" as const, stencilStoreOp: "store" as const } : {}),
+        }, format, texture.width, resampleNearest(depth, imageWidth, imageHeight, texture));
+        if (stencil) transfer.restoreStencil(texture, resampleNearest(stencil, imageWidth, imageHeight, texture));
+        return true;
+    }
+
+    private depthImageForSeed(image: SplitDepthImage, device: GPUDevice): { texture: GPUTexture; view: GPUTextureView } | null {
+        const { kind, ptr, width, height, format } = image;
+        if (kind === "scratch") {
+            this.getRtDepthView(width, height, format);
+            return this.rtDepthCache.get(`${width}x${height}:${format}:1`) ?? null;
+        }
+        if (kind === "surface") {
+            if (!this.standaloneDepthSurfaces.has(ptr)) {
+                this.standaloneDepthSurfaces.set(ptr, { width, height, format, sampleCount: 1, texture: null, view: null });
+            }
+            return this.ensureStandaloneDepthSurface(ptr);
+        }
+        const index = this.textures.getIndex(ptr);
+        if (index === null || !isDxDepthStencilFormat(this.textures.getFormat(index), 9)) return null;
+        this.ensureDepthTexture(index, device);
+        const texture = this.textures.getGpuTexture(index);
+        const view = this.textures.getView(index);
+        return texture && view ? { texture, view } : null;
     }
 
     restoreTransform(state: number, matrix: Float32Array): boolean {
@@ -9690,6 +9758,50 @@ export class D3D9Device {
         }
         if (this.hasPendingWork()) this.submitFrame(false);
         return this.backendExecutor.readSavestateBackbuffer();
+    }
+
+    async readSavestateDepth(): Promise<SplitDepthImage[]> {
+        if (this.role === "front") {
+            if (!this.splitReadSavestateDepth) throw new Error("the render twin is unavailable");
+            return this.splitReadSavestateDepth();
+        }
+        if (this.hasPendingWork()) this.submitFrame(false);
+        const sources: Array<Pick<SplitDepthImage, "kind" | "ptr" | "width" | "height"> & { texture: GPUTexture }> = [];
+        for (const [ptr, { width, height, sampleCount, texture }] of this.standaloneDepthSurfaces) {
+            if (texture && sampleCount === 1) sources.push({ kind: "surface", ptr, width, height, texture });
+        }
+        for (const { handle, width, height, format } of this.textures.getAllDebugInfo()) {
+            const texture = isDxDepthStencilFormat(format, 9) && this.textures.getGpuTexture(this.textures.getIndex(handle)!);
+            if (texture) sources.push({ kind: "texture", ptr: handle, width, height, texture });
+        }
+        for (const { texture } of this.rtDepthCache.values()) {
+            if (texture.sampleCount === 1) {
+                sources.push({ kind: "scratch", ptr: 0, width: texture.width, height: texture.height, texture });
+            }
+        }
+        if (sources.length === 0) return [];
+        const device = this.backend.getDevice();
+        if (!device) throw new Error("the GPU device is lost");
+        const out: SplitDepthImage[] = [];
+        for (const { texture, ...source } of sources) {
+            const { width: imageWidth, height: imageHeight, format } = texture;
+            // Both the restore shader's storage buffer and the split stream carry the image in one piece.
+            const limit = Math.min(device.limits.maxStorageBufferBindingSize - 4, SPLIT_MAX_TYPED_BYTES);
+            if (imageWidth * imageHeight * 4 > limit) {
+                throw new Error(`a ${imageWidth}x${imageHeight} depth image is larger than one transfer can carry`);
+            }
+            const transfer = getDepthTransfer(device);
+            // An invalid submission leaves a readable buffer of zeros, so the error has to be asked for.
+            device.pushErrorScope("validation");
+            const reads = Promise.all([
+                transfer.read(texture),
+                format === "depth24plus-stencil8" ? transfer.readStencil(texture) : null,
+            ]);
+            const [[depth, stencil], error] = await Promise.all([reads, device.popErrorScope()]);
+            if (error) throw new Error(error.message);
+            out.push({ ...source, format, imageWidth, imageHeight, depth, stencil });
+        }
+        return out;
     }
 
     /** Raw RGBA8 readback for GetFrontBufferData when image codecs are unavailable. */

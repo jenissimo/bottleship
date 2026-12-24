@@ -60,7 +60,7 @@ const RECORDED = [
     "setVertexShaderConstantIFromArray", "setViewport", "setViewportValues",
     "restoreViewportSnapshot",
     "createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
-    "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
+    "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage", "seedDepthContents",
     "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks",
     "stretchRect", "unlockCubeFace", "unlockIndexBuffer", "unlockTexture",
     "unlockVertexBuffer",

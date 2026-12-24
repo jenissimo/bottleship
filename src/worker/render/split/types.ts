@@ -20,6 +20,20 @@ export type SplitTextureFetch = (texPtr: number, method: string) => Promise<{ da
 
 export interface SplitPresentedRgba { rgba: Uint8Array; width: number; height: number }
 
+/** One depth-stencil image: `width`/`height` as the guest declared it, `image*` as allocated. */
+export interface SplitDepthImage {
+    /** "scratch" is the stand-in for a bound surface whose size differs from its color target. */
+    kind: "surface" | "texture" | "scratch";
+    ptr: number;
+    width: number;
+    height: number;
+    format: GPUTextureFormat;
+    imageWidth: number;
+    imageHeight: number;
+    depth: Float32Array;
+    stencil: Uint8Array | null;
+}
+
 /** What the engine sets and asks on a device of either role. */
 export interface SplitDevice {
     role: SplitRole;
@@ -45,6 +59,9 @@ export interface SplitDevice {
     readSavestateBackbuffer?(): Promise<SplitPresentedRgba | null>;
     /** On a front: readSavestateBackbuffer, answered by the twin once it is current. */
     splitReadSavestateBackbuffer?: (() => Promise<SplitPresentedRgba | null>) | null;
+    /** Savestate: the single-sampled depth-stencil images as the twin rendered them. */
+    readSavestateDepth?(): Promise<SplitDepthImage[]>;
+    splitReadSavestateDepth?: (() => Promise<SplitDepthImage[]>) | null;
     /** Render worker: a shipped batch is replayed, so the queries that ended in it go to the GPU. */
     submitSplitQueries?(): void;
     /** Render worker: query generations this twin resolved since the last call, each once. */
@@ -138,6 +155,7 @@ export interface RemoteTwinScreen {
     capturePresentedLayer(): Promise<Blob | null>;
     readPresentedRgba(): Promise<SplitPresentedRgba | null>;
     readSavestateBackbuffer(): Promise<SplitPresentedRgba | null>;
+    readSavestateDepth(): Promise<SplitDepthImage[]>;
 }
 
 /**

@@ -8,7 +8,7 @@
  * the handler table sent alongside.
  */
 
-import type { RemoteTwinScreen, SplitDevice, SplitProfile, SplitRemote, SplitScreenLayer } from "./types";
+import type { RemoteTwinScreen, SplitDepthImage, SplitDevice, SplitProfile, SplitRemote, SplitScreenLayer } from "./types";
 import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import { System } from "../../core/system";
 import { gammaService } from "../../core/gamma-service";
@@ -235,6 +235,14 @@ export class SplitRenderClient implements SplitRemote {
                 } | null;
                 if (reply?.backbuffer === undefined) throw new Error(reply?.error ?? "the render twin did not respond");
                 return reply.backbuffer;
+            },
+            readSavestateDepth: async () => {
+                const reply = await this.request("savestateDepth", { slot }) as {
+                    depth?: SplitDepthImage[];
+                    error?: string;
+                } | null;
+                if (reply?.depth === undefined) throw new Error(reply?.error ?? "the render twin did not respond");
+                return reply.depth;
             },
         };
     }

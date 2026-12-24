@@ -2,12 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
 import { resetSwapChainRegistry } from "../../src/worker/modules/d3d9/swapchain";
 import { d3d9SplitAudit, d3d9SplitFlush, d3d9SplitStats } from "../../src/worker/modules/d3d9/split";
+import type { SplitDepthImage } from "../../src/worker/render/split/types";
 import { System } from "../../src/worker/core/system";
 import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { scopeRigToFile, bytes, capture, freshWorker, makeRig, restoreInto, snapshotRam, type FakeTexture, type Rig } from "./helpers/d3d9-savestate-rig";
 import { buildScene, ok, type Scene } from "./helpers/d3d9-savestate-scene";
 
 scopeRigToFile();
+
+const INTZ = 0x5a544e49;
 
 const rigs: Rig[] = [];
 
@@ -148,37 +151,81 @@ describe("a split device", () => {
         expect(d3d9SplitAudit([devices.get(r.devicePtr)!]).differences).toEqual([]);
     });
 
-    test("depth-stencil contents refuse the capture by name, split and unsplit", async () => {
-        for (const split of [true, false]) {
+    for (const split of [true, false]) {
+        const mode = split ? "split" : "unsplit";
+        const depthRig = async (): Promise<{ r: Rig; surface: number; texture: number }> => {
             const r = await makeRig({ split, depth: true });
             rigs.push(r);
             await buildScene(r);
-            await expect(capture(r)).rejects.toThrow(/d3d9: the contents of depth-stencil surface\(s\) 0x[0-9a-f]+(, 0x[0-9a-f]+)* cannot be restored/);
-            r.off();
-            rigs.pop();
-            resetD3D9SharedState();
-            resetSwapChainRegistry();
-        }
-    });
-
-    test("a standalone depth-stencil surface and a multisampled render target refuse the capture by name", async () => {
-        for (const split of [true, false]) {
-            const r = await makeRig({ split });
-            rigs.push(r);
-            await buildScene(r);
             const out = 0x7f00;
-            expect(await r.call("IDirect3DDevice9_CreateDepthStencilSurface", r.devicePtr, 32, 32, 75, 0, 0, 0, out, 0)).toBe(0);
-            await expect(capture(r)).rejects.toThrow(/depth-stencil surface\(s\) 0x[0-9a-f]+(, 0x[0-9a-f]+)* cannot be restored/);
-            expect(await r.call("IDirect3DSurface9_Release", r.u32(out))).toBe(0);
-            expect(await r.call("IDirect3DDevice9_CreateRenderTarget", r.devicePtr, 16, 16, 21, 1, 0, 0, out, 0)).toBe(0);
-            await expect(capture(r)).rejects.toThrow(/per-sample contents of multisampled target\(s\) 0x[0-9a-f]+(, 0x[0-9a-f]+)* cannot be restored/);
-            expect(await r.call("IDirect3DSurface9_Release", r.u32(out))).toBe(0);
+            expect(await r.call("IDirect3DDevice9_CreateDepthStencilSurface", r.devicePtr, 33, 17, 75, 0, 0, 0, out, 0)).toBe(0);
+            const surface = r.u32(out);
+            expect(await r.call("IDirect3DDevice9_CreateTexture", r.devicePtr, 24, 24, 1, 2, INTZ, 0, out, 0)).toBe(0);
+            return { r, surface, texture: r.u32(out) };
+        };
+        const image = (kind: "surface" | "texture" | "scratch", ptr: number, width: number, height: number, seed: number): SplitDepthImage => ({
+            kind, ptr, width, height, format: "depth24plus-stencil8", imageWidth: width, imageHeight: height,
+            depth: Float32Array.from({ length: width * height }, (_, i) => ((i * seed) % 1021) / 1021),
+            stencil: Uint8Array.from({ length: width * height }, (_, i) => (i * seed) & 255),
+        });
+        const drawn = (r: Rig) => (split ? twinOf(r) : priv(devices.get(r.devicePtr)!)) as Record<string, any>;
+
+        test(`depth-stencil contents come back in a fresh worker, ${mode}`, async () => {
+            const { r, surface, texture } = await depthRig();
+            const images = [image("surface", surface, 33, 17, 7), image("texture", texture, 24, 24, 11), image("scratch", 0, 20, 10, 13)];
+            drawn(r).readSavestateDepth = async () => images;
+            const first = await capture(r);
+            const ram = snapshotRam(r);
+            freshWorker(r, ram);
+            const { D3D9Device } = await import("../../src/worker/backends/webgpu/d3d9/d3d9-device");
+            const proto = D3D9Device.prototype;
+            const seed = proto.seedDepthContents;
+            const seeded: SplitDepthImage[] = [];
+            proto.seedDepthContents = function (this: { role: string }, i: SplitDepthImage) {
+                if (this.role !== "front") seeded.push(structuredClone(i));
+                return true;
+            } as typeof seed;
+            try {
+                await restoreInto(r, first.saved, first.graph);
+                d3d9SplitFlush();
+            } finally {
+                proto.seedDepthContents = seed;
+            }
+            expect(seeded).toEqual(images);
+        });
+
+        test(`a depth image that cannot be read refuses the capture by name, ${mode}`, async () => {
+            const { r } = await depthRig();
+            drawn(r).readSavestateDepth = async () => { throw new Error("depth read failed"); };
+            await expect(capture(r)).rejects.toThrow(/the depth-stencil contents.*depth read failed/);
+        });
+
+        test(`a surface released since the readback is left out, ${mode}`, async () => {
+            const { r, surface } = await depthRig();
+            drawn(r).readSavestateDepth = async () => [image("surface", surface + 0x40000, 33, 17, 7)];
+            expect((await capture(r)).saved).toMatchObject({ devices: [{ depthContents: [] }] });
+        });
+
+        test(`multisampled color and depth targets refuse the capture by name, ${mode}`, async () => {
+            const { r } = await depthRig();
+            const out = 0x7f00;
+            drawn(r).readSavestateDepth = async () => [];
+            for (const create of ["IDirect3DDevice9_CreateRenderTarget", "IDirect3DDevice9_CreateDepthStencilSurface"]) {
+                const format = create.endsWith("RenderTarget") ? 21 : 75;
+                expect(await r.call(create, r.devicePtr, 16, 16, format, 1, 0, 0, out, 0)).toBe(0);
+                await expect(capture(r)).rejects.toThrow(/per-sample contents of multisampled target\(s\) 0x[0-9a-f]+ cannot be restored/);
+                expect(await r.call("IDirect3DSurface9_Release", r.u32(out))).toBe(0);
+            }
             await capture(r);
-            r.off();
-            rigs.pop();
-            resetD3D9SharedState();
-            resetSwapChainRegistry();
-        }
+        });
+    }
+
+    test("a version 9 section gains an empty list of depth contents", async () => {
+        const { r } = await splitRig();
+        const { saved } = await capture(r);
+        const old = structuredClone(saved) as Record<string, any>;
+        for (const d of old.devices) delete d.depthContents;
+        expect(r.participant.migrations![9]!.migrate(old as never)).toEqual(saved);
     });
 
     test("every restore-only setter reaches the twin through the wire codec with the bytes the front applied", async () => {
@@ -187,7 +234,7 @@ describe("a split device", () => {
         const ram = snapshotRam(r);
         freshWorker(r, ram);
         const RESTORE_ONLY = ["createVertexShaderFromTokens", "createPixelShaderFromTokens", "setPaletteEntriesFromBytes",
-            "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage",
+            "writeVertexBufferContents", "writeIndexBufferContents", "seedRenderTargetContents", "seedBackbufferImage", "seedDepthContents",
             "restoreTransform", "restoreDeviceWindow", "restoreRecordingEntries", "restoreShaderBooleanMasks"];
         const seen: Record<string, { front: string[]; twin: string[] }> = {};
         const trim = (a: unknown[]) => { const out = [...a]; while (out.length && out[out.length - 1] === undefined) out.pop(); return out; };
