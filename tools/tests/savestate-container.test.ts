@@ -102,6 +102,34 @@ describe("RAM chunk store", () => {
         expect(target.reduce((n, b) => n + (b !== 0 ? 1 : 0), 0)).toBe(2);
     });
 
+    test.each([["the zero list", true], ["a manifest from before the zero list", false]])(
+        "memory the guest owned while it was zero is saved again after a restore, with %s", async (_name, listed) => {
+            const mem = guest(8);
+            adoptFreshGuestMemory(mem, 0);
+            markGuestPagesDirty(RAM_CHUNK_SIZE, 3 * RAM_CHUNK_SIZE);
+            mem[RAM_CHUNK_SIZE] = 7;
+            const store = new MemoryChunkStore();
+            const { manifest } = await captureRam(mem, store);
+            expect(manifest.zero).toEqual([[2, 2]]);
+            if (!listed) delete manifest.zero;
+
+            const target = guest(8);
+            adoptFreshGuestMemory(target, 0);
+            await restoreRam(target, manifest, store);
+            target[3 * RAM_CHUNK_SIZE + 9] = 5;
+            const again = await captureRam(target, store);
+            expect(again.manifest.chunks.map(([i]) => i)).toEqual([1, 3]);
+            expect(again.stats.knownZero).toBe(listed ? 5 : 0);
+        });
+
+    test("a bad zero list fails the restore", async () => {
+        const store = new MemoryChunkStore();
+        const { manifest } = await captureRam(guest(2), store);
+        for (const zero of [7, [3], [[-1, 1]], [[0, 0]], [[0, 3]], [[0.5, 1]], [[0, 2], [1, 1]]]) {
+            await expect(restoreRam(guest(2), { ...manifest, zero: zero as RamManifest['zero'] }, store)).rejects.toThrow(/ram: /);
+        }
+    });
+
     test("pages known to be zero are not read", async () => {
         class Counting extends Uint8Array {
             reads: number[] = [];

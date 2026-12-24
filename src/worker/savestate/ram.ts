@@ -13,6 +13,8 @@ export interface RamManifest {
     chunkSize: number;
     length: number;
     chunks: Array<[index: number, hash: string]>;
+    /** Runs of chunks that read zero but may already belong to the guest. Absent in older saves. */
+    zero?: Array<[first: number, count: number]>;
 }
 
 export interface RamCaptureStats { chunks: number; knownZero: number; scannedZero: number; written: number; reused: number }
@@ -58,7 +60,26 @@ export function validateRamManifest(manifest: unknown, guestLength?: number): Ra
         if (!isChunkHash(hash)) throw new RamManifestError(`ram: chunk ${index} has a bad hash`);
         previous = index;
     }
+    if (m.zero !== undefined) {
+        if (!Array.isArray(m.zero)) throw new RamManifestError('ram: zero list is not an array');
+        let end = 0;
+        for (const entry of m.zero as unknown[]) {
+            if (!Array.isArray(entry) || entry.length !== 2) throw new RamManifestError('ram: bad zero entry');
+            const [first, run] = entry as [unknown, unknown];
+            if (!Number.isInteger(first) || !Number.isInteger(run) || (first as number) < end || (run as number) <= 0
+                || (first as number) + (run as number) > count) {
+                throw new RamManifestError(`ram: bad zero entry ${JSON.stringify(entry)}`);
+            }
+            end = (first as number) + (run as number);
+        }
+    }
     return m as RamManifest;
+}
+
+function addZeroChunk(zero: Array<[first: number, count: number]>, index: number): void {
+    const last = zero[zero.length - 1];
+    if (last && last[0] + last[1] === index) last[1]++;
+    else zero.push([index, 1]);
 }
 
 function patchesByChunk(mem: Uint8Array, patches: readonly RamPatch[]): Map<number, Array<[number, number]>> {
@@ -85,7 +106,7 @@ function patchesByChunk(mem: Uint8Array, patches: readonly RamPatch[]): Map<numb
 export function snapshotRam(mem: Uint8Array, known: ReadonlySet<string>, patches: readonly RamPatch[] = []): RamSnapshot {
     const count = Math.ceil(mem.length / RAM_CHUNK_SIZE);
     const patched = patchesByChunk(mem, patches);
-    const manifest: RamManifest = { chunkSize: RAM_CHUNK_SIZE, length: mem.length, chunks: [] };
+    const manifest: RamManifest = { chunkSize: RAM_CHUNK_SIZE, length: mem.length, chunks: [], zero: [] };
     const stats: RamCaptureStats = { chunks: count, knownZero: 0, scannedZero: 0, written: 0, reused: 0 };
     const pending = new Map<string, Uint8Array>();
     for (let i = 0; i < count; i++) {
@@ -95,7 +116,7 @@ export function snapshotRam(mem: Uint8Array, known: ReadonlySet<string>, patches
         if (!fix && isGuestRangeKnownZero(mem, base, size)) { stats.knownZero++; continue; }
         const bytes = mem.slice(base, base + size);
         if (fix) for (const [off, b] of fix) bytes[off] = b;
-        if (isAllZero(bytes)) { stats.scannedZero++; continue; }
+        if (isAllZero(bytes)) { stats.scannedZero++; addZeroChunk(manifest.zero!, i); continue; }
         const hash = sha256HexSync(bytes);
         manifest.chunks.push([i, hash]);
         if (known.has(hash) || pending.has(hash)) { stats.reused++; continue; }
@@ -122,6 +143,7 @@ export function ramCopyBudget(deviceMemoryGb: unknown = (globalThis as { navigat
 export interface RamCopy {
     length: number;
     chunks: Array<[index: number, bytes: Uint8Array | null, hash: string | null]>;
+    zero: Array<[first: number, count: number]>;
     pending: Map<string, Uint8Array>;
     stats: RamCaptureStats;
     copied: number;
@@ -136,7 +158,7 @@ export interface RamCopy {
 export function copyRam(mem: Uint8Array, known: ReadonlySet<string>, patches: readonly RamPatch[] = [], budget = ramCopyBudget()): RamCopy {
     const count = Math.ceil(mem.length / RAM_CHUNK_SIZE);
     const patched = patchesByChunk(mem, patches);
-    const out: RamCopy = { length: mem.length, chunks: [], pending: new Map(), stats: { chunks: count, knownZero: 0, scannedZero: 0, written: 0, reused: 0 }, copied: 0 };
+    const out: RamCopy = { length: mem.length, chunks: [], zero: [], pending: new Map(), stats: { chunks: count, knownZero: 0, scannedZero: 0, written: 0, reused: 0 }, copied: 0 };
     let inline = budget <= 0;
     for (let i = 0; i < count; i++) {
         const base = i * RAM_CHUNK_SIZE;
@@ -144,7 +166,7 @@ export function copyRam(mem: Uint8Array, known: ReadonlySet<string>, patches: re
         const fix = patched.get(i);
         if (!fix && isGuestRangeKnownZero(mem, base, size)) { out.stats.knownZero++; continue; }
         const view = mem.subarray(base, base + size);
-        if (!fix && isAllZero(view)) { out.stats.scannedZero++; continue; }
+        if (!fix && isAllZero(view)) { out.stats.scannedZero++; addZeroChunk(out.zero, i); continue; }
         let bytes: Uint8Array | null = null;
         if (fix) {
             try { bytes = mem.slice(base, base + size); } catch (e) {
@@ -155,7 +177,7 @@ export function copyRam(mem: Uint8Array, known: ReadonlySet<string>, patches: re
         }
         if (bytes && fix) {
             for (const [off, b] of fix) bytes[off] = b;
-            if (isAllZero(bytes)) { out.stats.scannedZero++; continue; }
+            if (isAllZero(bytes)) { out.stats.scannedZero++; addZeroChunk(out.zero, i); continue; }
         }
         if (bytes && !inline) {
             out.chunks.push([i, bytes, null]);
@@ -184,7 +206,7 @@ export async function hashRamCopy(copy: RamCopy, known: ReadonlySet<string>): Pr
         if (known.has(hash) || pending.has(hash)) { stats.reused++; return; }
         pending.set(hash, bytes);
     });
-    const manifest: RamManifest = { chunkSize: RAM_CHUNK_SIZE, length: copy.length, chunks: [] };
+    const manifest: RamManifest = { chunkSize: RAM_CHUNK_SIZE, length: copy.length, chunks: [], zero: copy.zero };
     for (const entry of copy.chunks) manifest.chunks.push([entry[0], entry[2]!]);
     stats.written = pending.size;
     return { manifest, pending, stats };
@@ -250,6 +272,10 @@ export async function readChunk(store: ChunkStore, hash: string, size: number, w
  * Writes each chunk as soon as it is verified, so at most one chunk per lane is held at a time. A
  * failed restore leaves the guest half-written: load happens only into a fresh worker, which
  * is discarded when a load fails.
+ *
+ * Zeroing leaves a page known-zero, but the guest may already own it and nothing reports its
+ * next write there, so the next save would drop the page. The chunks the manifest lists as
+ * zero count as dirty again; a manifest without that list says nothing, so all of RAM does.
  */
 export async function restoreRam(mem: Uint8Array, manifest: RamManifest, store: ChunkStore): Promise<void> {
     validateRamManifest(manifest, mem.length);
@@ -260,6 +286,8 @@ export async function restoreRam(mem: Uint8Array, manifest: RamManifest, store: 
         next = base + Math.min(RAM_CHUNK_SIZE, mem.length - base);
     }
     if (mem.length > next) zeroGuestRange(mem, next, mem.length - next);
+    if (!manifest.zero) markGuestPagesDirty(0, mem.length);
+    else for (const [first, count] of manifest.zero) markGuestPagesDirty(first * RAM_CHUNK_SIZE, count * RAM_CHUNK_SIZE);
     await inLanes(manifest.chunks, STORE_LANES, async ([index, hash]) => {
         const base = index * RAM_CHUNK_SIZE;
         const size = Math.min(RAM_CHUNK_SIZE, mem.length - base);
