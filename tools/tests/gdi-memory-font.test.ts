@@ -7,6 +7,7 @@ import type { ThunkImplementation } from '../../src/worker/core/thunking/thunk-d
 import { coCreateMlang } from '../../src/worker/modules/ole32-mlang-font-link';
 import { GDIContext } from '../../src/worker/modules/gdi32/context';
 import { createPaintingExports } from '../../src/worker/modules/gdi32/painting';
+import { extTextOut } from '../../src/worker/modules/gdi32/ext-text-out';
 import { installedFontCoverage, registeredFontFamilies, resetFontResources } from '../../src/worker/modules/gdi32/font-resource';
 import { parseSfntCoverage } from '../../src/worker/modules/gdi32/sfnt-coverage.mjs';
 
@@ -211,4 +212,57 @@ test('GetGlyphIndicesW treats unmapped characters as missing when the selected f
         expect(call('GetGlyphIndicesW', [1, src, 2, dst, flags])).toBe(2);
         expect(Array.from(new Uint16Array(memory.buffer, dst, 2))).toEqual(flags ? [0xffff, 0xffff] : [0, 0]);
     }
+});
+
+function recordTextOut(): string[] {
+    const texts: string[] = [];
+    gdi.contexts.set(1, {} as never);
+    gdi.textOut = (_hdc, _x, _y, text) => { texts.push(text); return true; };
+    return texts;
+}
+
+test('ETO_GLYPH_INDEX draws the characters GetGlyphIndicesW converted, through both ExtTextOut entry points', async () => {
+    await install();
+    const texts = recordTextOut();
+    const src = 0x10000, dst = 0x10010;
+    [0x41, 0xe4, 0x2019].forEach((unit, i) => view().setUint16(src + i * 2, unit, true));
+    expect(call('GetGlyphIndicesW', [1, src, 3, dst, 1])).toBe(3);
+    expect(view().getUint16(dst, true)).not.toBe(0x41);
+    for (const wide of [true, false]) expect(extTextOut([1, 0, 0, 0x10, 0, dst, 3, 0], wide)).toBe(1);
+    expect(texts).toEqual(['A\u00e4\u2019', 'A\u00e4\u2019']);
+    view().setUint16(dst, 0xffff, true);
+    expect(extTextOut([1, 0, 0, 0x10, 0, dst, 1, 0], true)).toBe(1);
+    expect(texts[2]).toBe('\ufffd');
+});
+
+test('GetCharacterPlacementA reports the same indices as GetGlyphIndicesW, and outlines accept them', async () => {
+    await install();
+    const src = 0x10000, results = 0x10020, glyphs = 0x10060, wide = 0x10070, dst = 0x10080;
+    memory.set([0x41, 0x62], src);
+    view().setUint32(results + 24, glyphs, true);
+    view().setUint32(results + 28, 2, true);
+    expect(call('GetCharacterPlacementA', [1, src, 2, 0, results, 0])).toBeGreaterThan(0);
+    [0x41, 0x62].forEach((unit, i) => view().setUint16(wide + i * 2, unit, true));
+    expect(call('GetGlyphIndicesW', [1, wide, 2, dst, 1])).toBe(2);
+    const indices = Array.from(new Uint16Array(memory.buffer, dst, 2));
+    expect(Array.from(new Uint16Array(memory.buffer, glyphs, 2))).toEqual(indices);
+    const outlined: string[] = [];
+    const outline = gdi.getGlyphOutline.bind(gdi);
+    gdi.getGlyphOutline = (hdc, char, ...rest) => { outlined.push(char); return outline(hdc, char, ...rest); };
+    expect(call('GetGlyphOutlineA', [1, indices[1], 0x81, 0, 0, 0, 0])).not.toBe(0xffffffff);
+    expect(outlined).toEqual(['b']);
+});
+
+test('ETO_GLYPH_INDEX without an installed cmap draws the indices of GetCharacterPlacementA', () => {
+    const texts = recordTextOut();
+    const src = 0x10000, results = 0x10020, glyphs = 0x10060;
+    memory.set([0x4f, 0x6e], src);
+    view().setUint32(results + 24, glyphs, true);
+    view().setUint32(results + 28, 2, true);
+    expect(call('GetCharacterPlacementA', [1, src, 2, 0, results, 0])).toBeGreaterThan(0);
+    expect(extTextOut([1, 0, 0, 0x10, 0, glyphs, 2, 0], false)).toBe(1);
+    expect(extTextOut([1, 0, 0, 0, 0, src, 2, 0], false)).toBe(1);
+    expect(texts).toEqual(['On', 'On']);
+    expect(extTextOut([1, 0, 0, 0x10, 0, memory.length - 2, 2, 0], false)).toBe(0);
+    expect(texts).toHaveLength(2);
 });

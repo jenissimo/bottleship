@@ -7,6 +7,7 @@ import { MemoryGuard } from '../../core/memory/mem-guard';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Logger, LogCategory } from '../../core/logger';
 import { dcFontScale } from './painting-dc-state';
+import { glyphIndexForUnit, unitForGlyphIndex } from './glyph-index';
 
 
 export function registerGlyphOutlineExports(exports: Record<string, ThunkImplementation>): void {
@@ -71,7 +72,7 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
         }
 
         const char = isWide || indexed
-            ? String.fromCharCode(uChar & 0xFFFF)
+            ? String.fromCharCode(indexed ? unitForGlyphIndex(gdi.getSelectedFontFace(hdc), uChar) : uChar & 0xFFFF)
             : decodeAnsiChar(uChar, EmulatorConfig.getInstance().ansiCodePage);
 
         const result = gdi.getGlyphOutline(hdc, char, rasterFormat, dcFontScale(hdc));
@@ -113,6 +114,7 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
             const outStr = v.getUint32(results + 4, true), order = v.getUint32(results + 8, true), dx = v.getUint32(results + 12, true);
             const caret = v.getUint32(results + 16, true), cls = v.getUint32(results + 20, true), glyphs = v.getUint32(results + 24, true);
             if (n && outStr && !isSingleByteCodePage(codePage)) return 0;
+            const face = glyphs ? gdi.getSelectedFontFace(hdc) : '';
             let x = 0;
             for (let i = 0; i < n; i++) {
                 if (outStr && !Mem.writeUint8(outStr + i, bytes[i])) return 0;
@@ -120,7 +122,7 @@ export function registerGlyphOutlineExports(exports: Record<string, ThunkImpleme
                 if (dx && !Mem.writeUint32(dx + i * 4, widths[i] | 0)) return 0;
                 if (caret && !Mem.writeUint32(caret + i * 4, x)) return 0;
                 if (cls && !Mem.writeUint8(cls + i, 0)) return 0;
-                if (glyphs && !Mem.writeUint16(glyphs + i * 2, text.charCodeAt(i))) return 0;
+                if (glyphs && !Mem.writeUint16(glyphs + i * 2, glyphIndexForUnit(face, text.charCodeAt(i)))) return 0;
                 x += widths[i];
             }
             if (!Mem.writeUint32(results + 28, n) || !Mem.writeUint32(results + 32, n)) return 0;

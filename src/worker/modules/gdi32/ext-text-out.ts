@@ -1,20 +1,27 @@
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { decodeAnsiString, getAnsiCodePage } from '../codepage-utils';
+import { unitForGlyphIndex } from './glyph-index';
 
 /** ETO_OPAQUE fills the supplied rectangle even when the string is empty. */
 export function extTextOut(args: number[], wide: boolean): number {
     const [hdc, rawX, rawY, options, rectPtr, textPtr, count, spacingPtr] = args;
     const gdi = System.getInstance().gdiContext;
     const state = gdi.hdcStates.get(hdc);
-    if (!state || !gdi.getDC(hdc) || count > 8192 || (options & 0x10)) return 0;
+    if (!state || !gdi.getDC(hdc) || count > 8192) return 0;
+    const indexed = (options & 0x10) !== 0;
     let text = '';
     if (count) {
-        const bytes = textPtr && Mem.readBytes(textPtr, count * (wide ? 2 : 1));
-        if (!bytes) return 0;
-        if (wide) {
+        const size = count * (wide || indexed ? 2 : 1);
+        const bytes = textPtr && Mem.readBytes(textPtr, size);
+        if (!bytes || bytes.length < size) return 0;
+        if (wide || indexed) {
             const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-            for (let i = 0; i < count; i++) text += String.fromCharCode(view.getUint16(i * 2, true));
+            const face = indexed ? gdi.getSelectedFontFace(hdc) : '';
+            for (let i = 0; i < count; i++) {
+                const unit = view.getUint16(i * 2, true);
+                text += String.fromCharCode(indexed ? unitForGlyphIndex(face, unit) : unit);
+            }
         } else text = decodeAnsiString(bytes, 0, bytes.length, getAnsiCodePage());
     }
     const paired = (options & 0x2000) !== 0;
