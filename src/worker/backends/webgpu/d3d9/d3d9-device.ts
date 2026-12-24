@@ -42,7 +42,7 @@ import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contrac
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
 import { copyD3D9SurfaceRectCpu, isD3D9CpuCopyDestinationFormat, writeD3D9Pixel } from "./copy-cpu";
 import {
-    DxSamplerCache, dxSamplerShaderStatesKey, dxSrgbViewFormat, dxSrgbViewFormats,
+    DxSamplerCache, dxSamplerShaderKey, dxSamplerShaderStatesKey, dxSrgbViewFormat, dxSrgbViewFormats,
     type SamplerSpec,
 } from "../shared/dx-sampler";
 import { isDxDepthStencilFormat } from "../shared/dx-format-support";
@@ -54,7 +54,9 @@ import {
 } from "../shared/float-format-policy";
 import { TexturePaletteStore } from "../shared/texture-palette-store";
 import { makeD3D9Unorm16Upload, normalized16TexturePolicy } from "../shared/unorm16-texture-policy";
-import { decodeD3d9Sampler, d3d9SamplerStateDefault } from "./d3d9-sampler";
+import {
+    decodeD3d9Sampler, d3d9SamplerStateDefault, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW,
+} from "./d3d9-sampler";
 import { readGpuTextureRgba, readGpuTextureStats, readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
 import {
     buildColorTargetState, computeBlendKey, buildDepthStencilState, computeDepthKey,
@@ -176,9 +178,11 @@ import {
     notePipelineMemoHit,
     notePipelineMemoMismatch,
     notePipelineMemoProf,
+    notePipelineVariantHit,
     pipelineMemoEnabled,
     pipelineMemoProfiling,
     pipelineMemoVerifying,
+    pipelineVariantsEnabled,
     PROF_CLOCK,
     PROF_GUARD,
     PROF_HASH,
@@ -186,6 +190,7 @@ import {
     PROF_HIT,
     PROF_TAIL,
 } from "./d3d9-pipeline-memo";
+import { CanonicalIds, NameIds, PIPELINE_RENDER_STATES, VectorMap } from "./d3d9-pipeline-variants";
 import {
     arenaPipelineCacheBucket, buildArenaPipelineIdentity,
     type ArenaPipelineIdentitySnapshot,
@@ -196,7 +201,7 @@ import { tessellateNpatchTriangleList, type NpatchTessellation } from "./npatch-
 import {
     MAX_VERTEX_BUFFER_SLOTS, MAX_VERTEX_STREAMS, StreamBindingPlan, StreamBindingTable,
     applyStepModes, bindingSize, declStreamMask, layoutAttributeEnds, layoutStrides, planInstancing,
-    isWebGpuArrayStrideAligned, slotArrayStride, slotMaskExceedsLimit, slotsInMask, stepModeFromFreq, zeroStreamBuffer,
+    isInstanceStream, isWebGpuArrayStrideAligned, slotArrayStride, slotMaskExceedsLimit, slotsInMask, zeroStreamBuffer,
     streamInstanceDivisor, expandInstanceRateData, streamSourceFreqArgsValid,
 } from "../shared/vertex-streams";
 import {
@@ -214,6 +219,9 @@ import {
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
 // @transient(sampled views are derived from the live GPU textures that weakly key the cache)
 const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
+
+/** Whether this pixel shader takes D3DSAMP_MIPMAPLODBIAS from a uniform instead of its WGSL. */
+const takesUniformLodBias = (ps: CompiledPs): boolean => ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv;
 
 /** Numeric sort comparator, hoisted: the light gather sorts per draw. */
 const ascending = (a: number, b: number): number => a - b;
@@ -269,6 +277,9 @@ const UP_STREAM_SLOTS = 1;
 /** The arena cache is a secondary alias index; keep its long-lived readable keys bounded. */
 const ARENA_PIPELINE_CACHE_MAX_ENTRIES = 1024;
 const PROG_PIPELINE_CACHE_MAX_ENTRIES = 1024;
+/** Several variants can name one pipeline (another stride of an unused stream, say). */
+const PIPELINE_VARIANTS_MAX_ENTRIES = 8192;
+const PIPELINE_STATE_IDS_MAX_ENTRIES = 4096;
 /** Size of the stand-in binding for a stream the declaration wants and the guest never bound. */
 const ZERO_STREAM_MIN_BYTES = 64 * 1024;
 
@@ -279,6 +290,7 @@ const D3DPT_LINESTRIP = 3;
  *  buffer — WebGPU bakes `stripIndexFormat` into the pipeline, so an INDEXED strip draw may
  *  only ever meet the index width its key was built for (a non-indexed strip ignores it). */
 type D3D9DrawTopology = "triangle-list" | "line-list" | "triangle-strip";
+const DRAW_TOPOLOGIES: readonly D3D9DrawTopology[] = ["triangle-list", "line-list", "triangle-strip"];
 
 const D3DPT_TRIANGLELIST = 4;
 const D3DPT_TRIANGLESTRIP = 5;
@@ -1877,6 +1889,17 @@ export class D3D9Device {
         maxEntries: PROG_PIPELINE_CACHE_MAX_ENTRIES,
         canEvict: (_key, value) => value !== this._lrPipelineId,
     });
+    /** The same pipelines by the numbers their string key is made from: what a draw looks up
+     *  first (see d3d9-pipeline-variants.ts and writePipelineVariant). */
+    private pipelineVariants = new VectorMap(
+        12 + MAX_VERTEX_STREAMS + D3D9_TEXTURE_SLOT_COUNT, PIPELINE_VARIANTS_MAX_ENTRIES);
+    private pipelineStateIds = new CanonicalIds(PIPELINE_RENDER_STATES.length + 2, PIPELINE_STATE_IDS_MAX_ENTRIES);
+    private pipelineStateId = 0;
+    private pipelineStateIdGeneration = -1;
+    private attachmentIds = new NameIds(PIPELINE_STATE_IDS_MAX_ENTRIES);
+    private attachmentId = 0;
+    private attachmentIdGeneration = -1;
+    private attachmentIdSrgbWrite = -1;
     // Real-bypass alias cache.  The Rust arena key is only a compact hash and deliberately
     // omits several D3D9 pipeline fields; key this map by the hash PLUS the complete TS
     // pipeline fingerprint so a hash collision or an omitted Rust field can never reuse the
@@ -1994,12 +2017,21 @@ export class D3D9Device {
     /** Bumped by writeSamplerState — the single mutation of the sampler bank — so the
      *  per-draw sampler spec/key memo below can be exact without re-reading the bank. */
     private samplerStateGeneration = 0;
-    /** Decoded sampler specs, one per stage, valid for one samplerStateGeneration. The decode
-     *  ran per stage PER DRAW at five call sites and showed up as ~4% of the worker; the
-     *  specs are never mutated, so a handed-out object stays a valid snapshot after a
-     *  state change (the change makes a NEW object rather than editing this one). */
-    private samplerSpecCache: Array<SamplerSpec | null> = [];
-    private samplerSpecCacheGeneration = -1;
+    /** Decoded sampler specs, one per texture slot; writeSamplerState drops the bit of the slot
+     *  it changed. A spec is never mutated, so a handed-out object stays a valid snapshot after
+     *  a state change (the change makes a NEW object rather than editing this one). */
+    private samplerSpecCache = new Array<SamplerSpec | null>(D3D9_TEXTURE_SLOT_COUNT).fill(null);
+    private samplerSpecsValid = 0;
+    /** Derived with the spec: the id of what the slot's sampler puts into generated WGSL
+     *  (dxSamplerShaderKey), the same with the LOD bias read from a uniform, and which slots
+     *  have a bias to read. */
+    private samplerShaderIds = new Int32Array(D3D9_TEXTURE_SLOT_COUNT);
+    private samplerUniformBiasIds = new Int32Array(D3D9_TEXTURE_SLOT_COUNT);
+    private samplerBiasSlots = 0;
+    private samplerShaderIdTable = new CanonicalIds(6, PIPELINE_STATE_IDS_MAX_ENTRIES);
+    /** Sampler slots a shader reads, by shader handle. */
+    private vsSamplerSlots = new Map<number, number>();
+    private psSamplerSlots = new Map<number, number>();
     /**
      * Bumped by every mutation that can change a pipeline-identity key fragment: a render
      * state, a texture-stage state, a debug toggle, and every attachment change that already
@@ -2168,10 +2200,7 @@ export class D3D9Device {
         this.pipelineCache.clear();
         this.currentPipelineKey = null;
         this.currentPipelineId = null;
-        this.progPipelineCache.clear();
-        this.arenaPipelineCache.clear();
-        this.compactPipelineIdentityCache.clear();
-        this.arenaIdentityByPipelineState.clear();
+        this.dropProgrammablePipelineCaches();
         this.invalidateLastResolve();
         // Reset/creation parameters invalidate DEFAULT depth surfaces. The guest must bind a
         // fresh surface after the sample-count change; retaining an old attachment would make
@@ -2265,10 +2294,7 @@ export class D3D9Device {
         this.pipelineCache.clear();
         this.currentPipelineKey = null;
         this.currentPipelineId = null;
-        this.progPipelineCache.clear();
-        this.arenaPipelineCache.clear();
-        this.compactPipelineIdentityCache.clear();
-        this.arenaIdentityByPipelineState.clear();
+        this.dropProgrammablePipelineCaches();
         this.cubeFaceRenderViews.clear();
         this.rtDepthCache.clear();
         this.vbVersions.clear();
@@ -2479,17 +2505,77 @@ export class D3D9Device {
     }
 
     private samplerSpecForStage(stage: number): SamplerSpec {
-        if (this.samplerSpecCacheGeneration !== this.samplerStateGeneration) {
-            this.samplerSpecCache.length = 0;
-            this.samplerSpecCacheGeneration = this.samplerStateGeneration;
+        const slot = d3d9TextureStageSlot(stage);
+        if (slot < 0) return decodeD3d9Sampler(type => this.getSamplerState(stage, type));
+        if (((this.samplerSpecsValid >>> slot) & 1) === 0
+            || (globalThis as { __noD3D9TexMemo?: boolean }).__noD3D9TexMemo) this.decodeSamplerSlot(slot, stage);
+        return this.samplerSpecCache[slot]!;
+    }
+
+    private decodeSamplerSlot(slot: number, stage: number): void {
+        const spec = decodeD3d9Sampler(type => this.getSamplerState(stage, type));
+        const bit = 1 << slot;
+        this.samplerSpecCache[slot] = spec;
+        this.samplerSpecsValid |= bit;
+        const id = this.samplerShaderId(stage, spec);
+        this.samplerShaderIds[slot] = id;
+        if (spec.mipLodBias && Number.isFinite(spec.mipLodBias)) {
+            this.samplerBiasSlots |= bit;
+            this.samplerUniformBiasIds[slot] = this.samplerShaderId(stage, { ...spec, uniformLodBias: true });
+        } else {
+            this.samplerBiasSlots &= ~bit;
+            this.samplerUniformBiasIds[slot] = id;
         }
-        let spec = (globalThis as { __noD3D9TexMemo?: boolean }).__noD3D9TexMemo
-            ? null : this.samplerSpecCache[stage];
-        if (!spec) {
-            spec = decodeD3d9Sampler(type => this.getSamplerState(stage, type));
-            this.samplerSpecCache[stage] = spec;
+    }
+
+    private samplerShaderId(stage: number, spec: SamplerSpec): number {
+        const ids = this.samplerShaderIdTable;
+        const words = ids.words;
+        words[0] = this.getSamplerState(stage, D3DSAMP_ADDRESSU);
+        words[1] = this.getSamplerState(stage, D3DSAMP_ADDRESSV);
+        words[2] = this.getSamplerState(stage, D3DSAMP_ADDRESSW);
+        words[3] = spec.borderColor!;
+        words[4] = spec.uniformLodBias ? 0 : spec.mipLodBiasBits!;
+        words[5] = spec.uniformLodBias ? 1 : 0;
+        return ids.find(6) ?? ids.add(6, dxSamplerShaderKey(spec));
+    }
+
+    /** Bring the derived sampler values of these slots (pixel 0-15, vertex 16-19) up to date. */
+    private refreshSamplerSlots(slots: number): void {
+        for (let stale = slots & ~this.samplerSpecsValid; stale !== 0; stale &= stale - 1) {
+            const slot = 31 - Math.clz32(stale & -stale);
+            this.decodeSamplerSlot(slot, slot < D3D9_PIXEL_TEXTURE_STAGE_COUNT
+                ? slot : D3D9_VERTEX_TEXTURE_SAMPLER_BASE + slot - D3D9_PIXEL_TEXTURE_STAGE_COUNT);
         }
-        return spec;
+    }
+
+    private samplerSlotsOf(known: Map<number, number>, handle: number, samplers: Iterable<number>,
+        count: number, firstSlot: number): number {
+        let slots = known.get(handle);
+        if (slots === undefined) {
+            slots = 0;
+            for (const n of samplers) if (n >= 0 && n < count) slots |= 1 << (firstSlot + n);
+            known.set(handle, slots);
+        }
+        return slots;
+    }
+
+    private pixelSamplerSlots(ps: CompiledPs): number {
+        return this.samplerSlotsOf(this.psSamplerSlots, this.activePixelShader, ps.analysis.samplers, PROG_BIND.MAX_TEX, 0);
+    }
+
+    private vertexSamplerSlots(vs: CompiledVs): number {
+        return this.samplerSlotsOf(this.vsSamplerSlots, this.activeVertexShader, vs.prog.samplersUsed,
+            D3D9_VERTEX_TEXTURE_SAMPLER_COUNT, D3D9_PIXEL_TEXTURE_STAGE_COUNT);
+    }
+
+    /** SM3 pixel shaders read the LOD bias from their uniform tail, so its value is not part of
+     *  the pipeline: the slots of this shader that have one. */
+    private uniformBiasSlots(ps: CompiledPs): number {
+        if (!takesUniformLodBias(ps)) return 0;
+        const slots = this.pixelSamplerSlots(ps);
+        this.refreshSamplerSlots(slots);
+        return slots & this.samplerBiasSlots;
     }
 
     getRenderState(state: number): number {
@@ -6124,15 +6210,15 @@ export class D3D9Device {
         return 0;
     }
 
-    /** The ONLY mutation of samplerStates: dropping the stage's memoised sampler in the same
-     *  statement is what makes resolveStageSampler's cache unable to go stale. A sampler index
-     *  outside the memoised range (vertex-texture units 257+, or a bogus one) drops the whole
-     *  memo rather than aliasing some stage's bit. */
+    /** The ONLY mutation of samplerStates: dropping what the slot's caches hold in the same
+     *  statement is what makes them unable to go stale. */
     private writeSamplerState(key: number, sampler: number, value: number): void {
         this.samplerStates.set(key, value);
         this.samplerStateGeneration++;
         const slot = d3d9TextureStageSlot(sampler);
-        if (slot >= 0) this.stageSamplersValid &= ~(1 << slot);
+        if (slot < 0) return;
+        this.stageSamplersValid &= ~(1 << slot);
+        this.samplerSpecsValid &= ~(1 << slot);
     }
 
     /** `.get() ?? 0` would answer 0 for an untouched D3DSAMP_MAXANISOTROPY (real default 1) and
@@ -10265,7 +10351,7 @@ export class D3D9Device {
         for (let s = 0; s < MAX_VERTEX_STREAMS; s++) {
             if (((slotMask >>> s) & 1) === 0) continue;
             key += `|v${s}:${this.slotStride(s, stride0Override)}`;
-            if (stepModeFromFreq(this.streams.freq[s]!).stepMode === "instance") key += "i";
+            if (isInstanceStream(this.streams.freq[s]!)) key += "i";
         }
         return key;
     }
@@ -10276,7 +10362,7 @@ export class D3D9Device {
         for (let s = 0; s < MAX_VERTEX_STREAMS; s++) {
             if (((slotMask >>> s) & 1) === 0) continue;
             h = (Math.imul(h, 31) + this.slotStride(s, stride0Override)) | 0;
-            h = (Math.imul(h, 31) + (stepModeFromFreq(this.streams.freq[s]!).stepMode === "instance" ? 1 : 0)) | 0;
+            h = (Math.imul(h, 31) + (isInstanceStream(this.streams.freq[s]!) ? 1 : 0)) | 0;
         }
         return h;
     }
@@ -10859,15 +10945,10 @@ export class D3D9Device {
     // ── Programmable (VS/PS) pipeline + per-draw state ────────────────────
 
     /**
-     * Resolve (and cache) the programmable pipeline for the current VS+PS+decl
-     * +render-state, build using the executor's shared explicit layout.
-     * Returns -1 on shader-compile failure (the draw is then skipped).
-     */
-    /**
-     * The reuse tail: what a resolve does once it knows the previous draw's pipeline is
-     * the right one. ONE definition, reached both by the last-resolve compare and by the
-     * prologue memo, so the memo cannot skip a side effect (the arena record, the
-     * counters, noteProgrammableDraw) the compare would have performed.
+     * The reuse tail: what a resolve does once it knows `_lrPipelineId` is the right pipeline.
+     * ONE definition, reached by the last-resolve compare, the prologue memo and the variant
+     * map, so no shortcut can skip a side effect (the arena record, the counters,
+     * noteProgrammableDraw) the compare would have performed.
      *
      * arenaSpec is per-draw and is deliberately NOT memoised — recordArenaSpec runs on
      * every call and is what republishes pendingArenaRecord.
@@ -10966,6 +11047,94 @@ export class D3D9Device {
         this._pmValid = true;
     }
 
+    /** The id of the render, projection and attachment state a programmable pipeline depends on. */
+    private currentPipelineStateId(): number {
+        if (this.pipelineStateIdGeneration === this.pipelineStateGeneration) return this.pipelineStateId;
+        const ids = this.pipelineStateIds;
+        const words = ids.words;
+        let n = 0;
+        for (const state of PIPELINE_RENDER_STATES) words[n++] = this.getRS(state);
+        words[n++] = this.currentAttachmentId();
+        words[n++] = this.projectedStageKey();
+        let id = ids.find(n);
+        if (id === undefined) {
+            this.refreshStateKeys();
+            id = ids.add(n, [
+                this.stateKeyBlend, this.stateKeyAlpha, this.stateKeyDepth, this.stateKeyTarget, this.stateKeyProjected,
+                this.stateTracker.computePipelineKey() & 0x7FF0000, this.getRS(D3DRS_CLIPPLANEENABLE) !== 0,
+                // Refusals the fragments above do not tell apart from a state that draws.
+                unrepresentableD3D9DepthStencilState(this.getRS), this.attachmentCompatibilityError(),
+            ].join(";"));
+        }
+        this.pipelineStateIdGeneration = this.pipelineStateGeneration;
+        this.pipelineStateId = id;
+        return id;
+    }
+
+    private currentAttachmentId(): number {
+        const srgbWrite = this.getRS(D3DRS_SRGBWRITEENABLE);
+        if (this.attachmentIdGeneration !== this.attachmentGeneration || this.attachmentIdSrgbWrite !== srgbWrite) {
+            this.attachmentIdGeneration = this.attachmentGeneration;
+            this.attachmentIdSrgbWrite = srgbWrite;
+            this.attachmentId = this.attachmentIds.id(`${this.activeColorTargetKey()};${this.activeDepthTargetFormat()}`
+                + `;${this.activeRenderTargetSampleCount()};${this.attachmentCompatibilityError()}`);
+        }
+        return this.attachmentId;
+    }
+
+    /**
+     * Write the identity of this draw's pipeline into `pipelineVariants.words` and return its
+     * length; 0 for the draws the map does not cover: a fixed-function stage (its inputs have no
+     * generation or bake the viewport in), point expansion, and the arena path (its records
+     * need the canonical identity). Everything resolvePipelineByKey puts into its string key is
+     * here as a raw value or an id, so a part added to that key needs a word here.
+     */
+    private writePipelineVariant(
+        topology: D3D9DrawTopology, forceCullNone: boolean, stride: number | null,
+        slotMask: number, pointExpansion: boolean,
+    ): number {
+        if (pointExpansion || isWasmPathEnabled()) return 0;
+        const vs = this.getActiveVsShader();
+        const ps = this.getActivePsShader();
+        if (vs === null || ps === null || this.activeDeclIsPreTransformed()) return 0;
+        const samplerSlots = this.pixelSamplerSlots(ps);
+        const vertexSamplerSlots = this.vertexSamplerSlots(vs);
+        this.refreshSamplerSlots(samplerSlots | vertexSamplerSlots);
+        this.refreshBoundBank();
+        const words = this.pipelineVariants.words;
+        words[0] = this.activeVertexShader;
+        words[1] = this.activePixelShader;
+        words[2] = this.currentPipelineStateId();
+        words[3] = this.activeVertexDecl;
+        words[4] = this.stateTracker.getFVF();
+        words[5] = DRAW_TOPOLOGIES.indexOf(topology) * 2 + (forceCullNone ? 1 : 0);
+        words[6] = slotMask;
+        words[7] = this.boundBankCubeMask;
+        words[8] = this.boundBankVolumeMask;
+        words[9] = this.boundBankVertexVolumeMask;
+        words[10] = this.boundBankComparisonMask;
+        words[11] = this.boundBankClampDrefMask;
+        let n = 12;
+        for (let slots = slotMask; slots !== 0; slots &= slots - 1) {
+            const slot = 31 - Math.clz32(slots & -slots);
+            words[n++] = this.slotStride(slot, stride ?? 0) * 2 + (isInstanceStream(this.streams.freq[slot]!) ? 1 : 0);
+        }
+        const samplerIds = takesUniformLodBias(ps) ? this.samplerUniformBiasIds : this.samplerShaderIds;
+        for (let slots = samplerSlots; slots !== 0; slots &= slots - 1) {
+            words[n++] = samplerIds[31 - Math.clz32(slots & -slots)]!;
+        }
+        for (let slots = vertexSamplerSlots; slots !== 0; slots &= slots - 1) {
+            words[n++] = this.samplerShaderIds[31 - Math.clz32(slots & -slots)]!;
+        }
+        return n;
+    }
+
+    /**
+     * Resolve the programmable pipeline of the current state: the previous draw's (prologue
+     * memo), else a remembered variant, else through the canonical key, which builds it.
+     * Returns -1 when the state is refused or its shader failed to compile (the draw is then
+     * skipped).
+     */
     private resolveProgrammablePipeline(
         topology: D3D9DrawTopology,
         forceCullNone: boolean,
@@ -10997,8 +11166,8 @@ export class D3D9Device {
         const memoKeyMatches = this._pipelineMemoMatches(
             topology, forceCullNone, strideOverride, slotMask, pointExpansion);
         if (prof) notePipelineMemoProf(PROF_GUARD, performance.now() - tEntry);
-        const memoVerify = memoKeyMatches && pipelineMemoVerifying();
-        if (memoKeyMatches && !memoVerify && pipelineMemoEnabled()) {
+        const verify = pipelineMemoVerifying();
+        if (memoKeyMatches && !verify && pipelineMemoEnabled()) {
             notePipelineMemoHit();
             if (!prof) return this._programmablePipelineReuse(arenaSpec, this._pmPsNonNull, attributeDraw);
             const t0 = performance.now();
@@ -11016,34 +11185,65 @@ export class D3D9Device {
             return reused;
         }
 
-        if (!this.rasterStateSupported(topology)) {
-            if (memoVerify) notePipelineMemoMismatch("bail:rasterStateSupported");
-            return -1;
+        const stride = strideOverride ?? this.stateTracker.getStreamSource()?.stride ?? null;
+        const variantLength = pipelineVariantsEnabled()
+            ? this.writePipelineVariant(topology, forceCullNone, stride, slotMask, pointExpansion) : 0;
+        const variant = variantLength === 0 ? undefined : this.pipelineVariants.find(variantLength);
+        if (variant !== undefined && !verify) {
+            notePipelineVariantHit();
+            this._lrValid = false; // its fields still describe the pipeline of an earlier draw
+            this._lrPipelineId = variant;
+            this._lrArenaIdentity = undefined;
+            this._armPipelineMemo(topology, forceCullNone, strideOverride, slotMask, pointExpansion,
+                stride, this.streamHash(slotMask, stride ?? 0), true);
+            return this._programmablePipelineReuse(arenaSpec, true, attributeDraw);
         }
+
+        const remembered = memoKeyMatches ? this._lrPipelineId : undefined;
+        const pipelineId = this.resolvePipelineByKey(
+            topology, forceCullNone, strideOverride, slotMask, pointExpansion, arenaSpec, attributeDraw);
+        if (verify) {
+            if (remembered !== undefined) this.checkRememberedPipeline("memo", remembered, pipelineId);
+            if (variant !== undefined) this.checkRememberedPipeline("variant", variant, pipelineId);
+        }
+        if (variantLength !== 0 && pipelineId >= 0) this.pipelineVariants.set(variantLength, pipelineId);
+        return pipelineId;
+    }
+
+    /** Oracle: the canonical key must resolve to the pipeline a shortcut would have used. */
+    private checkRememberedPipeline(shortcut: string, remembered: number, resolved: number): void {
+        if (this.programmablePipelineResult(remembered, false) === resolved) notePipelineMemoAgree();
+        else notePipelineMemoMismatch(`${shortcut}:${remembered} key:${resolved}`);
+    }
+
+    private resolvePipelineByKey(
+        topology: D3D9DrawTopology,
+        forceCullNone: boolean,
+        strideOverride: number | undefined,
+        slotMask: number,
+        pointExpansion: boolean,
+        arenaSpec: ArenaRecordSpec | undefined,
+        attributeDraw: boolean,
+    ): number {
+        if (!this.rasterStateSupported(topology)) return -1;
         const unsupportedSampler = this.firstUnsupportedSamplerStage(true);
         if (unsupportedSampler !== null) {
-            if (memoVerify) notePipelineMemoMismatch("bail:unsupportedSamplerStage");
             Logger.error(LogCategory.D3D9,
                 `[D3D9] sampler stage ${unsupportedSampler.stage} uses unsupported feature ` +
                 `${unsupportedSampler.reason}; refusing draw`);
             return -1;
         }
         const vs = this.getActiveVsShader();
-        if (!vs) {
-            if (memoVerify) notePipelineMemoMismatch("bail:noVertexShader");
-            return -1;
-        }
+        if (!vs) return -1;
         const ps = this.getActivePsShader();
         const hybridStages = ps ? 0 : this.activeStageCount();
         if (!ps && this.boundVolumeMask() !== 0) {
-            if (memoVerify) notePipelineMemoMismatch("bail:volumeWithoutPs");
             Logger.error(LogCategory.D3D9, "[D3D9] pixel volume texture requires a programmable pixel shader; refusing hybrid FFP draw");
             return -1;
         }
         const samplerResolved = this.samplerShaderStatesResolved(vs, ps, hybridStages);
         const samplerStates = samplerResolved.states;
         const samplerKey = samplerResolved.key;
-        const samplerNeedsShaderVariant = samplerResolved.needsVariant;
         const pointSpriteEnable = pointExpansion && this.getRS(D3DRS_POINTSPRITEENABLE) !== 0;
         const activeFvf = this.stateTracker.getFVF() >>> 0;
         const declElements = this.activeVertexDecl > 0
@@ -11052,10 +11252,7 @@ export class D3D9Device {
         // A programmable VS still consumes the active FVF declaration. Refuse an
         // unrepresentable weighted format instead of silently falling back to a tight FLOAT4
         // layout that would read the wrong bytes for every vertex.
-        if (activeFvf !== 0 && this.activeVertexDecl === 0 && declElements === null) {
-            if (memoVerify) notePipelineMemoMismatch("bail:unrepresentableFvfDecl");
-            return -1;
-        }
+        if (activeFvf !== 0 && this.activeVertexDecl === 0 && declElements === null) return -1;
         const streamSource = this.stateTracker.getStreamSource();
         const stride = strideOverride ?? streamSource?.stride ?? null;
         const stateBits = this.stateTracker.computePipelineKey() & 0x7FF0000;
@@ -11063,7 +11260,6 @@ export class D3D9Device {
         // is part of the pipeline identity — not just slot 0's. One hash over the used slots.
         const multiSlot = !!declElements && declElements.length > 0 && (slotMask & ~1) !== 0;
         if (multiSlot && slotMaskExceedsLimit(slotMask, this.maxVertexBufferSlots())) {
-            if (memoVerify) notePipelineMemoMismatch("bail:streamSlotOverLimit");
             d3d9DropDraw("pipeline:streamSlotOverLimit");
             return -1;
         }
@@ -11110,10 +11306,7 @@ export class D3D9Device {
         const alphaKey = this.stateKeyAlpha;
         const depthKey = this.stateKeyDepth;
         const targetKey = this.stateKeyTarget;
-        if (targetKey === "invalid") {
-            if (memoVerify) notePipelineMemoMismatch("bail:invalidTarget");
-            return -1;
-        }
+        if (targetKey === "invalid") return -1;
 
         const arenaBaseEligible = !!arenaSpec && ps !== null && isWasmPathEnabled()
             && d3d9WasmArena.isInitialized();
@@ -11138,13 +11331,12 @@ export class D3D9Device {
             && this._lrSamplerKey === samplerKey
             && this._lrStreamHash === streamHash
             && this._lrTarget === targetKey;
+        const armMemo = (): void => this._armPipelineMemo(
+            topology, forceCullNone, strideOverride, slotMask, pointExpansion, stride, streamHash, ps !== null);
         if (lastResolveMatches) {
-            if (memoVerify) notePipelineMemoAgree();
-            this._armPipelineMemo(topology, forceCullNone, strideOverride, slotMask, pointExpansion,
-                stride, streamHash, ps !== null);
+            armMemo();
             return this._programmablePipelineReuse(arenaSpec, ps !== null, attributeDraw);
         }
-        if (memoVerify) notePipelineMemoMismatch("lastResolveMatches:false");
 
         // We only assemble/hash the canonical identity after the numeric memo misses. The
         // compact Rust hash remains a bucket; the full readable key prevents omitted-field and
@@ -11161,17 +11353,19 @@ export class D3D9Device {
         const arenaCacheKey = ps && arenaKey !== undefined && arenaIdentity !== undefined
             ? this.arenaPipelineCacheKey(arenaKey, arenaIdentity)
             : null;
+        const remember = (id: number): void => {
+            // The last-resolve fields carry none of the three, so a plain draw after such a one
+            // would take its pipeline.
+            if (preTransformed || pointExpansion || programmableClipPlanes) return;
+            this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, comparisonKey, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, id, arenaIdentity, arenaIdentityWords);
+            armMemo();
+        };
         if (isWasmPathEnabled() && arenaCacheKey !== null) {
             const cachedViaArena = this.arenaPipelineCache.get(arenaCacheKey);
             if (cachedViaArena !== undefined) {
                 d3d9PerfBackendInc("progPipelineCacheHits");
                 if (this.frameSnapshot.frameCounters) this.frameSnapshot.frameCounters.cacheHits++;
-                if (!preTransformed) {
-                    this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, comparisonKey, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, cachedViaArena, arenaIdentity, arenaIdentityWords);
-                    if (!pointExpansion && !programmableClipPlanes) {
-                        this._armPipelineMemo(topology, forceCullNone, strideOverride, slotMask, pointExpansion, stride, streamHash, ps !== null);
-                    }
-                }
+                remember(cachedViaArena);
                 if (arenaIdentity !== undefined) this.backendExecutor.registerArenaPipelineIdentity(arenaIdentity, cachedViaArena);
                 return this.programmablePipelineResult(cachedViaArena, attributeDraw);
             }
@@ -11182,12 +11376,7 @@ export class D3D9Device {
         if (cached !== undefined) {
             d3d9PerfBackendInc("progPipelineCacheHits");
             if (this.frameSnapshot.frameCounters) this.frameSnapshot.frameCounters.cacheHits++;
-            if (!preTransformed) {
-                this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, comparisonKey, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, cached, arenaIdentity, arenaIdentityWords);
-                if (!pointExpansion && !programmableClipPlanes) {
-                    this._armPipelineMemo(topology, forceCullNone, strideOverride, slotMask, pointExpansion, stride, streamHash, ps !== null);
-                }
-            }
+            remember(cached);
             if (arenaIdentity !== undefined) this.backendExecutor.registerArenaPipelineIdentity(arenaIdentity, cached);
             if (isWasmPathEnabled() && arenaCacheKey !== null) this.cacheArenaPipeline(arenaCacheKey, cached);
             return this.programmablePipelineResult(cached, attributeDraw);
@@ -11198,12 +11387,7 @@ export class D3D9Device {
         const pipelineId = this.buildProgrammablePipeline(vs, ps, declElements, stride, stateBits, topology, forceCullNone, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projKey, hybridStages, streamStrides, preTransformed, pointExpansion, pointSpriteEnable, programmableClipPlanes, arenaIdentity);
         this.progPipelineCache.set(cacheKey, pipelineId);
         if (isWasmPathEnabled() && arenaCacheKey !== null) this.cacheArenaPipeline(arenaCacheKey, pipelineId);
-        if (!preTransformed) {
-            this._storeLastResolve(stride, stateBits, topology, forceCullNone, blendKey, alphaKey, depthKey, cubeMask, comparisonMask, comparisonKey, volumeMask, vertexVolumeMask, projKey, hybridStages, samplerKey, streamHash, targetKey, pipelineId, arenaIdentity, arenaIdentityWords);
-            if (!pointExpansion && !programmableClipPlanes) {
-                this._armPipelineMemo(topology, forceCullNone, strideOverride, slotMask, pointExpansion, stride, streamHash, ps !== null);
-            }
-        }
+        remember(pipelineId);
         return this.programmablePipelineResult(pipelineId, attributeDraw);
     }
 
@@ -11393,6 +11577,7 @@ export class D3D9Device {
     private boundBankVertexVolumeMask = 0;
     private boundBankComparison: Map<number, { clampDref?: boolean }> = EMPTY_COMPARISON_SAMPLERS;
     private boundBankComparisonMask = 0;
+    private boundBankClampDrefMask = 0;
     private boundBankComparisonKey = "";
 
     private refreshBoundBank(): void {
@@ -11428,8 +11613,13 @@ export class D3D9Device {
         // masks: it is a function of the bank, and both the pipeline resolve and the draw-state
         // capture ask for it on every draw.
         let comparisonMask = 0;
-        for (const stage of this.boundBankComparison.keys()) comparisonMask |= 1 << stage;
+        let clampDrefMask = 0;
+        for (const [stage, spec] of this.boundBankComparison) {
+            comparisonMask |= 1 << stage;
+            if (spec.clampDref) clampDrefMask |= 1 << stage;
+        }
         this.boundBankComparisonMask = comparisonMask;
+        this.boundBankClampDrefMask = clampDrefMask;
         this.boundBankComparisonKey = comparisonMask === 0
             ? ""
             : Array.from(this.boundBankComparison.entries())
@@ -11509,20 +11699,16 @@ export class D3D9Device {
     /** Sampler intent baked into programmable shader variants. Fragment stages use their D3D9
      * API indices directly; vertex-texture declarations use the separate 257..260 API window. */
     /**
-     * The sampler specs for one draw together with their pipeline-key fragment and the
-     * shader-variant flag derived from them — memoised on the sampler bank's own generation
-     * and the exact shader pair asked about.
+     * The sampler specs for one draw together with their pipeline-key fragment — memoised on
+     * the sampler bank's own generation and the exact shader pair asked about.
      *
-     * Every programmable draw needs all three, and building them costs a Map, one decoded
-     * SamplerSpec per active stage and a string join. That is per DRAW, not per state change,
-     * and the bank changes a few times a frame while a title issues a thousand draws
-     * (measured at 3.5% of the whole worker thread on NFS Underground). The memo is a small
-     * ring rather than one slot because a frame alternates between a handful of shader pairs
-     * and a single slot would thrash on every material switch.
+     * Building them costs a Map, one decoded SamplerSpec per active stage and a string join.
+     * The memo is a small ring rather than one slot because a frame alternates between a
+     * handful of shader pairs and a single slot would thrash on every material switch.
      */
     private samplerShaderStateMemo: Array<{
         gen: number; vs: CompiledVs | null; ps: CompiledPs | null; hybridStages: number;
-        states: ReadonlyMap<number, SamplerSpec>; key: string; needsVariant: boolean;
+        states: ReadonlyMap<number, SamplerSpec>; key: string;
     }> = [];
     private samplerShaderStateMemoNext = 0;
 
@@ -11530,13 +11716,13 @@ export class D3D9Device {
         vs: CompiledVs | null,
         ps: CompiledPs | null,
         hybridStages: number,
-    ): { states: ReadonlyMap<number, SamplerSpec>; key: string; needsVariant: boolean } {
+    ): { states: ReadonlyMap<number, SamplerSpec>; key: string } {
         // A/B: `__noD3D9KeyMemo` rebuilds every per-draw key fragment the way this path did
         // before the memos, so the win they are worth can be measured in one session instead
         // of argued about across two boots.
         if ((globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo) {
             const states = this.samplerShaderStates(vs, ps, hybridStages);
-            return { states, key: dxSamplerShaderStatesKey(states), needsVariant: this.samplerNeedsShaderVariant(states) };
+            return { states, key: dxSamplerShaderStatesKey(states) };
         }
         const gen = this.samplerStateGeneration;
         for (let i = 0; i < this.samplerShaderStateMemo.length; i++) {
@@ -11548,7 +11734,6 @@ export class D3D9Device {
             gen, vs, ps, hybridStages,
             states,
             key: dxSamplerShaderStatesKey(states),
-            needsVariant: this.samplerNeedsShaderVariant(states),
         };
         if (this.samplerShaderStateMemo.length < 4) this.samplerShaderStateMemo.push(entry);
         else {
@@ -11567,7 +11752,7 @@ export class D3D9Device {
         const add = (stage: number): void => {
             if (stage < 0 || stage >= D3D9_VERTEX_TEXTURE_SAMPLER_BASE + D3D9_VERTEX_TEXTURE_SAMPLER_COUNT) return;
             const spec = this.samplerSpecForStage(stage);
-            states.set(stage, ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && stage < PROG_BIND.MAX_TEX
+            states.set(stage, ps && takesUniformLodBias(ps) && stage < PROG_BIND.MAX_TEX
                 && spec.mipLodBias && Number.isFinite(spec.mipLodBias) ? { ...spec, uniformLodBias: true } : spec);
         };
         if (ps) {
@@ -11585,19 +11770,6 @@ export class D3D9Device {
             }
         }
         return states;
-    }
-
-    /** Custom address modes and non-zero LOD bias change generated WGSL. Native sampler state
-     * changes remain represented by the GPUSampler bind state and need no shader variant. */
-    private samplerNeedsShaderVariant(states: ReadonlyMap<number, SamplerSpec>): boolean {
-        for (const spec of states.values()) {
-            if (spec.addressU === "d3d9-border" || spec.addressU === "d3d9-mirror-once"
-                || spec.addressV === "d3d9-border" || spec.addressV === "d3d9-mirror-once"
-                || spec.addressW === "d3d9-border" || spec.addressW === "d3d9-mirror-once") return true;
-            if (spec.mipLodBias !== undefined
-                && (spec.mipLodBias !== 0 || !Number.isFinite(spec.mipLodBias))) return true;
-        }
-        return false;
     }
 
     /** Return a bound sampler stage whose D3D sampler semantics have no native WebGPU path.
@@ -11885,13 +12057,9 @@ export class D3D9Device {
         // TEXTUREFACTOR, and eight FfpStage {a,b} records: 4 + 4 + 8*8 floats.
         const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
         const psBankLen = ps ? psCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
-        let biasStates: ReadonlyMap<number, SamplerSpec> | undefined;
-        if (ps && ps.prog.major >= 3 && !ps.analysis.usesLegacyBumpEnv && ps.analysis.samplers.size) {
-            const states = this.samplerShaderStatesResolved(vs, ps, 0).states;
-            for (const spec of states.values()) if (spec.uniformLodBias) { biasStates = states; break; }
-        }
+        const biasSlots = ps ? this.uniformBiasSlots(ps) : 0;
         const psFogLen = ps ? 8 : 0;
-        const biasLen = biasStates ? 16 : 0;
+        const biasLen = biasSlots !== 0 ? 16 : 0;
         const psLen = ps
             ? (ps.analysis.usesLegacyBumpEnv
                 // The WGSL struct has at least c[0], followed by two vec4 bump records for
@@ -11965,10 +12133,9 @@ export class D3D9Device {
             // (start, end, density, effective mode). It is appended after any bump records,
             // matching PsUniforms, and included in the content hash below.
             const fogAt = psLen - psFogLen - biasLen;
-            if (biasStates) {
-                for (const [stage, spec] of biasStates) {
-                    if (spec.uniformLodBias) state.psConst[psLen - biasLen + stage] = spec.mipLodBias!;
-                }
+            for (let slots = biasSlots; slots !== 0; slots &= slots - 1) {
+                const stage = 31 - Math.clz32(slots & -slots);
+                state.psConst[psLen - biasLen + stage] = this.samplerSpecCache[stage]!.mipLodBias!;
             }
             const fogColor = unpackD3dColor(this.stateTracker.getRenderState(D3DRS_FOGCOLOR) >>> 0, this.ffpFogColor);
             state.psConst[fogAt + 0] = fogColor.r;
@@ -13405,13 +13572,18 @@ export class D3D9Device {
         // identity normally separates these states, but clear both caches and the last-resolve
         // memo at the toggle boundary so no stale in-flight alias survives.
         this.pipelineCache.clear();
-        this.progPipelineCache.clear();
-        this.arenaPipelineCache.clear();
-        this.compactPipelineIdentityCache.clear();
-        this.arenaIdentityByPipelineState.clear();
+        this.dropProgrammablePipelineCaches();
         this.invalidateLastResolve();
         this.currentPipelineKey = null;
         this.currentPipelineId = null;
+    }
+
+    private dropProgrammablePipelineCaches(): void {
+        this.progPipelineCache.clear();
+        this.pipelineVariants.clear();
+        this.arenaPipelineCache.clear();
+        this.compactPipelineIdentityCache.clear();
+        this.arenaIdentityByPipelineState.clear();
     }
 
     // ── State blocks ─────────────────────────────────────────────────────

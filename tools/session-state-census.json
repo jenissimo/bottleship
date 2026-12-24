@@ -39,7 +39,8 @@
     "checked",
     "firstMismatch",
     "hits",
-    "mismatch"
+    "mismatch",
+    "variantHits"
   ],
   "src/worker/backends/webgpu/d3d9/d3d9-sampler.ts": [
     "_bitCastF32",

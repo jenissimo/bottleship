@@ -1,5 +1,6 @@
 /**
- * Flags + differential-oracle counters for the programmable-pipeline prologue memo.
+ * Flags + differential-oracle counters for the programmable-pipeline shortcuts: the prologue
+ * memo described below and the variant map of d3d9-pipeline-variants.ts.
  *
  * A leaf module on purpose: the harness verb and D3D9Device both need these, and
  * d3d9-device.ts is not importable from a harness command without dragging the whole
@@ -18,16 +19,18 @@
  * runs (arena record, counters, noteProgrammableDraw), from one shared definition, so
  * the side effects cannot drift from the path being reproduced.
  *
- * The oracle (`__d3d9PipelineMemoVerify`) runs the FULL prologue on every call the memo
- * would have short-circuited and checks that the last-resolve compare really did
- * succeed and that no earlier bail fired. Because both paths end in the same tail, that
- * predicate is the whole claim — verifying it verifies the side effects too.
+ * The oracle (`__d3d9PipelineMemoVerify`) resolves EVERY call through the canonical key and
+ * checks that a shortcut, where one would have been taken, names the same pipeline. Because
+ * all paths end in the same tail, that is the whole claim — verifying it verifies the side
+ * effects too.
  */
 
 interface PipelineMemoFlags {
     /** Take the prologue shortcut (default on; explicit false is the A/B kill switch). */
     __d3d9PipelineMemo?: boolean;
-    /** Run the full prologue anyway and check the memo's prediction (default off). */
+    /** Look pipelines up by their variant (default on; explicit false is the A/B kill switch). */
+    __d3d9PipelineVariants?: boolean;
+    /** Run the full resolve anyway and check what the shortcuts predict (default off). */
     __d3d9PipelineMemoVerify?: boolean;
     /** Accumulate per-stage timings for the guard and the reuse tail (default off). */
     __d3d9PipelineMemoProfile?: boolean;
@@ -43,6 +46,10 @@ export function pipelineMemoEnabled(): boolean {
     return flags.__d3d9PipelineMemo !== false && !flags.__noD3D9KeyMemo;
 }
 
+export function pipelineVariantsEnabled(): boolean {
+    return flags.__d3d9PipelineVariants !== false && pipelineMemoEnabled();
+}
+
 export function pipelineMemoVerifying(): boolean {
     return !!flags.__d3d9PipelineMemoVerify && !flags.__noD3D9KeyMemo;
 }
@@ -52,16 +59,18 @@ export function pipelineMemoProfiling(): boolean {
 }
 
 let hits = 0;
+let variantHits = 0;
 let checked = 0;
 let mismatch = 0;
 let firstMismatch: string | null = null;
 
 export function notePipelineMemoHit(): void { hits++; }
+export function notePipelineVariantHit(): void { variantHits++; }
 
-/** Oracle: the memo predicted a reuse and the full prologue agreed. */
+/** Oracle: a shortcut predicted the pipeline the full resolve answered. */
 export function notePipelineMemoAgree(): void { checked++; }
 
-/** Oracle: the memo predicted a reuse the full prologue would NOT have taken. */
+/** Oracle: a shortcut predicted another pipeline than the full resolve answered. */
 export function notePipelineMemoMismatch(reason: string): void {
     checked++;
     mismatch++;
@@ -131,8 +140,10 @@ export function d3d9PipelineMemoProfileStats(reset = false): {
  */
 export function d3d9PipelineMemoStats(reset = false): {
     on: boolean;
+    variants: boolean;
     verify: boolean;
     hits: number;
+    variantHits: number;
     checked: number;
     mismatch: number;
     firstMismatch: string | null;
@@ -140,8 +151,10 @@ export function d3d9PipelineMemoStats(reset = false): {
 } {
     const out = {
         on: pipelineMemoEnabled(),
+        variants: pipelineVariantsEnabled(),
         verify: pipelineMemoVerifying(),
         hits,
+        variantHits,
         checked,
         mismatch,
         firstMismatch,
@@ -149,6 +162,6 @@ export function d3d9PipelineMemoStats(reset = false): {
             ? "oracle did not run"
             : (mismatch === 0 ? "agree" : "DISAGREE"),
     };
-    if (reset) { hits = 0; checked = 0; mismatch = 0; firstMismatch = null; }
+    if (reset) { hits = 0; variantHits = 0; checked = 0; mismatch = 0; firstMismatch = null; }
     return out;
 }

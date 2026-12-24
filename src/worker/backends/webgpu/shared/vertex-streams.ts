@@ -295,6 +295,9 @@ export function zeroStreamBuffer(device: GPUDevice, minSize: number): GPUBuffer 
 export const D3DSTREAMSOURCE_INDEXEDDATA = 0x40000000;
 export const D3DSTREAMSOURCE_INSTANCEDATA = 0x80000000;
 
+/** Whether a stream with this SetStreamSourceFreq value steps per instance. */
+export const isInstanceStream = (freq: number): boolean => (freq & D3DSTREAMSOURCE_INSTANCEDATA) !== 0;
+
 /** The argument check SetStreamSourceFreq can fail on: a stream in range, the two flags never
  *  together, and a divider that is never 0. Shared by the device and the deferred fast path. */
 export function streamSourceFreqArgsValid(streamNumber: number, setting: number): boolean {
@@ -313,7 +316,7 @@ export function streamSourceFreqArgsValid(streamNumber: number, setting: number)
  * which is why the count has to be read separately (planInstancing).
  */
 export function stepModeFromFreq(freq: number): { stepMode: GPUVertexStepMode; stepRateDivisor: number } {
-    if ((freq & D3DSTREAMSOURCE_INSTANCEDATA) !== 0) {
+    if (isInstanceStream(freq)) {
         return { stepMode: "instance", stepRateDivisor: Math.max(1, freq & ~D3DSTREAMSOURCE_INSTANCEDATA) };
     }
     return { stepMode: "vertex", stepRateDivisor: 1 };

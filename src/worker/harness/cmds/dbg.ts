@@ -585,16 +585,15 @@ export function registerDbgCommands(svc: HarnessService): void {
         };
     });
 
-    /** d3d9PipelineMemo({on?, verify?, reset?}) — prologue memo for resolveProgrammablePipeline.
+    /** d3d9PipelineMemo({on?, variants?, verify?, reset?}) — shortcuts of resolveProgrammablePipeline.
      *
-     *  The function already ends in a numeric last-resolve compare that reuses the previous
-     *  draw's pipeline, but ~2 us of derived state is rebuilt before that compare can run.
-     *  `on` short-circuits straight to the shared reuse tail when no input to any of those
-     *  derived values moved; `verify` runs the full prologue anyway and checks the prediction.
-     *  Both live-read, so an A/B runs in one boot.
+     *  `on` reuses the previous draw's pipeline when no input of its key moved; `variants` finds
+     *  a pipeline an earlier draw resolved by the state that selected it, without building the
+     *  string key (`on: false` turns both off). `verify` resolves every draw through the string
+     *  key and checks both predictions. All live-read, so an A/B runs in one boot.
      *
-     *  `hits` counts short-circuits taken (0 while verifying — verify deliberately runs the
-     *  long path). A run is evidence only when `checked` is large AND `mismatch` is 0;
+     *  `hits` and `variantHits` count shortcuts taken (0 while verifying — verify deliberately
+     *  runs the long path). A run is evidence only when `checked` is large AND `mismatch` is 0;
      *  `checked: 0` reports "oracle did not run", never a pass.
      *
      *  `profile` splits a HIT into guard / tail / whole-call microseconds, with `clockUs` (two
@@ -602,10 +601,11 @@ export function registerDbgCommands(svc: HarnessService): void {
      *  `d3d9PipelineMemoProfile`. */
     svc.register("d3d9PipelineMemo", (args) => {
         const opts = (args[0] ?? {}) as {
-            on?: boolean; verify?: boolean; reset?: boolean; profile?: boolean;
+            on?: boolean; variants?: boolean; verify?: boolean; reset?: boolean; profile?: boolean;
         };
         const g = globalThis as Record<string, unknown>;
         if (opts.on !== undefined) g.__d3d9PipelineMemo = !!opts.on;
+        if (opts.variants !== undefined) g.__d3d9PipelineVariants = !!opts.variants;
         if (opts.verify !== undefined) g.__d3d9PipelineMemoVerify = !!opts.verify;
         if (opts.profile !== undefined) g.__d3d9PipelineMemoProfile = !!opts.profile;
         return d3d9PipelineMemoStats(!!opts.reset);
