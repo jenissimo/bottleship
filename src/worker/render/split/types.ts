@@ -148,8 +148,11 @@ export interface SplitRemote {
     /** Start the twin; returns the emulator-worker side of its screen. */
     createTwin<F extends SplitDevice>(slot: number, profile: SplitProfile<F>, front: F): RemoteTwinScreen;
     fetchTexture(slot: number, texPtr: number, method: string): Promise<{ data: Uint8Array | null; answer: unknown }>;
-    /** Hand over queue bytes [0, end), the split record id and the method names numbered so far. */
+    /** Hand over queue bytes [0, end), the split record id and the method names numbered so far.
+     *  The queue's buffer goes along: `queue` is detached after. */
     ship(queue: Uint8Array, end: number, splitRecordId: number, methodNames: readonly string[]): void;
+    /** A buffer of at least `bytes` for the next queue, contents undefined. */
+    queueBuffer(bytes: number): ArrayBuffer;
     replayStats(reset: boolean): SplitReplayStats | null;
     waitForBacklog(depth: number): Promise<void>;
     /** The frame just shipped is in flight; true when no more than `depth` are, so the

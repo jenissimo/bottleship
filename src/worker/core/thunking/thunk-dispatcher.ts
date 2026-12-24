@@ -141,8 +141,11 @@ export interface WbufSplitClient {
     /** Bracket queue execution: registries resolve the render twin's objects. */
     replayBegin(): void;
     replayEnd(): void;
-    /** The twin lives in another worker: take the queue bytes [0, end) instead of running them. */
+    /** The twin lives in another worker: take the queue bytes [0, end) instead of running them.
+     *  May transfer the buffer itself, which leaves `queue` detached. */
     ship?(queue: Uint8Array, end: number): boolean;
+    /** A buffer of at least `bytes` for the queue, contents undefined; null = allocate one. */
+    queueBuffer?(bytes: number): ArrayBuffer | null;
 }
 
 /**
@@ -174,6 +177,26 @@ const locksTrap = (): boolean => (globalThis as { __noLockWbuf?: boolean }).__no
 const WBUF_NO_FENCE_MODULES = new Set(['kernel32', 'kernelbase', 'ntdll', 'dsound', 'winmm', 'dinput', 'dinput8', 'advapi32']);
 /** A queue past this size runs at the next boundary rather than waiting for a fence. */
 const WBUF_DEFER_QUEUE_LIMIT = 8 * 1024 * 1024;
+
+/** What a split front does with a ring entry, and with a trap of the same function. IN_ORDER is
+ *  the answer for anything a module did not register: run now, on current device state. */
+const FRONT_UNCLASSIFIED = 0;
+const FRONT_IN_ORDER = 1;
+/** A setter whose effect only a reader of device state can see: it may wait for one. */
+const FRONT_HELD = 2;
+/** Neither reads nor changes what the held setters write. */
+const FRONT_INDEPENDENT = 3;
+/** Slots of the direct-mapped "last entry held for this key" table; a power of two. */
+const HELD_KEY_SLOTS = 4096;
+
+export interface SplitFrontHooks {
+    /** False when this call may change nothing (a refused argument) or less than an earlier one
+     *  of its key did, so that one must run too. Without it every call overwrites. */
+    takesEffect?: (mem32: Uint32Array, ptr: number) => boolean;
+    /** Told how many calls were never run because a later one overwrote them, for a call ledger
+     *  that has to match the eager path's. */
+    noteOverwritten?: (count: number) => void;
+}
 
 /** How a ring function moves shadow slots: its direction and the object field naming its list. */
 interface ShadowListBinding { mode: 'save' | 'restore'; listField: number }
@@ -1639,6 +1662,7 @@ export class ThunkDispatcher {
     }
 
     setWbufSplitClient(client: WbufSplitClient | null): void {
+        this.syncSplitFront();
         this.wbufSplitClient = client;
     }
 
@@ -1699,8 +1723,9 @@ export class ThunkDispatcher {
             bytes = this.wbufQueueEnd + appendBytes;
         }
         if (this.wbufQueueU8 && this.wbufQueueU8.length >= bytes) return;
-        const size = Math.max(bytes, (this.wbufQueueU8?.length ?? 0) * 2, 1 << 20);
-        const buffer = new ArrayBuffer(Math.ceil(size / 4096) * 4096);
+        const size = Math.max(bytes, (this.wbufQueueU8?.length ?? 0) * 2);
+        const buffer = this.wbufSplitClient?.queueBuffer?.(size)
+            ?? new ArrayBuffer(Math.ceil(Math.max(size, 1 << 20) / 4096) * 4096);
         const u8 = new Uint8Array(buffer);
         if (this.wbufQueueU8) u8.set(this.wbufQueueU8.subarray(0, this.wbufQueueEnd));
         this.wbufQueueU8 = u8;
@@ -1781,6 +1806,230 @@ export class ThunkDispatcher {
     private drainSplit: WbufSplitClient | null = null;
     private drainRunStart = 0;
 
+    /**
+     * Setters a split front holds back. A front draws nothing, so what its setters leave behind
+     * is seen only by a call that reads device state, and between two such calls only the last
+     * write of each state counts. The twin gets every entry's bytes at once, as before; the
+     * front's own copy of the work waits in the ring, listed here by offset, and the head is not
+     * reset under it. The next trap that may read device state applies the list in ring order,
+     * without the entries a later one overwrites. Kill switch: `__splitEagerFront`.
+     *
+     * A device setter also writes its value to the guest's shadow table, from which a stub skips
+     * a repeated call. The guest has already stored its newest value there, so nothing may run
+     * and leave a newer entry waiting: the stub would then skip against an old value.
+     */
+    private heldOffsets = new Int32Array(1024);
+    private heldCount = 0;
+    /** The next list entry to apply: past 0 only when a handler threw out of applyHeld. */
+    private heldNext = 0;
+    /** The current walk ran an entry that may have written the guest's shadow tables. */
+    private frontRanInOrder = false;
+    /** By setter key, heldSerial + the list index of its last entry. Collisions only cost a skip. */
+    private readonly heldLatest = new Int32Array(HELD_KEY_SLOTS);
+    private heldSerial = 1;
+    private readonly heldOverwritten = new Uint32Array(MAX_THUNK_ID);
+    private readonly heldNotes = new Map<number, (count: number) => void>();
+    private readonly heldTakesEffect: Array<((mem32: Uint32Array, ptr: number) => boolean) | null> = new Array(MAX_THUNK_ID).fill(null);
+    private readonly frontPolicy = new Uint8Array(MAX_THUNK_ID);
+    private readonly frontPolicyByName = new Map<string, { policy: number; hooks: SplitFrontHooks }>();
+    private readonly frontStats = { frontHeld: 0, frontOverwritten: 0, frontSyncs: 0, frontTrapsPassed: 0 };
+
+    /**
+     * What a split front may do with `dllName:funcName`: 'held' for a ring setter that only
+     * stores state (last write wins per coalesce key, or per register range for a shader-constant
+     * entry), 'independent' for a call that neither reads nor changes what those setters write.
+     */
+    registerSplitFrontPolicy(dllName: string, funcName: string, policy: 'held' | 'independent', hooks: SplitFrontHooks = {}): void {
+        this.frontPolicyByName.set(`${dllName}:${funcName}`, { policy: policy === 'held' ? FRONT_HELD : FRONT_INDEPENDENT, hooks });
+        this.frontPolicy.fill(FRONT_UNCLASSIFIED);
+    }
+
+    private classifyFront(id: number): number {
+        const name = this.namesTable[id];
+        if (!name) return FRONT_IN_ORDER;
+        const registered = this.frontPolicyByName.get(name);
+        let policy = FRONT_IN_ORDER;
+        if (registered) {
+            // Only an entry that is self-contained in the ring can be applied from it later.
+            if (registered.policy !== FRONT_HELD || this.wbufTransportSafe[id] === WBUF_TRANSPORT_SAFE) policy = registered.policy;
+            if (policy === FRONT_HELD) {
+                if (registered.hooks.noteOverwritten) this.heldNotes.set(id, registered.hooks.noteOverwritten);
+                this.heldTakesEffect[id] = registered.hooks.takesEffect ?? null;
+            }
+        } else if (WBUF_NO_FENCE_MODULES.has(name.slice(0, Math.max(0, name.indexOf(":"))).toLowerCase())) {
+            policy = FRONT_INDEPENDENT;
+        }
+        this.frontPolicy[id] = policy;
+        return policy;
+    }
+
+    private frontPolicyOf(id: number): number {
+        return id > 0 && id < MAX_THUNK_ID ? this.frontPolicy[id] || this.classifyFront(id) : FRONT_IN_ORDER;
+    }
+
+    /** The split front's drain at trap `functionId`: give the twin the new entries, hold their
+     *  setters back, and apply what is held unless the trap reads none of it. */
+    private drainSplitRing(functionId: number): void {
+        if (this.writeBufControlAddr === 0) return;
+        if ((globalThis as { __splitEagerFront?: boolean }).__splitEagerFront === true) {
+            this.drainWriteBuffer();
+            return;
+        }
+        const headWordIdx = this.writeBufControlAddr >> 2;
+        let mem32 = this.cachedMem32;
+        if (!mem32 || headWordIdx >= mem32.length) {
+            this.updateMemoryCache();
+            mem32 = this.cachedMem32;
+            if (!mem32 || headWordIdx >= mem32.length) return;
+        }
+        const head = mem32[headWordIdx]!;
+        if (!head) { this.wbufTail = 0; return; }
+        const from = this.wbufTail;
+        // Past half the ring the held entries go too: a full ring turns every setter into a trap.
+        const hold = head <= this.writeBufCapacity >> 1 && this.heldNext === 0
+            && this.frontPolicyOf(functionId) === FRONT_INDEPENDENT;
+        if (head !== from || (this.heldCount !== 0 && !hold)) this.walkSplitRing(this.wbufSplitClient!, mem32, from, head, !hold);
+        if (this.heldCount !== 0) this.frontStats.frontTrapsPassed++;
+        this.tryResetWbufHead(mem32, headWordIdx, mem32[headWordIdx]!);
+    }
+
+    private walkSplitRing(split: WbufSplitClient, mem32: Uint32Array, from: number, head: number, apply: boolean): void {
+        const mem8 = this.cachedMem8!;
+        const base = this.writeBufDataBase;
+        if (this.wbufCallCounts) this.censusWriteBufRange(mem32, base, from, head);
+        if (this.wbufSequenceWant > 0) this.recordWriteBufSequence(mem32, base, from, head);
+        let offset = from;
+        this.drainRunStart = from;
+        this.drainUnsafeSeen = 0;
+        this.drainSplit = split;
+        this.frontRanInOrder = false;
+        split.drainBegin();
+        ringDrainBegin();
+        try {
+            offset = this.holdRingEntries(split, mem8, mem32, base, from, head);
+            if (apply || this.frontRanInOrder) this.applyHeld(mem8, mem32, base);
+        } finally {
+            ringDrainEnd();
+            this.drainSplit = null;
+            split.drainEnd();
+        }
+        if (offset === from) return;
+        this.wbufDrainCount++;
+        this.queueDrainedRun(mem32, base, offset);
+        this.wbufTail = offset;
+        split.drainQueued?.();
+    }
+
+    /** Walk the new ring entries [offset, head) once: list the held setters, run the rest. */
+    private holdRingEntries(split: WbufSplitClient, mem8: Uint8Array, mem32: Uint32Array, base: number, offset: number, head: number): number {
+        const handlers = this.writeBufHandlerTable;
+        while (offset < head) {
+            const id = mem32[(base + offset) >> 2]! >>> 0;
+            const handler = id > 0 && id < MAX_THUNK_ID ? handlers[id] : null;
+            const argCount = handler ? this.writeBufArgCountTable[id]! : 0;
+            const stride = argCount > 0 ? wbufEntryStride(mem32, base, offset, argCount) : -1;
+            if (!handler || stride <= 0) {
+                Logger.warn(LogCategory.THUNK, `[WBUF] split front: unparsable ring entry id=${id} at +${offset}; the rest of the ring is skipped`);
+                return head;
+            }
+            const policy = this.frontPolicy[id] || this.classifyFront(id);
+            if (policy === FRONT_HELD) {
+                this.holdEntry(mem32, base, offset, id, argCount);
+            } else {
+                if (policy !== FRONT_INDEPENDENT) {
+                    this.frontRanInOrder = true;
+                    this.applyHeld(mem8, mem32, base);
+                }
+                if (this.writeBufBarrierTable[id]) this.wbufBarrierEntriesTotal++;
+                const safety = this.wbufTransportSafe[id];
+                if (safety === WBUF_NOT_TRANSPORT_SAFE) this.drainUnsafeSeen++;
+                if (safety === WBUF_READS_GUEST) this.runDrainedRecorded(split, handler, mem8, mem32, base, offset, stride);
+                else handler(mem8, mem32, base + offset + 4);
+            }
+            this.wbufHitsTotal++;
+            offset += stride;
+        }
+        return offset;
+    }
+
+    private holdEntry(mem32: Uint32Array, base: number, offset: number, id: number, argCount: number): void {
+        const at = this.heldCount++;
+        if (at === this.heldOffsets.length) {
+            const grown = new Int32Array(at * 2);
+            grown.set(this.heldOffsets);
+            this.heldOffsets = grown;
+        }
+        this.heldOffsets[at] = offset;
+        // A shader-constant entry is (this, start, count, data); one of the same range overwrites
+        // it. A coalesce mask names the key of the other setters.
+        const mask = argCount === WBUF_ARG_SHADER_CONSTANT ? 0x7 : this.writeBufCoalesceMaskTable[id]!;
+        if (mask === 0) return;
+        const w = (base + offset) >> 2;
+        let key = Math.imul(id, 0x9e3779b1);
+        if (mask & 2) key ^= Math.imul(mem32[w + 2]!, 0x85ebca6b);
+        if (mask & 4) key ^= Math.imul(mem32[w + 3]!, 0xc2b2ae35);
+        key = (key ^ (key >>> 15)) & (HELD_KEY_SLOTS - 1);
+        const prev = this.heldLatest[key]! - this.heldSerial;
+        this.heldLatest[key] = this.heldSerial + at;
+        if (prev < this.heldNext) return;
+        const prevOffset = this.heldOffsets[prev]!;
+        const p = (base + prevOffset) >> 2;
+        if (mem32[p] !== id
+            || ((mask & 1) !== 0 && mem32[p + 1] !== mem32[w + 1])
+            || ((mask & 2) !== 0 && mem32[p + 2] !== mem32[w + 2])
+            || ((mask & 4) !== 0 && mem32[p + 3] !== mem32[w + 3])) return;
+        const takesEffect = this.heldTakesEffect[id]!;
+        if (takesEffect !== null && !takesEffect(mem32, base + offset + 4)) return;
+        this.heldOffsets[prev] = -1;
+        this.heldOverwritten[id]!++;
+    }
+
+    /** Run the held setters, in ring order. */
+    private applyHeld(mem8: Uint8Array, mem32: Uint32Array, base: number): void {
+        const count = this.heldCount;
+        if (count === 0) return;
+        const offsets = this.heldOffsets;
+        for (let i = this.heldNext; i < count; i++) {
+            const offset = offsets[i]!;
+            if (offset < 0) continue;
+            // A handler that throws is not run again; the rest of the list stays pending.
+            this.heldNext = i + 1;
+            this.writeBufHandlerTable[mem32[(base + offset) >> 2]!]!(mem8, mem32, base + offset + 4);
+        }
+        this.frontStats.frontSyncs++;
+        this.frontStats.frontHeld += count;
+        this.dropHeld();
+        for (const [id, note] of this.heldNotes) {
+            const overwritten = this.heldOverwritten[id]!;
+            if (overwritten === 0) continue;
+            this.heldOverwritten[id] = 0;
+            this.frontStats.frontOverwritten += overwritten;
+            note(overwritten);
+        }
+    }
+
+    private dropHeld(): void {
+        this.heldSerial += this.heldCount;
+        this.heldCount = 0;
+        this.heldNext = 0;
+        if (this.heldSerial > 0x40000000) {
+            this.heldLatest.fill(0);
+            this.heldSerial = 1;
+        }
+    }
+
+    /** Apply what a split front holds back, and what the guest added since, for a reader of its
+     *  device state outside a trap. */
+    syncSplitFront(): void {
+        if (this.heldCount === 0) return;
+        if (!this.isDataViewValid()) this.updateMemoryCache();
+        const mem32 = this.cachedMem32!;
+        const headWordIdx = this.writeBufControlAddr >> 2;
+        const head = mem32[headWordIdx]!;
+        this.walkSplitRing(this.wbufSplitClient!, mem32, this.wbufTail, head, true);
+        this.tryResetWbufHead(mem32, headWordIdx, head);
+    }
+
     /** Queue the entries [drainRunStart, to) the front applied for the render twin. */
     private queueDrainedRun(mem32: Uint32Array, base: number, to: number): void {
         const from = this.drainRunStart;
@@ -1860,6 +2109,7 @@ export class ThunkDispatcher {
             ? 0 : this.memDataView()?.getUint32(this.shadowOwnerGlobal, true) ?? 0;
         this.wbufTail = state.wbufTail;
         this.wbufQueueEnd = 0;
+        this.dropHeld();
         this.asyncEpoch = state.asyncEpoch;
         this.unhandledExceptionFilterAddr = state.uef;
         this.callbackManager.restoreState(state.callbacks);
@@ -1896,13 +2146,14 @@ export class ThunkDispatcher {
         return this.pendingAsyncRestores.length;
     }
 
-    /** Bytes of write-buffer entries not yet applied: the guest ring past the tail, plus the queue. */
+    /** Bytes of write-buffer entries not yet applied: the guest ring past the tail (all of it
+     *  while a split front holds entries there), plus the queue. */
     writeBufferPendingBytes(): number {
         let ring = 0;
         const mem32 = this.cachedMem32;
         const headWordIdx = this.writeBufControlAddr >> 2;
         if (this.writeBufControlAddr !== 0 && mem32 && headWordIdx < mem32.length) {
-            ring = Math.max(0, (mem32[headWordIdx]! >>> 0) - this.wbufTail);
+            ring = Math.max(0, (mem32[headWordIdx]! >>> 0) - (this.heldCount !== 0 ? 0 : this.wbufTail));
         }
         return ring + this.wbufQueueEnd;
     }
@@ -1923,6 +2174,10 @@ export class ThunkDispatcher {
         const split = this.wbufSplitting() ? this.wbufSplitClient : null;
         if (split?.ship && split.ship(this.wbufQueueU8!, end)) {
             this.wbufDeferStats.executes++;
+            if (this.wbufQueueU8!.length === 0) {
+                this.wbufQueueU8 = null;
+                this.wbufQueueU32 = null;
+            }
             return;
         }
         split?.replayBegin();
@@ -1938,8 +2193,9 @@ export class ThunkDispatcher {
     }
 
     getWbufDeferStats(reset = false): Record<string, number | boolean> {
-        const out = { armed: this.wbufDeferring(), pendingBytes: this.wbufQueueEnd, ...this.wbufDeferStats };
+        const out = { armed: this.wbufDeferring(), pendingBytes: this.wbufQueueEnd, ...this.wbufDeferStats, ...this.frontStats };
         if (reset) {
+            for (const k of Object.keys(this.frontStats) as Array<keyof typeof this.frontStats>) this.frontStats[k] = 0;
             for (const k of Object.keys(this.wbufDeferStats) as Array<keyof typeof this.wbufDeferStats>) {
                 this.wbufDeferStats[k] = 0;
             }
@@ -2190,6 +2446,7 @@ export class ThunkDispatcher {
 
     private drainWriteBuffer(): void {
         if (this.writeBufControlAddr === 0) return;
+        this.syncSplitFront();
         let mem32 = this.cachedMem32;
 
         // Refresh if stale or doesn't cover the WBUF control address.
@@ -2291,7 +2548,7 @@ export class ThunkDispatcher {
      *  When deferred, the ring keeps appending monotonically; on exhaustion the
      *  trampoline's overflow branch falls back to the OUT trap, so ordering holds. */
     private tryResetWbufHead(mem32: Uint32Array, headWordIdx: number, head: number): void {
-        if (!head || this.wbufTail !== head) return; // not fully drained yet
+        if (!head || this.wbufTail !== head || this.heldCount !== 0) return; // not fully drained yet
         if (this.wbufTrampLo !== 0) {
             const sched = System.getInstance().scheduler;
             if (sched && (sched as any).hasParkedThreadInRange?.(this.wbufTrampLo, this.wbufTrampHi)) {
@@ -2416,7 +2673,7 @@ export class ThunkDispatcher {
         // the flush trigger (DrawPrimitive, glEnd, wglSwapBuffers) executes.
         // Cost when ring is empty: ~2 ns (one branch + one u32 read).
         if (this.wbufDeferring()) this.deferredTrapBoundary(functionId);
-        else if (this.wbufSplitting()) this.drainWriteBuffer();
+        else if (this.wbufSplitting()) this.drainSplitRing(functionId);
         else {
             // Switching deferral off must not strand what it had queued.
             if (this.wbufQueueEnd !== 0) this.executeWbufQueue();
@@ -9346,6 +9603,11 @@ export class ThunkDispatcher {
         this.wbufQueueEnd = 0;
         this.deferredIdByName.clear();
         this.trapFencePolicy.fill(0);
+        this.frontPolicy.fill(FRONT_UNCLASSIFIED);
+        this.heldNotes.clear();
+        this.heldTakesEffect.fill(null);
+        this.heldOverwritten.fill(0);
+        this.dropHeld();
         this.wbufQueueOnly.fill(0);
         this.wbufTransportSafe.fill(0);
         this.wbufHandlerGeneration++;

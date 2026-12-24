@@ -112,6 +112,7 @@ class SplitStream {
                 this.stats.droppedBytes += end;
                 return true;
             },
+            queueBuffer: (bytes: number) => remote ? remote.queueBuffer(bytes) : null,
         });
     }
 

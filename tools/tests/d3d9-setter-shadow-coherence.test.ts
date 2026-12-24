@@ -6,9 +6,10 @@
  * own program order through every Capture and Apply, or a setter is skipped that the device
  * needs. Here the emitted stubs run on the shipped WWT translator against the real dispatcher and
  * the real D3D9Device, and the device is compared with a plain model of the D3D9 contract.
+ * Everything runs twice: with the plain drain, and with a split front's, which holds setters back.
  */
 
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { ThunkDispatcher } from '../../src/worker/core/thunking/thunk-dispatcher';
 import { System } from '../../src/worker/core/system';
 import { BottleShipMachine } from '../../src/worker/wwt/machine';
@@ -51,6 +52,8 @@ interface Guest {
     call(fn: string, ...args: number[]): void;
     /** What every OUT trap does first. */
     drain(): void;
+    /** A trap that reads no device state: a split front goes on holding its setters. */
+    pass(): void;
     /** A method without a ring stub: the trap drains, then the handler runs. */
     trap(fn: string, ...args: number[]): Promise<number>;
     ringWords(): number;
@@ -59,6 +62,10 @@ interface Guest {
 }
 
 const guests: Guest[] = [];
+const FRONTS = [['a plain drain', false], ['a split front', true]] as const;
+let splitFront = false;
+/** A trapping name outside the ring functions above. */
+const QUERY_ISSUE = 59;
 
 async function bootGuest(): Promise<Guest> {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
@@ -119,6 +126,13 @@ async function bootGuest(): Promise<Guest> {
     (System.getInstance().process as unknown as { dispatcher: object }).dispatcher = d;
     registerFastPathD3D9Functions(withoutGuestStubs as never);
     ownSetterShadows(rig.devicePtr);
+    d.namesTable[QUERY_ISSUE] = 'd3d9:IDirect3DQuery9_Issue';
+    if (splitFront) {
+        d.setWbufSplitClient({
+            armed: () => true, drainBegin: () => { }, drainEnd: () => { }, replayBegin: () => { }, replayEnd: () => { }, ship: () => true,
+        });
+    }
+    const drain = () => { if (splitFront) d.drainSplitRing(0); else d.drainWriteBuffer(); };
 
     const byName = new Map(stubs.map(s => [s.functionName, s]));
     const { GPR, PREEMPT_AT } = machine.abi.cpu;
@@ -135,9 +149,10 @@ async function bootGuest(): Promise<Guest> {
             if (words[(cpu + GPR + 16) >>> 2] !== STACK) throw new Error(`${fn} left the stack unbalanced`);
             if (words[(cpu + GPR) >>> 2] !== 0) throw new Error(`${fn} did not return D3D_OK`);
         },
-        drain: () => d.drainWriteBuffer(),
+        drain,
+        pass: () => { if (splitFront) d.drainSplitRing(QUERY_ISSUE); },
         async trap(fn, ...args) {
-            d.drainWriteBuffer();
+            drain();
             return await rig.call(fn, ...args);
         },
         ringWords: () => words[RING_CTRL >>> 2]! >>> 2,
@@ -177,7 +192,9 @@ const RS = `${DEV}SetRenderState`;
 const VSC = `${DEV}SetVertexShaderConstantF`, PSC = `${DEV}SetPixelShaderConstantF`;
 const APPLY = 'IDirect3DStateBlock9_Apply', CAPTURE = 'IDirect3DStateBlock9_Capture';
 
-describe('setter shadows across Capture and Apply', () => {
+describe.each(FRONTS)('setter shadows across Capture and Apply, %s', (_name, split) => {
+    beforeEach(() => { splitFront = split; });
+
     test('a bracketed material keeps skipping, and nothing it needs is skipped', async () => {
         const g = await bootGuest();
         const dev = g.rig.devicePtr;
@@ -339,6 +356,20 @@ describe('setter shadows across Capture and Apply', () => {
         expect([g.ringWords(), g.skipped()]).toEqual([0, skipped + 1]);
     });
 
+    test('a setter behind an Apply is not left waiting while the table holds the block\'s value', async () => {
+        const g = await bootGuest();
+        const dev = g.rig.devicePtr;
+        const block = await record(g, [[RS, 7, 1]]);
+        g.call(RS, dev, 7, 0);
+        g.drain();
+        g.call(APPLY, block);
+        g.call(RS, dev, 7, 0);
+        g.pass();
+        g.call(RS, dev, 7, 1);
+        g.drain();
+        expect(g.rig.device.getRenderState(7)).toBe(1);
+    });
+
     test('a second device does not write its state into the tables of the first', async () => {
         const g = await bootGuest();
         const dev = g.rig.devicePtr;
@@ -362,7 +393,9 @@ function rng(seed: number): (n: number) => number {
     };
 }
 
-describe('a random program ends in the state D3D9 defines', () => {
+describe.each(FRONTS)('a random program ends in the state D3D9 defines, %s', (_name, split) => {
+    beforeEach(() => { splitFront = split; });
+
     for (const seed of [1, 2, 3, 4]) {
         test(`seed ${seed}`, async () => {
             const g = await bootGuest();
@@ -484,9 +517,15 @@ describe('a random program ends in the state D3D9 defines', () => {
                     g.drain();
                     check(step);
                 }
+                if (step % 5 === 0) g.pass();
             }
             g.drain();
             check(-1);
+            const front = g.dispatcher.getWbufDeferStats();
+            if (splitFront) {
+                expect(front.frontTrapsPassed).toBeGreaterThan(200);
+                expect(front.frontOverwritten).toBeGreaterThan(100);
+            } else expect(front.frontHeld).toBe(0);
             expect(blockOps).toBeGreaterThan(500);
             // A third of the values are repeats by construction; most of them must not reach the ring.
             expect(g.skipped() / sent).toBeGreaterThan(0.25);

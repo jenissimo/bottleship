@@ -60,7 +60,11 @@ function haltIo(): HaltIo {
         pause: () => g.__harnessPause?.(),
         resume: () => g.__harnessResume?.(),
         isRunning: () => (System.getInstance().process?.v86 as { is_running?: () => boolean } | undefined)?.is_running?.() ?? false,
-        flushWriteBuffer: () => System.getInstance().process?.dispatcher?.executeWbufQueue(),
+        flushWriteBuffer: () => {
+            const dispatcher = System.getInstance().process?.dispatcher;
+            dispatcher?.syncSplitFront();
+            dispatcher?.executeWbufQueue();
+        },
         readiness,
         sleep: (ms) => new Promise(r => setTimeout(r, ms)),
     };

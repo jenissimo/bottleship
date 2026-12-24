@@ -56,42 +56,37 @@ export interface RenderWorkerCounters {
     /** Most Present-bearing batches unretired as a Present let the guest go (<= depth). */
     maxPresentsInFlight: number;
     backpressureWaits: number;
-    /** Batches shipped in a buffer the worker handed back (no fresh allocation). */
+    /** Queues started in a buffer the worker handed back (no fresh allocation). */
     recycledBatches: number;
 }
 
 const SPLIT_POOL_BUFFERS = 8;
+/** Room for an early ship (64 KB queued) plus the ring drain that crossed it. */
+const SPLIT_QUEUE_BUFFER_BYTES = 128 * 1024;
 
 /**
- * Queue bytes [0, end) for one shipped batch: in a buffer the worker returned with an earlier
- * batch when one is large enough, else a new one with headroom so later batches can reuse it.
- * Batches of one frame differ in size, so a buffer that is too small waits for a smaller batch;
- * beyond SPLIT_POOL_BUFFERS the smallest goes.
- * `recycle` off is the per-batch copy into an exact-size fresh buffer.
+ * A buffer of at least `bytes` for the queue. A batch ships by transfer and takes the queue's
+ * buffer along, so the next queue starts in one the worker returned with an earlier batch when
+ * one is large enough, else in a new one. A buffer that is too small waits for a smaller
+ * request; beyond SPLIT_POOL_BUFFERS the smallest goes. `recycle` off always allocates.
  */
-export function fillSplitBatchBuffer(pool: ArrayBuffer[], queue: Uint8Array, end: number, recycle: boolean,
-    counters: { recycledBatches: number }): Uint8Array {
-    if (!recycle) {
-        pool.length = 0;
-        return queue.slice(0, end);
-    }
+export function takeSplitQueueBuffer(pool: ArrayBuffer[], bytes: number, recycle: boolean,
+    counters: { recycledBatches: number }): ArrayBuffer {
     let fit = -1;
     let smallest = 0;
+    if (!recycle) pool.length = 0;
     for (let i = 0; i < pool.length; i++) {
         const size = pool[i]!.byteLength;
-        if (size >= end && (fit < 0 || size < pool[fit]!.byteLength)) fit = i;
+        if (size >= bytes && (fit < 0 || size < pool[fit]!.byteLength)) fit = i;
         if (size < pool[smallest]!.byteLength) smallest = i;
     }
     if (fit >= 0) {
-        const out = new Uint8Array(pool.splice(fit, 1)[0]!);
-        out.set(queue.subarray(0, end));
         counters.recycledBatches++;
-        return out;
+        return pool.splice(fit, 1)[0]!;
     }
     if (pool.length >= SPLIT_POOL_BUFFERS) pool.splice(smallest, 1);
-    const out = new Uint8Array(end + (end >> 2) + 4096);
-    out.set(queue.subarray(0, end));
-    return out;
+    // A multiple of four: the queue is also viewed as dwords.
+    return new ArrayBuffer(Math.max(SPLIT_QUEUE_BUFFER_BYTES, (bytes + (bytes >> 2) + 4095) & ~4095));
 }
 
 /** Shipped batches that carry a Present and are not retired yet: the frames in flight. */
@@ -159,7 +154,7 @@ export class SplitRenderClient implements SplitRemote {
         batches: 0, bytes: 0, retiredBatch: 0, maxInFlight: 0, maxPresentsInFlight: 0, backpressureWaits: 0, recycledBatches: 0,
     };
     private readonly presents = new SplitPresentBacklog();
-    /** Batch buffers the worker returned on `retired`, for the next ships to fill. */
+    /** Batch buffers the worker returned on `retired`, for the next queues to fill. */
     private readonly returnedBuffers: ArrayBuffer[] = [];
     lastError: string | null = null;
     readonly queryResults = new SplitQueryResultTable();
@@ -296,7 +291,7 @@ export class SplitRenderClient implements SplitRemote {
         const generation = this.handlers.getWbufHandlerGeneration();
         const table = generation !== this.sentHandlerGeneration ? this.handlers.describeTransportSafeHandlers() : null;
         if (table) this.sentHandlerGeneration = table.generation;
-        const bytes = this.batchBuffer(queue, end);
+        const bytes = queue.buffer as ArrayBuffer;
         const newNames = methodNames.slice(this.sentMethodCount);
         const methodBase = this.sentMethodCount;
         this.sentMethodCount = methodNames.length;
@@ -306,14 +301,14 @@ export class SplitRenderClient implements SplitRemote {
         const inFlight = batch - this.counters.retiredBatch;
         if (inFlight > this.counters.maxInFlight) this.counters.maxInFlight = inFlight;
         this.worker.postMessage({
-            type: "queue", batch, bytes: bytes.buffer, end, splitRecordId, methodBase, methodNames: newNames,
+            type: "queue", batch, bytes, end, splitRecordId, methodBase, methodNames: newNames,
             handlers: table?.entries ?? null,
-        }, [bytes.buffer]);
+        }, [bytes]);
     }
 
-    private batchBuffer(queue: Uint8Array, end: number): Uint8Array {
+    queueBuffer(bytes: number): ArrayBuffer {
         const recycle = !(globalThis as { __d3d9SplitNoQueueRecycle?: boolean }).__d3d9SplitNoQueueRecycle;
-        return fillSplitBatchBuffer(this.returnedBuffers, queue, end, recycle, this.counters);
+        return takeSplitQueueBuffer(this.returnedBuffers, bytes, recycle, this.counters);
     }
 
     /** The last replay statistics the worker reported; a fresh report is requested each call. */
@@ -424,7 +419,7 @@ export class SplitRenderClient implements SplitRemote {
             case "retired":
                 this.counters.retiredBatch = msg.batch ?? this.counters.retiredBatch;
                 this.presents.retire(this.counters.retiredBatch);
-                if (msg.bytes && this.returnedBuffers.length < 4) this.returnedBuffers.push(msg.bytes);
+                if (msg.bytes && this.returnedBuffers.length < SPLIT_POOL_BUFFERS) this.returnedBuffers.push(msg.bytes);
                 if (msg.gpu) this.applyGpu(msg.gpu);
                 if (msg.queryResults) this.queryResults.accept(msg.queryResults);
                 if (msg.gpuErrors) {
