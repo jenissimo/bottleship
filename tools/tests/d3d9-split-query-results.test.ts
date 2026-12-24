@@ -218,11 +218,13 @@ describe("split D3D9 query results (render-worker arm)", () => {
 
         ship();
         // No result delivered and no worker submit: the ship alone is the fence.
-        expect(tryFastGetData(q, DATA_OUT, 4, 0)).toBeNull();
-        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(D3D_OK);
-        expect(Mem.readUint32(DATA_OUT)).toBe(1);
-        expect(table.counters.answered).toBe(0);
-        expect(table.counters.shipReadyAnswered).toBe(1);
+        for (const [i, poll] of [() => tryFastGetData(q, DATA_OUT, 4, 0), () => call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)].entries()) {
+            Mem.writeUint32(DATA_OUT, 0);
+            expect(poll()).toBe(D3D_OK);
+            expect(Mem.readUint32(DATA_OUT)).toBe(1);
+            expect(table.counters.answered).toBe(0);
+            expect(table.counters.shipReadyAnswered).toBe(i + 1);
+        }
     });
 
     test("EVENT generations are never awaited and the worker posts no result for them: stale stays 0", async () => {
@@ -334,7 +336,9 @@ describe("split D3D9 query results (render-worker arm)", () => {
         call("IDirect3DQuery9_Issue", q, ISSUE_END);
         ship();
         expect(worker.flushes).toBe(1);
-        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        // With nothing left to send, the fast path answers the FLUSH too.
+        expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBe(S_FALSE);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBeInstanceOf(Promise);
         expect(ships).toBe(0);
         await worker.submitFrame(new Map([[q, 3n]]));
         ship();

@@ -364,23 +364,29 @@ function writeQueryVCache(pData: number, count: number): boolean {
  * reached the observed submission serial yet is S_FALSE with no side effect, which is the
  * turn the guest's poll loop repeats until the presentation boundary submits.
  *
- * A split-front FLUSH poll after this generation's one ship is the same S_FALSE: the FLUSH
- * side effect already ran, so only the first FLUSH of a generation needs the thunk.
+ * A split front also hands out a result that has arrived: an engine reads hundreds of them a
+ * frame. Its FLUSH needs the thunk only while the END has not shipped.
  *
- * Every other shape — implicit END, a first FLUSH, device loss, a GPU-backed poll, or an
- * observable END — returns null so the caller falls back to the full thunk BEFORE anything
+ * Every other shape — implicit END, a FLUSH with work to send, device loss, a GPU-backed poll, a
+ * failed measurement — returns null so the caller falls back to the full thunk BEFORE anything
  * is touched. The decision lives here because this module owns the query state machine.
  */
 export function tryFastGetData(queryPtr: number, pData: number, size: number, flags: number): number | null {
     const query = queries.get(queryPtr >>> 0);
     if (!query) return null;
     if (query.begun || !query.issued) return null;
-    if ((flags & D3DGETDATA_FLUSH) !== 0 && !(query.remote && query.remoteFlushed)) return null;
+    if ((flags & D3DGETDATA_FLUSH) !== 0
+        && !(query.remote && (query.remoteFlushed || query.remote.shipped(query.remoteShipMark)))) return null;
     if (!pData && size) return null;
     if (query.gpuManager?.isDeviceLost?.()) return null;
     if (deviceCooperativeLevel(query.devicePtr) !== 'ok') return null;
     if (query.remote) {
-        if (query.remote.result(query.remoteToken) || remoteReadyOnShip(query)) return null;
+        const result = query.remote.result(query.remoteToken);
+        if (result && result.value === undefined) return null;
+        if (result || remoteReadyOnShip(query)) {
+            const count = pData ? Math.min(size, query.dataSize) : 0;
+            return noteGetData(queryPtr, remoteGetData(query, queryPtr, pData, count, flags));
+        }
         // A repeated poll parks, which only the thunk can do.
         const mark = waitMark(query);
         if (mark !== null) {
