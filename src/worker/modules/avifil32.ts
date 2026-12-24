@@ -43,6 +43,7 @@ import { EmulatorConfig } from "../core/emulator-config-manager";
 import { videoEngine } from "../../video/video-engine";
 import { TimeService } from "../runtime/time";
 import { readAnsiFromGuest, encodeAnsi } from "./codepage-utils";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** AVISTREAMINFOA is 140 bytes on 32-bit Windows */
 const AVISTREAMINFO_SIZE = 140;
@@ -344,12 +345,13 @@ export class Avifil32 implements IModule {
         const fileBytes = await this.readVfsFile(vfsPath);
         if (!fileBytes) {
             Logger.warn(LogCategory.SYSTEM, `[AVIFIL32] Failed to read "${vfsPath}" from VFS`);
+            reportSoundFailure({ api: "AVI file", name: vfsPath }, "could not be read");
             this.writeU32(mem, ppfile, 0);
             return 0x80044065; // AVIERR_FILEOPEN
         }
 
         try {
-            const engineHandle = await videoEngine.open(fileBytes);
+            const engineHandle = await videoEngine.open(fileBytes, { api: "AVI file", name: vfsPath });
             const info = videoEngine.getInfo(engineHandle);
             if (!info) {
                 videoEngine.close(engineHandle);
@@ -471,12 +473,13 @@ export class Avifil32 implements IModule {
             const fileBytes = await this.readVfsFile(vfsPath);
             if (!fileBytes) {
                 Logger.warn(LogCategory.SYSTEM, `[AVIFIL32] Failed to read "${vfsPath}" from VFS`);
+                reportSoundFailure({ api: "AVI file", name: vfsPath }, "could not be read");
                 this.writeU32(mem, ppavi, 0);
                 return 0x80044065;
             }
 
             try {
-                const engineHandle = await videoEngine.open(fileBytes);
+                const engineHandle = await videoEngine.open(fileBytes, { api: "AVI file", name: vfsPath });
                 const info = videoEngine.getInfo(engineHandle);
                 if (!info) {
                     videoEngine.close(engineHandle);

@@ -61,6 +61,7 @@ import {
     AL_MAX_GAIN, AL_MIN_GAIN, AL_ORIENTATION, AL_POSITION, AL_REFERENCE_DISTANCE,
     AL_ROLLOFF_FACTOR, AL_SOURCE_RELATIVE, AL_SPEED_OF_SOUND, AL_VELOCITY,
 } from "./spatial";
+import { registerHostRing } from "../../core/audio/host-audio";
 
 // ── OpenAL constants ─────────────────────────────────────────────────────────
 const AL_NO_ERROR       = 0;
@@ -1189,7 +1190,7 @@ export class OpenAL implements IModule {
 
         // Register with AudioWorklet
         const audioId = audioIdCounter++;
-        (self as any).postMessage({ type: "audio_register", payload: { id: audioId, sab } });
+        registerHostRing(audioId, sab, { api: "OpenAL" });
 
         if (startByte > 0) {
             setCtrl(sab, CTRL_PLAY_CURSOR, startByte);
@@ -1332,7 +1333,7 @@ export class OpenAL implements IModule {
         writeSourceSpatial(sab, src.spatial, buf.channels === 1);
 
         const audioId = audioIdCounter++;
-        (self as any).postMessage({ type: "audio_register", payload: { id: audioId, sab } });
+        registerHostRing(audioId, sab, { api: "OpenAL" });
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
 
         src.streamAudioId = audioId;

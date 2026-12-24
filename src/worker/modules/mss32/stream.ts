@@ -14,6 +14,7 @@ import {
 import {
     playStream, updateStreamPlayback, stopRingBuffer, resumeRingBuffer,
     incrementalStreamPosition, releaseStreamRing, seekRingBuffer,
+    voiceOrigin,
 } from "./playback-engine";
 import { decodeStreamFile } from "./audio-decode";
 import { serveDeferredMp3 } from "./deferred-mp3";
@@ -23,6 +24,7 @@ import {
     seekIncrementalStream, serveIncrementalStreams, sniffVfsStream, startIncrementalStream,
 } from "./stream-engine";
 import { clampLevel, f32Arg, levelsToVolumePan, pan127ToPanLevel, panLevelToPan127, volumePanToLevels } from "./volume-levels";
+import { reportSoundFailure } from "../../core/audio/host-audio";
 
 /** The NUL-terminated bytes at `ptr`, copied out of guest memory (host-side, so it
  *  survives the yields the caller makes). Bounded — a missing terminator is a bad
@@ -757,6 +759,7 @@ function unpauseStream(ctx: MSSContext, stream: MSSStream): void {
 function discardStream(ctx: MSSContext, stream: MSSStream, why = "could not be read through the app's file callbacks"): void {
     Logger.error(LogCategory.SYSTEM,
         `MSS32: _AIL_open_stream@12: "${stream.filename}" ${why} — returning failure`);
+    reportSoundFailure(voiceOrigin(stream), why);
     if (stream.streamDummyBuffer) ctx.process.memory.free(stream.streamDummyBuffer);
     ctx.process.memory.free(stream.handle);
     ctx.streamsById.delete(stream.id);
@@ -797,6 +800,7 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
                 const dirName = stream.filename.split(/[\\/]/).slice(0, -1).join("/").toLowerCase();
                 Logger.error(LogCategory.SYSTEM,
                     `MSS32: Failed to open stream file: "${stream.filename}" (resolved="${resolved}", currentDir="${system.fileSystem.currentDir}")`);
+                reportSoundFailure(voiceOrigin(stream), "no such file");
                 // List available files in the same directory for debugging
                 const dirEntries = system.fileSystem.listDirectory(
                     resolved.substring(0, resolved.lastIndexOf("\\")) || "C:\\"
@@ -816,6 +820,7 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
         const fileSize = system.fileSystem.getFileSize(handle.path);
         if (fileSize <= 0) {
             Logger.warn(LogCategory.SYSTEM, `MSS32: Stream file is empty: "${stream.filename}"`);
+            reportSoundFailure(voiceOrigin(stream), "empty file");
             return;
         }
 
@@ -828,6 +833,7 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
 
         if (!fileData || fileData.length === 0) {
             Logger.error(LogCategory.SYSTEM, `MSS32: Failed to read stream file: "${stream.filename}"`);
+            reportSoundFailure(voiceOrigin(stream), "could not be read");
             return;
         }
 
@@ -837,5 +843,6 @@ async function loadStreamFile(ctx: MSSContext, stream: MSSStream, tryIncremental
         decodeStreamFile(ctx, stream);
     } catch (err) {
         Logger.error(LogCategory.SYSTEM, `MSS32: Error loading stream file "${stream.filename ?? '(memory)'}": ${err}`);
+        reportSoundFailure(voiceOrigin(stream), err);
     }
 }

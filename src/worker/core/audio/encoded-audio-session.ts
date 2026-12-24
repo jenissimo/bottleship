@@ -9,6 +9,7 @@
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { buildPcmWavImage, probeAudio, type AudioContainer } from "@bottleship/formats/audio";
 import { decodeWave } from "./directmusic/wave";
+import { playHostEncoded, type SoundOrigin } from "./host-audio";
 
 const MIME_BY_CONTAINER: Record<AudioContainer, string> = {
     wav: "audio/wav",
@@ -80,6 +81,7 @@ export class EncodedAudioSession {
     private mimeType = "";
     private volume = 1;
     private pan = 0;
+    private origin: SoundOrigin = { api: "unknown" };
 
     /** Host source of the current play request, 0 when the host holds none. Every request gets a
      *  new id, so an event still in flight for the previous one cannot end this one. */
@@ -91,8 +93,9 @@ export class EncodedAudioSession {
     private seekOnStart = false;
     private options: EncodedPlayOptions = {};
 
-    open(bytes: Uint8Array, info: EncodedAudioInfo): void {
+    open(bytes: Uint8Array, info: EncodedAudioInfo, origin: SoundOrigin): void {
         this.stop(true);
+        this.origin = origin;
         this.bytes = bytes;
         this.mimeType = info.mimeType;
         this.sampleRate = info.sampleRate > 0 ? info.sampleRate : DEFAULT_SAMPLE_RATE;
@@ -233,7 +236,7 @@ export class EncodedAudioSession {
         this.running = true;
         this.anchorMs = performance.now();
         this.seekOnStart = !stream && this.positionSec > 0;
-        this.post("audio_play_encoded", {
+        playHostEncoded({
             id: this.sourceId,
             data,
             mimeType: this.mimeType || "application/octet-stream",
@@ -247,7 +250,8 @@ export class EncodedAudioSession {
             volume: this.volume,
             pan: this.pan,
             loopCount: hostLoops ? 0 : 1,
-        }, [data.buffer]);
+            origin: this.origin,
+        });
     }
 
     private postSeek(): void {
@@ -255,9 +259,7 @@ export class EncodedAudioSession {
         this.post("audio_seek", { id: this.sourceId, timeMs: Math.floor(this.positionSec * 1000) });
     }
 
-    private post(type: string, payload: Record<string, unknown>, transfer?: Transferable[]): void {
-        const host = self as unknown as { postMessage(message: unknown, transfer?: Transferable[]): void };
-        if (transfer) host.postMessage({ type, payload }, transfer);
-        else host.postMessage({ type, payload });
+    private post(type: string, payload: Record<string, unknown>): void {
+        self.postMessage({ type, payload });
     }
 }

@@ -7,6 +7,7 @@
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import type { Process } from "../core/process";
+import type { SoundOrigin } from "../core/audio/host-audio";
 import type { DSound } from "./dsound/dsound";
 import type { ThunkImplementation, X86Context } from "../core/thunking/thunk-dispatcher";
 
@@ -61,7 +62,11 @@ export class DirectSoundSink {
     private playing = false;
     private pcm = new Int16Array(0);
 
-    constructor(process: Process, buffer: number, channels: number, sampleRate: number) {
+    /** Private to the engine, so no savestate field: whoever rebuilds the sink passes it again. */
+    readonly #origin: SoundOrigin;
+
+    constructor(process: Process, buffer: number, channels: number, sampleRate: number, origin: SoundOrigin) {
+        this.#origin = origin;
         this.process = process;
         this.buffer = buffer >>> 0;
         this.blockAlign = channels * 2;
@@ -94,7 +99,7 @@ export class DirectSoundSink {
 
     private setMixerFed(active: boolean): void {
         const dsound = this.process.getModule("dsound") as DSound | undefined;
-        dsound?.setMixerFedBuffer?.(this.buffer, active);
+        dsound?.setMixerFedBuffer?.(this.buffer, active, this.#origin);
     }
 
     /** Start the buffer looping. Returns false when it is not a usable DirectSound buffer. */

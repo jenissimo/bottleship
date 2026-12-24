@@ -14,7 +14,7 @@ import {
     AILSOUNDINFO_SIZE, DIG_F_16BITS_MASK, DIG_F_ADPCM_MASK, DIG_F_STEREO_MASK,
     convertToFloat, decodeAudioFile, readAilSoundInfo, syncSampleRate,
 } from "./audio-decode";
-import { playSample, updateSamplePlayback, stopRingBuffer, resumeRingBuffer, seekRingBuffer, applySample3D } from "./playback-engine";
+import { playSample, updateSamplePlayback, stopRingBuffer, resumeRingBuffer, seekRingBuffer, applySample3D, setSampleFile } from "./playback-engine";
 import { System } from "../../core/system";
 import { armStreamingRing, releaseRingBuffer } from "./playback-engine";
 import { restartSampleBufferPlayback, updateSampleBufferPlayback } from "./sample-buffer-playback";
@@ -22,6 +22,7 @@ import { i32ToFloat } from "../../../audio/audio-ring-buffer";
 import { ensureListener3D, writeListener3D } from "./spatial";
 import { decodeRawSampleImage } from "./raw-sample-cache";
 import { clampLevel, f32Arg, levelsToVolumePan, pan127ToPanLevel, panLevelToPan127, volumePanToLevels } from "./volume-levels";
+import { reportSoundFailure } from "../../core/audio/host-audio";
 
 // Deferred notifications belong to the registration that observed consumption.
 // Reset/change must revoke them even if the guest later reuses the same function.
@@ -718,6 +719,7 @@ export function createSampleExports(ctx: MSSContext): Record<string, ThunkImplem
 
         if (sampleObj.decodedData.length === 0) {
             Logger.warn(LogCategory.SYSTEM, `MSS32: AIL_set_sample_info: decoded 0 samples from ${info.dataLen} bytes (fmt=${info.format} ${bits}bit block=${blockAlign})`);
+            reportSoundFailure({ api: "Miles sample" }, `format ${info.format} decoded to nothing`);
             return 0;
         }
         if (sampleObj.pendingStart) {
@@ -1247,6 +1249,7 @@ function resetSampleDefaults(sample: MSSSample): void {
     sample.loopCount = 1;
     sample.loopStartBytes = undefined;
     sample.loopEndBytes = undefined;
+    setSampleFile(sample, null);
 }
 
 /**
@@ -1310,6 +1313,7 @@ async function loadSampleFile(ctx: MSSContext, sample: MSSSample, fileName: stri
     const system = System.getInstance();
     // Derive format hint from filename if not provided externally
     const hint = formatHint ?? fileName;
+    setSampleFile(sample, fileName);
 
     try {
         const handle = system.fileSystem.openSync(fileName, 0x80000000, 3);
@@ -1340,6 +1344,7 @@ async function loadSampleFile(ctx: MSSContext, sample: MSSSample, fileName: stri
         const asyncHandle = await system.fileSystem.open(fileName, 0x80000000, 3);
         if (!asyncHandle) {
             Logger.warn(LogCategory.SYSTEM, `MSS32: Failed to open file: ${fileName}`);
+            reportSoundFailure({ api: "Miles sample", name: fileName }, "no such file");
             return;
         }
 
@@ -1359,5 +1364,6 @@ async function loadSampleFile(ctx: MSSContext, sample: MSSSample, fileName: stri
         }
     } catch (e) {
         Logger.error(LogCategory.SYSTEM, `MSS32: Error loading file ${fileName}: ${e}`);
+        reportSoundFailure({ api: "Miles sample", name: fileName }, e);
     }
 }

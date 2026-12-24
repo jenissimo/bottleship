@@ -26,6 +26,7 @@ import {
     CTRL_PLAY_CURSOR,
     CTRL_BUFFER_BYTES,
 } from "../../audio/audio-ring-buffer";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 const MMSYSERR_NOERROR = 0;
 const MMSYSERR_ERROR = 1;
@@ -1059,12 +1060,14 @@ export class WinmmMci {
             const vfsPath = this.resolveMciVideoVfsPath(device);
             if (!vfsPath) {
                 Logger.warn(LogCategory.SYSTEM, `MCI video not found: ${this.describeMciDevice(device)}`);
+                reportSoundFailure({ api: "MCI video", name: device.elementName }, "no such file");
                 this.completeMciVideoPlayback(device, 'missing');
                 return;
             }
             const loaded = await this.readMciVideoFile(vfsPath);
             if (device.videoPlay !== play) return;
             if (!loaded) {
+                reportSoundFailure({ api: "MCI video", name: device.elementName }, "could not be read");
                 this.completeMciVideoPlayback(device, 'read-failed');
                 return;
             }
@@ -1072,7 +1075,7 @@ export class WinmmMci {
             device.videoFileBytes = loaded;
         }
 
-        const engineHandle = await videoEngine.open(fileBytes);
+        const engineHandle = await videoEngine.open(fileBytes, { api: "MCI video", name: device.elementName });
         if (device.videoPlay !== play) {
             videoEngine.close(engineHandle);
             return;
@@ -1550,7 +1553,7 @@ export class WinmmMci {
         const info = describeEncodedAudio(playable);
         if (!info) return MCIERR_INVALID_FILE;
         const session = new EncodedAudioSession();
-        session.open(playable, info);
+        session.open(playable, info, { api: "MCI", name: device.elementName });
         device.audio = { session, notifyHwnd: 0, volume: MCI_DGV_FULL_VOLUME, muted: false };
         device.timeFormatId = MCI_FORMAT_MILLISECONDS;
         device.timeFormat = timeFormatName(MCI_FORMAT_MILLISECONDS);
@@ -1830,6 +1833,9 @@ export class WinmmMci {
                 if (this.mciAliases.get(device.alias.toLowerCase()) === device.id) {
                     this.mciAliases.delete(device.alias.toLowerCase());
                 }
+            }
+            if (error !== MMSYSERR_NOERROR) {
+                reportSoundFailure({ api: "MCI", name: device.elementName }, `open failed: MCI error ${error}`);
             }
             return error;
         };

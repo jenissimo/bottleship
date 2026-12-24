@@ -34,6 +34,7 @@ function isHostKeyTarget(target: EventTarget | null): boolean {
 }
 import { InputStatusOverlay, type InputStatus } from './InputStatusOverlay';
 import { AudioEngine, AudioPlayEncodedPayload, AudioPlayPayload, AudioUpdatePayload } from "../audio/audio-engine";
+import { SOUND_LEDGER_KEY } from "../audio/sound-ledger";
 import { getLogClient, sendLogToServer, writeDebugFile, writeDebugFileBase64, rotateLogFile, logArtifactPath } from "../utils/log-client";
 import { bundleLogName } from "../utils/bundle-url";
 import { sessionFromLocation } from "../harness/session";
@@ -1452,6 +1453,7 @@ export default function App() {
       audioEngine.setMuted(uiSettingsRef.current.muted);
       // Diagnostics: the harness `audiocapture` taps the final mix through this.
       ((window as any).__BS__ ??= {}).audioEngine = audioEngine;
+      if (sessionStorage.getItem(SOUND_LEDGER_KEY)) audioEngine.startSoundLedger();
     }
     // Resume the AudioContext on the first user gesture anywhere on the page (and
     // auto-recover from later browser suspensions). Without this the context stays
@@ -1879,12 +1881,18 @@ export default function App() {
         if (id && sab) {
           // Unlock if permitted; a late registration must not cancel an intentional pause.
           void audioEngine?.resumeIfNotPaused();
-          audioEngine?.registerBuffer(id, sab);
+          audioEngine?.registerBuffer(id, sab, event.data.payload.origin);
         }
       }
       if (event.data?.type === "audio_unregister") {
         const id = Number(event.data?.payload?.id ?? 0);
         if (id) audioEngine?.unregisterBuffer(id);
+      }
+      if (event.data?.type === "audio_origin") {
+        audioEngine?.setSoundOrigin(event.data.payload.id, event.data.payload.origin);
+      }
+      if (event.data?.type === "audio_failure") {
+        audioEngine?.noteSoundFailure(event.data.payload.origin, event.data.payload.reason);
       }
       if (event.data?.type === "audio_listener_sab") {
         const sab = event.data?.payload?.sab as SharedArrayBuffer | undefined;

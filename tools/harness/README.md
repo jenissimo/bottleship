@@ -16,6 +16,8 @@ one-off investigation probes never land here — see "Admission rule" below.
   `bun tools/harness.ts regress`. Each one throws (or sets `process.exitCode`) with
   a stated reason on failure and prints `OK — ...` on success; none of them ask a
   human to eyeball a screenshot.
+  `library-smoke.ts` (any bundles) and `wwt-smoke.ts` (a fixed set) are run by hand; see
+  "Smoke runs" in `docs/harness.md`. `sound-check.ts` compares the sound of two runs.
 - **perf/** — production A/B measurement instruments that compute their own
   pass/fail gate from repeated boots. Not part of `regress` —
   they run a multi-boot campaign and write a JSON report, not a single quick verdict.

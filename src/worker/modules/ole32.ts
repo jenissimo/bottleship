@@ -483,6 +483,9 @@ export class Ole32 implements IModule {
         // LPVOID CoTaskMemAlloc(SIZE_T cb)
         this.exports["CoTaskMemAlloc"] = (ctx, mem, args) => this.taskMemAlloc(args[0] >>> 0);
 
+        // LPVOID CoTaskMemRealloc(LPVOID pv, SIZE_T cb)
+        this.exports["CoTaskMemRealloc"] = (ctx, mem, args) => this.taskMemRealloc(args[0] >>> 0, args[1] >>> 0);
+
         // HRESULT CoGetMalloc(DWORD dwMemContext, LPMALLOC *ppMalloc)
         // The task allocator IS the one behind CoTaskMemAlloc, so a caller that
         // takes this interface and one that calls the flat API share memory.
@@ -812,6 +815,23 @@ export class Ole32 implements IModule {
         return ptr >>> 0;
     }
 
+    /** CoTaskMemRealloc and IMalloc::Realloc. */
+    private taskMemRealloc(pv: number, cb: number): number {
+        if (!pv) return this.taskMemAlloc(cb);
+        if (cb === 0) return 0; // Realloc(pv, 0) frees and returns NULL
+        const oldSize = this.taskMemSizes.get(pv);
+        if (oldSize !== undefined && oldSize >= cb) return pv;
+        const next = this.taskMemAlloc(cb);
+        if (!next) return 0;
+        // An UNTRACKED block (handed out by another path, e.g. a PIDL) has no known
+        // size: copy the full new size rather than nothing. Realloc must preserve
+        // the old contents; bytes past the old end are indeterminate either way,
+        // whereas copying zero bytes silently empties the caller's data.
+        const bytes = Mem.readBytes(pv, oldSize === undefined ? cb : Math.min(oldSize, cb));
+        if (bytes) Mem.writeBytes(next, bytes);
+        return next;
+    }
+
     /**
      * The process-wide IMalloc (CoGetMalloc / SHGetMalloc). One singleton, as on
      * Windows: callers compare the pointer, and DidAlloc must be able to answer
@@ -848,23 +868,7 @@ export class Ole32 implements IModule {
             Malloc_AddRef: () => 1,
             Malloc_Release: () => 1,
             Malloc_Alloc: (ctx, mem, args) => this.taskMemAlloc(args[1] >>> 0),
-            Malloc_Realloc: (ctx, mem, args) => {
-                const pv = args[1] >>> 0;
-                const cb = args[2] >>> 0;
-                if (!pv) return this.taskMemAlloc(cb);
-                if (cb === 0) return 0; // Realloc(pv, 0) frees and returns NULL
-                const oldSize = this.taskMemSizes.get(pv);
-                if (oldSize !== undefined && oldSize >= cb) return pv;
-                const next = this.taskMemAlloc(cb);
-                if (!next) return 0;
-                // An UNTRACKED block (handed out by another path, e.g. a PIDL) has no known
-                // size: copy the full new size rather than nothing. Realloc must preserve
-                // the old contents; bytes past the old end are indeterminate either way,
-                // whereas copying zero bytes silently empties the caller's data.
-                const bytes = Mem.readBytes(pv, oldSize === undefined ? cb : Math.min(oldSize, cb));
-                if (bytes) Mem.writeBytes(next, bytes);
-                return next;
-            },
+            Malloc_Realloc: (ctx, mem, args) => this.taskMemRealloc(args[1] >>> 0, args[2] >>> 0),
             // Free is a no-op for the same reason CoTaskMemFree is: the allocator
             // does not track individual small blocks for reuse.
             Malloc_Free: () => 0,

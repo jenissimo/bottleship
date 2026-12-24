@@ -277,8 +277,8 @@ export class FilterGraphObject extends BaseComObject {
         return version === this.renderVersion;
     }
 
-    prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number): void {
-        this.audio.open(bytes, { mimeType, sampleRate, duration });
+    prepareAudio(bytes: Uint8Array, mimeType: string, sampleRate: number, duration: number, file?: string): void {
+        this.audio.open(bytes, { mimeType, sampleRate, duration }, { api: "DirectShow", name: file });
         this.audioStopTime = this.audioDuration;
         this.audioPrerollTime = 0;
         this.state = FilterState.STOPPED;

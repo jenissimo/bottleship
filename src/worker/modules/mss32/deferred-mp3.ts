@@ -6,8 +6,9 @@ import { AIL_FILE_SEEK_BEGIN, type GuestCall, type GuestCallChain, MAX_WHOLE_FIL
 import { describeMp3Stream } from "./audio-decode";
 import { type MSSContext, SMP_DONE, SMP_PLAYING } from "./context";
 import { getMemory, setStreamStatus } from "./helpers";
-import { playStream } from "./playback-engine";
+import { playStream, voiceOrigin } from "./playback-engine";
 import type { MSSStream } from "./types";
+import { reportSoundFailure } from "../../core/audio/host-audio";
 
 type Callbacks = NonNullable<MSSContext["fileCallbacks"]>;
 export interface DeferredMp3 {
@@ -115,6 +116,7 @@ export function serveDeferredMp3(
                 if (!data && !src.teardown) {
                     // Keep the handle for a retry or an explicit close. Never play a prefix.
                     Logger.warn(LogCategory.SYSTEM, `MSS32: incomplete MP3 stream "${stream.filename}"`);
+                    reportSoundFailure(voiceOrigin(stream), "incomplete MP3 stream");
                     return 0;
                 }
             }

@@ -6,7 +6,8 @@ import { decodeMsAdpcmBlock, MS_STANDARD_COEFS } from "../msacm32";
 import { MSSContext } from "./context";
 import { MSSSample, MSSStream } from "./types";
 import { applyEncodedPcmLength, getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshSampleLenDone, refreshStreamLenDone, syncStreamRate } from "./helpers";
-import { playSample, playStream } from "./playback-engine";
+import { playSample, playStream, voiceOrigin } from "./playback-engine";
+import { reportSoundFailure } from "../../core/audio/host-audio";
 
 // Decoded audio cache - avoids re-decoding same WAV files (significant perf win)
 // @transient(decode cache keyed by the image bytes; a miss decodes again)
@@ -171,6 +172,7 @@ export function decodeAudioFile(ctx: MSSContext, sample: MSSSample, formatHint?:
 
     sample.fileFormat = "unknown";
     Logger.warn(LogCategory.SYSTEM, "MSS32: Unsupported audio format");
+    reportSoundFailure(voiceOrigin(sample), "unsupported audio format");
 }
 
 /** Publish the same guest-visible length and rate for a probe and a complete image. */
@@ -267,6 +269,7 @@ export function decodeStreamFile(ctx: MSSContext, stream: MSSStream): boolean {
     }
 
     Logger.error(LogCategory.SYSTEM, `MSS32: Failed to parse stream file: "${stream.filename ?? '(memory)'}"`);
+    reportSoundFailure(voiceOrigin(stream), "unsupported audio format");
     return false;
 }
 

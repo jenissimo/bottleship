@@ -134,6 +134,8 @@ import { Winspool } from "./modules/winspool";
 import { Dwmapi } from "./modules/dwmapi";
 import { Riched32 } from "./modules/riched32";
 import { Wtsapi32 } from "./modules/wtsapi32";
+import { Powrprof } from "./modules/powrprof";
+import { Faultrep } from "./modules/faultrep";
 import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
 import { Msimg32 } from "./modules/msimg32";
@@ -2923,6 +2925,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const dwmapi = new Dwmapi();
       const riched32 = new Riched32();
       const wtsapi32 = new Wtsapi32();
+      const powrprof = new Powrprof();
+      const faultrep = new Faultrep();
       const msacm32 = new Msacm32();
       const imm32 = new Imm32();
       const msimg32 = new Msimg32();
@@ -3008,6 +3012,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       dwmapi.initialize(process);
       riched32.initialize(process);
       wtsapi32.initialize(process);
+      powrprof.initialize(process);
+      faultrep.initialize(process);
       msacm32.initialize(process);
       imm32.initialize(process);
       msimg32.initialize(process);
@@ -3090,6 +3096,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(dwmapi.name, dwmapi);
       process.registerModule(riched32.name, riched32);
       process.registerModule(wtsapi32.name, wtsapi32);
+      process.registerModule(powrprof.name, powrprof);
+      process.registerModule(faultrep.name, faultrep);
       process.registerModule(msacm32.name, msacm32);
       process.registerModule(imm32.name, imm32);
       process.registerModule(msimg32.name, msimg32);
@@ -3175,6 +3183,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(dwmapi.name, dwmapi.exports);
       process.dispatcher.registerModule(riched32.name, riched32.exports);
       process.dispatcher.registerModule(wtsapi32.name, wtsapi32.exports);
+      process.dispatcher.registerModule(powrprof.name, powrprof.exports);
+      process.dispatcher.registerModule(faultrep.name, faultrep.exports);
       process.dispatcher.registerModule(msacm32.name, msacm32.exports);
       process.dispatcher.registerModule(imm32.name, imm32.exports);
       process.dispatcher.registerModule(msimg32.name, msimg32.exports);

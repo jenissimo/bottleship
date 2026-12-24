@@ -53,6 +53,7 @@ import {
     FilterState,
     VFW_E_WRONG_STATE,
 } from "./constants";
+import { reportSoundFailure } from "../../core/audio/host-audio";
 
 /**
  * What RenderFile hands to the audio path, or null to let the video path try. Null is
@@ -237,6 +238,7 @@ export class Quartz implements IModule {
             if (!fg.stillRendering(version)) return E_FAIL;
             if (!fileBytes) {
                 Logger.warn(LogCategory.COM, `[Quartz] RenderFile: could not read "${vfsPath}" — skipping video`);
+                reportSoundFailure({ api: "DirectShow", name: vfsPath }, "could not be read");
                 fg.markCompleted();
                 return S_OK;
             }
@@ -245,7 +247,7 @@ export class Quartz implements IModule {
             if (midi) {
                 const wave = await renderMidiWave(midi, { cancelled: () => !fg.stillRendering(version) });
                 if (!wave || !fg.stillRendering(version) || this.getFilterGraph(mem, thisPtr) !== fg) return E_FAIL;
-                fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000);
+                fg.prepareAudio(wave.bytes, "audio/wav", wave.sampleRate, midi.lengthMs / 1000, vfsPath);
                 fg.midiSource = fileBytes;
                 Logger.log(LogCategory.COM, `[Quartz] RenderFile: prepared MIDI "${vfsPath}" (${midi.events.length} events, ${midi.lengthMs} ms)`);
                 return S_OK;
@@ -253,7 +255,7 @@ export class Quartz implements IModule {
 
             const audio = this.detectAudio(fileBytes, vfsPath);
             if (audio) {
-                fg.prepareAudio(fileBytes, audio.mimeType, audio.sampleRate, audio.duration);
+                fg.prepareAudio(fileBytes, audio.mimeType, audio.sampleRate, audio.duration, vfsPath);
                 Logger.log(LogCategory.COM,
                     `[Quartz] RenderFile: prepared audio "${vfsPath}" mime=${audio.mimeType} ` +
                     `rate=${audio.sampleRate}Hz duration=${audio.duration.toFixed(2)}s`);
@@ -263,7 +265,7 @@ export class Quartz implements IModule {
             // Try to open with video engine
             try {
                 await videoEngine.ensureLoaded();
-                const handle = await videoEngine.open(fileBytes);
+                const handle = await videoEngine.open(fileBytes, { api: "DirectShow video", name: vfsPath });
                 if (!fg.stillRendering(version)) {
                     videoEngine.close(handle);
                     return E_FAIL;

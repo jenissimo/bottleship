@@ -80,6 +80,46 @@ bun tools/harness/regression/wwt-smoke.ts v86 http://127.0.0.1:5187 C:/Temp/smok
 bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 C:/Temp/smoke nfs-underground
 ```
 
+Both smoke scripts are quiet: they start Chrome with `--mute-audio` and open tabs with a
+session name, which never take the real mouse. The numbers below stay the same. Set
+`BS_AUDIBLE=1` to hear the games; they can take the mouse then.
+
+### Did a game go silent?
+
+`library-smoke.ts` runs any list of bundles, each in a new browser profile, with the same
+key presses and for the same time after the first frame. It records what the game really
+played and compares that with earlier runs:
+
+```powershell
+$env:BS_CDP_PORT = '19905'
+$games = 'C:/Games/wgb/one.wgb', 'C:/Games/wgb/two.wgb'
+bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/sound/before-1 $games
+bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/sound/before-2 $games
+# after the change
+bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/sound/after $games `
+    --before logs/sound/before-1 --before logs/sound/before-2
+```
+
+`<game>.sound.json` holds the peak, the RMS level and the audible time of the mixed output,
+the same per audio API (DirectSound, Miles, BASS, MCI, Bink and so on) and per file, and
+every sound that could not be opened or decoded, with its name and the reason. The audio
+thread counts the samples it mixed, so a sound that was requested but never reached the
+mix, or was only zeros, does not count as heard.
+
+The comparison names an API or a file that went silent, got quieter than half its RMS level
+or was heard for less than half the time, and a file that newly fails. Two runs never reach
+exactly the same scenes: with several `--before` runs only what all of them played is
+expected. On a busy PC the audio clock falls behind real time; such a run counts as not
+comparable. `bun tools/harness/sound-check.ts <run> <before> ...` compares existing folders.
+`--mute-api MCI` drops every sound of one API, to see the check fail.
+
+It cannot tell music from noise at the same level, and it hears a game that mixes its own
+sound (FMOD, Quake II) as one DirectSound source: a part that is lost inside the game shows
+only in the level and the time.
+
+In a harness script the same record comes from `soundLedger("start")` before `openWgb()` and
+`soundLedger("read")` later.
+
 ## Several games at once
 
 Bringing a game up is mostly *waiting* — a bundle is gigabytes, a boot is minutes — so the harness

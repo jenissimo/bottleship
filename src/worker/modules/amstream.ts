@@ -32,6 +32,7 @@ import { DirectDrawSurfaceObject, type DirectDrawSurfaceState, isRenderSurface, 
 import { DDSCAPS_OFFSCREENPLAIN, DDSCAPS_SYSTEMMEMORY, DDSD_CAPS, DDSD_HEIGHT, DDSD_PIXELFORMAT, DDSD_WIDTH } from "./ddraw/constants";
 import { createDefaultPixelFormat, readSurfaceDescV1, writeSurfaceDescV1 } from "./ddraw/structs";
 import { setAuthorityCpu, surfaceHasActiveWriteLease, unionSurfaceDirtyRegion } from "./ddraw/surface-sync";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 export const CLSID_AMMultiMediaStream = "49c47ce5-9ba4-11d0-8212-00c04fc32c45";
 
@@ -114,6 +115,7 @@ class MultiMediaStreamObject extends StreamingObject {
     video: DirectDrawStreamObject | null = null;
     audioRenderer = false;
     file: Uint8Array | null = null;
+    path = "";
     width = 0;
     height = 0;
     fps = 0;
@@ -330,7 +332,7 @@ export class Amstream implements IModule {
     private openSession(mms: MultiMediaStreamObject): void {
         if (mms.session || !mms.file || mms.endOfStream) return;
         try {
-            mms.session = videoEngine.openLoaded(mms.file);
+            mms.session = videoEngine.openLoaded(mms.file, { api: "DirectDraw stream", name: mms.path });
         } catch (e) {
             Logger.warn(LogCategory.COM, `[amstream] reopening the clip failed: ${e}`);
             mms.endOfStream = true;
@@ -574,12 +576,15 @@ export class Amstream implements IModule {
             try {
                 const bytes = await this.readFile(path);
                 if (!this.streams.has(mms)) return E_FAIL;
-                if (!bytes) return HRESULT_FILE_NOT_FOUND;
+                if (!bytes) {
+                    reportSoundFailure({ api: "DirectDraw stream", name: path }, "no such file");
+                    return HRESULT_FILE_NOT_FOUND;
+                }
                 let probe = 0;
                 try {
                     await videoEngine.ensureLoaded();
                     if (!this.streams.has(mms)) return E_FAIL;
-                    probe = videoEngine.openLoaded(bytes);
+                    probe = videoEngine.openLoaded(bytes, { api: "DirectDraw stream", name: path });
                 } catch (err) {
                     Logger.warn(LogCategory.COM, `[amstream] OpenFile("${path}"): ${err}`);
                     return VFW_E_UNSUPPORTED_STREAM;
@@ -588,6 +593,7 @@ export class Amstream implements IModule {
                 videoEngine.close(probe);
                 if (!info || info.width <= 0 || info.height <= 0 || info.fps <= 0) return VFW_E_UNSUPPORTED_STREAM;
                 mms.file = bytes;
+                mms.path = path;
                 mms.width = info.width;
                 mms.height = info.height;
                 mms.fps = info.fps;
