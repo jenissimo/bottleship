@@ -5,7 +5,8 @@
  */
 import { holdsCode } from "./idle-translations";
 
-const MAX_FILE_SIZE = 32 << 20;
+/** Bounds what a damaged header can make us copy; the largest known game image is 39 MB. */
+const MAX_FILE_SIZE = 128 << 20;
 const IMAGE_FILE_MACHINE_I386 = 0x14c;
 const EXECUTE = 0x20000000;
 const WRITE = 0x80000000;
