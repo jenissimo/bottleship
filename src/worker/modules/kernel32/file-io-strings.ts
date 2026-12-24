@@ -21,7 +21,7 @@ export function fileApiCodePage(): number {
     return fileApisAnsi ? config.ansiCodePage : config.oemCodePage;
 }
 
-/** A file-API string out to the guest, NUL included, in the file-API code page. */
+/** A file-API string out to the guest in the file-API code page; the caller appends the NUL. */
 export function encodeFileApiString(str: string): Uint8Array {
     return encodeAnsiString(str, fileApiCodePage());
 }

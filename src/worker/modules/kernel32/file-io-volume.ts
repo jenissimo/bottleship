@@ -565,13 +565,14 @@ export function registerFileIoVolumeExports(exports: Record<string, ThunkImpleme
             sched.setLastError(ERROR_INVALID_PARAMETER);
             return null;
         }
-        const path: string | undefined = System.getInstance().resourceProvider.getFileHandle(hFile)?.vfsHandle?.path;
+        const resources = System.getInstance().resourceProvider;
+        const path: string | undefined = resources.getFileHandle(hFile)?.vfsHandle?.path ?? resources.getDirectoryHandle(hFile)?.path;
         if (!path || !/^[A-Za-z]:\\/.test(path)) {
             sched.setLastError(ERROR_INVALID_HANDLE);
             return null;
         }
         const drive = path.slice(0, 2).toUpperCase();
-        const tail = path.slice(2);                      // the path below the drive root
+        const tail = path.slice(2).replace(/(.)\\+$/, '$1'); // the path below the drive root
         switch (flags & ~FILE_NAME_OPENED) {
             case VOLUME_NAME_NONE: return tail;
             case VOLUME_NAME_NT: return `${resolveDosDeviceTarget(drive)}${tail}`;
@@ -605,7 +606,7 @@ export function registerFileIoVolumeExports(exports: Record<string, ThunkImpleme
     exports['GetFinalPathNameByHandleA'] = (_ctx, _mem, args) => {
         const path = finalPathName(args[0] >>> 0, args[3] >>> 0);
         if (path === null) return 0;
-        const bytes = encodeFileApiString(path);
+        const bytes = encodeFileApiString(path + '\0');
         return finishFinalPath(path, bytes.length - 1, args[2] >>> 0,
             () => Mem.writeBytes(args[1] >>> 0, bytes) === bytes.length);
     };

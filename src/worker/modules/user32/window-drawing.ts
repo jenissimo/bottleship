@@ -58,7 +58,7 @@ function drawTextCommon(hdc: number, text: string, mem: Uint8Array, lpRect: numb
     return layout.height;
 }
 
-function drawIconToHdc(
+export function drawIconToHdc(
     hdc: number,
     hIcon: number,
     x: number,
@@ -290,11 +290,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         return 0;
     };
 
-    exports['GrayStringA'] = (ctx, mem, args) => {
-        Logger.verbose(LogCategory.USER32, `GrayStringA(...)`);
-        return 1; // TRUE
-    };
-
     exports['GetTabbedTextExtentA'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.USER32, `GetTabbedTextExtentA(...)`);
         return 0; // Size as DWORD (loword=width, hiword=height)
@@ -358,9 +353,6 @@ export function registerWindowDrawingExports(exports: Record<string, ThunkImplem
         Logger.verbose(LogCategory.USER32, `TabbedTextOutW(...)`);
         return args[1] | 0;
     };
-    exports['DrawStateA'] = () => 1;
-    exports['DrawStateW'] = () => 1;
-    exports['GrayStringW'] = () => 1;
     exports['DrawIcon'] = (ctx, mem, args) => {
         const hdc = args[0];
         const x = args[1] | 0;

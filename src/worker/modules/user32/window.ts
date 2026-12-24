@@ -30,6 +30,7 @@ import {
 } from './paint-region';
 import { WH_CBT, HCBT_CREATEWND, getHooksOfType } from './hooks';
 import { registerWindowDrawingExports, eraseWindowBackgroundWithClassBrush } from './window-drawing';
+import { registerDrawStateExports } from './draw-state';
 import { registerWindowGeometryExports, removeWindowPlacement, clientSizeFromWindowSize, clientRectFromWindowPos, windowRectFromClientRect, defWindowProcNcHitTest } from './window-geometry';
 import { registerWindowQueryExports } from './window-query';
 import { registerWindowPropExports } from './window-props';
@@ -1183,8 +1184,12 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         // MoveWindows them afterward, which overrides this.)
         const xUseDefault = (X | 0) === (0x80000000 | 0) || (X >>> 0) === 0x80000000;
         const yUseDefault = (Y | 0) === (0x80000000 | 0) || (Y >>> 0) === 0x80000000;
-        const resolvedX = (isChildWindow && !xUseDefault) ? (X | 0) : 0;
-        const resolvedY = (isChildWindow && !yUseDefault) ? (Y | 0) : 0;
+        // A tool window (a splash screen, a floating palette) is never that app surface, so it
+        // stands where the program put it.
+        const WS_EX_TOOLWINDOW = 0x80;
+        const isPlaced = isChildWindow || (dwExStyle & WS_EX_TOOLWINDOW) !== 0;
+        const resolvedX = (isPlaced && !xUseDefault) ? (X | 0) : 0;
+        const resolvedY = (isPlaced && !yUseDefault) ? (Y | 0) : 0;
 
         const hwnd = System.getInstance().windowManager.createWindow(
             resolvedClassName,
@@ -3335,6 +3340,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         },
     });
     registerWindowDrawingExports(exports);
+    registerDrawStateExports(exports);
 
 
     return exports;

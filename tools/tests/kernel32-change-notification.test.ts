@@ -115,6 +115,21 @@ test("CreateFile opens a directory as a waitable disk handle with backup semanti
     expect(await poll(handle)).toBe(WAIT_FAILED);
 });
 
+// std::filesystem::canonical opens every path, a directory included, and asks for its name.
+test("a directory handle has a final path name, without a trailing separator", async () => {
+    const FINAL = 0x4000, VOLUME_NAME_NONE = 4;
+    const finalPath = async (path: string, flags = 0): Promise<string> => {
+        const handle = await call(fileIo, "CreateFileA", str(path), 0, 7, 0, 3, 0x02000000, 0);
+        const length = await call(fileIo, "GetFinalPathNameByHandleA", handle, FINAL, 260, flags);
+        await call(fileIo, "CloseHandle", handle);
+        return new TextDecoder().decode(mem.subarray(FINAL, FINAL + length));
+    };
+    expect(await finalPath("C:\\save\\slot1\\")).toBe("\\\\?\\C:\\save\\slot1");
+    expect(await finalPath("C:\\save\\..", VOLUME_NAME_NONE)).toBe("\\");
+    expect(await call(fileIo, "GetFinalPathNameByHandleA", 0x7777, FINAL, 260, 0)).toBe(0);
+    expect(sched.getLastError()).toBe(6);
+});
+
 describe("ReadDirectoryChangesW", () => {
     const BUF = 0x4000, COUNT = 0x4800, OVERLAPPED = 0x4900;
     const open = (overlapped: boolean) => call(fileIo, "CreateFileA", str("C:\\save"), 1, 7, 0, 3,
