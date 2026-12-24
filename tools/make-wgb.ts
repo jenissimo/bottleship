@@ -123,7 +123,7 @@ import { ZipStoreWriter } from './internal/zip-store-writer';
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from '@bottleship/formats/wgb/container-id';
 import { parseRegFile, mergeRegSeeds, type RegSeed } from '@bottleship/formats/reg';
 import { parseSdb, validateRedirects, virtualRegistryRedirects, type ExeRegistryRedirect } from '@bottleship/formats/sdb';
-import { defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from '@bottleship/repack/installer-layout';
+import { DRIVE_FOLDERS, defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from '@bottleship/repack/installer-layout';
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -284,9 +284,8 @@ const romFiles = new Map<string, string>();
 const emptyDirs = new Set<string>();
 collectGameFiles(gameDir, romPrefix, romFiles, emptyDirs);
 
-// Folders Windows keeps at the top of the drive. Inside the game directory they would land
-// beside the game, where neither the loader nor the game looks for them.
-const DRIVE_FOLDERS = ['Windows/System32', 'Windows/System', 'Windows/WinSxS', 'Program Files', 'My Documents', 'Documents and Settings'];
+// Inside the game directory the drive's own folders would land beside the game, where neither
+// the loader nor the game looks for them.
 const misplaced = inRoot ? [] : DRIVE_FOLDERS.filter((d) => existsSync(join(gameDir, d)));
 if (misplaced.length > 0) {
     console.error(`Error: ${misplaced.join(', ')} in the game directory belong(s) to the drive. Move it to a directory ` +

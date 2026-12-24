@@ -16,6 +16,7 @@ import {
     synthesizeManifest,
     type SynthOptions,
 } from "@bottleship/repack/manifest-synth";
+import { defaultGameDir, installerGuestPath, isDriveTree, synthesizeInstallerManifest } from "@bottleship/repack/installer-layout";
 import { loadOverrides, getOverride, type GogOverridesDb } from "@bottleship/repack/overrides";
 import { isGogJunk, detectExeFromPaths } from "@bottleship/repack/gog-filter";
 import { detectInstallShield, detectLegacyInstaller, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
@@ -192,7 +193,7 @@ async function buildDirectoryBundle(source: BuildSource, onProgress?: ProgressFn
         { name: "manifest.json", source: new ZipBufferSource(enc.encode(JSON.stringify(manifest, null, 2))) },
         { name: "registry.json", source: new ZipBufferSource(enc.encode(JSON.stringify(synth.registry, null, 2))) },
         ...[...files].filter(([name]) => !isGogJunk(name)).map(([name, file]) => ({
-            name: "rom/" + name, source: { size: file.size, readRange: async (a: number, b: number) => new Uint8Array(await file.slice(a, b).arrayBuffer()) },
+            name: synth.romPrefix + name, source: { size: file.size, readRange: async (a: number, b: number) => new Uint8Array(await file.slice(a, b).arrayBuffer()) },
         })),
     ];
     const total = entries.reduce((n, e) => n + e.source.size, 0);
@@ -206,7 +207,7 @@ async function buildDirectoryBundle(source: BuildSource, onProgress?: ProgressFn
         if ((error as DOMException).name === "QuotaExceededError") throw new Error("Browser storage is full. Free cached files in Settings → Storage and try again.");
         throw error;
     }
-    const detections = { kind: "game-folder" as const, ...collectExeDetections(files.keys()),
+    const detections = { kind: "game-folder" as const, ...stagedExeDetections(files.keys(), synth.romPrefix),
         gogGameId: parseGogGameInfo(metadata).gameId, note: `${files.size} files in ${source.directory!.name}` };
     const stagedPath = `${WIZARD_DIR}/${key}`;
     const result = await inspectStaged(stagedPath);
@@ -242,6 +243,13 @@ export function collectExeDetections(paths: Iterable<string>): {
     const exeCandidates = list.filter((p) => /\.exe$/i.test(p) && !isGogJunk(p));
     const suggestedEntrypoint = detectExeFromPaths(list) ?? exeCandidates[0];
     return { exeCandidates, suggestedEntrypoint };
+}
+
+/** The same for files packed under `romPrefix`: the paths the wizard offers name bundle entries. */
+function stagedExeDetections(paths: Iterable<string>, romPrefix: string): ReturnType<typeof collectExeDetections> {
+    const dir = romPrefix.slice("rom/".length);
+    const { exeCandidates, suggestedEntrypoint } = collectExeDetections(paths);
+    return { exeCandidates: exeCandidates.map((p) => dir + p), ...(suggestedEntrypoint ? { suggestedEntrypoint: dir + suggestedEntrypoint } : {}) };
 }
 
 /** Deep-merge `patch` onto `base` (plain objects merged, everything else replaced). Pure, immutable. */
@@ -473,6 +481,7 @@ async function zipToMap(archive: ZipArchive): Promise<Map<string, Uint8Array>> {
 /** Pack a rel-path → bytes Map of game files into a `.wgb` Map (manifest + registry + rom/*). */
 function packGameFiles(
     gameFiles: Map<string, Uint8Array>,
+    romPrefix: string,
     manifest: Record<string, unknown>,
     registry: unknown,
 ): Map<string, Uint8Array> {
@@ -481,7 +490,7 @@ function packGameFiles(
     files.set("registry.json", new TextEncoder().encode(JSON.stringify(registry, null, 2)));
     for (const [rel, data] of gameFiles) {
         if (isGogJunk(rel) || rel.endsWith('/')) continue;
-        files.set(`rom/${rel.replace(/\\/g, "/")}`, data);
+        files.set(romPrefix + rel.replace(/\\/g, "/"), data);
     }
     return files;
 }
@@ -511,20 +520,22 @@ async function buildFromContainer(
     const gameFiles = extracted.gameFiles;
 
     onProgress?.("packing", 80, "Building bundle");
-    const synth = synthFromFiles(gameFiles, withSynthName(source.cli, source, containerFiles), db);
+    // A disc packed as it is stays the root of its drive; everything else is a game's folder.
+    const isDisc = detections.kind === "iso9660" && extracted.via === "none";
+    const synth = synthFromFiles(gameFiles, withSynthName(source.cli, source, containerFiles), db, isDisc);
     const manifest = synth.manifest;
-    const directories = [...gameFiles.keys()].filter(p => p.endsWith('/')).map(p => p.slice(0, -1).replace(/\//g, '\\'));
+    const directories = [...gameFiles.keys()].filter(p => p.endsWith('/')).map(p => installerGuestPath(synth.installDir, p.slice(0, -1)));
     if (directories.length) {
         const emulator = (manifest.emulator ?? {}) as Record<string, unknown> & { createDirs?: string[] };
         manifest.emulator = { ...emulator, createDirs: [...new Set([...(emulator.createDirs ?? []), ...directories])] };
     }
     const gameId = resolveGameId(manifest as { gameId?: string; name?: string; entrypoint?: string });
-    const wgbBytes = buildZip(packGameFiles(gameFiles, synth.manifest, synth.registry));
+    const wgbBytes = buildZip(packGameFiles(gameFiles, synth.romPrefix, synth.manifest, synth.registry));
 
     detections.gogGameId = detections.gogGameId ?? synth.gameId;
     const ep = (manifest as { entrypoint?: string }).entrypoint;
     if (ep) detections.suggestedEntrypoint = ep;
-    detections.exeCandidates = collectExeDetections(gameFiles.keys()).exeCandidates;
+    detections.exeCandidates = stagedExeDetections(gameFiles.keys(), synth.romPrefix).exeCandidates;
     if (extracted.via !== "none") detections.note = `extracted via ${extracted.note}`;
     return { wgbBytes, manifest, gameId };
 }
@@ -570,12 +581,14 @@ function withSynthName(
     return name ? { ...(cli ?? {}), name } : cli;
 }
 
-/** Synthesize a manifest+registry for a folder/zip of extracted game files (no Inno header). */
-function synthFromFiles(
+/** Synthesize a manifest+registry for a folder/zip of extracted game files (no Inno header).
+ *  `inRoot` keeps the files in the root of C:, as does a tree that is a whole drive. */
+export function synthFromFiles(
     gameFiles: Map<string, Uint8Array>,
     cli: SynthOptions["cli"] | undefined,
     db: GogOverridesDb,
-): { manifest: Record<string, unknown>; registry: unknown; gameId?: string } {
+    inRoot = false,
+): { manifest: Record<string, unknown>; registry: unknown; gameId?: string; installDir: string; romPrefix: string } {
     // synthesizeManifest needs a parsed Inno result; for raw files there isn't one. Build a
     // minimal stand-in (no Inno registry/icons) so the same synth path applies the same
     // entrypoint detection + override merge logic.
@@ -588,8 +601,11 @@ function synthFromFiles(
     } as unknown as InnoParseResult;
     const gog = parseGogGameInfo(gameFiles);
     const override = getOverride(db, gog.gameId);
-    const synth = synthesizeManifest({ parsed: emptyParsed, gameFiles, override, cli });
-    return { manifest: synth.manifest, registry: synth.registry, gameId: synth.gameId };
+    const opts = { parsed: emptyParsed, gameFiles, override, cli };
+    const installDir = cli?.installDir ?? (inRoot || isDriveTree(gameFiles.keys()) ? "C:\\"
+        : defaultGameDir(resolveGameId(synthesizeManifest(opts).manifest)));
+    const synth = synthesizeInstallerManifest({ ...opts, cli: { ...cli, installDir } });
+    return { manifest: synth.manifest, registry: synth.registry, gameId: synth.gameId, installDir: synth.installDir, romPrefix: synth.romPrefix };
 }
 
 /** Write a staged `.wgb` to OPFS `bottleship/_wizard/<id>.wgb` and return its path. */

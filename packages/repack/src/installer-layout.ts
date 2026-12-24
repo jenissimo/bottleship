@@ -29,6 +29,19 @@ export function romPrefixOf(installDir: string): string {
     return "rom/" + (installDir.length > 3 ? installDir.slice(3).replace(/\\/g, "/") + "/" : "");
 }
 
+/** Folders Windows keeps at the top of the drive. */
+export const DRIVE_FOLDERS = ["Windows/System32", "Windows/System", "Windows/WinSxS", "Program Files", "My Documents", "Documents and Settings"];
+
+/** Whether a set of relative paths is a whole C: drive and not one game's directory. */
+export function isDriveTree(paths: Iterable<string>): boolean {
+    const folders = DRIVE_FOLDERS.map((f) => f.toLowerCase() + "/");
+    for (const path of paths) {
+        const p = path.replace(/\\/g, "/").toLowerCase();
+        if (folders.some((f) => p.startsWith(f))) return true;
+    }
+    return false;
+}
+
 function defaultInstallDir(opts: SynthOptions): string {
     const gog = parseGogGameInfo(opts.gameFiles);
     if (gog.gameId && /^\d+$/.test(gog.gameId)) return "C:\\Games\\gog-" + gog.gameId;
