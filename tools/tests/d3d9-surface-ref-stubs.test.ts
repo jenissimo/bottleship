@@ -49,7 +49,7 @@ const meta = (extra: Partial<SurfaceMeta> = {}): SurfaceMeta => ({
 
 /** A guest with the two method bodies installed; `call` runs one and returns its EAX. */
 async function guest(inGuestCode: boolean) {
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), RAM);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), RAM);
     await machine.init();
     const state = machine.nativeAlloc(4096, 4096);
     const hypercall = await installWwtHypercall(machine, RAM, state, {

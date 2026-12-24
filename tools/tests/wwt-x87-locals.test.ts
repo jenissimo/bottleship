@@ -45,12 +45,12 @@ const cases = [
     },
 ];
 
-for (const [file, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const { name, code, result } of cases) {
-        test(`${file}: ${name}`, async () => {
+        test(`${target}: ${name}`, async () => {
             const dir = process.env.WWT_PROVIDER_DIR;
-            const path = dir ? `${dir}/${file}` : new URL(`../../public/wwt-provider/${file}`, import.meta.url);
-            const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), flat);
+            const path = dir ? `${dir}/wwt_abi11.wasm` : new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+            const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), target);
             const machine = new BottleShipMachine(provider, 4 << 20);
             await machine.init();
             const state = machine.newCpu();

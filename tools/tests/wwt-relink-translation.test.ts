@@ -10,7 +10,7 @@ const CODE = 0x100000;
 const WRITER = CODE + 0x800;
 const STACK = 0x18000;
 const compiler = await WwtCompiler.fromBytes(
-    await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer(), true);
+    await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer(), "fast");
 
 const dword = (value: number) => [value & 255, (value >>> 8) & 255, (value >>> 16) & 255, value >>> 24];
 const movEax = (value: number) => [0xb8, ...dword(value)];

@@ -13,7 +13,7 @@ const artifact = process.env.BS_WWT_TEST_COMPILER ??
     new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
 
 async function execute(code: Uint8Array, entry = START, expectedTranslations?: number, cold = false) {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
     await machine.init();
     try {
@@ -132,7 +132,7 @@ async function withStackCode<T>(compiler: WwtCompiler, keep: boolean,
 }
 
 test("a caller's stack write retires a returned trampoline and re-entry checks its bytes", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const exercise = (keep: boolean) => withStackCode(compiler, keep, (machine, bytes, run, esp) => {
         const trampoline = STACK + 0x100, writer = START + PAGE;
         // Both sides push a value on the same page. The trampoline must survive its own push.
@@ -177,7 +177,7 @@ test("a caller's stack write retires a returned trampoline and re-entry checks i
 });
 
 test("guest stack code survives repeated pushes, re-entry and replacement", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const flags = globalThis as { __wwtKeepGuestStackCode?: boolean };
     const prev = flags.__wwtKeepGuestStackCode;
     const exercise = (keep: boolean) => withStackCode(compiler, false, (machine, bytes, run, esp) => {
@@ -212,7 +212,7 @@ test("guest stack code survives repeated pushes, re-entry and replacement", asyn
 });
 
 test("a read-only caller's pushes beside stack code are checked once, when that code runs again", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     await withStackCode(compiler, false, (machine, bytes, run, esp) => {
         const entry = STACK + 0x100;
         bytes.set([0xb8, 40, 0, 0, 0, 0xc3], entry);
@@ -234,7 +234,7 @@ test("a read-only caller's pushes beside stack code are checked once, when that 
 });
 
 test("retiring stack code still checks instructions rooted on the preceding page", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     await withStackCode(compiler, false, (machine, bytes, run) => {
         const trampoline = STACK + 0x100, neighbour = trampoline + 1, second = STACK + 0x200, entry = STACK - 2;
         bytes.set([0xc3, 0xb8, 7, 0, 0, 0, 0xc3], trampoline);
@@ -266,7 +266,7 @@ test("retiring stack code still checks instructions rooted on the preceding page
 });
 
 test("WwtCpu host invalidation ends transient ownership even if the same bytes return", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, LIMIT);
     await machine.init();
     try {
@@ -311,7 +311,7 @@ test("an active read-only caller unwinds before entering the first writable code
 });
 
 test("making a jump alias writable drops it and tracks its instruction bytes", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
     await machine.init();
     try {
@@ -359,7 +359,7 @@ test("making a jump alias writable drops it and tracks its instruction bytes", a
 });
 
 test("code-write checks are compiled in only once precise tracking is on", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const NO_SMC_CHECKS = 2;
     expect(compiler.abi.fault.SMC_RESUME).toBeDefined();
     expect(compiler.flags(LIMIT, false, "ignore") & NO_SMC_CHECKS).toBe(NO_SMC_CHECKS);
@@ -369,7 +369,7 @@ test("code-write checks are compiled in only once precise tracking is on", async
 });
 
 test("a host call that makes its caller's code writable resumes the caller in checked code", async () => {
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
     await machine.init();
     try {
@@ -412,7 +412,7 @@ test("a host call that makes its caller's code writable resumes the caller in ch
 for (let top = 0; top < 8; ++top) {
     test("live exact qword and tag survive writable-code transition at TOP " + top, async () => {
         const input = 0x30000, out = 0x31000;
-        const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+        const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
         const machine = new BottleShipMachine(compiler, LIMIT, 0x40000, 0);
         await machine.init();
         try {

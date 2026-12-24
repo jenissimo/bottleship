@@ -96,7 +96,7 @@ describe("crt-vc9-setjmp", () => {
 
     test.each(["run", "guard page", "no scratch"])("__CxxLongjmpUnwind preserves the caller's jmp_buf (%s)", async mode => {
         const artifact = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-        const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+        const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
         const limit = 4 << 20;
         const machine = new BottleShipMachine(compiler, limit);
         await machine.init();

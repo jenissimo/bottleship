@@ -12,7 +12,7 @@ const STACK = 0x18000;
 
 async function fastMachine() {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
-    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), "fast");
     expect(compiler.abi.version).toBe(11);
     const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
     await machine.init();

@@ -2,39 +2,38 @@
 
 The [harness guide](../../docs/harness.md) has the commands for comparing CPU backends.
 
-Both CPU modes run PE code with BottleShip’s PE loader, Win32 HLE and graphics backends. The worker loads one compiler for the selected mode.
+Both CPU modes run PE code with BottleShip’s PE loader, Win32 HLE and graphics backends. One compiler, `public/wwt-provider/wwt_abi11.wasm`, serves both: WebWindows with BottleShip’s changes. The worker passes it the mode with each translation.
 
-| Mode | Shipped compiler in `public/wwt-provider/` | Selection |
+| Mode | Translated code | Selection |
 | --- | --- | --- |
-| Fast | `wwt_abi11.wasm`, WebWindows ABI 11 with BottleShip’s compiler changes | Default, or `wwtMode=fast` |
-| Protected | `wwt_wasm.wasm`, BottleShip’s extended compiler | `wwtMode=protected` |
+| Fast | Flat guest memory, for the machine that `wwt_abi` describes (version 11) | Default, or `wwtMode=fast` |
+| Protected | Page tables, device registers, exact state at every fault and counted instructions, for the machine that `wwt_abi_protected` describes (version 12) | `wwtMode=protected` |
 
 ## Source revisions
 
-The optional `vendor/webwindows` submodule points to the [BottleShip WebWindows fork](https://github.com/jenissimo/WebWindows). The Git history preserves each former patch as a separate commit. The `main` branch tracks upstream. The `bottleship/fast` and `bottleship/protected` branches carry the two compiler variants.
+The optional `vendor/webwindows` submodule points to the [BottleShip WebWindows fork](https://github.com/jenissimo/WebWindows). The Git history preserves each former patch as a separate commit. The `main` branch tracks upstream. The `bottleship/one` branch carries BottleShip’s compiler. `Config::with_protected` in `crates/wwt/src/translate.rs` turns protected mode on.
 
-The fast source is pinned by the submodule entry in the BottleShip commit. The protected source is pinned in [source.py](source.py) and lives in the same repository. Both build scripts export the committed source to a temporary directory, including the applicable Cargo lockfile. Make compiler changes in the fork, then update the corresponding pin and Wasm together in BottleShip.
+The source is pinned by the submodule entry in the BottleShip commit. The build script exports the committed source to a temporary directory, including the Cargo lockfile. Make compiler changes in the fork, then update the pin and the Wasm together in BottleShip.
 
-The default BottleShip build uses the checked-in providers. Initialize the submodule when rebuilding either provider.
+The default BottleShip build uses the checked-in compiler. Initialize the submodule to rebuild it.
 
 ```sh
 git submodule update --init vendor/webwindows
 rustup toolchain install 1.99.0 --target wasm32-unknown-unknown
-RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py public/wwt-provider
 RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build.py public/wwt-provider
 ```
 
-Use Python 3.12 or newer and Rust 1.99.0 on x86-64 Linux for a byte-for-byte rebuild. For a shallow or single-branch submodule clone, fetch the needed branch history before building. Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `BS_WWT_PROVIDER_DIR` to package a protected compiler from a separate output directory. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from its optional submodule. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
+Use Python 3.12 or newer and Rust 1.99.0 on x86-64 Linux for a byte-for-byte rebuild. For a shallow or single-branch submodule clone, fetch the needed branch history before building. Use `--offline` for a populated Cargo cache, or `--vendor DIRECTORY` for a cargo-vendor tree. Set `TMPDIR` and `CARGO_TARGET_DIR` to place the build outside the checkout. Set `VITE_CPU_BACKEND=v86` to build the legacy comparison app from its optional submodule. The editable Rust sources for the graphics and hypercall Wasm modules are in `tools/build-wwt-hypercall`.
 
-The fast build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares the rebuilt BottleShip providers with the checked-in binaries.
+The build first verifies the compiler from the unmodified [WebWindows revision `5c845c1b`](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3) against the Wine reference SHA-256 `95f8ad6ee983acd0f7f466f25ebe71be3965da796d47befbc44b1cf56e958f42`. The WWT source workflow compares the rebuilt compilers with the checked-in binaries.
 
-### The fast compiler with threads
+### The compiler with threads
 
-`build-fast.py --threads` builds the source of `wwt_abi11.wasm` a second time as `wwt_abi11_threads.wasm`. Several workers can share one translation of a PE image in it. Its output is the same byte for byte, so cached translations do not depend on which of the two made them. The host loads it for PE files of 128 KB or more when the browser offers shared memory and more than one processor, unless it reports less than 4 GB of memory. Everything else, including demand translation, uses `wwt_abi11.wasm`.
+`build.py --threads` builds the source of `wwt_abi11.wasm` a second time as `wwt_abi11_threads.wasm`. Several workers can share one translation of a PE image in it. Its output is the same byte for byte, so cached translations do not depend on which of the two made them. In fast mode the host loads it for PE files of 128 KB or more when the browser offers shared memory and more than one processor, unless it reports less than 4 GB of memory. Everything else, including demand translation and protected mode, uses `wwt_abi11.wasm`.
 
 ```sh
 rustup component add rust-src --toolchain 1.99.0
-RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build-fast.py --threads public/wwt-provider
+RUSTUP_TOOLCHAIN=1.99.0 python3 tools/build-wwt-cpu/build.py --threads public/wwt-provider
 ```
 
 Rust ships its standard library for Wasm without atomics, so this build compiles the library as well, from the `rust-src` component (`-Zbuild-std`). That option and the `atomics` target feature are unstable. The script sets `RUSTC_BOOTSTRAP=1` to make Rust 1.99.0 accept them, and refuses any other version. With `--vendor`, the directory also has to hold the dependencies of the standard library, in directories with version numbers:
@@ -53,11 +52,11 @@ On a fresh browser profile, fast mode attempts to translate eligible read-only P
 
 A training session with `wwtAot=learn` records dynamically reached addresses in local OPFS. Play the desired workload once, then run with `wwtAot=on`. The compiler uses the recorded entry points for matching game binaries. Hints are stored as relative offsets keyed by the original file SHA-256 and can be reused across loads at different bases.
 
-Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` allows inter-function links across a PE. The protected compiler records source pages, including jump tables, so writes can evict dependent code and resume the guest. The fast host drops linked PE translations when their executable sections become writable.
+Page-local AOT limits functions and links to one page. Adding `wwtLinkage=full` allows inter-function links across a PE. In protected mode the compiler records source pages, including jump tables, so writes can evict dependent code and resume the guest. The fast host drops linked PE translations when their executable sections become writable.
 
 Fast mode translates code without write checks until the program runs code from a writable page, such as a generated function in the heap. From then on, stores in read-only code mark the code pages they change and continue. Code on writable pages looks for these marks when it is entered and after each call, and leaves after an instruction that changes a code page itself. Linked PE images are rebuilt with such stores in the background, and later launches start with the rebuilt module.
 
-Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select the protected compiler. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. The protected compiler defaults to paged access. The current x87 arithmetic uses binary64. Add, subtract, multiply, divide and square root follow the precision control: with 24-bit precision, which Direct3D selects, they round to 24 significand bits as the processor does. The compiler tests the precision before it rounds, so code that runs at 53 or 64 bits does no rounding work. Integer loads and register copies preserve all 64 bits for subsequent integer stores until the destination register is overwritten or used for arithmetic.
+Fast mode uses a flat guest RAM window. Programs that depend on trapping per-page access violations or external MMIO can select protected mode. Add `"wwtMode": "protected"` under `emulator` in the WGB manifest to keep this choice specific to the game. A URL selection takes precedence, so you can run the same scene in both modes with the same WGB. Protected mode defaults to paged access. The current x87 arithmetic uses binary64. Add, subtract, multiply, divide and square root follow the precision control: with 24-bit precision, which Direct3D selects, they round to 24 significand bits as the processor does. The compiler tests the precision before it rounds, so code that runs at 53 or 64 bits does no rounding work. Integer loads and register copies preserve all 64 bits for subsequent integer stores until the destination register is overwritten or used for arithmetic.
 
 ## Testing profile-guided inlining
 

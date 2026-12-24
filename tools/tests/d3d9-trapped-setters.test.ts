@@ -34,7 +34,7 @@ describe("the counted-capture trampoline, executed", () => {
     for (const preserveFlags of [false, true]) for (const unitDwords of [1, 4] as const) {
         test(`captures what fits and traps the rest (units of ${unitDwords}, pushfd frame: ${preserveFlags})`, async () => {
             const ramSize = 4 << 20;
-            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ramSize);
+            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), ramSize);
             await machine.init();
             const flags = globalThis as { __stubsPreserveEflags?: boolean };
             const flagsBefore = flags.__stubsPreserveEflags;

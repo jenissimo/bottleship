@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { peInlineProfile } from "../../src/worker/wwt/pe-profile";
 import { peAotCacheKey } from "../../src/worker/wwt/pe-aot-cache";
 import { sha256Hex } from "../../src/worker/savestate/chunk-store";
-import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCompiler, type WwtTarget } from "../../src/worker/wwt/translator";
 
 function encode(pairs: unknown, base = 0x80000000) {
     return peInlineProfile("image", base, 0x4000, pc => pc >= base + 0x1000 && pc < base + 0x3000,
@@ -50,7 +50,6 @@ test("ABI11 passes independent u64 discovery seeds and little-endian u32 edge pa
         memory,
         wwt_alloc(n: number) { next += n; return next - n; },
         wwt_free() {},
-        wwt_pe_aot_policy_version: () => 2,
         wwt_translate_pe() { calls.push("default"); return 4096; },
         wwt_translate_pe_with_progress() { calls.push("progress"); return 4096; },
         wwt_translate_pe_with_inline_profile(_file: number, _len: number, seeds: number, n: number,
@@ -65,21 +64,21 @@ test("ABI11 passes independent u64 discovery seeds and little-endian u32 edge pa
             return 4096;
         },
     };
-    const run = (progress: boolean, version: number, profile?: Uint8Array<ArrayBuffer>) => {
+    const run = (progress: boolean, target: WwtTarget, profile?: Uint8Array<ArrayBuffer>) => {
         const compiler: WwtCompiler = Object.assign(Object.create(WwtCompiler.prototype), {
-            wasm, abi: { version, fault: {} }, peProgress: progress ? () => {} : undefined, heapLimit: 65536,
+            wasm, target, peProgress: progress ? () => {} : undefined, heapLimit: 65536,
         });
         expect(compiler.translatePe(Uint8Array.of(0x4d), [0x81234567], 0x8000000, false, true, "ignore", profile))
             .toEqual(Uint8Array.of(42));
     };
     const profile = encode([high, low]);
-    run(false, 11);
-    run(true, 11);
-    run(false, 11, profile);
-    run(true, 11, profile);
-    run(false, 11, Uint8Array.of(1));
-    run(false, 10, profile);
+    run(false, "fast");
+    run(true, "fast");
+    run(false, "fast", profile);
+    run(true, "fast", profile);
+    run(false, "fast", Uint8Array.of(1));
+    run(false, "protected", profile);
     Reflect.deleteProperty(wasm, "wwt_translate_pe_with_inline_profile");
-    run(true, 11, profile);
+    run(true, "fast", profile);
     expect(calls).toEqual(["default", "progress", "inline0", "inline1", "default", "default", "progress"]);
 });

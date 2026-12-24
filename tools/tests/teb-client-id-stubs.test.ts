@@ -23,7 +23,7 @@ afterEach(() => { system.scheduler = savedScheduler; adoptProcessIdentity(savedI
 
 describe("ClientId stubs", () => {
     test("each thread reads its own id and the process's, as the handlers answer", async () => {
-        const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), RAM);
+        const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), RAM);
         await machine.init();
         try {
             const state = machine.nativeAlloc(4096, 4096);

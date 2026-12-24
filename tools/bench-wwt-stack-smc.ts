@@ -17,7 +17,7 @@ const loop = Uint8Array.of(
 );
 new DataView(loop.buffer).setInt32(9, trampoline - (entry + loop.length), true);
 const provider = new URL("../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-const compiler = await WwtCompiler.fromBytes(await Bun.file(provider).arrayBuffer(), true);
+const compiler = await WwtCompiler.fromBytes(await Bun.file(provider).arrayBuffer(), "fast");
 assert.equal(compiler.abi.version, 11);
 
 async function sample(keep: boolean) {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
-import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCompiler, type WwtTarget } from "../../src/worker/wwt/translator";
 
 const pc = 0x20000;
 const stack = 0x54000;
@@ -23,12 +23,12 @@ const cases: Array<[string, number[]]> = [
     ["Delphi 7 FastCode Move, 11 bytes", delphiMove],
 ];
 
-for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const [name, code] of cases) {
-        test(`${compilerFile}: ${name} copies a qword exactly`, async () => {
+        test(`${target}: ${name} copies a qword exactly`, async () => {
             const dir = process.env.WWT_PROVIDER_DIR;
-            const bytes = await Bun.file(dir ? `${dir}/${compilerFile}` : new URL(`../../public/wwt-provider/${compilerFile}`, import.meta.url)).arrayBuffer();
-            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, flat), 4 << 20);
+            const bytes = await Bun.file(dir ? `${dir}/wwt_abi11.wasm` : new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, target), 4 << 20);
             await machine.init();
             const cpu = machine.newCpu();
             const memory = new Uint8Array(machine.memory.buffer);
@@ -50,8 +50,8 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             expect(new TextDecoder().decode(memory.subarray(dst, dst + n))).toBe("TRUNNERFORM".slice(0, n));
         });
     }
-    test(`${compilerFile}: Delphi 7 FastCode Move preserves overlapping qwords across branches`, async () => {
-        const { machine, cpu, view } = await hostFixture(compilerFile, flat);
+    test(`${target}: Delphi 7 FastCode Move preserves overlapping qwords across branches`, async () => {
+        const { machine, cpu, view } = await hostFixture(target);
         try {
             const state = machine.newCpu();
             const A = machine.abi.cpu;
@@ -84,8 +84,8 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
         } finally { machine.dispose(); }
     });
 
-    test(`${compilerFile}: an equal binary64 register overwrite invalidates the old integer`, async () => {
-        const { machine, cpu, view } = await hostFixture(compilerFile, flat);
+    test(`${target}: an equal binary64 register overwrite invalidates the old integer`, async () => {
+        const { machine, cpu, view } = await hostFixture(target);
         const A = machine.abi.cpu;
         const state = machine.newCpu();
         view.setBigInt64(src, 9007199254740993n, true);
@@ -138,8 +138,8 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             [0xdd, 0x40, 0x10, 0xdf, 0x28, 0xdd, 0xd1, 0xdd, 0xd8, 0xdf, 0x3a, 0xc3], [S]],
     ];
     for (const [name, code, expected] of shadowCases) {
-        test(`${compilerFile}: ${name}`, async () => {
-            const { machine, cpu, view } = await hostFixture(compilerFile, flat);
+        test(`${target}: ${name}`, async () => {
+            const { machine, cpu, view } = await hostFixture(target);
             const A = machine.abi.cpu;
             const state = machine.newCpu();
             view.setBigInt64(src, S, true);
@@ -157,8 +157,8 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
         });
     }
 
-    test(`${compilerFile}: WwtCpu preserves an exact integer across preemption`, async () => {
-        const { machine, cpu, view } = await hostFixture(compilerFile, flat);
+    test(`${target}: WwtCpu preserves an exact integer across preemption`, async () => {
+        const { machine, cpu, view } = await hostFixture(target);
         const loop = 0x24000;
         const offset = loop - (pc + 7);
         const value = 9007199254740993n;
@@ -173,7 +173,7 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
         cpu.instruction_pointer[0] = pc;
         const onMiss = machine.onMiss;
         machine.onMiss = (state, address) => {
-            if (flat && address === loop) view.setUint32(machine.tickAddr, 100, true);
+            if (target === "fast" && address === loop) view.setUint32(machine.tickAddr, 100, true);
             return onMiss(state, address);
         };
         const budgetAddress = cpu.wm.exports.get_cycle_budget_ptr();
@@ -198,12 +198,12 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
     });
 }
 
-async function hostFixture(compilerFile: string, flat: boolean) {
+async function hostFixture(target: WwtTarget) {
     const dir = process.env.WWT_PROVIDER_DIR;
     const load = (name: string) => Bun.file(new URL(`../../public/${name}`, import.meta.url)).arrayBuffer();
-    const bytes = await (dir ? Bun.file(`${dir}/${compilerFile}`).arrayBuffer() : load(`wwt-provider/${compilerFile}`));
+    const bytes = await (dir ? Bun.file(`${dir}/wwt_abi11.wasm`).arrayBuffer() : load("wwt-provider/wwt_abi11.wasm"));
     const ramSize = 4 << 20;
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, flat), ramSize);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, target), ramSize);
     await machine.init();
     const state = machine.nativeAlloc(4096, 4096);
     const hypercall = await installWwtHypercall(machine, ramSize, state, {

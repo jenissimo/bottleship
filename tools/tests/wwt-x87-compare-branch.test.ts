@@ -66,14 +66,14 @@ function taken(testBytes: number[], jcc: number, ah: number): boolean {
 
 const hex = (b: number[]) => b.map((x) => x.toString(16).padStart(2, "0")).join(" ");
 
-for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const [form, compare] of compares) {
         for (const [testBytes, jcc] of tests) {
             const name = `${testBytes === SAHF ? "sahf" : `test ah, ${testBytes[2].toString(16)}`}; j${jcc.toString(16)}`;
-            test(`${compilerFile}: ${form}; fnstsw ax; ${name} branches on the comparison`, async () => {
+            test(`${target}: ${form}; fnstsw ax; ${name} branches on the comparison`, async () => {
                 const dir = process.env.WWT_PROVIDER_DIR;
-                const bytes = await Bun.file(dir ? `${dir}/${compilerFile}` : new URL(`../../public/wwt-provider/${compilerFile}`, import.meta.url)).arrayBuffer();
-                const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, flat), 4 << 20);
+                const bytes = await Bun.file(dir ? `${dir}/wwt_abi11.wasm` : new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+                const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, target), 4 << 20);
                 await machine.init();
                 const code = [...compare, 0xdf, 0xe0, ...testBytes, jcc, 0x07,
                     0xc7, 0x02, 0x01, 0, 0, 0, 0xc3, 0xc7, 0x02, 0x02, 0, 0, 0, 0xc3];

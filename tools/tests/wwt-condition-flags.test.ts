@@ -4,7 +4,7 @@ import { WwtCompiler } from '../../src/worker/wwt/translator';
 
 test('all SETcc conditions consume the flags from a separately translated comparison', async () => {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm), 4 << 20);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, "fast"), 4 << 20);
     await machine.init();
     try {
         const cpu = machine.newCpu();

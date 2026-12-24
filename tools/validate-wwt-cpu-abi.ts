@@ -9,11 +9,11 @@ import { cpuViews } from "../src/worker/core/cpu/cpu-views";
 
 const load = (file: string) => Bun.file(new URL("../public/" + file, import.meta.url)).arrayBuffer();
 const [compilerBytes, hypercall, d3d9Arena] = await Promise.all([
-    load("wwt-provider/wwt_wasm.wasm"), load("wwt-hypercall.wasm"), load("wwt-d3d9-arena.wasm"),
+    load("wwt-provider/wwt_abi11.wasm"), load("wwt-hypercall.wasm"), load("wwt-d3d9-arena.wasm"),
 ]);
 
-const fast = await WwtCompiler.fromBytes(await load("wwt-provider/wwt_abi11.wasm"), true);
-assert.equal(fast.cacheId, WWT_ABI11_SHA256, "The fast compiler must match the pinned BottleShip artifact");
+const fast = await WwtCompiler.fromBytes(compilerBytes, "fast");
+assert.equal(fast.cacheId, WWT_ABI11_SHA256, "The compiler must match the pinned BottleShip artifact");
 assert.equal(fast.abi.version, 11);
 assert(WebAssembly.validate(fast.kernel()), "Invalid ABI 11 i386 kernel");
 console.log("WWT fast compiler OK (ABI 11 with OSR preemption)");
@@ -26,8 +26,8 @@ const cpuFields: Record<string, number> = {
 };
 
 for (const [mode, compiler] of [
-    ["paged", await WwtCompiler.fromBytes(compilerBytes)],
-    ["flat", await WwtCompiler.fromBytes(compilerBytes, true)],
+    ["paged", await WwtCompiler.fromBytes(compilerBytes, "protected")],
+    ["flat", await WwtCompiler.fromBytes(compilerBytes, "protected-flat")],
     ["fast", fast],
 ] as const) {
     const fields = mode === "fast" ? cpuFields : { ...cpuFields, RETIRED_INSNS: 4, PAGE_DIRECTORY: 4, PAGE_RAM_SIZE: 4 };

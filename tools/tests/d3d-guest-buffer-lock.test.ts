@@ -36,7 +36,7 @@ describe("the trampoline, executed", () => {
     for (const preserveFlags of [false, true]) {
         test(`answers what it may and traps the rest (pushfd frame: ${preserveFlags})`, async () => {
             const ramSize = 4 << 20;
-            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ramSize);
+            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), ramSize);
             await machine.init();
             const flags = globalThis as { __stubsPreserveEflags?: boolean };
             const flagsBefore = flags.__stubsPreserveEflags;

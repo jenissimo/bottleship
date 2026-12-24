@@ -2,17 +2,16 @@ import type { WwtAbi } from "./cpu-provider";
 import type { PeAotThreadStart } from "./pe-aot-thread-protocol";
 import { MAX_INLINE_EDGES } from "./pe-profile";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
-const FLAG_GUEST_MMIO = 1 << 5;
-const ABI11_FLAG_NO_SMC_CHECKS = 1 << 1;
-const ABI11_FLAG_SMC_DEOPT = 1 << 5;
-const ABI11_FLAG_SOURCE_RANGES = 1 << 6;
-const ABI11_FLAG_SMC_RECORD = 1 << 7;
-const FLAG_FLAT_RAM = 1 << 6;
-const FLAG_PAGE_LOCAL_PE = 1 << 7;
-const FLAG_INLINE_PAGE_WALK = 1 << 8;
-const FLAG_LINKED_PE = 1 << 9;
-const FLAG_SMC_DEOPT = 1 << 10;
+const FLAG_NO_SMC_CHECKS = 1 << 1;
 const FLAG_MEM_TRAPS = 1 << 4;
+const FLAG_SMC_DEOPT = 1 << 5;
+const FLAG_SOURCE_RANGES = 1 << 6;
+const FLAG_SMC_RECORD = 1 << 7;
+const FLAG_PROTECTED = 1 << 8;
+// Only with FLAG_PROTECTED.
+const FLAG_MMIO = 1 << 9;
+const FLAG_FLAT = 1 << 10;
+const FLAG_PAGE_LOCAL_PE = 1 << 11;
 
 // @transient(browser WebAssembly trap stack capability, independent of the guest)
 let supportsTrapOffsets: boolean | undefined;
@@ -46,7 +45,7 @@ interface TranslatorExports {
     wwt_free(address: number, length: number): void;
     wwt_kernel(): number;
     wwt_abi(): number;
-    wwt_pe_aot_policy_version?(): number;
+    wwt_abi_protected(): number;
     wwt_translate_pe: TranslatePe;
     wwt_translate_pe_with_progress?: TranslatePe;
     wwt_translate_pe_with_inline_profile?(file: number, length: number, profile: number, profileCount: number,
@@ -63,8 +62,11 @@ interface TranslatorExports {
 export class WwtTranslationStackOverflow extends Error {}
 export class WwtPeRefused extends Error {}
 
+/** The machine to compile for: the fast one, the protected one, or the protected one without page tables. */
+export type WwtTarget = "fast" | "protected" | "protected-flat";
+
 /**
- * What ABI 11 code does when it stores to a page that holds translated code: nothing, mark the
+ * What fast code does when it stores to a page that holds translated code: nothing, mark the
  * page for the host, or leave the translation at once. Code the guest can write has to leave,
  * because the store may have changed the next instruction. Any other code only has to mark the
  * page, because writable code has the host look at the marked pages before it runs.
@@ -79,34 +81,34 @@ export class WwtCompiler {
     readonly threaded: boolean;
     private wasm: TranslatorExports;
 
-    private constructor(readonly module: WebAssembly.Module, readonly flatRam: boolean,
-        private readonly inlinePageWalk: boolean, readonly cacheId: string,
+    private constructor(readonly module: WebAssembly.Module, readonly target: WwtTarget, readonly cacheId: string,
         private readonly peProgress?: PeProgressSink, private readonly heapLimit = HEAP_LIMIT) {
         this.threaded = WebAssembly.Module.imports(module).some(({ kind }) => kind === "memory");
         this.wasm = this.instantiate();
-        this.abi = JSON.parse(new TextDecoder().decode(this.take(this.wasm.wwt_abi())));
-        this.memTraps = this.abi.version === 11 && canMapWasmTrap();
+        this.abi = JSON.parse(new TextDecoder().decode(this.take(
+            target === "fast" ? this.wasm.wwt_abi() : this.wasm.wwt_abi_protected())));
+        this.memTraps = target === "fast" && canMapWasmTrap();
     }
 
     static fromAbi11Module(module: WebAssembly.Module, cacheId: string, peProgress?: PeProgressSink,
         heapLimit = HEAP_LIMIT): WwtCompiler {
-        const compiler = new WwtCompiler(module, false, false, cacheId, peProgress, heapLimit);
+        const compiler = new WwtCompiler(module, "fast", cacheId, peProgress, heapLimit);
         if (compiler.abi.version !== 11) throw new Error("Expected WWT ABI 11 compiler");
         return compiler;
     }
 
-    static async load(url: string, flatRam = false, inlinePageWalk = false): Promise<WwtCompiler> {
+    static async load(url: string, target: WwtTarget): Promise<WwtCompiler> {
         const response = await fetch(url);
         if (!response.ok) throw new Error(`WWT CPU compiler: HTTP ${response.status} at ${url}`);
-        return WwtCompiler.fromBytes(await response.arrayBuffer(), flatRam, inlinePageWalk);
+        return WwtCompiler.fromBytes(await response.arrayBuffer(), target);
     }
 
-    static async fromBytes(bytes: BufferSource, flatRam = false, inlinePageWalk = false): Promise<WwtCompiler> {
+    static async fromBytes(bytes: BufferSource, target: WwtTarget): Promise<WwtCompiler> {
         const [module, digest] = await Promise.all([
             WebAssembly.compile(bytes), crypto.subtle.digest("SHA-256", bytes),
         ]);
         const cacheId = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join("");
-        return new WwtCompiler(module, flatRam, inlinePageWalk, cacheId);
+        return new WwtCompiler(module, target, cacheId);
     }
 
     /** What another worker needs to help with this compiler's translations. */
@@ -124,19 +126,15 @@ export class WwtCompiler {
 
     flags(guestLimit: number, guestMmio = false, codeWrites: CodeWrites = "ignore"): number {
         const fixedLimit = guestLimit % (1 << 20) === 0 ? (guestLimit / (1 << 20)) << 16 : 0;
-        if (this.abi.version === 11) {
-            if (guestMmio) throw new Error("WWT ABI11 has no MMIO lowering. Use protected WWT.");
+        if (this.target === "fast") {
+            if (guestMmio) throw new Error("Fast WWT has no MMIO lowering. Use protected WWT.");
             // Until the machine turns precise tracking on, no page holding a translation is
             // writable (turning it on drops every translation and unwinds first), so
             // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
-            const precise = this.abi.fault.SMC_RESUME !== undefined;
             return fixedLimit | (this.memTraps ? FLAG_MEM_TRAPS : 0)
-                | (!precise ? 0 : codeWrites === "ignore" ? ABI11_FLAG_NO_SMC_CHECKS
-                    : codeWrites === "record" ? ABI11_FLAG_SMC_RECORD : ABI11_FLAG_SMC_DEOPT);
+                | (codeWrites === "ignore" ? FLAG_NO_SMC_CHECKS : codeWrites === "record" ? FLAG_SMC_RECORD : FLAG_SMC_DEOPT);
         }
-        return fixedLimit | (guestMmio ? FLAG_GUEST_MMIO : this.flatRam ? FLAG_FLAT_RAM : 0)
-            | (this.inlinePageWalk ? FLAG_INLINE_PAGE_WALK : 0)
-            | (this.abi.fault.SMC_RESUME !== undefined ? FLAG_SMC_DEOPT : 0);
+        return fixedLimit | FLAG_PROTECTED | (guestMmio ? FLAG_MMIO : this.target === "protected-flat" ? FLAG_FLAT : 0);
     }
 
     kernel(): Uint8Array<ArrayBuffer> {
@@ -154,8 +152,7 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const reportsRanges = this.abi.version === 11 && this.abi.fault.SMC_RESUME !== undefined;
-            const flags = this.flags(guestLimit, guestMmio, codeWrites) | (reportsRanges ? ABI11_FLAG_SOURCE_RANGES : 0);
+            const flags = this.flags(guestLimit, guestMmio, codeWrites) | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
@@ -169,16 +166,12 @@ export class WwtCompiler {
     }
 
     get supportsInlineProfile(): boolean {
-        return this.abi.version === 11 && typeof this.wasm.wwt_translate_pe_with_inline_profile === "function";
+        return this.target === "fast" && typeof this.wasm.wwt_translate_pe_with_inline_profile === "function";
     }
 
     translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
         codeWrites: CodeWrites = "ignore", inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
-        const policy = ex.wwt_pe_aot_policy_version?.() ?? 0;
-        if (this.abi.version !== 11 && (policy < (pageLocal ? 1 : 2) || !pageLocal && this.abi.fault.SMC_RESUME === undefined)) {
-            throw new Error("WWT compiler lacks the requested PE AOT policy");
-        }
         const input = ex.wwt_alloc(file.length) >>> 0;
         const withEdges = this.supportsInlineProfile && inlineProfile?.length && inlineProfile.length % 8 === 0 &&
             inlineProfile.length <= MAX_INLINE_EDGES * 8 ? ex.wwt_translate_pe_with_inline_profile : undefined;
@@ -192,7 +185,7 @@ export class WwtCompiler {
             if (withEdges) new Uint8Array(ex.memory.buffer, seeds + seedBytes, edgeBytes).set(inlineProfile!);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
             const flags = this.flags(guestLimit, guestMmio, codeWrites) |
-                (this.abi.version === 11 ? 0 : pageLocal ? FLAG_PAGE_LOCAL_PE : FLAG_LINKED_PE);
+                (this.target !== "fast" && pageLocal ? FLAG_PAGE_LOCAL_PE : 0);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
             const wasm = this.invokeTranslation(() => withEdges
                 ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))

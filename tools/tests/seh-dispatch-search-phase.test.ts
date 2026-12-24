@@ -133,7 +133,7 @@ test("an unwind that returns to the SEH result stub retains its active CONTEXT",
 
 test("RtlUnwind leaves each frame at FS:[0] until its handler returns", async () => {
     const artifact = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(artifact).arrayBuffer(), "fast");
     const limit = 4 << 20, machine = new BottleShipMachine(compiler, limit);
     await machine.init();
     const system = spyOn(System, "getInstance").mockReturnValue({ process: {
