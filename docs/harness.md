@@ -81,8 +81,8 @@ bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 C:/Tem
 ```
 
 Both smoke scripts are quiet: they start Chrome with `--mute-audio` and open tabs with a
-session name, which play no sound and never take the real mouse. The numbers below stay the
-same. Set `BS_AUDIBLE=1` to hear the games; they can take the mouse then.
+session name, which never take the real mouse. The numbers below stay the same. Set
+`BS_AUDIBLE=1` to hear the games; they can take the mouse then.
 
 ### Did a game go silent?
 

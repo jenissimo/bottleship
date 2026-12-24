@@ -48,6 +48,11 @@ const startLedger = `(async () => {
     return true;
 })()`;
 
+/** A quiet tab renders to a sink without a device. A timer drives that sink, and whatever it is
+ *  late for is lost: the audio clock ran at two thirds of real time. --mute-audio is silent too
+ *  and keeps the clock of the device. */
+const keepDeviceClock = "AudioContext.prototype.setSinkId = async () => {};";
+
 /** The engine drops the API's sounds, so every counter behind it sees what a broken path would. */
 const muteApiInPage = `(() => {
     const engine = window.__BS__.audioEngine, muted = ${JSON.stringify(muteApi)};
@@ -73,6 +78,10 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
     const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, audioClock: undefined as number | undefined, sound: null as SoundRecord | null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
+        if (QUIET_SMOKE_RUNS) {
+            await page.send("Page.enable");
+            await page.send("Page.addScriptToEvaluateOnNewDocument", { source: keepDeviceClock });
+        }
         await page.send("Page.navigate", { url }, undefined, { timeoutMs: 15_000 });
         // The dev server may reload the page while it still bundles, which fails the call.
         for (let left = 120; !await pageEval(page, startLedger, { timeoutMs: 5000 }).catch(() => false); left--) {
