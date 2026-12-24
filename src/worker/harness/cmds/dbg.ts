@@ -585,30 +585,38 @@ export function registerDbgCommands(svc: HarnessService): void {
         };
     });
 
-    /** d3d9PipelineMemo({on?, verify?, reset?}) — prologue memo for resolveProgrammablePipeline.
+    /** d3d9PipelineMemo({on?, variants?, verify?, reset?}) — shortcuts of resolveProgrammablePipeline.
      *
-     *  The function already ends in a numeric last-resolve compare that reuses the previous
-     *  draw's pipeline, but ~2 us of derived state is rebuilt before that compare can run.
-     *  `on` short-circuits straight to the shared reuse tail when no input to any of those
-     *  derived values moved; `verify` runs the full prologue anyway and checks the prediction.
-     *  Both live-read, so an A/B runs in one boot.
+     *  `on` reuses the previous draw's pipeline when no input of its key moved; `variants` finds
+     *  a pipeline an earlier draw resolved by the state that selected it, without building the
+     *  string key (`on: false` turns both off). `verify` resolves every draw through the string
+     *  key and checks both predictions. All live-read, so an A/B runs in one boot.
      *
-     *  `hits` counts short-circuits taken (0 while verifying — verify deliberately runs the
-     *  long path). A run is evidence only when `checked` is large AND `mismatch` is 0;
-     *  `checked: 0` reports "oracle did not run", never a pass.
+     *  `hits` and `variantHits` count shortcuts taken (0 while verifying — verify deliberately
+     *  runs the long path). A run is evidence only when `checked` is large AND `mismatch` is 0;
+     *  `checked: 0` reports "oracle did not run", never a pass. With a render worker the answer
+     *  is the worker's (`producer: "render"`): that is where its twin resolves pipelines.
      *
      *  `profile` splits a HIT into guard / tail / whole-call microseconds, with `clockUs` (two
      *  adjacent clock reads) as the instrument's own floor. Read it with
      *  `d3d9PipelineMemoProfile`. */
-    svc.register("d3d9PipelineMemo", (args) => {
+    svc.register("d3d9PipelineMemo", async (args) => {
         const opts = (args[0] ?? {}) as {
-            on?: boolean; verify?: boolean; reset?: boolean; profile?: boolean;
+            on?: boolean; variants?: boolean; verify?: boolean; reset?: boolean; profile?: boolean;
         };
-        const g = globalThis as Record<string, unknown>;
-        if (opts.on !== undefined) g.__d3d9PipelineMemo = !!opts.on;
-        if (opts.verify !== undefined) g.__d3d9PipelineMemoVerify = !!opts.verify;
-        if (opts.profile !== undefined) g.__d3d9PipelineMemoProfile = !!opts.profile;
-        return d3d9PipelineMemoStats(!!opts.reset);
+        const { getD3D9RenderClient } = await import("../../render/d3d9-render-client");
+        const client = getD3D9RenderClient();
+        for (const [name, value] of [
+            ["__d3d9PipelineMemo", opts.on], ["__d3d9PipelineVariants", opts.variants],
+            ["__d3d9PipelineMemoVerify", opts.verify], ["__d3d9PipelineMemoProfile", opts.profile],
+        ] as const) {
+            if (value === undefined) continue;
+            (globalThis as Record<string, unknown>)[name] = !!value;
+            client?.setFlag(name, !!value);
+        }
+        return client
+            ? client.request("pipelineMemo", { reset: !!opts.reset })
+            : { producer: "front", ...d3d9PipelineMemoStats(!!opts.reset) };
     });
 
     /** d3d9PipelineMemoProfile({reset?}) — where a memo HIT's microseconds go.
@@ -622,9 +630,13 @@ export function registerDbgCommands(svc: HarnessService): void {
      *  Measured in-race on NFSU (188,041 hits): guard 0.237 us against a 0.158 us floor —
      *  the guard is not the cost. tail 0.622 us, of which `noteDrawUs` 0.324 us is shader
      *  attribution, which is what `__d3d9FastDrawAttribution` removes. */
-    svc.register("d3d9PipelineMemoProfile", (args) => {
+    svc.register("d3d9PipelineMemoProfile", async (args) => {
         const opts = (args[0] ?? {}) as { reset?: boolean };
-        return d3d9PipelineMemoProfileStats(!!opts.reset);
+        const { getD3D9RenderClient } = await import("../../render/d3d9-render-client");
+        const client = getD3D9RenderClient();
+        return client
+            ? client.request("pipelineMemo", { reset: !!opts.reset, profile: true })
+            : { producer: "front", ...d3d9PipelineMemoProfileStats(!!opts.reset) };
     });
 
     /** Requested boot flags; current binding state is separate and is not hot-unbound. */

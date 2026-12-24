@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { D3D9Device, programmableSnapshotsEqual } from '../../src/worker/backends/webgpu/d3d9/d3d9-device';
 import { RenderFrame, RenderFramePool, RenderCommandType } from '../../src/worker/backends/webgpu/render-frame';
 import { D3D9CommandRecorder } from '../../src/worker/backends/webgpu/d3d9/d3d9-command-recorder';
+import { CanonicalIds } from '../../src/worker/backends/webgpu/d3d9/d3d9-pipeline-variants';
 import { getD3D9PerfSnapshot, resetD3D9Perf } from '../../src/worker/modules/d3d9/d3d9-perf';
 
 const flags = globalThis as typeof globalThis & {
@@ -193,13 +194,19 @@ test('SM3 pixel sampler bias shares a pipeline and retains its exact per-draw va
     ps.prog.major = 3;
     Object.assign(ps.analysis, { samplers: new Set([0, 15]) });
     Object.assign(vs.prog, { samplersUsed: new Set() });
-    d.samplerShaderStateMemo = [];
-    let bias = 0.125;
-    d.samplerSpecForStage = (i: number) => ({ mipLodBias: i ? bias : 0, mipLodBiasBits: i ? 1 : 0 });
+    Object.assign(d, {
+        samplerShaderStateMemo: [], samplerStates: new Map(), activePixelShader: 1, psSamplerSlots: new Map(),
+        samplerSpecCache: [], samplerShaderIds: new Int32Array(21), samplerUniformBiasIds: new Int32Array(21),
+        samplerShaderIdTable: new CanonicalIds(6, 16), stateBlockRecorder: { isRecording: () => false }, syncSetterShadow: () => {},
+    });
+    const D3DSAMP_MIPMAPLODBIAS = 8;
+    const setBias = (bias: number): void => {
+        d.setSamplerState(15, D3DSAMP_MIPMAPLODBIAS, new Uint32Array(new Float32Array([bias]).buffer)[0]);
+    };
+    setBias(0.125);
     const first = frame.drawStates[d.captureDrawState()]!;
     const key = d.samplerShaderStatesResolved(vs, ps, 0).key;
-    bias = -0.8125;
-    d.samplerStateGeneration++;
+    setBias(-0.8125);
     const second = frame.drawStates[d.captureDrawState()]!;
     expect(first.psConst[first.psLen - 1]).toBe(0.125);
     expect(second.psConst[second.psLen - 1]).toBe(-0.8125);
@@ -210,8 +217,7 @@ test('SM3 pixel sampler bias shares a pipeline and retains its exact per-draw va
     d.psConstants[0] = 4;
     const third = frame.drawStates[d.captureDrawState()]!;
     expect(third.psConst[third.psLen - 1]).toBe(-0.8125);
-    bias = 0;
-    d.samplerStateGeneration++;
+    setBias(0);
     const zero = frame.drawStates[d.captureDrawState()]!;
     expect(zero.psLen).toBe(first.psLen - 16);
     expect(d.samplerShaderStatesResolved(vs, ps, 0).key).not.toBe(key);
