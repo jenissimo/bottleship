@@ -20,7 +20,8 @@ don't reach for a binary.
 | `setup.exe` (WinZip-SFX / "PackageForTheWeb") | a ZIP or CAB **wrapping** an InstallShield disk set | unwrap outer with `cab-extract`/zip → then `unshield-extract` the inner `data1.hdr` |
 | `.cab` (`MSCF`), incl. appended to an SFX stub | Microsoft Cabinet (NONE + MSZIP + LZX) | `bun tools/cab-extract.ts` |
 | GOG `setup_*.exe` / Inno Setup | Inno headers (LZMA1/2) | end-to-end: `bun tools/gog-to-wgb.ts`; inspect: `bun tools/inno-inspect.ts` |
-| `.iso` / `.bin`+`.cue` | ISO9660 / disc image | `bun tools/iso-to-wgb.ts`; `bun tools/bin2iso.ts` |
+| `.iso` / `.bin`+`.cue` | ISO9660 or UDF disc image | `bun tools/iso-to-wgb.ts`; `bun tools/bin2iso.ts` |
+| `.iso` of a DVD with an installer of several GB | the installer volumes do not fit in memory | `bun tools/iso-extract.ts <a.iso> <out> [--filter <prefix>]`, then the reader of that installer |
 | `.arc` | FreeArc (srep+LZMA) repacks | `packages/formats/src/freearc/` |
 | `.rar` | store-only RAR5 wrapper around an installer (typical game drop), incl. `.partN.rar` sets | `bun tools/rar-extract.ts <a.rar> <out> [--list]` — refuses compressed/solid/encrypted/RAR4 |
 | `.zip` / `.wgb` | store+deflate ZIP (also the `.wgb` container) | `bun tools/wgb.ts` |

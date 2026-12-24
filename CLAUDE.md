@@ -554,7 +554,9 @@ Archive / installer formats — USE OUR OWN READERS, never `apt install` a third
                       CLI: `tools/msi-extract.ts`; `tools/iso-to-wgb.ts` also detects MSI.
                       Hash mismatches fail by default; `--allow-msi-hash-mismatch` on the
                       ISO CLI explicitly keeps source bytes and reports every mismatch.
-    - iso/          — ISO9660 + BIN/CUE disc images. CLI: `tools/iso-to-wgb.ts`; `tools/bin2iso.ts`.
+    - iso/          — ISO9660, UDF 1.02 (DVDs with no ISO9660 tree) and BIN/CUE disc images. CLI:
+                      `tools/iso-to-wgb.ts`; `tools/iso-extract.ts` (files to a directory, for an
+                      installer too large for memory); `tools/bin2iso.ts`.
     - mpq/          — MoPaQ (`MPQ\x1A`, v0/v1), incl. one APPENDED to a Blizzard self-extracting
                       installer, and MPQs nested inside it. Storm crypt + PKWARE DCL implode
                       (`explode.ts`) + zlib. CLI: `tools/mpq-extract.ts <a.mpq|installer.exe> <out>

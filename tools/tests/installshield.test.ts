@@ -17,12 +17,16 @@ import { extractInstallerFromFiles } from '@bottleship/repack/container-extract'
 const nodeInflate = (chunk: Uint8Array) => new Uint8Array(inflateRawSync(Buffer.from(chunk)));
 import {
     parseInstallShieldHeader,
+    assignV5Volumes,
     extractInstallShield,
     detectInstallShieldStem,
+    streamInstallShieldFile,
     FILE_COMPRESSED,
     FILE_OBFUSCATED,
     FILE_INVALID,
+    FILE_SPLIT,
 } from "@bottleship/formats/installshield";
+import { BufferSource } from "@bottleship/formats/unpack/source";
 
 const CAB_SIGNATURE = 0x28635349;
 const COMMON_HEADER_SIZE = 20;
@@ -36,12 +40,14 @@ interface SynthFile {
 
 /** Encode a compressed payload as the u16-length-prefixed raw-deflate chunk stream. */
 function chunkStream(data: Uint8Array): Uint8Array {
-    const deflated = new Uint8Array(deflateRawSync(Buffer.from(data)));
-    // single chunk: [u16 len][deflated bytes]
-    const out = new Uint8Array(2 + deflated.length);
-    new DataView(out.buffer).setUint16(0, deflated.length, true);
-    out.set(deflated, 2);
-    return out;
+    const parts: Buffer[] = [];
+    for (let at = 0; at === 0 || at < data.length; at += 0x8000) {
+        const deflated = deflateRawSync(Buffer.from(data.subarray(at, at + 0x8000)));
+        const len = Buffer.alloc(2);
+        len.writeUInt16LE(deflated.length);
+        parts.push(len, deflated);
+    }
+    return new Uint8Array(Buffer.concat(parts));
 }
 
 /**
@@ -312,6 +318,68 @@ describe("InstallShield 5 extraction", () => {
         const out = await extractInstallShield(header, new Map([[1, cab1], [2, cab2]]), { inflateRaw: nodeInflate });
         expect(out.get("a.wav")).toEqual(first);
         expect(out.get("b.dat")).toEqual(second);
+    });
+
+    test("a large file split across volumes streams in bounded reads", async () => {
+        const payload = new Uint8Array(2_500_000);
+        for (let i = 0, x = 1; i < payload.length; i++) {
+            x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+            payload[i] = x >>> 24;
+        }
+        for (const compress of [false, true]) {
+            const { header, cab } = buildIs5([""], [{ name: "big.bin", dirIndex: 0, data: payload, compress }]);
+            const { dataOffset, compressed } = parseInstallShieldHeader(header).files[0]!;
+            const stored = cab.slice(dataOffset, dataOffset + compressed);
+            for (let i = 0; i < stored.length; i++) {
+                const r = (stored[i]! + (i % 0x47)) & 0xff;
+                stored[i] = ((r << 2) | (r >>> 6)) & 0xff ^ 0xd5;
+            }
+            const hdv = new DataView(header.buffer);
+            const base = COMMON_HEADER_SIZE + hdv.getUint32(COMMON_HEADER_SIZE + 0x0c, true);
+            const flags = FILE_SPLIT | FILE_OBFUSCATED | (compress ? FILE_COMPRESSED : 0);
+            hdv.setUint16(base + hdv.getUint32(base + 4, true) + 8, flags, true);
+
+            // The tail of volume 1 and the head of volume 2; the volume headers hold the two extents.
+            const cut = 1_300_001;
+            const volume = (part: Uint8Array, sizeField: number, offsetField: number) => {
+                const at = COMMON_HEADER_SIZE + 40;
+                const bytes = new Uint8Array(at + part.length);
+                bytes.set(part, at);
+                const dv = new DataView(bytes.buffer);
+                dv.setUint32(COMMON_HEADER_SIZE + offsetField, at, true);
+                dv.setUint32(COMMON_HEADER_SIZE + sizeField, part.length, true);
+                return bytes;
+            };
+            const cab1 = volume(stored.subarray(0, cut), compress ? 36 : 32, 28);
+            const cab2 = volume(stored.subarray(cut), compress ? 24 : 20, 16);
+
+            let largest = 0;
+            const spy = (bytes: Uint8Array) => {
+                const inner = new BufferSource(bytes);
+                return {
+                    size: inner.size,
+                    readRangeSync(start: number, end: number) {
+                        largest = Math.max(largest, end - start);
+                        return inner.readRangeSync(start, end);
+                    },
+                };
+            };
+            const info = parseInstallShieldHeader(header);
+            const volumes = new Map([[1, spy(cab1)], [2, spy(cab2)]]);
+            assignV5Volumes(info.files, volumes, info.major);
+            const pieces: Uint8Array[] = [];
+            const size = await streamInstallShieldFile(info.files[0]!, info, volumes, { inflateRaw: nodeInflate }, (p) => pieces.push(p.slice()));
+            expect(size).toBe(payload.length);
+            expect(Buffer.concat(pieces).equals(Buffer.from(payload))).toBe(true);
+            expect(largest).toBeLessThanOrEqual(1 << 20);
+
+            // The volumes themselves are only read: a second pass gives the same bytes.
+            const whole = await extractInstallShield(header, new Map([[1, cab1], [2, cab2]]), { inflateRaw: nodeInflate });
+            expect(Buffer.from(whole.get("big.bin")!).equals(Buffer.from(payload))).toBe(true);
+
+            await expect(streamInstallShieldFile(info.files[0]!, info, new Map([[1, spy(cab1)], [2, spy(cab2.subarray(0, 5000))]]), { inflateRaw: nodeInflate }, () => {}))
+                .rejects.toThrow("Truncated cabinet volume 2");
+        }
     });
 
     test("throws on a corrupted compressed descriptor (size mismatch)", async () => {

@@ -10,9 +10,9 @@
  * LINK_PREV dedup links (v6+), handles volume-split files, and validates each
  * file against its stored expanded size + MD5.
  *
- * The cabinet header/descriptor LAYOUT parsing is shared with the browser core
- * (`packages/formats/src/installshield/index.ts`); this CLI reuses that parser and adds
- * its own Node-side fs + sync zlib for fast extraction.
+ * The reader is the browser core (`packages/formats/src/installshield/index.ts`); this CLI
+ * adds file access and sync zlib. Files are streamed to disk, so neither a volume nor a
+ * file has to fit in memory.
  *
  * Usage:
  *   bun tools/unshield-extract.ts <data1.hdr> <out-dir> [--list] [--quiet]
@@ -28,23 +28,24 @@
  *
  * Not supported: encryption.
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'fs';
 import { createHash } from 'crypto';
 import { inflateRawSync } from 'zlib';
 import { dirname, join, basename } from 'path';
 import { resolveArchiveExtractPath } from './internal/archive-extract-path';
+import { FileSource } from './internal/file-source';
 import {
+  assignV5Volumes,
   parseInstallShieldHeader,
   fileRelPath,
+  streamInstallShieldFile,
   FILE_SPLIT,
   FILE_OBFUSCATED,
-  FILE_COMPRESSED,
   FILE_INVALID,
   LINK_PREV,
   type InstallShieldFile,
+  type InstallShieldVolumes,
 } from '@bottleship/formats/installshield/index.ts';
-
-const COMMON_HEADER_SIZE = 20;
 
 function parseArgs() {
   const a = process.argv.slice(2);
@@ -73,41 +74,15 @@ function destRelPath(f: InstallShieldFile): string | null {
   return groupDir ? `${groupDir}\\${fileRelPath(f)}` : fileRelPath(f);
 }
 
-// ---- volume loading (Node fs) ----
-const volCache = new Map<number, Uint8Array>();
-function volBuf(vol: number): Uint8Array {
-  if (!volCache.has(vol)) {
-    const dir = dirname(hdrPath);
-    const stem = basename(hdrPath).replace(/1\.(?:hdr|cab)$/i, '');
-    const path = join(dir, `${stem}${vol}.cab`);
-    volCache.set(vol, new Uint8Array(readFileSync(path)));
+/** Every volume beside the header. Read by range: a DVD set is several files of 2 GB each. */
+function openVolumes(): InstallShieldVolumes {
+  const stem = basename(hdrPath).replace(/1\.(?:hdr|cab)$/i, '');
+  const volumes: InstallShieldVolumes = new Map();
+  for (let vol = 1; ; vol++) {
+    const path = join(dirname(hdrPath), `${stem}${vol}.cab`);
+    if (!existsSync(path)) return volumes;
+    volumes.set(vol, new FileSource(path));
   }
-  return volCache.get(vol)!;
-}
-function volHeader(vol: number) {
-  const b = volBuf(vol);
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  const p = COMMON_HEADER_SIZE;
-  if (major <= 5) {
-    let lastFileOffset = dv.getUint32(p + 28, true);
-    if (lastFileOffset === 0) lastFileOffset = 0x7fffffff;
-    return {
-      firstFileOffset: dv.getUint32(p + 16, true),
-      firstFileSizeExpanded: dv.getUint32(p + 20, true),
-      firstFileSizeCompressed: dv.getUint32(p + 24, true),
-      lastFileOffset,
-      lastFileSizeExpanded: dv.getUint32(p + 32, true),
-      lastFileSizeCompressed: dv.getUint32(p + 36, true),
-    };
-  }
-  return {
-    firstFileOffset: dv.getUint32(p + 16, true),
-    firstFileSizeExpanded: dv.getUint32(p + 24, true),
-    firstFileSizeCompressed: dv.getUint32(p + 32, true),
-    lastFileOffset: dv.getUint32(p + 40, true),
-    lastFileSizeExpanded: dv.getUint32(p + 48, true),
-    lastFileSizeCompressed: dv.getUint32(p + 56, true),
-  };
 }
 
 console.log(`ISc v${major}  dirs=${dirs.length}  files=${files.length}`);
@@ -135,64 +110,9 @@ if (list) {
 }
 
 // ---- extraction ----
-function readRaw(fd: InstallShieldFile, size: number): Uint8Array {
-  const out = new Uint8Array(size);
-  let written = 0;
-  let vol = fd.volume;
-  let pos: number, volLeft: number;
-  if (fd.flags & FILE_SPLIT) {
-    const vh = volHeader(vol);
-    pos = vh.lastFileOffset; volLeft = (fd.flags & FILE_COMPRESSED) ? vh.lastFileSizeCompressed : vh.lastFileSizeExpanded;
-  } else {
-    pos = fd.dataOffset; volLeft = size;
-  }
-  while (written < size) {
-    const b = volBuf(vol);
-    const want = Math.min(size - written, volLeft);
-    out.set(b.subarray(pos, pos + want), written);
-    written += want; pos += want; volLeft -= want;
-    if (written >= size) break;
-    vol++;
-    const vh = volHeader(vol);
-    pos = vh.firstFileOffset; volLeft = (fd.flags & FILE_COMPRESSED) ? vh.firstFileSizeCompressed : vh.firstFileSizeExpanded;
-  }
-  if (!ignoreObfuscation && (fd.flags & FILE_OBFUSCATED)) deobfuscate(out);
-  return out;
-}
-
-function deobfuscate(buf: Uint8Array): void {
-  let seed = 0;
-  for (let i = 0; i < buf.length; i++, seed++) {
-    const x = buf[i]! ^ 0xd5;
-    const ror = ((x >>> 2) | (x << 6)) & 0xff;
-    buf[i] = (ror - (seed % 0x47)) & 0xff;
-  }
-}
-
-function extractFile(fd: InstallShieldFile): Uint8Array | null {
-  if ((fd.flags & FILE_INVALID) || fd.dataOffset === 0 || !fd.name) return null;
-  if (fd.linkFlags & LINK_PREV) return extractFile(files[fd.linkPrev]!);
-
-  if (!(fd.flags & FILE_COMPRESSED)) {
-    return readRaw(fd, fd.expanded);
-  }
-  const raw = readRaw(fd, fd.compressed);
-  const rv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const out: Uint8Array[] = [];
-  let off = 0, produced = 0;
-  while (produced < fd.expanded) {
-    if (off + 2 > raw.length) throw new Error(`chunk header past end (${fd.name})`);
-    const len = rv.getUint16(off, true); off += 2;
-    if (len === 0) throw new Error(`zero chunk len (${fd.name})`);
-    const chunk = raw.subarray(off, off + len); off += len;
-    const dec = new Uint8Array(inflateRawSync(chunk));
-    out.push(dec); produced += dec.length;
-  }
-  const merged = new Uint8Array(produced);
-  let o = 0;
-  for (const part of out) { merged.set(part, o); o += part.length; }
-  return merged;
-}
+const volumes = openVolumes();
+assignV5Volumes(files, volumes, major);
+const inflateRaw = (chunk: Uint8Array) => new Uint8Array(inflateRawSync(chunk));
 
 let ok = 0, fail = 0, skipped = 0, md5fail = 0;
 mkdirSync(outDir, { recursive: true });
@@ -200,21 +120,26 @@ for (const fd of files) {
   if ((fd.flags & FILE_INVALID) || fd.dataOffset === 0 || !fd.name) { skipped++; continue; }
   const rel = destRelPath(fd);
   if (rel == null) { skipped++; continue; }
+  let dest: string | undefined;
+  let out: number | undefined;
   try {
-    const data = extractFile(fd);
-    if (!data) { skipped++; continue; }
-    if (data.length !== fd.expanded) { console.error(`SIZE MISMATCH ${fileRelPath(fd)}: got ${data.length} want ${fd.expanded}`); fail++; continue; }
-    if (fd.md5) {
-      const sum = new Uint8Array(createHash('md5').update(data).digest());
-      let eq = sum.length === fd.md5.length;
-      for (let i = 0; eq && i < sum.length; i++) if (sum[i] !== fd.md5[i]) eq = false;
-      if (!eq) { console.error(`MD5 FAIL ${fileRelPath(fd)}`); md5fail++; }
-    }
-    const dest = resolveArchiveExtractPath(outDir, rel);
+    dest = resolveArchiveExtractPath(outDir, rel);
     mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, data);
+    const handle = out = openSync(dest, 'w');
+    const md5 = createHash('md5');
+    const length = await streamInstallShieldFile(fd, info, volumes, { inflateRaw, ignoreObfuscation, verifyMd5: false }, (piece) => {
+      md5.update(piece);
+      for (let at = 0; at < piece.length;) at += writeSync(handle, piece, at, piece.length - at);
+    });
+    closeSync(handle);
+    out = undefined;
+    if (length === null) { unlinkSync(dest); skipped++; continue; }
+    if (fd.md5 && !md5.digest().equals(fd.md5)) { console.error(`MD5 FAIL ${fileRelPath(fd)}`); md5fail++; }
     ok++;
     if (!quiet && ok % 50 === 0) console.log(`  ...${ok} files`);
-  } catch (e) { console.error(`FAIL ${fileRelPath(fd)}: ${(e as Error).message}`); fail++; }
+  } catch (e) {
+    console.error(`FAIL ${fileRelPath(fd)}: ${(e as Error).message}`); fail++;
+    if (out !== undefined) { closeSync(out); unlinkSync(dest!); }
+  }
 }
 console.log(`\nDONE  extracted=${ok}  skipped=${skipped}  failed=${fail}  md5fail=${md5fail}`);
