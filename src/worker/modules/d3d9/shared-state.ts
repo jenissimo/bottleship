@@ -12,7 +12,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import { clearResourceRegistry } from './resource-registry';
 import { publishTexture9Vtable } from './guest-addref-stub';
 import { publishTexture9ReleaseVtable } from './guest-release-stub';
-import { publishSurface9Vtable } from './guest-surface-ref-stubs';
+import { publishGuestRefVtables } from './guest-ref-stubs';
 import { clearVolumeResources, dropVolumeResourcesForRestore } from './volume-resources';
 import { resetResourceContract } from './resource-contract';
 import type { D3D9StateBlockData } from '../../backends/webgpu/d3d9/d3d9-state-block';
@@ -230,7 +230,7 @@ function publishGuestRefStubVtables(): void {
     const texture = vtables?.['IDirect3DTexture9']?.address ?? 0;
     publishTexture9Vtable(texture);
     publishTexture9ReleaseVtable(texture);
-    publishSurface9Vtable(vtables?.['IDirect3DSurface9']?.address ?? 0);
+    publishGuestRefVtables(iface => vtables?.[iface]?.address ?? 0);
 }
 
 export function captureVTables(): Array<[string, number, number]> | null {

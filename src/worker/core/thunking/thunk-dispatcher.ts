@@ -1,6 +1,7 @@
 import { ThunkGenerator, ThunkStub } from './thunk-generator';
 import { restartableCheck } from './restartable';
 import { CallbackManager } from './callback-manager';
+import { ringDrainBegin, ringDrainEnd } from './ring-drain';
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { profiler } from '../profiler';
@@ -1951,6 +1952,18 @@ export class ThunkDispatcher {
      * transport-safe is handed the guest ring instead (guestMem8/guestMem32 at the ring base).
      */
     private applyWriteBufEntries(
+        rMem8: Uint8Array, rMem32: Uint32Array, rBase: number, offset: number, head: number,
+        transport: boolean, guestMem8: Uint8Array, mem32: Uint32Array, verbose: boolean,
+    ): number {
+        ringDrainBegin();
+        try {
+            return this.applyEntriesInOrder(rMem8, rMem32, rBase, offset, head, transport, guestMem8, mem32, verbose);
+        } finally {
+            ringDrainEnd();
+        }
+    }
+
+    private applyEntriesInOrder(
         rMem8: Uint8Array, rMem32: Uint32Array, rBase: number, offset: number, head: number,
         transport: boolean, guestMem8: Uint8Array, mem32: Uint32Array, verbose: boolean,
     ): number {

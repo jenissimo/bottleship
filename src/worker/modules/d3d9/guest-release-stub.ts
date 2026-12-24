@@ -13,14 +13,9 @@
  * did it", a contract nothing can verify at the trap and that any other route into the handler
  * would turn into a double decrement.
  *
- * `__d3d9StreamRing` IS NOT AFFECTED, and the reason is that the two are different stubs. That
- * feature is safe because IDirect3D*Buffer9_Release is an OUT trap and handlePortWrite drains
- * the ring before dispatching it; stub patching is per (dll, function NAME), so patching
- * `IDirect3DTexture9_Release` leaves every Buffer9 Release exactly as it was. The same drain
- * argument covers the textures this stub DOES cover: SetTexture is ring-deferred, and a texture
- * only ever dies at a trap (the zero transition above), which drains the ring first. The
- * exclusion is nevertheless ENFORCED rather than described — registration refuses a buffer
- * interface while the ring is on.
+ * SET* CALLS WAIT IN THE RING while a guest Release is counted at once. An object therefore dies
+ * only where both agree: at the trap of the zero transition, which drains the ring first, or at
+ * the end of a drain (com-refs destroyUnreferenced).
  *
  * PRECONDITION, enforced not assumed: the guest word must BE the count of record
  * (the default), or the stub's decrements are invisible to JS and the count runs
@@ -46,17 +41,8 @@
 
 import { Logger, LogCategory } from '../../core/logger';
 import { D3D9_COM_REFCOUNT_OFFSET, pinGuestRefcountStore } from './com-refs';
-import { d3d9StreamRingEnabled } from './stream-ring';
 
-const DEFAULT_IFACE = 'IDirect3DTexture9';
-
-/**
- * Interfaces whose Release is the drain barrier `__d3d9StreamRing` rides on. A no-trap Release
- * for one of these would let a bound buffer be destroyed while a SetStreamSource/SetIndices
- * naming it is still sitting in the ring.
- */
-// @transient(constant table, identical in every session)
-const RING_BARRIER_INTERFACES = new Set(['IDirect3DVertexBuffer9', 'IDirect3DIndexBuffer9']);
+const FUNC = 'IDirect3DTexture9_Release';
 
 interface ReleaseStubFlags {
     /** Opt OUT: keep answering Texture9::Release in JS (default: guest code answers above zero). */
@@ -81,8 +67,6 @@ type DecRefDispatcher = {
 let boundDispatcher: DecRefDispatcher | null = null;
 // @transient(chosen by the stub registration at init)
 let mode: 'off' | 'live' | 'verify' = 'off';
-// @transient(chosen by the stub registration at init)
-let installedIface = DEFAULT_IFACE;
 // @participant(d3d9)
 let pendingVtable = 0;
 
@@ -105,16 +89,8 @@ let zeroMismatch = 0;
 // @transient(diagnostic counter; a load restarts it)
 let firstMismatch: string | null = null;
 
-const funcName = (): string => `${installedIface}_Release`;
-
-/**
- * Install the stub (or its oracle) for `iface`::Release. Call once, at D3D9 fast-path
- * registration; a no-op unless a flag asks for it.
- *
- * `iface` is a parameter and not a constant because the refusal below has to be reachable:
- * the ring-barrier rule is a property of the interface, not of this call site.
- */
-export function registerGuestReleaseStub(dispatcher: unknown, iface: string = DEFAULT_IFACE): void {
+/** Install the stub (or its oracle). Call once, at D3D9 fast-path registration. */
+export function registerGuestReleaseStub(dispatcher: unknown): void {
     const verify = !!flags.__d3d9ReleaseStubVerify;
     const want = !verify && !flags.__d3d9NoGuestComStubs;
     if (!want && !verify) return;
@@ -132,26 +108,19 @@ export function registerGuestReleaseStub(dispatcher: unknown, iface: string = DE
             'so the stub would decrement a word nobody reads');
         return;
     }
-    if (RING_BARRIER_INTERFACES.has(iface) && d3d9StreamRingEnabled()) {
-        Logger.error(LogCategory.D3D9,
-            `guest Release stub REFUSED for ${iface}: __d3d9StreamRing defers SetStreamSource/` +
-            'SetIndices and relies on this Release being the OUT trap that drains the ring first');
-        return;
-    }
 
     boundDispatcher = d;
-    installedIface = iface;
     mode = verify ? 'verify' : 'live';
-    d.registerGuestIncRefStub('d3d9', funcName(), {
+    d.registerGuestIncRefStub('d3d9', FUNC, {
         fieldOffset: D3D9_COM_REFCOUNT_OFFSET,
         popBytes: 4,          // stdcall Release(this)
         verify,
         kind: 'dec',
     });
     if (mode === 'live') pinGuestRefcountStore();
-    if (pendingVtable) d.setIncRefExpectedVtable?.('d3d9', funcName(), pendingVtable);
+    if (pendingVtable) d.setIncRefExpectedVtable?.('d3d9', FUNC, pendingVtable);
     Logger.log(LogCategory.D3D9,
-        `guest Release stub installed for ${funcName()} (${mode}), refcount at +${D3D9_COM_REFCOUNT_OFFSET}`);
+        `guest Release stub installed for ${FUNC} (${mode}), refcount at +${D3D9_COM_REFCOUNT_OFFSET}`);
 }
 
 /**
@@ -161,8 +130,7 @@ export function registerGuestReleaseStub(dispatcher: unknown, iface: string = DE
  */
 export function publishTexture9ReleaseVtable(vtableAddr: number): void {
     pendingVtable = vtableAddr >>> 0;
-    if (installedIface !== DEFAULT_IFACE) return;
-    boundDispatcher?.setIncRefExpectedVtable?.('d3d9', funcName(), pendingVtable);
+    boundDispatcher?.setIncRefExpectedVtable?.('d3d9', FUNC, pendingVtable);
 }
 
 /** Is the oracle (not the live stub) the thing installed? */
@@ -187,7 +155,7 @@ export function guestReleaseOracleActive(): boolean {
  */
 export function noteGuestReleaseOracle(actual: number, wordBeforeJs: number): void {
     if (mode !== 'verify') return;
-    const p = boundDispatcher?.consumeIncRefPrediction?.('d3d9', funcName());
+    const p = boundDispatcher?.consumeIncRefPrediction?.('d3d9', FUNC);
     if (!p) return;
     const answer = actual >>> 0;
     const word = wordBeforeJs | 0;   // < 0 = no informative word; never excuse on it
@@ -251,7 +219,6 @@ function releaseVerdict(): string {
 export function d3d9GuestReleaseStats(reset = false): {
     mode: string;
     installed: boolean;
-    iface: string;
     vtablePublished: string;
     checked: number;
     mismatch: number;
@@ -263,11 +230,10 @@ export function d3d9GuestReleaseStats(reset = false): {
     firstDisplaced: string | null;
     verdict: string;
 } {
-    const status = boundDispatcher?.incRefStubStatus?.('d3d9', funcName());
+    const status = boundDispatcher?.incRefStubStatus?.('d3d9', FUNC);
     const out = {
         mode,
         installed: !!status?.installed,
-        iface: installedIface,
         vtablePublished: `0x${(status?.vtable ?? pendingVtable).toString(16)}`,
         checked,
         mismatch,
@@ -290,7 +256,6 @@ export function d3d9GuestReleaseStats(reset = false): {
 export function resetGuestReleaseStubForTests(): void {
     boundDispatcher = null;
     mode = 'off';
-    installedIface = DEFAULT_IFACE;
     pendingVtable = 0;
     checked = 0; mismatch = 0; unpredicted = 0; displaced = 0;
     zeroChecked = 0; zeroMismatch = 0; firstMismatch = null; firstDisplaced = null;

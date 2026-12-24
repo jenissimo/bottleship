@@ -68,7 +68,7 @@ import {
 } from '../../backends/webgpu/d3d9/d3d9-com-objects';
 import { registerGuestAddRefStub, guestAddRefOracleActive, noteGuestAddRefOracle } from './guest-addref-stub';
 import { registerGuestReleaseStub, guestReleaseOracleActive, noteGuestReleaseOracle } from './guest-release-stub';
-import { registerGuestSurfaceRefStubs } from './guest-surface-ref-stubs';
+import { registerGuestRefStubs } from './guest-ref-stubs';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
@@ -532,6 +532,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     ordinary('SetRenderTarget', 3);
     ordinary('SetDepthStencilSurface', 2);
     ordinary('Clear', 7, false);
+    ordinary('DrawIndexedPrimitiveUP', 9, false);
     // The fallback of the counted captures below.
     for (const method of ['SetVertexShaderConstantI', 'SetVertexShaderConstantB', 'SetPixelShaderConstantI', 'SetPixelShaderConstantB']) {
         ordinary(method, 4);
@@ -539,7 +540,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // Ex answers TestCooperativeLevel itself, so this one is the base interface's alone.
     registerOrdinaryFastPath(baseOnly, 'IDirect3DDevice9_TestCooperativeLevel', 'IDirect3DDevice9_TestCooperativeLevel', 1);
     // Unreal Engine 3 asks before every draw, some 2500 times a frame.
-    if (baseOnly?.registerGatedReturnStub) {
+    if (typeof baseOnly?.registerGatedReturnStub === 'function' && typeof baseOnly.setGatedReturn === 'function') {
         baseOnly.registerGatedReturnStub('d3d9', 'IDirect3DDevice9_TestCooperativeLevel', D3D_OK, 4);
         bindCooperativeGate('d3d9', open => baseOnly.setGatedReturn('d3d9', 'IDirect3DDevice9_TestCooperativeLevel', open));
     }
@@ -660,7 +661,8 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // handlers use, so the refcount stays exact while skipping the slow-path ladder.
     // (Per-frame texture/surface churn puts ~100K of each through here per interval;
     // they can no longer be constant-return stubs now that the counts are real.)
-    for (const prefix of ['IDirect3DTexture9', 'IDirect3DCubeTexture9', 'IDirect3DSurface9', 'IDirect3DVertexBuffer9', 'IDirect3DIndexBuffer9']) {
+    for (const prefix of ['IDirect3DTexture9', 'IDirect3DCubeTexture9', 'IDirect3DSurface9', 'IDirect3DVertexBuffer9', 'IDirect3DIndexBuffer9',
+        'IDirect3DVertexDeclaration9', 'IDirect3DVertexShader9', 'IDirect3DPixelShader9', 'IDirect3DStateBlock9']) {
         const oracled = prefix === 'IDirect3DTexture9';
         baseOnly?.registerFastPath('d3d9', `${prefix}_AddRef`,
             (esp: number, view: DataView): number => {
@@ -701,7 +703,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // transition keeps trapping, because that is where the finalizer and disposer run.
     if (baseOnly) registerGuestReleaseStub(baseOnly);
 
-    if (baseOnly) registerGuestSurfaceRefStubs(baseOnly);
+    if (baseOnly) registerGuestRefStubs(baseOnly);
 
     // ========================================================================
     // Tier-0 Write-Buffer registrations (the no-trap hot path).
@@ -868,13 +870,9 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // earlier set never took a reference, and the later one's replaceHeldComRef still
     // releases whatever the device actually holds, so refcounts stay balanced.
     //
-    // COM LIFETIME: the deferral window must not contain the buffer's own destruction.
-    // It cannot today — IDirect3D*Buffer9_Release is an OUT trap (FastPath, above), and
-    // handlePortWrite drains the ring BEFORE dispatching it, so a Release that would
-    // take a buffer to zero is always preceded by the drain that binds it. THIS IS THE
-    // LOAD-BEARING PRECONDITION: if Release ever becomes a no-trap guest stub (the
-    // guest-refcount follow-up), the two features must not be enabled together
-    // until ordering is re-established by some other means.
+    // COM LIFETIME: the deferral window must not contain the buffer's own destruction. A Release
+    // that reaches zero traps, which drains the ring before it is dispatched, and a buffer whose
+    // binding is dropped inside a drain dies only at its end (com-refs destroyUnreferenced).
     //
     // Cost: a deferred setter answers D3D_OK unconditionally, so a guest that checks
     // the HRESULT no longer sees D3DERR_INVALIDCALL for an unknown buffer pointer —

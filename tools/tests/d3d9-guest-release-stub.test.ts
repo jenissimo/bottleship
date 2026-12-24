@@ -184,36 +184,6 @@ describe('guest Release stub — installation refuses what it cannot make safe',
         expect(d3d9GuestReleaseStats().mode).toBe('off');
     });
 
-    it('REFUSES a buffer interface while the stream ring defers stream bindings (the default)', () => {
-        // The ring is safe only because Buffer9::Release is the OUT trap that drains it first.
-        g.__d3d9MirrorRefcount = false;
-        g.__d3d9NoGuestComStubs = false;
-        const d = fakeDispatcher();
-        registerGuestReleaseStub(d, 'IDirect3DVertexBuffer9');
-        expect(d.calls.length).toBe(0);
-        expect(d3d9GuestReleaseStats().mode).toBe('off');
-    });
-
-    it('…and installs that same interface once the ring is off — the guard is the ring, not the name', () => {
-        g.__d3d9MirrorRefcount = false;
-        g.__d3d9NoGuestComStubs = false;
-        g.__d3d9StreamRing = false;
-        const d = fakeDispatcher();
-        registerGuestReleaseStub(d, 'IDirect3DVertexBuffer9');
-        expect(d.calls.length).toBe(1);
-        expect(d.calls[0]!.fn).toBe('IDirect3DVertexBuffer9_Release');
-    });
-
-    it('Texture9 installs WITH the ring on: patching is per function name, and buffers keep trapping', () => {
-        g.__d3d9MirrorRefcount = false;
-        g.__d3d9NoGuestComStubs = false;
-        g.__d3d9StreamRing = true;
-        const d = fakeDispatcher();
-        registerGuestReleaseStub(d);
-        expect(d.calls.length).toBe(1);
-        expect(d.calls[0]!.fn).toBe('IDirect3DTexture9_Release');
-    });
-
     it('installs the oracle when asked, and passes the dec kind and refcount offset through', () => {
         g.__d3d9MirrorRefcount = false;
         g.__d3d9ReleaseStubVerify = true;
