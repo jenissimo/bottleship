@@ -39,6 +39,10 @@ The name picks that tab and ONLY that tab, and re-roots this run's evidence unde
 PNGs, and the sidecar's log archive. Never read `logs/` at the top level while a
 session is set; that is somebody else's guest.
 
+A named tab is quiet: it plays no sound and never takes the real mouse cursor. The guest
+does not notice, `audioSignal` and `pointerLock` answer as usual. Use one for every
+unattended run on a machine that somebody works at.
+
 Rules: pick a name nobody else is using; never close a tab you did not open; and
 **do not measure** — parallel guests share the CPU, so `trace` refuses to run while
 a second guest tab is open, and A/B timing needs a single tab. With `BS_TAB` unset
