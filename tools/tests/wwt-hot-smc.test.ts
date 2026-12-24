@@ -3,7 +3,7 @@ import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { runSmcPage, SMC_QUIET_INSNS } from "../../src/worker/wwt/hot-smc";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
-import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCompiler, type WwtTarget } from "../../src/worker/wwt/translator";
 
 const ENTRY = 0x1000;
 
@@ -65,8 +65,8 @@ const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.
 /** mov edx,PORT; out dx,eax */
 const report = [0xba, ...dword(PORT), 0xef];
 
-async function guest(provider: string) {
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset(`wwt-provider/${provider}`), true), LIMIT);
+async function guest(target: WwtTarget) {
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), target), LIMIT);
     await machine.init();
     const state = machine.nativeAlloc(0x1000, 0x1000);
     const core = new WwtCpu(machine, LIMIT, await installWwtHypercall(machine, LIMIT, state, {
@@ -90,8 +90,8 @@ async function guest(provider: string) {
     };
 }
 
-test.each(["wwt_abi11.wasm", "wwt_wasm.wasm"])("a loop that changes its own key at every step decrypts its data (%s)", async provider => {
-    const { core, machine, run } = await guest(provider);
+test.each(["fast", "protected-flat"] as const)("a loop that changes its own key at every step decrypts its data (%s)", async target => {
+    const { core, machine, run } = await guest(target);
     try {
         const count = 20_000, xorKey = CODE + 4, addKey = CODE + 9;
         const bswap = (v: number) => new DataView(Uint8Array.from(dword(v)).buffer).getUint32(0, false) | 0;
@@ -122,7 +122,7 @@ test.each(["wwt_abi11.wasm", "wwt_wasm.wasm"])("a loop that changes its own key 
 });
 
 test("code that switches between two variants keeps its translations", async () => {
-    const { core, machine, run } = await guest("wwt_abi11.wasm");
+    const { core, machine, run } = await guest("fast");
     try {
         let interpreted = 0;
         const hot = machine.onHotSmc!;

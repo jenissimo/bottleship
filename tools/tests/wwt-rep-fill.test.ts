@@ -6,7 +6,7 @@ for (const writable of [false, true]) {
     for (const backwards of [false, true]) {
         test(`REP STOS preserves sentinel bytes and guest registers (writable=${writable}, backwards=${backwards})`, async () => {
             const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-            const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+            const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
             const machine = new BottleShipMachine(provider, 4 << 20);
             machine.canWriteCode = () => writable;
             await machine.init();
@@ -46,7 +46,7 @@ for (const writable of [false, true]) {
 
 test("REP STOSW and REP STOSD translate to 16-byte vector stores, REP STOSB does not", async () => {
     const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
     const hasVectorStore = (code: number[]) => {
         const module = provider.translate(Uint8Array.from(code), 0x20000, [], 4 << 20);
         for (let i = 0; i + 1 < module.length; i++) if (module[i] === 0xfd && module[i + 1] === 0x0b) return true;
@@ -59,7 +59,7 @@ test("REP STOSW and REP STOSD translate to 16-byte vector stores, REP STOSB does
 
 test("REP STOSD invalidates an already translated writable destination", async () => {
     const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(provider, 4 << 20);
     machine.canWriteCode = () => true;
     await machine.init();
@@ -88,7 +88,7 @@ test("REP STOSD invalidates an already translated writable destination", async (
 
 test("a fill crossing the guest limit stops at the scalar fault boundary", async () => {
     const path = new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const provider = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
     const limit = 4 << 20;
     const machine = new BottleShipMachine(provider, limit);
     machine.canWriteCode = () => false;

@@ -7,7 +7,7 @@ const CODE = 0x100000;
 const HOST = 0x200000;
 const STACK = 0x18000;
 const compiler = await WwtCompiler.fromBytes(
-    await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer(), true);
+    await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer(), "fast");
 
 /** Runs one function of `calls` call sites. With `unwind`, every call yields the thread, so the
  *  function is entered again at each return address, as after a switch to another thread. */

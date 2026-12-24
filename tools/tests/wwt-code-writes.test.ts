@@ -19,7 +19,7 @@ const RET = 0xc3;
 
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const compiler = await WwtCompiler.fromBytes(process.env.BS_WWT_TEST_COMPILER
-    ? await Bun.file(process.env.BS_WWT_TEST_COMPILER).arrayBuffer() : await asset("wwt-provider/wwt_abi11.wasm"), true);
+    ? await Bun.file(process.env.BS_WWT_TEST_COMPILER).arrayBuffer() : await asset("wwt-provider/wwt_abi11.wasm"), "fast");
 
 const dword = (value: number) => [value & 255, (value >>> 8) & 255, (value >>> 16) & 255, value >>> 24];
 const movEax = (value: number) => [0xb8, ...dword(value)];

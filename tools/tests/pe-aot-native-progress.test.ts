@@ -31,7 +31,7 @@ test("ABI11 PE compiler reports work while preserving the translated Wasm", asyn
 test("profile continuations preserve carry, stack and independent entry points", async () => {
     const path = process.env.BOTTLESHIP_TEST_WWT_COUNTERS ??
         new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
     const limit = 8 << 20, start = 0x401000, stack = 0x18000;
     const machine = new BottleShipMachine(compiler, limit, 0x40000, 0);
     await machine.init();
@@ -193,7 +193,7 @@ function lateGrowCompilerModule(): Uint8Array<ArrayBuffer> {
 
 test("falls back to demand translation when the PE AOT worker crosses the heap limit after the last progress callback", async () => {
     const abi11Bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(abi11Bytes, true), 4 << 20, 0x40000, 0);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(abi11Bytes, "fast"), 4 << 20, 0x40000, 0);
     await machine.init();
     const cpuStateBase = machine.nativeAlloc(4096, 4096);
     const asset = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();

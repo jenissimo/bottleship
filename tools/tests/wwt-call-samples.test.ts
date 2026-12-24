@@ -37,7 +37,7 @@ test("WWT samples handle counter rollover and reject stale cursors or invalid bo
 test("WWT samples the executed indirect edge at the interval boundary", async () => {
     const path = process.env.BOTTLESHIP_TEST_WWT_SAMPLES ??
         new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, 8 << 20, 0x40000, 0);
     await machine.init();
     try {

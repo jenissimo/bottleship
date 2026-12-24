@@ -6,7 +6,7 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "3066d87815fba8f9bab3a6149a8e9660402ab91fe1069af439114903f6152746";
+export const WWT_ABI11_SHA256 = "b51a21832e9e384f46978f0a4823040a5ab919b7b2372d1b2c81a2a6f92b95d3";
 /** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
 export const WWT_ABI11_THREADS_SHA256: string = "88002e072454c53dede2cfa33e24064dd0ca0197f7a0ac890c21a2dc15358369";
 
@@ -99,13 +99,12 @@ export function threadedCompilerLoader(url: string, sha256: string): () => Promi
 export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast"): Promise<WwtMachine> {
     const prefix = base.endsWith("/") ? base : base + "/";
     const fast = mode === "fast";
-    const inlinePageWalk = Boolean((globalThis as { __wwtInlinePageWalk?: boolean }).__wwtInlinePageWalk);
     if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) {
         throw new Error("WWT needs cross-origin isolation (COOP and COEP) for shared WebAssembly memory");
     }
-    const compiler = await WwtCompiler.load(prefix + (fast ? "wwt_abi11.wasm" : "wwt_wasm.wasm"),
-        fast || mode === true, inlinePageWalk);
-    if (fast && compiler.cacheId !== WWT_ABI11_SHA256) {
+    const compiler = await WwtCompiler.load(prefix + "wwt_abi11.wasm",
+        fast ? "fast" : mode === true ? "protected-flat" : "protected");
+    if (compiler.cacheId !== WWT_ABI11_SHA256) {
         throw new Error("Unexpected SHA-256 for the pinned WWT ABI11 provider");
     }
     if (fast ? compiler.abi.version !== 11 : compiler.abi.version !== 12) {

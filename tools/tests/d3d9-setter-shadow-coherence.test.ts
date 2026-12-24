@@ -62,7 +62,7 @@ const guests: Guest[] = [];
 
 async function bootGuest(): Promise<Guest> {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm), GUEST_SIZE);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, "fast"), GUEST_SIZE);
     await machine.init();
     const cpu = machine.newCpu();
     const mem = new Uint8Array(machine.memory.buffer, 0, GUEST_SIZE);

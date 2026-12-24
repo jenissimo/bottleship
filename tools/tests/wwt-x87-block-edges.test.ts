@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
-import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCompiler, type WwtTarget } from "../../src/worker/wwt/translator";
 
 const pc = 0x20000;
 const tail = 0x22000;
@@ -65,10 +65,10 @@ function expected(cw: number, first: number, product: number): X87State {
     return { top: 6, cw, sw: 0, tag: 0xc0, i64Valid: 0, st };
 }
 
-async function fixture(file: string, flat: boolean, cw: number, program: number[]) {
+async function fixture(target: WwtTarget, cw: number, program: number[]) {
     const dir = process.env.WWT_PROVIDER_DIR;
-    const path = dir ? `${dir}/${file}` : new URL(`../../public/wwt-provider/${file}`, import.meta.url);
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), flat), ramSize);
+    const path = dir ? `${dir}/wwt_abi11.wasm` : new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(await Bun.file(path).arrayBuffer(), target), ramSize);
     await machine.init();
     const cpu = machine.newCpu();
     const A = machine.abi.cpu;
@@ -97,10 +97,10 @@ const precisions = [
     { name: "PC=24", cw: 0x007f, first: 16777216, product: 50331648 },
 ];
 
-for (const [file, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const { name, cw, first, product } of precisions) {
-        test(`${file} ${name}: canonical x87 state at a dispatcher exit after a carried edge`, async () => {
-            const { machine, cpu, view } = await fixture(file, flat, cw, programs.exit);
+        test(`${target} ${name}: canonical x87 state at a dispatcher exit after a carried edge`, async () => {
+            const { machine, cpu, view } = await fixture(target, cw, programs.exit);
             let atExit: X87State | undefined;
             const onMiss = machine.onMiss;
             machine.onMiss = (state, address) => {
@@ -114,8 +114,8 @@ for (const [file, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] 
             expect(snapshot(machine, cpu).top).toBe(0);
         });
 
-        test(`${file} ${name}: canonical x87 state at a fault after a carried edge`, async () => {
-            const { machine, cpu } = await fixture(file, flat, cw, programs.fault);
+        test(`${target} ${name}: canonical x87 state at a fault after a carried edge`, async () => {
+            const { machine, cpu } = await fixture(target, cw, programs.fault);
             let fault: [number, number, X87State] | undefined;
             machine.onFault = (state, _code, eip, address) => {
                 fault = [eip, address, snapshot(machine, state)];
@@ -125,12 +125,12 @@ for (const [file, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] 
             expect(fault).toEqual([edgeEnd, unmapped, expected(cw, first, product)]);
         });
 
-        test(`${file} ${name}: canonical x87 state at scheduler preemption after a carried edge`, async () => {
-            const reference = await fixture(file, flat, cw, programs.preempt);
+        test(`${target} ${name}: canonical x87 state at scheduler preemption after a carried edge`, async () => {
+            const reference = await fixture(target, cw, programs.preempt);
             expect(reference.machine.run(reference.cpu, pc)).toBe(reference.machine.stopAddress);
             const uninterrupted = snapshot(reference.machine, reference.cpu);
 
-            const { machine, cpu, view } = await fixture(file, flat, cw, programs.preempt);
+            const { machine, cpu, view } = await fixture(target, cw, programs.preempt);
             const A = machine.abi.cpu;
             view.setUint32(cpu + A.PREEMPT_AT, 1, true);
             view.setUint32(machine.tickAddr, 100, true);

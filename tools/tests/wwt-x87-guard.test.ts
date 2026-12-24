@@ -5,7 +5,7 @@ import { WwtCompiler } from "../../src/worker/wwt/translator";
 
 const compilerPath = process.env.BOTTLESHIP_TEST_WWT_FAST_COMPILER
     ?? fileURLToPath(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
-const compiler = await WwtCompiler.fromBytes(await Bun.file(compilerPath).arrayBuffer(), true);
+const compiler = await WwtCompiler.fromBytes(await Bun.file(compilerPath).arrayBuffer(), "fast");
 
 const ram = 4 << 20;
 const entry = 0x20000;

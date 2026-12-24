@@ -8,7 +8,7 @@ const STACK = 0x18000;
 
 test("a demand window stops at zero padding after a call that does not return", async () => {
     const file = Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url));
-    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), true);
+    const compiler = await WwtCompiler.fromBytes(await file.arrayBuffer(), "fast");
     const machine = new BottleShipMachine(compiler, GUEST_LIMIT, 0x40000, 0);
     await machine.init();
     const cpu = machine.newCpu();

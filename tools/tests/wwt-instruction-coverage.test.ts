@@ -20,7 +20,7 @@ const COMPILERS = {
     fast: process.env.BOTTLESHIP_TEST_WWT_FAST_COMPILER
         ?? fileURLToPath(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)),
     protected: process.env.BOTTLESHIP_TEST_WWT_COMPILER
-        ?? fileURLToPath(new URL("../../public/wwt-provider/wwt_wasm.wasm", import.meta.url)),
+        ?? fileURLToPath(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)),
 };
 type Kind = keyof typeof COMPILERS;
 /** fast keeps abi11's exact 64-bit integers through FILD/FBLD → FISTP/FBSTP, as an 80-bit register does. */
@@ -506,7 +506,7 @@ function buildImage(): { image: Uint8Array; at: Map<string, number> } {
 
 async function runWwt(kind: Kind, image: Uint8Array): Promise<Uint8Array> {
     const fast = kind === "fast";
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), fast);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), kind);
     const machine = new BottleShipMachine(compiler, RAM);
     await machine.init();
     try {
@@ -597,7 +597,7 @@ const PARK = 0x20000;
 
 async function faultsOf(kind: Kind, code: number[], regs: Partial<Record<number, number>> = {}, data: number[] = []) {
     const fast = kind === "fast";
-    const compiler = await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), fast);
+    const compiler = await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), kind);
     const machine = new BottleShipMachine(compiler, RAM);
     await machine.init();
     try {
@@ -647,7 +647,7 @@ describe.each(["fast", "protected"] as const)("%s compiler faults", kind => {
 describe.each(["fast", "protected"] as const)("%s WwtCpu exception delivery", kind => {
     async function deliver(code: number[], registers: Record<number, number> = {}) {
         const fast = kind === "fast";
-        const host = new BottleShipMachine(await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), fast), RAM);
+        const host = new BottleShipMachine(await WwtCompiler.fromBytes(await Bun.file(COMPILERS[kind]).arrayBuffer(), kind), RAM);
         await host.init();
         const cpuState = host.nativeAlloc(4096, 4096);
         const wasm = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();

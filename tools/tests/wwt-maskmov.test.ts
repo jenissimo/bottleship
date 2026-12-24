@@ -14,11 +14,11 @@ const cases: Array<[string, number[], number, number]> = [
 const ramSize = 4 << 20;
 const protectedBoundary = 0x32000;
 
-for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const [name, code, size, mmx] of cases) {
         async function fixture() {
-            const bytes = await Bun.file(new URL(`../../public/wwt-provider/${compilerFile}`, import.meta.url)).arrayBuffer();
-            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, flat), ramSize);
+            const bytes = await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, target), ramSize);
             await machine.init();
             const cpu = machine.newCpu();
             const memory = new Uint8Array(machine.memory.buffer);
@@ -44,7 +44,7 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             return { machine, cpu, memory, words, A, data, faults, run };
         }
 
-        test(`${compilerFile}: ${name} stores only the selected bytes at EDI`, async () => {
+        test(`${target}: ${name} stores only the selected bytes at EDI`, async () => {
             const { memory, data, faults, run } = await fixture();
             const mask = data.map((_, k) => (k % 3 === 0 ? 0x80 : k % 3 === 1 ? 0x7f : 0xff));
             memory.fill(0xee, dst, dst + 32);
@@ -56,7 +56,7 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
 
         for (const [segment, prefix] of [["FS", 0x64], ["GS", 0x65]] as const) {
             for (const address16 of [false, true]) {
-                test(`${compilerFile}: ${name} uses ${segment}:${address16 ? "DI" : "EDI"}`, async () => {
+                test(`${target}: ${name} uses ${segment}:${address16 ? "DI" : "EDI"}`, async () => {
                     const { cpu, memory, words, A, data, faults, run } = await fixture();
                     const segmentBase = 0x60000;
                     const target = segmentBase + (address16 ? dst & 0xffff : dst);
@@ -76,10 +76,10 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             }
         }
 
-        test(`${compilerFile}: ${name} skips inaccessible bytes past a page boundary`, async () => {
+        test(`${target}: ${name} skips inaccessible bytes past a page boundary`, async () => {
             const { machine, cpu, memory, words, A, data, faults, run } = await fixture();
-            const boundary = flat ? machine.abi.null_limit : protectedBoundary;
-            if (!flat) {
+            const boundary = target === "fast" ? machine.abi.null_limit : protectedBoundary;
+            if (target !== "fast") {
                 const directory = 0x100000;
                 const table = directory + 0x1000;
                 words[directory >>> 2] = table | 7;
@@ -91,17 +91,17 @@ for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", 
             }
             const address = boundary - 2;
             memory.fill(0xee, address, address + size);
-            const mask = data.map((_, k) => (flat ? k >= 2 : k < 2) ? 0x80 : 0x7f);
+            const mask = data.map((_, k) => (target === "fast" ? k >= 2 : k < 2) ? 0x80 : 0x7f);
             run(pc, address, mask);
             expect(faults).toEqual([]);
             expect([...memory.subarray(address, address + size)]).toEqual(data.map((d, k) => mask[k] & 0x80 ? d : 0xee));
-            const denied = flat ? 0 : 2;
+            const denied = target === "fast" ? 0 : 2;
             mask[denied] = 0x80;
             run(pc, address, mask);
             expect(faults).toEqual([address + denied]);
         });
 
-        test(`${compilerFile}: ${name} leaves translations on a masked-off page intact`, async () => {
+        test(`${target}: ${name} leaves translations on a masked-off page intact`, async () => {
             const { machine, memory, data, faults, run } = await fixture();
             const entry = dst;
             const mask = data.map((_, k) => k < 2 ? 0x80 : 0x7f);

@@ -4,7 +4,7 @@ import { WwtCompiler } from '../../src/worker/wwt/translator';
 
 test('CVTT scalar and packed lanes produce the x86 integer-indefinite bit pattern', async () => {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm), 4 << 20);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, "fast"), 4 << 20);
     await machine.init();
     try {
         const cpu = machine.newCpu();
@@ -41,7 +41,7 @@ test('CVTT scalar and packed lanes produce the x86 integer-indefinite bit patter
 
 test('packed CVTT converts without the separate truncation step', async () => {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
-    const provider = await WwtCompiler.fromBytes(wasm, true);
+    const provider = await WwtCompiler.fromBytes(wasm, "fast");
     const uses = (code: number[], opcode: number) => {
         const module = provider.translate(Uint8Array.from(code), 0x20000, [], 4 << 20);
         for (let i = 0; i + 1 < module.length; i++) if (module[i] === 0xfd && module[i + 1] === opcode) return true;
@@ -53,7 +53,7 @@ test('packed CVTT converts without the separate truncation step', async () => {
 
 test('packed CVTT memory operands preserve their source and clear the high double lanes', async () => {
     const wasm = await Bun.file(new URL('../../public/wwt-provider/wwt_abi11.wasm', import.meta.url)).arrayBuffer();
-    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, true), 4 << 20, 0x40000, 0);
+    const machine = new BottleShipMachine(await WwtCompiler.fromBytes(wasm, "fast"), 4 << 20, 0x40000, 0);
     await machine.init();
     try {
         const cpu = machine.newCpu();

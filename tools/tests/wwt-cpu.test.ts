@@ -29,8 +29,8 @@ const stack = 0x54000;
 beforeAll(async () => {
     const compilerPath = process.env.BOTTLESHIP_TEST_WWT_COMPILER;
     compilerBytes = await Bun.file(compilerPath ??
-        new URL("../../public/wwt-provider/wwt_wasm.wasm", import.meta.url)).arrayBuffer();
-    machine = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), 4 << 20);
+        new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+    machine = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected"), 4 << 20);
     await machine.init();
     memory = new Uint8Array(machine.memory.buffer);
     words = new Uint32Array(machine.memory.buffer);
@@ -57,7 +57,7 @@ test("invalidated code observes changed x86 instructions", () => {
 });
 
 test("flat RAM keeps both ordinary guest accesses and stack operations outside native memory", async () => {
-    const flat = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, true), 4 << 20);
+    const flat = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected-flat"), 4 << 20);
     await flat.init();
     const state = flat.newCpu();
     const view = new DataView(flat.memory.buffer);
@@ -82,7 +82,7 @@ test("flat RAM keeps both ordinary guest accesses and stack operations outside n
 
 test("guarded flat stack faults expose the preceding ESP and flags", async () => {
     const limit = 4 << 20;
-    const flat = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, true), limit);
+    const flat = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected-flat"), limit);
     await flat.init();
     const state = flat.newCpu();
     const view = new DataView(flat.memory.buffer);
@@ -125,7 +125,7 @@ test.each([false, true])("native fabs pushes onto the live x87 stack across OUT 
     const size = 4 << 20;
     const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
     const bytes = fast ? await asset("wwt-provider/wwt_abi11.wasm") : compilerBytes;
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, fast), size);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, fast ? "fast" : "protected"), size);
     await host.init();
     try {
         const state = host.nativeAlloc(4096, 4096);
@@ -165,7 +165,7 @@ test.each([false, true])("native fabs pushes onto the live x87 stack across OUT 
 
 test("WWT savestate restores executable RAM, live x87 and integer state, and resumes the same guest", async () => {
     const ramSize = 4 << 20;
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), ramSize);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected"), ramSize);
     await host.init();
     const cpuStateBase = host.nativeAlloc(4096, 4096);
     const wasm = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();
@@ -326,7 +326,7 @@ test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast o
         const bytes = fast
             ? await Bun.file(new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer()
             : compilerBytes;
-        const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, fast), ramSize);
+        const host = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, fast ? "fast" : "protected"), ramSize);
         await host.init();
         const cpuState = host.nativeAlloc(4096, 4096);
         const wasm = (name: string) => Bun.file(new URL("../../public/" + name, import.meta.url)).arrayBuffer();
@@ -382,7 +382,7 @@ test("Fast runtime DLLs link on first load by default and verify warm and deferr
     const file = minimalPe(0x1000);
     file.set([0xb8, 19, 0, 0, 0, 0xef, 0x90, 0xc3], 0x200); // mov eax,19; out dx,eax; nop; ret
     const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ram);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), ram);
     await host.init();
     const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     const options = globalThis as { __wwtPeAot?: unknown; __wwtBackgroundDllAot?: boolean };
@@ -492,7 +492,7 @@ test.each(tailCases)("Fast PE AOT with a writable executable tail (%s)", async m
     const original = file.slice();
     const ram = 4 << 20;
     const asset = (path: string) => Bun.file(new URL("../../public/" + path, import.meta.url)).arrayBuffer();
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), true), ram);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), ram);
     await host.init();
     try {
         const state = host.nativeAlloc(4096, 4096);
@@ -548,7 +548,7 @@ test.each(tailCases)("Fast PE AOT with a writable executable tail (%s)", async m
 
 test("a trusted baked entry installs real PE code, skips new cache records, and misses on a different profile", async () => {
     const ramSize = 4 << 20;
-    const compiler = await WwtCompiler.fromBytes(compilerBytes);
+    const compiler = await WwtCompiler.fromBytes(compilerBytes, "protected");
     const host = new BottleShipMachine(compiler, ramSize);
     await host.init();
     const base = 0xa0000, entry = base + 0x1000;
@@ -626,7 +626,7 @@ test("page-local PE AOT leaves a cross-page function for demand translation", as
 
 test("region JIT restarts x86 after writes to active translated code", async () => {
     const size = 4 << 20;
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), size);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected"), size);
     await host.init();
     const cpuStateBase = host.nativeAlloc(4096, 4096);
     const publicWasm = (name: string) => Bun.file(new URL("../../public/" + name + ".wasm", import.meta.url)).arrayBuffer();
@@ -735,7 +735,7 @@ test("region JIT detects a store crossing from data into translated code", () =>
 });
 test("partial REP fault publishes earlier code writes before dispatching SEH", async () => {
     const ram = 4 << 20;
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), ram);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected"), ram);
     await host.init();
     const state = host.newCpu();
     const A = host.abi.cpu;
@@ -779,7 +779,7 @@ test("partial REP fault publishes earlier code writes before dispatching SEH", a
 
 test("guest page-table writes revoke cached permissions before the next access", async () => {
     const ramSize = 4 << 20;
-    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes), ramSize);
+    const host = new BottleShipMachine(await WwtCompiler.fromBytes(compilerBytes, "protected"), ramSize);
     await host.init();
     const state = host.newCpu();
     const A = host.abi.cpu;

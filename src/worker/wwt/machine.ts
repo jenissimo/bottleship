@@ -425,10 +425,6 @@ export class BottleShipMachine implements WwtMachine {
 
     private resumeFault(cpu: number, code: number, eip: number, info: number): number {
         const fault = code >>> 0;
-        if (fault === this.abi.fault.SMC_EVICT) {
-            this.invalidateTranslationPages(info >>> 0, (info >>> 0) + 1);
-            return 0;
-        }
         const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu, page = eip >>> 12;
         const ownPage = fault === this.abi.fault.SMC_RESUME && this.words[(cpu + SMC_FIRST_PAGE) >>> 2] === page &&
             this.words[(cpu + SMC_END_PAGE) >>> 2] === page + 1;

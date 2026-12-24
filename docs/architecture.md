@@ -15,7 +15,7 @@ inside a Web Worker, so the main thread stays responsive.
 - **While it runs**, code that was not found ahead of time is translated on demand. Entry points
   learned this way are added to the cached module for the next launch.
 
-There are two compilers. **Fast**, the default, gives the guest a flat RAM window without page
+The compiler has two modes. **Fast**, the default, gives the guest a flat RAM window without page
 permission checks. **Protected** goes through page tables, for games that rely on access
 violations. The host side is in `src/worker/wwt/`. The [compiler README](../tools/build-wwt-cpu/README.md)
 covers the build, caching and self-modifying code.

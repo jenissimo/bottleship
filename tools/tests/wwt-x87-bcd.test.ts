@@ -34,12 +34,12 @@ const cases: Array<[string, number[], (view: DataView) => void, number[]]> = [
         view => view.setBigInt64(src, 1000000000000000000n, true), [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff]],
 ];
 
-for (const [compilerFile, flat] of [["wwt_abi11.wasm", true], ["wwt_wasm.wasm", false]] as const) {
+for (const target of ["fast", "protected"] as const) {
     for (const [name, code, setup, expected] of cases) {
-        test(`${compilerFile}: ${name}`, async () => {
+        test(`${target}: ${name}`, async () => {
             const dir = process.env.WWT_PROVIDER_DIR;
-            const bytes = await Bun.file(dir ? `${dir}/${compilerFile}` : new URL(`../../public/wwt-provider/${compilerFile}`, import.meta.url)).arrayBuffer();
-            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, flat), 4 << 20);
+            const bytes = await Bun.file(dir ? `${dir}/wwt_abi11.wasm` : new URL("../../public/wwt-provider/wwt_abi11.wasm", import.meta.url)).arrayBuffer();
+            const machine = new BottleShipMachine(await WwtCompiler.fromBytes(bytes, target), 4 << 20);
             await machine.init();
             const cpu = machine.newCpu();
             const memory = new Uint8Array(machine.memory.buffer);
