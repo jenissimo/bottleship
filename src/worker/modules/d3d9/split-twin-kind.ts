@@ -15,6 +15,7 @@ interface D3D9Request extends RenderRequest {
     min?: number; max?: number; target?: number; exclude?: boolean;
     vs?: number; ps?: number; expression?: string | null;
     timeoutMs?: number; maxVerts?: number; maxIndexedVerts?: number; minDraws?: number; minRenderTargets?: number;
+    profile?: boolean;
 }
 
 /** Calls that encode what was recorded before them, so its pipelines have to be there. A call
@@ -120,6 +121,11 @@ export const d3d9RenderTwinKind: RenderTwinKind = {
                 resetD3D9Perf();
             }
             return value;
+        },
+        pipelineMemo: async (raw) => {
+            const memo = await import("../../backends/webgpu/d3d9/d3d9-pipeline-memo");
+            const reset = raw.reset === true;
+            return { producer: "render", ...(d3d9(raw).profile ? memo.d3d9PipelineMemoProfileStats(reset) : memo.d3d9PipelineMemoStats(reset)) };
         },
         shaderWgsl: (raw, ctx) => {
             const msg = d3d9(raw);
