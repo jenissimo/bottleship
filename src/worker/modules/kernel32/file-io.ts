@@ -26,6 +26,7 @@ import { noteBootFileActivity } from '../../runtime/boot-status';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { getCodePageDecoder } from '../codepage-utils';
 import { namedObjects } from './named-objects';
+import { forgetClosedToolhelpSnapshot } from './process/process';
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from '../../core/diagnostics/large-io-trace';
 import { ioTraceRing } from '../../core/debug/io-trace-ring';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
@@ -2219,6 +2220,7 @@ const fileIoModule = (() => {
                     }
                     resourceProvider.unregisterKernelObject(hObject);
                     if (kernelObj?.kind === 'file_mapping') forgetUnusedMapping(kernelObj);
+                    else if (kernelObj?.kind === 'toolhelp_snapshot') forgetClosedToolhelpSnapshot(kernelObj);
                     break;
                 }
                 default:
