@@ -25,7 +25,7 @@ describe("sound posts go through host-audio.ts", () => {
         const files = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: root })].map(f => f.replaceAll("\\", "/"));
         expect(files.length).toBeGreaterThan(300);
         expect(rawPosts(files.map(file => [file, readFileSync(join(root, file), "utf8")]))).toEqual([]);
-    });
+    }, 60_000); // reads every source file, which can take a while from a cold disk
 
     test("the scan sees a module that does", () => {
         expect(rawPosts([
