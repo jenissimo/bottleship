@@ -1,7 +1,7 @@
 /** Boot the migration smoke set from one Vite dev server in an isolated Chrome context. */
 import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CdpSession, DEFAULT_CDP_PORT, MUTE_SMOKE_RUNS, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
+import { CdpSession, DEFAULT_CDP_PORT, QUIET_SMOKE_RUNS, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
 import { readBlackwellTitle } from "./blackwell-title";
 
 const titles = [
@@ -22,7 +22,7 @@ const listing = await listingResponse.json();
 const port = DEFAULT_CDP_PORT;
 mkdirSync(outputRoot, { recursive: true });
 const out = mkdtempSync(join(outputRoot, engine + "-"));
-const version = await launchOrAttachChrome({ port, mute: MUTE_SMOKE_RUNS });
+const version = await launchOrAttachChrome({ port, mute: QUIET_SMOKE_RUNS });
 const report = { engine, origin, browser: version.Browser, results: [] as Record<string, unknown>[] };
 const titleReference = (await Bun.file(join(import.meta.dir, "../../bench-v86/source-pair/nfsu-entry-templates.json")).json()).title;
 const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
@@ -62,6 +62,7 @@ async function check(title: typeof titles[number], context: string) {
     const entry = matches[0];
     const params = new URLSearchParams({ game: "dev", load: "/__wgb/?path=" + encodeURIComponent(entry.path) });
     if (engine === "protected") params.set("wwtMode", "protected");
+    if (QUIET_SMOKE_RUNS) params.set("bs", "wwt-smoke");
     const url = origin + "/?" + params;
     const { targetId } = (await browser.send("Target.createTarget", { url: "about:blank", browserContextId: context }, undefined, {timeoutMs: 8000})).result;
     let page: CdpSession | undefined;

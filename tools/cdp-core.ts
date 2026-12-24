@@ -26,9 +26,9 @@ import { join } from "node:path";
 import { pickSessionTab, sessionFromEnv, sessionOwnsUrl, sessionUrl } from "../src/harness/session";
 import { attachEmulatorWorker } from "./cdp-worker-session";
 
-/** Smoke runs keep the speakers quiet unless BS_AUDIBLE=1. Chrome drops the sound behind the
- *  audio graph, so everything the page measures stays the same. */
-export const MUTE_SMOKE_RUNS = process.env.BS_AUDIBLE !== "1";
+/** Smoke runs leave the speakers and the real mouse alone unless BS_AUDIBLE=1. Both are cut
+ *  off behind the page, so what it measures and what the guest sees stay the same. */
+export const QUIET_SMOKE_RUNS = process.env.BS_AUDIBLE !== "1";
 export const DEFAULT_CDP_PORT = Number(process.env.BS_CDP_PORT ?? 9333);
 /** BS_DEV_URL / BS_SIDECAR_PORT point the tools at a SECOND dev stack (an isolated
  *  worktree, a test rig) so it never drives or writes into the first one's. */

@@ -80,8 +80,9 @@ bun tools/harness/regression/wwt-smoke.ts v86 http://127.0.0.1:5187 C:/Temp/smok
 bun tools/harness/regression/wwt-smoke.ts protected http://127.0.0.1:5186 C:/Temp/smoke nfs-underground
 ```
 
-Both smoke scripts start Chrome with `--mute-audio`. Set `BS_AUDIBLE=1` to hear the games.
-Chrome drops the sound behind the audio graph, so the numbers below stay the same.
+Both smoke scripts are quiet: they start Chrome with `--mute-audio` and open tabs with a
+session name, which play no sound and never take the real mouse. The numbers below stay the
+same. Set `BS_AUDIBLE=1` to hear the games; they can take the mouse then.
 
 ### Did a game go silent?
 

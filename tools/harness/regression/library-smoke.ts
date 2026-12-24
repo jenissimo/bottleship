@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { SOUND_APIS, type SoundRecord } from "../../../src/audio/sound-ledger";
-import { CdpSession, DEFAULT_CDP_PORT, MUTE_SMOKE_RUNS, findTab, launchOrAttachChrome, pageEval, screenshot } from "../../cdp-core";
+import { sessionUrl } from "../../../src/harness/session";
+import { CdpSession, DEFAULT_CDP_PORT, QUIET_SMOKE_RUNS, cdpSession, launchOrAttachChrome, listTargets, pageEval, screenshot } from "../../cdp-core";
 import { hostKey } from "../../cdp-keyboard";
 import { hostClick } from "../../cdp-mouse";
 import { describeSound, reportSound, soundFile, type SoundRun } from "../sound-check";
@@ -17,7 +18,8 @@ const USAGE = `Usage: bun tools/harness/regression/library-smoke.ts DEV_URL OUTP
   --before <dir>    an earlier OUTPUT_DIR to compare with; repeat it for several runs
   --seconds <n>     how long each game runs after its first frame (default 75)
   --mute-api <api>  drop every sound of this API, to see that the check reports it
-BS_CDP_PORT picks the browser's debugging port. BS_AUDIBLE=1 lets the games be heard.`;
+BS_CDP_PORT picks the browser's debugging port. BS_AUDIBLE=1 lets the games be heard; they
+can take the mouse then.`;
 const { values, positionals } = parseArgs({
     args: process.argv.slice(2),
     allowPositionals: true,
@@ -31,7 +33,8 @@ const [originArg, out, ...bundles] = positionals;
 const seconds = Number(values.seconds), muteApi = values["mute-api"];
 if (!originArg || !out || bundles.length === 0 || !(seconds > 0)) throw Error(USAGE);
 if (muteApi && !(SOUND_APIS as readonly string[]).includes(muteApi)) throw Error(`--mute-api takes one of: ${SOUND_APIS.join(", ")}`);
-const origin = new URL(originArg).origin;
+/** A tab with a session name is quiet, see src/harness/quiet-tab.ts. */
+const url = sessionUrl(new URL(originArg).origin + "/?game=dev", QUIET_SMOKE_RUNS ? cdpSession() || "library-smoke" : "");
 const FIRST_FRAME_MS = 240_000;
 const STEP_MS = 5000;
 /** Every second step a click in the corner, where no menu has a button but a film ends, and
@@ -64,13 +67,13 @@ const readState = `(async () => {
 
 async function play(bundle: string, game: string): Promise<SoundRun & { firstFrameMs: number | null }> {
     const profile = mkdtempSync(join(tmpdir(), "bs-library-smoke-"));
-    const version = await launchOrAttachChrome({ profile, mute: MUTE_SMOKE_RUNS });
+    const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
     const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, sound: null as SoundRecord | null };
     try {
-        page = await CdpSession.connect((await findTab("about:blank")).webSocketDebuggerUrl, { timeoutMs: 8000 });
-        await page.send("Page.navigate", { url: origin + "/?game=dev" }, undefined, { timeoutMs: 15_000 });
+        page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
+        await page.send("Page.navigate", { url }, undefined, { timeoutMs: 15_000 });
         // The dev server may reload the page while it still bundles, which fails the call.
         for (let left = 120; !await pageEval(page, startLedger, { timeoutMs: 5000 }).catch(() => false); left--) {
             if (left === 0) throw Error("the page did not come up");
