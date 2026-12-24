@@ -47,6 +47,8 @@ export class Shlwapi implements IModule {
 
         bindA("PathFindFileNameA", (args) => this.findFileNameAnsi(args[0] >>> 0), 4);
         bindA("PathFindFileNameW", (args) => this.findFileNameWide(args[0] >>> 0), 4);
+        bindA("PathStripPathA", (args) => (this.stripPath(args[0] >>> 0, false), 0), 4);
+        bindA("PathStripPathW", (args) => (this.stripPath(args[0] >>> 0, true), 0), 4);
         bindA("PathFindExtensionA", (args) => this.findExtensionAnsi(args[0] >>> 0), 4);
         bindA("PathFindExtensionW", (args) => this.findExtensionWide(args[0] >>> 0), 4);
 
@@ -791,6 +793,26 @@ export class Shlwapi implements IModule {
         return len;
     }
 
+    private isPathSeparator(ch: number): boolean {
+        return ch === 0x5c || ch === 0x2f || ch === 0x3a;
+    }
+
+    /** A trailing separator starts nothing: the file name of `c:\dir\` is `dir\`. */
+    private startsPathComponent(next: number | null): boolean {
+        return next !== null && next !== 0 && next !== 0x5c && next !== 0x2f;
+    }
+
+    /** Move the file name to the front of the buffer, byte for byte. */
+    private stripPath(pathPtr: number, wide: boolean): void {
+        const name = wide ? this.findFileNameWide(pathPtr) : this.findFileNameAnsi(pathPtr);
+        if (name === pathPtr) return;
+        const unit = wide ? 2 : 1;
+        let end = name;
+        while (wide ? Mem.readUint16(end) : Mem.readUint8(end)) end += unit;
+        const bytes = Mem.readBytes(name, end - name + unit);
+        if (bytes) Mem.writeBytes(pathPtr, bytes.slice());
+    }
+
     private findFileNameAnsi(pathPtr: number): number {
         if (!pathPtr) return 0;
 
@@ -803,7 +825,7 @@ export class Shlwapi implements IModule {
                 return result >>> 0;
             }
 
-            if (ch === 0x5c || ch === 0x2f || ch === 0x3a) {
+            if (this.isPathSeparator(ch) && this.startsPathComponent(Mem.readUint8(cursor + 1))) {
                 result = (cursor + 1) >>> 0;
             }
 
@@ -823,7 +845,7 @@ export class Shlwapi implements IModule {
                 return result >>> 0;
             }
 
-            if (ch === 0x5c || ch === 0x2f || ch === 0x3a) {
+            if (this.isPathSeparator(ch) && this.startsPathComponent(Mem.readUint16(cursor + 2))) {
                 result = (cursor + 2) >>> 0;
             }
 

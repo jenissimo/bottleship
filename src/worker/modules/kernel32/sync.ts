@@ -522,6 +522,10 @@ const syncModule = (() => {
         return { value: 1, stackCleanup: 8 }; // TRUE
     };
 
+    // DWORD SetCriticalSectionSpinCount(LPCRITICAL_SECTION, DWORD) returns the previous count.
+    // On one processor Windows ignores spin counts and keeps 0.
+    exports['SetCriticalSectionSpinCount'] = () => ({ value: 0, stackCleanup: 8 });
+
     exports['InitializeCriticalSection'] = (ctx, mem, args) => {
         const lpCriticalSection = args[0];
 
