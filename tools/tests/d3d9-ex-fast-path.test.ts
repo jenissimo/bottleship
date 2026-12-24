@@ -60,10 +60,10 @@ const EX_CONSTANT = 'IDirect3DDevice9Ex_TestCooperativeLevel';
 const inherited = (c: Call): boolean => /^(IDirect3DDevice9|IDirect3D9)_/.test(c.name)
     && c.method !== 'registerDeferredWriteBufHandler' && exName(c.name) !== EX_CONSTANT;
 /** Same registration modulo the handler closures: same non-function args, same handler code. */
-const shape = (c: Call) => ({
-    method: c.method,
-    args: c.args.map((a) => (typeof a === 'function' ? `fn:${a.toString()}` : a)),
-});
+const code = (a: unknown): unknown => typeof a === 'function' ? `fn:${a.toString()}`
+    : a !== null && typeof a === 'object' && Object.getPrototypeOf(a) === Object.prototype
+        ? Object.fromEntries(Object.entries(a).map(([k, v]) => [k, code(v)])) : a;
+const shape = (c: Call) => ({ method: c.method, args: c.args.map(code) });
 
 async function passes() {
     const fp = await import('../../src/worker/modules/d3d9/fast-path');

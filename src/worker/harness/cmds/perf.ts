@@ -1542,7 +1542,9 @@ export function registerPerfCommands(svc: HarnessService): void {
      * where they come from. Runtime-switchable, so both arms run inside one boot.
      */
     svc.setVerbFence(() => {
-        (proc()?.dispatcher as { executeWbufQueue?: () => void } | undefined)?.executeWbufQueue?.();
+        const dispatcher = proc()?.dispatcher as { executeWbufQueue?: () => void; syncSplitFront?: () => void } | undefined;
+        dispatcher?.syncSplitFront?.();
+        dispatcher?.executeWbufQueue?.();
     });
     svc.register("wbufTransport", (args) => {
         const opts = (args[0] ?? {}) as { on?: boolean; defer?: boolean; sites?: boolean; reset?: boolean };

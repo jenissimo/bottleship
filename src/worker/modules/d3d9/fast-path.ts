@@ -28,7 +28,7 @@
  */
 
 import { Logger, LogCategory } from '../../core/logger';
-import type { HleDispatcher, ThunkImplementation, X86Context } from '../../core/thunking/thunk-dispatcher';
+import type { HleDispatcher, SplitFrontHooks, ThunkImplementation, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
@@ -48,6 +48,7 @@ import { addD3D9ComRef, releaseD3D9ComRef } from './state';
 import { GUEST_BUFFER_LOCK } from '../d3d-common/guest-buffer-lock';
 import { readComRefGuestWord } from './com-refs';
 import { tryFastGetData } from './query';
+import { d3d9PerfAdd } from './d3d9-perf';
 import {
     D3DSURFACE_DESC_SIZE,
     ensureTextureLevelSurface,
@@ -1088,6 +1089,50 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
                 const device = devices.lookup(mem32[ptr >> 2]);
                 if (device) device.setPixelShaderConstantFFromWbufRing(mem32, ptr);
             }, guestSetters ? D3D9_PS_SHADOW_REGISTERS : 0);
+    }
+
+    // ── What a split front may put off (dispatcher.drainSplitRing) ───────────
+    // Its setters only store state for someone to read back; its draws return at once, and a
+    // buffer lock or a query touches none of that state. State blocks, render targets and every
+    // Get* stay unnamed: they read it, so the setters before them are applied first.
+    if (typeof dispatcher.registerSplitFrontPolicy === 'function') {
+        type TakesEffect = NonNullable<SplitFrontHooks['takesEffect']>;
+        const value = (mem32: Uint32Array, ptr: number): number => mem32[(ptr + 4) >> 2]!;
+        // An unknown resource unbinds, but BeginStateBlock leaves it out of the block.
+        const applied: TakesEffect = (mem32, ptr) => devices.lookup(mem32[ptr >> 2])?.isRecordingStateBlock() === false;
+        const vertexShader: TakesEffect = (mem32, ptr) => value(mem32, ptr) === 0 || resolveVertexShaderComPtr(value(mem32, ptr)) !== null;
+        const pixelShader: TakesEffect = (mem32, ptr) => value(mem32, ptr) === 0 || resolvePixelShaderComPtr(value(mem32, ptr)) !== null;
+        // A NULL declaration leaves GetFVF alone, which a real one zeroes.
+        const declaration: TakesEffect = (mem32, ptr) => value(mem32, ptr) !== 0 && resolveVertexDeclComPtr(value(mem32, ptr)) !== null;
+        const fvf: TakesEffect = (mem32, ptr) => value(mem32, ptr) !== 0;
+        const held = (method: string, counter: Parameters<typeof d3d9PerfAdd>[0] | null, takesEffect?: TakesEffect): void =>
+            dispatcher.registerSplitFrontPolicy('d3d9', dev(method), 'held', {
+                takesEffect, noteOverwritten: counter ? (count: number) => d3d9PerfAdd(counter, count) : undefined,
+            } satisfies SplitFrontHooks);
+        held('SetRenderState', 'setRenderState');
+        held('SetSamplerState', 'setSamplerState');
+        held('SetTextureStageState', 'setTextureStageState');
+        held('SetTexture', 'setTexture', applied);
+        held('SetStreamSource', 'setStreamSource', applied);
+        held('SetIndices', 'setIndices', applied);
+        held('SetVertexShader', 'setVertexShader', vertexShader);
+        held('SetPixelShader', 'setPixelShader', pixelShader);
+        held('SetVertexDeclaration', 'setVertexDeclaration', declaration);
+        held('SetFVF', 'setFVF', fvf);
+        held('SetVertexShaderConstantF', 'setVertexShaderConstantF');
+        held('SetPixelShaderConstantF', 'setPixelShaderConstantF');
+        held('SetStreamSourceFreq', null, (mem32, ptr) => streamSourceFreqArgsValid(value(mem32, ptr), mem32[(ptr + 8) >> 2]!));
+        for (const method of ['LightEnable', 'SetTransform', 'SetMaterial', 'SetLight', 'SetViewport', 'SetClipPlane',
+            'SetVertexShaderConstantI', 'SetVertexShaderConstantB', 'SetPixelShaderConstantI', 'SetPixelShaderConstantB']) {
+            held(method, null);
+        }
+        for (const method of ['DrawPrimitive', 'DrawIndexedPrimitive', 'DrawPrimitiveUP', 'DrawIndexedPrimitiveUP']) {
+            dispatcher.registerSplitFrontPolicy('d3d9', dev(method), 'independent');
+        }
+        for (const name of ['IDirect3DVertexBuffer9_Lock', 'IDirect3DVertexBuffer9_Unlock', 'IDirect3DIndexBuffer9_Lock',
+            'IDirect3DIndexBuffer9_Unlock', 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_GetData']) {
+            baseOnly?.registerSplitFrontPolicy('d3d9', name, 'independent');
+        }
     }
 
     // Arena-authoritative hot shape: exact alternating
