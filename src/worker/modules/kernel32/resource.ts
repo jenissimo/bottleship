@@ -80,6 +80,11 @@ export function restoreResourceHandles(state: { entries: Array<[number, Resource
     nextResourceHandle = state.next;
 }
 
+/** The string "#123" names the resource with that number. */
+function decimalResourceId(id: number | string): number | string {
+    return typeof id === "string" && /^#\d+$/.test(id) ? parseInt(id.slice(1), 10) & 0xffff : id;
+}
+
 /**
  * Parse PE resource directory to find a specific resource
  */
@@ -89,6 +94,8 @@ export function findResourceInPE(
     resourceType: number | string,
     resourceName: number | string
 ): ResourceEntry | null {
+    resourceType = decimalResourceId(resourceType);
+    resourceName = decimalResourceId(resourceName);
     moduleBase = System.getInstance().process?.moduleRegistry?.resolvePeModuleBase(moduleBase)
         ?? (moduleBase === 0 ? DEFAULT_EXE_BASE : moduleBase);
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);

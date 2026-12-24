@@ -87,6 +87,8 @@ export const winmmModule: ModuleDescriptor = {
         makeFunc("mciGetErrorStringA", 3),
         // Sound functions
         makeFunc("sndPlaySoundA", 2),
+        makeFunc("sndPlaySoundW", 2),
+        makeFunc("PlaySound", 3),
         makeFunc("PlaySoundA", 3),
         makeFunc("PlaySoundW", 3),
         // MMIO (Multimedia I/O) functions

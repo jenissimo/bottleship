@@ -132,19 +132,19 @@ describe("the engine keeps the origin of what it plays", () => {
     });
 });
 
-test("PlaySound with a file name plays nothing yet, and says so", () => {
+test("a file that PlaySound cannot find is a failure with its name", () => {
     const scope = globalThis as { postMessage?: unknown }, savedPost = scope.postMessage;
     const sent: unknown[] = [];
     scope.postMessage = (message: unknown) => sent.push(message);
     try {
         const winmm = new WinMM();
         winmm.initialize({} as never);
-        const mem = new Uint8Array(0x1000);
+        const mem = new Uint8Array(0x11000), name = 0x10000;
         Mem.bind(() => mem);
-        mem.set(new TextEncoder().encode("ding.wav\0"), 0x100);
+        mem.set(new TextEncoder().encode("ding.wav\0"), name);
         const SND_FILENAME = 0x20000, SND_ASYNC = 1;
-        expect((winmm.exports.PlaySoundA as (c: unknown, m: Uint8Array, a: number[]) => number)({ esp: 0 }, mem, [0x100, 0, SND_FILENAME | SND_ASYNC])).toBe(1);
-        expect(sent).toEqual([{ type: "audio_failure", payload: { origin: { api: "PlaySound", name: "ding.wav" }, reason: "playing a file or an alias is not supported" } }]);
+        expect((winmm.exports.PlaySoundA as (c: unknown, m: Uint8Array, a: number[]) => number)({ esp: 0 }, mem, [name, 0, SND_FILENAME | SND_ASYNC])).toBe(1);
+        expect(sent).toEqual([{ type: "audio_failure", payload: { origin: { api: "PlaySound", name: "ding.wav" }, reason: "no such file or event" } }]);
     } finally {
         scope.postMessage = savedPost;
     }
