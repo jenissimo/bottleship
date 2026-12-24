@@ -15,7 +15,7 @@
  * to the primary tree otherwise. Extraction yields forward-slash relative paths.
  */
 
-import { IsoImage, LOGICAL_BLOCK_SIZE } from "./sector-source";
+import { type DiscExtent, IsoImage, LOGICAL_BLOCK_SIZE } from "./sector-source";
 
 const VD_PRIMARY = 1;
 const VD_SUPPLEMENTARY = 2;
@@ -34,6 +34,8 @@ export interface IsoFileEntry {
     lba: number;
     /** File size in bytes. */
     size: number;
+    /** UDF only: set when the bytes are not one run of blocks from `lba`; read with `IsoImage.readFile`. */
+    extents?: DiscExtent[];
 }
 
 export interface IsoFilesystem {
@@ -195,17 +197,4 @@ export function parseIso9660(image: IsoImage): IsoFilesystem {
 
     visit(root.rootLba, root.rootSize, "", 0);
     return { volumeName: root.volumeName, volumeLabel: readVolumeLabel(image), joliet: root.joliet, files };
-}
-
-/**
- * Convenience: parse an image and read every file into memory as a path → bytes
- * map. For large discs prefer streaming each entry via `IsoImage.readExtentChunked`.
- */
-export function extractIsoToMap(image: IsoImage): Map<string, Uint8Array> {
-    const fs = parseIso9660(image);
-    const out = new Map<string, Uint8Array>();
-    for (const f of fs.files) {
-        out.set(f.path, image.readExtent(f.lba, f.size));
-    }
-    return out;
 }

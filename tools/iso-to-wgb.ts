@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * iso-to-wgb: Repack a CD/DVD image (ISO9660 or BIN+CUE) into a .wgb bundle.
+ * iso-to-wgb: Repack a CD/DVD image (ISO9660, UDF or BIN+CUE) into a .wgb bundle.
  *
  * The disc filesystem is read through packages/formats/src/iso (the same reusable reader
  * the browser ingestion uses) and streamed straight into a store-only zip, so a
@@ -10,7 +10,7 @@
  *   bun tools/iso-to-wgb.ts <image...> <output.wgb> [options]
  *
  * Inputs (one or more, mixed):
- *   game.iso                 plain ISO9660 or raw-sector (.iso/.img/.bin) image
+ *   game.iso                 ISO9660 or UDF, plain or raw-sector (.iso/.img/.bin) image
  *   game.cue                 cue sheet — its data-track BIN is read alongside it
  *   discs.zip                archive containing an .iso (or .cue + .bin)
  *
@@ -45,7 +45,7 @@ import { join, dirname, basename, extname } from "path";
 import { inflateRawSync } from "zlib";
 import type { RandomAccessSource } from "@bottleship/formats/unpack/source";
 import { BufferSource } from "@bottleship/formats/unpack/source";
-import { IsoImage, parseIso9660, parseCue, type IsoFileEntry } from "@bottleship/formats/iso";
+import { IsoImage, readDisc, parseCue, type IsoFileEntry } from "@bottleship/formats/iso";
 import { detectExeFromPaths } from "@bottleship/repack/gog-filter";
 import { discLabelForCdPath } from "@bottleship/repack/disc-label";
 import { detectInstallShield, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
@@ -263,7 +263,7 @@ function mountIso(input: string): MountedDisc {
         if (!existsSync(binPath)) throw new Error(`${basename(input)}: referenced BIN not found: ${sheet.dataTrack.file}`);
         const src = new FileSource(binPath);
         const image = new IsoImage(src, sheet.dataTrack.layout, sheet.dataTrack.byteOffsetInFile);
-        const fs = parseIso9660(image);
+        const fs = readDisc(image);
         return { image, files: fs.files, volumeName: fs.volumeName, volumeLabel: fs.volumeLabel, label: `${basename(input)} → ${sheet.dataTrack.file} [${sheet.dataTrack.layout.label}]` };
     }
 
@@ -274,7 +274,7 @@ function mountIso(input: string): MountedDisc {
     // Plain .iso/.img/.bin — auto-detect framing.
     const src = new FileSource(input);
     const image = IsoImage.mount(src);
-    const fs = parseIso9660(image);
+    const fs = readDisc(image);
     return { image, files: fs.files, volumeName: fs.volumeName, volumeLabel: fs.volumeLabel, label: `${basename(input)} [${image.layout.label}]` };
 }
 
@@ -289,11 +289,11 @@ function mountFromArchive(archivePath: string): MountedDisc {
         if (isoMember.method === 0) {
             const src = new FileSource(archivePath, isoMember.dataOffset, isoMember.compSize);
             const image = IsoImage.mount(src);
-            const fs = parseIso9660(image);
+            const fs = readDisc(image);
             return { image, files: fs.files, volumeName: fs.volumeName, volumeLabel: fs.volumeLabel, label: `${basename(archivePath)}:${isoMember.name} [${image.layout.label}, in-place]` };
         }
         const image = IsoImage.mount(new BufferSource(readZipMemberBytes(archivePath, isoMember)));
-        const fs = parseIso9660(image);
+        const fs = readDisc(image);
         return { image, files: fs.files, volumeName: fs.volumeName, volumeLabel: fs.volumeLabel, label: `${basename(archivePath)}:${isoMember.name} [${image.layout.label}, inflated]` };
     }
 
@@ -307,7 +307,7 @@ function mountFromArchive(archivePath: string): MountedDisc {
             ? new FileSource(archivePath, binMember.dataOffset, binMember.compSize)
             : new BufferSource(readZipMemberBytes(archivePath, binMember));
         const image = new IsoImage(src, sheet.dataTrack.layout, sheet.dataTrack.byteOffsetInFile);
-        const fs = parseIso9660(image);
+        const fs = readDisc(image);
         return { image, files: fs.files, volumeName: fs.volumeName, volumeLabel: fs.volumeLabel, label: `${basename(archivePath)}:${cueMember.name}+${sheet.dataTrack.file}` };
     }
 
@@ -427,7 +427,7 @@ if (has("--list")) {
 
 /** Read a single disc entry fully into memory (to feed the installer extractor). */
 function readPackItem(it: PackItem): Uint8Array {
-    return it.disc.image.readExtent(it.entry.lba, it.entry.size);
+    return it.disc.image.readFile(it.entry);
 }
 
 const unpackWasmPath = join(import.meta.dir, "..", "public", "unpack-streaming.wasm");
@@ -449,7 +449,7 @@ async function extractInstallerFromDisc(): Promise<{ files: Map<string, Uint8Arr
         const isMsi = base.endsWith(".msi");
         let isArc = false;
         if (/\.(pak|arc|bin)$/i.test(base)) {
-            const h = it.disc.image.readExtent(it.entry.lba, 4);
+            const h = it.disc.image.readFile(it.entry, 4);
             isArc = h[0] === 0x41 && h[1] === 0x72 && h[2] === 0x43 && h[3] === 0x01; // "ArC\x01"
         }
         if (!(isCab || isArc || isIni || isMsi || (isExe && !is.stem))) continue;
@@ -519,7 +519,7 @@ const entries: PackEntry[] = installed
     : packItems.map((it) => ({
         romPath: it.romPath,
         size: it.entry.size,
-        write: (w) => it.disc.image.readExtentChunked(it.entry.lba, it.entry.size, w),
+        write: (w) => it.disc.image.readFileChunked(it.entry, w),
     }));
 
 // --- manifest synthesis ---
@@ -538,7 +538,7 @@ if (discExe) {
     entries.push({
         romPath: explicitExe,
         size: source.entry.size,
-        write: (write) => source.disc.image.readExtentChunked(source.entry.lba, source.entry.size, write),
+        write: (write) => source.disc.image.readFileChunked(source.entry, write),
     });
     console.log(`  → copying original disc file ${source.romPath} to ${explicitExe}`);
 }
