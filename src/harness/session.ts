@@ -3,8 +3,8 @@
  * touching each other's.
  *
  * A session is a short name: `BS_TAB=alpha` on the CLI side, `?bs=alpha` on the page.
- * It does two things and nothing else: it selects/creates the tab, and it re-roots
- * every artifact the run produces under `logs/<name>/`. A screenshot, a journal and
+ * It selects/creates the tab, keeps that tab from taking the real mouse or the speakers
+ * (quiet-tab.ts), and re-roots every artifact the run produces under `logs/<name>/`. A screenshot, a journal and
  * an archived log line then always belong to the tab that produced them — an agent
  * reading another guest's evidence is the failure mode this exists to prevent.
  *
