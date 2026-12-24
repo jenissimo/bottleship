@@ -44,10 +44,13 @@ import {
     binkBuildFor, selectBinkBuild,
 } from "./bink-struct";
 import {
-    BFB, BinkPlane, BINKFRAMEBUFFERS_SIZE, BINK_FLAG_ALPHA,
-    BINK_HEADER_VIDEOFLAGS_OFFSET, bgraToBinkPlanes, binkPlaneGeometry, planeOffset,
-    type BinkPlaneGeometry,
+    BFB, BinkPlane, BINKFRAMEBUFFERS_SIZE, bgraToBinkPlanes, binkPlaneBytes, binkPlaneGeometry, planeOffset,
+    type BinkPlaneTarget,
 } from "./bink-frame-buffers";
+import {
+    BINK_HEADER_BYTES, BINK_OPEN_ALPHA, BINKREALTIME_SIZE, BRT, BinkRealtimeRing,
+    binkOpenFlags, findBinkKeyFrame, parseBinkHeader, readBinkFrameIndex,
+} from "./bink-header";
 import { reportSoundFailure } from "../core/audio/host-audio";
 
 /** The one export whose argument list RAD changed without changing its decorated name. */
@@ -58,8 +61,6 @@ const BINK_SET_VOLUME_EXPORT = "_BinkSetVolume@8";
 // populated header.  Allocate generously and zero-fill so all pointer fields
 // are NULL and all counts are 0 — prevents games from dereferencing garbage.
 const BINK_HANDLE_SIZE = 2048;
-/** Bink container header: 'BIK'+version, size, frames, …, width@20, height@24, fps@28/32. */
-const BINK_HEADER_BYTES = 44;
 const BINK_FILE_HANDLE = 0x00800000;
 const BINK_LEGACY_FILE_HANDLE = 0x08000000;
 /** Copy→upload has to be one frame apart to be evidence the upload took those pixels. */
@@ -435,24 +436,20 @@ interface BinkSession {
     hasPointerFault: boolean;
     videoOn: boolean;   // BinkSetVideoOnOff — mutes video path only, audio/timing keep running
     ioSize:  number;    // IO buffer size hint set by BinkSetIOSize before BinkOpen
-    /** videoflags from the 44-byte file header — the stream's own answer to "has alpha". */
-    videoFlags: number;
-    /** Guest-visible YUV planes, allocated on the first BinkGetFrameBuffersInfo. */
-    framePlanes: BinkFramePlanes | null;
-}
-
-/**
- * The planes `BinkGetFrameBuffersInfo` publishes. Allocated once per session, on demand:
- * a title that only ever calls BinkCopyToBuffer never pays for them.
- */
-interface BinkFramePlanes {
-    /** Guest base address of the whole Y+cR+cB(+A) block. */
-    base: number;
-    geom: BinkPlaneGeometry;
-    /** Host-side staging for one conversion — blitted into guest memory in one write. */
-    scratch: Uint8Array;
-    /** frameDecodeCount the planes currently hold; -1 when never filled. */
-    filledForFrame: number;
+    /** The frame rate as the file states it; neither is ever 0, because games divide by both. */
+    frameRate: number;
+    frameRateDiv: number;
+    /** HBINK.OpenFlags as BinkOpen left them. */
+    openFlags: number;
+    /** The app's BINKFRAMEBUFFERS (BinkRegisterFrameBuffers), 0 while it has registered none. */
+    frameBuffers: number;
+    /** An unusable plane was reported; the next frame would only repeat it. */
+    frameBuffersFault: boolean;
+    /** Frame offsets out of the file, bit 0 = key frame; null when the table was unreadable. */
+    frameIndex: Uint32Array | null;
+    realtime: BinkRealtimeRing;
+    /** BinkControlBackgroundIO's suspend state. */
+    ioSuspended: number;
 }
 
 interface BinkBufferSession {
@@ -661,6 +658,8 @@ export class BinkW32 implements IModule {
     }
 
     private hasAppManagedSink(s: BinkSession): boolean {
+        // Registered planes are drawn by the app: Bink has no other way to show them.
+        if (s.frameBuffers) return true;
         // A BinkBuffer is presented by BinkBufferBlit; without a DirectDraw primary to draw
         // into, the video plane stands in for the window blit.
         const bb = this.binkBufferAt(s.destPtr);
@@ -679,6 +678,9 @@ export class BinkW32 implements IModule {
         const bb = this.binkBufferAt(s.destPtr);
         if (bb && !this.binkBufferPrimary(bb)) {
             return { kind: "none", valid: false, note: "BinkBuffer without a DirectDraw primary" };
+        }
+        if (s.frameBuffers) {
+            return { kind: "app_buffer", valid: true, width: s.width, height: s.height, note: "registered frame buffers" };
         }
         if (s.explicitDdrawSurface?.surfacePtr) {
             return {
@@ -759,55 +761,45 @@ export class BinkW32 implements IModule {
     }
 
     /**
-     * Allocate the guest-visible plane block for this session, once.
-     *
-     * Real Bink allocates the frame buffers inside BinkOpen (unless the app passed
-     * BINKNOFRAMEBUFFERS and registers its own), so by the time the app asks for them the
-     * pointers are already valid — which is exactly what it reads out of the struct. We
-     * defer the allocation to the first ask because most titles never take this path.
+     * Put the frame just decoded into the app's registered planes, the way Bink does: it writes
+     * the set FrameNum does not name and then turns FrameNum to it, so the previous picture
+     * stays whole. A set without a Y buffer is skipped — a one-frame clip has only the first.
      */
-    private ensureFramePlanes(s: BinkSession): BinkFramePlanes | null {
-        if (s.framePlanes) return s.framePlanes;
-        const geom = binkPlaneGeometry(s.width, s.height, !!(s.videoFlags & BINK_FLAG_ALPHA));
-        const base = this.process.memory.alloc(geom.totalBytes);
-        if (!base) {
-            Logger.warn(LogCategory.SYSTEM,
-                `[BINK] frame buffers: cannot allocate ${geom.totalBytes} bytes for ${s.width}x${s.height}`);
-            return null;
-        }
-        const m = this.getMemory();
-        // Neutral YUV, not zero: an app that samples the planes before the first decode
-        // would otherwise get bright green (Y=0,cR=cB=0) rather than black.
-        m.fill(16, base + geom.yOffset, base + geom.cROffset);
-        m.fill(128, base + geom.cROffset, base + geom.aOffset);
-        if (geom.hasAlpha) m.fill(255, base + geom.aOffset, base + geom.totalBytes);
-        s.framePlanes = { base, geom, scratch: new Uint8Array(geom.totalBytes), filledForFrame: -1 };
-        Logger.log(LogCategory.SYSTEM,
-            `[BINK] frame buffers for 0x${s.guestPtr.toString(16)}: Y ${geom.yWidth}x${geom.yHeight}, ` +
-            `cRcB ${geom.cWidth}x${geom.cHeight}${geom.hasAlpha ? ", +A" : ""} @0x${base.toString(16)}`);
-        return s.framePlanes;
-    }
-
-    /**
-     * Convert the frame the decoder just produced into the published planes.
-     *
-     * Built host-side and blitted in ONE write: a per-byte store through the guest view
-     * costs ~40x, which at 1024x768 is the difference between a pass and a stall.
-     */
-    private fillFramePlanes(s: BinkSession): void {
-        const fp = s.framePlanes;
-        if (!fp || fp.filledForFrame === s.frameDecodeCount) return;
+    private fillFrameBuffers(s: BinkSession): void {
+        const bfb = s.frameBuffers;
+        if (!bfb) return;
         const bgra = videoEngine.getFrameBgra(s.engineHandle);
         if (!bgra) return;
-        bgraToBinkPlanes(bgra, s.width, s.height, fp.scratch, fp.geom);
-        this.getMemory().set(fp.scratch, fp.base);
-        fp.filledForFrame = s.frameDecodeCount;
+        const m = this.getMemory();
+        if (!this.validateWritableSpan(bfb, BINKFRAMEBUFFERS_SIZE)) return this.reportFrameBufferFault(s, "the set itself", bfb);
+
+        const g = binkPlaneGeometry(s.width, s.height);
+        const plane = (set: number, p: BinkPlane): BinkPlaneTarget | null => {
+            const o = bfb + planeOffset(set, p);
+            const ptr = this.readU32(m, o + 4);
+            return ptr ? { ptr, pitch: this.readU32(m, o + 8) } : null;
+        };
+        const current = this.readU32(m, bfb + BFB.FrameNum) & 1;
+        const set = plane(current ^ 1, BinkPlane.Y) ? current ^ 1 : current;
+        const y = plane(set, BinkPlane.Y);
+        if (!y) return;
+        const cR = plane(set, BinkPlane.cR), cB = plane(set, BinkPlane.cB);
+        const a = s.openFlags & BINK_OPEN_ALPHA ? plane(set, BinkPlane.A) : null;
+        for (const [t, w, h] of [[y, g.yWidth, g.yHeight], [a, g.yWidth, g.yHeight],
+            [cR, g.cWidth, g.cHeight], [cB, g.cWidth, g.cHeight]] as const) {
+            if (t && (t.pitch < w || !this.validateWritableSpan(t.ptr, binkPlaneBytes(t, w, h)))) {
+                return this.reportFrameBufferFault(s, `a ${w}x${h} plane with pitch ${t.pitch}`, t.ptr);
+            }
+        }
+        bgraToBinkPlanes(bgra, s.width, s.height, m, { y, cR, cB, a }, g);
+        this.writeU32(m, bfb + BFB.FrameNum, set);
     }
 
-    private releaseFramePlanes(s: BinkSession): void {
-        if (!s.framePlanes) return;
-        this.process.memory.free(s.framePlanes.base);
-        s.framePlanes = null;
+    private reportFrameBufferFault(s: BinkSession, what: string, ptr: number): void {
+        if (s.frameBuffersFault) return;
+        s.frameBuffersFault = true;
+        Logger.warn(LogCategory.SYSTEM,
+            `[BINK] registered frame buffers of 0x${s.guestPtr.toString(16)}: ${what} at 0x${ptr.toString(16)} is not writable`);
     }
 
     private buildFrameViews(s: BinkSession): VideoFrameViews {
@@ -914,9 +906,11 @@ export class BinkW32 implements IModule {
      */
     private _decodeFrame(s: BinkSession, bink: number): void {
         if (s.engineHandle < 0) return;
+        const startedMs = performance.now();
         const ok = videoEngine.doFrame(s.engineHandle);
         s.lastFrameMs = performance.now();
         s.frameDecodeCount++;
+        if (ok) s.realtime.push(s.lastFrameMs, s.lastFrameMs - startedMs);
 
         // Set audio baseline on first frame with active audio
         if (s.audioBaselineMs < 0 && s.audioCtrl) {
@@ -941,6 +935,7 @@ export class BinkW32 implements IModule {
             this.writeU32(m, bink + L.frameRects + 8, s.width);
             this.writeU32(m, bink + L.frameRects + 12, s.height);
             this.writeU32(m, bink + L.numRects, 1);
+            if (L.frameChangePercent !== null) this.writeU32(m, bink + L.frameChangePercent, 100);
         }
     }
 
@@ -957,6 +952,7 @@ export class BinkW32 implements IModule {
         this.writeU32(m, bink + L.frameRects + 8, 0);
         this.writeU32(m, bink + L.frameRects + 12, 0);
         this.writeU32(m, bink + L.numRects, 0);
+        if (L.frameChangePercent !== null) this.writeU32(m, bink + L.frameChangePercent, 0);
     }
 
     /**
@@ -1077,21 +1073,18 @@ export class BinkW32 implements IModule {
             header = await this.readVfsHeader(rawName, BINK_HEADER_BYTES);
         }
 
-        if (!header || header[0] !== 0x42 /* 'B' */ || header[1] !== 0x49 /* 'I' */ || header[2] !== 0x4B /* 'K' */) {
+        const parsed = header && parseBinkHeader(header);
+        if (!parsed) {
             Logger.warn(LogCategory.SYSTEM,
                 `BinkOpen(${label}): skipVideo, but the file is missing or not Bink — failing the open honestly`);
             return 0;
         }
 
-        const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-        const sourceFrames = view.getUint32(8, true);
+        const { width, height, frames: sourceFrames, frameRateDiv } = parsed;
         const frames = 1;
-        const width = view.getUint32(20, true);
-        const height = view.getUint32(24, true);
-        const fpsDividend = view.getUint32(28, true);
-        const fpsDivisor = view.getUint32(32, true) || 1;
-        const fps = fpsDividend / fpsDivisor;
-        const videoFlags = view.getUint32(BINK_HEADER_VIDEOFLAGS_OFFSET, true);
+        const frameRate = parsed.frameRate || 1;
+        const fps = parsed.frameRate / frameRateDiv;
+        const openFlags = binkOpenFlags(flags, parsed.videoFlags);
 
         const L = this.layout;
         const guestPtr = this.process.memory.alloc(BINK_HANDLE_SIZE);
@@ -1105,8 +1098,9 @@ export class BinkW32 implements IModule {
         // Already at the end — this is what makes the skip a COMPLETION, not a failure.
         this.writeU32(m, guestPtr + L.frameNum, frames);
         if (L.lastFrameNum !== null) this.writeU32(m, guestPtr + L.lastFrameNum, frames);
-        this.writeU32(m, guestPtr + L.frameRate, Math.round(fps) || 1);
-        this.writeU32(m, guestPtr + L.frameRateDiv, 1);
+        this.writeU32(m, guestPtr + L.frameRate, frameRate);
+        this.writeU32(m, guestPtr + L.frameRateDiv, frameRateDiv);
+        this.writeU32(m, guestPtr + L.openFlags, openFlags);
 
         this.sessions.set(guestPtr, {
             guestPtr, engineHandle: -1,
@@ -1123,8 +1117,9 @@ export class BinkW32 implements IModule {
             hasBufferApiHint: false, hasPointerFault: false,
             videoOn: false,
             ioSize: this.pendingIoSize,
-            videoFlags,
-            framePlanes: null,
+            frameRate, frameRateDiv, openFlags,
+            frameBuffers: 0, frameBuffersFault: false, frameIndex: null, ioSuspended: 0,
+            realtime: new BinkRealtimeRing(fps > 0 ? 1000 / fps : 1, fps),
         });
         Logger.log(LogCategory.SYSTEM,
             `BinkOpen(${label}) → 0x${guestPtr.toString(16)} SKIPPED as a finished stream ` +
@@ -1300,15 +1295,14 @@ export class BinkW32 implements IModule {
             const s = this.sessions.get(bink);
             if (s) {
                 const v = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                const fps = Math.round(s.fps) || 15;  // never 0 — games divide by this
-                const totalTimeMs = s.frameCount > 0 ? Math.round((s.frameCount / fps) * 1000) : 0;
+                const totalTimeMs = Math.round(s.frameCount * 1000 * s.frameRateDiv / s.frameRate);
                 v.setUint32(sumPtr + 0x00, s.width, true);
                 v.setUint32(sumPtr + 0x04, s.height, true);
                 v.setUint32(sumPtr + 0x08, totalTimeMs, true);
-                v.setUint32(sumPtr + 0x0C, fps, true);            // FileFrameRate
-                v.setUint32(sumPtr + 0x10, 1, true);              // FileFrameRateDiv
-                v.setUint32(sumPtr + 0x14, fps, true);            // FrameRate (game DIVs by this)
-                v.setUint32(sumPtr + 0x18, 1, true);              // FrameRateDiv
+                v.setUint32(sumPtr + 0x0C, s.frameRate, true);    // FileFrameRate
+                v.setUint32(sumPtr + 0x10, s.frameRateDiv, true); // FileFrameRateDiv
+                v.setUint32(sumPtr + 0x14, s.frameRate, true);    // FrameRate (games divide by it)
+                v.setUint32(sumPtr + 0x18, s.frameRateDiv, true); // FrameRateDiv
                 v.setUint32(sumPtr + 0x20, s.frameCount, true);   // TotalFrames
             }
             return 0;
@@ -1528,6 +1522,12 @@ export class BinkW32 implements IModule {
 
                 const info = videoEngine.getInfo(engineHandle);
                 if (!info) { videoEngine.close(engineHandle); return 0; }
+                const header = parseBinkHeader(bytes);
+                // A file without a rate still needs one: the guest divides by these.
+                const stated = !!header?.frameRate;
+                const frameRate = stated ? header!.frameRate : Math.round(info.fps) || 15;
+                const frameRateDiv = stated ? header!.frameRateDiv : 1;
+                const openFlags = binkOpenFlags(flags, header?.videoFlags ?? 0);
 
                 /* Allocate guest BinkHandle struct */
                 const L = this.layout;
@@ -1541,8 +1541,9 @@ export class BinkW32 implements IModule {
                 this.writeU32(m, guestPtr + L.frames, info.frameCount);
                 this.writeU32(m, guestPtr + L.frameNum, info.currentFrame);
                 if (L.lastFrameNum !== null) this.writeU32(m, guestPtr + L.lastFrameNum, info.currentFrame);
-                this.writeU32(m, guestPtr + L.frameRate, Math.round(info.fps));
-                this.writeU32(m, guestPtr + L.frameRateDiv, 1);
+                this.writeU32(m, guestPtr + L.frameRate, frameRate);
+                this.writeU32(m, guestPtr + L.frameRateDiv, frameRateDiv);
+                this.writeU32(m, guestPtr + L.openFlags, openFlags);
                 this.writeU32(m, guestPtr + L.size, bytes.length);
 
                 const session: BinkSession = {
@@ -1572,11 +1573,10 @@ export class BinkW32 implements IModule {
                     hasPointerFault: false,
                     videoOn: true,
                     ioSize:  this.pendingIoSize,
-                    videoFlags: bytes.length > BINK_HEADER_VIDEOFLAGS_OFFSET + 4
-                        ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-                            .getUint32(BINK_HEADER_VIDEOFLAGS_OFFSET, true)
-                        : 0,
-                    framePlanes: null,
+                    frameRate, frameRateDiv, openFlags,
+                    frameBuffers: 0, frameBuffersFault: false, ioSuspended: 0,
+                    frameIndex: header ? readBinkFrameIndex(bytes, header) : null,
+                    realtime: new BinkRealtimeRing(1000 * frameRateDiv / frameRate, frameRate / frameRateDiv),
                 };
 
                 // Wire up audio SAB for sync pacing
@@ -1623,7 +1623,7 @@ export class BinkW32 implements IModule {
             if (s.paused || s.eof) return 0;
 
             this._decodeFrame(s, bink);
-            if (!s.eof) this.fillFramePlanes(s);
+            if (!s.eof && s.videoOn) this.fillFrameBuffers(s);
             if (!s.eof && s.videoOn) {
                 System.getInstance().videoRouting.onFrameDecoded({
                     codec: "bink",
@@ -1640,14 +1640,14 @@ export class BinkW32 implements IModule {
         };
 
         // ── BinkGetFrameBuffersInfo(HBINK, BINKFRAMEBUFFERS*) ───────────────────
-        // Publishes the plane geometry AND the plane pointers. A title that converts
-        // YUV→RGB itself reads both out of this struct, so answering without writing it
-        // hands the caller uninitialised stack to dereference.
+        // What to allocate, not where it is: every plane the stream has carries Allocate = 1
+        // and no pointer, whether or not Bink keeps buffers of its own. Titles create their
+        // textures from the Allocate flags.
         this.exports["_BinkGetFrameBuffersInfo@8"] = (_ctx, _mem, args) => {
             const bink = args[0];
             const out  = args[1];
             const s = this.sessions.get(bink);
-            if (!s) return 0;
+            if (!s || !out) return 0;
             if (!this.validateWritableSpan(out, BINKFRAMEBUFFERS_SIZE)) {
                 Logger.warn(LogCategory.SYSTEM,
                     `[BINK] BinkGetFrameBuffersInfo(0x${bink.toString(16)}): unwritable target 0x${out.toString(16)}`);
@@ -1655,39 +1655,83 @@ export class BinkW32 implements IModule {
             }
             this._logApi(bink, "GetFrameBuffersInfo", `out=0x${out.toString(16)}`);
 
-            const fp = this.ensureFramePlanes(s);
             const m = this.getMemory();
-            m.fill(0, out, out + BINKFRAMEBUFFERS_SIZE);
-            if (!fp) return 0;
-            const g = fp.geom;
-
-            // One buffer set: we decode into a single frame's planes, so FrameNum — the set
-            // the last decode landed in — is always 0. Claiming two would promise the caller
-            // a second set that never changes.
-            this.writeU32(m, out + BFB.TotalFrames, 1);
+            const g = binkPlaneGeometry(s.width, s.height);
+            // Two sets, so the previous picture survives a decode; a one-frame clip has no next.
+            const sets = s.frameCount === 1 ? 1 : 2;
+            m.fill(0, out, out + BFB.Frames + sets * (planeOffset(1, 0) - planeOffset(0, 0)));
+            this.writeU32(m, out + BFB.TotalFrames, sets);
             this.writeU32(m, out + BFB.YABufferWidth, g.yWidth);
             this.writeU32(m, out + BFB.YABufferHeight, g.yHeight);
             this.writeU32(m, out + BFB.cRcBBufferWidth, g.cWidth);
             this.writeU32(m, out + BFB.cRcBBufferHeight, g.cHeight);
-            this.writeU32(m, out + BFB.FrameNum, 0);
+            for (let set = 0; set < sets; set++) {
+                for (const p of [BinkPlane.Y, BinkPlane.cR, BinkPlane.cB]) this.writeU32(m, out + planeOffset(set, p), 1);
+                if (s.openFlags & BINK_OPEN_ALPHA) this.writeU32(m, out + planeOffset(set, BinkPlane.A), 1);
+            }
+            return 0;
+        };
 
-            // Allocate=0 says "Bink owns this buffer, here it is" — the answer for a stream
-            // opened WITHOUT BINKNOFRAMEBUFFERS, which is the only shape we serve.
-            const plane = (p: BinkPlane, ptr: number, pitch: number) => {
-                const o = out + planeOffset(0, p);
-                this.writeU32(m, o + 0, 0);
-                this.writeU32(m, o + 4, ptr);
-                this.writeU32(m, o + 8, pitch);
-            };
-            plane(BinkPlane.Y,  fp.base + g.yOffset,  g.yWidth);
-            plane(BinkPlane.cR, fp.base + g.cROffset, g.cWidth);
-            plane(BinkPlane.cB, fp.base + g.cBOffset, g.cWidth);
-            if (g.hasAlpha) plane(BinkPlane.A, fp.base + g.aOffset, g.yWidth);
+        // ── BinkRegisterFrameBuffers(HBINK, BINKFRAMEBUFFERS*) ──────────────────
+        // Bink keeps the pointer, not a copy: titles relock their textures and rewrite the
+        // plane addresses before a decode, and read FrameNum back out of the same struct.
+        this.exports["_BinkRegisterFrameBuffers@8"] = (_ctx, _mem, args) => {
+            const bink = args[0];
+            const set  = args[1];
+            const s = this.sessions.get(bink);
+            if (!s || !set) return 0;
+            if (s.frameBuffers !== set) this._logApi(bink, "RegisterFrameBuffers", `set=0x${set.toString(16)}`);
+            s.frameBuffers = set;
+            if (this.layout.frameBuffers !== null) this.writeU32(this.getMemory(), bink + this.layout.frameBuffers, set);
+            return 0;
+        };
 
-            // A stream already decoded past (skipVideo, or a mid-playback query) must not
-            // publish planes that no decode will ever fill.
-            this.fillFramePlanes(s);
-            return 1;
+        // ── BinkGetRealtime(HBINK, BINKREALTIME*, frames) ───────────────────────
+        // Rates over the last `frames` frames, 0 = as many as are kept. The file is in memory
+        // from BinkOpen on, so the read buffer is the file and nothing is spent reading it.
+        this.exports["_BinkGetRealtime@12"] = (_ctx, _mem, args) => {
+            const bink = args[0];
+            const out  = args[1];
+            const s = this.sessions.get(bink);
+            if (!s || !out || !this.validateWritableSpan(out, BINKREALTIME_SIZE)) return 0;
+            const m = this.getMemory();
+            const L = this.layout;
+            const frameNum = this.readU32(m, bink + L.frameNum);
+            const frames = Math.max(1, Math.min(s.realtime.clamp(args[2] >>> 0), frameNum - 1));
+            const { timeMs, decodeMs } = s.realtime.span(frames);
+            const size = this.readU32(m, bink + L.size);
+            m.fill(0, out, out + BINKREALTIME_SIZE);
+            this.writeU32(m, out + BRT.FrameNum, L.lastFrameNum === null ? frameNum : this.readU32(m, bink + L.lastFrameNum));
+            this.writeU32(m, out + BRT.FrameRate, s.frameRate);
+            this.writeU32(m, out + BRT.FrameRateDiv, s.frameRateDiv);
+            this.writeU32(m, out + BRT.Frames, frames);
+            this.writeU32(m, out + BRT.FramesTime, timeMs);
+            this.writeU32(m, out + BRT.FramesVideoDecompTime, decodeMs);
+            this.writeU32(m, out + BRT.ReadBufferSize, size);
+            this.writeU32(m, out + BRT.ReadBufferUsed, size);
+            const index = s.frameIndex;
+            if (index && frameNum < index.length && frameNum >= frames) {
+                const bytes = (index[frameNum] & ~1) - (index[frameNum - frames] & ~1);
+                this.writeU32(m, out + BRT.FramesDataRate, Math.floor(bytes * s.frameRate / (s.frameRateDiv * frames)));
+            }
+            return 0;
+        };
+
+        // ── BinkGetKeyFrame(HBINK, frame, flags) → frame number, 0 = none ───────
+        this.exports["_BinkGetKeyFrame@12"] = (_ctx, _mem, args) => {
+            const s = this.sessions.get(args[0]);
+            if (!s?.frameIndex) return 0;
+            return findBinkKeyFrame(s.frameIndex, s.frameCount, args[1] >>> 0, args[2] >>> 0);
+        };
+
+        // ── BinkControlBackgroundIO(HBINK, control) → 1 while suspended ─────────
+        // 1 suspends, 2 resumes, anything else only asks. There is no reader to stop.
+        this.exports["_BinkControlBackgroundIO@8"] = (_ctx, _mem, args) => {
+            const s = this.sessions.get(args[0]);
+            if (!s) return 0xffffffff;
+            if (args[1] & 1) s.ioSuspended = 1;
+            else if (args[1] & 2) s.ioSuspended = 0;
+            return s.ioSuspended;
         };
 
         // ── BinkShouldSkip(HBINK) ───────────────────────────────────────────────
@@ -2049,7 +2093,6 @@ export class BinkW32 implements IModule {
                 Logger.verbose(LogCategory.SYSTEM, `BinkClose(0x${bink.toString(16)}): unknown handle`);
                 return 0;
             }
-            this.releaseFramePlanes(s);
             videoEngine.close(s.engineHandle);
             (self as any).postMessage({ type: 'video_end' });
             System.getInstance().videoRouting.closeSession("bink", bink);

@@ -122,7 +122,7 @@ const VOLUMES = { lo: 1, hi: 4 };
 const bundles = [];
 for (const [tag, mult] of Object.entries(VOLUMES)) for (let k = 1; k <= 6; k++) {
     const file = path.join(out, `codegen-k${k}-${tag}.wgb`);
-    run(process.env.BUN_EXE || 'bun', ['tools/make-wgb.ts', path.join(out, 'rom'), file,
+    run(process.env.BUN_EXE || 'bun', ['tools/make-wgb.ts', path.join(out, 'rom'), file, '--install-dir', 'C:\\',
         '--name', `Codegen Pair Lab k${k} ${tag}`, '--exe', 'codegen.exe', '--ram', '128', '--os', 'winnt',
         // Fixed work sized so the guest-timed phase is seconds, not milliseconds: at 4096x8
         // the phase was 11 ms, which is at the resolution of GetTickCount itself.

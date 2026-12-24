@@ -29,7 +29,7 @@ try{
  for(let role=0;role<2;role++)copyFileSync(native.results[role].path,join(out,role?"peer-reference.bin":"host-reference.bin"));
  const traces=traceInputs.map((path:string,index:number)=>{const copied=join(out,(index<2?"host-":"peer-")+(index%2?"callback-rows.bin":"callback-header.bin"));copyFileSync(path,copied);return{path:copied,sha256:hash(copied)};});
  const bundle=join(out,"peer-info-"+(guestRole==="peer"?"reverse-":"")+native.nonce+".wgb");
- const pack=Bun.spawnSync([process.execPath,"tools/make-wgb.ts",game,bundle,"--exe","lan-oracle.exe",...(guestRole==="peer"?["--args","--peer"]:[]),"--name",guestRole==="peer"?"DirectPlay8 reverse connected SetPeerInfo":"DirectPlay8 connected SetPeerInfo","--game-id","app:lan-conformance","--ram","128","--os","winxp"],{stdout:"pipe",stderr:"pipe"});
+ const pack=Bun.spawnSync([process.execPath,"tools/make-wgb.ts",game,bundle,"--install-dir", "C:\\", "--exe","lan-oracle.exe",...(guestRole==="peer"?["--args","--peer"]:[]),"--name",guestRole==="peer"?"DirectPlay8 reverse connected SetPeerInfo":"DirectPlay8 connected SetPeerInfo","--game-id","app:lan-conformance","--ram","128","--os","winxp"],{stdout:"pipe",stderr:"pipe"});
  writeFileSync(join(out,"pack.stdout.txt"),pack.stdout);writeFileSync(join(out,"pack.stderr.txt"),pack.stderr);
  if(pack.exitCode)throw Error("SAME-PE WGB pack failed");
  const artifacts=["lan-oracle.bin","info-progress.bin","info-callback-header.bin","info-callback-rows.bin","info-watchdog.bin","info-host-address-url.bin","host-ready.bin","connected.bin","all-steps-done.bin","peer-close-go.bin","host-peer-closed.bin","host-close-go.bin","done.bin"];

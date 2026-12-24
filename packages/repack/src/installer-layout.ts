@@ -18,6 +18,30 @@ export function normalizeInstallDir(value: string): string {
     return "C:\\" + parts.join("\\");
 }
 
+/** Where a game goes that comes without an installer record. Named by its stable id, so a
+ *  repack keeps the paths its saves and registry values hold. */
+export function defaultGameDir(gameId: string): string {
+    return normalizeInstallDir("C:\\Games\\" + gameId.replace(/[^a-z0-9._-]+/gi, "-"));
+}
+
+/** The bundle folder of a guest directory on C:, with its trailing slash. */
+export function romPrefixOf(installDir: string): string {
+    return "rom/" + (installDir.length > 3 ? installDir.slice(3).replace(/\\/g, "/") + "/" : "");
+}
+
+/** Folders Windows keeps at the top of the drive. */
+export const DRIVE_FOLDERS = ["Windows/System32", "Windows/System", "Windows/WinSxS", "Program Files", "My Documents", "Documents and Settings"];
+
+/** Whether a set of relative paths is a whole C: drive and not one game's directory. */
+export function isDriveTree(paths: Iterable<string>): boolean {
+    const folders = DRIVE_FOLDERS.map((f) => f.toLowerCase() + "/");
+    for (const path of paths) {
+        const p = path.replace(/\\/g, "/").toLowerCase();
+        if (folders.some((f) => p.startsWith(f))) return true;
+    }
+    return false;
+}
+
 function defaultInstallDir(opts: SynthOptions): string {
     const gog = parseGogGameInfo(opts.gameFiles);
     if (gog.gameId && /^\d+$/.test(gog.gameId)) return "C:\\Games\\gog-" + gog.gameId;
@@ -41,7 +65,7 @@ export function synthesizeInstallerManifest(opts: SynthOptions) {
     // root payload layout unless it also opts into --install-dir.
     const installDir = normalizeInstallDir(opts.cli?.installDir
         ?? (opts.cli?.regInstall !== undefined ? "C:\\" : defaultInstallDir(opts)));
-    const romPrefix = "rom/" + (installDir.length > 3 ? installDir.slice(3).replace(/\\/g, "/") + "/" : "");
+    const romPrefix = romPrefixOf(installDir);
     const synth = synthesizeManifest({ ...opts, cli: { ...opts.cli, regInstall: opts.cli?.regInstall ?? installDir } });
     const entry = String(synth.manifest.entrypoint);
     if (!entry.startsWith("rom/")) throw new Error("Installer entrypoint must be below rom/");

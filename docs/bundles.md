@@ -33,7 +33,7 @@ bun tools/make-wgb.ts <game-dir> <out.wgb> \
   --name "My Game" --exe game.exe \
   --width 640 --height 480 --bpp 16 \
   --ram 128 --os win98 \
-  --reg-path "Software\\Vendor\\Game" --reg-install "C:\\Game" \
+  --reg-path "Software\\Vendor\\Game" \
   --skip-video
 ```
 
@@ -41,7 +41,9 @@ It generates `manifest.json` + `registry.json` and packs everything in one step.
 
 | Flag | Meaning |
 |------|---------|
-| `--exe` | entry executable |
+| `--exe` | entry executable, relative to the game directory |
+| `--install-dir` | the game's folder in the guest; default `C:\Games\<game id>` |
+| `--drive <dir>` | files that belong to the drive (`Windows\System32`, `Program Files`, `My Documents`) |
 | `--width` / `--height` / `--bpp` | display mode |
 | `--ram` | guest RAM (MB) |
 | `--os` | `win95` \| `win98` \| `winnt` \| `win2k` \| `winxp` |
@@ -50,6 +52,18 @@ It generates `manifest.json` + `registry.json` and packs everything in one step.
 | `--skip-video` | make MCI/Bink/Smacker intros complete instantly |
 | `--codepage` / `--lcid` | locale for non-Western titles |
 | `--sdb <relpath>` | apply a shim database the game's installer registers (repeatable); see below |
+
+### Where the game goes
+
+A game goes to its own folder, `C:\Games\<game id>` unless `--install-dir` names another, and
+the registry install path follows it. Avoid the root of `C:`: no installer puts a game there,
+and some games compare path prefixes to tell their folder from the rest of the disk. Batman:
+Arkham Asylum redirects writes from its folder to My Documents; packed into the root, it did so
+twice and could not save. `{app}` in `--args`, `--cd-path`, `--working-dir`, `--reg-install` and
+`--reg-value` stands for the folder.
+
+A bundle that people already play from the root keeps it with `--install-dir "C:\"`: saves and
+settings are stored under the path the game wrote them to.
 
 ### Shim databases (`--sdb`)
 
@@ -205,7 +219,7 @@ carries an MSI is accepted as well.
 
 For a runtime the game expects to be installed, `--drive` extracts the whole C: drive
 (`Program Files/...`, `Windows/System32/...`) and `--registry runtime.reg` writes the keys the
-installer would set. Merge the tree into the game directory and pass the file to
+installer would set. Pass the tree to `make-wgb --drive` and the file to
 `make-wgb --reg-import`. Component conditions are not evaluated, so check what comes out;
 `--filter <prefix>` keeps only the paths you need.
 

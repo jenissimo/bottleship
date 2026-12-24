@@ -37,7 +37,7 @@ if (bytes.length < 12 || view.getUint32(0, true) !== 0x42534c4e
 }
 const bundle = join(output, `lan-oracle-${nonce}.wgb`);
 const pack = Bun.spawnSync([
-    process.execPath, "tools/make-wgb.ts", game, bundle,
+    process.execPath, "tools/make-wgb.ts", game, bundle, "--install-dir", "C:\\",
     "--exe", "lan-oracle.exe", "--name", fixture + " conformance", "--game-id", "app:lan-conformance", "--ram", "128",
 ], { stdout: "inherit", stderr: "inherit" });
 if (pack.exitCode !== 0) throw new Error("Could not package Winsock conformance fixture.");

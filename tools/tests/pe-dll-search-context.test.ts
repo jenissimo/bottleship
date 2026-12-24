@@ -19,8 +19,8 @@ afterEach(() => {
     resetDllSearchState();
 });
 
-/** PE32 with one ordinal export and an optional ordinal import. */
-function image(dependency?: string): Uint8Array {
+/** PE32 with one ordinal export, an optional ordinal import and an optional RT_MANIFEST. */
+function image(dependency?: string, manifest?: string): Uint8Array {
     const bytes = new Uint8Array(0x1200);
     const view = new DataView(bytes.buffer);
     const text = (at: number, value: string) => bytes.set(new TextEncoder().encode(value), at);
@@ -62,8 +62,26 @@ function image(dependency?: string): Uint8Array {
         text(rva(0x1300), dependency);
         view.setUint32(rva(0x1320), 0x80000001, true);
     }
+    if (manifest) {
+        view.setUint32(opt + 112, 0x1400, true);
+        view.setUint32(opt + 116, 0x400, true);
+        // type RT_MANIFEST -> id 2 -> language: three directories with one id entry each.
+        for (const [at, id, next] of [[0x1400, 24, 0x80000020], [0x1420, 2, 0x80000040], [0x1440, 0x409, 0x60]] as const) {
+            view.setUint16(rva(at) + 14, 1, true);
+            view.setUint32(rva(at) + 16, id, true);
+            view.setUint32(rva(at) + 20, next, true);
+        }
+        view.setUint32(rva(0x1460), 0x1480, true);
+        view.setUint32(rva(0x1460) + 4, manifest.length, true);
+        text(rva(0x1480), manifest);
+    }
     return bytes;
 }
+
+const dependsOn = (name: string, version: string) =>
+    `<assembly><dependency><dependentAssembly><assemblyIdentity type="win32" name="${name}" version="${version}" ` +
+    `processorArchitecture="x86" publicKeyToken="1fc8b3b9a1e18e3b"></assemblyIdentity></dependentAssembly></dependency></assembly>`;
+const WINSXS_CRT = "C:\\Windows\\winsxs\\x86_Microsoft.VC80.CRT_1fc8b3b9a1e18e3b_";
 
 function setup(files: Record<string, Uint8Array>, beforeRead?: (path: string) => Promise<void>) {
     system.process = null;
@@ -81,6 +99,15 @@ function setup(files: Record<string, Uint8Array>, beforeRead?: (path: string) =>
         statEntry: (path: string) => {
             const entry = entries.get(path.toLowerCase());
             return entry ? { kind: "file", path: entry.path } : null;
+        },
+        listDirectory: (dir: string) => {
+            const prefix = `${dir.toLowerCase()}\\`, found = new Map<string, unknown>();
+            for (const { path } of entries.values()) {
+                if (!path.toLowerCase().startsWith(prefix)) continue;
+                const [name, ...rest] = path.slice(prefix.length).split("\\");
+                found.set(name!, { name, kind: rest.length ? "dir" : "file", path: path.slice(0, prefix.length) + name });
+            }
+            return [...found.values()];
         },
         open: async (path: string) => entries.get(path.toLowerCase()),
         getFileSize: (path: string) => entries.get(path.toLowerCase())!.bytes.length,
@@ -145,4 +172,50 @@ test("overlapping async loads keep independent search directories and do not cha
     expect(registry.getByName("bchild")!.path).toBe("C:\\B\\bchild.dll");
     await loader.loadDll("later.dll");
     expect(registry.getByName("later")!.path).toBe("C:\\APP\\later.dll");
+});
+
+test("a manifest takes the DLL from WinSxS, not from System32", async () => {
+    const { loader, registry } = setup({
+        "C:\\APP\\root.dll": image("runtime.dll", dependsOn("Microsoft.VC80.CRT", "8.0.50608.0")),
+        "C:\\Windows\\System32\\runtime.dll": image(),
+        [`${WINSXS_CRT}8.0.50608.0_x-ww_1\\runtime.dll`]: image(),
+        [`${WINSXS_CRT}8.0.50727.762_x-ww_2\\runtime.dll`]: image(),
+        [`${WINSXS_CRT}9.0.21022.8_x-ww_3\\runtime.dll`]: image(),
+    });
+    await loader.loadDll("root.dll");
+    expect(registry.getByName("runtime")!.path).toBe(`${WINSXS_CRT}8.0.50727.762_x-ww_2\\runtime.dll`);
+    expect(loader.sideBySidePath("RUNTIME.DLL")).toBe(`${WINSXS_CRT}8.0.50727.762_x-ww_2\\runtime.dll`);
+});
+
+test("an older installed version does not satisfy a manifest", async () => {
+    const { loader, registry } = setup({
+        "C:\\APP\\root.dll": image("runtime.dll", dependsOn("Microsoft.VC80.CRT", "8.0.50727.762")),
+        "C:\\APP\\runtime.dll": image(),
+        [`${WINSXS_CRT}8.0.50608.0_x-ww_1\\runtime.dll`]: image(),
+    });
+    await loader.loadDll("root.dll");
+    expect(registry.getByName("runtime")!.path).toBe("C:\\APP\\runtime.dll");
+});
+
+test("a private assembly is the folder with its name and manifest beside the image", async () => {
+    const files = {
+        "C:\\APP\\root.dll": image("runtime.dll", dependsOn("Microsoft.VC90.CRT", "9.0.21022.8")),
+        "C:\\APP\\Microsoft.VC90.CRT\\runtime.dll": image(),
+    };
+    const bare = setup(files);
+    await bare.loader.loadDll("root.dll");
+    expect(bare.registry.getByName("runtime")).toBeUndefined();
+    const { loader, registry } = setup({ ...files, "C:\\APP\\Microsoft.VC90.CRT\\Microsoft.VC90.CRT.manifest": new Uint8Array(1) });
+    await loader.loadDll("root.dll");
+    expect(registry.getByName("runtime")!.path).toBe("C:\\APP\\Microsoft.VC90.CRT\\runtime.dll");
+});
+
+test("without a manifest the search order decides", async () => {
+    const { loader, registry } = setup({
+        "C:\\APP\\root.dll": image("runtime.dll"),
+        "C:\\Windows\\System32\\runtime.dll": image(),
+        [`${WINSXS_CRT}8.0.50727.762_x-ww_2\\runtime.dll`]: image(),
+    });
+    await loader.loadDll("root.dll");
+    expect(registry.getByName("runtime")!.path).toBe("C:\\Windows\\System32\\runtime.dll");
 });

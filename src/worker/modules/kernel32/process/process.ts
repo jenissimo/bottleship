@@ -33,6 +33,7 @@ import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
 import { SYSTEM32_DIR } from '../../../core/dll-search-order';
+import { systemDirectory } from '../../../runtime/filesystem/special-folders';
 import {
     cachedStartupStrings, getProcessStartupInfo, STARTF_USESHOWWINDOW,
     STARTUPINFO_OFFSETS, STARTUPINFO_SIZE, type ProcessStartupInfo,
@@ -2204,7 +2205,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const lpBuffer = args[0];
         const uSize = args[1];
 
-        const sysDir = 'C:\\WINDOWS\\SYSTEM';
+        const sysDir = systemDirectory();
 
         if (!lpBuffer || uSize === 0) {
             // Return required buffer size (including null terminator)
@@ -2227,7 +2228,7 @@ export const exports: Record<string, ThunkImplementation> = {
         const lpBuffer = args[0];
         const uSize = args[1];
 
-        const sysDir = 'C:\\WINDOWS\\SYSTEM';
+        const sysDir = systemDirectory();
 
         if (!lpBuffer || uSize === 0) {
             return sysDir.length + 1;

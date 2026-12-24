@@ -8,7 +8,9 @@ import { createGalaxyHandlers } from './handlers';
 import { patchGalaxyNativeModule, shouldPatchGalaxyNative } from './native-patch';
 import { handleAudioEnded, resetGalaxyPlayback } from './playback';
 import { probeGalaxyMixerKernels } from './mixer-probe';
-import { createGogGalaxyExports, resetGogGalaxyState } from './gog-sdk';
+import { createGogGalaxyExports, resetGogGalaxyState, selectGogGalaxyRelease } from './gog-sdk';
+import { readExportNameDirectory } from '../../core/pe-export-names';
+import { readPeFixedFileVersion } from '../../core/pe-version';
 import { assignStubsOnce } from '../../core/thunking/stub-merge';
 
 export class Galaxy implements IModule {
@@ -36,6 +38,16 @@ export class Galaxy implements IModule {
         // Handlers close over the ctx object — mutate in place, do not replace.
         const process = this.ctx.process;
         Object.assign(this.ctx, createGalaxyContext(process));
+    }
+
+    /** The GOG SDK moves vtable slots between releases, so the shipped DLL decides the layouts. */
+    async prepareForBundle(): Promise<void> {
+        const shipped = await this.ctx.process.loader.readShippedDll('galaxy');
+        if (!shipped) return;
+        // Unreal's audio Galaxy.dll has the same name and none of these interfaces.
+        const names = readExportNameDirectory(shipped.image)?.names.values() ?? [];
+        if (![...names].some((name) => name.endsWith('@api@galaxy@@YAXXZ'))) return;
+        selectGogGalaxyRelease(readPeFixedFileVersion(shipped.image), shipped.path);
     }
 
     /** Called from pe-loader after native Galaxy.dll is registered. */

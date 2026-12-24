@@ -303,7 +303,7 @@ test("packs a small mapped PE even when the original has a large file overlay", 
     const expected = packMappedPe(image, file, base);
     const packed = packMappedPe(image, originalWithOverlay, base);
     expect(packed).toEqual(expected);
-    expect(() => packMappedPe(originalWithOverlay, file, base)).toThrow("Unsupported AOT image size or address");
+    expect(() => packMappedPe(new Uint8Array((128 << 20) + 1), file, base)).toThrow("Unsupported AOT image size or address");
 });
 
 test.each(["default", "explicit auto", "off", "no OPFS", "fast default", "fast off"])("PE loading with %s policy preserves guest execution across resets", async (mode) => {

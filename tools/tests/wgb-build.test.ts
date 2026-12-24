@@ -15,6 +15,7 @@ import {
     unzipStored,
     readDirectoryFiles,
     type BuildSource,
+    synthFromFiles,
 } from "../../src/worker/runtime/filesystem/wgb-build";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
 import { ZipArchive, BufferSource } from "@bottleship/formats/zip";
@@ -119,6 +120,29 @@ describe("manifest merge / override semantics", () => {
 });
 
 // --- buildZip → ZipArchive round-trip --------------------------------------------
+
+describe("where an imported game goes", () => {
+    const tree = (...paths: string[]) => new Map(paths.map((p) => [p, new Uint8Array(0)]));
+    const db = {} as Parameters<typeof synthFromFiles>[2];
+
+    test("a folder of game files gets its own directory, with the registry path in it", () => {
+        const synth = synthFromFiles(tree("Bin/Game.exe", "data.pak"), { name: "My Game", exe: "Bin/Game.exe", regPath: "Software\\Vendor" }, db);
+        expect(synth.installDir).toBe("C:\\Games\\app-my-game");
+        expect(synth.romPrefix).toBe("rom/Games/app-my-game/");
+        expect(synth.manifest.entrypoint).toBe("rom/Games/app-my-game/Bin/Game.exe");
+        expect(synth.manifest.gameId).toBe("app:my-game");
+        expect(synth.registry).toMatchObject({ values: [{ name: "InstallPath", data: "C:\\Games\\app-my-game" }] });
+    });
+
+    test("a disc and a tree that is a whole drive stay in the root", () => {
+        const disc = synthFromFiles(tree("Game.exe", "data.pak"), { name: "Disc" }, db, true);
+        expect(disc.manifest.entrypoint).toBe("rom/Game.exe");
+        const drive = synthFromFiles(tree("Program Files/Vendor/Game.exe", "Windows/System32/runtime.dll"),
+            { name: "Drive", exe: "Program Files/Vendor/Game.exe" }, db);
+        expect(drive.romPrefix).toBe("rom/");
+        expect(drive.manifest.entrypoint).toBe("rom/Program Files/Vendor/Game.exe");
+    });
+});
 
 describe("zip round-trip (buildZip → ZipArchive)", () => {
     test("reads back identical entries", async () => {

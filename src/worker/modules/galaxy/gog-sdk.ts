@@ -83,6 +83,33 @@
  *     into ESI and returns it: a struct-by-value, so its one pushed argument is the
  *     hidden buffer, not a parameter.
  *
+ * THE FACADE CHANGES BETWEEN RELEASES of that generation, too: `IUser` and `IApps` lose and
+ * gain slots in the middle, so one table cannot serve two DLLs. Two releases are measured —
+ * 1.152.6 (The Bard's Tale, above) and 1.139.2 (Batman: Arkham Asylum GOTY, GOG build
+ * 1482504285; image base 0x10000000) — and the FileVersion of the DLL the bundle ships
+ * picks one, see `selectGogGalaxyRelease`. For 1.139.2:
+ *   - `User`, `Friends`, `Apps` and `Stats` are the same NULL-checked read of a singleton.
+ *     `ListenerRegistrar` (0x100842c0) is not: it constructs a function-local static on
+ *     first use, so it answers an object before `Init` and after `Shutdown` as well.
+ *   - Slots the DLL does not name are named after the 1.152.6 slot with the same arity and
+ *     return kind at the same place in the order.
+ *   - `IFriends::SetRichPresence` (0x100c2180) ends in `ret 0xc`; its other `ret` is a funclet.
+ *   - Cross-checked against the only caller, the title's Steam bridge (common.dll, base
+ *     0x10000000): IUser slot 6 with two pushed args (0x1000355a), IApps slot 2 with two
+ *     (0x10001147), IFriends slot 5 with none (0x1001114c), IListenerRegistrar slots 1 and 2
+ *     with two (0x100032f2, 0x1000785c), IStats slots 1, 7, 8, 9 and 10 (0x10012754,
+ *     0x10012900, 0x100129eb, 0x10012aab, 0x10012e14).
+ *
+ * SIGNING IN IS ANSWERED FROM ProcessData. Every `SignIn*` is a request; without the Galaxy
+ * client the SDK reports OnAuthFailure(GALAXY_SERVICE_NOT_AVAILABLE) to the IAuthListener
+ * passed with the call and to those registered for type 7, and titles wait for it: the
+ * bridge above blocks a thread in a ProcessData loop until its listener has run (0x100038a1).
+ * IAuthListener is a vtable of [destructor, OnAuthSuccess(), OnAuthFailure(reason),
+ * OnAuthLost()], read from that listener (0x10056024: bodies ending in ret, ret 4, ret).
+ *
+ * KNOWN GAP: the other requests (stats, leaderboards, friends, tickets) get no answer. The
+ * measured titles do not send them once signing in has failed.
+ *
  * KNOWN GAP: the factory generation's sub-interfaces above carry arity only. The same
  * "0 is not a pointer" hazard applies to them, and it is unmeasured here because the
  * binary that defines them is a different build (Worms World Party's), not the one in
@@ -91,34 +118,14 @@
 
 import { Process } from '../../core/process';
 import { Logger, LogCategory } from '../../core/logger';
+import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from './gog-exports';
+import type { PeFileVersion } from '../../core/pe-version';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
 import { createComObject } from '../d3d9/shared-state';
-
-/** Mangled names as the SDK's import library spells them (MSVC, 32-bit). */
-export const GOG_GALAXY_EXPORTS = {
-    createInstance: '?CreateInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ',
-    getInstance: '?GetInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ',
-    getErrorManager: '?GetErrorManager@GalaxyFactory@api@galaxy@@SAPAVIErrorManager@23@XZ',
-    resetInstance: '?ResetInstance@GalaxyFactory@api@galaxy@@SAXXZ',
-} as const;
-
-/**
- * The later generation's free-function facade. `YA` — __cdecl, so the CALLER cleans up
- * and our stubs pop nothing; `Init` is the only one with an argument.
- */
-export const GOG_GALAXY_API_EXPORTS = {
-    init: '?Init@api@galaxy@@YAXABUInitOptions@12@@Z',
-    shutdown: '?Shutdown@api@galaxy@@YAXXZ',
-    processData: '?ProcessData@api@galaxy@@YAXXZ',
-    user: '?User@api@galaxy@@YAPAVIUser@12@XZ',
-    apps: '?Apps@api@galaxy@@YAPAVIApps@12@XZ',
-    stats: '?Stats@api@galaxy@@YAPAVIStats@12@XZ',
-    utils: '?Utils@api@galaxy@@YAPAVIUtils@12@XZ',
-} as const;
 
 /**
  * `galaxy::api::InitOptions` — the by-reference argument of `Init`. Not a layout we
@@ -207,7 +214,11 @@ const IStats = iface('IStats', [
  * Slot 1 Register(ListenerType, IGalaxyListener*) / slot 2 Unregister, two pushed args
  * each. This is the ONE sub-interface the title calls into, twelve times at start-up.
  */
-const IListenerRegistrar = iface('IListenerRegistrar', [1, 2, 2]);
+const IListenerRegistrar = facadeIface('IListenerRegistrar', [
+    [1, 'Destructor'],
+    [2, 'Register'],
+    [2, 'Unregister'],
+]);
 
 /**
  * IGalaxy slots 11 has no identified interface — it reads a second GalaxyPeer function
@@ -398,11 +409,139 @@ const IAppsFacade = facadeIface('IAppsFacade', [
     [2, 'GetCurrentGameLanguageCode', str('en-US')],
     [4, 'GetCurrentGameLanguageCodeCopy'],
 ]);
+/** galaxy::api::IFriends — FriendsFacade vftable 0x10897758, 41 slots. */
+const IFriendsFacade = facadeIface('IFriendsFacade', friendsSlots(true));
+
+/**
+ * galaxy::api::IUser of SDK 1.139 — PeerUserFacade vftable 0x1077e344, 28 slots. No launcher,
+ * Xbox Live, telemetry, authorization-code or OpenID sign-in, no refresh and ID tokens.
+ */
+const IUserFacade139 = facadeIface('IUserFacade139', [
+    [1, 'Destructor'],
+    [0, 'SignedIn'],
+    [1, 'GetGalaxyID', sret(8)],
+    [3, 'SignInCredentials'],
+    [2, 'SignInToken'],
+    [4, 'SignInSteam'],
+    [2, 'SignInGalaxy'],
+    [0, 'SignInUWP'],
+    [0, 'SignInPS4'],
+    [0, 'SignInXB1'],
+    [1, 'Slot10'],
+    [2, 'SignInServerKey'],
+    [0, 'SignOut'],
+    [3, 'RequestUserData'],
+    [2, 'IsUserDataAvailable'],
+    [3, 'GetUserData', str('')],
+    [5, 'GetUserDataCopy'],
+    [3, 'SetUserData'],
+    [2, 'GetUserDataCount'],
+    [7, 'GetUserDataByIndex'],
+    [2, 'DeleteUserData'],
+    [0, 'IsLoggedOn'],
+    [3, 'RequestEncryptedAppTicket'],
+    [3, 'GetEncryptedAppTicket'],
+    [0, 'GetSessionID'],
+    [0, 'GetAccessToken', str('')],
+    [2, 'GetAccessTokenCopy'],
+    [2, 'ReportInvalidAccessToken'],
+]);
+/** galaxy::api::IApps of SDK 1.139 — AppsFacade vftable 0x10783184, 4 slots. */
+const IAppsFacade139 = facadeIface('IAppsFacade139', [
+    [1, 'Destructor'],
+    [2, 'IsDlcInstalled'],
+    [2, 'GetCurrentGameLanguage', str('english')],
+    [4, 'GetCurrentGameLanguageCopy'],
+]);
+/** galaxy::api::IFriends of SDK 1.139 — FriendsFacade vftable 0x1077eb34, 39 slots. */
+const IFriendsFacade139 = facadeIface('IFriendsFacade139', friendsSlots(false));
+
+/** Both measured releases agree on IFriends, except for the two rich presence key getters. */
+function friendsSlots(richPresenceKeys: boolean): SlotSpec[] {
+    return [
+        [1, 'Destructor'],
+        [0, 'GetDefaultAvatarCriteria'],
+        [1, 'SetDefaultAvatarCriteria'],
+        [4, 'RequestUserInformation'],
+        [2, 'IsUserInformationAvailable'],
+        [0, 'GetPersonaName', str('')],
+        [2, 'GetPersonaNameCopy'],
+        [0, 'GetPersonaState'],
+        [2, 'GetFriendPersonaName', str('')],
+        [4, 'GetFriendPersonaNameCopy'],
+        [2, 'GetFriendPersonaState'],
+        [3, 'GetFriendAvatarUrl', str('')],
+        [5, 'GetFriendAvatarUrlCopy'],
+        [3, 'GetFriendAvatarImageID'],
+        [5, 'GetFriendAvatarImageRGBA'],
+        [3, 'IsFriendAvatarImageRGBAAvailable'],
+        [1, 'RequestFriendList'],
+        [2, 'IsFriend'],
+        [0, 'GetFriendCount'],
+        [2, 'GetFriendByIndex', sret(8)],
+        [3, 'SendFriendInvitation'],
+        [1, 'RequestFriendInvitationList'],
+        [1, 'RequestSentFriendInvitationList'],
+        [0, 'GetFriendInvitationCount'],
+        [3, 'GetFriendInvitationByIndex'],
+        [4, 'RespondToFriendInvitation'],
+        [3, 'DeleteFriend'],
+        [3, 'SetRichPresence'],
+        [2, 'DeleteRichPresence'],
+        [1, 'ClearRichPresence'],
+        [3, 'RequestRichPresence'],
+        [3, 'GetRichPresence', str('')],
+        [5, 'GetRichPresenceCopy'],
+        [2, 'GetRichPresenceCount'],
+        [7, 'GetRichPresenceByIndex'],
+        ...(richPresenceKeys ? [
+            [3, 'GetRichPresenceKeyByIndex', str('')],
+            [5, 'GetRichPresenceKeyByIndexCopy'],
+        ] satisfies SlotSpec[] : []),
+        [1, 'ShowOverlayInviteDialog'],
+        [4, 'SendInvitation'],
+        [2, 'FindUser'],
+        [2, 'IsUserInTheSameGame'],
+    ];
+}
+
+/** Which interface each getter of the free-function facade hands out in one SDK release. */
+export interface GogGalaxyRelease {
+    readonly major: number;
+    readonly minor: number;
+    readonly user: string;
+    readonly apps: string;
+    readonly friends: string;
+    readonly stats: string;
+    readonly utils: string;
+}
+
+/** Measured releases, oldest first. IStats and IUtils are the same in both. */
+export const GOG_GALAXY_RELEASES: readonly GogGalaxyRelease[] = [
+    { major: 1, minor: 139, user: 'IUserFacade139', apps: 'IAppsFacade139', friends: 'IFriendsFacade139',
+        stats: 'IStatsFacade', utils: 'IUtilsFacade' },
+    { major: 1, minor: 152, user: 'IUserFacade', apps: 'IAppsFacade', friends: 'IFriendsFacade',
+        stats: 'IStatsFacade', utils: 'IUtilsFacade' },
+];
+const NEWEST_RELEASE = GOG_GALAXY_RELEASES[GOG_GALAXY_RELEASES.length - 1]!;
+
+/**
+ * The measured release for a shipped Galaxy.dll: its own, else the newest one before it —
+ * slots move only when a release changes the interface — else the oldest we have.
+ */
+export function gogGalaxyReleaseFor(version: PeFileVersion | null): GogGalaxyRelease {
+    if (!version) return NEWEST_RELEASE;
+    const rank = (v: { major: number; minor: number }) => v.major * 0x10000 + v.minor;
+    let found = GOG_GALAXY_RELEASES[0]!;
+    for (const release of GOG_GALAXY_RELEASES) if (rank(release) <= rank(version)) found = release;
+    return found;
+}
 
 const INTERFACES: readonly InterfaceDescriptor[] = [
     IGalaxy, IErrorManager, IError,
     IUser, IFriends, IMatchmaking, INetworking, IStats, IListenerRegistrar, IGalaxyUnknown,
-    IUserFacade, IStatsFacade, IUtilsFacade, IAppsFacade,
+    IUserFacade, IStatsFacade, IUtilsFacade, IAppsFacade, IFriendsFacade,
+    IUserFacade139, IAppsFacade139, IFriendsFacade139,
 ];
 
 const gogGalaxyDescriptor: ModuleDescriptor = {
@@ -441,9 +580,27 @@ const singletons = new Map<string, number>();
 let lastCallFailed = false;
 /** The free-function generation's "the singletons exist" state — set by Init, cleared by Shutdown. */
 let apiInitialized = false;
+/** The facade layouts of the Galaxy.dll this bundle ships. */
+let release = NEWEST_RELEASE;
+/** IListenerRegistrar's table: listener type -> guest IGalaxyListener objects. */
+const listeners = new Map<number, Set<number>>();
+/** Answers the next ProcessData delivers, oldest first. */
+const pendingAnswers: ListenerCall[] = [];
 /** Backing store for the `const char*` slots, keyed by text. */
 const stringPool = new Map<string, number>();
 const ZERO_SRET = new Uint8Array(16);
+
+const LISTENER_TYPE_AUTH = 7;
+const AUTH_LISTENER_ON_FAILURE = 2;
+const AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE = 1;
+
+/** One virtual call on every listener of a type, and on the one its request named. */
+interface ListenerCall {
+    type: number;
+    requestListener: number;
+    slot: number;
+    args: number[];
+}
 
 /**
  * A C string in guest memory with a PROCESS-LIFETIME address. The SDK's `const char*`
@@ -468,7 +625,61 @@ export function resetGogGalaxyState(): void {
     singletons.clear();
     lastCallFailed = false;
     apiInitialized = false;
+    release = NEWEST_RELEASE;
+    listeners.clear();
+    pendingAnswers.length = 0;
     stringPool.clear();
+}
+
+/** Settle the facade layouts for a bundle; `version` is the shipped Galaxy.dll's, if it has one. */
+export function selectGogGalaxyRelease(version: PeFileVersion | null, path: string): void {
+    release = gogGalaxyReleaseFor(version);
+    const shipped = version ? `${version.major}.${version.minor}.${version.build}` : 'no version';
+    const measured = `${release.major}.${release.minor}`;
+    if (version && version.major === release.major && version.minor === release.minor) {
+        Logger.log(LogCategory.SYSTEM, `[Galaxy] ${path}: GOG SDK ${shipped}`);
+    } else {
+        Logger.warn(LogCategory.SYSTEM,
+            `[Galaxy] ${path}: GOG SDK ${shipped} is not a measured release — using the layouts of ${measured}. ` +
+            `A slot that moved in between pops the wrong number of arguments.`);
+    }
+}
+
+/** Run the listeners' methods as guest code, one after another, inside the suspended ProcessData. */
+function deliverAnswers(process: Process, ctx: unknown, answers: readonly ListenerCall[]): ThunkResult | number {
+    const queue = answers.flatMap((call) => {
+        const targets = new Set(listeners.get(call.type));
+        if (call.requestListener) targets.add(call.requestListener);
+        return [...targets].map((listener) => ({ call, listener }));
+    });
+    const callbacks = process.dispatcher.callbackManager;
+    let frameId = 0;
+    const next = (): number => {
+        for (let item = queue.shift(); item; item = queue.shift()) {
+            const { call, listener } = item;
+            // An earlier listener may have removed and freed this one.
+            if (listener !== call.requestListener && !listeners.get(call.type)?.has(listener)) continue;
+            const vtable = Mem.readUint32(listener) ?? 0;
+            const method = vtable ? (Mem.readUint32(vtable + call.slot * 4) ?? 0) : 0;
+            if (!method) {
+                Logger.warn(LogCategory.SYSTEM, `[Galaxy] listener 0x${listener.toString(16)} of type ${call.type} has no method ${call.slot}`);
+                continue;
+            }
+            const { callbackId } = callbacks.invokeCallback(method, call.args, 0, () => (next() ? null : 0), false,
+                `Galaxy listener type ${call.type}`, frameId, { thisPtr: listener });
+            if (callbackId) return callbackId;
+        }
+        return 0;
+    };
+    if (queue.length === 0) return 0;
+    frameId = callbacks.saveSuspendedThunkContext(ctx, 0, 'Galaxy ProcessData');
+    if (!frameId) return 0;
+    const callbackId = next();
+    if (!callbackId) {
+        callbacks.abandonSuspendedFrame(frameId);
+        return 0;
+    }
+    return { value: 0, suspendedForCallback: true, callbackId, stackCleanup: 0 };
 }
 
 export function createGogGalaxyExports(process: Process): Record<string, ThunkImplementation> {
@@ -561,28 +772,60 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     // pointer to one, and handing the same object back on a later Init costs nothing.
     exports[GOG_GALAXY_API_EXPORTS.shutdown] = () => {
         apiInitialized = false;
+        pendingAnswers.length = 0;
         lastCallFailed = false;
         return 0;
     };
 
-    // The per-frame pump. Locally there is no client traffic to dispatch and no listener
-    // registered through us, so it does nothing — but it must stay cheap: titles call it
-    // once per frame, some once per subsystem per frame.
-    exports[GOG_GALAXY_API_EXPORTS.processData] = () => 0;
+    exports['IListenerRegistrar_Register'] = (_ctx, _mem, args) => {
+        const type = args[0] >>> 0, listener = args[1] >>> 0;
+        let ofType = listeners.get(type);
+        if (!ofType) listeners.set(type, ofType = new Set());
+        if (listener) ofType.add(listener);
+        lastCallFailed = false;
+        return 0;
+    };
+    exports['IListenerRegistrar_Unregister'] = (_ctx, _mem, args) => {
+        listeners.get(args[0] >>> 0)?.delete(args[1] >>> 0);
+        lastCallFailed = false;
+        return 0;
+    };
+    for (const { user } of GOG_GALAXY_RELEASES) {
+        for (const m of GOG_GALAXY_INTERFACES.find((d) => d.name === user)!.methods) {
+            if (!m.name.startsWith('SignIn')) continue;
+            const last = m.params.length - 1;
+            exports[`${user}_${m.name}`] = (_ctx, _mem, args) => {
+                pendingAnswers.push({
+                    type: LISTENER_TYPE_AUTH, requestListener: last < 0 ? 0 : args[last] >>> 0,
+                    slot: AUTH_LISTENER_ON_FAILURE, args: [AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE],
+                });
+                lastCallFailed = false;
+                return 0;
+            };
+        }
+    }
+
+    // The per-frame pump. It must stay cheap: titles call it once per frame, some once per
+    // subsystem per frame.
+    exports[GOG_GALAXY_API_EXPORTS.processData] = (ctx) =>
+        (pendingAnswers.length === 0 ? 0 : deliverAnswers(process, ctx, pendingAnswers.splice(0)));
 
     // The getters are a read of the singleton with a NULL check, not a throwing accessor:
     // `mov eax,[g]; test eax,eax; je -> xor eax,eax`. So NULL before Init and after
     // Shutdown is the SHIPPED behaviour, not a decline of ours, and answering an object
     // there would be the invention.
-    const apiGetter = (target: string) => () => {
+    const apiGetter = (target: 'user' | 'apps' | 'friends' | 'stats' | 'utils') => () => {
         if (!apiInitialized) return 0;
         lastCallFailed = false;
-        return objectFor(target);
+        return objectFor(release[target]);
     };
-    exports[GOG_GALAXY_API_EXPORTS.user] = apiGetter('IUserFacade');
-    exports[GOG_GALAXY_API_EXPORTS.apps] = apiGetter('IAppsFacade');
-    exports[GOG_GALAXY_API_EXPORTS.stats] = apiGetter('IStatsFacade');
-    exports[GOG_GALAXY_API_EXPORTS.utils] = apiGetter('IUtilsFacade');
+    exports[GOG_GALAXY_API_EXPORTS.user] = apiGetter('user');
+    exports[GOG_GALAXY_API_EXPORTS.apps] = apiGetter('apps');
+    exports[GOG_GALAXY_API_EXPORTS.friends] = apiGetter('friends');
+    exports[GOG_GALAXY_API_EXPORTS.stats] = apiGetter('stats');
+    exports[GOG_GALAXY_API_EXPORTS.utils] = apiGetter('utils');
+    // A function-local static in the SDK, so listeners can register before Init.
+    exports[GOG_GALAXY_API_EXPORTS.listenerRegistrar] = () => objectFor('IListenerRegistrar');
 
     // …and the slots where 0 is not a value the real method can return. Installed AFTER
     // the blanket no-op loop above, which is what makes that loop's "answer 0" a decision

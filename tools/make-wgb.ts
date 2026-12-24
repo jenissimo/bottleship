@@ -10,12 +10,22 @@
  *   bun tools/make-wgb.ts <game-dir> <output.wgb> [options]
  *
  * Required:
- *   <game-dir>      Directory whose contents become rom/ inside the bundle.
+ *   <game-dir>      The game's own directory. Its contents go to --install-dir on C:.
  *   <output.wgb>    Destination .wgb file path.
  *
  * Options:
  *   --order <profile>    Store files in first-access order from a harness .wgb.profile
  *   --content-addressed  Write a copy named <name>.<sha256>.wgb for immutable hosting
+ *   --install-dir <path>  Guest directory of the game (default: C:\Games\<game id>, e.g.
+ *                         C:\Games\gog-1482504285). Never the root unless you ask for it:
+ *                         on Windows no game is installed there, and one that tells its own
+ *                         folder from the rest of the disk by a path prefix then takes
+ *                         My Documents and Windows for its own. --install-dir "C:\" is for
+ *                         a bundle whose saves already hold root paths.
+ *                         `{app}` in --args, --cd-path, --working-dir, --reg-install and
+ *                         --reg-value stands for this directory.
+ *   --drive <dir>         A tree that belongs to the drive, not to the game: its contents
+ *                         become C:\ (Windows\System32, Program Files, My Documents).
  *   --name <str>          Display name  (default: basename of game-dir)
  *   --game-id <str>       Stable container/save key, namespaced "<scheme>:<id>"
  *                         (gog:<productId> | steam:<appid> | app:<reverse-dns> | byo:<hex>).
@@ -29,9 +39,10 @@
  *   --os     win95|win98|winnt|win2k|winxp  OS version preset (default: win98)
  *   --reg-hive  HKLM|HKCU      Registry hive for InstallPath key (default: HKLM)
  *   --reg-path  <str>     Registry key path, backslash-separated (default: none)
- *   --reg-install <str>   Value data for the install-path key (default: C:\)
+ *   --reg-install <str>   Value data for the install-path key (default: the install dir).
+ *                         Given without --install-dir, the files stay in the root of C:.
  *   --reg-value <n=v>     Extra REG_SZ value under --reg-path, repeatable:
- *                         --reg-value "War3CD=D:\\" --reg-value "Program=C:\game.exe".
+ *                         --reg-value "War3CD=D:\\" --reg-value "Program={app}\game.exe".
  *                         One InstallPath is not enough for an installer that wrote several.
  *                         Requires --reg-path; a duplicate value name is an error.
  *   --reg-import <file>   Import a registry file (repeatable) — the keys an installer or a
@@ -46,7 +57,7 @@
  *   --reg-name <str>      Value NAME for it (default: InstallPath). Titles differ —
  *                         GTA III reads HKLM\SOFTWARE\Rockstar Games\GTA 3\InstallDir.
  *   --cd-path <str>       Guest path the CD-ROM drive (D:\) aliases to, for a title that
- *                         still checks for its disc. Usually "C:\" (the install root).
+ *                         still checks for its disc. Usually "{app}" (the install dir).
  *   --cd-label <str>      Volume label of that disc, as GetVolumeInformation reports it for
  *                         D:\ — what a title that checks its disc by label compares against.
  *   --app-dir-dlls <list> Comma/semicolon-separated DLL names whose copy IN THE GAME
@@ -66,7 +77,7 @@
  *   --working-dir <path>  Guest cwd at boot when it is NOT the entrypoint's folder —
  *                         an engine module a launcher starts inherits the LAUNCHER's
  *                         directory and resolves its data paths against it. Example:
- *                         --working-dir "C:\\" for an exe that lives under Data\.
+ *                         --working-dir "{app}" for an exe that lives under Data\.
  *   --skip-video          Set emulator.skipVideo=true
  *   --file-times          Stamp each file's mtime into the bundle as its last-write time.
  *                         Only for a game-dir whose mtimes are the real ones (a copied
@@ -112,6 +123,7 @@ import { ZipStoreWriter } from './internal/zip-store-writer';
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from '@bottleship/formats/wgb/container-id';
 import { parseRegFile, mergeRegSeeds, type RegSeed } from '@bottleship/formats/reg';
 import { parseSdb, validateRedirects, virtualRegistryRedirects, type ExeRegistryRedirect } from '@bottleship/formats/sdb';
+import { DRIVE_FOLDERS, defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from '@bottleship/repack/installer-layout';
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -225,8 +237,6 @@ if (!exeName) {
 
 // Build manifest — JSON.stringify handles all escaping correctly
 const name       = get('--name') ?? basename(gameDir);
-const args       = get('--args');
-const workingDir = get('--working-dir');
 const width      = parseInt(get('--width')  ?? '640', 10);
 const height     = parseInt(get('--height') ?? '480', 10);
 const bpp        = parseInt(get('--bpp')    ?? '16',  10);
@@ -239,64 +249,119 @@ if (!osVer) {
 }
 
 // Container identity (WGB v2). Explicit --game-id wins; otherwise derive app:<slug(name)> + warn.
-const entrypoint = `rom/${exeName}`;
 let gameId = get('--game-id');
 if (gameId && !isValidGameId(gameId)) {
     console.error(`Error: invalid --game-id "${gameId}". Use "<scheme>:<id>" with scheme in {${KNOWN_GAME_ID_SCHEMES.join(', ')}}.`);
     process.exit(1);
 }
 if (!gameId) {
-    gameId = deriveGameId({ name, entrypoint });
+    gameId = deriveGameId({ name, entrypoint: `rom/${exeName}` });
     console.warn(`⚠ no --game-id given; defaulting to "${gameId}". Prefer an explicit stable id (it is the save key).`);
 }
+
+// Where the game lives in the guest. A recipe that names a registry install path but no
+// directory was written for the root layout, and keeps it.
+let installDir: string;
+try {
+    installDir = normalizeInstallDir(get('--install-dir') ?? (get('--reg-install') !== undefined ? 'C:\\' : defaultGameDir(gameId)));
+} catch (err) {
+    console.error(`Error: --install-dir: ${(err as Error).message}`);
+    process.exit(1);
+}
+const inRoot = installDir === 'C:\\';
+const romPrefix = romPrefixOf(installDir);
+const entrypoint = romPrefix + exeName.replace(/\\/g, '/');
+/** `{app}` in a flag's text is the install directory, without a trailing backslash. */
+const expandApp = (text: string) => text.replace(/\{app\}/gi, () => installDir.replace(/\\$/, ''));
+const guestPath = (text: string | undefined) => text === undefined ? undefined : installerGuestPath(installDir, text);
+const args       = get('--args') === undefined ? undefined : expandApp(get('--args')!);
+const workingDir = guestPath(get('--working-dir'));
 
 // Scan the game dir up-front: collect rom/ file entries AND auto-detect empty
 // directories the installer left (ZIP drops them). Explicit --create-dirs are
 // merged on top — belt and suspenders for authors who know the paths.
 const romFiles = new Map<string, string>();
 const emptyDirs = new Set<string>();
-collectGameFiles(gameDir, 'rom/', romFiles, emptyDirs);
+collectGameFiles(gameDir, romPrefix, romFiles, emptyDirs);
+
+// Inside the game directory the drive's own folders would land beside the game, where neither
+// the loader nor the game looks for them.
+const misplaced = inRoot ? [] : DRIVE_FOLDERS.filter((d) => existsSync(join(gameDir, d)));
+if (misplaced.length > 0) {
+    console.error(`Error: ${misplaced.join(', ')} in the game directory belong(s) to the drive. Move it to a directory ` +
+        'of its own and pass that with --drive.');
+    process.exit(1);
+}
+const driveDir = get('--drive');
+if (driveDir !== undefined) {
+    if (!existsSync(driveDir)) {
+        console.error(`Error: --drive directory not found: ${driveDir}`);
+        process.exit(1);
+    }
+    const driveFiles = new Map<string, string>();
+    const driveEmptyDirs = new Set<string>();
+    collectGameFiles(driveDir, 'rom/', driveFiles, driveEmptyDirs);
+    const taken = new Set([...romFiles.keys()].map((k) => k.toLowerCase()));
+    for (const [zipName, full] of driveFiles) {
+        if (taken.has(zipName.toLowerCase())) {
+            console.error(`Error: --drive: ${zipName.slice(4)} is also in the game directory`);
+            process.exit(1);
+        }
+        romFiles.set(zipName, full);
+    }
+    for (const d of driveEmptyDirs) emptyDirs.add(`C:\\${d}`);
+}
+if (![...romFiles.keys()].some((k) => k.toLowerCase() === entrypoint.toLowerCase())) {
+    console.error(`Error: --exe ${exeName} is not a file in the game directory`);
+    process.exit(1);
+}
+/** A bundle entry as the author knows it: relative to the game directory, or to the drive. */
+const shownName = (zipName: string) => zipName.slice(zipName.startsWith(romPrefix) ? romPrefix.length : 4);
 
 const explicitCreateDirs = (get('--create-dirs') ?? '')
     .split(/[,;]/)
     .map((d) => d.trim().replace(/\//g, '\\').replace(/^\\+|\\+$/g, ''))
     .filter((d) => d.length > 0);
 
-const createDirs = [...new Set([...explicitCreateDirs, ...emptyDirs])].sort();
+const createDirs = [...new Set([...explicitCreateDirs, ...emptyDirs].map((d) => inRoot ? d : installerGuestPath(installDir, d)))].sort();
 
 // Files an installer SCRIPT makes by copying one it shipped (a selected language pack, a
 // config cloned from a template). They are in no cabinet, so an extraction never has them,
 // and the game that reads the copy finds nothing. Stored as their own entries — on disk
 // after a real install they are independent files the game may later rewrite.
 const romKeyByLower = new Map([...romFiles.keys()].map((k) => [k.toLowerCase(), k]));
-const toRomName = (p: string) => `rom/${p.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+const toRomName = (p: string) => `${romPrefix}${p.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
 for (const pair of getAll('--copy')) {
     const eq = pair.indexOf('=');
     const src = eq > 0 ? toRomName(pair.slice(0, eq)) : '';
     const dst = eq > 0 ? toRomName(pair.slice(eq + 1)) : '';
-    if (!src || dst === 'rom/' || src.split('/').includes('..') || dst.split('/').includes('..')) {
+    if (!src || dst === romPrefix || src.split('/').includes('..') || dst.split('/').includes('..')) {
         console.error(`Error: --copy expects SRC=DST relative to the game directory, got "${pair}"`);
         process.exit(1);
     }
     const srcKey = romKeyByLower.get(src.toLowerCase());
     if (!srcKey) {
-        console.error(`Error: --copy ${pair}: source ${src.slice(4)} is not a file in the game directory`);
+        console.error(`Error: --copy ${pair}: source ${shownName(src)} is not a file in the game directory`);
         process.exit(1);
     }
     // Guest paths are case-insensitive: a second entry differing only in case would shadow one.
     if (romKeyByLower.has(dst.toLowerCase())) {
-        console.error(`Error: --copy ${pair}: ${dst.slice(4)} already exists in the bundle`);
+        console.error(`Error: --copy ${pair}: ${shownName(dst)} already exists in the bundle`);
         process.exit(1);
     }
     romFiles.set(dst, romFiles.get(srcKey)!);
     romKeyByLower.set(dst.toLowerCase(), dst);
-    console.log(`  copy:       ${srcKey.slice(4)} -> ${dst.slice(4)}`);
+    console.log(`  copy:       ${shownName(srcKey)} -> ${shownName(dst)}`);
 }
 
 // Where the CD-ROM drive (D:\) points. A retail install still expects its disc — GTA III
 // hunts for a DRIVE_CDROM whose AUDIO\HEAD.WAV opens — so a bundle packed from an install
 // must say which guest path stands in for the disc, usually the install root itself.
-const cdPath = get('--cd-path');
+const cdPath = guestPath(get('--cd-path'));
+if (cdPath && /^c:\\*$/i.test(cdPath) && !inRoot) {
+    console.error(`Error: --cd-path ${cdPath}: the game is in ${installDir}, not in the root; pass --cd-path "{app}"`);
+    process.exit(1);
+}
 // The disc's volume label — what a retail title compares GetVolumeInformation against.
 const cdLabel = get('--cd-label');
 
@@ -314,7 +379,7 @@ const sdbArgs = getAll('--sdb');
 const sdbEntries = [...romFiles.keys()].filter((p) => /\.sdb$/i.test(p));
 const selectedSdb = new Map<string, string>();
 for (const rel of sdbArgs) {
-    const wanted = `rom/${rel.replace(/\\/g, '/').replace(/^\/+/, '')}`.toLowerCase();
+    const wanted = `${romPrefix}${rel.replace(/\\/g, '/').replace(/^\/+/, '')}`.toLowerCase();
     const zipName = [...romFiles.keys()].find((p) => p.toLowerCase() === wanted);
     if (!zipName) {
         console.error(`Error: --sdb ${rel}: no such file in the game directory`);
@@ -325,7 +390,7 @@ for (const rel of sdbArgs) {
 for (const zipName of sdbEntries) {
     if (selectedSdb.has(zipName)) continue;
     console.log(`  shim db:    ${zipName} found, not applied (Windows applies a game's own shim database only ` +
-        `once its installer registers it with sdbinst). If it does, pass --sdb "${zipName.slice('rom/'.length)}"`);
+        `once its installer registers it with sdbinst). If it does, pass --sdb "${shownName(zipName)}"`);
 }
 const shippedExes = new Set([...romFiles.keys()].filter((p) => /\.exe$/i.test(p)).map((p) => basename(p).toLowerCase()));
 const sdbRules: ExeRegistryRedirect[] = [];
@@ -334,7 +399,7 @@ for (const [zipName, full] of selectedSdb) {
     try {
         exes = parseSdb(readFileSync(full));
     } catch (err) {
-        console.error(`Error: --sdb ${zipName.slice('rom/'.length)} is not a readable shim database (${err})`);
+        console.error(`Error: --sdb ${shownName(zipName)} is not a readable shim database (${err})`);
         process.exit(1);
     }
     for (const exe of exes) {
@@ -424,7 +489,10 @@ if (workingDir) (manifest.emulator as any).workingDir = workingDir;
 // Build registry — JSON.stringify guarantees \\ escaping of backslashes
 const regPath    = get('--reg-path');
 const regHive    = get('--reg-hive') ?? 'HKLM';
-const regInstall = get('--reg-install') ?? 'C:\\';
+const regInstall = expandApp(get('--reg-install') ?? installDir);
+if (get('--install-dir') === undefined && !/^c:\\*$/i.test(regInstall)) {
+    if (inRoot) console.warn(`Warning: --reg-install says ${regInstall}, but without --install-dir the files are in C:\\`);
+}
 
 // Additional REG_SZ values under the same key. One install-path value is not enough for a
 // title whose installer wrote several (Warcraft III reads Program AND War3CD alongside
@@ -435,7 +503,7 @@ const extraRegValues = getAll('--reg-value').map((pair) => {
         console.error(`Error: --reg-value expects NAME=DATA, got "${pair}"`);
         process.exit(1);
     }
-    return { name: pair.slice(0, eq), type: 'REG_SZ', data: pair.slice(eq + 1) };
+    return { name: pair.slice(0, eq), type: 'REG_SZ', data: expandApp(pair.slice(eq + 1)) };
 });
 
 // A drop that came from an installer or a Wine prefix ships its keys as .reg text, which is
@@ -541,7 +609,8 @@ if (has('--content-addressed')) {
 
 console.log(`Created ${output} (${entryCount} files, ${(bytes / 1024 / 1024).toFixed(1)} MB)`);
 console.log(`  name:       ${name}`);
-console.log(`  entrypoint: rom/${exeName}`);
+console.log(`  entrypoint: ${entrypoint}`);
+console.log(`  guest dir:  ${installDir}`);
 console.log(`  resolution: ${width}x${height}x${bpp}`);
 console.log(`  os:         ${osKey} (${osVer.major}.${osVer.minor}.${osVer.build})`);
 for (const seed of importedSeeds) {

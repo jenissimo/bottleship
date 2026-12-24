@@ -14,8 +14,9 @@ import { Marshaler } from '../../../core/memory/marshaler';
 import { APIRegistry } from '../../../core/api-registry';
 import { hleImageBase } from '../../../core/hle-module-images';
 import { resolveThunkedDllAlias } from '../../../core/dll-aliases';
-import { findResourceInPE, getFirstResourceId } from '../resource';
-import { asBufferSource } from '../../../../dom-buffer';
+import {
+    parseManifestDependencies, readManifestBeside, readManifestFromModule, type AssemblyIdentity,
+} from '../../../core/side-by-side';
 
 const ERROR_INVALID_PARAMETER = 87;
 const ERROR_SXS_SECTION_NOT_FOUND = 14100;
@@ -26,10 +27,6 @@ const ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID = 0x00000002;
 const ACTCTX_FLAG_RESOURCE_NAME_VALID = 0x00000008;
 const ACTCTX_FLAG_SET_PROCESS_DEFAULT = 0x00000010;
 const ACTCTX_FLAG_HMODULE_VALID = 0x00000020;
-
-const RT_MANIFEST = 24;
-const CREATEPROCESS_MANIFEST_RESOURCE_ID = 1;
-const ISOLATIONAWARE_MANIFEST_RESOURCE_ID = 2;
 
 const ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION = 1;
 const ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION = 2;
@@ -48,14 +45,6 @@ function readU32(addr: number): number {
     return Mem.readUint32(addr) ?? 0;
 }
 
-interface ParsedAssembly {
-    name: string;
-    version: string;
-    publicKeyToken: string;
-    processorArchitecture: string;
-    type: string;
-}
-
 interface DllRedirect {
     dllBaseName: string;
     redirectPath: string;
@@ -66,7 +55,7 @@ interface DllRedirect {
 interface ActivationContextRecord {
     handle: number;
     refcount: number;
-    assemblies: ParsedAssembly[];
+    assemblies: AssemblyIdentity[];
     assemblyKeys: string[];
     dllRedirects: DllRedirect[];
     assemblySectionBlob: number;
@@ -137,7 +126,7 @@ function isIntResource(ptr: number): boolean {
     return p > 0 && p <= 0xffff;
 }
 
-function buildAssemblyKey(asm: ParsedAssembly): string {
+function buildAssemblyKey(asm: AssemblyIdentity): string {
     const parts: string[] = [asm.name];
     if (asm.processorArchitecture) parts.push(`processorArchitecture="${asm.processorArchitecture}"`);
     if (asm.publicKeyToken) parts.push(`publicKeyToken="${asm.publicKeyToken}"`);
@@ -146,64 +135,15 @@ function buildAssemblyKey(asm: ParsedAssembly): string {
     return parts.join(',');
 }
 
-function buildSxSRedirectPath(asm: ParsedAssembly, dllFile: string): string {
+/** Where the loader takes the DLL from; a WinSxS-shaped path when an HLE module stands for it. */
+function buildSxSRedirectPath(asm: AssemblyIdentity, dllFile: string): string {
+    const shipped = System.getInstance().process?.loader?.sideBySidePath(dllFile);
+    if (shipped) return shipped;
     const arch = asm.processorArchitecture || 'x86';
     const token = asm.publicKeyToken || '1fc8b3b9a1e18e3b';
     const version = asm.version || '9.0.21022.8';
     const folder = `${arch}_${asm.name}_${token}_${version}_x-ww_0`;
     return `C:\\WINDOWS\\WinSxS\\${folder}\\${dllFile}`;
-}
-
-function parseAssemblyIdentityAttributes(attrs: string): ParsedAssembly {
-    const read = (key: string): string => {
-        const m = attrs.match(new RegExp(`${key}\\s*=\\s*"([^"]*)"`, 'i'));
-        return m?.[1] ?? '';
-    };
-    return {
-        name: read('name'),
-        version: read('version'),
-        publicKeyToken: read('publicKeyToken'),
-        processorArchitecture: read('processorArchitecture'),
-        type: read('type'),
-    };
-}
-
-function parseManifestDependencies(xml: string): ParsedAssembly[] {
-    const deps: ParsedAssembly[] = [];
-    const depRe = /<dependentAssembly>[\s\S]*?<\/dependentAssembly>/gi;
-    let block: RegExpExecArray | null;
-    while ((block = depRe.exec(xml)) !== null) {
-        const idMatch = block[0].match(/<assemblyIdentity\s+([^>/]+)\/?>/i);
-        if (!idMatch) continue;
-        const asm = parseAssemblyIdentityAttributes(idMatch[1]);
-        if (asm.name) deps.push(asm);
-    }
-    return deps;
-}
-
-function readManifestFromModule(mem: Uint8Array, moduleBase: number, resourceId?: number): string | null {
-    const tryIds: number[] = [];
-    if (resourceId !== undefined) tryIds.push(resourceId);
-    if (!tryIds.includes(CREATEPROCESS_MANIFEST_RESOURCE_ID)) {
-        tryIds.push(CREATEPROCESS_MANIFEST_RESOURCE_ID);
-    }
-    if (!tryIds.includes(ISOLATIONAWARE_MANIFEST_RESOURCE_ID)) {
-        tryIds.push(ISOLATIONAWARE_MANIFEST_RESOURCE_ID);
-    }
-    const first = getFirstResourceId(mem, moduleBase, RT_MANIFEST);
-    if (first !== null && !tryIds.includes(first)) tryIds.push(first);
-
-    for (const id of tryIds) {
-        const entry = findResourceInPE(mem, moduleBase, RT_MANIFEST, id);
-        if (!entry) continue;
-        const start = entry.moduleBase + entry.dataRVA;
-        const bytes = mem.subarray(start, start + entry.size);
-        let text = new TextDecoder('utf-8').decode(asBufferSource(bytes));
-        if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-        text = text.replace(/^\uFEFF/, '').trim();
-        if (text.length > 0) return text;
-    }
-    return null;
 }
 
 function resolveModuleBaseFromActCtx(mem: Uint8Array, wide: boolean, pActCtx: number): number {
@@ -249,7 +189,7 @@ function readActCtxResourceId(mem: Uint8Array, wide: boolean, pActCtx: number): 
     return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function assembliesToRedirects(assemblies: ParsedAssembly[]): DllRedirect[] {
+function assembliesToRedirects(assemblies: AssemblyIdentity[]): DllRedirect[] {
     const redirects: DllRedirect[] = [];
     const seen = new Set<string>();
 
@@ -320,7 +260,7 @@ function buildDllRedirectBlob(mem: Uint8Array, redirect: DllRedirect): number {
 
 function buildAssemblySectionBlob(
     mem: Uint8Array,
-    assemblies: ParsedAssembly[],
+    assemblies: AssemblyIdentity[],
     keys: string[]
 ): { base: number; size: number } {
     if (assemblies.length === 0) return { base: 0, size: 0 };
@@ -641,7 +581,9 @@ export async function ensureProcessDefaultActivationContext(
     if (processDefaultActCtx && contextsByHandle.has(processDefaultActCtx)) return;
 
     const embedded = readManifestFromModule(mem, exeBase);
-    const external = embedded ? undefined : await readExternalManifest(exeBase);
+    const { process, fileSystem } = System.getInstance();
+    const exePath = process?.moduleRegistry?.getByBase(exeBase)?.path;
+    const external = embedded || !exePath ? undefined : await readManifestBeside(fileSystem, exePath);
     const manifestXml = embedded ?? external;
     if (!manifestXml) return;
 
@@ -655,24 +597,6 @@ export async function ensureProcessDefaultActivationContext(
     Mem.writeUint32(fakeActCtx + 28, exeBase);
 
     await createActivationContext(mem, fakeActCtx, false, external);
-}
-
-export async function readExternalManifest(exeBase: number): Promise<string | undefined> {
-    const system = System.getInstance();
-    const path = system.process?.moduleRegistry?.getByBase?.(exeBase)?.path;
-    const fs = system.fileSystem as unknown as {
-        open(path: string, access: number, disposition: number): Promise<unknown>;
-        getFileSize(path: string): number;
-        read(handle: unknown, size: number): Promise<Uint8Array | null>;
-    } | undefined;
-    if (!path || !fs) return undefined;
-    const manifestPath = `${path}.manifest`.replace(/\\/g, '/');
-    const handle = await fs.open(manifestPath, 0x80000000, 3);
-    if (!handle) return undefined;
-    const size = fs.getFileSize(manifestPath);
-    const bytes = size > 0 ? await fs.read(handle, size) : null;
-    if (!bytes || bytes.length === 0) return undefined;
-    return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
 }
 
 export function createActCtxExports(): Record<string, ThunkImplementation> {

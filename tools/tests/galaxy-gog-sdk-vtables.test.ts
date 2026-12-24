@@ -10,16 +10,20 @@
  * missing baseline cannot make it vacuous.
  */
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
-    GOG_GALAXY_API_EXPORTS,
-    GOG_GALAXY_EXPORTS,
+    createGogGalaxyExports,
     GOG_GALAXY_INIT_OPTIONS_SIZE,
     GOG_GALAXY_INTERFACE_LAYOUTS,
     GOG_GALAXY_INTERFACES,
+    GOG_GALAXY_RELEASES,
     GOG_GALAXY_SLOT_RETURNS,
+    gogGalaxyReleaseFor,
+    resetGogGalaxyState,
 } from "../../src/worker/modules/galaxy/gog-sdk";
+import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from "../../src/worker/modules/galaxy/gog-exports";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 /** GalaxyFactory generation — Galaxy.dll of Worms World Party (see gog-sdk.ts). */
 const FACTORY_LAYOUTS: Record<string, number[]> = {
@@ -47,10 +51,25 @@ const API_LAYOUTS: Record<string, number[]> = {
     ],
     IUtilsFacade: [1, 3, 3, 1, 7, 1, 0, 0, 1, 0],
     IAppsFacade: [1, 2, 3, 2, 4, 2, 4],
+    IFriendsFacade: [
+        1, 0, 1, 4, 2, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 1, 2, 0, 2, 3,
+        1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 3, 5, 1, 4, 2, 2,
+    ],
 };
 
+/** The same generation, SDK 1.139.2 — Galaxy.dll of Batman: Arkham Asylum GOTY. */
+const API_139_LAYOUTS: Record<string, number[]> = {
+    IUserFacade139: [1, 0, 1, 3, 2, 4, 2, 0, 0, 0, 1, 2, 0, 3, 2, 3, 5, 3, 2, 7, 2, 0, 3, 3, 0, 0, 2, 2],
+    IAppsFacade139: [1, 2, 2, 4],
+    IFriendsFacade139: [
+        1, 0, 1, 4, 2, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 1, 2, 0, 2, 3,
+        1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 1, 4, 2, 2,
+    ],
+};
+const ALL_LAYOUTS = { ...FACTORY_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS };
+
 describe("GOG Galaxy vtable layouts", () => {
-    for (const [name, args] of Object.entries({ ...FACTORY_LAYOUTS, ...API_LAYOUTS })) {
+    for (const [name, args] of Object.entries(ALL_LAYOUTS)) {
         test(`${name} publishes ${args.length} slots with the measured arities`, () => {
             const published = GOG_GALAXY_INTERFACE_LAYOUTS[name];
             expect(published).toBeDefined();
@@ -61,7 +80,7 @@ describe("GOG Galaxy vtable layouts", () => {
 
     test("every published interface is pinned here", () => {
         expect(Object.keys(GOG_GALAXY_INTERFACE_LAYOUTS).sort())
-            .toEqual([...Object.keys(FACTORY_LAYOUTS), ...Object.keys(API_LAYOUTS)].sort());
+            .toEqual(Object.keys(ALL_LAYOUTS).sort());
     });
 
     test("slot 0 is MSVC's scalar deleting destructor everywhere — one pushed flag", () => {
@@ -75,6 +94,42 @@ describe("GOG Galaxy vtable layouts", () => {
     test("the api generation's IUser is not the factory generation's", () => {
         expect(GOG_GALAXY_INTERFACE_LAYOUTS.IUserFacade)
             .not.toEqual(GOG_GALAXY_INTERFACE_LAYOUTS.IUser as number[]);
+    });
+});
+
+describe("GOG Galaxy SDK releases", () => {
+    const at = (major: number, minor: number, build = 0) => gogGalaxyReleaseFor({ major, minor, build, revision: 0 });
+    const slot = (iface: string, index: number) => {
+        const method = GOG_GALAXY_INTERFACES.find((d) => d.name === iface)!.methods[index]!;
+        return [method.name, method.params.length];
+    };
+
+    test("each measured DLL gets its own layouts", () => {
+        expect(at(1, 139, 2).user).toBe("IUserFacade139");
+        expect(at(1, 152, 6).user).toBe("IUserFacade");
+    });
+
+    test("an unmeasured release takes the newest measured one before it", () => {
+        expect(at(1, 145).user).toBe("IUserFacade139");
+        expect(at(1, 160).user).toBe("IUserFacade");
+        expect(at(2, 0).user).toBe("IUserFacade");
+        expect(at(1, 100).user).toBe("IUserFacade139");
+        expect(gogGalaxyReleaseFor(null).user).toBe("IUserFacade");
+    });
+
+    test("every release names published interfaces", () => {
+        for (const { user, apps, friends, stats, utils } of GOG_GALAXY_RELEASES) {
+            for (const name of [user, apps, friends, stats, utils]) expect(GOG_GALAXY_INTERFACE_LAYOUTS[name]).toBeDefined();
+        }
+    });
+
+    // The two calls of a real 1.139 client whose slot belongs to another method in 1.152.
+    test("the slots a 1.139 client calls are the methods it means", () => {
+        const old = at(1, 139, 2), current = at(1, 152, 6);
+        expect(slot(old.user, 6)).toEqual(["SignInGalaxy", 2]);
+        expect(slot(current.user, 6)).toEqual(["SignInSteam", 4]);
+        expect(slot(old.apps, 2)).toEqual(["GetCurrentGameLanguage", 2]);
+        expect(slot(current.apps, 2)).toEqual(["IsDlcOwned", 3]);
     });
 });
 
@@ -107,6 +162,18 @@ const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: numbe
     // site in the image, and this is it.
     IAppsFacade_GetCurrentGameLanguage: { kind: "str", text: "english" },
     IAppsFacade_GetCurrentGameLanguageCode: { kind: "str", text: "en-US" },
+    IUserFacade139_GetGalaxyID: { kind: "sret", bytes: 8 },
+    IUserFacade139_GetUserData: { kind: "str", text: "" },
+    IUserFacade139_GetAccessToken: { kind: "str", text: "" },
+    IAppsFacade139_GetCurrentGameLanguage: { kind: "str", text: "english" },
+    ...Object.fromEntries(["IFriendsFacade", "IFriendsFacade139"].flatMap((iface) => [
+        [`${iface}_GetPersonaName`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendPersonaName`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendAvatarUrl`, { kind: "str", text: "" }],
+        [`${iface}_GetFriendByIndex`, { kind: "sret", bytes: 8 }],
+        [`${iface}_GetRichPresence`, { kind: "str", text: "" }],
+    ])),
+    IFriendsFacade_GetRichPresenceKeyByIndex: { kind: "str", text: "" },
 };
 
 describe("GOG Galaxy slot return kinds", () => {
@@ -146,10 +213,12 @@ describe("GOG Galaxy slot return kinds", () => {
 describe("GOG Galaxy exports", () => {
     const declared = new Map(galaxyModule.functions.map((f) => [f.name, f]));
 
-    test("the 7 free-function names the api generation imports are declared", () => {
+    test("the 9 free-function names the api generation imports are declared", () => {
         expect(Object.values(GOG_GALAXY_API_EXPORTS).sort()).toEqual([
             "?Apps@api@galaxy@@YAPAVIApps@12@XZ",
+            "?Friends@api@galaxy@@YAPAVIFriends@12@XZ",
             "?Init@api@galaxy@@YAXABUInitOptions@12@@Z",
+            "?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ",
             "?ProcessData@api@galaxy@@YAXXZ",
             "?Shutdown@api@galaxy@@YAXXZ",
             "?Stats@api@galaxy@@YAPAVIStats@12@XZ",
@@ -189,5 +258,66 @@ describe("GOG Galaxy exports", () => {
     test("no export name is declared twice", () => {
         const names = galaxyModule.functions.map((f) => f.name);
         expect(names.length).toBe(new Set(names).size);
+    });
+});
+
+describe("GOG Galaxy listeners", () => {
+    const AUTH = 7, ON_AUTH_FAILURE = 0x5000, NOT_AVAILABLE = 1;
+    const originalRead = Mem.readUint32;
+    afterEach(() => { Mem.readUint32 = originalRead; resetGogGalaxyState(); });
+
+    /** The exports over a callback manager that records each guest call; `finish` returns from it. */
+    function sdk() {
+        const calls: { fn: number; args: number[]; thisPtr?: number }[] = [];
+        let complete: ((eax: number) => number | null) | undefined;
+        const callbackManager = {
+            saveSuspendedThunkContext: () => 1,
+            abandonSuspendedFrame() {},
+            invokeCallback(fn: number, args: number[], _cleanup: number, done: typeof complete, _cdecl: boolean,
+                _source: string, _frame: number, options?: { thisPtr?: number }) {
+                calls.push({ fn, args, thisPtr: options?.thisPtr }); complete = done;
+                return { callbackId: calls.length };
+            },
+        };
+        // Every listener points at one vtable whose slot 2 is OnAuthFailure.
+        Mem.readUint32 = ((address: number) => (address === 0x4008 ? ON_AUTH_FAILURE : address >= 0x100 && address < 0x200 ? 0x4000 : 0)) as typeof Mem.readUint32;
+        const exports = createGogGalaxyExports({ dispatcher: { callbackManager } } as unknown as Parameters<typeof createGogGalaxyExports>[0]);
+        // As the dispatcher passes them: the pushed arguments, `this` stays in ECX.
+        const call = (name: string, ...args: number[]) => (exports[name] as Function)({}, new Uint8Array(0), args);
+        return { calls, call, finish: () => complete!(0), pump: () => call(GOG_GALAXY_API_EXPORTS.processData) };
+    }
+
+    test("a sign-in fails in the next ProcessData, for the registered and the named listener", () => {
+        const { calls, call, finish, pump } = sdk();
+        call("IListenerRegistrar_Register", AUTH, 0x100);
+        call("IListenerRegistrar_Register", 12, 0x110);
+        call("IUserFacade139_SignInGalaxy", 0, 0x120);
+        expect(calls).toEqual([]);
+        expect(pump()).toMatchObject({ suspendedForCallback: true, stackCleanup: 0 });
+        expect(finish()).toBeNull();
+        expect(finish()).toBe(0);
+        expect(calls).toEqual([0x100, 0x120].map((thisPtr) => ({ fn: ON_AUTH_FAILURE, args: [NOT_AVAILABLE], thisPtr })));
+        expect(pump()).toBe(0);
+    });
+
+    test("a listener removed before its turn is not called", () => {
+        const { calls, call, finish, pump } = sdk();
+        call("IListenerRegistrar_Register", AUTH, 0x100);
+        call("IListenerRegistrar_Register", AUTH, 0x110);
+        call("IUserFacade_SignInGalaxy", 0, 0);
+        pump();
+        call("IListenerRegistrar_Unregister", AUTH, 0x110);
+        expect(finish()).toBe(0);
+        expect(calls.map((c) => c.thisPtr)).toEqual([0x100]);
+    });
+
+    test("nothing is delivered without a listener, or after Shutdown", () => {
+        const { calls, call, pump } = sdk();
+        call("IUserFacade_SignInGalaxy", 0, 0);
+        expect(pump()).toBe(0);
+        call("IUserFacade_SignInGalaxy", 0, 0x100);
+        call(GOG_GALAXY_API_EXPORTS.shutdown);
+        expect(pump()).toBe(0);
+        expect(calls).toEqual([]);
     });
 });

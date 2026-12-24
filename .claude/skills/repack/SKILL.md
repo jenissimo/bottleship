@@ -59,12 +59,36 @@ escaping) and packs in one step. **Never** write registry.json/manifest.json by 
 (shell heredoc / Write) — backslash escaping is unreliable across editors/linters/hooks.
 `--help` prints the full flag list.
 
+**Never put a game in the root of `C:\`.** `make-wgb` puts it in `C:\Games\<game id>`; when the
+installer names a folder (`C:\GOG Games\Title`, `C:\Program Files\Vendor\Game`), pass that with
+`--install-dir`. On Windows no game lives in the root, and one that recognizes its own folder by
+a path prefix then takes the whole disk for its own: Batman: Arkham Asylum moves writes from
+its folder to My Documents, and from the root it moved them twice
+(`…\My Documents\…\My Documents\…`), so every write failed. Symptom: `CreateFile` for writing
+fails on a path that holds the user folder twice, or a game that cannot save.
+
+- The registry install path follows the folder by itself. `{app}` stands for the folder in
+  `--args`, `--cd-path`, `--working-dir`, `--reg-install` and `--reg-value`.
+- Files of the drive (`Windows\System32`, `Windows\WinSxS`, `Program Files`, `My Documents` with a
+  ready profile) go into a separate directory, passed as `--drive <dir>`. `msi-extract --drive`
+  writes such a tree.
+- `gog-to-wgb` and `iso-to-wgb` (for a disc with an installer) choose the folder the same way. A
+  disc packed as it is stays the root, because it is the root of its drive.
+- Repacking a bundle people already play: keep its folder (`--install-dir "C:\"` for an old one).
+  Saves and settings live under the path the game wrote them to.
+
+**Runtime DLLs the installer runs a setup for.** The game folder is not the whole install: look
+into `redist`, `__redist`, `DirectX` and at what the setup starts, and put the result into the
+`--drive` tree. A game that compiles shaders (it imports `D3DXCompileShader`) needs
+`D3DCompiler_43.dll` in `Windows\System32`: `cab-extract` of `Jun2010_D3DCompiler_43_x86.cab`.
+PhysX comes out of its MSI with `msi-extract --drive --registry`.
+
 Registry from a real install rather than retyped: `--reg-import <file>` takes an exported
 `.reg` OR a Wine prefix's own `system.reg`/`user.reg`, and `--reg-import-under "Software\Vendor"`
 (repeatable, and an error if it matches nothing) keeps the game's subtree out of the 17 000
 other keys a hive carries. `--reg-path`/`--reg-value` still win on a value they both name —
 which is how the install path gets corrected, since the prefix records where the game lived
-THERE (`C:\game\RA3\`) and a bundle's rom is the guest's `C:\`.
+THERE (`C:\game\RA3\`), unless you pass that very folder as `--install-dir`.
 
 ## 3. THE EMPTY-DIRECTORY PITFALL (read this — it is brutal to diagnose)
 
@@ -120,5 +144,6 @@ and `fsList` after the game writes — the file should enumerate from the overla
 
 - Self-hosted readers ONLY — no system unpacker, ever. New format ⇒ extend `formats/`.
 - make-wgb / JSON.stringify for all manifest+registry — never hand-escape backslashes.
+- A game never goes to the root of `C:\`; drive files go in through `--drive`.
 - Empty dirs are invisible in ZIP — trust make-wgb's auto-detect, or seed `createDirs`.
 - A bundle that boots but won't save ⇒ suspect the empty-dir pitfall FIRST.

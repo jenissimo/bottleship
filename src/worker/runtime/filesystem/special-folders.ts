@@ -10,12 +10,20 @@
  * Common AppData and Common Documents under HKLM\...\Explorer\Shell Folders; and the
  * REG_EXPAND_SZ forms under User Shell Folders.
  */
+import { EmulatorConfig } from "../../core/emulator-config-manager";
+
 export const CSIDL_PERSONAL = 0x05;
 export const CSIDL_APPDATA = 0x1a;
 export const CSIDL_LOCAL_APPDATA = 0x1c;
 export const CSIDL_WINDOWS = 0x24;
 export const CSIDL_SYSTEM = 0x25;
 export const CSIDL_PROGRAM_FILES = 0x26;
+
+/** GetSystemDirectory: System32 on NT, System on Windows 9x. */
+export function systemDirectory(): string {
+    const VER_PLATFORM_WIN32_NT = 2;
+    return EmulatorConfig.getInstance().osVersion.platformId === VER_PLATFORM_WIN32_NT ? "C:\\WINDOWS\\SYSTEM32" : "C:\\WINDOWS\\SYSTEM";
+}
 
 /** The folder a CSIDL names (flags in the high byte ignored), or undefined when we have none. */
 export function specialFolderPath(csidl: number): string | undefined {
@@ -24,7 +32,7 @@ export function specialFolderPath(csidl: number): string | undefined {
         case CSIDL_APPDATA: return "C:\\Windows\\Application Data";
         case CSIDL_LOCAL_APPDATA: return "C:\\Windows\\Local Settings\\Application Data";
         case CSIDL_WINDOWS: return "C:\\Windows";
-        case CSIDL_SYSTEM: return "C:\\Windows\\System";
+        case CSIDL_SYSTEM: return systemDirectory();
         case CSIDL_PROGRAM_FILES: return "C:\\Program Files";
         default: return undefined;
     }

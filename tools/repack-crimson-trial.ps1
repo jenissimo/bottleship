@@ -33,7 +33,7 @@ try {
   @('zbd/c3/RTEXTU~1.ZBD','rtexture2.zbd'),
   @('zbd/c3/RTEXTU~2.ZBD','rtexture8.zbd')
  )) { Rename-Item -LiteralPath (Join-Path $game $pair[0]) -NewName $pair[1] }
- $packArgs=@('tools/make-wgb.ts',$game,$OutputWgb,'--name','Crimson Skies Trial','--game-id','app:crimson-skies-demo','--exe','Crimson.exe','--os','win98','--width','640','--height','480','--bpp','16','--ram','128','--file-times')
+ $packArgs=@('tools/make-wgb.ts',$game,$OutputWgb,'--install-dir','C:\','--name','Crimson Skies Trial','--game-id','app:crimson-skies-demo','--exe','Crimson.exe','--os','win98','--width','640','--height','480','--bpp','16','--ram','128','--file-times')
  if ($ContentAddressed) { $packArgs+='--content-addressed' }
  & bun @packArgs
  if ($LASTEXITCODE -ne 0) { throw 'WGB creation failed' }

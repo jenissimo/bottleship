@@ -76,9 +76,9 @@ afterEach(() => {
     for (const h of created.splice(0)) windows.delete(h);
 });
 
-function create(style: number, parent = 0): number {
+function create(style: number, parent = 0, exStyle = 0): number {
     const r = createWindowExports()['CreateWindowExA']!({ esp: ESP } as never, mem,
-        [0, CLASS_NAME, 0, style >>> 0, 10, 20, 400, 300, parent, 0, 0x400000, 0] as never) as { value: number } | number;
+        [exStyle, CLASS_NAME, 0, style >>> 0, 10, 20, 400, 300, parent, 0, 0x400000, 0] as never) as { value: number } | number;
     const hwnd = typeof r === 'number' ? r : r.value;
     created.push(hwnd);
     drain();
@@ -114,6 +114,12 @@ test('a window created hidden is not told its size until it is first shown', () 
     expect(size.args[3]).toBe(((win.height << 16) | win.width) >>> 0);
     const move = invoked.find((c) => c.args[1] === WM_MOVE)!;
     expect(move.args[3]).toBe((((win.y & 0xffff) << 16) | (win.x & 0xffff)) >>> 0);
+});
+
+test('a tool window stands where it was created, the application window at the surface origin', () => {
+    const WS_EX_TOOLWINDOW = 0x80;
+    expect(windows.get(create(WS_POPUP, 0, WS_EX_TOOLWINDOW))).toMatchObject({ x: 10, y: 20 });
+    expect(windows.get(create(WS_POPUP))).toMatchObject({ x: 0, y: 0 });
 });
 
 test('only the first show sends them', () => {
