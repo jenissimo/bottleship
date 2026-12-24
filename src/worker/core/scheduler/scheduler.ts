@@ -128,6 +128,13 @@ export const ASYNC_COMPLETION_INCREMENT = 1;
  *  Internals). The emulated process is always the foreground one. */
 export const FOREGROUND_PRIORITY_SEPARATION = 2;
 
+/** A thread readied above the running one by its wait boost ALONE takes the CPU only once the
+ *  running thread has had this share of a quantum (~1 ms) since it was switched in. NT preempts
+ *  at once: its switch costs a couple of microseconds, and on more than one processor the woken
+ *  thread goes to an idle one. Ours costs tens of them, so a producer that signals per item
+ *  would pay a round trip per item. A higher BASE priority still preempts at once. */
+export const WAKE_PREEMPT_QUANTUM_SHARE = 1 / 16;
+
 /** The clock charges kernel-mode time to the running thread's quantum like user time (Windows
  *  Internals, quantum accounting). A thunk is our system call and retires no guest
  *  instruction, so each one is charged a system-call round trip, ~1 us: DERIVED from the
@@ -568,13 +575,18 @@ export class Scheduler {
     /** Virtual ms of the last balance-set pass (see balanceSetScan). */
     private lastBalanceScanMs = 0;
     private switchMode = SwitchMode.NONE;
+    /** When the running thread got the CPU, on both quantum clocks (WAKE_PREEMPT_QUANTUM_SHARE). */
+    private stintStartMs = 0;
+    private stintStartInsn = 0;
+    /** A boosted thread waits for the running one to use up its share. */
+    private wakePreemptPending = false;
     /** Minimum current priority pickNextRunnable may hand the CPU to (performSwitch sets it). */
     private dispatchFloor = 0;
     private processPriorityClass = NORMAL_PRIORITY_CLASS;
     /** `kept` counts switch requests a RUNNING thread survived because nothing ready was eligible;
      *  keptBy/keptAt name the thread and the guest EIP (bounded) — the poller holding the CPU. */
     public readonly dispatchStats = {
-        kept: 0, preemptsRefused: 0, unwaitBoosts: 0, decays: 0,
+        kept: 0, preemptsRefused: 0, preemptsDeferred: 0, unwaitBoosts: 0, decays: 0,
         keptBy: {} as Record<number, number>, keptAt: new Map<number, number>(),
     };
     public readonly starvationStats = { scans: 0, boosts: 0, expired: 0 };
@@ -963,6 +975,7 @@ export class Scheduler {
         this.nextThreadId = state.nextThreadId;
         this.mainThreadId = state.mainThreadId;
         this.runQueue = [...state.runQueue];
+        this.publishRunnablePeers();
         this.bootstrapUntilFirstWait = new Set(state.bootstrapUntilFirstWait);
         this.bootstrapRan = new Map(state.bootstrapUntilFirstWait.map(id => [id, [0, 0]]));
         for (const [id, ms, insns] of state.bootstrapRan ?? []) if (this.bootstrapRan.has(id)) this.bootstrapRan.set(id, [ms, insns]);
@@ -993,6 +1006,8 @@ export class Scheduler {
         for (const t of this.threads.values()) if ((t.dllNotify ?? 0) & DLL_NOTIFY_WAITING) this.loaderWaiters++;
         this.fpuLiveOwnerThreadId = null;
         this.switchRequested = false;
+        this.wakePreemptPending = false;
+        this.stintStartMs = this.stintStartInsn = 0;
         for (const t of this.threads.values()) {
             if (t.state === ThreadState.WAITING && t.waitInfo) this.waitEngine.registerWait(t);
         }
@@ -1027,6 +1042,7 @@ export class Scheduler {
         this.threads.clear();
         this.stackSpanIndex = null;
         this.runQueue = [];
+        this.publishRunnablePeers();
         this.currentThreadId = null;
         this.mainThreadId = 0;
         this.nextThreadId = 1;
@@ -1036,6 +1052,8 @@ export class Scheduler {
         hypercallDataManager.clearTlsSlotsAllocated();
         this.switchRequested = false;
         this.switchMode = SwitchMode.NONE;
+        this.wakePreemptPending = false;
+        this.stintStartMs = this.stintStartInsn = 0;
         this.lastBalanceScanMs = 0;
         this.processPriorityClass = NORMAL_PRIORITY_CLASS;
         this.bootstrapUntilFirstWait.clear();
@@ -1260,8 +1278,43 @@ export class Scheduler {
             this.dispatchStats.preemptsRefused++;
             return;
         }
+        if (current && current.state === ThreadState.RUNNING && current.id !== readied.id &&
+            !readied.starvationBoostInsns && this.basePri(readied) <= this.basePri(current) && this.deferWakePreempt()) return;
+        this.requestPreemptSwitch();
+    }
+
+    private requestPreemptSwitch(): void {
         this.switchRequested = true;
         if (this.switchMode < SwitchMode.PREEMPT) this.switchMode = SwitchMode.PREEMPT;
+    }
+
+    /** Milliseconds (of the clock the quantum runs on) before a wait boost may take the CPU. */
+    private wakePreemptDelayMs(cpu: V86Cpu): number {
+        if ((globalThis as { __noWakePreemptShare?: boolean }).__noWakePreemptShare) return 0;
+        const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number }).wallClockQuantumMs;
+        if (wallQuantum !== undefined) return wallQuantum * WAKE_PREEMPT_QUANTUM_SHARE - (performance.now() - this.stintStartMs);
+        return this.config.minQuantumMs * WAKE_PREEMPT_QUANTUM_SHARE -
+            ((this.retiredInsns(cpu) - this.stintStartInsn) >>> 0) / TARGET_INSN_PER_MS;
+    }
+
+    private deferWakePreempt(): boolean {
+        const cpu = this.getCpu();
+        const delay = cpu ? this.wakePreemptDelayMs(cpu) : 0;
+        if (delay <= 0) return false;
+        if (!this.wakePreemptPending) {
+            this.wakePreemptPending = true;
+            // Without this a thread that makes no calls keeps the CPU to the end of its slice.
+            (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(delay);
+        }
+        this.dispatchStats.preemptsDeferred++;
+        return true;
+    }
+
+    /** performSwitch looks for a thread above the running one again, so nobody is remembered here. */
+    private pollWakePreempt(cpu: V86Cpu): void {
+        if (this.wakePreemptDelayMs(cpu) > 0) return;
+        this.wakePreemptPending = false;
+        this.requestPreemptSwitch();
     }
 
     /** Yield to any ready thread, whatever its priority. */
@@ -1373,6 +1426,7 @@ export class Scheduler {
         const running = this.currentThreadId !== null ? this.threads.get(this.currentThreadId) : undefined;
         if (running && running.state === ThreadState.RUNNING && !this.legacyDispatch()) {
             running.lastSwitchInsn = (running.lastSwitchInsn - SYSCALL_QUANTUM_CHARGE_INSNS) >>> 0;
+            this.stintStartInsn = (this.stintStartInsn - SYSCALL_QUANTUM_CHARGE_INSNS) >>> 0;
         }
 
         if (this.handleUnhandledFaultHalt(cpu, "onThunkBoundary")) return;
@@ -1399,6 +1453,7 @@ export class Scheduler {
         this.callbackCoord.dispatchOne();
 
         // 4. Check quantum expiry → request switch (retired-instruction quantum, not wall-clock)
+        if (this.wakePreemptPending) this.pollWakePreempt(cpu);
         if (!this.switchRequested && this.runQueue.length > 0 &&
             !(globalThis as { __noQuantumPreempt?: boolean }).__noQuantumPreempt) {
             const current = this.getCurrentThread();
@@ -1655,6 +1710,7 @@ export class Scheduler {
                 if (this.spinLoopBase > 0 && readEip(cpu) === this.spinLoopBase) {
                     this.requestSwitchAny();
                 }
+                if (this.wakePreemptPending) this.pollWakePreempt(cpu);
                 const quantumExpired = !(globalThis as { __noQuantumPreempt?: boolean }).__noQuantumPreempt &&
                     this.quantumExpired(current, cpu);
                 if (!(this.switchRequested || quantumExpired)) this.lastTickExit = 7;
@@ -2190,8 +2246,7 @@ export class Scheduler {
                 this.transitionTo(current, ThreadState.READY, null, context);
                 // Preempted, it goes to the head of its priority's ready queue (KiReadyThread).
                 if (faithful && mode === SwitchMode.PREEMPT && !quantumEnd) {
-                    this.removeFromRunQueue(current.id);
-                    this.runQueue.unshift(current.id);
+                    this.enqueueReady(current.id, true);
                 }
             }
         } else if (current && this.currentThreadId === current.id && current.context === null &&
@@ -2310,8 +2365,11 @@ export class Scheduler {
         }
 
         // Deterministic quantum baseline for the resumed thread, minus what it used before a preemption.
-        next.lastSwitchTime = performance.now() - (next.quantumUsedMs ?? 0);
-        next.lastSwitchInsn = (this.retiredInsns(cpu) - (next.quantumUsedInsns ?? 0)) >>> 0;
+        this.stintStartMs = performance.now();
+        this.stintStartInsn = this.retiredInsns(cpu);
+        this.wakePreemptPending = false;
+        next.lastSwitchTime = this.stintStartMs - (next.quantumUsedMs ?? 0);
+        next.lastSwitchInsn = (this.stintStartInsn - (next.quantumUsedInsns ?? 0)) >>> 0;
         next.quantumUsedInsns = next.quantumUsedMs = undefined;
         // An urgent exit requested for the outgoing thread must not starve the incoming one.
         const park = this.spinLoopBase >>> 0;
@@ -2667,7 +2725,7 @@ export class Scheduler {
         this.threads.set(threadId, thread);
         this.stackSpanIndex = null;
         this.publishSuspendCount(thread);
-        if (!isSuspended) this.runQueue.push(threadId);
+        if (!isSuspended) this.enqueueReady(threadId);
 
         // Initialize implicit TLS data for the new thread.
         // Each PE module with __declspec(thread) vars needs its own TLS data copy.
@@ -2705,8 +2763,7 @@ export class Scheduler {
         if (!this.threads.has(threadId)) return;
         this.bootstrapUntilFirstWait.add(threadId);
         this.bootstrapRan.set(threadId, [0, 0]);
-        this.removeFromRunQueue(threadId);
-        this.runQueue.unshift(threadId);
+        this.enqueueReady(threadId, true);
     }
 
     exitThread(exitCode: number): void {
@@ -3922,7 +3979,7 @@ export class Scheduler {
             // SUSPENDED means "nothing left to wait for" — either it never waited, or its
             // wait was satisfied while suspended and wakeThread parked the result in EAX.
             this.setThreadState(thread, ThreadState.READY);
-            if (!this.runQueue.includes(thread.id)) this.runQueue.push(thread.id);
+            this.enqueueReady(thread.id);
             // The same event wakeThread reports, and it asks for a switch for the same reason:
             // the resumed thread is what the resumer just made runnable, and on real hardware it
             // would already be running on another core. Only the transition asks — a resume of
@@ -4005,8 +4062,7 @@ export class Scheduler {
 
         if (thread.state === ThreadState.READY || thread.state === ThreadState.RUNNING) {
             this.setThreadState(thread, ThreadState.SUSPENDED);
-            const idx = this.runQueue.indexOf(thread.id);
-            if (idx >= 0) this.runQueue.splice(idx, 1);
+            this.removeFromRunQueue(thread.id);
             // Suspending YOURSELF yields the CPU at that instruction — NT parks the thread on
             // its suspend semaphore inside the call and never returns until someone resumes it.
             // Marking the state without asking for a switch leaves the thread running to the
@@ -5838,9 +5894,7 @@ export class Scheduler {
         }
 
         // Add to run queue if becoming READY
-        if (newState === ThreadState.READY && !this.runQueue.includes(thread.id)) {
-            this.runQueue.push(thread.id);
-        }
+        if (newState === ThreadState.READY) this.enqueueReady(thread.id);
 
         return { success: true };
     }
@@ -5942,7 +5996,22 @@ export class Scheduler {
 
     private removeFromRunQueue(threadId: number): void {
         const idx = this.runQueue.indexOf(threadId);
-        if (idx >= 0) this.runQueue.splice(idx, 1);
+        if (idx < 0) return;
+        this.runQueue.splice(idx, 1);
+        this.publishRunnablePeers();
+    }
+
+    /** Queues a READY thread once; `first` moves it to the head. */
+    private enqueueReady(threadId: number, first = false): void {
+        if (first) this.removeFromRunQueue(threadId);
+        else if (this.runQueue.includes(threadId)) return;
+        if (first) this.runQueue.unshift(threadId); else this.runQueue.push(threadId);
+        this.publishRunnablePeers();
+    }
+
+    /** The WASM Sleep(0) handler answers without a yield while this says nobody is ready. */
+    private publishRunnablePeers(): void {
+        hypercallDataManager.updateRunnablePeersFlag(this.runQueue.length > 0);
     }
 
     hasOtherRunnableThreads(excludeId: number): boolean {

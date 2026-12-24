@@ -320,6 +320,17 @@ export class WwtCpu {
 
     setTimerSliceMs(ms: number): void { this.timerSliceMs = ms; }
 
+    /** Brings the running slice's deadline forward: the scheduler has a switch to make then. */
+    capRunningSlice(ms: number): void {
+        const clock = this.machine.wallClock;
+        if (!clock || !this.running) return;
+        const deadline = clock.now() + Math.ceil(ms);
+        if (deadline >= this.wallDeadline) return;
+        this.wallDeadline = deadline;
+        this.sliceCapped = true;
+        this.setCpuWord(this.cpu, this.machine.abi.cpu.PREEMPT_AT, deadline);
+    }
+
     setClockRunning(running: boolean): void { this.machine.wallClock?.setRunning(running); }
     dispose(): void { this.machine.dispose?.(); }
 
