@@ -34,6 +34,8 @@ export const shlwapiModule: ModuleDescriptor = {
         makeFunc("PathSearchAndQualifyW", 3),
         makeFunc("PathFindFileNameA", 1),
         makeFunc("PathFindFileNameW", 1),
+        makeFunc("PathStripPathA", 1),
+        makeFunc("PathStripPathW", 1),
         makeFunc("PathFindExtensionA", 1),
         makeFunc("PathFindExtensionW", 1),
         makeFunc("PathAppendA", 2),

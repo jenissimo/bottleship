@@ -29,6 +29,7 @@ export const ole32Module: ModuleDescriptor = {
         makeFunc("CLSIDFromString", 2),
         makeFunc("CLSIDFromProgID", 2),
         makeFunc("CoTaskMemAlloc", 1),
+        makeFunc("CoTaskMemRealloc", 2),
         makeFunc("CoTaskMemFree", 1),
         makeFunc("IsEqualGUID", 2),
         // PropVariant

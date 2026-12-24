@@ -2175,6 +2175,16 @@ export const exports: Record<string, ThunkImplementation> = {
         return { value: previous, stackCleanup: 4 };
     },
 
+    // BOOL GetSystemPowerStatus(LPSYSTEM_POWER_STATUS): on mains, no battery.
+    'GetSystemPowerStatus': (_ctx, _mem, args) => {
+        // ACLineStatus = online, BatteryFlag = no system battery, BatteryLifePercent = unknown,
+        // SystemStatusFlag, then BatteryLifeTime and BatteryFullLifeTime = unknown.
+        const status = Uint8Array.of(1, 128, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255);
+        const ok = Mem.writeBytes(args[0]! >>> 0, status);
+        System.getInstance().scheduler.setLastError(ok ? 0 : ERROR_INVALID_PARAMETER);
+        return { value: ok ? 1 : 0, stackCleanup: 4 };
+    },
+
     ...versionVerifyExports,
 
     // BOOL FlushInstructionCache(HANDLE hProcess, LPCVOID lpBaseAddress, SIZE_T dwSize)

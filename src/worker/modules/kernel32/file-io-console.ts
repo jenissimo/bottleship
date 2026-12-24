@@ -299,6 +299,7 @@ export function registerFileIoConsoleExports(exports: Record<string, ThunkImplem
     };
     exports['SetConsoleWindowInfo'] = () => 1;
     exports['SetConsoleTitleA'] = () => 1;
+    exports['SetConsoleTitleW'] = () => 1;
     exports['GetConsoleCursorInfo'] = (ctx, mem, args) => {
         const lpInfo = args[1] >>> 0;
         if (lpInfo && lpInfo + 8 <= mem.length) {

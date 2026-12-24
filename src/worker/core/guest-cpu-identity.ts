@@ -23,6 +23,9 @@ export const GUEST_PROCESSOR_REVISION = (GUEST_CPU_MODEL << 8) | GUEST_CPU_STEPP
 /** Single-threaded scheduler: one logical processor, everywhere. */
 export const GUEST_NUMBER_OF_PROCESSORS = 1;
 
+/** Clock rate in MHz, the rate RDTSC counts at (2^32 per second), so a measured and a reported speed agree. */
+export const GUEST_CPU_MHZ = 4295;
+
 export const GUEST_PROCESSOR_ARCHITECTURE = "x86";
 /** The exact string NT composes for %PROCESSOR_IDENTIFIER%. */
 export const GUEST_PROCESSOR_IDENTIFIER =
