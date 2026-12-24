@@ -1904,6 +1904,10 @@ export class ThunkDispatcher {
         return ring + this.wbufQueueEnd;
     }
 
+    queuedWbufBytes(): number {
+        return this.wbufQueueEnd;
+    }
+
     /** Run everything queued, in order. Public so a reader of back-end state outside a trap
      *  (a harness verb, a diagnostic) can bring it current first. */
     executeWbufQueue(): void {

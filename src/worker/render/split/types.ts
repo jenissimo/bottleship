@@ -89,6 +89,9 @@ export interface SplitProfile<F extends SplitDevice = SplitDevice> {
      *  presentDepth() frames are in flight — at once when the worker is not behind. A profile
      *  whose device gates its own Present (splitPresentGate) leaves this out. */
     readonly frameFences?: ReadonlySet<string>;
+    /** Recorded calls that end a render pass: with a render-worker twin, enough queued work
+     *  leaves right there instead of waiting for the frame's end (stream.ts, shipEarly). */
+    readonly passBoundaries?: ReadonlySet<string>;
     readonly transforms: Readonly<Partial<Record<string, SplitTransform<F>>>>;
     readonly postRecords: Readonly<Partial<Record<string, SplitPostRecord<F>>>>;
     /** Recorded calls the front also makes from inside another call or a ring drain (a resource
@@ -171,5 +174,7 @@ export interface SplitDispatcher {
     enqueuePayloadById(id: number, h0: number, h1: number, h2: number, h3: number,
         src: Uint8Array, srcOffset: number, byteCount: number, tail?: Uint8Array | null): boolean;
     executeWbufQueue(): void;
+    /** Bytes queued and not executed or shipped yet. */
+    queuedWbufBytes(): number;
     setWbufSplitClient(client: import("../../core/thunking/thunk-dispatcher").WbufSplitClient | null): void;
 }

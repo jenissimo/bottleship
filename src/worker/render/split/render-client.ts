@@ -60,9 +60,13 @@ export interface RenderWorkerCounters {
     recycledBatches: number;
 }
 
+const SPLIT_POOL_BUFFERS = 8;
+
 /**
  * Queue bytes [0, end) for one shipped batch: in a buffer the worker returned with an earlier
  * batch when one is large enough, else a new one with headroom so later batches can reuse it.
+ * Batches of one frame differ in size, so a buffer that is too small waits for a smaller batch;
+ * beyond SPLIT_POOL_BUFFERS the smallest goes.
  * `recycle` off is the per-batch copy into an exact-size fresh buffer.
  */
 export function fillSplitBatchBuffer(pool: ArrayBuffer[], queue: Uint8Array, end: number, recycle: boolean,
@@ -71,14 +75,20 @@ export function fillSplitBatchBuffer(pool: ArrayBuffer[], queue: Uint8Array, end
         pool.length = 0;
         return queue.slice(0, end);
     }
-    while (pool.length) {
-        const buf = pool.pop()!;
-        if (buf.byteLength < end) continue;
-        const out = new Uint8Array(buf);
+    let fit = -1;
+    let smallest = 0;
+    for (let i = 0; i < pool.length; i++) {
+        const size = pool[i]!.byteLength;
+        if (size >= end && (fit < 0 || size < pool[fit]!.byteLength)) fit = i;
+        if (size < pool[smallest]!.byteLength) smallest = i;
+    }
+    if (fit >= 0) {
+        const out = new Uint8Array(pool.splice(fit, 1)[0]!);
         out.set(queue.subarray(0, end));
         counters.recycledBatches++;
         return out;
     }
+    if (pool.length >= SPLIT_POOL_BUFFERS) pool.splice(smallest, 1);
     const out = new Uint8Array(end + (end >> 2) + 4096);
     out.set(queue.subarray(0, end));
     return out;

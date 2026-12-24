@@ -37,12 +37,17 @@ export interface SplitRecordStats {
     fences: number;
     /** Frame fences that waited for the render worker (frameFences). */
     frameGateParks: number;
+    /** Ships at a pass boundary, ahead of the frame's end. */
+    earlyShips: number;
     unsupported: Record<string, number>;
     encodeErrors: Record<string, number>;
     frontCallsDuringReplay: Record<string, number>;
 }
 
 export type SplitStats = SplitRecordStats & SplitReplayStats;
+
+/** Queued bytes that are worth a message of their own at a pass boundary. */
+const EARLY_SHIP_BYTES = 64 * 1024;
 
 const noRefs: SplitRefTable = { idOf: () => undefined, twinOf: () => undefined };
 
@@ -69,7 +74,7 @@ class SplitStream {
     /** Batches shipped to the render worker. */
     private shipSerial = 0;
     readonly stats: SplitRecordStats = {
-        recorded: 0, recordedBytes: 0, droppedBytes: 0, fences: 0, frameGateParks: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
+        recorded: 0, recordedBytes: 0, droppedBytes: 0, fences: 0, frameGateParks: 0, earlyShips: 0, unsupported: {}, encodeErrors: {}, frontCallsDuringReplay: {},
     };
 
     constructor(private readonly dispatcher: SplitDispatcher, private readonly remote: SplitRemote | null) {
@@ -197,6 +202,7 @@ class SplitStream {
             unsupported: profile.unsupported.has(name), fence: profile.fences.has(name),
             readbackFence: profile.readbackFences.has(name),
             frame: profile.frameFences?.has(name) === true,
+            passBoundary: profile.passBoundaries?.has(name) === true,
             nested: profile.nestedRecorded?.has(name) === true,
         };
         // Fixed arity and no `arguments`: the ring handlers and state-block applies call these
@@ -261,6 +267,7 @@ class SplitStream {
             if (site.frame && this.remote) return this.gateFrame(this.remote, this.slotProfiles[slot]!, result);
         } else if (site.readbackFence && result !== null && typeof result === "object"
             && typeof (result as Promise<unknown>).then === "function") this.flush();
+        else if (site.passBoundary && this.remote) this.shipEarly();
         return result;
     }
 
@@ -339,6 +346,20 @@ class SplitStream {
         this.dispatcher.executeWbufQueue();
     }
 
+    /**
+     * Hand the passes recorded so far to the render worker while the guest builds the next ones.
+     * A frame shipped whole at its Present leaves the worker idle until then, and an engine that
+     * reads the last frame's occlusion counts first thing in the next one waits for the entire
+     * replay. Only between passes: a submission there splits no pass. Small remainders stay
+     * queued, so a frame of many tiny passes does not become as many messages.
+     */
+    private shipEarly(): void {
+        const limit = (globalThis as { __splitEarlyShipBytes?: number }).__splitEarlyShipBytes ?? EARLY_SHIP_BYTES;
+        if (this.dispatcher.queuedWbufBytes() < limit) return;
+        this.stats.earlyShips++;
+        this.dispatcher.executeWbufQueue();
+    }
+
     /** Record a synthetic twin-only call (registering an object the modules built). */
     recordTwinCall(front: SplitDevice, name: string, args: Args): boolean {
         const slot = this.slots.get(front);
@@ -410,6 +431,7 @@ interface RecordSite {
     readonly fence: boolean;
     readonly readbackFence: boolean;
     readonly frame: boolean;
+    readonly passBoundary: boolean;
 }
 
 let stream: SplitStream | null = null;
@@ -453,7 +475,7 @@ export function splitStats(reset = false, replay?: SplitReplayStats): (SplitStat
     const out = { attached: true, ...JSON.parse(JSON.stringify(stream.stats)) as SplitRecordStats, ...(replay ?? stream.replayStats(reset)) };
     if (reset) {
         const s = stream.stats;
-        s.recorded = 0; s.recordedBytes = 0; s.droppedBytes = 0; s.fences = 0; s.frameGateParks = 0;
+        s.recorded = 0; s.recordedBytes = 0; s.droppedBytes = 0; s.fences = 0; s.frameGateParks = 0; s.earlyShips = 0;
         s.unsupported = {}; s.encodeErrors = {}; s.frontCallsDuringReplay = {};
     }
     return out;

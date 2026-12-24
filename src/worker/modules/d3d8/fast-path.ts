@@ -59,7 +59,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
     if (typeof dispatcher.registerConstantReturnStub === 'function') {
         dispatcher.registerConstantReturnStub('d3d8', 'DebugSetMute', 0, 0);
     }
-    if (typeof dispatcher.registerGatedReturnStub === 'function') {
+    if (typeof dispatcher.registerGatedReturnStub === 'function' && typeof dispatcher.setGatedReturn === 'function') {
         dispatcher.registerGatedReturnStub('d3d8', 'IDirect3DDevice8_TestCooperativeLevel', D3D_OK, 4);
         bindCooperativeGate('d3d8', open => dispatcher.setGatedReturn('d3d8', 'IDirect3DDevice8_TestCooperativeLevel', open));
     }
