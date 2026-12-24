@@ -109,7 +109,8 @@ mix, or was only zeros, does not count as heard.
 The comparison names an API or a file that went silent, got quieter than half its RMS level
 or was heard for less than half the time, and a file that newly fails. Two runs never reach
 exactly the same scenes: with several `--before` runs only what all of them played is
-expected. `bun tools/harness/sound-check.ts <run> <before> ...` compares existing folders.
+expected. On a busy PC the audio clock falls behind real time; such a run counts as not
+comparable. `bun tools/harness/sound-check.ts <run> <before> ...` compares existing folders.
 `--mute-api MCI` drops every sound of one API, to see the check fail.
 
 It cannot tell music from noise at the same level, and it hears a game that mixes its own

@@ -86,6 +86,13 @@ describe("nothing to compare is not a pass", () => {
         expect(losses([record()], run(after))).toEqual([text]);
     });
 
+    test("a run whose audio clock was slow, now or before", () => {
+        const slow = { ...run(record()), audioClock: 0.66 }, good = { ...run(record()), audioClock: 0.99 };
+        expect(compareSound([good], slow)).toEqual([{ level: "loss", text: "not comparable: the audio clock ran at 66% of real time (a busy PC, or a mixer that is too slow)" }]);
+        expect(compareSound([slow], good)).toEqual([{ level: "loss", text: "no usable earlier run to compare with" }]);
+        expect(compareSound([slow, good], good)).toEqual([]);
+    });
+
     test("no earlier run", () => {
         expect(losses([], run(record()))).toEqual(["no usable earlier run to compare with"]);
         expect(losses([record({}, { measuredMs: 0 })], run(record()))).toEqual(["no usable earlier run to compare with"]);

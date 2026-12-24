@@ -62,7 +62,7 @@ const readState = `(async () => {
     if (!h) return null;
     const event = name => { const e = h.lastEvent(name); return e ? name + " " + JSON.stringify(e).slice(0, 300) : undefined; };
     const state = await h.rpc("state", [["screen"]], { timeoutMs: 3000 }).catch(() => null);
-    return { ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, sound: await h.soundLedger("read") };
+    return { at: performance.now(), ended: event("process_exit") ?? event("error"), frames: state?.screen?.presentSerial ?? 0, sound: await h.soundLedger("read") };
 })()`;
 
 async function play(bundle: string, game: string): Promise<SoundRun & { firstFrameMs: number | null }> {
@@ -70,7 +70,7 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
     const version = await launchOrAttachChrome({ profile, mute: QUIET_SMOKE_RUNS });
     const browser = await CdpSession.connect(version.webSocketDebuggerUrl, { timeoutMs: 8000 });
     let page: CdpSession | undefined;
-    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, sound: null as SoundRecord | null };
+    const run = { game, bundle, seconds, muteApi, firstFrameMs: null as number | null, ended: undefined as string | undefined, audioClock: undefined as number | undefined, sound: null as SoundRecord | null };
     try {
         page = await CdpSession.connect((await listTargets()).find(target => target.type === "page")!.webSocketDebuggerUrl, { timeoutMs: 8000 });
         await page.send("Page.navigate", { url }, undefined, { timeoutMs: 15_000 });
@@ -82,7 +82,7 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
         if (muteApi) await pageEval(page, muteApiInPage);
         await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
         const start = Date.now();
-        let steps = 0;
+        let steps = 0, clock: { at: number; audio: number } | null = null;
         const lastStep = Math.ceil(seconds * 1000 / STEP_MS);
         while (steps < lastStep && !run.ended) {
             await Bun.sleep(run.firstFrameMs === null ? 1000 : STEP_MS);
@@ -95,6 +95,9 @@ async function play(bundle: string, game: string): Promise<SoundRun & { firstFra
                 else if (Date.now() - start > FIRST_FRAME_MS) run.ended ??= "no frame was drawn";
                 continue;
             }
+            const audio = state.sound?.measuredMs ?? 0;
+            if (!clock || audio < clock.audio) clock = audio > 0 ? { at: state.at, audio } : null; // a reload starts a new clock
+            else run.audioClock = (audio - clock.audio) / (state.at - clock.at);
             steps++;
             if (steps % Math.ceil(lastStep / 3) === 0 || steps === lastStep) await savePicture(page, join(out!, `${game}-${steps * STEP_MS / 1000}s.png`));
             if (steps % 2 !== 0) continue;
@@ -131,7 +134,7 @@ for (const bundle of bundles) {
     const game = parse(bundle).name;
     const run = await play(resolve(bundle), game);
     writeFileSync(soundFile(out, game), JSON.stringify(run, null, 2));
-    console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms`);
+    console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms, audio clock at ${Math.round((run.audioClock ?? 0) * 100)}%`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
 }

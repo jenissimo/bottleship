@@ -17,6 +17,8 @@ export interface SoundRun {
     game: string;
     /** Why the game stopped before the run was over; absent when it did not. */
     ended?: string;
+    /** Speed of the audio clock; 1 is real time. */
+    audioClock?: number;
     sound: SoundRecord | null;
 }
 
@@ -29,16 +31,21 @@ export interface Finding {
 const MUCH_LESS = 0.5;
 /** Shorter sounds are single effects, whose level depends on which one happened to play. */
 const STEADY_MS = 3000;
+/** Below this the mixer missed so many blocks that heard times say nothing about the game. */
+const MIN_AUDIO_CLOCK = 0.9;
 
 export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
     const findings: Finding[] = [];
     const loss = (text: string) => findings.push({ level: "loss", text });
     const note = (text: string) => findings.push({ level: "note", text });
 
-    const known = before.flatMap(run => isMeasured(run.sound) ? [run.sound] : []);
+    const known = before.flatMap(run => isMeasured(run.sound) && !isSlow(run) ? [run.sound] : []);
     if (known.length === 0) return [{ level: "loss", text: "no usable earlier run to compare with" }];
     const now = after.sound;
     if (!isMeasured(now)) return [{ level: "loss", text: `no sound was measured (${after.sound ? `audio context ${after.sound.contextState}` : "no record"})` }];
+    if (isSlow(after)) {
+        return [{ level: "loss", text: `not comparable: the audio clock ran at ${Math.round(after.audioClock! * 100)}% of real time (a busy PC, or a mixer that is too slow)` }];
+    }
     if (known.some(record => record.volume !== now.volume || record.muted !== now.muted)) {
         return [{ level: "loss", text: `not comparable: master volume ${now.volume}${now.muted ? " (muted)" : ""} differs from the earlier run` }];
     }
@@ -97,6 +104,10 @@ export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
 
 function isMeasured(record: SoundRecord | null): record is SoundRecord {
     return record !== null && record.measuredMs > 0;
+}
+
+function isSlow(run: SoundRun): boolean {
+    return run.audioClock !== undefined && run.audioClock < MIN_AUDIO_CLOCK;
 }
 
 function least<K extends string>(rows: Record<K, number>[], key: K): number {
