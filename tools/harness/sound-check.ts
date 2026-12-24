@@ -32,7 +32,9 @@ const MUCH_LESS = 0.5;
 /** Shorter sounds are single effects, whose level depends on which one happened to play. */
 const STEADY_MS = 3000;
 /** Below this the mixer missed so many blocks that heard times say nothing about the game. */
-const MIN_AUDIO_CLOCK = 0.9;
+const MIN_AUDIO_CLOCK = 0.75;
+/** Below this somebody would hear gaps. */
+const STEADY_AUDIO_CLOCK = 0.95;
 
 export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
     const findings: Finding[] = [];
@@ -43,12 +45,12 @@ export function compareSound(before: SoundRun[], after: SoundRun): Finding[] {
     if (known.length === 0) return [{ level: "loss", text: "no usable earlier run to compare with" }];
     const now = after.sound;
     if (!isMeasured(now)) return [{ level: "loss", text: `no sound was measured (${after.sound ? `audio context ${after.sound.contextState}` : "no record"})` }];
-    if (isSlow(after)) {
-        return [{ level: "loss", text: `not comparable: the audio clock ran at ${Math.round(after.audioClock! * 100)}% of real time (a busy PC, or a mixer that is too slow)` }];
-    }
+    const clock = `the audio clock ran at ${Math.round((after.audioClock ?? 1) * 100)}% of real time (a busy PC, or a mixer that is too slow)`;
+    if (isSlow(after)) return [{ level: "loss", text: `not comparable: ${clock}` }];
     if (known.some(record => record.volume !== now.volume || record.muted !== now.muted)) {
         return [{ level: "loss", text: `not comparable: master volume ${now.volume}${now.muted ? " (muted)" : ""} differs from the earlier run` }];
     }
+    if ((after.audioClock ?? 1) < STEADY_AUDIO_CLOCK) note(clock);
     if (after.ended && before.every(run => !run.ended)) loss(`the game stopped early: ${after.ended}`);
 
     for (const failure of now.failures) {

@@ -91,6 +91,7 @@ describe("nothing to compare is not a pass", () => {
         expect(compareSound([good], slow)).toEqual([{ level: "loss", text: "not comparable: the audio clock ran at 66% of real time (a busy PC, or a mixer that is too slow)" }]);
         expect(compareSound([slow], good)).toEqual([{ level: "loss", text: "no usable earlier run to compare with" }]);
         expect(compareSound([slow, good], good)).toEqual([]);
+        expect(compareSound([good], { ...good, audioClock: 0.89 })).toEqual([{ level: "note", text: "the audio clock ran at 89% of real time (a busy PC, or a mixer that is too slow)" }]);
     });
 
     test("no earlier run", () => {
