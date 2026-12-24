@@ -3800,6 +3800,11 @@ export class Scheduler {
         this.csLockSemaphores.delete(address >>> 0);
     }
 
+    /** The event a section got at its first contention, on the section or kept for the next one; 0 if none. */
+    getCsLockSemaphore(address: number): number {
+        return this.csLockSemaphores.get(address >>> 0) ?? 0;
+    }
+
     /** True if the thread exists and is not TERMINATED. Thread ids are never reused. */
     isThreadAlive(threadId: number): boolean {
         const t = this.threads.get(threadId);

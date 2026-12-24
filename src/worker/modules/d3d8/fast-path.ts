@@ -22,6 +22,7 @@
 
 import { Logger, LogCategory } from '../../core/logger';
 import type { HleDispatcher } from '../../core/thunking/thunk-dispatcher';
+import { bindCooperativeGate } from '../../core/gpu/gpu-device-loss-contract';
 import { sanitizeViewport } from '../../backends/webgpu/ddraw/types';
 import { devices, resourceToDevice } from './shared-state';
 import { validateLockRange } from './resources';
@@ -57,6 +58,10 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
     // stub answers it in guest code with no trap at all. cdecl => the caller cleans the stack.
     if (typeof dispatcher.registerConstantReturnStub === 'function') {
         dispatcher.registerConstantReturnStub('d3d8', 'DebugSetMute', 0, 0);
+    }
+    if (typeof dispatcher.registerGatedReturnStub === 'function') {
+        dispatcher.registerGatedReturnStub('d3d8', 'IDirect3DDevice8_TestCooperativeLevel', D3D_OK, 4);
+        bindCooperativeGate('d3d8', open => dispatcher.setGatedReturn('d3d8', 'IDirect3DDevice8_TestCooperativeLevel', open));
     }
 
     // ── Capability queries (memo hits only) ──────────────────────────────────

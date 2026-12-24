@@ -33,6 +33,7 @@ import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
 import { apiCensus } from '../../core/diagnostics/api-census';
+import { bindCooperativeGate } from '../../core/gpu/gpu-device-loss-contract';
 import {
     devices, stateBlocks, resourceToDevice, addComRef, isD3D9SplitReplay,
     D3D9_PS_SHADOW_REGISTERS, D3D9_TSS_SHADOW_SLOTS, D3D9_TSS_SHADOW_STAGES, D3D9_TSS_SHADOW_TYPES,
@@ -537,6 +538,11 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }
     // Ex answers TestCooperativeLevel itself, so this one is the base interface's alone.
     registerOrdinaryFastPath(baseOnly, 'IDirect3DDevice9_TestCooperativeLevel', 'IDirect3DDevice9_TestCooperativeLevel', 1);
+    // Unreal Engine 3 asks before every draw, some 2500 times a frame.
+    if (baseOnly?.registerGatedReturnStub) {
+        baseOnly.registerGatedReturnStub('d3d9', 'IDirect3DDevice9_TestCooperativeLevel', D3D_OK, 4);
+        bindCooperativeGate('d3d9', open => baseOnly.setGatedReturn('d3d9', 'IDirect3DDevice9_TestCooperativeLevel', open));
+    }
     registerOrdinaryFastPath(baseOnly, 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_Issue', 2);
 
     // ── Draw calls — FastPath OUT-trap handlers. For the scalar draws

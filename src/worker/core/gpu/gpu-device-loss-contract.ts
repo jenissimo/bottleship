@@ -46,11 +46,31 @@ export type CooperativeLevel =
 export interface DeviceLossSource {
     generation(): number;
     isUsable(): boolean;
+    subscribe?(observer: { onDeviceLost?(): void }): () => void;
 }
 
 /** deviceKey (the guest COM pointer) -> the generation that device last acknowledged. */
 const acknowledged = new Map<number, number>();
 const sources = new Map<number, DeviceLossSource>();
+
+/**
+ * Setters of the gates behind which a guest stub answers TestCooperativeLevel with "ok" by
+ * itself. Only a handler that just answered "ok" opens them; any loss closes them.
+ */
+// @transient(bound once per dispatcher registration; a new stub starts closed)
+const okGates = new Map<string, (open: boolean) => void>();
+const closeOkGates = { onDeviceLost: (): void => { for (const set of okGates.values()) set(false); } };
+gpuDeviceLifecycle.register("cooperative-gates", closeOkGates);
+
+export function bindCooperativeGate(name: string, set: (open: boolean) => void): void {
+    okGates.set(name, set);
+}
+
+/** The handler of `name` answered "ok". The gate covers every device, so all must be current. */
+export function openCooperativeGate(name: string): void {
+    for (const key of acknowledged.keys()) if (deviceCooperativeLevel(key) !== "ok") return;
+    okGates.get(name)?.(true);
+}
 
 function sourceOf(key: number): DeviceLossSource {
     return sources.get(key) ?? gpuDeviceLifecycle;
@@ -59,8 +79,10 @@ function sourceOf(key: number): DeviceLossSource {
 /** Called when a device object is created, so it starts life current. */
 export function registerLossTrackedDevice(deviceKey: number, source?: DeviceLossSource): void {
     const key = deviceKey >>> 0;
-    if (source) sources.set(key, source);
-    else sources.delete(key);
+    if (source) {
+        sources.set(key, source);
+        source.subscribe?.(closeOkGates);
+    } else sources.delete(key);
     acknowledged.set(key, sourceOf(key).generation());
 }
 

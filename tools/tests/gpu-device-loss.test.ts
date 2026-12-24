@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { gpuDeviceLifecycle } from "../../src/worker/core/gpu/gpu-device-lifecycle";
 import {
     acknowledgeDeviceReset,
+    bindCooperativeGate,
     deviceCooperativeLevel,
     forgetLossTrackedDevice,
     forgetLossTrackedSurface,
@@ -18,9 +19,11 @@ import {
     lostSurfaceCount,
     markSurfaceLost,
     markSurfaceRestored,
+    openCooperativeGate,
     registerLossTrackedDevice,
     resetDeviceLossContract,
 } from "../../src/worker/core/gpu/gpu-device-loss-contract";
+import { RemoteGpuLifecycle } from "../../src/worker/render/split/remote-state";
 import { TextureStore, VertexBufferStore, IndexBufferStore } from "../../src/worker/backends/webgpu/d3d9/d3d9-resources";
 
 /** A stand-in for the replacement GPUDevice — the lifecycle only hands it to observers. */
@@ -75,6 +78,26 @@ describe("d3d9/d3d8 TestCooperativeLevel sequence", () => {
 
         loseAndRecover();
         expect(deviceCooperativeLevel(DEV)).toBe("notreset");
+    });
+
+    test("the gate of the guest stub opens only when every device is ok, and any loss closes it", () => {
+        const gate: boolean[] = [];
+        bindCooperativeGate("test", (open) => gate.push(open));
+        const remote = new RemoteGpuLifecycle();
+        registerLossTrackedDevice(DEV);
+        registerLossTrackedDevice(DEV + 1, remote);
+
+        openCooperativeGate("test");
+        expect(gate).toEqual([true]);
+        remote.apply("ok", 1);                      // lost and recreated between two reports
+        expect(gate).toEqual([true, false]);
+        openCooperativeGate("test");                // DEV is fine, DEV + 1 still needs its Reset
+        expect(gate).toEqual([true, false]);
+        acknowledgeDeviceReset(DEV + 1);
+        openCooperativeGate("test");
+        loseAndRecover();
+        expect(gate).toEqual([true, false, true, false]);
+        bindCooperativeGate("test", () => {});
     });
 
     test("an untracked device is never reported lost", () => {
