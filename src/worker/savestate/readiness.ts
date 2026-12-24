@@ -9,7 +9,7 @@
 export type ReadinessBlockerKind =
     | 'async-park' | 'async-restore' | 'callback' | 'suspended-frame' | 'modal-pump' | 'modal'
     | 'write-buffer' | 'seh-dispatch'
-    | 'lock-lease' | 'overlay-flush' | 'child-process' | 'video';
+    | 'lock-lease' | 'graphics-capture' | 'overlay-flush' | 'child-process' | 'video';
 
 export interface ReadinessBlocker { kind: ReadinessBlockerKind; detail: string }
 
@@ -23,6 +23,7 @@ export interface ReadinessProbe {
     writeBufferPendingBytes(): number;
     sehDispatchInFlight(): number;
     activeLeases(): number;
+    graphicsCaptureBlocker?(): string | null;
     pendingOverlayWrites(): number;
     liveChildProcesses(): number;
     videoSessions(): number;
@@ -50,6 +51,8 @@ export function assessReadiness(p: ReadinessProbe): Readiness {
     count('write-buffer', p.writeBufferPendingBytes(), 'byte(s) of unflushed write-buffer entries');
     count('seh-dispatch', p.sehDispatchInFlight(), 'exception(s) being dispatched');
     count('lock-lease', p.activeLeases(), 'surface lock lease(s)');
+    const graphicsCaptureBlocker = p.graphicsCaptureBlocker?.();
+    if (graphicsCaptureBlocker) blockers.push({ kind: 'graphics-capture', detail: graphicsCaptureBlocker });
     count('overlay-flush', p.pendingOverlayWrites(), 'overlay write(s) not yet in OPFS');
     count('child-process', p.liveChildProcesses(), 'child process(es)');
     count('video', p.videoSessions(), 'video decoder session(s)');

@@ -17,7 +17,7 @@ import {
     D3D9_DEVICE_FIELDS, D3D9_INDEX_BUFFER_FIELDS, D3D9_PALETTE_FIELDS, D3D9_PRESENTATION_FIELDS, D3D9_RECORDER_FIELDS,
     D3D9_STATE_BLOCK_FIELDS, D3D9_STREAM_FIELDS, D3D9_TEXTURE_STORE_FIELDS, D3D9_TRACKER_FIELDS, D3D9_VERTEX_BUFFER_FIELDS,
     adoptIndexBuffer, adoptTexture, adoptVertexBuffer, captureDeviceState, captureIndexBuffer, capturePresentation,
-    captureTexture, captureVertexBuffer, describeDevice, isReadableRenderTargetFormat, materializedBlockEntries,
+    captureTexture, captureVertexBuffer, d3d9CaptureBlocker, describeDevice, isReadableRenderTargetFormat, materializedBlockEntries,
     readBackDevice, refuseIfLocked, restoreDeviceState, restorePresentation, restoreRecording,
     restoreTargets, restoreViewport, retireDevice, savedTokens, seedBackbuffer, tokensOf,
     type BlobSource, type Io, type SavedBuffer, type SavedDeviceState, type SavedTexture,
@@ -284,6 +284,16 @@ let readbackResult: {
 
 const deviceEntries = (): Array<[number, D3D9Device]> =>
     [...devices.entries()].sort((a, b) => a[0] - b[0]);
+
+export function d3d9SavestateBlocker(): string | null {
+    if (openNonTextureResourceLocks() > 0) return "d3d9: a cube or buffer lock is still open";
+    if (volumeLocksOpen() > 0) return "d3d9: a volume texture lock is still open";
+    for (const [ptr, device] of devices) {
+        const blocker = d3d9CaptureBlocker(device, ptr);
+        if (blocker) return blocker;
+    }
+    return null;
+}
 
 function vtableNames(): Map<number, string> {
     const out = new Map<number, string>();

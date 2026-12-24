@@ -5,7 +5,7 @@ import { comRefTableSizes, getComRefCount, liveComObjects } from "../../../src/w
 import { textureMeta, surfaceMeta, vertexBufferMeta, indexBufferMeta } from "../../../src/worker/modules/d3d9/resource-registry";
 import { volumeTextureResources, lockVolumeBox } from "../../../src/worker/modules/d3d9/volume-resources";
 import { D3D9 } from "../../../src/worker/modules/d3d9";
-import { registerD3D9Participant } from "../../../src/worker/modules/d3d9/savestate";
+import { d3d9SavestateBlocker, registerD3D9Participant } from "../../../src/worker/modules/d3d9/savestate";
 import { gpuDeviceLifecycle } from "../../../src/worker/core/gpu/gpu-device-lifecycle";
 import { registerLossTrackedDevice } from "../../../src/worker/core/gpu/gpu-device-loss-contract";
 import { CaptureRefusal } from "../../../src/worker/savestate/object-codecs";
@@ -46,16 +46,20 @@ export function defineD3D9FailureSuite(split = false): void {
     describe("a capture that cannot be taken faithfully refuses by name", () => {
         test("locks the guest holds, at the module and at the device", async () => {
             const { r, scene } = await sceneRig();
+            const held = async (reason: string) => {
+                expect(d3d9SavestateBlocker()).toBe(reason);
+                expect(await refusal(r)).toBe(reason);
+            };
             await ok(r, "IDirect3DVertexBuffer9_Lock", scene.vb, 0, 0, 0x6000, 0);
-            expect(await refusal(r)).toBe("d3d9: a cube or buffer lock is still open");
+            await held("d3d9: a cube or buffer lock is still open");
             await ok(r, "IDirect3DVertexBuffer9_Unlock", scene.vb);
 
             expect(r.device.lockVertexBuffer(scene.vb, 0, 16)).toBeGreaterThan(0);
-            expect(await refusal(r)).toBe(`d3d9: vertex buffer ${hex(scene.vb)} is locked`);
+            await held(`d3d9: vertex buffer ${hex(scene.vb)} is locked`);
             r.device.unlockVertexBuffer(scene.vb, r.mem);
 
             expect(r.device.lockIndexBuffer(scene.ib, 0, 16)).toBeGreaterThan(0);
-            expect(await refusal(r)).toBe(`d3d9: index buffer ${hex(scene.ib)} is locked`);
+            await held(`d3d9: index buffer ${hex(scene.ib)} is locked`);
             r.device.unlockIndexBuffer(scene.ib, r.mem);
 
             expect(r.device.lockTexture(scene.tex, 0)).not.toBeNull();
@@ -63,19 +67,20 @@ export function defineD3D9FailureSuite(split = false): void {
             r.device.unlockTexture(scene.tex, 0, r.mem);
 
             expect(r.device.lockTexture(scene.tex, 2)).not.toBeNull();
-            expect(await refusal(r)).toBe(`d3d9: device ${hex(r.devicePtr)} has a texture mip level locked`);
+            await held(`d3d9: device ${hex(r.devicePtr)} has a texture mip level locked`);
             r.device.unlockTexture(scene.tex, 2, r.mem, true);
 
             expect(r.device.lockCubeFace(scene.cube, 1, 0)).not.toBeNull();
-            expect(await refusal(r)).toBe(`d3d9: device ${hex(r.devicePtr)} has a cube face locked`);
+            await held(`d3d9: device ${hex(r.devicePtr)} has a cube face locked`);
             r.device.unlockCubeFace(scene.cube, 1, 0, r.mem);
 
             await ok(r, "IDirect3DVolumeTexture9_LockBox", scene.volume, 0, 0x6000, 0, 0);
-            expect(await refusal(r)).toBe("d3d9: a volume texture lock is still open");
+            await held("d3d9: a volume texture lock is still open");
             await ok(r, "IDirect3DVolumeTexture9_UnlockBox", scene.volume, 0);
             expect(lockVolumeBox(scene.volume, 0, null)).not.toBeNull();
             expect(await refusal(r)).toBe(`d3d9: volume texture ${hex(scene.volume)} has a mip level locked`);
             await ok(r, "IDirect3DVolumeTexture9_UnlockBox", scene.volume, 0);
+            expect(d3d9SavestateBlocker()).toBeNull();
             await capture(r);
         });
 
