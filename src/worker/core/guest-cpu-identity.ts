@@ -4,7 +4,7 @@
  * same part, and engines of this era gate their MMX/SSE code paths and cache-size heuristics
  * on whichever of them they happen to read — a disagreement makes them select the older path.
  *
- * These mirror `eax = 3 | 7 << 4 | 6 << 8` in
+ * WWT answers CPUID with these (wwt/cpu.ts). They mirror `eax = 3 | 7 << 4 | 6 << 8` in
  * vendor/v86/src/rust/cpu/instructions_0f.rs (family 6, model 7, stepping 3).
  */
 
@@ -12,6 +12,8 @@ export const GUEST_CPU_FAMILY = 6;
 export const GUEST_CPU_MODEL = 7;
 export const GUEST_CPU_STEPPING = 3;
 export const GUEST_CPU_VENDOR = "GenuineIntel";
+/** EAX of CPUID leaf 1. */
+export const GUEST_CPU_SIGNATURE = GUEST_CPU_STEPPING | GUEST_CPU_MODEL << 4 | GUEST_CPU_FAMILY << 8;
 
 /** dwProcessorType: PROCESSOR_INTEL_PENTIUM, what NT reports for every P5-and-later x86. */
 export const GUEST_PROCESSOR_TYPE = 586;

@@ -6,6 +6,8 @@ const STACK_SIZE = 0x10000;
 /** Real time after which a clock read republishes the guest clock; bounds how far a polled
  *  QPC/GetTickCount can lag the host (performance.now() itself resolves to ~5 us). */
 const CLOCK_REPUBLISH_MS = 0.05;
+/** In place of the offset of a retired count the CPU does not keep (hypercall.rs). */
+const NO_RETIRED = 0xffff_ffff;
 
 interface HypercallExports extends WebAssembly.Exports {
     __stack_pointer: WebAssembly.Global;
@@ -84,12 +86,13 @@ export async function installWwtHypercall(
     const supported = Uint8Array.from({ length: 256 }, (_unused, id) => wasm.supports_handler(id));
     const { GPR, RETIRED_INSNS, SIZE } = machine.abi?.cpu ?? {};
     let directInteger: WwtHypercall["directInteger"];
-    if (GPR !== undefined && RETIRED_INSNS !== undefined && SIZE !== undefined &&
-        Number.isInteger(GPR) && GPR >= 0 && GPR % 4 === 0 && GPR + 32 <= SIZE &&
-        Number.isInteger(RETIRED_INSNS) && RETIRED_INSNS >= 0 && RETIRED_INSNS % 4 === 0 && RETIRED_INSNS + 4 <= SIZE) {
+    const isField = (offset: number, size: number) =>
+        Number.isInteger(offset) && offset >= 0 && offset % 4 === 0 && offset + size <= SIZE!;
+    if (GPR !== undefined && SIZE !== undefined && isField(GPR, 32) &&
+        (RETIRED_INSNS === undefined || isField(RETIRED_INSNS, 4))) {
         const configAddress = machine.nativeAlloc(24, 4);
         new Uint32Array(machine.memory.buffer, configAddress, 6).set([
-            pageAddress, storeMap, cpuStateBase, GPR, RETIRED_INSNS, Number(!!machine.wallClock),
+            pageAddress, storeMap, cpuStateBase, GPR, RETIRED_INSNS ?? NO_RETIRED, Number(!!machine.wallClock),
         ]);
         directInteger = { configAddress, dispatch: wasm.dispatch_integer_native };
     }

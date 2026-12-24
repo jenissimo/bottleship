@@ -16,6 +16,7 @@ let memory: WebAssembly.Memory;
 let bytes: Uint8Array;
 let view: DataView;
 let cpu: ReturnType<typeof cpuViewsForBuffer>;
+let machine: WwtMachine;
 let portable: WwtHypercall;
 let page: number;
 
@@ -35,6 +36,12 @@ function bind(functionId: number, handler: number, args: number[]): void {
     args.forEach((value, index) => set32(stack + (index + 1) * 4, value));
 }
 
+async function install(target: WwtMachine): Promise<WwtHypercall> {
+    return installWwtHypercall(target, guestSize, cpuStateBase, {
+        hypercall: await hypercall.arrayBuffer(), d3d9Arena: await d3d9Arena.arrayBuffer(),
+    });
+}
+
 beforeEach(async () => {
     memory = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, shared: true });
     bytes = new Uint8Array(memory.buffer);
@@ -42,7 +49,7 @@ beforeEach(async () => {
     cpu = cpuViewsForBuffer(memory.buffer, cpuStateBase);
     cpu.memorySize[0] = guestSize;
     let next = 0x50000;
-    const machine = {
+    machine = {
         memory, guestLimit: guestSize, storeMap,
         abi: { cpu: { GPR: 32, RETIRED_INSNS: 128, SIZE: 512 } },
         nativeAlloc(size: number, align: number) {
@@ -52,9 +59,7 @@ beforeEach(async () => {
         },
     } as WwtMachine;
     bytes.fill(0x39, 0, 0x12000);
-    portable = await installWwtHypercall(machine, guestSize, cpuStateBase, {
-        hypercall: await hypercall.arrayBuffer(), d3d9Arena: await d3d9Arena.arrayBuffer(),
-    });
+    portable = await install(machine);
     page = portable.pageAddress;
     set32(page + 8, 1);
     expect(bytes.subarray(0, 0x12000).every(value => value === 0x39)).toBe(true);
@@ -135,6 +140,25 @@ test("native clock interpolation uses WWT's retired OUT and preserves wrapping c
     expect(get32(native + 128)).toBe(5000);
     expect(get32(page + 0xc)).toBe(0);
     expect(get32(page + 0x2004)).toBe(0xffffffff);
+});
+
+test("direct native dispatch counts in the compatibility state when WWT counts no instructions", async () => {
+    const native = 0x80000;
+    const { GPR, SIZE } = machine.abi.cpu;
+    const fast = await install({ ...machine, abi: { cpu: { GPR, SIZE } } } as WwtMachine);
+    set32(fast.pageAddress + 8, 1);
+    page = fast.pageAddress;
+    bind(12, 58, [0x20000]);
+    bytes.set([65, 66, 0], 0x20000);
+    set32(native + 32, 12);
+    set32(native + 40, 0xb077);
+    set32(native + 32 + 16, stack);
+    const before = bytes.slice(native + 64, native + SIZE!);
+    cpu.instructionCounter[0] = 7;
+    expect(fast.directInteger!.dispatch(fast.directInteger!.configAddress, native)).toBe(1);
+    expect(get32(native + 32)).toBe(2);
+    expect(cpu.instructionCounter[0]).toBe(8);
+    expect(bytes.slice(native + 64, native + SIZE!)).toEqual(before);
 });
 
 test("guarded memory reads decline on a non-present guest page", () => {
