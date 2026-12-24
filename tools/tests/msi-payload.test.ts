@@ -3,7 +3,8 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync} from 'node:
 import {join, resolve} from 'node:path';
 import {ZipArchive, BufferSource} from '@bottleship/formats/zip';
 import {decodeMsi1251} from '../../packages/formats/src/msi/codepage';
-import {MsiDatabase, msiFilePaths, readCompoundStreams, decodeMsiStreamName} from '@bottleship/formats/msi';
+import {MSI_DRIVE, MsiDatabase, msiFilePaths, msiRegistry, readCompoundStreams, decodeMsiStreamName, type MsiRow} from '@bottleship/formats/msi';
+import {formatRegFile, parseRegFile} from '@bottleship/formats/reg';
 import {extractMsiPayload} from '@bottleship/repack/msi-extract';
 import {extractInstallerFromFiles} from '@bottleship/repack/container-extract';
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
@@ -102,6 +103,37 @@ test('MSI joins cabinet keys to long filenames and nested target directories', (
     const db = new MsiDatabase(fixture());
     expect(db.table('File')[0]!.FileSize).toBe(11);
     expect(msiFilePaths(db, 'INSTALLDIR')).toEqual([{key: 'GUID_GAME', path: 'Binaries/Demo.exe', size: 11, sequence: 1}]);
+});
+test('MSI files on the whole drive land in the standard folders, the copies of a merge module too', () => {
+    expect(msiFilePaths(new MsiDatabase(fixture()), MSI_DRIVE).map(file => file.path)).toEqual(['Demo/Binaries/Demo.exe', 'Windows/System32/runtime.dll']);
+});
+test('MSI registry values resolve folders, files and properties, and survive the .reg round trip', () => {
+    const rows: Record<string, MsiRow[]> = {
+        Directory: [['TARGETDIR', null, 'SourceDir'], ['ProgramFilesFolder', 'TARGETDIR', '.:PROGRA~1|Program Files'],
+            ['ProgramFilesFolder.9F', 'ProgramFilesFolder', '.:.'], ['ENGINE', 'ProgramFilesFolder.9F', 'ENG~1|Engine'], ['SystemFolder.9F', 'TARGETDIR', 'Sys']]
+            .map(([Directory, Directory_Parent, DefaultDir]) => ({Directory: Directory!, Directory_Parent: Directory_Parent!, DefaultDir: DefaultDir!})),
+        Component: [{Component: 'Core', Directory_: 'ENGINE'}, {Component: 'Sys', Directory_: 'SystemFolder.9F'}],
+        File: [{File: 'core.9F', Component_: 'Core', FileName: 'CORE.DLL', FileSize: 1, Sequence: 1}, {File: 'loader', Component_: 'Sys', FileName: 'loader.dll', FileSize: 1, Sequence: 2}],
+        Property: [{Property: 'ProductVersion', Value: '9.09'}],
+        Registry: ([
+            [2, 'SOFTWARE\\Engine', 'Path', '[ProgramFilesFolder.9F]Engine'], [2, 'SOFTWARE\\Engine', 'Core', '[#core.9F]'],
+            [2, 'software\\engine', 'Loader', '"[#loader]" /s'], [2, 'SOFTWARE\\Engine', 'Version', '[ProductVersion][Missing]'],
+            [2, 'SOFTWARE\\Engine\\[ProductVersion]', 'Build', '#31'], [-1, 'SOFTWARE\\Engine', 'Signed', '#-1'],
+            [2, 'SOFTWARE\\Engine', 'Blob', '#x0AFF'], [2, 'SOFTWARE\\Engine', 'Expand', '#%%windir%\\x'], [2, 'SOFTWARE\\Engine', 'Hash', '##1'],
+            [2, 'SOFTWARE\\Engine', 'List', 'a[~]b'], [2, 'SOFTWARE\\Engine', null, 'default'],
+            [2, 'SOFTWARE\\Engine\\Empty', '+', null], [2, 'SOFTWARE\\Engine\\Removed', '-', null], [0, '.eng', null, 'Engine.File'],
+        ] as Array<[number, string, string | null, string | null]>).map(([Root, Key, Name, Value]) => ({Root, Key, Name, Value})),
+    };
+    const seeds = msiRegistry({has: name => name in rows, table: name => rows[name]!});
+    const engine = Object.fromEntries(seeds[0]!.values.map(value => [value.name, value.data]));
+    expect(engine).toEqual({
+        Path: 'C:\\Program Files\\Engine', Core: 'C:\\Program Files\\Engine\\CORE.DLL', Loader: '"C:\\Windows\\System32\\loader.dll" /s',
+        Version: '9.09', Signed: 0xffffffff, Blob: '0aff', Expand: '%windir%\\x', Hash: '#1', List: '6100620000', '': 'default',
+    });
+    expect(seeds.map(seed => `${seed.root}\\${seed.path}`)).toEqual(['HKLM\\SOFTWARE\\Engine', 'HKLM\\SOFTWARE\\Engine\\9.09', 'HKLM\\SOFTWARE\\Engine\\Empty', 'HKCR\\.eng']);
+    expect(seeds[1]!.values).toEqual([{name: 'Build', type: 'REG_DWORD', data: 31}]);
+    expect(parseRegFile(new TextEncoder().encode(formatRegFile(seeds)))).toEqual(seeds);
+    expect(msiRegistry(new MsiDatabase(fixture()))).toEqual([]);
 });
 test('MSI rejects cyclic Directory references and missing install roots', () => {
     expect(() => msiFilePaths(new MsiDatabase(fixture(true)), 'INSTALLDIR')).toThrow('Cyclic');

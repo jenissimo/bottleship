@@ -200,7 +200,14 @@ reads a selected installed tree from MSI File, Component and Directory tables. I
 restores long filenames and extracts embedded cabinets or cabinets beside the MSI,
 checking installed file sizes and MSI file hashes when present. Custom actions,
 registry writes and generated files are not executed; loose, non-cabinet media is
-unsupported. `--root` selects the MSI Directory key to extract beneath.
+unsupported. `--root` selects the MSI Directory key to extract beneath. A `setup.exe` that
+carries an MSI is accepted as well.
+
+For a runtime the game expects to be installed, `--drive` extracts the whole C: drive
+(`Program Files/...`, `Windows/System32/...`) and `--registry runtime.reg` writes the keys the
+installer would set. Merge the tree into the game directory and pass the file to
+`make-wgb --reg-import`. Component conditions are not evaluated, so check what comes out;
+`--filter <prefix>` keeps only the paths you need.
 
 The shared container extraction pipeline also detects MSI packages inside folders
 or archives and CAB self-extracting EXEs, including direct game payloads and
