@@ -1,7 +1,7 @@
 import { ModuleDescriptor, FunctionDescriptor } from "./types";
 import { GALAXY_HLE_ALL_EXPORTS } from "../modules/galaxy/export-names";
 import { GALAXY_STACK_CLEANUP } from "../modules/galaxy/stack-cleanup";
-import { GOG_GALAXY_EXPORTS, GOG_GALAXY_API_EXPORTS } from "../modules/galaxy/gog-sdk";
+import { GOG_GALAXY_EXPORTS, GOG_GALAXY_API_EXPORTS } from "../modules/galaxy/gog-exports";
 
 function msvcFunc(name: string, stackCleanupBytes: number): FunctionDescriptor {
     return {

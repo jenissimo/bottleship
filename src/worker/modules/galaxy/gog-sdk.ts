@@ -118,6 +118,7 @@
 
 import { Process } from '../../core/process';
 import { Logger, LogCategory } from '../../core/logger';
+import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from './gog-exports';
 import type { PeFileVersion } from '../../core/pe-version';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
@@ -125,30 +126,6 @@ import { ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-disp
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
 import { createComObject } from '../d3d9/shared-state';
-
-/** Mangled names as the SDK's import library spells them (MSVC, 32-bit). */
-export const GOG_GALAXY_EXPORTS = {
-    createInstance: '?CreateInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ',
-    getInstance: '?GetInstance@GalaxyFactory@api@galaxy@@SAPAVIGalaxy@23@XZ',
-    getErrorManager: '?GetErrorManager@GalaxyFactory@api@galaxy@@SAPAVIErrorManager@23@XZ',
-    resetInstance: '?ResetInstance@GalaxyFactory@api@galaxy@@SAXXZ',
-} as const;
-
-/**
- * The later generation's free-function facade. `YA` — __cdecl, so the CALLER cleans up
- * and our stubs pop nothing; `Init` is the only one with an argument.
- */
-export const GOG_GALAXY_API_EXPORTS = {
-    init: '?Init@api@galaxy@@YAXABUInitOptions@12@@Z',
-    shutdown: '?Shutdown@api@galaxy@@YAXXZ',
-    processData: '?ProcessData@api@galaxy@@YAXXZ',
-    user: '?User@api@galaxy@@YAPAVIUser@12@XZ',
-    apps: '?Apps@api@galaxy@@YAPAVIApps@12@XZ',
-    stats: '?Stats@api@galaxy@@YAPAVIStats@12@XZ',
-    utils: '?Utils@api@galaxy@@YAPAVIUtils@12@XZ',
-    friends: '?Friends@api@galaxy@@YAPAVIFriends@12@XZ',
-    listenerRegistrar: '?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ',
-} as const;
 
 /**
  * `galaxy::api::InitOptions` — the by-reference argument of `Init`. Not a layout we
@@ -801,7 +778,7 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     };
 
     exports['IListenerRegistrar_Register'] = (_ctx, _mem, args) => {
-        const type = args[1] >>> 0, listener = args[2] >>> 0;
+        const type = args[0] >>> 0, listener = args[1] >>> 0;
         let ofType = listeners.get(type);
         if (!ofType) listeners.set(type, ofType = new Set());
         if (listener) ofType.add(listener);
@@ -809,17 +786,17 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
         return 0;
     };
     exports['IListenerRegistrar_Unregister'] = (_ctx, _mem, args) => {
-        listeners.get(args[1] >>> 0)?.delete(args[2] >>> 0);
+        listeners.get(args[0] >>> 0)?.delete(args[1] >>> 0);
         lastCallFailed = false;
         return 0;
     };
     for (const { user } of GOG_GALAXY_RELEASES) {
         for (const m of GOG_GALAXY_INTERFACES.find((d) => d.name === user)!.methods) {
             if (!m.name.startsWith('SignIn')) continue;
-            const last = m.params.length;
+            const last = m.params.length - 1;
             exports[`${user}_${m.name}`] = (_ctx, _mem, args) => {
                 pendingAnswers.push({
-                    type: LISTENER_TYPE_AUTH, requestListener: last ? args[last] >>> 0 : 0,
+                    type: LISTENER_TYPE_AUTH, requestListener: last < 0 ? 0 : args[last] >>> 0,
                     slot: AUTH_LISTENER_ON_FAILURE, args: [AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE],
                 });
                 lastCallFailed = false;
