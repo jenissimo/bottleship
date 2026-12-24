@@ -53,5 +53,5 @@ supported surface.
 ## Builds
 
 - **build-ffmpeg-decoder/** — WASM video-decoder build (`build:video-decoder`).
-- **build-unpack-streaming/** — Rust→WASM installer-unpack build (`build:unpack-streaming`).
+- **build-rust-wasm.mjs** — builds the Rust→WASM modules (`build:rust-wasm`), all or those named: `dxt-kernel`, `unpack-buffered`, `unpack-streaming`, `webgl2-shaders`, `wwt-hypercall`. `rust-toolchain.toml` pins their compiler. After a change of the pin, rebuild all and commit the results together.
 - **video-test/** — standalone decoder test page (no emulator dependency).

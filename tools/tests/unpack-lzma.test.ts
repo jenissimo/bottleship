@@ -20,7 +20,7 @@ let decoder: UnpackDecoder;
 beforeAll(async () => {
     if (!existsSync(WASM_PATH)) {
         throw new Error(
-            `Missing ${WASM_PATH} — run: bun run build:inno-wasm`,
+            `Missing ${WASM_PATH} — run: bun run build:unpack-streaming`,
         );
     }
     decoder = new UnpackDecoder();
