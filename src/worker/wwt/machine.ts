@@ -753,6 +753,11 @@ export class BottleShipMachine implements WwtMachine {
                     this.guestLimit, this.guestMmio, this.regionOpt, codeWrites);
                 built = performance.now();
                 module = new WebAssembly.Module(wasm);
+                if (this.isWithoutFunctions(module)) {
+                    // The compiler makes no function for bytes that are no instruction.
+                    this.words[(cpu + this.abi.cpu.EIP) >>> 2] = this.resumeFault(cpu, this.abi.fault.ILLEGAL_INSTRUCTION, address, address);
+                    return 1;
+                }
                 ranges = preciseCapable ? this.demandCodeRanges(module, address.toString(16)) : undefined;
                 // The region continued from read-only code into a page the guest can write.
                 if (codeWrites !== "record" || !ranges || !this.hasWritableSource(ranges)) break;
@@ -789,6 +794,11 @@ export class BottleShipMachine implements WwtMachine {
         const slot = this.lookup(address);
         if (!slot) throw new Error(`Missing translated entry at 0x${address.toString(16)}`);
         return slot;
+    }
+
+    private isWithoutFunctions(module: WebAssembly.Module): boolean {
+        const [map] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
+        return !!map && new Uint32Array(map)[0] === 0;
     }
 
     private demandCodeRanges(module: WebAssembly.Module, name: string): Uint32Array {
