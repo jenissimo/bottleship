@@ -40,6 +40,9 @@ export const binkw32Module: ModuleDescriptor = {
         makeFunc("_BinkGetSummary@8", 2),         // handle, summary ptr
         makeFunc("_BinkShouldSkip@4", 1),         // handle
         makeFunc("_BinkGetFrameBuffersInfo@8", 2),// handle, BINKFRAMEBUFFERS*
+        makeFunc("_BinkRegisterFrameBuffers@8", 2), // handle, BINKFRAMEBUFFERS*
+        makeFunc("_BinkGetRealtime@12", 3),       // handle, BINKREALTIME*, frames
+        makeFunc("_BinkGetKeyFrame@12", 3),       // handle, frame, flags
 
         // Buffer operations
         makeFunc("_BinkCopyToBuffer@28", 7),      // handle, buf, pitch, height, x, y, flags
@@ -74,6 +77,7 @@ export const binkw32Module: ModuleDescriptor = {
 
         // I/O
         makeFunc("_BinkSetIOSize@4", 1),          // iosize (global read-ahead buffer hint)
+        makeFunc("_BinkControlBackgroundIO@8", 2), // handle, control
 
         // Misc
         makeFunc("_BinkGetError@0", 0),           // no args
