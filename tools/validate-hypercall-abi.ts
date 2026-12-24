@@ -181,7 +181,7 @@ if (LEGACY) {
     }
     const mod = new WebAssembly.Module(readFileSync(resolve(REPO, "public/wwt-hypercall.wasm")));
     const memory = new WebAssembly.Memory({ initial: 1, maximum: 65536, shared: true });
-    const { exports } = new WebAssembly.Instance(mod, { env: { memory } });
+    const { exports } = new WebAssembly.Instance(mod, { env: { memory, refresh_clock: () => {} } });
     if (abiVersion === undefined || typeof exports.abi_version !== "function" || exports.abi_version() !== Number(abiVersion)) {
         errors.push("WWT hypercall ABI version does not match the shipped module");
     }

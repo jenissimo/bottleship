@@ -54,29 +54,30 @@ export async function installWwtHypercall(
     }
     const pageAddress = machine.nativeAlloc(PAGE_SIZE, 64);
     const stackBottom = machine.nativeAlloc(STACK_SIZE, 64);
-    const { instance } = await WebAssembly.instantiate(bytes, { env: { memory: machine.memory } });
-    const wasm = instance.exports as HypercallExports;
-    if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");
-    wasm.__stack_pointer.value = stackBottom + STACK_SIZE;
-    const storeMap = machine.storeMap;
-    const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
     // Between publishes the clock handlers interpolate from retired instructions with an
     // upper-bound slope, so a guest that polls the clock in a loop sees it nearly stand still
     // and leaves the loop only at the next publish. The ticker cell steps every 3-5 ms in a
     // browser worker, which made every QPC/timeGetTime wait overshoot by most of a step.
     let publishedAtMs = -Infinity;
+    const refreshClock = () => {
+        if (!machine.refreshWallTimers) return;
+        const now = performance.now();
+        if (now - publishedAtMs < CLOCK_REPUBLISH_MS) return;
+        // RDTSC reads the ticker cell, which can remain frozen in a background tab.
+        machine.wallClock?.publish(now);
+        machine.refreshWallTimers();
+        publishedAtMs = now;
+    };
+    const { instance } = await WebAssembly.instantiate(bytes, { env: { memory: machine.memory, refresh_clock: refreshClock } });
+    const wasm = instance.exports as HypercallExports;
+    if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");
+    wasm.__stack_pointer.value = stackBottom + STACK_SIZE;
+    const storeMap = machine.storeMap;
+    const page = new Uint8Array(machine.memory.buffer, pageAddress, PAGE_SIZE);
     const dispatch = (id: number) => {
-        if (machine.refreshWallTimers && id > 0 && id < 0x10000) {
+        if (id > 0 && id < 0x10000) {
             const handler = page[id < 4096 ? 0x100 + id : 0x4000 + id - 4096];
-            if (handler === 1 || handler === 3) {
-                const now = performance.now();
-                if (now - publishedAtMs >= CLOCK_REPUBLISH_MS) {
-                    // RDTSC reads the ticker cell, which can remain frozen in a background tab.
-                    machine.wallClock?.publish(now);
-                    machine.refreshWallTimers();
-                    publishedAtMs = now;
-                }
-            }
+            if (handler === 1 || handler === 3) refreshClock();
         }
         return wasm.dispatch(pageAddress, storeMap, cpuStateBase, id) !== 0;
     };
