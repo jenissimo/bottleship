@@ -10,8 +10,9 @@
  * missing baseline cannot make it vacuous.
  */
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
+    createGogGalaxyExports,
     GOG_GALAXY_API_EXPORTS,
     GOG_GALAXY_EXPORTS,
     GOG_GALAXY_INIT_OPTIONS_SIZE,
@@ -20,8 +21,10 @@ import {
     GOG_GALAXY_RELEASES,
     GOG_GALAXY_SLOT_RETURNS,
     gogGalaxyReleaseFor,
+    resetGogGalaxyState,
 } from "../../src/worker/modules/galaxy/gog-sdk";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 /** GalaxyFactory generation — Galaxy.dll of Worms World Party (see gog-sdk.ts). */
 const FACTORY_LAYOUTS: Record<string, number[]> = {
@@ -256,5 +259,65 @@ describe("GOG Galaxy exports", () => {
     test("no export name is declared twice", () => {
         const names = galaxyModule.functions.map((f) => f.name);
         expect(names.length).toBe(new Set(names).size);
+    });
+});
+
+describe("GOG Galaxy listeners", () => {
+    const AUTH = 7, ON_AUTH_FAILURE = 0x5000, NOT_AVAILABLE = 1, THIS = 0x9000;
+    const originalRead = Mem.readUint32;
+    afterEach(() => { Mem.readUint32 = originalRead; resetGogGalaxyState(); });
+
+    /** The exports over a callback manager that records each guest call; `finish` returns from it. */
+    function sdk() {
+        const calls: { fn: number; args: number[]; thisPtr?: number }[] = [];
+        let complete: ((eax: number) => number | null) | undefined;
+        const callbackManager = {
+            saveSuspendedThunkContext: () => 1,
+            abandonSuspendedFrame() {},
+            invokeCallback(fn: number, args: number[], _cleanup: number, done: typeof complete, _cdecl: boolean,
+                _source: string, _frame: number, options?: { thisPtr?: number }) {
+                calls.push({ fn, args, thisPtr: options?.thisPtr }); complete = done;
+                return { callbackId: calls.length };
+            },
+        };
+        // Every listener points at one vtable whose slot 2 is OnAuthFailure.
+        Mem.readUint32 = ((address: number) => (address === 0x4008 ? ON_AUTH_FAILURE : address >= 0x100 && address < 0x200 ? 0x4000 : 0)) as typeof Mem.readUint32;
+        const exports = createGogGalaxyExports({ dispatcher: { callbackManager } } as unknown as Parameters<typeof createGogGalaxyExports>[0]);
+        const call = (name: string, ...args: number[]) => (exports[name] as Function)({}, new Uint8Array(0), args);
+        return { calls, call, finish: () => complete!(0), pump: () => call(GOG_GALAXY_API_EXPORTS.processData) };
+    }
+
+    test("a sign-in fails in the next ProcessData, for the registered and the named listener", () => {
+        const { calls, call, finish, pump } = sdk();
+        call("IListenerRegistrar_Register", THIS, AUTH, 0x100);
+        call("IListenerRegistrar_Register", THIS, 12, 0x110);
+        call("IUserFacade139_SignInGalaxy", THIS, 0, 0x120);
+        expect(calls).toEqual([]);
+        expect(pump()).toMatchObject({ suspendedForCallback: true, stackCleanup: 0 });
+        expect(finish()).toBeNull();
+        expect(finish()).toBe(0);
+        expect(calls).toEqual([0x100, 0x120].map((thisPtr) => ({ fn: ON_AUTH_FAILURE, args: [NOT_AVAILABLE], thisPtr })));
+        expect(pump()).toBe(0);
+    });
+
+    test("a listener removed before its turn is not called", () => {
+        const { calls, call, finish, pump } = sdk();
+        call("IListenerRegistrar_Register", THIS, AUTH, 0x100);
+        call("IListenerRegistrar_Register", THIS, AUTH, 0x110);
+        call("IUserFacade_SignInGalaxy", THIS, 0, 0);
+        pump();
+        call("IListenerRegistrar_Unregister", THIS, AUTH, 0x110);
+        expect(finish()).toBe(0);
+        expect(calls.map((c) => c.thisPtr)).toEqual([0x100]);
+    });
+
+    test("nothing is delivered without a listener, or after Shutdown", () => {
+        const { calls, call, pump } = sdk();
+        call("IUserFacade_SignInGalaxy", THIS, 0, 0);
+        expect(pump()).toBe(0);
+        call("IUserFacade_SignInGalaxy", THIS, 0, 0x100);
+        call(GOG_GALAXY_API_EXPORTS.shutdown);
+        expect(pump()).toBe(0);
+        expect(calls).toEqual([]);
     });
 });

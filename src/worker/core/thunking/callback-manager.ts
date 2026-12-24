@@ -107,6 +107,8 @@ export interface SuspendedThunkFrame {
 }
 
 export interface InvokeCallbackOptions {
+    /** `this` of a __thiscall routine, passed in ECX. */
+    thisPtr?: number;
     // For deferred callbacks dispatched at scheduler safe-points:
     // synthesize an explicit return EIP instead of relying on arbitrary stack top.
     forceSyntheticReturnEip?: boolean;
@@ -1573,6 +1575,7 @@ export class CallbackManager {
 
         // Update ESP
         cpu.reg32[4] = esp;
+        if (options?.thisPtr !== undefined) cpuViews(cpu).reg32[1] = options.thisPtr;
 
         // Set EIP to callback
         // Note: Set is_jumping flag to prevent v86 from Auto-incrementing EIP

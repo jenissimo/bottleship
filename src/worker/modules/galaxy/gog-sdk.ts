@@ -100,6 +100,16 @@
  *     with two (0x100032f2, 0x1000785c), IStats slots 1, 7, 8, 9 and 10 (0x10012754,
  *     0x10012900, 0x100129eb, 0x10012aab, 0x10012e14).
  *
+ * SIGNING IN IS ANSWERED FROM ProcessData. Every `SignIn*` is a request; without the Galaxy
+ * client the SDK reports OnAuthFailure(GALAXY_SERVICE_NOT_AVAILABLE) to the IAuthListener
+ * passed with the call and to those registered for type 7, and titles wait for it: the
+ * bridge above blocks a thread in a ProcessData loop until its listener has run (0x100038a1).
+ * IAuthListener is a vtable of [destructor, OnAuthSuccess(), OnAuthFailure(reason),
+ * OnAuthLost()], read from that listener (0x10056024: bodies ending in ret, ret 4, ret).
+ *
+ * KNOWN GAP: the other requests (stats, leaderboards, friends, tickets) get no answer. The
+ * measured titles do not send them once signing in has failed.
+ *
  * KNOWN GAP: the factory generation's sub-interfaces above carry arity only. The same
  * "0 is not a pointer" hazard applies to them, and it is unmeasured here because the
  * binary that defines them is a different build (Worms World Party's), not the one in
@@ -111,7 +121,7 @@ import { Logger, LogCategory } from '../../core/logger';
 import type { PeFileVersion } from '../../core/pe-version';
 import { isValidAddress } from '../../core/memory/address-guard';
 import { Mem } from '../../core/memory/mem-accessor';
-import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
+import { ThunkImplementation, ThunkResult } from '../../core/thunking/thunk-dispatcher';
 import { createVTablesFromDescriptor, VTableInfo } from '../../api/adapters/module-adapter';
 import { InterfaceDescriptor, ModuleDescriptor } from '../../api/types';
 import { createComObject } from '../d3d9/shared-state';
@@ -227,7 +237,11 @@ const IStats = iface('IStats', [
  * Slot 1 Register(ListenerType, IGalaxyListener*) / slot 2 Unregister, two pushed args
  * each. This is the ONE sub-interface the title calls into, twelve times at start-up.
  */
-const IListenerRegistrar = iface('IListenerRegistrar', [1, 2, 2]);
+const IListenerRegistrar = facadeIface('IListenerRegistrar', [
+    [1, 'Destructor'],
+    [2, 'Register'],
+    [2, 'Unregister'],
+]);
 
 /**
  * IGalaxy slots 11 has no identified interface — it reads a second GalaxyPeer function
@@ -591,9 +605,25 @@ let lastCallFailed = false;
 let apiInitialized = false;
 /** The facade layouts of the Galaxy.dll this bundle ships. */
 let release = NEWEST_RELEASE;
+/** IListenerRegistrar's table: listener type -> guest IGalaxyListener objects. */
+const listeners = new Map<number, Set<number>>();
+/** Answers the next ProcessData delivers, oldest first. */
+const pendingAnswers: ListenerCall[] = [];
 /** Backing store for the `const char*` slots, keyed by text. */
 const stringPool = new Map<string, number>();
 const ZERO_SRET = new Uint8Array(16);
+
+const LISTENER_TYPE_AUTH = 7;
+const AUTH_LISTENER_ON_FAILURE = 2;
+const AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE = 1;
+
+/** One virtual call on every listener of a type, and on the one its request named. */
+interface ListenerCall {
+    type: number;
+    requestListener: number;
+    slot: number;
+    args: number[];
+}
 
 /**
  * A C string in guest memory with a PROCESS-LIFETIME address. The SDK's `const char*`
@@ -619,6 +649,8 @@ export function resetGogGalaxyState(): void {
     lastCallFailed = false;
     apiInitialized = false;
     release = NEWEST_RELEASE;
+    listeners.clear();
+    pendingAnswers.length = 0;
     stringPool.clear();
 }
 
@@ -634,6 +666,43 @@ export function selectGogGalaxyRelease(version: PeFileVersion | null, path: stri
             `[Galaxy] ${path}: GOG SDK ${shipped} is not a measured release — using the layouts of ${measured}. ` +
             `A slot that moved in between pops the wrong number of arguments.`);
     }
+}
+
+/** Run the listeners' methods as guest code, one after another, inside the suspended ProcessData. */
+function deliverAnswers(process: Process, ctx: unknown, answers: readonly ListenerCall[]): ThunkResult | number {
+    const queue = answers.flatMap((call) => {
+        const targets = new Set(listeners.get(call.type));
+        if (call.requestListener) targets.add(call.requestListener);
+        return [...targets].map((listener) => ({ call, listener }));
+    });
+    const callbacks = process.dispatcher.callbackManager;
+    let frameId = 0;
+    const next = (): number => {
+        for (let item = queue.shift(); item; item = queue.shift()) {
+            const { call, listener } = item;
+            // An earlier listener may have removed and freed this one.
+            if (listener !== call.requestListener && !listeners.get(call.type)?.has(listener)) continue;
+            const vtable = Mem.readUint32(listener) ?? 0;
+            const method = vtable ? (Mem.readUint32(vtable + call.slot * 4) ?? 0) : 0;
+            if (!method) {
+                Logger.warn(LogCategory.SYSTEM, `[Galaxy] listener 0x${listener.toString(16)} of type ${call.type} has no method ${call.slot}`);
+                continue;
+            }
+            const { callbackId } = callbacks.invokeCallback(method, call.args, 0, () => (next() ? null : 0), false,
+                `Galaxy listener type ${call.type}`, frameId, { thisPtr: listener });
+            if (callbackId) return callbackId;
+        }
+        return 0;
+    };
+    if (queue.length === 0) return 0;
+    frameId = callbacks.saveSuspendedThunkContext(ctx, 0, 'Galaxy ProcessData');
+    if (!frameId) return 0;
+    const callbackId = next();
+    if (!callbackId) {
+        callbacks.abandonSuspendedFrame(frameId);
+        return 0;
+    }
+    return { value: 0, suspendedForCallback: true, callbackId, stackCleanup: 0 };
 }
 
 export function createGogGalaxyExports(process: Process): Record<string, ThunkImplementation> {
@@ -726,14 +795,43 @@ export function createGogGalaxyExports(process: Process): Record<string, ThunkIm
     // pointer to one, and handing the same object back on a later Init costs nothing.
     exports[GOG_GALAXY_API_EXPORTS.shutdown] = () => {
         apiInitialized = false;
+        pendingAnswers.length = 0;
         lastCallFailed = false;
         return 0;
     };
 
-    // The per-frame pump. Locally there is no client traffic to dispatch and no listener
-    // registered through us, so it does nothing — but it must stay cheap: titles call it
-    // once per frame, some once per subsystem per frame.
-    exports[GOG_GALAXY_API_EXPORTS.processData] = () => 0;
+    exports['IListenerRegistrar_Register'] = (_ctx, _mem, args) => {
+        const type = args[1] >>> 0, listener = args[2] >>> 0;
+        let ofType = listeners.get(type);
+        if (!ofType) listeners.set(type, ofType = new Set());
+        if (listener) ofType.add(listener);
+        lastCallFailed = false;
+        return 0;
+    };
+    exports['IListenerRegistrar_Unregister'] = (_ctx, _mem, args) => {
+        listeners.get(args[1] >>> 0)?.delete(args[2] >>> 0);
+        lastCallFailed = false;
+        return 0;
+    };
+    for (const { user } of GOG_GALAXY_RELEASES) {
+        for (const m of GOG_GALAXY_INTERFACES.find((d) => d.name === user)!.methods) {
+            if (!m.name.startsWith('SignIn')) continue;
+            const last = m.params.length;
+            exports[`${user}_${m.name}`] = (_ctx, _mem, args) => {
+                pendingAnswers.push({
+                    type: LISTENER_TYPE_AUTH, requestListener: last ? args[last] >>> 0 : 0,
+                    slot: AUTH_LISTENER_ON_FAILURE, args: [AUTH_FAILURE_GALAXY_SERVICE_NOT_AVAILABLE],
+                });
+                lastCallFailed = false;
+                return 0;
+            };
+        }
+    }
+
+    // The per-frame pump. It must stay cheap: titles call it once per frame, some once per
+    // subsystem per frame.
+    exports[GOG_GALAXY_API_EXPORTS.processData] = (ctx) =>
+        (pendingAnswers.length === 0 ? 0 : deliverAnswers(process, ctx, pendingAnswers.splice(0)));
 
     // The getters are a read of the singleton with a NULL check, not a throwing accessor:
     // `mov eax,[g]; test eax,eax; je -> xor eax,eax`. So NULL before Init and after

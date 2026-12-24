@@ -921,6 +921,8 @@
     "apiInitialized",
     "galaxyInstance",
     "lastCallFailed",
+    "listeners",
+    "pendingAnswers",
     "release",
     "singletons",
     "slotReturns",
