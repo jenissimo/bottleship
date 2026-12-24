@@ -27,6 +27,7 @@ import {
     CTRL_BUFFER_BYTES,
 } from "../../audio/audio-ring-buffer";
 import { reportSoundFailure } from "../core/audio/host-audio";
+import { readMediaFile, readMediaFileSync } from "./winmm-sound-files";
 
 const MMSYSERR_NOERROR = 0;
 const MMSYSERR_ERROR = 1;
@@ -912,65 +913,11 @@ export class WinmmMci {
         return vfs.getFileSize(vfsPath) > 0 ? vfsPath : null;
     }
 
-    private async readMciVideoFile(vfsPath: string): Promise<Uint8Array | null> {
-        const sync = this.readMciVideoFileSync(vfsPath);
-        if (sync) return sync;
-        try {
-            const vfs = System.getInstance().fileSystem;
-            const size = vfs.getFileSize(vfsPath);
-            const LIMIT_BYTES = 256 * 1024 * 1024;
-            if (size <= 0 || size > LIMIT_BYTES) {
-                Logger.warn(LogCategory.SYSTEM, `MCI video: invalid file size ${size} for "${vfsPath}"`);
-                return null;
-            }
-            const GENERIC_READ = 0x80000000;
-            const OPEN_EXISTING = 3;
-            const handle = await vfs.open(vfsPath, GENERIC_READ, OPEN_EXISTING);
-            if (!handle) return null;
-            return await vfs.read(handle, size);
-        } catch (e) {
-            Logger.error(LogCategory.SYSTEM, `MCI video: read "${vfsPath}" failed: ${e}`);
-            return null;
-        }
-    }
-
-    private readMciVideoFileSync(vfsPath: string): Uint8Array | null {
-        try {
-            const vfs = System.getInstance().fileSystem;
-            const size = vfs.getFileSize(vfsPath);
-            const LIMIT_BYTES = 256 * 1024 * 1024;
-            if (size <= 0 || size > LIMIT_BYTES) return null;
-            const GENERIC_READ = 0x80000000;
-            const OPEN_EXISTING = 3;
-            const handle = vfs.openSync(vfsPath, GENERIC_READ, OPEN_EXISTING);
-            if (!handle) return null;
-            const chunks: Uint8Array[] = [];
-            let remaining = size;
-            while (remaining > 0) {
-                const chunk = vfs.readSync(handle, Math.min(remaining, 4 * 1024 * 1024));
-                if (!chunk || chunk.length === 0) break;
-                chunks.push(chunk);
-                remaining -= chunk.length;
-            }
-            if (remaining > 0) return null;
-            const out = new Uint8Array(size);
-            let off = 0;
-            for (const c of chunks) {
-                out.set(c, off);
-                off += c.length;
-            }
-            return out;
-        } catch (e) {
-            Logger.warn(LogCategory.SYSTEM, `MCI video sync read "${vfsPath}" failed: ${e}`);
-            return null;
-        }
-    }
-
     private preloadMciVideoDevice(device: MCIDevice): void {
         if (device.videoFileBytes || !this.isMciVideoDevice(device)) return;
         const vfsPath = this.resolveMciVideoVfsPath(device);
         if (!vfsPath) return;
-        const bytes = this.readMciVideoFileSync(vfsPath);
+        const bytes = readMediaFileSync(vfsPath);
         if (bytes) {
             device.videoFileBytes = bytes;
             Logger.log(LogCategory.SYSTEM,
@@ -1064,7 +1011,7 @@ export class WinmmMci {
                 this.completeMciVideoPlayback(device, 'missing');
                 return;
             }
-            const loaded = await this.readMciVideoFile(vfsPath);
+            const loaded = await readMediaFile(vfsPath);
             if (device.videoPlay !== play) return;
             if (!loaded) {
                 reportSoundFailure({ api: "MCI video", name: device.elementName }, "could not be read");
@@ -1843,13 +1790,13 @@ export class WinmmMci {
         if (!device.elementName) return finish(MCIERR_UNSUPPORTED_FUNCTION);
         const path = this.resolveMciVideoVfsPath(device);
         if (!path) return finish(MCIERR_FILE_NOT_FOUND);
-        const cached = this.readMciVideoFileSync(path);
+        const cached = readMediaFileSync(path);
         if (cached) return finish(start(cached));
         if (!allowAsync) return finish(MCIERR_FILE_NOT_FOUND);
 
         // A newly written overlay file may be visible before the synchronous reader
         // can read it. Resolve the bytes before installing the player or publishing its ID.
-        return this.readMciVideoFile(path).then(bytes => ({
+        return readMediaFile(path).then(bytes => ({
             value: MCIERR_FILE_NOT_FOUND,
             stackCleanup: 16,
             resumeOnOwner: () => {

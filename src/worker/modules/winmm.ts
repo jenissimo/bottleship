@@ -22,6 +22,8 @@ import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
 import { findResourceInPE } from "./kernel32/resource";
 import { probeAudioAt } from "@bottleship/formats/audio";
+import { expandCompressedWave } from "../core/audio/encoded-audio-session";
+import { namedSoundPath, readMediaFile, readMediaFileSync, SND_ALIAS, soundAliasOfId, soundAliasPath } from "./winmm-sound-files";
 import {
     createAudioRingBuffer,
     writeRingData,
@@ -342,16 +344,16 @@ export function mmioCommitInfoCursor(lpmmioinfo: number, state: MmioBufState): v
 }
 
 // PlaySound / sndPlaySound flags
-const SND_SYNC        = 0x0000;
 const SND_ASYNC       = 0x0001;
 const SND_NODEFAULT   = 0x0002;
 const SND_MEMORY      = 0x0004;
 const SND_LOOP        = 0x0008;
 const SND_NOSTOP      = 0x0010;
 const SND_PURGE       = 0x0040;
-const SND_FILENAME    = 0x20000;
+/** Contains SND_MEMORY: a resource is a sound in memory, too. */
 const SND_RESOURCE    = 0x40004;
-const RT_WAVE         = 10; // WAVE resources stored as RT_RCDATA
+/** How long a finished sound may still be on its way through the audio device. */
+const PLAY_SOUND_SLACK_MS = 250;
 
 const WAVE_FORMAT_PCM = 1;
 const WHDR_DONE = 0x00000001;
@@ -724,7 +726,7 @@ export class WinMM implements IModule {
 
     private capturePlaySound(): PlaySoundState | null {
         const sab = this.playSoundSab;
-        if (!sab || getCtrl(sab, CTRL_STATE) !== STATE_PLAYING || getCtrl(sab, CTRL_STOP_REQUESTED)) return null;
+        if (!sab || !this.playSoundActive()) return null;
         const length = getCtrl(sab, CTRL_DATA_LENGTH);
         return {
             id: this.playSoundId,
@@ -1559,33 +1561,10 @@ export class WinMM implements IModule {
         return known[mmrError] ?? `Unrecognized error value ${mmrError}`;
     }
 
-    /**
-     * Parse a RIFF/WAV header from guest memory. Returns null for anything the
-     * PlaySound path cannot feed the device directly — it hands raw samples to the
-     * ring, so a non-PCM payload must be refused rather than played as noise.
-     */
-    private parseWavFromMemory(mem: Uint8Array, ptr: number, maxLen: number): {
-        channels: number; sampleRate: number; bitsPerSample: number; blockAlign: number;
-        dataOffset: number; dataSize: number;
-    } | null {
-        if (maxLen < 44) return null;
-        const probe = probeAudioAt(mem, ptr, maxLen);
-        if (!probe || probe.format !== "wav") return null;
-        if (probe.formatTag !== WAVE_FORMAT_PCM) {
-            Logger.warn(LogCategory.SYSTEM, `PlaySound: unsupported WAV format ${probe.formatTag} (only PCM)`);
-            return null;
-        }
-        const dataSize = probe.dataEnd - probe.dataStart;
-        if (dataSize === 0) return null;
-
-        return {
-            channels: probe.channels,
-            sampleRate: probe.sampleRate,
-            bitsPerSample: probe.bitsPerSample,
-            blockAlign: probe.blockAlign,
-            dataOffset: ptr + probe.dataStart,
-            dataSize,
-        };
+    /** The wave image at `ptr`, copied out of guest memory. */
+    private waveImageAt(mem: Uint8Array, ptr: number, maxLen: number): Uint8Array | null {
+        const probe = probeAudioAt(mem, ptr, Math.min(maxLen, mem.length - ptr));
+        return probe?.format === "wav" ? mem.slice(ptr, ptr + probe.dataEnd) : null;
     }
 
     /**
@@ -1600,117 +1579,94 @@ export class WinMM implements IModule {
         }
     }
 
-    /**
-     * Core PlaySound implementation shared by PlaySoundA, PlaySoundW, sndPlaySoundA.
-     */
-    private doPlaySound(mem: Uint8Array, pszSound: number, hmod: number, fdwSound: number, nameOverride?: string): number {
-        // SND_PURGE or NULL sound → stop current
-        if (!pszSound || (fdwSound & SND_PURGE)) {
-            this.stopPlaySound();
-            if (!pszSound) return 1;
-        }
+    private playSoundActive(): boolean {
+        const sab = this.playSoundSab;
+        return !!sab && getCtrl(sab, CTRL_STATE) === STATE_PLAYING && !getCtrl(sab, CTRL_STOP_REQUESTED);
+    }
 
-        // Stop previous before playing new (unless SND_NOSTOP)
-        if (this.playSoundSab && (fdwSound & SND_NOSTOP)) {
-            return 0; // FALSE — currently playing and caller said don't stop
+    /** PlaySound and sndPlaySound; `wide` says how a name at `pszSound` is written. */
+    private doPlaySound(mem: Uint8Array, pszSound: number, hmod: number, flags: number, wide: boolean): number | Promise<number> {
+        if (!pszSound || (flags & SND_PURGE)) {
+            this.stopPlaySound();
+            return 1;
         }
+        if ((flags & SND_NOSTOP) && this.playSoundActive()) return 0;
         this.stopPlaySound();
 
-        let wavInfo: ReturnType<WinMM['parseWavFromMemory']> = null;
         const origin: SoundOrigin = { api: "PlaySound" };
-
-        if (fdwSound & SND_MEMORY) {
-            // pszSound points directly to WAV data in memory
-            // We don't know exact size, scan up to 16MB
-            wavInfo = this.parseWavFromMemory(mem, pszSound, 16 * 1024 * 1024);
-            if (!wavInfo) {
-                Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_MEMORY — failed to parse WAV at 0x${pszSound.toString(16)}`);
-                reportSoundFailure(origin, "not a PCM wave");
-                return (fdwSound & SND_NODEFAULT) ? 0 : 1;
-            }
-        } else if (fdwSound & SND_RESOURCE) {
-            // pszSound is resource name/ID, hmod is module handle
-            const moduleBase = hmod || (System.getInstance().process?.moduleRegistry.getByName("")?.baseAddress ?? 0);
-            if (!moduleBase) {
-                Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_RESOURCE — no module`);
-                return 0;
-            }
-
-            // Resource name: if low word only, it's an integer ID; otherwise string
-            let resourceName: number | string;
-            if ((pszSound & 0xFFFF0000) === 0) {
-                resourceName = pszSound;
-            } else {
-                resourceName = nameOverride ?? this.readAnsiString(pszSound, 256);
-            }
-            origin.name = `resource ${resourceName}`;
-
-            // RT_RCDATA (10) is where WAVE resources are typically stored
-            const entry = findResourceInPE(mem, moduleBase, RT_WAVE, resourceName);
-            if (!entry) {
-                Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_RESOURCE — resource "${resourceName}" not found`);
-                reportSoundFailure(origin, "resource not found");
-                return (fdwSound & SND_NODEFAULT) ? 0 : 1;
-            }
-
-            const dataPtr = moduleBase + entry.dataRVA;
-            wavInfo = this.parseWavFromMemory(mem, dataPtr, entry.size);
-            if (!wavInfo) {
-                Logger.warn(LogCategory.SYSTEM, `PlaySound: SND_RESOURCE — WAV parse failed for "${resourceName}"`);
-                reportSoundFailure(origin, "not a PCM wave");
-                return (fdwSound & SND_NODEFAULT) ? 0 : 1;
-            }
-        } else {
-            // SND_FILENAME or registry alias — read sound name
-            let soundName: string;
-            if (nameOverride) {
-                soundName = nameOverride;
-            } else if (fdwSound & SND_FILENAME) {
-                soundName = this.readAnsiString(pszSound, 260);
-            } else {
-                soundName = this.readAnsiString(pszSound, 256);
-            }
-            Logger.verbose(LogCategory.SYSTEM, `PlaySound: file/alias "${soundName}" — not supported yet`);
-            origin.name = soundName;
-            reportSoundFailure(origin, "playing a file or an alias is not supported");
-            return (fdwSound & SND_NODEFAULT) ? 0 : 1;
+        const isId = pszSound < 0x10000;
+        const readName = () => wide ? Marshaler.readWideString(mem, pszSound) : Marshaler.readString(mem, pszSound);
+        if ((flags & SND_RESOURCE) === SND_RESOURCE) {
+            const resource = isId ? pszSound : readName();
+            origin.name = `resource ${resource}`;
+            const entry = findResourceInPE(mem, hmod, "WAVE", resource);
+            if (!entry) return this.playSoundFailed(origin, "resource not found", flags);
+            return this.playWave(this.waveImageAt(mem, entry.moduleBase + entry.dataRVA, entry.size), origin, flags);
         }
+        if (flags & SND_MEMORY) return this.playWave(this.waveImageAt(mem, pszSound, Infinity), origin, flags);
 
-        // We have valid WAV data — create ring buffer and play
+        origin.name = !isId ? readName() : flags & SND_ALIAS ? soundAliasOfId(pszSound) : "";
+        const path = origin.name ? namedSoundPath(origin.name, flags) : null;
+        return path ? this.playSoundFile(path, origin, flags) : this.playSoundFailed(origin, "no such file or event", flags);
+    }
+
+    private playSoundFile(path: string, origin: SoundOrigin, flags: number): number | Promise<number> {
+        const cached = readMediaFileSync(path);
+        return cached ? this.playWave(cached, origin, flags) : readMediaFile(path).then(image => this.playWave(image, origin, flags));
+    }
+
+    /** Windows plays the default event for a sound it cannot play, unless SND_NODEFAULT forbids it. */
+    private playSoundFailed(origin: SoundOrigin, reason: string, flags: number): number | Promise<number> {
+        Logger.warn(LogCategory.SYSTEM, `PlaySound: "${origin.name ?? "memory"}": ${reason}`);
+        reportSoundFailure(origin, reason);
+        if (flags & SND_NODEFAULT) return 0;
+        const path = soundAliasPath("SystemDefault");
+        if (!path) return 1;
+        const played = this.playSoundFile(path, { api: "PlaySound", name: "SystemDefault" }, flags | SND_NODEFAULT);
+        return typeof played === "number" ? 1 : played.then(() => 1);
+    }
+
+    private playWave(image: Uint8Array | null, origin: SoundOrigin, flags: number): number | Promise<number> {
+        const pcm = image && expandCompressedWave(image);
+        const wave = pcm && probeAudioAt(pcm, 0, pcm.length);
+        // The ring takes raw samples, so anything but PCM would play as noise.
+        if (!pcm || wave?.format !== "wav" || wave.formatTag !== WAVE_FORMAT_PCM || wave.dataEnd <= wave.dataStart) {
+            return this.playSoundFailed(origin, "not a wave that can be played", flags);
+        }
+        // Another thread may have started a sound while the file was read.
+        this.stopPlaySound();
+
         const id = this.nextPlaySoundId++;
-        const ringBytes = Math.max(wavInfo.dataSize, 4096);
-        const sab = createAudioRingBuffer(ringBytes, {
-            channels: wavInfo.channels,
-            sampleRate: wavInfo.sampleRate,
-            bitsPerSample: wavInfo.bitsPerSample,
+        const dataSize = wave.dataEnd - wave.dataStart;
+        const sab = createAudioRingBuffer(Math.max(dataSize, 4096), {
+            channels: wave.channels,
+            sampleRate: wave.sampleRate,
+            bitsPerSample: wave.bitsPerSample,
         }, false /* linear */);
-
-        // Copy PCM data into ring buffer
-        const pcmData = mem.subarray(wavInfo.dataOffset, wavInfo.dataOffset + wavInfo.dataSize);
-        writeRingData(sab, 0, pcmData, wavInfo.dataSize);
-        setCtrl(sab, CTRL_DATA_LENGTH, wavInfo.dataSize);
-
-        // Looping
-        if (fdwSound & SND_LOOP) {
-            setCtrl(sab, CTRL_LOOP_MODE, -1); // loop forever
-        } else {
-            setCtrl(sab, CTRL_LOOP_MODE, 1);  // play once
-        }
-
-        // Register and play
+        writeRingData(sab, 0, pcm.subarray(wave.dataStart, wave.dataEnd), dataSize);
+        setCtrl(sab, CTRL_DATA_LENGTH, dataSize);
+        setCtrl(sab, CTRL_LOOP_MODE, flags & SND_LOOP ? -1 : 1);
         registerHostRing(id, sab, origin);
         setCtrl(sab, CTRL_STATE, STATE_PLAYING);
-
         this.playSoundId = id;
         this.playSoundSab = sab;
-
         Logger.log(LogCategory.SYSTEM,
-            `PlaySound: playing id=${id}, ${wavInfo.channels}ch ${wavInfo.sampleRate}Hz ` +
-            `${wavInfo.bitsPerSample}bit, ${wavInfo.dataSize} bytes` +
-            ((fdwSound & SND_LOOP) ? ' [LOOP]' : '') +
-            ((fdwSound & SND_ASYNC) ? ' [ASYNC]' : ''));
+            `PlaySound: playing id=${id} "${origin.name ?? "memory"}", ${wave.channels}ch ${wave.sampleRate}Hz ` +
+            `${wave.bitsPerSample}bit, ${dataSize} bytes, flags=0x${flags.toString(16)}`);
+        return flags & (SND_ASYNC | SND_LOOP) ? 1 : this.playSoundEnded(sab, wave.durationMs).then(() => 1);
+    }
 
-        return 1; // TRUE
+    /** Without SND_ASYNC the caller waits for the end of its sound, or until another call stops it. */
+    private async playSoundEnded(sab: SharedArrayBuffer, durationMs: number): Promise<void> {
+        const time = TimeService.getInstance();
+        // A suspended audio device never gets to the end.
+        const deadline = performance.now() + durationMs + PLAY_SOUND_SLACK_MS;
+        for (let last = performance.now(); this.playSoundSab === sab && this.playSoundActive() && last < deadline;) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+            const now = performance.now();
+            time.creditIdleMs(now - last);
+            last = now;
+        }
     }
 
     registerSavestate(): () => void {
@@ -2349,39 +2305,11 @@ export class WinMM implements IModule {
 
         // ==================== Sound Functions ====================
 
-        this.exports["sndPlaySoundA"] = (ctx, mem, args) => {
-            const lpszSound = args[0];
-            const fuSound = args[1];
-            // sndPlaySound is PlaySound with hmod=0
-            return this.doPlaySound(mem, lpszSound, 0, fuSound);
-        };
-
-        this.exports["PlaySoundA"] = (ctx, mem, args) => {
-            const pszSound = args[0];
-            const hmod = args[1];
-            const fdwSound = args[2];
-            return this.doPlaySound(mem, pszSound, hmod, fdwSound);
-        };
-
-        this.exports["PlaySoundW"] = (ctx, mem, args) => {
-            const pszSound = args[0];
-            const hmod = args[1];
-            const fdwSound = args[2];
-
-            // For SND_MEMORY, pszSound points to WAV data — no string decoding needed
-            if (fdwSound & SND_MEMORY) {
-                return this.doPlaySound(mem, pszSound, hmod, fdwSound);
-            }
-
-            // NULL or integer resource ID — no string conversion needed
-            if (!pszSound || (pszSound & 0xFFFF0000) === 0) {
-                return this.doPlaySound(mem, pszSound, hmod, fdwSound);
-            }
-
-            // Wide string → read and pass as override
-            const wideName = Marshaler.readWideString(mem, pszSound);
-            return this.doPlaySound(mem, pszSound, hmod, fdwSound, wideName);
-        };
+        this.exports["sndPlaySoundA"] = (ctx, mem, args) => this.doPlaySound(mem, args[0], 0, args[1], false);
+        this.exports["sndPlaySoundW"] = (ctx, mem, args) => this.doPlaySound(mem, args[0], 0, args[1], true);
+        this.exports["PlaySoundA"] = (ctx, mem, args) => this.doPlaySound(mem, args[0], args[1], args[2], false);
+        this.exports["PlaySound"] = this.exports["PlaySoundA"];
+        this.exports["PlaySoundW"] = (ctx, mem, args) => this.doPlaySound(mem, args[0], args[1], args[2], true);
 
         // ==================== MMIO Functions ====================
 
