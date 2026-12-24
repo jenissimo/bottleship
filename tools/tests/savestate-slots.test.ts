@@ -38,6 +38,62 @@ describe("savestate slots", () => {
         expect(chunks.chunks.size).toBe(2);
     });
 
+    test("a slot keeps the picture of its latest save, and none when that save had none", async () => {
+        const chunks = new MemoryChunkStore();
+        const slots = new SlotStore(new MemoryDir(), chunks);
+        await slots.save("slot1", await state(chunks, [1]), 0, "data:image/jpeg;base64,AA==");
+        expect((await slots.list(() => []))[0]!.picture).toBe("data:image/jpeg;base64,AA==");
+        await slots.save("slot1", await state(chunks, [2]), 0);
+        expect((await slots.list(() => []))[0]).not.toHaveProperty("picture");
+    });
+
+    test("the space the saves take counts a chunk two slots share once", async () => {
+        const chunks = new MemoryChunkStore();
+        const slots = new SlotStore(new MemoryDir(), chunks);
+        expect(await slots.storedBytes()).toBe(0);
+        await slots.save("slot1", await state(chunks, [1]), 0);
+        const one = await slots.storedBytes();
+        await slots.save("slot2", await state(chunks, [1]), 0);
+        const chunkBytes = (await Promise.all((await chunks.list()).map(hash => chunks.size(hash)))).reduce((a, b) => a + b, 0);
+        expect(await slots.storedBytes()).toBe(2 * (one - chunkBytes) + chunkBytes);
+    });
+
+    test("a slot whose data is damaged or gone is found before a load", async () => {
+        const chunks = new MemoryChunkStore();
+        const slots = new SlotStore(new MemoryDir(), chunks);
+        await expect(slots.verify("slot1")).rejects.toThrow("slot slot1 is empty");
+        await slots.save("slot1", await state(chunks, [1, 2]), 0);
+        await slots.verify("slot1");
+        const [hash] = await chunks.list();
+        const good = (await chunks.get(hash!))!;
+        await chunks.put(hash!, new Uint8Array(good.length).fill(90));
+        await expect(slots.verify("slot1")).rejects.toThrow("is damaged");
+        await chunks.delete(hash!);
+        await expect(slots.verify("slot1")).rejects.toThrow("is missing");
+        await chunks.put(hash!, good);
+        await slots.verify("slot1");
+    });
+
+    test("saving over a slot that cannot be written leaves the old state and its picture", async () => {
+        class FullDir extends MemoryDir {
+            full = false;
+            override async write(name: string, bytes: Uint8Array): Promise<void> {
+                if (this.full) throw new Error("no space left");
+                return super.write(name, bytes);
+            }
+        }
+        const dir = new FullDir();
+        const chunks = new MemoryChunkStore();
+        const slots = new SlotStore(dir, chunks);
+        await slots.save("slot1", await state(chunks, [1]), 0, "old picture");
+        const before = decodeSavestate((await slots.read("slot1"))!).header.ram;
+        dir.full = true;
+        await expect(slots.save("slot1", await state(chunks, [2]), 0, "new picture")).rejects.toThrow("no space left");
+        expect(decodeSavestate((await slots.read("slot1"))!).header.ram).toEqual(before);
+        expect((await slots.list(() => []))[0]!.picture).toBe("old picture");
+        for (const [, hash] of before.chunks) expect(await chunks.size(hash)).toBeGreaterThan(0);
+    });
+
     test("each game has its own chunk store, so one game's collection cannot drop another's chunks", async () => {
         const a = new SlotStore(new MemoryDir(), new MemoryChunkStore());
         const b = new SlotStore(new MemoryDir(), new MemoryChunkStore());

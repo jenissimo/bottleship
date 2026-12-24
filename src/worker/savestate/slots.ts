@@ -1,5 +1,5 @@
 import { decodeSavestate, type Savestate } from './container';
-import { referencedChunks } from './ram';
+import { RAM_CHUNK_SIZE, STORE_LANES, inLanes, readChunk, referencedChunks } from './ram';
 import { savedBlobs } from './blobs';
 import type { ChunkStore } from './chunk-store';
 import { Logger, LogCategory } from '../core/logger';
@@ -111,6 +111,8 @@ export interface SlotInfo {
     chunkBytes: number;
     compatible: boolean;
     reasons: string[];
+    /** The screen at the time of the save, as an image data URL. */
+    picture?: string;
 }
 
 const STATE = '.bss';
@@ -122,19 +124,34 @@ export class SlotStore {
 
     get chunkStore(): ChunkStore { return this.chunks; }
 
-    async save(slot: string, bytes: Uint8Array, chunkBytes: number): Promise<SlotInfo> {
+    async save(slot: string, bytes: Uint8Array, chunkBytes: number, picture?: string): Promise<SlotInfo> {
         const createdAt = Date.now();
         for (const name of await this.slots.list()) {
             if (name.endsWith('.tmp')) await this.slots.remove(name).catch(() => undefined);
         }
         await this.slots.write(slot + STATE, bytes);
-        await this.slots.write(slot + META, text({ createdAt, bytes: bytes.length, chunkBytes }));
+        await this.slots.write(slot + META, text({ createdAt, bytes: bytes.length, chunkBytes, picture }));
         await this.collectAfter('save');
         return { slot, createdAt, bytes: bytes.length, chunkBytes, compatible: true, reasons: [] };
     }
 
     async read(slot: string): Promise<Uint8Array | null> {
         return this.slots.read(slot + STATE);
+    }
+
+    /** Reads everything a load of this slot will read, so that damage shows before a running game is given up for it. */
+    async verify(slot: string): Promise<void> {
+        const bytes = await this.read(slot);
+        if (!bytes) throw new Error(`savestate: slot ${slot} is empty`);
+        try {
+            const state = decodeSavestate(bytes);
+            const { chunks, length } = state.header.ram;
+            const parts = new Map(savedBlobs(state));
+            for (const [index, hash] of chunks) parts.set(hash, Math.min(RAM_CHUNK_SIZE, length - index * RAM_CHUNK_SIZE));
+            await inLanes([...parts], STORE_LANES, async ([hash, size]) => { await readChunk(this.chunks, hash, size, 'chunk'); });
+        } catch (e) {
+            throw new Error(`savestate: slot ${slot} is damaged (${describeError(e)})`, { cause: e });
+        }
     }
 
     async list(check: (state: Savestate) => string[]): Promise<SlotInfo[]> {
@@ -153,9 +170,18 @@ export class SlotStore {
             out.push({
                 slot, createdAt: meta.createdAt ?? 0, bytes: meta.bytes ?? 0, chunkBytes: meta.chunkBytes ?? 0,
                 compatible: reasons.length === 0, reasons,
+                ...(typeof meta.picture === 'string' ? { picture: meta.picture } : {}),
             });
         }
         return out;
+    }
+
+    /** What all slots take up together. Slots share chunks, so adding up their own sizes would count those twice. */
+    async storedBytes(): Promise<number> {
+        let total = 0;
+        for (const name of await this.slots.list()) total += (await this.slots.read(name))?.length ?? 0;
+        for (const hash of await this.chunks.list()) total += await this.chunks.size(hash);
+        return total;
     }
 
     async remove(slot: string): Promise<number> {

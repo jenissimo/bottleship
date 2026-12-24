@@ -50,6 +50,8 @@ import {
 import NetworkPanel, { NetworkIndicator } from "./NetworkPanel";
 import { RoomCommsClient } from "./room-comms-client";
 import { useHostModal } from "../harness/use-host-modal";
+import SavesPanel from "./SavesPanel";
+import { explainLoad, markLoadRequested, requestLoad, takeLoadRequested, type SavesRpc } from "./saves";
 import DevPanel from "./DevPanel";
 import ExitOverlay from "./ExitOverlay";
 import MessageBoxModal, { type MessageBoxRequest } from "../debug/MessageBoxModal";
@@ -218,6 +220,7 @@ let reExecBundleUrl: string | null = null;
 let globalWorker: Worker | null = null;
 let globalSab: SharedArrayBuffer | null = null;
 let globalInputView: Int32Array | null = null;
+const savesRpc: SavesRpc = (cmd, args, opts) => (window as any).__BS__.harness.rpc(cmd, args, opts);
 let globalOffscreen: OffscreenCanvas | null = null;
 let capturePending: { resolve: (blob: Blob) => void; reject: (err: Error) => void } | null = null;
 let statsPending: { resolve: (stats: Record<string, number>) => void; reject: (err: Error) => void } | null = null;
@@ -311,11 +314,16 @@ export default function App() {
   const [bundleDisplayName, setBundleDisplayName] = useState<string | null>(null);
   const [hasImportedBundle, setHasImportedBundle] = useState(false);
   const userImportPendingRef = useRef(false);
+  /** Where the running game came from. Null for a file the player picked: no reload can open that again. */
+  const launchedUrlRef = useRef<string | null>(null);
+  const [savesOpen, setSavesOpen] = useState(false);
+  const [savesNotice, setSavesNotice] = useState<string | null>(null);
   const installerInputRef = useRef<HTMLInputElement>(null);
   const handleDroppedFiles = useCallback((fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0 || !globalWorker) return;
     userImportPendingRef.current = true;
+    launchedUrlRef.current = null;
     ensurePersistentStorageRequested();
     canvasRef.current?.focus();
     setIsLoadingApp(true);
@@ -1254,6 +1262,9 @@ export default function App() {
         }
       } catch { /* corrupt/no pending re-exec */ }
 
+      // Before the debug flags, so one set there by hand still wins.
+      if (loadUiSettings().savestates) globalWorker.postMessage({ type: "set_debug_flag", key: "__savestates", value: true });
+
       // Persisted debug flags (e.g. __noHeapSlab to A/B the WASM heap slab). Replayed to
       // the worker on EVERY page load BEFORE any game loads, so a toggle survives F5.
       // Set from the console: dbgFlag('__noHeapSlab', true)  → persists + applies live.
@@ -1717,6 +1728,14 @@ export default function App() {
         setPerfHint({ jit, reason, mips });
       }
       if (event.data?.type === "first_present") {
+        if (takeLoadRequested()) {
+          void savesRpc("savestateLastLoad").then((outcome) => {
+            const notice = explainLoad(outcome as Parameters<typeof explainLoad>[0]);
+            if (!notice) return;
+            setSavesNotice(notice);
+            setSavesOpen(true);
+          }).catch((e) => console.warn("[bs] the outcome of the savestate load is unknown:", e));
+        }
         // The guest composited its first real frame — crossfade the launch overlay out.
         setIsLoadingApp(false);
         setPerfHint(null);
@@ -2546,6 +2565,7 @@ export default function App() {
     // streaming it on demand (catalog entry `preload`) — see the worker's URL path.
     (window as any).loadApp = async (path: string, opts?: { preload?: boolean; args?: string; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }) => {
       console.log(`BottleShip: Loading App from ${path}`);
+      launchedUrlRef.current = path;
       rotateLogFile(bundleLogName(path));
       ensurePersistentStorageRequested();
       setIsLoadingApp(true);
@@ -3163,6 +3183,7 @@ export default function App() {
   // original `if (file && globalWorker)` guard semantics).
   const handleDevLoadFile = useCallback((file: File): boolean => {
     if (!globalWorker) return false;
+    launchedUrlRef.current = null;
     ensurePersistentStorageRequested();
     canvasRef.current?.focus();
     setIsLoadingApp(true);
@@ -3186,6 +3207,29 @@ export default function App() {
       void (window as any).loadApp?.(url); // sessionStorage unavailable — load in place
     }
   }, []);
+
+  const launchesByItself = !!selectedGame && (selectedGame.id !== "dev"
+    || ["load", "ingest"].some((name) => new URLSearchParams(window.location.search).get(name)));
+  const handleLoadSave = useCallback(async (slot: string) => {
+    await requestLoad(savesRpc, slot);
+    markLoadRequested(slot);
+    const url = launchedUrlRef.current;
+    if (!url && hasImportedBundle && launchesByItself) {
+      // This address starts another game, and a load needs a page that has not run one yet.
+      const params = new URLSearchParams(window.location.search);
+      params.set("game", "dev");
+      params.delete("load");
+      params.delete("ingest");
+      window.location.assign(`?${params}`);
+      return;
+    }
+    if (url && !launchesByItself) {
+      try { sessionStorage.setItem(PENDING_BUNDLE_KEY, url); } catch { /* the player starts the game again */ }
+    }
+    window.location.reload();
+  }, [launchesByItself, hasImportedBundle]);
+  const canSave = workerStatus === "ready" && !isLoadingApp && !loadingProgress && !exitInfo && !errorMessage
+    && !!(gameId || bundleDisplayName);
 
   const handleToggleFpuStrict = useCallback((strict: boolean) => {
     setFpuStrictEnabled(strict);
@@ -3453,6 +3497,8 @@ export default function App() {
           <NetworkIndicator className={s["emu-topbar-btn"]} status={networkStatus} network={network}
             roomComms={roomComms} onClick={() => setNetworkPanelOpen(true)} />
         )}
+        canSave={canSave}
+        onSaves={uiSettings.savestates ? () => { setSavesNotice(null); setSavesOpen(true); } : undefined}
         paused={isPaused}
         canPause={workerStatus === "ready" && !isLoadingApp}
         fullscreen={isFullscreen}
@@ -3629,6 +3675,16 @@ export default function App() {
           onNotNow={handleConsentNotNow}
           onDisconnect={() => { consentDecisionRef.current = "denied"; dropNetwork(); }}
           onClose={() => setNetworkPanelOpen(false)}
+        />
+      )}
+
+      {savesOpen && canSave && (
+        <SavesPanel
+          rpc={savesRpc}
+          notice={savesNotice}
+          reopensFile={!launchedUrlRef.current && (hasImportedBundle || !launchesByItself)}
+          onLoad={handleLoadSave}
+          onClose={() => { setSavesOpen(false); canvasRef.current?.focus(); }}
         />
       )}
 
