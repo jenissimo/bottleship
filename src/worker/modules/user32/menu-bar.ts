@@ -108,7 +108,7 @@ export function getGdiMenuLayer(width: number, height: number): { canvas: Offscr
     if (key === lastKey) return { canvas: plane, changed: false };
     lastKey = key;
     const ctx = plane.getContext('2d')!;
-    ctx.font = '12px Tahoma, sans-serif';
+    ctx.font = '12px Tahoma, "Liberation Sans", sans-serif';
     const next = buildLayout(ctx, owner);
     layout = next;
     ctx.clearRect(0, 0, width, height);

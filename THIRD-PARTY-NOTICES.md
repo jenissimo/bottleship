@@ -92,7 +92,7 @@ License notices for these binaries ship in `public/wwt-compiler-NOTICES.txt`. Bo
 ### Liberation Fonts (`public/fonts/Liberation*.ttf`)
 - Metric-compatible replacements for Arial/Times New Roman/Courier New, used
   for guest GDI text rendering.
-- **License:** SIL Open Font License 1.1.
+- **License:** SIL Open Font License 1.1 (`public/fonts/LICENSE-Liberation.txt`).
   Source: <https://github.com/liberationfonts/liberation-fonts>.
 
 ## Bundled JavaScript dependencies (production bundle)

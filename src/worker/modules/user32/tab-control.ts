@@ -203,7 +203,7 @@ export function resetTabStatesForTests(): void {
 // scratch context measures with the same font string the painter selects.
 // ---------------------------------------------------------------------------
 
-const CONTROL_FONT = '11px "MS Sans Serif", Tahoma, sans-serif';
+const CONTROL_FONT = '11px "MS Sans Serif", Tahoma, "Liberation Sans", sans-serif';
 
 // @transient(host canvas for text metrics)
 let measureCtx: OffscreenCanvasRenderingContext2D | null = null;

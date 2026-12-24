@@ -89,6 +89,7 @@ import { adoptNamedObjects, namedObjects, type NamedObjectSpec } from "./modules
 import { adoptInheritedHandles } from "./modules/kernel32/inherited-handles";
 import { User32 } from "./modules/user32";
 import { GDI32 } from "./modules/gdi32";
+import { bundledFontsReady, loadBundledFonts } from "./modules/gdi32/bundled-fonts";
 import { installWindowsFonts } from "./modules/gdi32/installed-fonts";
 import { ensureTempDirectories } from "./modules/kernel32/file-io-path";
 import { D3D9 } from "./modules/d3d9";
@@ -1262,6 +1263,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
     if (await switchWwtRuntime(wwtModeFor(), () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
+  await bundledFontsReady();
   await finishProcessNetworkLifetime();
   beginProcessNetworkLifetime();
   beginProcessIpcLifetime();
@@ -2654,6 +2656,7 @@ const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
 
 const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) => {
   cpuBackendLocked = true;
+  void loadBundledFonts();
   // Install the shared port registry before any guest can bind, including offline boots.
   getProcessNetworkNamespace();
   // Arm the HLE gate for THIS emulator instance before anything can await it.
