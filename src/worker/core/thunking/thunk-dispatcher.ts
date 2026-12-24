@@ -136,6 +136,8 @@ export interface WbufSplitClient {
     /** Bracket the front's own drain of the guest ring: calls it makes are not recorded. */
     drainBegin(): void;
     drainEnd(): void;
+    /** The drained range is in the queue. */
+    drainQueued?(): void;
     /** Bracket queue execution: registries resolve the render twin's objects. */
     replayBegin(): void;
     replayEnd(): void;
@@ -2248,6 +2250,7 @@ export class ThunkDispatcher {
             this.queueDrainedRun(mem32, rBase, offset);
             this.wbufTail = offset;
             this.tryResetWbufHead(mem32, headWordIdx, mem32[headWordIdx]);
+            split.drainQueued?.();
             return;
         }
         const transport = this.wbufTransportArmed();

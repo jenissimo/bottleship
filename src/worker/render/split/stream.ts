@@ -37,7 +37,7 @@ export interface SplitRecordStats {
     fences: number;
     /** Frame fences that waited for the render worker (frameFences). */
     frameGateParks: number;
-    /** Ships at a pass boundary, ahead of the frame's end. */
+    /** Ships ahead of a fence. */
     earlyShips: number;
     unsupported: Record<string, number>;
     encodeErrors: Record<string, number>;
@@ -46,7 +46,7 @@ export interface SplitRecordStats {
 
 export type SplitStats = SplitRecordStats & SplitReplayStats;
 
-/** Queued bytes that are worth a message of their own at a pass boundary. */
+/** Queued bytes that are worth a message of their own. */
 const EARLY_SHIP_BYTES = 64 * 1024;
 
 const noRefs: SplitRefTable = { idOf: () => undefined, twinOf: () => undefined };
@@ -91,6 +91,7 @@ class SplitStream {
                 if (--this.suppress !== 0) return;
                 for (const h of this.drainHooks) h.profile.drainEnd!(h.front, h.emit);
             },
+            drainQueued: () => this.shipEarly(),
             replayBegin: () => {
                 this.replaying++;
                 for (const p of this.profiles) p.replayBegin?.();
@@ -202,7 +203,6 @@ class SplitStream {
             unsupported: profile.unsupported.has(name), fence: profile.fences.has(name),
             readbackFence: profile.readbackFences.has(name),
             frame: profile.frameFences?.has(name) === true,
-            passBoundary: profile.passBoundaries?.has(name) === true,
             nested: profile.nestedRecorded?.has(name) === true,
         };
         // Fixed arity and no `arguments`: the ring handlers and state-block applies call these
@@ -267,7 +267,7 @@ class SplitStream {
             if (site.frame && this.remote) return this.gateFrame(this.remote, this.slotProfiles[slot]!, result);
         } else if (site.readbackFence && result !== null && typeof result === "object"
             && typeof (result as Promise<unknown>).then === "function") this.flush();
-        else if (site.passBoundary && this.remote) this.shipEarly();
+        else this.shipEarly();
         return result;
     }
 
@@ -347,13 +347,12 @@ class SplitStream {
     }
 
     /**
-     * Hand the passes recorded so far to the render worker while the guest builds the next ones.
-     * A frame shipped whole at its Present leaves the worker idle until then, and an engine that
-     * reads the last frame's occlusion counts first thing in the next one waits for the entire
-     * replay. Only between passes: a submission there splits no pass. Small remainders stay
-     * queued, so a frame of many tiny passes does not become as many messages.
+     * Hand what is recorded so far to the render worker while the guest builds the rest. A frame
+     * shipped whole at its Present leaves the worker idle until then, and an engine that reads the
+     * last frame's occlusion counts first thing in the next one waits for the entire replay.
      */
     private shipEarly(): void {
+        if (!this.remote) return;
         const limit = (globalThis as { __splitEarlyShipBytes?: number }).__splitEarlyShipBytes ?? EARLY_SHIP_BYTES;
         if (this.dispatcher.queuedWbufBytes() < limit) return;
         this.stats.earlyShips++;
@@ -431,7 +430,6 @@ interface RecordSite {
     readonly fence: boolean;
     readonly readbackFence: boolean;
     readonly frame: boolean;
-    readonly passBoundary: boolean;
 }
 
 let stream: SplitStream | null = null;

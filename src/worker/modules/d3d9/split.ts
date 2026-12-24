@@ -90,9 +90,6 @@ const READBACK_FENCES = new Set<string>([
     "readTextureIntoGuestTexture", "readBackbufferIntoGuestTexture", "textureReadbackForLock", "stretchRect",
 ]);
 
-// @transient(constant table, identical in every session)
-const PASS_BOUNDARIES = new Set<string>(["setRenderTarget"]);
-
 type Args = SplitArgs;
 type Transform = SplitTransform<D3D9Device>;
 
@@ -204,7 +201,6 @@ export const d3d9SplitProfile: SplitProfile<D3D9Device> = {
     delegated: DELEGATED,
     fences: FENCES,
     readbackFences: READBACK_FENCES,
-    passBoundaries: PASS_BOUNDARIES,
     transforms: TRANSFORMS,
     postRecords: POST_RECORDS,
     unsupported: UNSUPPORTED,

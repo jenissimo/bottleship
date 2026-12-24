@@ -1,7 +1,7 @@
 /**
- * With a render-worker twin, a frame leaves in pieces: a pass boundary ships what is queued once
- * it is worth a message, so the worker replays the first passes while the guest records the next
- * ones. The pieces carry the same records in the same order as one ship at the frame's end.
+ * With a render-worker twin, a frame leaves in pieces: what is queued ships once it is worth a
+ * message, so the worker replays the first draws while the guest records the next ones. The pieces
+ * carry the same records in the same order as one ship at the frame's end.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -28,10 +28,12 @@ class Device {
 
 const profile: SplitProfile<Device> = {
     kind: "test", logCategory: LogCategory.SYSTEM, recorded: ["draw", "setTarget", "blit", "present"], delegated: [],
-    fences: new Set(["present"]), readbackFences: new Set(), passBoundaries: new Set(["setTarget"]),
+    fences: new Set(["present"]), readbackFences: new Set(),
     transforms: {}, postRecords: {}, unsupported: new Set(), audited: [],
     presentDepth: () => 2, twinOptions: () => ({}),
 };
+
+const RING_ENTRY = -1;
 
 /** Every record counts as `recordBytes` queued bytes. */
 function setup(recordBytes: number, remote = true) {
@@ -58,7 +60,15 @@ function setup(recordBytes: number, remote = true) {
     };
     const front = new Device();
     attachSplit(profile, front, remote ? null : new Device(), dispatcher as never, (remote ? worker : null) as never);
-    return { front, ships, replays: () => replays };
+    /** The dispatcher drained the guest's ring into the queue. */
+    const drain = (records: number): void => {
+        client!.drainBegin();
+        for (let i = 0; i < records; i++) front.draw(i);
+        client!.drainEnd();
+        for (let i = 0; i < records; i++) queue.push(RING_ENTRY);
+        client!.drainQueued!();
+    };
+    return { front, ships, replays: () => replays, drain };
 }
 
 function frame(front: Device): void {
@@ -73,7 +83,7 @@ function frame(front: Device): void {
 beforeEach(() => { resetSplitStreamForTests(); delete flags.__splitEarlyShipBytes; });
 afterEach(() => { resetSplitStreamForTests(); delete flags.__splitEarlyShipBytes; });
 
-test("a pass boundary ships what is queued once it is worth a message, in the recorded order", () => {
+test("what is queued ships once it is worth a message, in the recorded order", () => {
     const whole = setup(16);
     frame(whole.front);
     expect(whole.ships).toHaveLength(1);
@@ -82,24 +92,29 @@ test("a pass boundary ships what is queued once it is worth a message, in the re
     resetSplitStreamForTests();
     const pieces = setup(20 * 1024);
     frame(pieces.front);
-    expect(pieces.ships.map((s) => s.length)).toEqual([5, 4, 1]);
+    expect(pieces.ships.map((s) => s.length)).toEqual([4, 4, 2]);
     expect(pieces.ships.flat()).toEqual(whole.ships[0]!);
     expect(splitStats()!.earlyShips).toBe(2);
     expect(splitStats()!.fences).toBe(1);
 });
 
-test("draws alone never ship: a submission belongs between passes", () => {
-    const { front, ships } = setup(1 << 20);
-    for (let i = 0; i < 5; i++) front.draw(i);
+test("a drained range ships by the same rule, whole and behind the calls before it", () => {
+    const { front, ships, drain } = setup(20 * 1024);
+    front.draw(1);
+    drain(2);
     expect(ships).toHaveLength(0);
+    drain(3);
+    expect(ships.map((s) => s.length)).toEqual([6]);
+    expect(ships[0]!.slice(1)).toEqual(Array(5).fill(RING_ENTRY));
+    drain(1);
     splitFlush();
-    expect(ships).toHaveLength(1);
+    expect(ships.map((s) => s.length)).toEqual([6, 1]);
 });
 
-test("a target switch inside another recorded call is not a boundary of its own", () => {
+test("a call inside another recorded call ships nothing of its own", () => {
     const { front, ships } = setup(1 << 20);
     front.blit(4);
-    expect(ships).toHaveLength(0);
+    expect(ships.map((s) => s.length)).toEqual([1]);
 });
 
 test("the limit is adjustable, and an in-process twin replays at its fences only", () => {
