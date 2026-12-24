@@ -196,6 +196,7 @@ import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/con
 import { aotCache } from "./core/cpu/aot-cache";
 import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
+import { readChangedImage } from "./runtime/filesystem/boot-image";
 import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
 import { resolveMessageBox } from "./runtime/dialog-bridge";
@@ -2272,9 +2273,13 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       );
     }
 
-    // A launcher started another image from this bundle (requestSelfReExec with a VFS
-    // path): that image is the entry point for THIS boot. The VFS root is the bundle's
-    // romRoot, so the archive entry is romRoot + the path minus its drive.
+    // The guest's own copy of the program, and its path when the bundle has no such file.
+    let changedImage: Uint8Array | null = null;
+    let unpackedImagePath: string | null = null;
+
+    // A launcher started another image (requestSelfReExec with a VFS path): that image is
+    // the entry point for THIS boot. The VFS root is the bundle's romRoot, so the archive
+    // entry is romRoot + the path minus its drive.
     if (pendingReExecImage) {
       // A guest joining cwd + name yields doubled separators when cwd is a bare root
       // ("C:\" + "\RF.exe"); the archive has no such entry, so normalize before lookup.
@@ -2290,18 +2295,23 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
         if (match) candidate = match.name;
       }
       const found = !!bundle.archive.getEntry(candidate);
+      if (!found) {
+        const path = pendingReExecImage.replace(/[\\/]+/g, "\\");
+        changedImage = await readChangedImage(system.fileSystem, path);
+        if (changedImage) unpackedImagePath = path;
+      }
       // Parked where a probe can read it: this decision is made during the load firehose,
       // and log streaming does not survive the page reload that precedes it.
       (globalThis as Record<string, unknown>).__bsExecBoot =
-        { image: pendingReExecImage, entry: candidate, romRoot, found };
+        { image: pendingReExecImage, entry: candidate, romRoot, found, unpacked: unpackedImagePath !== null };
       if (found) {
         Logger.log(LogCategory.SYSTEM,
           `WGB: exec entrypoint "${bundle.manifest.entrypoint}" -> "${candidate}"`);
         bundle.manifest.entrypoint = candidate;
         bundle.entrypointBytes = await readEntrypointBytes(bundle.archive, candidate);
-      } else {
+      } else if (!unpackedImagePath) {
         Logger.warn(LogCategory.SYSTEM,
-          `WGB: exec image "${pendingReExecImage}" (entry "${candidate}") not in the bundle — booting the manifest entrypoint`);
+          `WGB: exec image "${pendingReExecImage}" (entry "${candidate}") is neither in the bundle nor on the disk — booting the manifest entrypoint`);
       }
       pendingReExecImage = null;
     }
@@ -2309,7 +2319,6 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // Extract executable name and full VFS path from entrypoint
     // e.g., entrypoint="rom/game/REVOLT.EXE", romRoot="rom" -> VFS path="C:\game\REVOLT.EXE"
     const entrypointPath = bundle.manifest.entrypoint;
-    const exeName = entrypointPath.split(/[\\/]/).pop() ?? "app.exe";
 
     // Calculate VFS path by stripping romRoot prefix from entrypoint
     const normalizedEntrypoint = entrypointPath.replace(/\//g, '\\');
@@ -2321,7 +2330,12 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       vfsRelPath = vfsRelPath.slice(normalizedRomRoot.length);
       if (vfsRelPath.startsWith('\\')) vfsRelPath = vfsRelPath.slice(1);
     }
-    const executablePath = `C:\\${vfsRelPath}`;
+    const executablePath = unpackedImagePath ?? `C:\\${vfsRelPath}`;
+    const exeName = executablePath.split("\\").pop() || "app.exe";
+    changedImage ??= await readChangedImage(system.fileSystem, executablePath);
+    if (changedImage) {
+      Logger.log(LogCategory.SYSTEM, `WGB: "${executablePath}" is the game's own copy (${changedImage.length} bytes), not the bundle's`);
+    }
 
     // Re-installed per boot: system.reset() clears it, and a re-exec'd process must still
     // be able to re-exec again (the front-end can be reached a second time).
@@ -2363,7 +2377,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
       system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
     }
-    if (await loadPeData(bundle.entrypointBytes, true) === "failed") return;
+    if (await loadPeData(changedImage ?? bundle.entrypointBytes, true) === "failed") return;
     bootMark("pe-loaded");
     if (savestatesEnabled()) {
       pauseEmulator();
