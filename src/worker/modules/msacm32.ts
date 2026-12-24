@@ -30,6 +30,7 @@ import { Gsm610Decoder, GSM610_WAV49_BLOCK_BYTES, GSM610_WAV49_SAMPLES_PER_BLOCK
 import { encodeAnsi } from "./codepage-utils";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import type { SaveValue } from "../savestate/value-codec";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 // mmsystem.h
 const MMSYSERR_NOERROR = 0;
@@ -1145,6 +1146,7 @@ export class Msacm32 implements IModule {
                     },
                 }), (error): ThunkResult => {
                     Logger.warn(LogCategory.SYSTEM, `msacm32: MP3 decoder unavailable: ${error}`);
+                    reportSoundFailure({ api: "ACM", name: "format tag 85" }, error);
                     return { value: ACMERR_NOTPOSSIBLE };
                 });
             }
@@ -1161,7 +1163,10 @@ export class Msacm32 implements IModule {
                     `-> ${dst.formatTag}/${dst.bitsPerSample}bit/${dst.channels}ch/${dst.samplesPerSec}Hz: ` +
                     `ACMERR_NOTPOSSIBLE (installed: PCM conversion and MS-ADPCM, IMA-ADPCM, GSM 6.10 and MPEG Layer III decode)`
                 );
-                if (!query && phas) this.view(mem).setUint32(phas, 0, true);
+                if (!query) {
+                    reportSoundFailure({ api: "ACM", name: `format tag ${src.formatTag}` }, "no such codec");
+                    if (phas) this.view(mem).setUint32(phas, 0, true);
+                }
                 return ACMERR_NOTPOSSIBLE;
             }
 

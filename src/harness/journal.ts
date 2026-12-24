@@ -22,7 +22,7 @@ const NAMED_VERBS = new Set([
     "breakOn", "breakOnExport", "breakOnSymbol", "breakOnApi", "watchMem", "pause", "resume",
     "fsRead", "fsWrite", "fsDelete", "fsList", "fsStat", "fsFlush", "regGet",
     "containerList", "containerRead", "containerWrite", "containerDelete",
-    "hostRecord", "hostRecordStop", "hostReplay",
+    "hostRecord", "hostRecordStop", "hostReplay", "soundLedger",
     "expectDialog", "expectSurfaceNonBlack",
     "expectThread", "expectFileExists", "expectMessages",
 ]);

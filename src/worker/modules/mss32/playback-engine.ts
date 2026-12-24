@@ -47,6 +47,7 @@ import {
     CTRL_3D_CONE_OUTVOL, CTRL_3D_FLAGS,
 } from "../../../audio/audio-ring-buffer";
 import { ensureAudioStatsSab } from "../audio-stats-sab";
+import { playHostEncoded, registerHostRing, reportSoundFailure, type SoundOrigin } from "../../core/audio/host-audio";
 
 // Side table for ring buffers — keyed by sample/stream id.
 // `writeBytes` is the PRODUCER's cursor and exists only for streaming rings
@@ -62,7 +63,23 @@ const ringBuffers = new Map<number, {
 }>();
 const RING_CURSOR_STALE_MS = 250;
 
-function ensureRingBuffer(id: number, channels: number, sampleRate: number, bitsPerSample: number, dataBytes: number): SharedArrayBuffer {
+/** The file a sample was loaded from; none for a memory image. */
+// @transient(names a sound for diagnostics; after a restore the sample counts as unnamed)
+const sampleFiles = new WeakMap<MSSSample, string>();
+
+export function setSampleFile(sample: MSSSample, file: string | null): void {
+    if (file) sampleFiles.set(sample, file);
+    else sampleFiles.delete(sample);
+}
+
+export function voiceOrigin(voice: MSSSample | MSSStream): SoundOrigin {
+    return "filename" in voice
+        ? { api: "Miles stream", name: voice.filename ?? undefined }
+        : { api: "Miles sample", name: sampleFiles.get(voice) };
+}
+
+function ensureRingBuffer(voice: MSSSample | MSSStream, bitsPerSample: number, dataBytes: number): SharedArrayBuffer {
+    const { id, channels, sampleRate } = voice;
     const entry = ringBuffers.get(id);
     if (entry) {
         // The worklet reads interleaved frames using the format registered with the ring.
@@ -83,7 +100,7 @@ function ensureRingBuffer(id: number, channels: number, sampleRate: number, bits
     }, false /* linear */);
 
     ensureAudioStatsSab();
-    self.postMessage({ type: "audio_register", payload: { id, sab } });
+    registerHostRing(id, sab, voiceOrigin(voice));
     ringBuffers.set(id, { sab, registered: true });
     return sab;
 }
@@ -132,7 +149,7 @@ export function ensureStreamingRing(stream: MSSStream | MSSSample, ringBytes: nu
     setCtrl(sab, CTRL_RESERVED, 1);
 
     ensureAudioStatsSab();
-    self.postMessage({ type: "audio_register", payload: { id: stream.id, sab } });
+    registerHostRing(stream.id, sab, voiceOrigin(stream));
     ringBuffers.set(stream.id, { sab, registered: true, streaming: true, writeBytes: 0 });
     return sab;
 }
@@ -421,21 +438,19 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
             const pan = (sample.pan - 64) / 63;
             const payloadData = sample.fileData.slice();
 
-            self.postMessage({
-                type: "audio_play_encoded",
-                payload: {
-                    id: sample.id,
-                    data: payloadData,
-                    mimeType: encodedMimeType(sample.fileFormat),
-                    playbackRate: sample.playbackRate,
-                    // Positions come back in the unit we declare — the sample's own rate,
-                    // which is the timebase its bytes-per-second conversion assumes.
-                    positionRateHz: sample.sampleRate,
-                    volume: volume,
-                    pan: pan,
-                    loopCount: sample.loopCount
-                }
-            } as any, [payloadData.buffer] as any);
+            playHostEncoded({
+                id: sample.id,
+                data: payloadData,
+                mimeType: encodedMimeType(sample.fileFormat),
+                playbackRate: sample.playbackRate,
+                // Positions come back in the unit we declare — the sample's own rate,
+                // which is the timebase its bytes-per-second conversion assumes.
+                positionRateHz: sample.sampleRate,
+                volume: volume,
+                pan: pan,
+                loopCount: sample.loopCount,
+                origin: voiceOrigin(sample),
+            });
 
             sample.isPlaying = true;
             sample.isStopped = false;
@@ -452,6 +467,7 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
         }
 
         Logger.warn(LogCategory.SYSTEM, `MSS32: playSample: No data for sample id=${sample.id}`);
+        reportSoundFailure(voiceOrigin(sample), "started without data");
         sample.pendingStart = false;
         sample.isPlaying = false;
         setSampleStatus(ctx, sample, SMP_DONE);
@@ -466,7 +482,7 @@ export function playSample(ctx: MSSContext, sample: MSSSample): void {
 
     // PCM path: use SAB ring buffer
     const dataBytes = sample.decodedData.byteLength;
-    const sab = ensureRingBuffer(sample.id, sample.channels, sample.sampleRate, 32 /* Float32 */, dataBytes);
+    const sab = ensureRingBuffer(sample, 32 /* Float32 */, dataBytes);
 
     // Copy decoded Float32 data into SAB data region
     const ring = ringBuffers.get(sample.id);
@@ -618,7 +634,7 @@ export function restorePcmRing(ctx: MSSContext, voice: MSSSample | MSSStream, fr
     const data = voice.decodedData;
     if (!data || data.length === 0) return false;
     const dataBytes = data.byteLength;
-    const sab = ensureRingBuffer(voice.id, voice.channels, voice.sampleRate, 32, dataBytes);
+    const sab = ensureRingBuffer(voice, 32, dataBytes);
     new Uint8Array(sab, CTRL_BLOCK_BYTES, dataBytes).set(new Uint8Array(data.buffer, data.byteOffset, dataBytes));
     const ring = ringBuffers.get(voice.id);
     if (ring) ring.copied = data;
@@ -747,30 +763,28 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
             const payloadData = stream.fileData.slice();
             stream.playbackGeneration = ++ctx.playbackGeneration;
 
-            self.postMessage({
-                type: "audio_play_encoded",
-                payload: {
-                    id: stream.id,
-                    data: payloadData,
-                    mimeType: encodedMimeType(stream.fileFormat),
-                    playbackRate: stream.playbackRate,
-                    // The host decodes this container itself and reports element time
-                    // scaled by whatever rate we declare. Undeclared, it substitutes the
-                    // DEVICE rate — a different quantity — and every position we then
-                    // convert with the stream's own bytes-per-second is off by
-                    // device/source (48000/44100 = +8.8% on a typical machine). The
-                    // guest reads that position as elapsed audio, so a cutscene keyed to
-                    // it runs ahead of its own soundtrack.
-                    positionRateHz: stream.sampleRate,
-                    volume: volume,
-                    pan: pan,
-                    loopCount: stream.remainingPasses ?? stream.loopCount,
-                    generation: stream.playbackGeneration,
-                    startOffsetMs: startMs,
-                    // A Miles loop replays the whole stream, not the resume point.
-                    loopRestartMs: 0,
-                }
-            } as any, [payloadData.buffer] as any);
+            playHostEncoded({
+                id: stream.id,
+                data: payloadData,
+                mimeType: encodedMimeType(stream.fileFormat),
+                playbackRate: stream.playbackRate,
+                // The host decodes this container itself and reports element time
+                // scaled by whatever rate we declare. Undeclared, it substitutes the
+                // DEVICE rate — a different quantity — and every position we then
+                // convert with the stream's own bytes-per-second is off by
+                // device/source (48000/44100 = +8.8% on a typical machine). The
+                // guest reads that position as elapsed audio, so a cutscene keyed to
+                // it runs ahead of its own soundtrack.
+                positionRateHz: stream.sampleRate,
+                volume: volume,
+                pan: pan,
+                loopCount: stream.remainingPasses ?? stream.loopCount,
+                generation: stream.playbackGeneration,
+                startOffsetMs: startMs,
+                // A Miles loop replays the whole stream, not the resume point.
+                loopRestartMs: 0,
+                origin: voiceOrigin(stream),
+            });
 
             stream.isPlaying = true;
             stream.isPaused = false;
@@ -784,6 +798,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
         }
 
         Logger.warn(LogCategory.SYSTEM, `MSS32: playStream: No data for stream id=${stream.id}`);
+        reportSoundFailure(voiceOrigin(stream), "started without data");
         return;
     }
 
@@ -795,7 +810,7 @@ export function playStream(ctx: MSSContext, stream: MSSStream): void {
 
     // PCM path: use SAB ring buffer
     const dataBytes = stream.decodedData.byteLength;
-    const sab = ensureRingBuffer(stream.id, stream.channels, stream.sampleRate, 32 /* Float32 */, dataBytes);
+    const sab = ensureRingBuffer(stream, 32 /* Float32 */, dataBytes);
 
     // Copy decoded Float32 data into SAB data region
     const dst = new Uint8Array(sab, CTRL_BLOCK_BYTES, dataBytes);

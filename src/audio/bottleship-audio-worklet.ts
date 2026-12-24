@@ -5,7 +5,7 @@ declare class AudioWorkletProcessor {
 
 declare const sampleRate: number;
 declare const currentTime: number;
-declare function registerProcessor(name: string, ctor: typeof AudioWorkletProcessor): void;
+declare function registerProcessor(name: string, ctor: new (options?: any) => AudioWorkletProcessor): void;
 
 // The build bundles this file (vite.config.ts), so the control-block contract is
 // IMPORTED rather than re-declared: the worker writes these fields and this file
@@ -36,6 +36,7 @@ import {
     LFLAG_LEFT_HANDED, LISTENER_SLOTS,
     i32ToFloat,
 } from "./audio-ring-buffer";
+import { OUTPUT_ROW, countHeardStart, countRun, countStart, meterBlock } from "./sound-ledger";
 import { spatialize, makeSpatialResult, type SpatialParams } from "./spatializer";
 
 /** CTRL_RESERVED under the name this file uses it for: a producer-set seek request. */
@@ -82,7 +83,7 @@ const LIMIT_K = 1 - LIMIT_T;
 // audio-engine.ts verifies the echo and logs loudly on a mismatch or timeout,
 // because a cache hit that silently skips this whole file is worse than a version
 // bump you forgot: the failure otherwise looks identical to "nothing is wrong".
-const WORKLET_MODULE_VERSION = 14;
+const WORKLET_MODULE_VERSION = 15;
 
 // Discontinuity detector threshold: |s[n]−s[n−1]| above this between adjacent
 // output samples counts as a click/splice candidate.
@@ -168,6 +169,13 @@ type RingBufferSource = {
   /** Frames of fade-in left after a starved stretch: data resumes mid-waveform, and a
    *  step from the silence the starve faded to is a click of its own. */
   fadeIn: number;
+} & MeteredSource;
+
+/** A source's place in the sound ledger; the flags cover the start it is in. */
+type MeteredSource = {
+  ledgerRow: number;
+  mixing: boolean;
+  heard: boolean;
 };
 
 class BottleShipAudioProcessor extends AudioWorkletProcessor {
@@ -192,7 +200,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
     cursorFrameBase: number;
     lastReportedFrame: number;
     lastReportedTime: number;
-  }> = new Map();
+  } & MeteredSource> = new Map();
 
   // SAB ring buffer sources (zero-copy path)
   private ringBuffers: Map<number, RingBufferSource> = new Map();
@@ -225,6 +233,10 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
   // Diagnostic A/B: `{type:"set_resampler", mode:"linear"}` restores linear
   // interpolation for every source; `mode:"sinc"` returns to the default.
   private linearResampleOnly = false;
+  // Sound ledger; null unless a harness armed it. A source's share is the mix after it
+  // minus the mix before it, so the mixer loops carry nothing for this.
+  private ledger: Float64Array | null = null;
+  private mixBefore: Float32Array[] = [];
 
   constructor() {
     super();
@@ -250,6 +262,18 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         return;
       }
 
+      if (msg.type === "sound_ledger") {
+        this.ledger = msg.sab ? new Float64Array(msg.sab) : null;
+        for (const rb of this.ringBuffers.values()) rb.mixing = false;
+        for (const source of this.sources.values()) source.mixing = false;
+        return;
+      }
+      if (msg.type === "ledger_row") {
+        const source = this.ringBuffers.get(msg.id) ?? this.sources.get(msg.id);
+        if (source) source.ledgerRow = msg.row;
+        return;
+      }
+
       // ─── Ring buffer registration ───
       if (msg.type === "register") {
         const sab: SharedArrayBuffer = msg.sab;
@@ -266,6 +290,9 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           position: 0,
           loopsCompleted: 0,
           fadeIn: 0,
+          ledgerRow: msg.row ?? 0,
+          mixing: false,
+          heard: false,
         });
         return;
       }
@@ -353,6 +380,9 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           cursorFrameBase: 0,
           lastReportedFrame: 0,
           lastReportedTime: 0,
+          ledgerRow: msg.row ?? 0,
+          mixing: false,
+          heard: false,
         });
       }
       if (msg.type === "append") {
@@ -476,6 +506,25 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
     this.port.postMessage({ type: "position", id, positionFrames: currentFrame });
   }
 
+  /** Call right before `source` is mixed into `output`. */
+  private beginMeter(ledger: Float64Array, source: MeteredSource, output: Float32Array[]): void {
+    if (!source.mixing) {
+      source.mixing = true;
+      source.heard = false;
+      countStart(ledger, source.ledgerRow);
+    }
+    for (let ch = 0; ch < output.length; ch++) {
+      if (this.mixBefore[ch]?.length !== output[ch]!.length) this.mixBefore[ch] = new Float32Array(output[ch]!.length);
+      this.mixBefore[ch]!.set(output[ch]!);
+    }
+  }
+
+  private endMeter(ledger: Float64Array, source: MeteredSource, output: Float32Array[]): void {
+    if (!meterBlock(ledger, source.ledgerRow, output, this.mixBefore, currentTime) || source.heard) return;
+    source.heard = true;
+    countHeardStart(ledger, source.ledgerRow);
+  }
+
   // ─── Ring buffer inline sample reader ──────────────────────────────────────
 
   private readSampleFloat(view: DataView, byteOffset: number, bitsPerSample: number): number {
@@ -508,6 +557,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
     let underrunMid = 0;
     let starvedBlocks = 0;
 
+    const ledger = this.ledger;
+
     // Per-source contribution peaks for this block (see STATS_TOP_SOURCE_ID).
     let blockTopId = 0, blockTopPeak = 0, blockSumPeak = 0, blockAudible = 0;
 
@@ -523,6 +574,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         Atomics.store(ctrl, CTRL_PLAY_CURSOR, 0);
         rb.position = 0;
         rb.loopsCompleted = 0;
+        rb.mixing = false;
         continue;
       }
 
@@ -546,13 +598,17 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         const seekFrame = Math.floor(seekBytes / blockAlignSeek) % totalFramesSeek;
         rb.position = seekFrame;
         rb.loopsCompleted = 0;
+        if (seekFrame === 0) rb.mixing = false; // played from the top again
         if (bufferBytesSeek > 0) {
           Atomics.store(ctrl, CTRL_PLAY_CURSOR, (seekFrame * blockAlignSeek) % bufferBytesSeek);
         }
       }
 
       const state = Atomics.load(ctrl, CTRL_STATE);
-      if (state !== STATE_PLAYING) continue;
+      if (state !== STATE_PLAYING) {
+        rb.mixing = false;
+        continue;
+      }
       activeRing++;
       let srcPeak = 0;
 
@@ -737,6 +793,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
       const sincLimit = isCircular ? totalFrames : loopEnd;
       const sincWeights = this.sincWeights;
 
+      if (ledger) this.beginMeter(ledger, rb, output);
+
       // A looping dsound buffer whose guest stopped refilling it keeps mixing the stale
       // ring — that is the documented looping behavior: DirectSound tracks only the play
       // and write cursors and has no notion of how far the app has written, so there is
@@ -912,6 +970,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         pos += streamingHold ? Math.min(rate, availableFrames - frac) : rate;
       }
 
+      if (ledger) this.endMeter(ledger, rb, output);
+      if (!alive) rb.mixing = false;
       if (srcPeak > 0) {
         blockSumPeak += srcPeak;
         if (srcPeak > 0.01) blockAudible++;
@@ -975,6 +1035,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
       const pan = Math.max(-1, Math.min(1, source.pan ?? 0));
       const leftGain = pan <= 0 ? 1 : 1 - pan;
       const rightGain = pan >= 0 ? 1 : 1 + pan;
+      if (ledger) this.beginMeter(ledger, source, output);
 
       for (let i = 0; i < frames; i++) {
         while (pos >= totalFrames) {
@@ -1012,6 +1073,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         pos += rate;
       }
 
+      if (ledger) this.endMeter(ledger, source, output);
       source.position = pos;
       source.loopsRemaining = loopsRemaining;
       this.maybeReportPosition(id, source);
@@ -1107,6 +1169,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
 class BottleShipMasterProcessor extends AudioWorkletProcessor {
   private statsCtrl: Int32Array | null = null;
   private lastOut: number[] = [0, 0];
+  private ledger: Float64Array | null = null;
 
   constructor() {
     super();
@@ -1116,6 +1179,7 @@ class BottleShipMasterProcessor extends AudioWorkletProcessor {
       if (msg?.type === "register_master_stats") {
         this.statsCtrl = new Int32Array(msg.sab, 0, 16);
       }
+      if (msg?.type === "sound_ledger") this.ledger = msg.sab ? new Float64Array(msg.sab) : null;
     };
   }
 
@@ -1185,9 +1249,42 @@ class BottleShipMasterProcessor extends AudioWorkletProcessor {
         Atomics.store(stats, STATS_MAX_JUMP_MILLI, jumpMilli);
       }
     }
+    if (this.ledger) {
+      countRun(this.ledger, OUTPUT_ROW, frames);
+      if (hasInput) meterBlock(this.ledger, OUTPUT_ROW, input!, null, currentTime);
+    }
     return true;
   }
 }
 
+// ─── Ledger tap ──────────────────────────────────────────────────────────────
+//
+// A streamed file plays in a media element and never passes through the ring processor.
+// While the sound ledger is armed one tap per element measures what the element really
+// delivers, after its own volume and pan. Its output stays silent.
+class BottleShipTapProcessor extends AudioWorkletProcessor {
+  private readonly ledger: Float64Array;
+  private readonly row: number;
+  private heard = false;
+  private open = true;
+
+  constructor(options?: { processorOptions: { sab: SharedArrayBuffer; row: number } }) {
+    super();
+    this.ledger = new Float64Array(options!.processorOptions.sab);
+    this.row = options!.processorOptions.row;
+    this.port.onmessage = () => { this.open = false; };
+  }
+
+  process(inputs: Float32Array[][]): boolean {
+    const input = inputs[0];
+    if (input && input.length > 0 && meterBlock(this.ledger, this.row, input, null, currentTime) && !this.heard) {
+      this.heard = true;
+      countHeardStart(this.ledger, this.row);
+    }
+    return this.open;
+  }
+}
+
 registerProcessor("bottleship-audio", BottleShipAudioProcessor);
+registerProcessor("bottleship-audio-tap", BottleShipTapProcessor);
 registerProcessor("bottleship-audio-master", BottleShipMasterProcessor);

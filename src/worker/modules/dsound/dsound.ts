@@ -79,6 +79,9 @@ import {
 import { ensureAudioStatsSab } from "../audio-stats-sab";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
+import { registerHostRing, reportSoundFailure, setHostRingOrigin, type SoundOrigin } from "../../core/audio/host-audio";
+
+const DSOUND_ORIGIN: SoundOrigin = { api: "DirectSound" };
 
 const DS_OK = 0;
 const DSERR_INVALIDPARAM = 0x88780007;
@@ -1696,6 +1699,7 @@ export class DSound implements IModule {
                 }
                 const fmtCheck = this.parseWaveFormat(desc.formatPtr ?? 0, true);
                 if (fmtCheck.hr !== DS_OK || !fmtCheck.format) {
+                    reportSoundFailure(DSOUND_ORIGIN, "CreateSoundBuffer refused the wave format");
                     return fmtCheck.hr;
                 }
                 desc.format = fmtCheck.format;
@@ -1784,7 +1788,7 @@ export class DSound implements IModule {
 
             // Register SAB with audio engine (lazy — on first Play, or now if created)
             if (sab) {
-                self.postMessage({ type: "audio_register", payload: { id: buffer.id, sab } });
+                registerHostRing(buffer.id, sab, DSOUND_ORIGIN);
                 buffer.registered = true;
             }
 
@@ -1942,7 +1946,7 @@ export class DSound implements IModule {
 
             // Register SAB
             if (sab) {
-                self.postMessage({ type: "audio_register", payload: { id: newBuffer.id, sab } });
+                registerHostRing(newBuffer.id, sab, DSOUND_ORIGIN);
                 newBuffer.registered = true;
             }
 
@@ -2699,11 +2703,12 @@ export class DSound implements IModule {
 
     /** A host-fed stream applies gain and pan in the worklet. Resetting its
      * synthetic premix depth would freeze the write cursor that drives refills. */
-    setMixerFedBuffer(ptr: number, active: boolean): void {
+    setMixerFedBuffer(ptr: number, active: boolean, origin: SoundOrigin): void {
         const buffer = this.getBuffer(ptr);
         if (!buffer) return;
         if (active) mixerFedBuffers.add(buffer);
         else mixerFedBuffers.delete(buffer);
+        if (active) setHostRingOrigin(buffer.id, origin);
     }
 
     /** Snapshot every sound buffer's playback + notification state (dbg.audio()). */
@@ -2990,7 +2995,7 @@ export class DSound implements IModule {
                         if (o.lockedRing) setCtrl(sab, CTRL_RESERVED, 1);
                         this.syncFrontierHold(buffer);
                     }
-                    self.postMessage({ type: "audio_register", payload: { id: buffer.id, sab } });
+                    registerHostRing(buffer.id, sab, DSOUND_ORIGIN);
                     buffer.registered = true;
                 }
                 rebuilt.set(b.id, buffer);

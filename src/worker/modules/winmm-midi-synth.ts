@@ -8,6 +8,9 @@ import { System } from "../core/system";
 import { TimeService } from "../runtime/time";
 import type { FieldPolicy } from "../savestate/participant";
 import { createSinkBuffer, DirectSoundSink, soundReference, type SinkData } from "./dmusic-sink";
+import type { SoundOrigin } from "../core/audio/host-audio";
+
+const MIDI_ORIGIN: SoundOrigin = { api: "MIDI" };
 
 const SAMPLE_RATE = 44100;
 const CHANNELS = 2;
@@ -95,7 +98,7 @@ export class MidiSynthOutput {
         const now = TimeService.getInstance().nowMs();
         out.buffer = d.buffer;
         if (d.sink) {
-            out.sink = new DirectSoundSink(process, d.buffer, CHANNELS, SAMPLE_RATE);
+            out.sink = new DirectSoundSink(process, d.buffer, CHANNELS, SAMPLE_RATE, MIDI_ORIGIN);
             out.sink.restoreState(d.sink);
         }
         out.pumpTimer = d.pumpTimer < 0 ? null : d.pumpTimer;
@@ -131,7 +134,7 @@ export class MidiSynthOutput {
             Logger.warn(LogCategory.SYSTEM, "[MIDI] no DirectSound buffer for the synthesizer");
             return false;
         }
-        this.sink = new DirectSoundSink(this.process, this.buffer, CHANNELS, SAMPLE_RATE);
+        this.sink = new DirectSoundSink(this.process, this.buffer, CHANNELS, SAMPLE_RATE, MIDI_ORIGIN);
         if (!this.sink.start()) {
             this.sink.release();
             this.sink = null;

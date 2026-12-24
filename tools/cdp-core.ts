@@ -26,6 +26,9 @@ import { join } from "node:path";
 import { pickSessionTab, sessionFromEnv, sessionOwnsUrl, sessionUrl } from "../src/harness/session";
 import { attachEmulatorWorker } from "./cdp-worker-session";
 
+/** Smoke runs leave the speakers and the real mouse alone unless BS_AUDIBLE=1. Both are cut
+ *  off behind the page, so what it measures and what the guest sees stay the same. */
+export const QUIET_SMOKE_RUNS = process.env.BS_AUDIBLE !== "1";
 export const DEFAULT_CDP_PORT = Number(process.env.BS_CDP_PORT ?? 9333);
 /** BS_DEV_URL / BS_SIDECAR_PORT point the tools at a SECOND dev stack (an isolated
  *  worktree, a test rig) so it never drives or writes into the first one's. */
@@ -111,7 +114,7 @@ async function waitForChrome(port: number, tries: number): Promise<any> {
 }
 
 /** Probe Chrome's debug endpoint; launch a DETACHED instance if it's down. */
-export async function launchOrAttachChrome(opts: { port?: number; profile?: string; autoplay?: boolean } = {}): Promise<any> {
+export async function launchOrAttachChrome(opts: { port?: number; profile?: string; autoplay?: boolean; mute?: boolean } = {}): Promise<any> {
     const port = opts.port ?? DEFAULT_CDP_PORT;
     const profile = opts.profile ?? DEFAULT_PROFILE;
     const autoplay = opts.autoplay ?? true;
@@ -125,13 +128,13 @@ export async function launchOrAttachChrome(opts: { port?: number; profile?: stri
     // racing a second one onto the same profile directory.
     if (!release) return waitForChrome(port, 100);
     try {
-        return await launchChrome(port, profile, autoplay);
+        return await launchChrome(port, profile, autoplay, opts.mute ?? false);
     } finally {
         release();
     }
 }
 
-async function launchChrome(port: number, profile: string, autoplay: boolean): Promise<any> {
+async function launchChrome(port: number, profile: string, autoplay: boolean, mute: boolean): Promise<any> {
     // Re-probe under the lock — the winner may have finished between our probe and here.
     try {
         return await fetchJson(port, "/json/version");
@@ -156,6 +159,7 @@ async function launchChrome(port: number, profile: string, autoplay: boolean): P
         // checks see a touch device in automation.
         "--touch-events=enabled",
         ...(autoplay ? ["--autoplay-policy=no-user-gesture-required"] : []),
+        ...(mute ? ["--mute-audio"] : []),
         "--window-size=1400,1050",
         // Escape hatch for measurement runs that need engine flags the default launch
         // must not carry, e.g. BS_CHROME_FLAGS="--js-flags=--allow-natives-syntax" to

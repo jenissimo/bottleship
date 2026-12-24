@@ -1,5 +1,6 @@
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, sniffAudioContainer } from "@bottleship/formats/audio";
+import { SoundLedger, type SoundOrigin, type SoundRecord } from "./sound-ledger";
 import { isQuietTab, silenceContext } from "../harness/quiet-tab";
 
 export type AudioPlayPayload = {
@@ -36,6 +37,7 @@ export type AudioPlayEncodedPayload = {
    *  it. Defaults to the decoded sample rate (frames); 1000 reports milliseconds, for
    *  callers that never learn the host's sample rate. */
   positionRateHz?: number;
+  origin?: SoundOrigin;
 };
 
 export type AudioUpdatePayload = {
@@ -74,7 +76,7 @@ const STREAMING_THRESHOLD_BYTES = 512 * 1024;
 // to be discovered as "the counters are all zero for no visible reason" —
 // AudioContext caches a worklet module by exact URL, so an unbumped `v` after
 // an edit serves the OLD module (old code, old baked-in version) silently.
-const AUDIO_WORKLET_VERSION = 14;
+const AUDIO_WORKLET_VERSION = 15;
 /** How long to wait for a worklet's "ready" handshake before treating a missing
  *  one as a stale-module load worth a loud console.error rather than silence. */
 const WORKLET_READY_TIMEOUT_MS = 3000;
@@ -102,7 +104,12 @@ type EncodedSource = {
   startApplied: boolean;
   /** Stop here instead of at the stream's end; null = play to the end. */
   endTime: number | null;
+  origin: SoundOrigin;
+  /** Measures the element while the sound ledger is armed. */
+  tap: AudioWorkletNode | null;
 };
+
+const UNKNOWN_ORIGIN: SoundOrigin = { api: "unknown" };
 
 class LruCache<K, V> {
   private map = new Map<K, V>();
@@ -177,6 +184,10 @@ export class AudioEngine {
   /** Ids the guest itself paused. It may do so before the sound has started. */
   private guestPaused: Set<number> = new Set();
   private sampleMeta: Map<number, SampleMeta> = new Map();
+  /** Null unless a harness armed it; stopAll() leaves it alone, a game's exit ends no run. */
+  private ledger: SoundLedger | null = null;
+  /** Where each live id came from. */
+  private origins = new Map<number, SoundOrigin>();
   onEnded: ((id: number) => void) | null = null;
   onStatusChange: ((id: number, status: "started" | "error", error?: string) => void) | null = null;
   onPosition: ((id: number, positionFrames: number, remainingPasses?: number, generation?: number) => void) | null = null;
@@ -261,7 +272,8 @@ export class AudioEngine {
         if (event.data?.type === "ended") {
           const id = Number(event.data?.id ?? 0);
           if (id) {
-            this.sampleMeta.delete(id);
+            // A ring that ended stays registered and may play again.
+            if (this.sampleMeta.delete(id)) this.origins.delete(id);
             this.pendingDecodes.delete(id);
           }
           if (id && this.onEnded) {
@@ -301,6 +313,7 @@ export class AudioEngine {
       this.node.connect(this.masterGain);
       this.masterGain.connect(this.masterLimiterNode);
       this.masterLimiterNode.connect(context.destination);
+      this.shareLedger();
     })();
     return this.ready;
   }
@@ -346,6 +359,74 @@ export class AudioEngine {
     if (this.masterGain) this.masterGain.gain.value = this.muted ? 0 : this.masterVolume;
   }
 
+  /** Starts a new sound ledger; sounds that already play are counted from here on. */
+  startSoundLedger(): void {
+    this.ledger = new SoundLedger();
+    this.shareLedger();
+  }
+
+  stopSoundLedger(): void {
+    this.ledger = null;
+    this.shareLedger();
+  }
+
+  /** Null when no ledger is armed. */
+  readSoundLedger(): SoundRecord | null {
+    return this.ledger?.read(this.context, this.masterVolume, this.muted) ?? null;
+  }
+
+  noteSoundFailure(origin: SoundOrigin, reason: string): void {
+    this.ledger?.addFailure(origin, reason);
+  }
+
+  /** The source `id` turned out to carry another API's sound than the one that created it. */
+  setSoundOrigin(id: number, origin: SoundOrigin): void {
+    const known = this.origins.get(id);
+    if (!known || (known.api === origin.api && known.name === origin.name)) return;
+    this.origins.set(id, origin);
+    if (this.ledger) this.postToWorklet({ type: "ledger_row", id, row: this.ledger.addSource(origin) });
+  }
+
+  private shareLedger(): void {
+    if (!this.node) return;
+    const ledger = this.ledger;
+    if (ledger) {
+      for (const [id, origin] of this.origins) this.node.port.postMessage({ type: "ledger_row", id, row: ledger.addSource(origin) });
+    }
+    for (const source of this.encodedSources.values()) {
+      this.closeTap(source);
+      if (ledger) this.openTap(source, ledger.rowOf(source.origin));
+    }
+    this.node.port.postMessage({ type: "sound_ledger", sab: ledger?.sab ?? null });
+    this.masterLimiterNode?.port.postMessage({ type: "sound_ledger", sab: ledger?.sab ?? null });
+  }
+
+  private openTap(source: EncodedSource, row: number): void {
+    if (!this.context || !this.masterGain || !this.ledger) return;
+    source.tap = new AudioWorkletNode(this.context, "bottleship-audio-tap", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      processorOptions: { sab: this.ledger.sab, row },
+    });
+    source.panNode.connect(source.tap);
+    // A node that reaches no destination may never run; what it sends there is silence.
+    source.tap.connect(this.masterGain);
+  }
+
+  private closeTap(source: EncodedSource): void {
+    if (!source.tap) return;
+    source.panNode.disconnect(source.tap);
+    source.tap.disconnect();
+    source.tap.port.postMessage("close");
+    source.tap = null;
+  }
+
+  private reportError(id: number, origin: SoundOrigin | undefined, error: string): void {
+    this.noteSoundFailure(origin ?? UNKNOWN_ORIGIN, error);
+    this.origins.delete(id);
+    this.onStatusChange?.(id, "error", error);
+  }
+
   /** Reaches the worklet behind the play or register that is still waiting for it. */
   private postToWorklet(message: unknown): void {
     if (this.node) this.node.port.postMessage(message);
@@ -355,13 +436,16 @@ export class AudioEngine {
 
   async play(payload: AudioPlayPayload): Promise<void> {
     this.guestPaused.delete(payload.id);
-    await this.startSamples(payload);
+    await this.startSamples({ ...payload, origin: undefined });
   }
 
-  private async startSamples(payload: AudioPlayPayload): Promise<void> {
+  private async startSamples(payload: AudioPlayPayload & { origin: SoundOrigin | undefined }): Promise<void> {
     this.sampleMeta.set(payload.id, { sampleRate: payload.sampleRate });
     await this.ensureReady();
     if (!this.node) return;
+    // Set again: the end of an earlier play under this id may have cleared it meanwhile.
+    const origin = payload.origin ?? UNKNOWN_ORIGIN;
+    this.origins.set(payload.id, origin);
     this.node.port.postMessage(
       {
         type: "play",
@@ -373,6 +457,7 @@ export class AudioEngine {
         volume: payload.volume,
         pan: payload.pan,
         loopCount: payload.loopCount,
+        row: this.ledger?.addSource(origin),
       },
       [payload.data.buffer]
     );
@@ -415,6 +500,7 @@ export class AudioEngine {
     this.pendingStreams.delete(payload.id);
     this.pendingDecodes.delete(payload.id);
     waiting.set(payload.id, pending);
+    this.origins.set(payload.id, payload.origin ?? UNKNOWN_ORIGIN);
     let current = false;
     try {
       await this.ensureReady();
@@ -426,9 +512,7 @@ export class AudioEngine {
     if (!this.context) {
       const error = "AudioContext not initialized";
       console.error(`BottleShip: ${error}`, { id: payload.id });
-      if (this.onStatusChange) {
-        this.onStatusChange(payload.id, "error", error);
-      }
+      this.reportError(payload.id, payload.origin, error);
       return;
     }
     
@@ -444,9 +528,7 @@ export class AudioEngine {
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         console.error("BottleShip: Audio stream failed", { id: payload.id, error });
-        if (this.onStatusChange) {
-          this.onStatusChange(payload.id, "error", error);
-        }
+        this.reportError(payload.id, payload.origin, error);
       }
       return;
     }
@@ -484,6 +566,7 @@ export class AudioEngine {
           volume: pending.volume,
           pan: pending.pan,
           loopCount: pending.loopCount,
+          origin: pending.origin,
         });
         console.log("BottleShip: Audio decode finished (from cache)", { id: payload.id });
         if (this.onStatusChange) {
@@ -492,9 +575,7 @@ export class AudioEngine {
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
         console.error("BottleShip: Audio play failed (from cache)", { id: payload.id, error });
-        if (this.onStatusChange) {
-          this.onStatusChange(payload.id, "error", error);
-        }
+        this.reportError(payload.id, payload.origin, error);
       }
       return;
     }
@@ -526,6 +607,7 @@ export class AudioEngine {
         volume: pending.volume,
         pan: pending.pan,
         loopCount: pending.loopCount,
+        origin: pending.origin,
       });
       console.log("BottleShip: Audio decode finished (from decode)", { id: payload.id });
       if (this.onStatusChange) {
@@ -535,9 +617,7 @@ export class AudioEngine {
       if (this.pendingDecodes.get(payload.id) === pending) this.pendingDecodes.delete(payload.id);
       const error = err instanceof Error ? err.message : String(err);
       console.error("BottleShip: Audio decode failed", { id: payload.id, error, err });
-      if (this.onStatusChange) {
-        this.onStatusChange(payload.id, "error", error);
-      }
+      this.reportError(payload.id, payload.origin, error);
     }
   }
 
@@ -587,13 +667,15 @@ export class AudioEngine {
     this.postToWorklet({ type: "update", ...updated });
   }
 
-  async registerBuffer(id: number, sab: SharedArrayBuffer): Promise<void> {
+  async registerBuffer(id: number, sab: SharedArrayBuffer, origin: SoundOrigin = UNKNOWN_ORIGIN): Promise<void> {
+    this.origins.set(id, origin);
     await this.ensureReady();
     if (!this.node) return;
-    this.node.port.postMessage({ type: "register", id, sab });
+    this.node.port.postMessage({ type: "register", id, sab, row: this.ledger?.addSource(this.origins.get(id) ?? origin) });
   }
 
   unregisterBuffer(id: number): void {
+    this.origins.delete(id);
     this.postToWorklet({ type: "unregister", id });
   }
 
@@ -620,6 +702,7 @@ export class AudioEngine {
 
   stop(id: number): void {
     this.guestPaused.delete(id);
+    this.origins.delete(id);
     this.dropSource(id);
   }
 
@@ -643,6 +726,7 @@ export class AudioEngine {
     for (const id of Array.from(this.encodedSources.keys())) this.cleanupEncodedSource(id);
     this.pausedEncodedSources.clear();
     this.guestPaused.clear();
+    this.origins.clear();
     this.postToWorklet({ type: "stop_all" });
   }
 
@@ -935,8 +1019,11 @@ export class AudioEngine {
       startApplied: startTime <= 0,
       loopTime: typeof payload.loopRestartMs === "number" ? Math.max(0, payload.loopRestartMs / 1000) : startTime,
       endTime,
+      origin: payload.origin ?? UNKNOWN_ORIGIN,
+      tap: null,
     };
     this.encodedSources.set(payload.id, source);
+    if (this.ledger) this.openTap(source, this.ledger.addSource(source.origin));
 
     element.addEventListener("ended", () => {
       if (this.encodedSources.get(payload.id) === source) this.handleEncodedEnded(payload.id);
@@ -1034,16 +1121,18 @@ export class AudioEngine {
     this.pausedEncodedSources.delete(id);
     if (source.startPending) {
       source.startPending = false;
+      this.ledger?.elementStarted(source.origin);
       this.onStatusChange?.(id, "started");
     }
   }
 
   /** Tear down a failed stream and tell the caller once. */
   private failEncodedSource(id: number, error: string): void {
-    if (!this.encodedSources.has(id)) return;
+    const source = this.encodedSources.get(id);
+    if (!source) return;
     console.error("BottleShip: Audio stream failed", { id, error });
     this.cleanupEncodedSource(id);
-    this.onStatusChange?.(id, "error", error);
+    this.reportError(id, source.origin, error);
   }
 
   private handleEncodedEnded(id: number): void {
@@ -1058,6 +1147,7 @@ export class AudioEngine {
       return;
     }
     this.cleanupEncodedSource(id);
+    this.origins.delete(id);
     if (this.onEnded) {
       this.onEnded(id);
     }
@@ -1078,6 +1168,7 @@ export class AudioEngine {
     source.element.pause();
     source.element.src = "";
     URL.revokeObjectURL(source.url);
+    this.closeTap(source);
     source.sourceNode.disconnect();
     source.gainNode.disconnect();
     source.panNode.disconnect();

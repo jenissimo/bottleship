@@ -35,12 +35,14 @@ import { INPUT_INDEX, KEY_BITFIELD_BASE, KEY_BITFIELD_COUNT } from "../input/sab
 import { relativeIntent } from "../input/relative-intent";
 import { storageReport } from "./storage-report";
 import { sharedBufferCensus } from "../utils/shared-buffer-census";
+import type { AudioEngine } from "../audio/audio-engine";
+import { SOUND_LEDGER_KEY, type SoundRecord } from "../audio/sound-ledger";
 
 /** Verbs handled page-side (browser-only) rather than forwarded to the worker. */
 const BROWSER_ONLY = new Set([
     "openWgb", "loadPe", "audioGesture", "waitForEvent", "onModal", "dismissModal", "inputSab",
     "report", "hostModals", "setHostModal", "storageReport",
-    "hostRecord", "hostRecordStop", "hostReplay", "networkConsent",
+    "hostRecord", "hostRecordStop", "hostReplay", "networkConsent", "soundLedger",
 ]);
 
 export interface HarnessFacade {
@@ -62,6 +64,9 @@ export interface HarnessFacade {
     /** Host-side snapshot of the published input record + touch transport state. */
     inputSab(): Promise<unknown>;
     storageReport(opts?: { verifyChunks?: number }): Promise<unknown>;
+    /** What the game put into the mix, per audio API and per file. "start" arms a new ledger
+     *  that survives the reload openWgb() does; "read" returns null when none is armed. */
+    soundLedger(action?: "start" | "read" | "stop"): Promise<SoundRecord | null>;
     /** Arm the page recorder so MANUAL play is captured (the worker's recorder
      *  only sees harness-injected input). */
     hostRecord(): Promise<unknown>;
@@ -611,6 +616,20 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         return { recording: true };
     }
 
+    async function soundLedger(action: "start" | "read" | "stop" = "read"): Promise<SoundRecord | null> {
+        const engine = (window as any).__BS__?.audioEngine as AudioEngine | undefined;
+        if (action === "start") {
+            sessionStorage.setItem(SOUND_LEDGER_KEY, "1");
+            engine?.startSoundLedger();
+        } else if (action === "stop") {
+            sessionStorage.removeItem(SOUND_LEDGER_KEY);
+            engine?.stopSoundLedger();
+        } else if (action !== "read") {
+            throw new Error(`soundLedger: unknown action "${action}"`);
+        }
+        return engine?.readSoundLedger() ?? null;
+    }
+
     async function hostRecordStop(): Promise<unknown> {
         const stop = (window as any).stopRecording;
         if (typeof stop !== "function") throw new Error("host recorder unavailable (App not mounted)");
@@ -654,6 +673,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         if (step.cmd === "loadPe") return loadPe(step.args[0] as string);
         if (step.cmd === "audioGesture") return audioGesture();
         if (step.cmd === "inputSab") return inputSab();
+        if (step.cmd === "soundLedger") return soundLedger(step.args[0] as "start" | "read" | "stop" | undefined);
         if (step.cmd === "storageReport") return storageReport(step.args[0] as { verifyChunks?: number } | undefined);
         if (step.cmd === "hostRecord") return hostRecord();
         if (step.cmd === "hostRecordStop") return hostRecordStop();
@@ -715,6 +735,7 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         loadPe,
         audioGesture,
         inputSab,
+        soundLedger,
         storageReport,
         hostRecord,
         hostRecordStop,

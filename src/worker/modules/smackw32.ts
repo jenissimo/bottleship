@@ -33,6 +33,7 @@ import { VideoFrameViews } from "../video/video-routing-types";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
 import type { SaveValue } from "../savestate/value-codec";
+import { reportSoundFailure } from "../core/audio/host-audio";
 
 // HSMACK guest struct: Storm reads dirty rects @0x380..0x38c, palette @0x6c,
 // NewPalette @0x68, internal buf @0x3c; SmackBuffer path also touches +0x448.
@@ -877,7 +878,7 @@ export class SmackW32 implements IModule {
                 }
 
                 try {
-                    const engineHandle = await videoEngine.open(bytes);
+                    const engineHandle = await videoEngine.open(bytes, { api: "Smacker", name: `${filePath}@${startPos}` });
                     const info = videoEngine.getInfo(engineHandle);
                     if (!info) { videoEngine.close(engineHandle); return this.fakeHandle; }
 
@@ -940,10 +941,11 @@ export class SmackW32 implements IModule {
                 if (!bytes) {
                     Logger.warn(LogCategory.SYSTEM,
                         `SmackOpen("${rawName}"): file not found, using fake handle`);
+                    reportSoundFailure({ api: "Smacker", name: rawName }, "no such file");
                     return this.fakeHandle;
                 }
 
-                const engineHandle = await videoEngine.open(bytes);
+                const engineHandle = await videoEngine.open(bytes, { api: "Smacker", name: rawName });
                 const info = videoEngine.getInfo(engineHandle);
                 if (!info) { videoEngine.close(engineHandle); return this.fakeHandle; }
 

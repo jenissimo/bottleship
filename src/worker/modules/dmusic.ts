@@ -56,6 +56,17 @@ import { createSinkBuffer, DirectSoundSink, sinkBufferBytes, soundReference, wri
 import { registerDMusicParticipant } from "./dmusic-savestate";
 import { savestatesEnabled } from "../savestate/participant";
 import { sha256HexSync } from "../savestate/sha256";
+import { reportSoundFailure, type SoundOrigin } from "../core/audio/host-audio";
+
+const DMUSIC_ORIGIN: SoundOrigin = { api: "DirectMusic" };
+
+function reportFailedLoad(file: string, load: SystemLoad): SystemLoad {
+    if (typeof load === "number") {
+        reportSoundFailure({ api: "DirectMusic", name: file },
+            load === DMUS_E_LOADER_FAILEDOPEN ? "could not be opened" : `load failed: 0x${(load >>> 0).toString(16)}`);
+    }
+    return load;
+}
 
 const S_OK = 0;
 const S_FALSE = 1;
@@ -813,7 +824,7 @@ export class DMusic implements IModule {
             wirePort: (port) => this.wirePort(port),
             wireState: (obj) => this.wireState(obj),
             wirePath: (path) => this.wirePath(path),
-            newSink: (buffer, channels, sampleRate) => new DirectSoundSink(this.process, buffer, channels, sampleRate ?? DMusic.PATH_RATE),
+            newSink: (buffer, channels, sampleRate) => new DirectSoundSink(this.process, buffer, channels, sampleRate ?? DMusic.PATH_RATE, DMUSIC_ORIGIN),
             newEngine: (perf, port) => this.newEngine(perf, port),
             moduleState: () => ({
                 performances: [...this.performances], ports: [...this.ports], pathOutputs: [...this.pathOutputs], volumeFades: [...this.volumeFades],
@@ -950,11 +961,12 @@ export class DMusic implements IModule {
         }
         if (!ref.fileName) return DMUS_E_LOADER_OBJECTNOTFOUND;
         const sibling = relativeTo(dir || loader.searchDirectory, ref.fileName);
-        const result = this.systemObject(loader, classId, ref.fileName, sibling);
-        if (result !== DMUS_E_LOADER_FAILEDOPEN || !loader.searchDirectory) return result;
-        const fallback = relativeTo(loader.searchDirectory, ref.fileName);
-        return fallback.toLowerCase() === sibling.toLowerCase()
-            ? result : this.systemObject(loader, classId, ref.fileName, fallback);
+        let result = this.systemObject(loader, classId, ref.fileName, sibling);
+        if (result === DMUS_E_LOADER_FAILEDOPEN && loader.searchDirectory) {
+            const fallback = relativeTo(loader.searchDirectory, ref.fileName);
+            if (fallback.toLowerCase() !== sibling.toLowerCase()) result = this.systemObject(loader, classId, ref.fileName, fallback);
+        }
+        return reportFailedLoad(sibling, result);
     }
 
     private buildSystemObject(loader: LoaderObject, obj: LoadableObject, plan: LoadPlan, dir: string): number {
@@ -1119,7 +1131,7 @@ export class DMusic implements IModule {
             const name = valid & DMUS_OBJ_FILENAME ? readWide(desc + DESC.fileName, DESC_FILENAME_CHARS) : "";
             if (name) {
                 const full = valid & DMUS_OBJ_FULLPATH ? name : relativeTo(loader.searchDirectory, name);
-                const hr = this.returnLoad(loader, this.systemObject(loader, classId, name, full, iid), iid, ppv);
+                const hr = this.returnLoad(loader, reportFailedLoad(full, this.systemObject(loader, classId, name, full, iid)), iid, ppv);
                 Logger.log(LogCategory.COM, '[DMusic] system loader GetObject("' + full + '") -> ' + (hr === S_OK ? "loaded" : "0x" + (hr >>> 0).toString(16)));
                 return hr;
             }
@@ -1207,8 +1219,9 @@ export class DMusic implements IModule {
                 seen.add(key);
                 const load = this.systemObject(loader, classId, file, path, iid);
                 if (load === DMUS_E_LOADER_FAILEDOPEN) continue;
-                return this.returnLoad(loader, load, iid, ppObject);
+                return this.returnLoad(loader, reportFailedLoad(file, load), iid, ppObject);
             }
+            reportFailedLoad(file, DMUS_E_LOADER_FAILEDOPEN);
             return DMUS_E_LOADER_FAILEDOPEN;
         };
     }
@@ -2387,7 +2400,7 @@ export class DMusic implements IModule {
                 Logger.warn(LogCategory.COM, "[DMusic] port has no DirectSound buffer to render into");
                 return false;
             }
-            port.sink = new DirectSoundSink(this.process, port.buffer, port.audioChannels, port.sampleRate);
+            port.sink = new DirectSoundSink(this.process, port.buffer, port.audioChannels, port.sampleRate, DMUSIC_ORIGIN);
         }
         if (!port.sink.start()) return false;
         port.active = true;
@@ -2491,7 +2504,7 @@ export class DMusic implements IModule {
     private ensurePathOutput(path: AudioPathObject): boolean {
         if (path.sink) return true;
         if (!this.ensurePathBuffer(path)) return false;
-        const sink = new DirectSoundSink(this.process, path.buffer, path.channels, DMusic.PATH_RATE);
+        const sink = new DirectSoundSink(this.process, path.buffer, path.channels, DMusic.PATH_RATE, DMUSIC_ORIGIN);
         if (!sink.start()) return false;
         path.sink = sink;
         this.pathOutputs.add(path);
