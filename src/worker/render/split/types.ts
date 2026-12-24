@@ -45,6 +45,8 @@ export interface SplitDevice {
     readSavestateBackbuffer?(): Promise<SplitPresentedRgba | null>;
     /** On a front: readSavestateBackbuffer, answered by the twin once it is current. */
     splitReadSavestateBackbuffer?: (() => Promise<SplitPresentedRgba | null>) | null;
+    /** Render worker: a shipped batch is replayed, so the queries that ended in it go to the GPU. */
+    submitSplitQueries?(): void;
     /** Render worker: query generations this twin resolved since the last call, each once. */
     collectSplitQueryResults?(): SplitQueryResult[];
     splitQueryHostCounters?(): Record<string, unknown> | null;

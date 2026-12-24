@@ -1,5 +1,6 @@
 import { PROG_BIND } from "./d3d9/shader";
 import { FFP_MAX_STAGES } from "./d3d9/ffp-lighting";
+import type { OcclusionPlan } from "./d3d9/occlusion-plan";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */
 const FFP_STAGE_SLOTS = FFP_MAX_STAGES;
@@ -182,6 +183,8 @@ export class RenderFrame {
     arenaIndexedRuns: ArenaIndexedRun[] = [];
     /** Flat x,y,width,height,minZ,maxZ per SetViewport command; commandA holds the base index. */
     viewportData: number[] = [];
+    /** Where the occlusion intervals of this frame count their samples; null without any. */
+    occlusionPlan: OcclusionPlan | null = null;
 
     reset(): void {
         this.hasClear = false;
@@ -206,6 +209,7 @@ export class RenderFrame {
         this.arenaDrawBindings.length = 0;
         this.arenaIndexedRuns.length = 0;
         this.viewportData.length = 0;
+        this.occlusionPlan = null;
     }
 
     setClear(color: GPUColor, depth: number, stencil: number, flags: number): void {

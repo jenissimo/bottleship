@@ -30,6 +30,7 @@ export interface SplitQueryHostDevice {
 }
 
 interface HostQuery {
+    ptr: number;
     type: number;
     record: QueryRecordContract;
     /** The manager this query was acquired on; a recreated device brings a new one. */
@@ -37,7 +38,6 @@ interface HostQuery {
     gpuMode: boolean;
     /** The generation the front waits for (0: none). */
     token: number;
-    posted: boolean;
 }
 
 export interface SplitQueryHostCounters {
@@ -57,12 +57,20 @@ function needsSubmission(type: number): boolean {
         || type === D3DQUERYTYPE_TIMESTAMP || type === D3DQUERYTYPE_TIMESTAMPDISJOINT;
 }
 
+/** EVENT and TIMESTAMPDISJOINT are answered by the front, at the ship of their END. */
+function isMeasured(type: number): boolean {
+    return type === D3DQUERYTYPE_OCCLUSION || type === D3DQUERYTYPE_TIMESTAMP;
+}
+
 function managerNeedsRebegin(manager: D3D9QueryManager | null, id: number): boolean {
     return manager !== null && manager.needsRebegin(id);
 }
 
 export class SplitQueryHost {
     private readonly queries = new Map<number, HostQuery>();
+    /** Queries whose current generation has no result posted yet: engines keep hundreds of
+     *  queries, and collect() runs for every batch and every readback. */
+    private readonly waiting = new Set<HostQuery>();
     private ready: SplitQueryResult[] = [];
     readonly counters: SplitQueryHostCounters = {
         created: 0, ends: 0, flushes: 0, posted: 0, unknown: 0, rearmFailed: 0, endsByType: {},
@@ -84,10 +92,13 @@ export class SplitQueryHost {
 
     private create(ptr: number, type: number): void {
         const stale = this.queries.get(ptr);
-        if (stale) stale.manager?.release(ptr, stale.record);
+        if (stale) {
+            stale.manager?.release(ptr, stale.record);
+            this.waiting.delete(stale);
+        }
         const q: HostQuery = {
-            type, record: { type, begun: false, issued: false, issueSerial: 0 },
-            manager: null, gpuMode: false, token: 0, posted: false,
+            ptr, type, record: { type, begun: false, issued: false, issueSerial: 0 },
+            manager: null, gpuMode: false, token: 0,
         };
         this.queries.set(ptr, q);
         this.counters.created++;
@@ -111,6 +122,9 @@ export class SplitQueryHost {
     }
 
     private rearm(ptr: number, q: HostQuery, manager: D3D9QueryManager): boolean {
+        // The executor knows a query by its pointer: an interval still in the recorded frame
+        // goes out before its successor takes over the record.
+        if (manager.awaitsSubmission(ptr)) this.device.flushQueryCommands();
         const handle = manager.rearm(ptr, q.record);
         if (!handle) { this.counters.rearmFailed++; return false; }
         q.gpuMode = handle.mode === "gpu";
@@ -122,6 +136,7 @@ export class SplitQueryHost {
         if (!q) return;
         const manager = this.bind(ptr, q);
         q.token = 0;
+        this.waiting.delete(q);
         if (q.type !== D3DQUERYTYPE_OCCLUSION && q.type !== D3DQUERYTYPE_TIMESTAMPDISJOINT) return;
         // A refused re-arm leaves the query in its old state; the END that follows tries again.
         if (manager && q.record.issued && !this.rearm(ptr, q, manager)) return;
@@ -141,7 +156,7 @@ export class SplitQueryHost {
         this.counters.ends++;
         this.counters.endsByType[q.type] = (this.counters.endsByType[q.type] ?? 0) + 1;
         q.token = token;
-        q.posted = false;
+        if (isMeasured(q.type)) this.waiting.add(q);
         if (!manager) {
             this.post(q, { token, state: "unavailable", reason: "no-device" });
             return;
@@ -178,34 +193,40 @@ export class SplitQueryHost {
         this.device.flushQueryCommands();
     }
 
+    /** A shipped batch is replayed: GetData polls the ENDs in it as submitted work from now on,
+     *  whatever the batch was shipped for. */
+    submitEnded(): void {
+        for (const q of this.waiting) {
+            if (!q.manager?.awaitsSubmission(q.ptr)) continue;
+            this.device.flushQueryCommands();
+            return;
+        }
+    }
+
     private release(ptr: number): void {
         const q = this.lookup(ptr);
         if (!q) return;
         this.device.releaseQueryCommands?.(ptr);
         q.manager?.release(ptr, q.record);
         this.queries.delete(ptr);
+        this.waiting.delete(q);
     }
 
     private post(q: HostQuery, result: SplitQueryResult): void {
-        q.posted = true;
-        if (q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP) this.ready.push(result);
+        this.waiting.delete(q);
+        if (isMeasured(q.type)) this.ready.push(result);
     }
 
     /** Every generation that became answerable since the last call, each exactly once. */
     collect(): SplitQueryResult[] {
-        for (const [ptr, q] of this.queries) {
-            if (!q.token || q.posted) continue;
+        for (const q of this.waiting) {
             const manager = q.manager;
             if (!manager || manager.isDeviceLost()) {
                 this.post(q, { token: q.token, state: "unavailable", reason: manager?.getDeviceLossReason() ?? "no-device" });
                 continue;
             }
             if (q.record.issueSerial > manager.getSubmittedSerial()) continue;
-            if (q.type !== D3DQUERYTYPE_OCCLUSION && q.type !== D3DQUERYTYPE_TIMESTAMP) {
-                this.post(q, { token: q.token, state: "ready" });
-                continue;
-            }
-            const gpu = manager.poll(ptr);
+            const gpu = manager.poll(q.ptr);
             if (!q.gpuMode) {
                 // No query set behind it: query.ts answers NOTAVAILABLE rather than a made-up count.
                 this.post(q, {
@@ -231,6 +252,7 @@ export class SplitQueryHost {
             }
         }
         const out = this.ready;
+        if (out.length === 0) return out;
         this.ready = [];
         this.counters.posted += out.length;
         return out;

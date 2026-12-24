@@ -7,7 +7,7 @@
 
 import { WebGPUBackend } from "../webgpu-backend";
 import { readTextureRegion, releaseReadbackStaging } from "../shared/gpu-readback";
-import { countingFragment, PreciseOcclusion } from "./precise-occlusion";
+import { countingFragment, OcclusionCounters } from "./occlusion-counters";
 import { RenderFrame, RenderCommandType, ProgrammableDrawState, FfpDrawState, type ArenaDrawBinding } from "../render-frame";
 import { Logger, LogCategory } from "../../../core/logger";
 import { recordGpuError } from "../../../core/gpu-error-log";
@@ -563,31 +563,48 @@ export class D3D9BackendExecutor {
     /** The owner asks pipelineBuilds.sideBySide() before each encode (the render worker). */
     mayWaitForPipelines = false;
     retireCountedQuery(id: number): void {
-        this.preciseOcclusion?.active.delete(id);
-        this.preciseOcclusion?.retire(id);
+        this.occlusionCounters?.retire(id);
     }
     private countingRecipes = new Map<number, { descriptor: GPURenderPipelineDescriptor; source: string }>();
     private countingPipelines = new Map<string, number>();
-    private preciseOcclusion: PreciseOcclusion | null = null;
+    private occlusionCounters: OcclusionCounters | null = null;
+    /** The group layout inside each explicit pipeline layout, which WebGPU does not hand back. */
+    private readonly guestGroupLayouts = new WeakMap<GPUPipelineLayout, GPUBindGroupLayout>();
+    private readonly countingLayouts = new WeakMap<GPUPipelineLayout, GPUPipelineLayout>();
+    /** Counting pipelines whose layout WebGPU derived from the shader. */
+    private readonly implicitCountingPipelines = new Set<number>();
 
-    private countingPipeline(id: number, location: number, device: GPUDevice): number {
-        const key = id + ':' + location;
+    /** Variant of pipeline `id` that also draws into `targets` counter attachments from `location` on. */
+    private countingPipeline(id: number, location: number, targetCount: number, device: GPUDevice): number {
+        const key = id + ':' + location + ':' + targetCount;
         const existing = this.countingPipelines.get(key);
         if (existing !== undefined) return existing;
         const recipe = this.countingRecipes.get(id);
         if (!recipe) throw new Error('Missing query pipeline recipe');
-        const module = device.createShaderModule({code:countingFragment(recipe.source, location)});
+        const module = device.createShaderModule({code:countingFragment(recipe.source, location, targetCount)});
         const descriptor = recipe.descriptor;
         const targets = Array.from(descriptor.fragment!.targets);
         while (targets.length < location) targets.push(null);
         if (targets.length !== location) throw new Error('Query attachment overlaps a color target');
-        const pipeline = device.createRenderPipeline({...descriptor,
-            fragment: {...descriptor.fragment!, module, targets:[...targets,
-                {format:'r32float',writeMask:GPUColorWrite.RED,
-                blend:{color:{srcFactor:'one',dstFactor:'one',operation:'add'},
-                       alpha:{srcFactor:'one',dstFactor:'one',operation:'add'}}}]},
+        let layout = descriptor.layout;
+        if (typeof layout !== 'string') {
+            let counting = this.countingLayouts.get(layout);
+            if (!counting) {
+                const guest = this.guestGroupLayouts.get(layout);
+                if (!guest) throw new Error('Query pipeline has an unknown layout');
+                counting = this.occlusionCounters!.pipelineLayout(guest);
+                this.countingLayouts.set(layout, counting);
+            }
+            layout = counting;
+        }
+        const counter: GPUColorTargetState = {format:'r32float',writeMask:GPUColorWrite.RED,
+            blend:{color:{srcFactor:'one',dstFactor:'one',operation:'add'},
+                   alpha:{srcFactor:'one',dstFactor:'one',operation:'add'}}};
+        const pipeline = device.createRenderPipeline({...descriptor, layout,
+            fragment: {...descriptor.fragment!, module, targets:[...targets, ...new Array(targetCount).fill(counter)]},
         });
         const variantId = this.pipelines.length;
+        if (layout === 'auto') this.implicitCountingPipelines.add(variantId);
         this.pipelines.push(pipeline);
         this.pipelineInfo.push({...this.pipelineInfo[id]!});
         this.countingPipelines.set(key,variantId);
@@ -1092,8 +1109,9 @@ export class D3D9BackendExecutor {
         this.pipelineInfo = [];
         this.countingRecipes.clear();
         this.countingPipelines.clear();
-        this.preciseOcclusion?.destroy();
-        this.preciseOcclusion = null;
+        this.implicitCountingPipelines.clear();
+        this.occlusionCounters?.destroy();
+        this.occlusionCounters = null;
         this.arenaPipelinesByIdentity.clear();
         this.currentPipelineId = null;
         this.bindGroupCache.clear();
@@ -1653,6 +1671,7 @@ export class D3D9BackendExecutor {
             }
             const bindGroupLayout = device.createBindGroupLayout({ entries });
             const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+            this.guestGroupLayouts.set(pipelineLayout, bindGroupLayout);
             layout = { bindGroupLayout, pipelineLayout };
             this.progLayouts.set(layoutKey, layout);
         }
@@ -2153,6 +2172,7 @@ export class D3D9BackendExecutor {
             }
             const bindGroupLayout = device.createBindGroupLayout({ entries });
             const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+            this.guestGroupLayouts.set(pipelineLayout, bindGroupLayout);
             cached = { bindGroupLayout, pipelineLayout };
             this.ffpLayouts.set(key, cached);
         }
@@ -3496,7 +3516,8 @@ export class D3D9BackendExecutor {
             // Create command encoder
             const encoder = device.createCommandEncoder();
             target?.feedback?.encode(encoder);
-            let hasQuery = (this.preciseOcclusion?.active.size ?? 0) > 0;
+            const occlusionPlan = frame.occlusionPlan;
+            let hasQuery = occlusionPlan !== null;
             for (let i=0;!hasQuery && i<frame.commandCount;i++) hasQuery = frame.commandTypes[i] === RenderCommandType.BeginOcclusionQuery;
             // WBUF pair-runs are arena-authoritative commands even when the broader per-draw
             // identity bypass is disabled, so MegaBatch is not gated on d3dWasmPath.
@@ -3682,7 +3703,7 @@ export class D3D9BackendExecutor {
             // the set before opening the pass so beginOcclusionQuery is valid for the
             // manager-owned slots. Queries in another pool become explicitly unavailable.
             const occlusionQueryIds: number[] = [];
-            if (queryManager) {
+            if (queryManager && !occlusionPlan) {
                 for (let i = 0; i < frame.commandCount; i++) {
                     const type = frame.commandTypes[i];
                     if (type === RenderCommandType.BeginOcclusionQuery || type === RenderCommandType.EndOcclusionQuery) {
@@ -3710,22 +3731,26 @@ export class D3D9BackendExecutor {
                 frame, device, bundleColorFormats, depthFormat, passMultisample?.sampleCount ?? 1,
                 megaBatchFusedDrawSkips,
             );
-            let countingTexture: GPUTexture | null = null;
-            let countingIds: number[] = [];
+            // Guest-space → physical. Only the implicit backbuffer is supersampled; a
+            // guest-created render target is its own guest-sized texture and stays 1:1.
+            const passScale = (!target || target.backbuffer === true) ? this.getBackbufferScale() : 1;
             const countingLocation = passMultisample ? 1 : colorAttachments.length;
-            if (hasQuery && device.features.has('float32-blendable' as GPUFeatureName)) {
-                this.preciseOcclusion ??= new PreciseOcclusion(device);
-                for (let i=0;i<frame.commandCount;i++) if (frame.commandTypes[i]===RenderCommandType.BeginOcclusionQuery)
-                    this.preciseOcclusion.begin(frame.commandA[i] >>> 0);
-                countingIds = [...this.preciseOcclusion.active];
-                if (countingIds.length > 0) {
-                    // WebGPU drops the whole submission when attachments differ in size.
-                    const extent = padded?.depthExtent ?? passMultisample?.colorTexture
-                        ?? target?.colorExtent ?? this.offscreenTexture!;
-                    countingTexture = this.preciseOcclusion.target(extent.width, extent.height, passMultisample?.sampleCount ?? 1);
-                    colorAttachments.push({view:countingTexture.createView(),loadOp:'clear',storeOp:'store',clearValue:{r:0,g:0,b:0,a:0}});
+            const counters = occlusionPlan ? (this.occlusionCounters ??= new OcclusionCounters(device)) : null;
+            let counterAttachments: GPURenderPassColorAttachment[] = [];
+            if (counters) {
+                // WebGPU drops the whole submission when attachments differ in size.
+                const extent = padded?.depthExtent ?? passMultisample?.colorTexture
+                    ?? target?.colorExtent ?? this.offscreenTexture!;
+                counterAttachments = counters.open(encoder, occlusionPlan!, extent.width, extent.height, passMultisample?.sampleCount ?? 1);
+                colorAttachments.push(...counterAttachments);
+                for (const { id, carried, drawn } of occlusionPlan!.intervals) {
+                    if (carried && drawn) queryManager?.continueCountedOcclusion(id, passScale);
                 }
             }
+            /** 0: no interval of this frame has a draw, so the pass uses the guest's pipelines. */
+            const counterTargets = counterAttachments.length;
+            const drawPipeline = (id: number): number =>
+                counterTargets > 0 ? this.countingPipeline(id, countingLocation, counterTargets, device) : id;
 
             const renderPass = passMultisample
                 ? beginD3D9MultisampleRenderPass(encoder, passMultisample, {
@@ -3736,16 +3761,13 @@ export class D3D9BackendExecutor {
                      stencilLoadOp: (frame.hasClear && (frame.clear.flags & 4) !== 0) ? "clear" : "load",
                      clearStencil: frame.clear.stencil,
                      occlusionQuerySet,
-                     extraColorAttachments: countingTexture ? [{view:countingTexture.createView(),loadOp:'clear',storeOp:'store',clearValue:{r:0,g:0,b:0,a:0}}] : undefined,
+                     extraColorAttachments: counterTargets > 0 ? counterAttachments : undefined,
                  })
                  : encoder.beginRenderPass({
                      colorAttachments,
                      depthStencilAttachment,
                      ...(occlusionQuerySet ? { occlusionQuerySet } : {}),
                  });
-            // Guest-space → physical. Only the implicit backbuffer is supersampled; a
-            // guest-created render target is its own guest-sized texture and stays 1:1.
-            const passScale = (!target || target.backbuffer === true) ? this.getBackbufferScale() : 1;
             // Padding must not expose pixels beyond the guest's logical color target.
             const paddedColor = padded?.colorSources?.find(source => source !== null);
             const passArea = (!target || target.colorViews[0] === null) ? this.offscreenSize
@@ -3768,6 +3790,11 @@ export class D3D9BackendExecutor {
             const arenaCommandB = arenaByFrameDraw ? d3d9WasmArena.getCommandB() : null;
             const arenaCommandC = arenaByFrameDraw ? d3d9WasmArena.getCommandC() : null;
             const arenaPipelineKeys = arenaByFrameDraw ? d3d9WasmArena.getPipelineKeys() : null;
+            const bindCounterWeights = (): void => {
+                const id = this.currentPipelineId;
+                if (counterTargets === 0 || id === null) return;
+                counters!.bind(renderPass, this.pipelines[id]!, this.implicitCountingPipelines.has(id));
+            };
             for (let i = 0; i < frame.commandCount; i++) {
                 commandIndex = i;
                 const preparedBundle = renderBundleSegments.get(i);
@@ -3823,16 +3850,22 @@ export class D3D9BackendExecutor {
                         const id = frame.commandA[i] >>> 0;
                         // passScale: the interval counts PHYSICAL samples, and D3D9 owes the
                         // guest a count in its own pixels.
-                        if (countingTexture) queryManager?.beginCountedOcclusion(id, passScale);
-                        else if (queryManager) queryManager.beginOcclusion(id, renderPass, undefined, passScale);
+                        if (counters) {
+                            queryManager?.beginCountedOcclusion(id, passScale);
+                            counters.boundary();
+                            bindCounterWeights();
+                        } else if (queryManager) queryManager.beginOcclusion(id, renderPass, undefined, passScale);
                         queryIds.push(id);
                         break;
                     }
 
                     case RenderCommandType.EndOcclusionQuery: {
                         const id = frame.commandA[i] >>> 0;
-                        if (countingTexture) queryManager?.endCountedOcclusion(id);
-                        else if (queryManager) queryManager.endOcclusion(id, renderPass);
+                        if (counters) {
+                            queryManager?.endCountedOcclusion(id);
+                            counters.boundary();
+                            bindCounterWeights();
+                        } else if (queryManager) queryManager.endOcclusion(id, renderPass);
                         queryIds.push(id);
                         break;
                     }
@@ -3860,7 +3893,7 @@ export class D3D9BackendExecutor {
                             break;
                         }
                         const originalPipelineId = frame.commandA[i];
-                        const newPipelineId = countingTexture ? this.countingPipeline(originalPipelineId,countingLocation,device) : originalPipelineId;
+                        const newPipelineId = drawPipeline(originalPipelineId);
                         const pipeline = this.pipelines[newPipelineId];
                         if (!pipeline) {
                             // An invalid pipeline id is draw-local input corruption. Keep
@@ -3875,6 +3908,7 @@ export class D3D9BackendExecutor {
                             renderPass.setPipeline(pipeline);
                             this.resetRenderPassBindCache();
                             this.metrics.pipelineSets++;
+                            bindCounterWeights();
                         }
                         // Programmable pipelines bind per-draw via BindProgrammable.
                         if (!this.pipelineInfo[newPipelineId]?.programmable) {
@@ -3973,13 +4007,14 @@ export class D3D9BackendExecutor {
                             this.boundVbOffset[0] = 0;
                             this.boundVbSize[0] = up.size;
                         }
-                        if (arenaUsable && this.currentPipelineId !== arenaBinding!.pipelineId) {
-                            const variantId = countingTexture ? this.countingPipeline(arenaBinding!.pipelineId,countingLocation,device) : arenaBinding!.pipelineId;
+                        const variantId = arenaUsable ? drawPipeline(arenaBinding!.pipelineId) : null;
+                        if (variantId !== null && this.currentPipelineId !== variantId) {
                             const arenaPipeline = this.pipelines[variantId]!;
                             this.currentPipelineId = variantId;
                             renderPass.setPipeline(arenaPipeline);
                             this.resetRenderPassBindCache();
                             this.metrics.pipelineSets++;
+                            bindCounterWeights();
                         }
                         if (arenaUsable && arenaBinding!.bindStateIndex !== undefined) {
                             const arenaState = frame.drawStates[arenaBinding!.bindStateIndex];
@@ -4025,13 +4060,14 @@ export class D3D9BackendExecutor {
                                 baseVertex = base;
                             }
                         }
-                        if (arenaUsable && this.currentPipelineId !== arenaBinding!.pipelineId) {
-                            const variantId = countingTexture ? this.countingPipeline(arenaBinding!.pipelineId,countingLocation,device) : arenaBinding!.pipelineId;
+                        const variantId = arenaUsable ? drawPipeline(arenaBinding!.pipelineId) : null;
+                        if (variantId !== null && this.currentPipelineId !== variantId) {
                             const arenaPipeline = this.pipelines[variantId]!;
                             this.currentPipelineId = variantId;
                             renderPass.setPipeline(arenaPipeline);
                             this.resetRenderPassBindCache();
                             this.metrics.pipelineSets++;
+                            bindCounterWeights();
                         }
                         if (arenaUsable && arenaBinding!.bindStateIndex !== undefined) {
                             const arenaState = frame.drawStates[arenaBinding!.bindStateIndex];
@@ -4110,7 +4146,7 @@ export class D3D9BackendExecutor {
                                 this.metrics.megaBatchFusedOrdinaryDraws++;
                             }
                             if (megaBatchRestoreNormal.has(frame.commandA[i] >>> 0)) {
-                                const normalPipeline = this.pipelines[countingTexture ? this.countingPipeline(run.pipelineId,countingLocation,device) : run.pipelineId];
+                                const normalPipeline = this.pipelines[drawPipeline(run.pipelineId)];
                                 if (normalPipeline) {
                                     renderPass.setPipeline(normalPipeline);
                                     this.metrics.pipelineSets++;
@@ -4126,7 +4162,7 @@ export class D3D9BackendExecutor {
                             }
                             break;
                         }
-                        const runPipeline = this.pipelines[countingTexture ? this.countingPipeline(run.pipelineId,countingLocation,device) : run.pipelineId];
+                        const runPipeline = this.pipelines[drawPipeline(run.pipelineId)];
                         if (!runPipeline) {
                             this.arenaDrainStats.arenaRunInvariantFailures++;
                             (globalThis as { __noD3D9ArenaRuns?: boolean }).__noD3D9ArenaRuns = true;
@@ -4378,12 +4414,7 @@ export class D3D9BackendExecutor {
 
             queryManager?.closeOcclusionPass(renderPass);
             renderPass.end();
-            if (countingTexture) {
-                for (const id of countingIds) this.preciseOcclusion!.reduce(encoder,countingTexture,id);
-                for (let i=0;i<frame.commandCount;i++) if(frame.commandTypes[i]===RenderCommandType.EndOcclusionQuery)
-                    this.preciseOcclusion!.active.delete(frame.commandA[i] >>> 0);
-                // Resources are retired only after queue.submit has captured their uses.
-            }
+            counters?.reduce(encoder);
             if (padded) this.depthColorPadding.restore(encoder,padded.colorSources!,
                 padded.depthExtent!.width,padded.depthExtent!.height);
             if (queryManager && querySubmissionSerial !== undefined && queryIds.length > 0) {
@@ -4391,7 +4422,7 @@ export class D3D9BackendExecutor {
                     encoder as unknown as QueryCommandEncoder,
                     [...new Set(queryIds)],
                     querySubmissionSerial,
-                    countingTexture ? this.preciseOcclusion!.results() : undefined,
+                    counters?.results,
                 );
             }
 
@@ -4444,10 +4475,7 @@ export class D3D9BackendExecutor {
             if (present) { this.presentCount++; this.censusPresents++; }
             const submitT0 = performance.now();
             queue.submit([encoder.finish()]);
-            if (countingTexture) {
-                // The counting attachment is PreciseOcclusion's to keep (cleared by every pass).
-                for (const id of countingIds) if(!this.preciseOcclusion!.active.has(id)) this.preciseOcclusion!.retire(id);
-            }
+            counters?.close();
             this.submitMs += performance.now() - submitT0;
             this.d3d9MsaaCache?.flushGarbage();
             if (queryManager && queryBatch?.status === "encoded") {
@@ -4477,7 +4505,10 @@ export class D3D9BackendExecutor {
             }
             if (queryManager && queryBatch?.status === "encoded") {
                 queryManager.abandon(queryBatch, `execute-frame-aborted:${frameSerial}:${commandIndex}`);
+            } else {
+                for (const { id } of frame.occlusionPlan?.intervals ?? []) queryManager?.failOcclusion(id, 'execute-frame-aborted');
             }
+            this.occlusionCounters?.close();
             // A synchronous throw here (e.g. a misaligned writeBuffer) discards the ENTIRE
             // frame, and every upload queued after it is lost permanently — the producers
             // already cleared their dirty flags. Never quiet, but never a firehose either:

@@ -178,10 +178,10 @@ describe("D3D9 WebGPU query manager", () => {
         record.begun=false; record.issued=true; record.issueSerial=2;
         manager.endCountedOcclusion(42);
         const count = new FakeBuffer({size:8,usage:4});
-        const batch = manager.encodeResolves(encoder as any,[42],2,new Map([[42,count as any]]));
+        const batch = manager.encodeResolves(encoder as any,[42],2,{buffer:()=>count as any,offsetOf:()=>24});
         expect(batch.status).toBe("encoded");
         expect(encoder.calls.map(c=>c.name)).toEqual(["copyBufferToBuffer"]);
-        expect(encoder.calls[0]!.args[0]).toBe(count);
+        expect(encoder.calls[0]!.args.slice(0, 2)).toEqual([count, 24]);
         const output = encoder.calls[0]!.args[2] as FakeBuffer;
         new DataView(output.bytes).setBigUint64(0,32000n,true);
         manager.submit(encoder as any,batch);
@@ -189,6 +189,57 @@ describe("D3D9 WebGPU query manager", () => {
         queue.complete(); await manager.waitForBatch(batch);
         expect(manager.poll(42)).toMatchObject({state:"ready",value:32000n});
     });
+    test("counted queries need no query set, and neighbours are copied together into a reusable buffer", async () => {
+        const device = new FakeDevice(["float32-blendable"]);
+        const queue = new FakeQueue();
+        device.queue = queue;
+        const manager = new D3D9QueryManager({ device: device as any, queue: queue as any, requireCountedOcclusion: true });
+        queue.complete();
+        const totals = new FakeBuffer({ size: 64, usage: 4 }, device);
+        const offsets = new Map([[1, 0], [2, 8], [3, 40]]);
+        const round = async (ids: number[], serial: number): Promise<unknown[][]> => {
+            const encoder = new FakeCommandEncoder();
+            for (const id of ids) {
+                const record = { type: D3D9_QUERYTYPE_OCCLUSION, begun: false, issued: true, issueSerial: serial };
+                expect(manager.rearm(id, record)!.mode).toBe("gpu");
+                expect(manager.awaitsSubmission(id)).toBe(true);
+                manager.beginCountedOcclusion(id, 1);
+                manager.endCountedOcclusion(id);
+            }
+            const batch = manager.encodeResolves(encoder as any, ids, serial, { buffer: () => totals as any, offsetOf: (id) => offsets.get(id) });
+            manager.submit(encoder as any, batch);
+            for (const id of ids) expect(manager.awaitsSubmission(id)).toBe(false);
+            await manager.waitForBatch(batch);
+            return encoder.calls.filter((c) => c.name !== "finish").map((c) => [c.name, c.args[1], c.args[3], c.args[4]]);
+        };
+        expect(await round([1, 2, 3], 1)).toEqual([["copyBufferToBuffer", 0, 0, 16], ["copyBufferToBuffer", 40, 16, 8]]);
+        expect(await round([1, 2, 3], 2)).toHaveLength(2);
+        expect(device.querySets).toEqual([]);
+        expect(device.buffers).toHaveLength(1);
+    });
+
+    test("an interval the executor cannot measure is reported, and measured again after a re-arm", () => {
+        const { manager } = makeManager(new FakeDevice());
+        const record = { type: D3D9_QUERYTYPE_OCCLUSION, begun: false, issued: true, issueSerial: 1 };
+        manager.acquire(7, record);
+        manager.beginCountedOcclusion(7, 1);
+        manager.failOcclusion(7, "counters-exhausted");
+        expect(manager.poll(7)).toMatchObject({ state: "fallback", reason: "counters-exhausted" });
+        manager.rearm(7, record);
+        expect(manager.poll(7).state).toBe("pending");
+    });
+
+    test("an interval that goes on in a pass of another scale has a mixed count", () => {
+        const { manager } = makeManager(new FakeDevice());
+        manager.acquire(7, { type: D3D9_QUERYTYPE_OCCLUSION, begun: true, issued: false, issueSerial: 0 });
+        manager.beginCountedOcclusion(7, 2);
+        const state = (manager as any).records.get([...(manager as any).records.keys()][0]);
+        manager.continueCountedOcclusion(7, 2);
+        expect(state.sampleScaleMixed).toBeUndefined();
+        manager.continueCountedOcclusion(7, 1);
+        expect(state.sampleScaleMixed).toBe(true);
+    });
+
     test("the default pool fits a full WebGPU query set in one render pass", () => {
         const device = new FakeDevice();
         const manager = new D3D9QueryManager({

@@ -36,6 +36,7 @@ import { resolveD3D9ClearRegion, resolveD3D9RectClearPolicy } from "./clear-poli
 import { D3D9QueryManager } from "../../../modules/d3d9/query-manager";
 import { textureWriteLog } from "../../../modules/d3d9/texture-write-log";
 import { SplitQueryHost } from "./split-query-host";
+import { OcclusionPlanner, counterTargetsBeside } from "./occlusion-plan";
 import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
 import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
@@ -730,6 +731,9 @@ export class D3D9Device {
     private unregisterGpuObserver: (() => void) | null = null;
     /** On a render twin in the worker: the GPU half of the front's queries. */
     private splitQueryHost: SplitQueryHost | null = null;
+    /** The occlusion intervals of the frame being recorded; null while it has none. Only their
+     *  draws go into such a frame: it renders with counting pipelines into extra attachments. */
+    private occlusionRun: OcclusionPlanner | null = null;
     // A hardware-3D presenter owns the screen: GDI window-background paints must NOT composite
     // over (and black out) the rendered 3D frame. Matches D3D8/Glide/OpenGL (RenderActive contract).
     readonly suppressGdiOverlay = true;
@@ -2309,17 +2313,52 @@ export class D3D9Device {
 
     flushQueryCommands(): void { this.submitFrame(false); }
     releaseQueryCommands(queryPtr: number): void {
-        this.submitFrame(false);
+        if (this.occlusionRun?.has(queryPtr)) {
+            this.occlusionRun.end(queryPtr);
+            this.submitFrame(false);
+        }
         this.backendExecutor.retireCountedQuery(queryPtr);
     }
 
+    private countsOcclusion(): boolean {
+        return this.getQueryManager()?.getCapability("occlusion").supported === true;
+    }
+
     recordQueryBegin(queryPtr: number): void {
-        this.submitFrame(false);
+        if (!this.countsOcclusion()) return;
+        // Draws outside any interval stay in a frame of their own, and so does the interval a
+        // re-issued query replaces: a frame knows a query by its pointer.
+        if (!this.occlusionRun || this.occlusionRun.has(queryPtr) || this.occlusionRun.isFull()) this.submitFrame(false);
+        const run = this.occlusionRun ??= new OcclusionPlanner();
+        run.begin(queryPtr);
         this.commandRecorder.recordBeginOcclusionQuery(queryPtr);
     }
     recordQueryEnd(queryPtr: number): void {
+        if (!this.occlusionRun?.has(queryPtr)) return;
+        this.occlusionRun.end(queryPtr);
         this.commandRecorder.recordEndOcclusionQuery(queryPtr);
+    }
+
+    /** Before a draw of `primitives` resolves its state: the frame may have to go out first,
+     *  because the draw is outside the intervals recorded in it or its counters are full.
+     *  Called after prepareColorFeedback, whose submit starts a frame with nothing counted. */
+    private noteOcclusionDraw(primitives: number, instanced = false): void {
+        const run = this.occlusionRun!;
+        if (!run.hasOpen()) {
+            this.submitFrame(false);
+            return;
+        }
+        if (instanced) primitives *= planInstancing(this.streams.freq, this.activeSlotMask()).instanceCount;
+        if (this.npatchMode > 1) primitives *= Math.ceil(this.npatchMode + 1) ** 2;
+        const count = (planner: OcclusionPlanner): boolean => {
+            if (planner.isEmpty()) {
+                planner.setTargets(counterTargetsBeside(this.activeColorTargetFormats() ?? [this.backend.getFormat()!], this.backend.getDevice()?.limits));
+            }
+            return planner.add(primitives);
+        };
+        if (count(run)) return;
         this.submitFrame(false);
+        count(this.occlusionRun!);
     }
     recordQueryTimestamp(queryPtr: number): void { this.commandRecorder.recordTimestampQuery(queryPtr); }
 
@@ -4706,6 +4745,11 @@ export class D3D9Device {
     /** A query boundary the front's query.ts crossed, for the render worker's query manager. */
     twinQuery(op: string, queryPtr: number, arg: number): void {
         (this.splitQueryHost ??= new SplitQueryHost(this)).apply(op, queryPtr, arg);
+    }
+
+    /** The render worker replayed a shipped batch: the queries that ended in it go to the GPU. */
+    submitSplitQueries(): void {
+        this.splitQueryHost?.submitEnded();
     }
 
     /** Query generations that became answerable since the last call (render worker). */
@@ -7931,6 +7975,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount, true);
         if (this.npatchMode > 1.0) {
             if (primitiveType !== D3DPT_TRIANGLELIST) return d3d9DropDraw("drawPrimitive:npatchTopology");
             const streamSource = this.stateTracker.getStreamSource();
@@ -8439,6 +8484,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount);
         if (this.npatchMode > 1.0) {
             // Indexed NPatch requires the hardware patch evaluator's control-point and edge
             // sharing rules. The bounded path only handles a contiguous non-indexed FVF list;
@@ -8597,6 +8643,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) return 0;
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount);
 
         const fvf = this.stateTracker.getFVF();
         const device = this.backend.getDevice()!;
@@ -8862,6 +8909,7 @@ export class D3D9Device {
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
         if (this.currentRtIndex != null) this.prepareColorFeedback();
+        if (this.occlusionRun !== null) this.noteOcclusionDraw(primitiveCount, true);
         if (this.npatchMode > 1.0) {
             // The bounded tessellator accepts contiguous non-indexed control points only.
             // Refuse indexed patches until control-point sharing and edge tessellation are
@@ -9121,6 +9169,7 @@ export class D3D9Device {
 
         // Only the dominant single-stream, non-instanced programmable list shape is
         // accepted. Every excluded shape resumes unchanged.
+        if (this.occlusionRun !== null) return false;
         if (!this.isProgrammable() || this.getActivePsShader() === null
             || this.activeDeclIsPreTransformed() || this.activeSlotMask() !== 1
             || !this.arenaCanRepresentCurrentSamplerBank()) return false;
@@ -12435,6 +12484,11 @@ export class D3D9Device {
         this.backendExecutor.ensureBackbufferTarget();
         this.frameCount++;
         const frame = this.commandRecorder.finalize();
+        if (this.occlusionRun !== null) {
+            frame.occlusionPlan = this.occlusionRun.finish();
+            const open = this.occlusionRun.openIds();
+            this.occlusionRun = open.length > 0 ? new OcclusionPlanner(open) : null;
+        }
         // Read-only, default-OFF eligibility census. This is the one lifecycle point where
         // RenderFrame is finalized while its referenced WASM-arena rows are still live.
         if ((globalThis as { __d3d9MegaBatchCensus?: boolean }).__d3d9MegaBatchCensus === true
@@ -12457,6 +12511,7 @@ export class D3D9Device {
         // without its accounting.
         const refuseFrame = (reason: string): void => {
             this.backendExecutor.noteFrameDiscardedBeforeExecute(frame, reason);
+            for (const { id } of frame.occlusionPlan?.intervals ?? []) this.gpuQueryManager?.failOcclusion(id, `frame-refused:${reason}`);
             frame.releaseTemporaryBuffers();
             releasePooledBuffers();
             this.resetArenaAfterSubmit();

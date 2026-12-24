@@ -48,10 +48,9 @@ import {
 import { CaptureRefusal } from '../../savestate/object-codecs';
 import { initReturnPtr } from '../../backends/webgpu/shared/dx-com-helpers';
 import { IID_IUNKNOWN, readD3D9GuidKey } from './object-contracts';
-import type { D3D9QueryManager } from './query-manager';
+import type { D3D9QueryManager, QueryHandle } from './query-manager';
 import { deviceCooperativeLevel } from '../../core/gpu/gpu-device-loss-contract';
 import { System } from '../../core/system';
-import { preemptionManager } from '../../core/cpu/preemption-manager';
 import type { SplitQueryChannel } from '../../render/split/remote-state';
 
 const D3D_OK = 0;
@@ -126,7 +125,9 @@ type QueryRecord = {
     remoteFlushed: boolean;
     /** The ship carrying this generation's END (`remote.shipped`). */
     remoteShipMark: number;
-    remotePolledMark: number;
+    /** The last ship or submission an unfinished GetData saw, and how often since. */
+    polledMark: number;
+    polls: number;
 };
 
 /**
@@ -167,13 +168,14 @@ export interface D3D9QueryLedger {
     /** ...of which the interval spanned passes of different scales, so the conversion is
      *  one factor applied to a mixed count — an approximation, named rather than hidden. */
     sampleScaleMixed: number;
-    hostYields: number;
+    /** GetData calls that parked the guest thread for a result (see resultWait). */
+    waits: number;
 }
 
 const ledger: D3D9QueryLedger = {
     created: 0, begin: 0, end: 0, ready: 0, pending: 0, notAvailable: 0,
     error: 0, missing: 0, lostOnRecycle: 0, lostOnDeviceLoss: 0,
-    measured: 0, synthesized: 0, sampleScaled: 0, sampleScaleMixed: 0, hostYields: 0,
+    measured: 0, synthesized: 0, sampleScaled: 0, sampleScaleMixed: 0, waits: 0,
 };
 
 export function getD3D9QueryLedger(): D3D9QueryLedger {
@@ -379,21 +381,14 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
     if (deviceCooperativeLevel(query.devicePtr) !== 'ok') return null;
     if (query.remote) {
         if (query.remote.result(query.remoteToken) || remoteReadyOnShip(query)) return null;
-        ledger.pending++;
-        if (query.type === D3DQUERYTYPE_OCCLUSION) {
-            const mark = query.remote.shipMark();
-            if (query.remotePolledMark === mark && query.remote.shipped(query.remoteShipMark)) {
-                const system = System.getInstance();
-                if (system.scheduler) {
-                    system.scheduler.requestYieldToHost(1, "queryWait");
-                    preemptionManager.requestImmediateExit();
-                    const cpu = system.process?.v86?.cpu as { requestYield?: () => void } | undefined;
-                    cpu?.requestYield?.();
-                    ledger.hostYields++;
-                }
-            }
-            query.remotePolledMark = mark;
+        // A repeated poll parks, which only the thunk can do.
+        const mark = waitMark(query);
+        if (mark !== null) {
+            if (query.polledMark === mark) return null;
+            query.polledMark = mark;
+            query.polls = 0;
         }
+        ledger.pending++;
         return S_FALSE;
     }
     const observedSerial = hasManagerSubmissionDomain(query.gpuManager)
@@ -406,6 +401,41 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
         return S_FALSE;
     }
     return null;
+}
+
+/** The longest one GetData call waits for its result. */
+const MAX_RESULT_WAIT_MS = 10;
+
+/** The ship or submission that carried the measurement GetData waits for, as the front sees it
+ *  now; null when no wait can bring the result, because its END has not gone out. */
+function waitMark(query: QueryRecord): number | null {
+    if (query.type !== D3DQUERYTYPE_OCCLUSION && query.type !== D3DQUERYTYPE_TIMESTAMP) return null;
+    if (!System.getInstance().scheduler) return null;
+    if (query.remote) return query.remote.shipped(query.remoteShipMark) ? query.remote.shipMark() : null;
+    if (!query.gpuMode || !hasManagerSubmissionDomain(query.gpuManager)) return null;
+    const serial = query.gpuManager!.getSubmittedSerial();
+    return query.issueSerial <= serial ? serial : null;
+}
+
+/**
+ * What an unfinished GetData waits for before it answers S_FALSE; null to answer at once.
+ *
+ * An engine that needs the count now spins on GetData, and the result reaches this worker as a
+ * message: the spin holds up its own answer and the other guest threads. So a poll repeated
+ * with nothing sent to the GPU in between parks its thread until the result is there, for
+ * longer each time. An engine that polls once per frame never gets here.
+ */
+function resultWait(queryPtr: number): Promise<void> | null {
+    const query = queries.get(queryPtr);
+    const mark = query && !query.begun ? waitMark(query) : null;
+    if (!query || mark === null) return null;
+    if (query.polledMark !== mark) {
+        query.polledMark = mark;
+        query.polls = 0;
+        return null;
+    }
+    const ms = Math.min(++query.polls, MAX_RESULT_WAIT_MS);
+    return query.remote ? query.remote.settledWithin(query.remoteToken, ms) : query.gpuManager!.nextSettled(ms);
 }
 
 function queryCanBegin(type: number): boolean {
@@ -431,6 +461,7 @@ function completeQueryEnd(query: QueryRecord): void {
     ledger.end++;
     query.awaitingResult = true;
     query.lostNoted = false;
+    query.polledMark = -1;
     query.issueTime = nowD3dTicks();
     // A live query manager observes every command-buffer submission, including
     // non-present flushes. Use that same domain for the query's fence; mixing it
@@ -499,13 +530,20 @@ function noteGetData(queryPtr: number, hr: number): number {
     return hr;
 }
 
+/** Give `query` a fresh generation on its manager. The executor knows a query by its pointer:
+ *  an interval still in the recorded frame goes out before its successor takes the record. */
+function rearmQuery(query: QueryRecord, queryPtr: number): QueryHandle | null {
+    const manager = query.gpuManager!;
+    if (manager.awaitsSubmission?.(queryPtr)) queryDeviceHooks(query.devicePtr)?.flushQueryCommands?.();
+    return manager.rearm(queryPtr, query);
+}
+
 /** END on a split front: the worker is told in stream order and names this generation back. */
 function remoteEnd(query: QueryRecord, queryPtr: number): void {
     completeQueryEnd(query);
     query.remoteToken = query.remote!.end(queryPtr, query.remoteToken, readyOnShip(query.type));
     query.remoteShipMark = query.remote!.shipMark();
     query.remoteFlushed = false;
-    query.remotePolledMark = -1;
 }
 
 /** EVENT and TIMESTAMPDISJOINT fence submission only (their DATA is the front's record), so
@@ -526,11 +564,11 @@ function remoteReadyOnShip(query: QueryRecord): boolean {
 const reportedRemoteQueryErrors = new Set<string>();
 function remoteGetData(query: QueryRecord, queryPtr: number, pData: number, count: number, flags: number): number {
     const remote = query.remote!;
-    // One ship per generation: the guest spins on GetData(FLUSH), and everything the END fences
-    // was recorded before it.
+    // FLUSH ships only what is not out yet: the render worker submits the ENDs of every batch
+    // it replays, and an engine reads hundreds of queries after the first one was flushed.
     if ((flags & D3DGETDATA_FLUSH) !== 0 && !query.remoteFlushed) {
         query.remoteFlushed = true;
-        remote.flush(queryPtr, query.remoteToken);
+        if (!remote.shipped(query.remoteShipMark)) remote.flush(queryPtr, query.remoteToken);
     }
     if (remoteReadyOnShip(query)) {
         remote.noteShipReadyAnswered();
@@ -578,7 +616,8 @@ function installQuery(
         remoteToken: 0,
         remoteFlushed: false,
         remoteShipMark: 0,
-        remotePolledMark: -1,
+        polledMark: -1,
+        polls: 0,
     };
     if (manager) {
         const handle = manager.acquire(queryPtr, record);
@@ -777,7 +816,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
         if (flags === D3DISSUE_BEGIN) {
             if (queryCanBegin(query.type)) {
                 if (query.gpuManager && query.issued) {
-                    const handle = query.gpuManager.rearm(args[0] >>> 0, query);
+                    const handle = rearmQuery(query, args[0] >>> 0);
                     // The old GPU interval may still be encoded/submitted. Do not
                     // mutate this record into a new interval when the manager could
                     // not reserve a generation-safe slot; the caller can keep
@@ -817,7 +856,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 // requires a matching begin/end pair in the active render pass.
                 const split = managerNeedsRebegin(query.gpuManager, args[0] >>> 0);
                 if (query.gpuManager && (query.issued || split)) {
-                    const handle = query.gpuManager.rearm(args[0] >>> 0, query);
+                    const handle = rearmQuery(query, args[0] >>> 0);
                     if (!handle) { ledger.error++; return D3DERR_NOTAVAILABLE; }
                     query.gpuMode = handle.mode === 'gpu';
                 }
@@ -826,7 +865,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 && managerNeedsRebegin(query.gpuManager, args[0] >>> 0)) {
                 // A prior BEGIN was submitted in another command buffer. Re-arm before
                 // recording END so the next pass contains a valid local BEGIN/END pair.
-                const handle = query.gpuManager!.rearm(args[0] >>> 0, query);
+                const handle = rearmQuery(query, args[0] >>> 0);
                 if (!handle) { ledger.error++; return D3DERR_NOTAVAILABLE; }
                 query.gpuMode = handle.mode === 'gpu';
                 query.begun = false;
@@ -854,7 +893,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
      * initial-state transition. It still remains S_FALSE until the submission serial for
      * that synthetic END is observed (or an explicit D3DGETDATA_FLUSH advances it).
      */
-    const getData = (args: number[]): number => {
+    const getData = (args: readonly number[]): number => {
         const query = queries.get(args[0] >>> 0);
         if (!query) return D3DERR_INVALIDCALL;
         // A lost device answers DEVICELOST only to a caller that asked for a FLUSH;
@@ -984,8 +1023,16 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
         return writeQueryData(pData, count, value) ? D3D_OK : D3DERR_INVALIDCALL;
     };
 
-    exports['IDirect3DQuery9_GetData'] = (_ctx, _mem, args) =>
-        noteGetData(args[0] >>> 0, getData(args));
+    exports['IDirect3DQuery9_GetData'] = (_ctx, _mem, args) => {
+        const queryPtr = args[0] >>> 0;
+        const hr = getData(args);
+        const wait = hr === S_FALSE ? resultWait(queryPtr) : null;
+        if (!wait) return noteGetData(queryPtr, hr);
+        ledger.waits++;
+        const call = args.slice();
+        const answer: Promise<number> = wait.then(() => noteGetData(queryPtr, getData(call)));
+        return answer;
+    };
 
     return exports;
 }

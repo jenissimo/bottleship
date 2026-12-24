@@ -385,6 +385,7 @@ class SplitStream {
                 op("release", queryPtr, 0);
             },
             result: (token) => table.result(token),
+            settledWithin: (token, ms) => table.settledWithin(token, ms),
             noteAnswered: () => table.noteAnswered(),
             noteShipReadyAnswered: () => table.noteShipReadyAnswered(),
         };

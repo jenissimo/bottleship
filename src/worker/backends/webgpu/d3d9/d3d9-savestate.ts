@@ -19,7 +19,7 @@ export type D3D9FieldPolicy = FieldPolicy | "refuse";
 export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     isExtended: "save", role: "host", renderTwin: "host", splitFrontResult: "host", splitPresentGate: "host",
     splitFramesRemote: "host", splitFetchTexture: "host", splitReadSavestateBackbuffer: "host", splitQueries: "host", splitLossSource: "host",
-    unregisterGpuObserver: "host", splitQueryHost: "host", suppressGdiOverlay: "derive",
+    unregisterGpuObserver: "host", splitQueryHost: "host", occlusionRun: "transient", suppressGdiOverlay: "derive",
     splitPresentReady: "host", splitReplayGate: "host", skipCleanLockReadback: "host", presentParks: "transient", presentsReleased: "transient",
     renderTargetShadowSerials: "derive", renderTargetWriteLedger: "derive",
     frameCount: "transient", lastOverlayClearFrame: "transient", prevPresentTime: "transient",
