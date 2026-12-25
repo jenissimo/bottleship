@@ -57,7 +57,7 @@ const finished = new Set<number>();
 /** The guest's clocks take a step back of this counter for 2^32 instructions. */
 let retired = 0, retiredSteppedBack = false;
 const system = System.getInstance() as any;
-const savedProcess = system.process, savedScheduler = system.scheduler;
+const savedProcess = system.process, savedScheduler = system.scheduler, savedHypercallData = { ...hypercallDataManager };
 
 /** A tiny assembler: labels, and numbers as bytes. */
 function assemble(at: number, parts: Array<number[] | string | { to: string; op: number[] } | { call: number }>): void {
@@ -239,6 +239,7 @@ beforeAll(async () => {
 afterAll(() => {
     cpu.dispose();
     setGuestProcessorCount(1);
+    Object.assign(hypercallDataManager, savedHypercallData);
 });
 
 function watchRetired(): void {

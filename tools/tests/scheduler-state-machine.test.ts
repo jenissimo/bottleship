@@ -1844,6 +1844,21 @@ describe("scheduler/callback pin cannot starve queued peers forever", () => {
         expect((s as any).pinStarvationForced).toBe(0);         // not a starvation escape
     });
 
+    test("each callback has the whole bound to itself", () => {
+        const { s, t1, cpu } = setup();
+        const now = performance.now.bind(performance), later = (Scheduler as any).PIN_STARVATION_MAX_MS + 1;
+        (s as any).preemptAtTickBoundary(cpu);                  // the first callback puts a switch off
+        s.unpinCurrentThread();
+        s.pinCurrentThread();
+        performance.now = () => now() + later;
+        try {
+            (s as any).preemptAtTickBoundary(cpu);
+        } finally {
+            performance.now = now;
+        }
+        expect([(s as any).currentThreadId, (s as any).pinStarvationForced, t1.kernelPinCount]).toEqual([1, 0, 1]);
+    });
+
     test("unpinThread releases the OWNER's pin, not the current thread's", () => {
         const { s, t1, t2 } = setup();
         t2.kernelPinCount = 0;

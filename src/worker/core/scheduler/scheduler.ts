@@ -580,6 +580,7 @@ export class Scheduler {
     private static readonly PIN_STARVATION_MAX_MS = 8;
     /** When the pin first refused a switch with peers already queued (0 = not deferring). */
     private pinDeferSinceMs = 0;
+    private pinDeferThreadId = 0;
     private pinDeferCount = 0;
     public pinStarvationForced = 0;
     /** Virtual ms of the last balance-set pass (see balanceSetScan). */
@@ -630,8 +631,9 @@ export class Scheduler {
             return false;
         }
         const now = performance.now();
-        if (this.pinDeferSinceMs === 0) {
+        if (this.pinDeferSinceMs === 0 || this.pinDeferThreadId !== current.id) {
             this.pinDeferSinceMs = now;
+            this.pinDeferThreadId = current.id;
             this.pinDeferCount = 1;
             return true;
         }
@@ -4953,9 +4955,12 @@ export class Scheduler {
         if (t) t.kernelPinCount++;
     }
 
-    unpinCurrentThread(): void {
-        const t = this.getCurrentThread();
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
+    unpinCurrentThread(): void { this.unpin(this.getCurrentThread()); }
+
+    private unpin(thread: Thread | null | undefined): void {
+        if (!thread || thread.kernelPinCount <= 0 || --thread.kernelPinCount > 0) return;
+        // The next callback has its own time (pinDefersSwitch).
+        if (thread.id === this.pinDeferThreadId) this.pinDeferSinceMs = 0;
     }
 
     /** Release a pin taken by a specific thread. Callers that pin a thread and release the
@@ -4963,10 +4968,7 @@ export class Scheduler {
      *  one that was pinned (a pinned thread that blocks still switches away), and unpinning
      *  "current" then leaves the owner pinned for the rest of its life — permanently
      *  unpreemptible, which starves every peer. */
-    unpinThread(threadId: number): void {
-        const t = this.threads.get(threadId >>> 0);
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
-    }
+    unpinThread(threadId: number): void { this.unpin(this.threads.get(threadId >>> 0)); }
 
     /**
      * Pin the WinMM timer thread for the duration of ONE timer callback so it runs
@@ -4994,8 +4996,7 @@ export class Scheduler {
         if (!this.timerCallbackPinActive) return;
         this.timerCallbackPinActive = false;
         const tid = this.getTimerThreadId();
-        const t = tid ? this.threads.get(tid) : this.getCurrentThread();
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
+        this.unpin(tid ? this.threads.get(tid) : this.getCurrentThread());
     }
 
     private apcDispatchStub = 0;
