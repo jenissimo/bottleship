@@ -22,6 +22,8 @@ const OFF_EIP = 5;
 // first 6 slots (Ebp/Ebx/Edi/Esi/Esp/Eip, reordered here) are otherwise reused.
 const OFF_REGISTRATION = 6;
 
+const tebAddress = (cpu: { segment_offsets?: ArrayLike<number> }): number => cpu.segment_offsets?.[4] ?? 0;
+
 export interface Vc9SetjmpHost {
     process: Process;
 }
@@ -44,7 +46,7 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         Mem.writeUint32(buf + OFF_EIP * 4, retAddr);
         // Registration: the SEH frame live right now, so a later __CxxLongjmpUnwind
         // (compiler-injected at the longjmp() call site) knows how far to unwind.
-        const tebAddr = cpu.segment_offsets?.[4] ?? 0;
+        const tebAddr = tebAddress(cpu);
         const sehHead = tebAddr ? (Mem.readUint32(tebAddr) ?? 0xFFFFFFFF) : 0xFFFFFFFF;
         Mem.writeUint32(buf + OFF_REGISTRATION * 4, sehHead >>> 0);
         return 0;
@@ -71,7 +73,7 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         cpu.instruction_pointer[0] = eip;
         // The frames of the functions that are left must not stay in the SEH chain. Their handlers
         // do not run here, see __CxxLongjmpUnwind.
-        const tebAddr = cpu.segment_offsets?.[4] ?? 0;
+        const tebAddr = tebAddress(cpu);
         const registration = Mem.readUint32(buf + OFF_REGISTRATION * 4) ?? 0;
         if (tebAddr && registration) Mem.writeUint32(tebAddr, registration);
         // setjmp must not appear to return for the first time.
@@ -86,7 +88,7 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         if (!buf) return 0;
         const cpu = getCPU(host.process.v86);
         if (!cpu?.reg32) return 0;
-        const tebAddr = cpu.segment_offsets?.[4] ?? 0;
+        const tebAddr = tebAddress(cpu);
         if (!tebAddr) return 0;
         const targetFrame = Mem.readUint32(buf + OFF_REGISTRATION * 4) ?? 0;
         if (!targetFrame || targetFrame === 0xFFFFFFFF) return 0;
