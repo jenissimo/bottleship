@@ -7,6 +7,7 @@ import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
+import { savestateParticipants, savestatesEnabled } from "../savestate/participant";
 import { Msvcrt } from "./msvcrt";
 import {
     CppStringHeap,
@@ -34,8 +35,27 @@ export class Msvcp90 implements IModule {
         this.msvcrt = msvcrt;
     }
 
-    initialize(_process: Process): void {
-        this.registerYmathConstants(_process);
+    registerSavestate(): () => void {
+        return savestateParticipants.add({
+            id: 'msvcp90',
+            version: 1,
+            order: 6,
+            covers: ["msvcp90"],
+            schema: { state: ["ymathAddr"] },
+            capture: () => ({ ymathAddr: this.ymathAddr }),
+            verify: (state) => {
+                const address = (state as { ymathAddr?: number } | null)?.ymathAddr;
+                if (typeof address !== "number" || address !== (address >>> 0)) {
+                    throw new Error("msvcp90: invalid ymath data export address");
+                }
+            },
+            restore: (state) => { this.ymathAddr = (state as { ymathAddr: number }).ymathAddr; },
+        });
+    }
+
+    initialize(process: Process): void {
+        this.registerYmathConstants(process);
+        if (savestatesEnabled()) this.registerSavestate();
         const msvcrt = this.msvcrt;
         this.heap = {
             alloc: (n) => {
