@@ -35,6 +35,15 @@ export function resolveWindowsFontName(faceName: string): string {
     return mapped ?? faceName;
 }
 
+/** Preserve pitch and serifs when a mapped or installed face is unavailable to Canvas. */
+export function canvasFontFamily(faceName: string): string {
+    const name = faceName.toLowerCase();
+    if (name === 'courier' || name === 'courier new' || name === 'liberation mono') return `"${faceName}", monospace`;
+    if (name === 'times' || name === 'times new roman' || name === 'liberation serif') return `"${faceName}", serif`;
+    if (name === 'microsoft sans serif') return `"${faceName}", "Liberation Sans", sans-serif`;
+    return `"${faceName}", sans-serif`;
+}
+
 /** Realised families; the dialog-manager substitution names are not physical families. */
 export function bundledFontFamilies(): string[] {
     return [...new Set([

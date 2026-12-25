@@ -11,7 +11,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { SystemResourceProvider } from "../../core/resources/system-resource-provider";
 import { System } from "../../core/system";
 import { dibColorMasks } from './bitmap-resolve';
-import { resolveWindowsFontName } from './font-map';
+import { canvasFontFamily, resolveWindowsFontName } from './font-map';
 import { DEFAULT_CHARSET, resolveCharset } from './font-charset';
 import type { GDIContext, GDIObject } from './context';
 
@@ -705,7 +705,7 @@ export function createFont(gdi: GDIContext, height: number, width: number, weigh
     const fontStyle = italic ? 'italic' : 'normal';
 
     // Build CSS font string using Liberation fonts
-    const cssFont = `${fontStyle} ${fontWeight} ${fontSize}px "${resolvedName}", sans-serif`;
+    const cssFont = `${fontStyle} ${fontWeight} ${fontSize}px ${canvasFontFamily(resolvedName)}`;
 
     const handle = gdi.nextHgdiobj++;
     gdi.objects.set(handle, {
