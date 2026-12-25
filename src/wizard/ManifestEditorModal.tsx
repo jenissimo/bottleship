@@ -127,7 +127,8 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
     if (form.cdPath.trim()) emulator.cdPath = form.cdPath.trim();
     emulator.skipVideo = form.skipVideo;
     if (form.touchLayout) emulator.touch = { layout: form.touchLayout };
-    if (form.processors) emulator.processors = Number(form.processors);
+    // null takes back what the bundle says.
+    emulator.processors = form.processors ? Number(form.processors) : null;
 
     const patch: ManifestOverride = { emulator };
     if (form.name.trim()) patch.name = form.name.trim();
