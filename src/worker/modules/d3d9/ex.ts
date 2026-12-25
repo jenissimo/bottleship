@@ -40,6 +40,7 @@ import {
 import { notifyDeviceSubmission } from './query';
 import { registerD3D9ExInheritedFastPaths } from './fast-path';
 import { releaseBindingRef } from './com-refs';
+import { bindAutoDepthStencil } from './device';
 import { isDxDisplayFormat } from '../../backends/webgpu/shared/dx-format-support';
 import { parsePresentationParameters9, validatePresentationParameters9 } from '../../backends/webgpu/d3d9/presentation';
 import {
@@ -140,38 +141,39 @@ function validateExCreationUsage(usage: number, pSharedHandle: number): number {
 }
 
 function resetExDevice(devicePtr: number, pPresentationParameters: number, mem: Uint8Array): number {
-    const device = devices.get(devicePtr >>> 0) as unknown as ({
-        setRenderTarget?: (index: number, texturePtr: number, face?: number, multiSampleType?: number) => number;
-        setDepthStencilTexture?: (texturePtr: number) => number;
-        reset?: (parameters: number, memory: Uint8Array) => number;
-        getViewport?: () => { x: number; y: number; width: number; height: number; minZ: number; maxZ: number };
-        restoreViewportSnapshot?: (viewport: { x: number; y: number; width: number; height: number; minZ: number; maxZ: number }) => void;
-    } | undefined);
+    const device = devices.get(devicePtr >>> 0);
     if (!device || !pPresentationParameters) return D3DERR_INVALIDCALL;
     const params = parsePresentationParameters9(mem, pPresentationParameters);
     if (!params) return D3DERR_INVALIDCALL;
     const presentationHr = validatePresentationParameters9(params, true);
     if (presentationHr !== D3D_OK) return presentationHr;
+    if (params.multiSampleQuality !== 0 || !device.supportsD3D9MultisampleType(params.multiSampleType)) {
+        return D3DERR_NOTAVAILABLE;
+    }
 
-    const viewport = device.getViewport?.();
+    const viewport = device.getViewport();
 
     // Ex Reset does not require application DEFAULT resources to be released.
     // Detach the backend bindings first, then release the COM references held by
     // the module's binding slots so the next frame starts unbound.
-    for (let index = 0; index < 4; index++) device.setRenderTarget?.(index, 0, -1, 0);
-    device.setDepthStencilTexture?.(0);
+    for (let index = 0; index < 4; index++) device.setRenderTarget(index, 0, -1, 0);
+    device.setDepthStencilTexture(0);
     for (const held of takeAllDeviceSlotRefs(devicePtr)) releaseBindingRef(held);
     deviceBoundDepthStencil.delete(devicePtr >>> 0);
     clearDeviceRenderTargets(devicePtr);
 
-    const result = device.reset?.(pPresentationParameters, mem) ?? D3DERR_INVALIDCALL;
-    if (result === D3D_OK && viewport) {
-        // D3D9Ex preserves the viewport's depth range across ResetEx.  The
-        // backend stores this state on the device; restore the complete snapshot
-        // after reset so x/y/extent and MinZ/MaxZ remain coherent together.
-        device.restoreViewportSnapshot?.(viewport);
-    }
-    return result;
+    const result = device.reset(pPresentationParameters, mem);
+    if (result !== D3D_OK) return result;
+    // D3D9Ex preserves the viewport's depth range across ResetEx.  The
+    // backend stores this state on the device; restore the complete snapshot
+    // after reset so x/y/extent and MinZ/MaxZ remain coherent together.
+    device.restoreViewportSnapshot(viewport);
+    // The automatic depth-stencil belongs to the swap chain being redeclared, not to the
+    // state that survives. The back buffer takes the new sample count first: the two are
+    // attachments of one pass.
+    if (!device.configureD3D9MultisampleType(params.multiSampleType)) return D3DERR_NOTAVAILABLE;
+    bindAutoDepthStencil(device, devicePtr >>> 0, mem, pPresentationParameters, true);
+    return D3D_OK;
 }
 
 function callBase(

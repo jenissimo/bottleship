@@ -224,9 +224,12 @@ function recordBackBufferInfo(devicePtr: number, pPresentationParameters: number
  * it GetDepthStencilSurface returns 0 and the game's teardown loop calls Release
  * on a NULL pointer → access violation (NFSU's resolution-change crash). Creates
  * a surface object identical to CreateDepthStencilSurface and binds it as the
- * device's current depth-stencil.
+ * device's current depth-stencil. `keepRenderStates` is for the D3D9Ex resets, which
+ * recreate the surface but lose no state.
  */
-function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8Array, pPresentationParameters: number): void {
+export function bindAutoDepthStencil(
+    device: D3D9Device, devicePtr: number, mem: Uint8Array, pPresentationParameters: number, keepRenderStates = false,
+): void {
     if (!pPresentationParameters) return;
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const enableAutoDS = view.getUint32(pPresentationParameters + PP_ENABLE_AUTO_DEPTHSTENCIL, true);
@@ -234,7 +237,7 @@ function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8A
     // D3DRS_ZENABLE is the one render state whose default the present parameters decide:
     // D3DZB_TRUE with an automatic depth-stencil buffer, D3DZB_FALSE without. Through the
     // setter, so the render twin and the guest-side setter shadow follow.
-    device.setRenderState(D3DRS_ZENABLE, enableAutoDS ? 1 : 0);
+    if (!keepRenderStates) device.setRenderState(D3DRS_ZENABLE, enableAutoDS ? 1 : 0);
     if (!enableAutoDS) {
         // No implicit DS — clear any stale binding so Get returns NULL faithfully.
         deviceBoundDepthStencil.delete(devicePtr);

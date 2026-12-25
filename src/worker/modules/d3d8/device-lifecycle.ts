@@ -22,6 +22,7 @@ import { D3D8DeviceAdapter, type D3D8ResetParams } from '../../backends/webgpu/d
 import { createTextureSurface } from '../../backends/webgpu/shared/surface-factory';
 import { getD3DTextureLayout } from '../../backends/webgpu/shared/texture-formats';
 import { isD3D8DepthStencilFormat } from './format-support';
+import { D3DRENDERSTATE_ZENABLE, D3DZB_FALSE, D3DZB_TRUE } from '../ddraw/constants';
 
 const D3DFMT_D24S8 = 75;
 const D3DFMT_X8R8G8B8 = 22;
@@ -158,6 +159,11 @@ export function bindAutoDepthStencil(devicePtr: number, mem: Uint8Array, pPresen
     if (!device) return;
 
     destroyImplicitDepthStencil(devicePtr);
+
+    // D3DRS_ZENABLE is the one render state whose default the present parameters decide:
+    // D3DZB_TRUE with an automatic depth-stencil buffer, D3DZB_FALSE without. Through the
+    // setter, so a split render twin follows.
+    device.setRenderState(D3DRENDERSTATE_ZENABLE, enableAutoDS ? D3DZB_TRUE : D3DZB_FALSE);
 
     if (!enableAutoDS) {
         device.setDepthStencilSurfacePtr(0);
