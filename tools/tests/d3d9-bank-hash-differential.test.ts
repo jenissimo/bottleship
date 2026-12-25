@@ -195,6 +195,18 @@ describe("d3d9 constant-bank hash cache", () => {
         expect(keyOf(p)).not.toBe(before);
     });
 
+    test("a rectangle of round numbers never shares a key with another one", () => {
+        // Atlas tiles of sprites and clouds: such words differ in their top bits only.
+        const round = [0, 0.125, 0.25, 0.5, 0.625, 0.75, 1, 2];
+        for (const key of [keyOf, uncachedKeyOf]) {
+            const p = makeProbe(), keys = new Set<number>();
+            for (const a of round) for (const b of round) for (const c of round) for (const d of round) {
+                writeConstants(p, 6, [a, b, c, d]);
+                keys.add(key(p));
+            }
+            expect(keys.size).toBe(round.length ** 4);
+        }
+    });
     test("boolean mask and integer bank participate in the key", () => {
         const p = makeProbe();
         const base = keyOf(p, 0);

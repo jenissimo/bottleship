@@ -162,6 +162,7 @@ import { resolveFfpVertexBlend } from "./ffp-vertex-blend";
 import { pixelCenterClipDx, pixelCenterClipDy, pixelCenterOffsetPx, withPixelCenterVersion } from "../pixel-center";
 import { alignUploadRange, noteUploadReason } from "../buffer-upload";
 import { PassBufferReads, SpareBuffers } from "../pass-buffer-reads";
+import { CONTENT_LANE_1, CONTENT_LANE_2, contentKeyFromLanes, mixContentLane1, mixContentLane2 } from "../shared/content-key";
 import { FFP_IMPLEMENTED_OPS, emitFfpCombinerWgsl } from "./ffp-combiner";
 import {
     D3D9StateBlockRecorder,
@@ -3156,15 +3157,15 @@ export class D3D9Device {
     }
 
     private copyConstantPrefixWithKey(srcBits: Uint32Array, dstBits: Uint32Array, floatLen: number): number {
-        let h1 = 0x811c9dc5;
-        let h2 = (0x9e3779b9 ^ floatLen) >>> 0;
+        let h1 = CONTENT_LANE_1;
+        let h2 = CONTENT_LANE_2 ^ floatLen;
         for (let i = 0; i < floatLen; i++) {
             const bits = srcBits[i]!;
             dstBits[i] = bits;
-            h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-            h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+            h1 = mixContentLane1(h1, bits);
+            h2 = mixContentLane2(h2, bits);
         }
-        return ((h1 & 0x1fffff) * 0x100000000) + h2;
+        return contentKeyFromLanes(h1, h2);
     }
 
     /** Pack one programmable uniform block as c[] + i[] + b, preserving raw signed I lane bits.
@@ -3201,32 +3202,32 @@ export class D3D9Device {
         const cacheSource = prefixBank ?? cBits;
         const cachedWords = prefixBank ? Math.min(prefixWords, cLen) : cLen;
         const cache = this.bankHashCacheFor(cacheSource);
-        let h1 = 0x811c9dc5;
-        let h2 = (0x9e3779b9 ^ (cLen + intWords + boolWords)) >>> 0;
+        let h1 = CONTENT_LANE_1;
+        let h2 = CONTENT_LANE_2 ^ (cLen + intWords + boolWords);
         let walked = 0;
         if (cache) {
             const full = (cachedWords / SHADER_BANK_BLOCK_WORDS) | 0;
             for (let b = 0; b < full; b++) {
                 if (!cache.valid[b]) {
-                    let b1 = 0x811c9dc5, b2 = 0x9e3779b9;
+                    let b1 = CONTENT_LANE_1, b2 = CONTENT_LANE_2;
                     const base = b * SHADER_BANK_BLOCK_WORDS;
                     for (let i = 0; i < SHADER_BANK_BLOCK_WORDS; i++) {
                         const bits = cacheSource[base + i]!;
-                        b1 = Math.imul(b1 ^ bits, 0x01000193) >>> 0;
-                        b2 = (Math.imul(b2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                        b1 = mixContentLane1(b1, bits);
+                        b2 = mixContentLane2(b2, bits);
                     }
                     cache.h1[b] = b1;
                     cache.h2[b] = b2;
                     cache.valid[b] = 1;
                     walked += SHADER_BANK_BLOCK_WORDS;
                 }
-                h1 = Math.imul(h1 ^ cache.h1[b]!, 0x01000193) >>> 0;
-                h2 = (Math.imul(h2 ^ cache.h2[b]!, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                h1 = mixContentLane1(h1, cache.h1[b]!);
+                h2 = mixContentLane2(h2, cache.h2[b]!);
             }
             for (let i = full * SHADER_BANK_BLOCK_WORDS; i < cLen; i++) {
                 const bits = cBits[i]!;
-                h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-                h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                h1 = mixContentLane1(h1, bits);
+                h2 = mixContentLane2(h2, bits);
                 walked++;
             }
         }
@@ -3235,8 +3236,8 @@ export class D3D9Device {
             // whole: correctness never depends on the cache existing.
             for (let i = 0; i < cLen; i++) {
                 const bits = cBits[i]!;
-                h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-                h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                h1 = mixContentLane1(h1, bits);
+                h2 = mixContentLane2(h2, bits);
                 walked++;
             }
         }
@@ -3246,36 +3247,32 @@ export class D3D9Device {
         const iCache = this.integerHashCacheFor(iBits);
         if (iCache) {
             if (!iCache.valid) {
-                let i1 = 0x811c9dc5, i2 = 0x9e3779b9;
+                let i1 = CONTENT_LANE_1, i2 = CONTENT_LANE_2;
                 for (let i = 0; i < intWords; i++) {
                     const bits = iBits[i]!;
-                    i1 = Math.imul(i1 ^ bits, 0x01000193) >>> 0;
-                    i2 = (Math.imul(i2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                    i1 = mixContentLane1(i1, bits);
+                    i2 = mixContentLane2(i2, bits);
                 }
                 iCache.h1 = i1;
                 iCache.h2 = i2;
                 iCache.valid = true;
                 walked += intWords;
             }
-            h1 = Math.imul(h1 ^ iCache.h1, 0x01000193) >>> 0;
-            h2 = (Math.imul(h2 ^ iCache.h2, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+            h1 = mixContentLane1(h1, iCache.h1);
+            h2 = mixContentLane2(h2, iCache.h2);
         }
         else {
             for (let i = 0; i < intWords; i++) {
                 const bits = iBits[i]!;
-                h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-                h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+                h1 = mixContentLane1(h1, bits);
+                h2 = mixContentLane2(h2, bits);
             }
             walked += intWords;
         }
-        h1 = Math.imul(h1 ^ boolMask, 0x01000193) >>> 0;
-        h2 = (Math.imul(h2 ^ boolMask, 0x85ebca6b) + 0x9e3779b9) >>> 0;
-        for (let i = 1; i < boolWords; i++) {
-            h1 = Math.imul(h1, 0x01000193) >>> 0;
-            h2 = (Math.imul(h2, 0x85ebca6b) + 0x9e3779b9) >>> 0;
-        }
+        h1 = mixContentLane1(h1, boolMask);
+        h2 = mixContentLane2(h2, boolMask);
         d3d9PerfBackendAdd("captureHashedWords", walked + boolWords);
-        const key = ((h1 & 0x1fffff) * 0x100000000) + h2;
+        const key = contentKeyFromLanes(h1, h2);
         // A missed invalidation serves a STALE key for changed constants, and the frame that
         // results is wrong in a way no counter notices. Under the flag the same key is derived
         // again with every block forced stale; a disagreement is reported loudly, not summed.

@@ -22,6 +22,8 @@
  * A/B; it is not a feature gate.
  */
 
+import { contentKeyFromLanes, mixContentLane1, mixContentLane2 } from "./shared/content-key";
+
 /** Half a pixel: the distance from a D3D integer pixel centre to a WebGPU one. */
 export const D3D_PIXEL_CENTER_OFFSET_PX = 0.5;
 
@@ -73,17 +75,17 @@ export function withPixelCenterVersion(
     dx: number,
     dy: number,
 ): number {
-    let h1 = Math.floor((baseVersion ?? 0) / 0x100000000) >>> 0;
-    let h2 = (baseVersion ?? 0) >>> 0;
+    let h1 = Math.floor((baseVersion ?? 0) / 0x100000000) | 0;
+    let h2 = (baseVersion ?? 0) | 0;
     pixelCentreVersionF32[0] = dx;
     let bits = pixelCentreVersionU32[0]!;
-    h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-    h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
+    h1 = mixContentLane1(h1, bits);
+    h2 = mixContentLane2(h2, bits);
     pixelCentreVersionF32[0] = dy;
     bits = pixelCentreVersionU32[0]!;
-    h1 = Math.imul(h1 ^ bits, 0x01000193) >>> 0;
-    h2 = (Math.imul(h2 ^ bits, 0x85ebca6b) + 0x9e3779b9) >>> 0;
-    return ((h1 & 0x1fffff) * 0x100000000) + h2;
+    h1 = mixContentLane1(h1, bits);
+    h2 = mixContentLane2(h2, bits);
+    return contentKeyFromLanes(h1, h2);
 }
 
 /**
