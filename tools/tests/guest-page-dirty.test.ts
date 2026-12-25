@@ -6,6 +6,9 @@ import {
 import { PageTableManager } from "../../src/worker/core/memory/page-table-manager";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { MemoryManager } from "../../src/worker/core/process";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
+import { createSafeArrayExports } from "../../src/worker/modules/oleaut32-safearray";
 import { MEM_HEAP_BASE, MEM_PAGETABLE_BASE } from "../../src/worker/core/cpu/emulator-config";
 
 const PAGE = 0x1000;
@@ -199,7 +202,7 @@ describe("MemoryManager: zeroed handouts without touching fresh memory", () => {
         space.initializeLayout(mem.length);
         const manager = new MemoryManager(space);
         manager.refreshLayoutBuckets();
-        return { mem, manager };
+        return { mem, manager, space };
     }
 
     it("a virgin bump allocation is not written", () => {
@@ -251,6 +254,47 @@ describe("MemoryManager: zeroed handouts without touching fresh memory", () => {
         expect(mem.subarray(small, small + size).every(byte => byte === 0)).toBe(true);
         expect(mem[neighbor]).toBe(0x27);
         expect(manager.alloc(0x90000, "HEAP", "rw", 0x10000)).toBe(released + 0x30000);
+    });
+
+    it("a fill of a live range leaves its pages dirty: the owner writes them again", () => {
+        const { mem, manager, space } = mm(true);
+        const a = manager.alloc(4 * PAGE, "HEAP", "rw", 0x10000);
+        mem.fill(0x55, a, a + 4 * PAGE);
+        expect(space.fill(a, 4 * PAGE)).toBe(true);
+        expect(mem[a + PAGE]).toBe(0);
+        mem[a + PAGE] = 7;
+        expect(isGuestRangeKnownZero(mem, a, 4 * PAGE)).toBe(false);
+        expect(space.fill(a, 4 * PAGE)).toBe(true);
+        expect(mem[a + PAGE]).toBe(0);
+    });
+
+    it("SafeArrayAllocData hands out zeroed elements whose pages stay dirty", () => {
+        const { mem, manager } = mm(true);
+        const system = System.getInstance(), savedProcess = system.process;
+        const savedMem = Object.getOwnPropertyDescriptors(Mem);
+        system.process = { memory: manager, getCurrentMemory: () => mem } as never;
+        Mem.bind(() => mem, (a, s) => a >= 0 && a + s <= mem.length);
+        try {
+            const { exports } = createSafeArrayExports();
+            const psa = manager.alloc(24, "HEAP");
+            const used = manager.alloc(4 * PAGE, "HEAP");
+            manager.alloc(16, "HEAP"); // pin the frontier so `used` goes to a free list
+            mem.fill(0x66, used, used + 4 * PAGE);
+            manager.free(used);
+
+            const view = new DataView(mem.buffer);
+            view.setUint16(psa, 1, true); // cDims
+            view.setUint32(psa + 4, 1, true); // cbElements
+            view.setUint32(psa + 16, 4 * PAGE, true);
+            expect(exports["SafeArrayAllocData"]!({} as never, mem, [psa])).toBe(0);
+            const data = view.getUint32(psa + 12, true);
+            expect(data).toBe(used);
+            expect(mem.subarray(data, data + 4 * PAGE).every((x) => x === 0)).toBe(true);
+            for (let at = data; at < data + 4 * PAGE; at += PAGE) expect(isGuestRangeKnownZero(mem, at, 1)).toBe(false);
+        } finally {
+            system.process = savedProcess;
+            for (const key of ["memoryGetter", "validateRange", "getRegion"]) Object.defineProperty(Mem, key, savedMem[key]!);
+        }
     });
 
     it("a re-carve at the slab frontier returns zeros", () => {

@@ -1,5 +1,4 @@
 import { isValidAddress } from "../core/memory/address-guard";
-import { zeroGuestRange } from "../core/memory/guest-page-dirty";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { System } from "../core/system";
 import { Mem } from "../core/memory/mem-accessor";
@@ -202,7 +201,7 @@ export function createSafeArrayExports(): {
         const dataPtr = alloc(Math.max(1, bytes));
         if (!dataPtr) return E_OUTOFMEMORY;
         const currentMemory = System.getInstance().process?.getCurrentMemory?.() ?? mem;
-        zeroGuestRange(currentMemory, dataPtr, Math.max(1, bytes));
+        currentMemory.fill(0, dataPtr, dataPtr + Math.max(1, bytes));
         if (!Mem.writeUint32(psa + 12, dataPtr)) {
             free(dataPtr);
             return E_INVALIDARG;
