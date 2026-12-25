@@ -228,6 +228,15 @@ describe("a split device", () => {
         expect(r.participant.migrations![9]!.migrate(old as never)).toEqual(saved);
     });
 
+    test("a version 10 section answers NOTAVAILABLE for a measured query whose value it dropped", async () => {
+        const { r } = await splitRig();
+        const old = { queries: [{ type: 9, issued: true }, { type: 9, issued: false }, { type: 8, issued: true }] };
+        expect(r.participant.migrations![10]!.migrate(old as never)).toEqual({ queries: [
+            { type: 9, issued: true, measurement: false }, { type: 9, issued: false, measurement: null },
+            { type: 8, issued: true, measurement: null },
+        ] });
+    });
+
     test("every restore-only setter reaches the twin through the wire codec with the bytes the front applied", async () => {
         const { r } = await splitRig();
         const first = await capture(r);

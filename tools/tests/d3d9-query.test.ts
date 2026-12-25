@@ -3,10 +3,15 @@ import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import {
+    captureQueries,
     createQueryExports,
     getD3D9QueryLedger,
     notifyDeviceSubmission,
     resetD3D9QueryLedger,
+    resetQueryState,
+    restoreQuery,
+    settleQueries,
+    verifySavedQuery,
     tryFastGetData,
 } from "../../src/worker/modules/d3d9/query";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
@@ -209,6 +214,70 @@ describe("D3D9 query submission readiness", () => {
         expect(flushes).toBe(0);
         expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, D3DGETDATA_FLUSH)).toBe(S_FALSE);
         expect(flushes).toBe(1);
+    });
+
+    test("a measured result survives save and restore until the next Issue", async () => {
+        let ready = false;
+        let submitted = false;
+        const settled: Array<() => void> = [];
+        const manager = {
+            acquire: () => ({ mode: "gpu" }),
+            rearm: () => ({ mode: "gpu" }),
+            release: () => undefined,
+            getSubmittedSerial: () => 1,
+            awaitsSubmission: () => !submitted,
+            nextSettled: () => new Promise<void>(resolve => { settled.push(resolve); }),
+            poll: () => ready ? { state: "ready", value: 160n, sampleScale: 2 } : { state: "pending" },
+        };
+        devices.set(DEVICE, { getQueryManager: () => manager, flushQueryCommands: () => { submitted = true; } } as any);
+        expect(call("IDirect3DDevice9_CreateQuery", DEVICE, D3DQUERYTYPE_OCCLUSION, QUERY_OUT)).toBe(D3D_OK);
+        const query = Mem.readUint32(QUERY_OUT)!;
+        expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+        submitted = false;
+        expect(() => captureQueries()).toThrow("was issued and the GPU has not returned its result");
+        const settling = settleQueries(1000);
+        expect(submitted).toBe(true);
+        ready = true;
+        settled.forEach(wake => wake());
+        await settling;
+        const [saved] = captureQueries();
+        ready = false;
+        resetQueryState();
+        restoreQuery(saved!);
+        expect(call("IDirect3DQuery9_GetData", query, 0, 0, 0)).toBe(D3D_OK);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(40);
+        expect(tryFastGetData(query, DATA_OUT, 4, 0)).toBeNull();
+        expect(captureQueries()).toEqual([saved!]);
+        expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(S_FALSE);
+    });
+
+    test("an unfinished EVENT is saved and has passed after the load", () => {
+        const manager = { acquire: () => ({ mode: "gpu" }), release: () => undefined, getSubmittedSerial: () => 0 };
+        devices.set(DEVICE, { getQueryManager: () => manager } as any);
+        expect(call("IDirect3DDevice9_CreateQuery", DEVICE, D3DQUERYTYPE_EVENT, QUERY_OUT)).toBe(D3D_OK);
+        const query = Mem.readUint32(QUERY_OUT)!;
+        expect(call("IDirect3DQuery9_Issue", query, D3DISSUE_END)).toBe(D3D_OK);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(S_FALSE);
+        const [saved] = captureQueries();
+        resetQueryState();
+        restoreQuery(saved!);
+        expect(call("IDirect3DQuery9_GetData", query, DATA_OUT, 4, 0)).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(1);
+    });
+
+    test("a saved result that no build wrote is refused", () => {
+        const saved = {
+            ptr: 0x100, devicePtr: DEVICE, type: D3DQUERYTYPE_OCCLUSION, issued: true, occlusionBeginDraws: null,
+            occlusionEndDraws: null, disjointBeginTime: null, disjointEndTime: null,
+        };
+        const good = { value: "18446744073709551615", sampleScale: 1, sampleScaleMixed: false };
+        for (const measurement of [null, false as const, good]) verifySavedQuery({ ...saved, measurement });
+        for (const bad of [{ value: "18446744073709551616" }, { value: "-1" }, { sampleScale: 0 }, { sampleScale: NaN }]) {
+            expect(() => verifySavedQuery({ ...saved, measurement: { ...good, ...bad } })).toThrow("invalid saved result");
+        }
+        expect(() => verifySavedQuery({ ...saved, type: D3DQUERYTYPE_EVENT, measurement: good })).toThrow("invalid saved result");
     });
 
     test("the live-device serial domain is not satisfied by an old present counter", () => {

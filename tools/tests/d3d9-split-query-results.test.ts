@@ -14,7 +14,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
-import { createQueryExports, getD3D9QueryLedger, notifyDeviceSubmission, resetD3D9QueryLedger, tryFastGetData } from "../../src/worker/modules/d3d9/query";
+import {
+    captureQueries, createQueryExports, getD3D9QueryLedger, notifyDeviceSubmission, resetD3D9QueryLedger, resetQueryState, restoreQuery,
+    settleQueries, tryFastGetData,
+} from "../../src/worker/modules/d3d9/query";
 import { devices, resetD3D9SharedState } from "../../src/worker/modules/d3d9/shared-state";
 import {
     D3D9QueryManager, observeQueryBatchSettled, type QueryManagerDevice, type QueryManagerQueue, type QueryCommandEncoder, type QueryPassEncoder,
@@ -504,6 +507,36 @@ describe("split D3D9 query results (render-worker arm)", () => {
         } finally {
             stop();
         }
+    });
+
+    test("a save waits for the worker's count, and a load answers with it and not the worker", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        ship();
+        expect(() => captureQueries()).toThrow("was issued and the GPU has not returned its result");
+        const settling = settleQueries(1000);
+        await worker.submitFrame(new Map([[q, 37n]]));
+        deliverResults();
+        await settling;
+        const saved = captureQueries();
+        expect(saved).toMatchObject([{ ptr: q, issued: true, measurement: { value: "37", sampleScaleMixed: false } }]);
+        resetQueryState();
+        restoreQuery(saved[0]!);
+        expect(tryFastGetData(q, DATA_OUT, 4, FLUSH)).toBeNull();
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, FLUSH)).toBe(D3D_OK);
+        expect(Mem.readUint32(DATA_OUT)).toBe(37);
+        expect(captureQueries()).toEqual(saved);
+        call("IDirect3DQuery9_Issue", q, ISSUE_BEGIN);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        expect(call("IDirect3DQuery9_GetData", q, DATA_OUT, 4, 0)).toBe(S_FALSE);
+    });
+
+    test("a save gives up on a result that does not arrive", async () => {
+        const q = createQuery(OCCLUSION);
+        call("IDirect3DQuery9_Issue", q, ISSUE_END);
+        await settleQueries(5);
+        expect(() => captureQueries()).toThrow("was issued and the GPU has not returned its result");
     });
 
     test("static information queries fence nothing and never reach the worker", () => {
