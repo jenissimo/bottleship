@@ -1,3 +1,4 @@
+import { persistentStorageBlocked } from "./memory-opfs";
 import { Logger, LogCategory } from "../../core/logger";
 import { SyncAccessHandleSource } from "@bottleship/formats/zip";
 import { asWriteChunk } from "../../../dom-buffer";
@@ -88,6 +89,7 @@ export class WgbCache {
 
     private static async getCacheDir(): Promise<FileSystemDirectoryHandle | null> {
         if (this.cacheDir) return this.cacheDir;
+        if (persistentStorageBlocked()) return null;
         try {
             const opfsRoot = await navigator.storage.getDirectory();
             const bottleship = await opfsRoot.getDirectoryHandle("bottleship", { create: true });
