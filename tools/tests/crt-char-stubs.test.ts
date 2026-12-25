@@ -103,6 +103,36 @@ describe("CRT character stubs", () => {
         }
     });
 
+    test("_setjmp3 fills the buffer that the handler does, and longjmp makes it return again", () => {
+        const view = new DataView(mem.buffer, mem.byteOffset);
+        const TEB = 0x60000, FRAME = STACK + 0x40, INNER = STACK - 0x200, own = 0x61000, theirs = 0x61100;
+        const esp = STACK - 12;
+        cpu.segment_offsets[4] = TEB;
+        view.setUint32(TEB, FRAME, true);
+        expect(stub("_setjmp3", own, 0)).toBe(0);
+        cpu.reg32.set([0, 0, 0, SAVED[0]!, esp, SAVED[1]!, SAVED[2]!, SAVED[3]!]);
+        const calling = crt as unknown as { process: { v86: unknown } }, { v86 } = calling.process;
+        calling.process.v86 = { cpu };
+        try {
+            expect(handler("_setjmp3", theirs, 0)).toBe(0);
+            expect(mem.slice(own, own + 64)).toEqual(mem.slice(theirs, theirs + 64));
+            expect(view.getUint32(own + 24, true)).toBe(FRAME);
+            expect(stub("_setjmp3", 0, 0)).toBe(0xffffffff);
+
+            for (const [value, seen] of [[5, 5], [0, 1]] as const) {
+                view.setUint32(TEB, INNER, true);
+                cpu.reg32.fill(0x77777777);
+                expect(crt.exports.longjmp!(null, mem, [own, value]) as unknown).toEqual({ value: seen, skipStackCheck: true });
+                expect(cpu.instruction_pointer[0]! >>> 0).toBe(DONE);
+                expect(cpu.reg32[4]! >>> 0).toBe(esp + 4);
+                expect([3, 5, 6, 7].map((r) => cpu.reg32[r]! >>> 0)).toEqual(SAVED);
+                expect(view.getUint32(TEB, true)).toBe(FRAME);
+            }
+        } finally {
+            calling.process.v86 = v86;
+        }
+    });
+
     const spans: Array<[text: string, set: string, spn: number, cspn: number]> = [
         ["", "", 0, 0], ["", "abc", 0, 0], ["abc", "", 0, 3],
         ["  \t12,5", " \t", 3, 0], ["12.50,7", "0123456789.", 5, 0], ["name=value", "=", 0, 4],

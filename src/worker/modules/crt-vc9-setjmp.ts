@@ -52,7 +52,6 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
 
     exports["longjmp"] = (_ctx, _mem, args): ThunkResult | number => {
         const buf = args[0] ?? 0;
-        const val = args[1] ?? 1;
         if (!buf) return 0;
         const cpu = getCPU(host.process.v86);
         if (!cpu?.reg32) return 0;
@@ -67,9 +66,16 @@ export function registerVc9SetjmpExports(exports: Record<string, ThunkImplementa
         reg[3] = ebx | 0;
         reg[6] = esi | 0;
         reg[7] = edi | 0;
-        reg[4] = esp | 0;
+        // setjmp returns a second time, so its return address leaves the stack again.
+        reg[4] = (esp + 4) | 0;
         cpu.instruction_pointer[0] = eip;
-        return { value: val >>> 0, skipStackCheck: true };
+        // The frames of the functions that are left must not stay in the SEH chain. Their handlers
+        // do not run here, see __CxxLongjmpUnwind.
+        const tebAddr = cpu.segment_offsets?.[4] ?? 0;
+        const registration = Mem.readUint32(buf + OFF_REGISTRATION * 4) ?? 0;
+        if (tebAddr && registration) Mem.writeUint32(tebAddr, registration);
+        // setjmp must not appear to return for the first time.
+        return { value: (args[1] ?? 0) >>> 0 || 1, skipStackCheck: true };
     };
 
     // void __cdecl __CxxLongjmpUnwind(const _JUMP_BUFFER *state) — compiler-injected call
