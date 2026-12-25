@@ -1,7 +1,7 @@
 // Process-related functions for kernel32
 // GetCurrentProcessId, GetCurrentThreadId, ExitProcess, GetStartupInfo*, IsProcessorFeaturePresent
 
-import { guestProcessorCount, guestProcessorMask } from '../../../core/guest-cpu-identity';
+import { guestProcessorMask } from '../../../core/guest-cpu-identity';
 import { ERROR_NO_SYSTEM_RESOURCES } from '../../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../../core/thunking/thunk-dispatcher';
 import {
@@ -33,6 +33,7 @@ import { startProcessRuntime } from './runtime-child';
 import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
 import { createActCtxExports } from './actctx';
 import { versionVerifyExports } from './version-verify';
+import { processorRelations, writeCacheDescriptor } from './processor-topology';
 import { GUEST_COMPUTER_NAME } from '../../../core/guest-identity';
 import { SYSTEM32_DIR } from '../../../core/dll-search-order';
 import { systemDirectory } from '../../../runtime/filesystem/special-folders';
@@ -2114,7 +2115,8 @@ export const exports: Record<string, ThunkImplementation> = {
     'GetLogicalProcessorInformation': (ctx, mem, args) => {
         const bufferPtr = args[0] >>> 0;
         const returnLengthPtr = args[1] >>> 0;
-        const required = 24 * guestProcessorCount(); // SYSTEM_LOGICAL_PROCESSOR_INFORMATION, one per core
+        const relations = processorRelations();
+        const required = 24 * relations.length; // SYSTEM_LOGICAL_PROCESSOR_INFORMATION
 
         if (!returnLengthPtr) {
             System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
@@ -2134,11 +2136,14 @@ export const exports: Record<string, ThunkImplementation> = {
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         for (let i = 0; i < required; i += 4) {
-            view.setUint32(bufferPtr + i, 0, true); // Relationship 0 = RelationProcessorCore
+            view.setUint32(bufferPtr + i, 0, true);
         }
-        for (let core = 0; core < guestProcessorCount(); core++) {
-            view.setUint32(bufferPtr + core * 24, 1 << core, true); // ProcessorMask
-        }
+        relations.forEach(({ kind, mask, cache }, i) => {
+            const at = bufferPtr + i * 24;
+            view.setUint32(at, mask, true);     // ProcessorMask
+            view.setUint32(at + 4, kind, true); // Relationship
+            if (cache) writeCacheDescriptor(view, at + 8, cache);
+        });
         return 1;
     },
 

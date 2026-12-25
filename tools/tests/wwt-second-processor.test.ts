@@ -56,6 +56,8 @@ let scheduler: any;
 const finished = new Set<number>();
 /** The guest's clocks take a step back of this counter for 2^32 instructions. */
 let retired = 0, retiredSteppedBack = false;
+/** What HOST_CALL does besides. */
+let onHostCall: ((argument: number) => void) | undefined;
 const system = System.getInstance() as any;
 const savedProcess = system.process, savedScheduler = system.scheduler, savedHypercallData = { ...hypercallDataManager };
 
@@ -255,6 +257,7 @@ function hostCall(id: number): void {
     if (id === HOST_CALL) {
         view.setUint32(CALLED, view.getUint32(CALLED, true) + 1, true);
         cpu.reg32[0] = argument;
+        onHostCall?.(argument);
         scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
         return;
     }
@@ -307,10 +310,11 @@ beforeEach(() => {
     scheduler.assignSecondProcessor = () => {};
     scheduler.assignedThreadId = SECOND;
     cpu.attendSecondProcessor = () => scheduler.attendSecondProcessor();
+    cpu.processorNumber = second => scheduler.processorNumberOn(second);
 });
 afterEach(() => {
     scheduler.recallAwayThread();
-    cpu.attendSecondProcessor = undefined;
+    cpu.attendSecondProcessor = cpu.processorNumber = onHostCall = undefined;
     system.process = savedProcess;
     system.scheduler = savedScheduler;
 });
@@ -360,6 +364,35 @@ describe("two processors", () => {
         expect(totals()).toEqual([5000, Math.floor(5000 / 16)]);
         expect(result(SECOND)).toEqual([5000, 5000]);
         expect(retiredSteppedBack).toBe(false);
+    });
+
+    /** Leaves the processor number of CPUID in ebx, and ZF for zero. */
+    const cpuNumber = [0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0xc1, 0xeb, 24]; // mov eax, 1 ; cpuid ; shr ebx, 24
+
+    test("CPUID follows a thread to the second processor, and back to the one that another thread binds it to", async () => {
+        assemble(CODE, [
+            "home", cpuNumber, { op: [0x0f, 0x84], to: "home" },   // jz home
+            [0xf0, 0xff, 0x05, ...u32(LOCKED)],                    // lock inc [LOCKED]
+            "away", cpuNumber, { op: [0x0f, 0x85], to: "away" },   // jnz away
+            [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        start([SECOND]);
+        await runUntil(() => view.getUint32(LOCKED, true) === 1, "it is on the second processor");
+        expect(scheduler.setThreadAffinity(SECOND, 1)).toBe(3);
+        await runUntilFinished(1);
+    });
+
+    test("a thread that binds itself to each processor in turn counts two", async () => {
+        const mov = (bits: number) => [0xc1, 0xe6, 4, 0x09, 0xde, 0x68, ...u32(bits)]; // shl esi, 4 ; or esi, ebx ; push mask
+        assemble(CODE, [
+            [0x31, 0xf6, 0x31, 0xdb],                              // xor esi, esi ; xor ebx, ebx
+            ...[1, 2, 3].flatMap(mask => [mov(mask), { call: HOST_STUB }, cpuNumber]),
+            [0xc1, 0xe6, 4, 0x09, 0xde, 0x6a, 0, 0x56], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        onHostCall = mask => scheduler.setThreadAffinity(scheduler.getCurrentThreadId(), mask);
+        start([MAIN]);
+        await runUntilFinished(1);
+        expect(result(MAIN)[0]).toBe(0x010);
     });
 
     test("two threads lose no update and no wake-up", async () => {

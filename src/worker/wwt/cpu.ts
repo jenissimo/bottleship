@@ -215,6 +215,8 @@ export class WwtCpu {
     second?: GuestProcessorClient;
     /** Lets the scheduler give the second processor its thread and serve it. The host registers hold the current thread. */
     attendSecondProcessor?: () => void;
+    /** The number of the processor that the thread here, or on the second one, runs on. */
+    processorNumber?: (second: boolean) => number;
     private clockRunning = false;
 
     constructor(
@@ -770,6 +772,7 @@ export class WwtCpu {
         this.setCpuWord(cpu, A.EIP, this.instruction_pointer[0]);
         this.setCpuWord(cpu, A.FS_BASE, this.segment_offsets[4]);
         this.setCpuWord(cpu, A.GS_BASE, this.segment_offsets[5]);
+        if (this.processorNumber) this.setCpuWord(cpu, A.CPU_NUMBER, this.processorNumber(cpu !== this.cpu));
         if (A.PAGE_DIRECTORY !== undefined) {
             const directory = (this.cr[0] & 0x80000000) ? ((this.cr[3] & -PAGE) || -1) >>> 0 : 0;
             this.setCpuWord(cpu, A.PAGE_DIRECTORY, directory);

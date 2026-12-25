@@ -321,17 +321,17 @@ describe("GetLogicalProcessorInformationEx", () => {
     const BUF = 0x4000;
     const LEN = 0x3F00;
 
-    test("RelationAll describes one core, one package, one NUMA node and one group", () => {
+    test("RelationAll describes one core with its caches, one package, one NUMA node and one group", () => {
         view.setUint32(LEN, 0, true);
         expect(call(vistaSystem, "GetLogicalProcessorInformationEx", 0xFFFF, 0, LEN)).toBe(0);
         expect(sched.getLastError()).toBe(122);
         const needed = view.getUint32(LEN, true);
-        expect(needed).toBe(44 + 44 + 44 + 76);
+        expect(needed).toBe(44 + 3 * 52 + 44 + 44 + 76);
 
         expect(call(vistaSystem, "GetLogicalProcessorInformationEx", 0xFFFF, BUF, LEN)).toBe(1);
         const kinds: number[] = [];
         for (let at = BUF; at < BUF + needed; at += view.getUint32(at + 4, true)) kinds.push(view.getUint32(at, true));
-        expect(kinds).toEqual([0, 3, 1, 4]);
+        expect(kinds).toEqual([0, 2, 2, 2, 3, 1, 4]);
         expect(view.getUint32(BUF + 8 + 24, true)).toBe(1);   // core's GroupMask[0].Mask
     });
 });

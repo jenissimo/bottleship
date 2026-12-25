@@ -2728,6 +2728,8 @@ export class Scheduler {
         thread.affinity = mask;
         this.forgetPriorityMirror(thread);
         this.obeyAffinity();
+        // Its processor number is set when it starts there.
+        if (thread === this.away) this.recallAwayThread();
         return previous;
     }
 
@@ -2737,9 +2739,12 @@ export class Scheduler {
     }
 
     /** The one that the current thread runs on. */
-    getProcessorNumber(): number {
-        const thread = this.getCurrentThread(), mask = thread ? this.affinityOf(thread) : 1;
-        return (mask & (mask - 1)) === 0 ? 31 - Math.clz32(mask) : Number(this.serving);
+    getProcessorNumber(): number { return this.processorNumberOn(this.serving); }
+
+    /** What the thread on the main CPU or on the second processor takes for its processor. A bound thread may run on the other one. */
+    processorNumberOn(second: boolean): number {
+        const thread = (second && this.away) || this.getCurrentThread(), mask = thread ? this.affinityOf(thread) : 1;
+        return (mask & (mask - 1)) === 0 ? 31 - Math.clz32(mask) : Number(second);
     }
 
     /** Bound to one processor together with another thread, which it then never runs at the same time as. */
