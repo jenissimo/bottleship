@@ -980,6 +980,8 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
     }
 }
 
+const NO_RETIRED: u32 = u32::MAX;
+
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
     1
@@ -1015,6 +1017,8 @@ pub unsafe extern "C" fn dispatch(
 
 /// Called directly from a translated OUT. The host-created config holds offsets
 /// for [hypercall page, store map, compatibility state, WWT GPR, WWT retired].
+/// Where WWT counts no instructions, the last is NO_RETIRED, and the count is
+/// that of the compatibility state.
 /// Return 0 when this is not an integer hypercall, -1 when it declines, 1 on success.
 #[no_mangle]
 pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i32 {
@@ -1029,7 +1033,10 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
     }
     let store_map = u32_at(config + 4);
     let cpu_base = u32_at(config + 8);
-    let retired = wwt_cpu + u32_at(config + 16);
+    let retired = match u32_at(config + 16) {
+        NO_RETIRED => cpu_base + RETIRED,
+        offset => wwt_cpu + offset,
+    };
     let before = u32_at(retired);
     put_u32(retired, before.wrapping_add(1));
     // ABI11 calibrates RDTSC against the Win32 clocks. The host refreshes both

@@ -1,6 +1,7 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
+import { GUEST_CPU_SIGNATURE, GUEST_NUMBER_OF_PROCESSORS } from "../core/guest-cpu-identity";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
@@ -260,7 +261,7 @@ export class WwtCpu {
         this.fpu_control_word = new Uint16Array(buffer, cpuStateBase + FPU_CONTROL, 1);
         this.fpu_status_word = new Uint16Array(buffer, cpuStateBase + FPU_STATUS, 1);
         this.independentMmxRegisters = new Uint8Array(buffer, cpuStateBase + FPU_ST_OFFSET + 8 * F80_SIZE, 8 * 8);
-        this.cpu = machine.newCpu();
+        this.cpu = this.newCpu();
         const budgetAddress = machine.nativeAlloc(4, 4);
         this.cycleBudget = new Uint32Array(buffer, budgetAddress, 1);
         const tlbBytes = (machine.abi.cpu.PAGE_TLB_SLOTS ?? 0) * 8;
@@ -389,7 +390,7 @@ export class WwtCpu {
         this.machine.wallClock?.reset();
         this.invalidateCode(0, this.mem8.length);
         this.machine.freeCpu(this.cpu);
-        this.cpu = this.machine.newCpu();
+        this.cpu = this.newCpu();
         this.yieldRequested = false;
         this.faultCount = 0;
         this.portCursor = 0;
@@ -447,7 +448,7 @@ export class WwtCpu {
         // OSR ids, Wasm table slots and native call depths belong to the old run.
         this.invalidateCode(0, this.mem8.length);
         this.machine.freeCpu(this.cpu);
-        this.cpu = this.machine.newCpu();
+        this.cpu = this.newCpu();
         this.applyHostState(this.cpu);
         const retired = this.machine.abi.cpu.RETIRED_INSNS;
         if (retired !== undefined) this.setCpuWord(this.cpu, retired, this.instruction_counter[0]);
@@ -683,6 +684,14 @@ export class WwtCpu {
         for (let page = firstPage; page < endPage; page++) {
             if (this.machine.l1At(page) !== this.machine.zeroL2) this.machine.setL1(page, this.machine.zeroL2);
         }
+    }
+
+    private newCpu(): number {
+        const cpu = this.machine.newCpu();
+        const { CPU_SIGNATURE, CPU_COUNT } = this.machine.abi.cpu;
+        this.setCpuWord(cpu, CPU_SIGNATURE, GUEST_CPU_SIGNATURE);
+        this.setCpuWord(cpu, CPU_COUNT, GUEST_NUMBER_OF_PROCESSORS);
+        return cpu;
     }
 
     private cpuWord(cpu: number, offset: number): number { return this.words[(cpu + offset) >>> 2]; }

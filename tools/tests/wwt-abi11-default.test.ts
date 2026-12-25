@@ -5,6 +5,7 @@ import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/t
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
+import { GUEST_CPU_SIGNATURE, GUEST_NUMBER_OF_PROCESSORS } from "../../src/worker/core/guest-cpu-identity";
 
 const GUEST_LIMIT = 4 << 20;
 const PARK = 0x20000;
@@ -363,22 +364,85 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         }
     });
 
+    async function fastCpu() {
+        const { machine } = await fastMachine();
+        const cpuStateBase = machine.nativeAlloc(4096, 4096);
+        const asset = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();
+        const hypercall = await installWwtHypercall(machine, GUEST_LIMIT, cpuStateBase,
+            { hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm") });
+        const core = new WwtCpu(machine, GUEST_LIMIT, hypercall, cpuStateBase);
+        core.setCodePermissionReader(() => false);
+        return { machine, hypercall, core };
+    }
+
+    test("cpuid names the processor that the Win32 API reports", async () => {
+        const { machine, core } = await fastCpu();
+        try {
+            // cpuid; mov esi, eax; mov edi, ebx; mov eax, 4; xor ecx, ecx; cpuid; hlt
+            core.mem8.set([0x0f, 0xa2, 0x89, 0xc6, 0x89, 0xdf, 0xb8, 4, 0, 0, 0, 0x31, 0xc9, 0x0f, 0xa2, 0xf4], PARK);
+            core.reg32[0] = 1;
+            core.reg32[4] = STACK;
+            core.instruction_pointer[0] = PARK;
+            for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+            expect(core.reg32[6]).toBe(GUEST_CPU_SIGNATURE);
+            expect((core.reg32[7] >>> 16) & 0xff).toBe(GUEST_NUMBER_OF_PROCESSORS);
+            expect((core.reg32[0] >>> 26) + 1).toBe(GUEST_NUMBER_OF_PROCESSORS);
+        } finally {
+            machine.dispose();
+        }
+    });
+
+    test("a native handler answers a stub's OUT without the host, with the same result and counters", async () => {
+        const run = async (direct: boolean) => {
+            const { machine, hypercall, core } = await fastCpu();
+            try {
+                const id = 12, strlen = 58, calls = 5, stub = 0x80000, text = 0x31000;
+                const page = hypercall.pageAddress;
+                const view = new DataView(machine.memory.buffer);
+                view.setUint32(page + 8, 1, true);
+                view.setUint8(page + 0x100 + id, strlen);
+                machine.natives.hle_out32 = direct ? hypercall.directInteger!.dispatch : () => 0;
+                machine.natives.hle_out32_config = hypercall.directInteger!.configAddress;
+                core.mem8.set(new TextEncoder().encode("seven!!\0"), text);
+                core.mem8.set([0xb8, id, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], stub);
+                core.mem8.set([
+                    0xbe, calls, 0, 0, 0,               // mov esi, calls
+                    0x31, 0xdb,                         // xor ebx, ebx
+                    0x68, 0, 0x10, 0x03, 0,             // L: push text
+                    0xe8, 0, 0, 0, 0,                   // call stub
+                    0x01, 0xc3,                         // add ebx, eax
+                    0x4e,                               // dec esi
+                    0x75, 0xf1,                         // jnz L
+                    0xf4,
+                ], PARK);
+                view.setInt32(PARK + 13, stub - (PARK + 17), true);
+                core.io.register_write(0xb077, null, undefined, undefined, () => { throw new Error("declined"); });
+                core.reg32[4] = STACK;
+                core.instruction_pointer[0] = PARK;
+                for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+                return {
+                    sum: core.reg32[3], esp: core.reg32[4], byHost: core.getTranslationStats().contract.integerThunks,
+                    served: view.getUint32(page + 0x2000 + strlen * 4, true), all: view.getUint32(page + 0xc, true),
+                };
+            } finally {
+                machine.dispose();
+            }
+        };
+        const expected = { sum: 35, esp: STACK, served: 5, all: 5 };
+        expect(await run(false)).toEqual({ ...expected, byHost: 5 });
+        expect(await run(true)).toEqual({ ...expected, byHost: 0 });
+    });
+
     // call [IAT] -> export body `jmp rel32` -> distant stub `mov eax,id; mov edx,0xb077; out dx,eax; ret 4`.
     // With `timer`, every HLE call advances the WWT clock 1 ms and the timer wheel shortens
     // each slice to `sliceMs`; `budget` is what serving the due timers in place answers.
     async function runHleCalls(flags: { __wwtNoInlineReturn?: boolean; __wwtNoJumpAlias?: boolean; __wwtNoInbandTimers?: boolean },
         timer?: { sliceMs: number; budget: number; capMs?: number }) {
-        const { machine } = await fastMachine();
+        const { machine, core } = await fastCpu();
         const g = globalThis as typeof flags;
         Object.assign(g, flags);
         try {
-            const cpuStateBase = machine.nativeAlloc(4096, 4096);
-            const asset = (file: string) => Bun.file(new URL("../../public/" + file, import.meta.url)).arrayBuffer();
-            const hypercall = await installWwtHypercall(machine, GUEST_LIMIT, cpuStateBase,
-                { hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm") });
-            const core = new WwtCpu(machine, GUEST_LIMIT, hypercall, cpuStateBase);
             const view = new DataView(machine.memory.buffer);
-            core.setCodePermissionReader(() => false);
             const pc = PARK, stub = 0x80000, exported = 0x300000, iat = 0x31000;
             core.mem8.set([0xb8, 1, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc2, 4, 0], stub);
             core.mem8[exported] = 0xe9;
