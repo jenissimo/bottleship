@@ -39,6 +39,8 @@ const SCAN_LIMIT: u32 = 0x10000;
 extern "C" {
     /// The host republishes the guest clock in the hypercall page if it has aged.
     fn refresh_clock();
+    /// A math function of the CRT, by the handler of its cdecl form.
+    fn crt_math(operation: u32, x: f64, y: f64) -> f64;
     /// Gives way for a moment while the lock at `address` holds `owner`.
     fn wait_for_lock(address: u32, owner: u32);
     /// Counts a change of an object at changes, and wakes the processors that sleep there.
@@ -57,13 +59,16 @@ unsafe fn put_u32(address: u32, value: u32) {
     write_unaligned(address as *mut u32, value);
 }
 
+unsafe fn f64_at(address: u32) -> f64 {
+    read_unaligned(address as *const f64)
+}
+
 unsafe fn byte(address: u32) -> u8 {
     *(address as *const u8)
 }
 
 #[derive(Clone, Copy)]
 struct Guest {
-    cpu_base: u32,
     regs: u32,
     retired: u32,
     size: u32,
@@ -71,6 +76,7 @@ struct Guest {
     cr3: u32,
     cpl: u8,
     store_map: u32,
+    fpu: X87,
 }
 
 impl Guest {
@@ -80,7 +86,6 @@ impl Guest {
 
     unsafe fn with_registers(cpu_base: u32, store_map: u32, regs: u32, retired: u32) -> Self {
         Self {
-            cpu_base,
             regs,
             retired,
             size: u32_at(cpu_base + MEMORY_SIZE),
@@ -88,6 +93,7 @@ impl Guest {
             cr3: u32_at(cpu_base + CR3),
             cpl: byte(cpu_base + CPL),
             store_map,
+            fpu: X87::compatible(cpu_base),
         }
     }
 
@@ -770,43 +776,136 @@ unsafe fn object_mirror(
     put_u32(address, next);
     Some(Object::Done(1))
 }
-unsafe fn mark_fpu_slot(cpu_base: u32, top: u8, empty: u8) {
-    *((cpu_base + FPU_TOP) as *mut u8) = top;
-    *((cpu_base + FPU_EMPTY) as *mut u8) = empty;
-    *((cpu_base + FPU_DIRTY) as *mut u8) = 1;
+/// The x87 stack as doubles, in the compatibility state or in the state of a translated CPU.
+#[derive(Clone, Copy)]
+struct X87 {
+    top: u32,
+    /// The address of a byte with a bit per register, and its value when all are empty.
+    tags: u32,
+    empty: u8,
+    registers: u32,
+    /// Bytes per register. The compatibility state has 80-bit ones with a mark on those that hold a double.
+    size: u32,
+    /// In the compatibility state the flag for changed registers. In the translated CPU a bit for each
+    /// register whose integer it also keeps, or 0.
+    note: u32,
+}
+
+impl X87 {
+    unsafe fn compatible(cpu_base: u32) -> Self {
+        Self {
+            top: cpu_base + FPU_TOP,
+            tags: cpu_base + FPU_EMPTY,
+            empty: 0xff,
+            registers: cpu_base + FPU_REGISTERS,
+            size: 16,
+            note: cpu_base + FPU_DIRTY,
+        }
+    }
+
+    /// None where the host does not know the fields.
+    unsafe fn translated(config: u32, cpu: u32) -> Option<Self> {
+        let [top, tags, registers, integers] = [24, 28, 32, 36].map(|field| u32_at(config + field));
+        (top != 0).then(|| Self {
+            top: cpu + top,
+            tags: cpu + tags,
+            empty: 0,
+            registers: cpu + registers,
+            size: 8,
+            note: if integers == 0 { 0 } else { cpu + integers },
+        })
+    }
+
+    /// The register that is `n` below the top.
+    unsafe fn index(self, n: u8) -> u8 {
+        byte(self.top).wrapping_add(n) & 7
+    }
+
+    unsafe fn in_use(self, index: u8) -> bool {
+        (byte(self.tags) ^ self.empty) & (1 << index) != 0
+    }
+
+    unsafe fn get(self, n: u8) -> Option<f64> {
+        let index = self.index(n);
+        let register = self.registers + self.size * u32::from(index);
+        if !self.in_use(index) || (self.size == 16 && u32_at(register + 8) != RELAXED_F80) {
+            return None;
+        }
+        Some(f64_at(register))
+    }
+
+    unsafe fn put(self, value: f64) {
+        let index = self.index(0);
+        let register = self.registers + self.size * u32::from(index);
+        write_unaligned(register as *mut f64, value);
+        if self.size == 16 {
+            put_u32(register + 8, RELAXED_F80);
+            *(self.note as *mut u8) = 1;
+        } else if self.note != 0 {
+            *(self.note as *mut u8) &= !(1 << index);
+        }
+    }
+
+    unsafe fn pop(self) {
+        let index = self.index(0);
+        *(self.tags as *mut u8) ^= 1 << index;
+        *(self.top as *mut u8) = (index + 1) & 7;
+        if self.size == 16 {
+            *(self.note as *mut u8) = 1;
+        }
+    }
+
+    /// None when the stack is full.
+    unsafe fn push(self, value: f64) -> Option<()> {
+        let index = self.index(7);
+        if self.in_use(index) {
+            return None;
+        }
+        *(self.tags as *mut u8) ^= 1 << index;
+        *(self.top as *mut u8) = index;
+        self.put(value);
+        Some(())
+    }
 }
 
 unsafe fn float_to_integer(guest: Guest) -> Option<u32> {
-    let top = byte(guest.cpu_base + FPU_TOP) & 7;
-    let empty = byte(guest.cpu_base + FPU_EMPTY);
-    let register = guest.cpu_base + FPU_REGISTERS + 16 * u32::from(top);
-    if empty & (1 << top) != 0 || u32_at(register + 8) != RELAXED_F80 {
-        return None;
-    }
-    let value = read_unaligned(register as *const f64) as i64;
-    mark_fpu_slot(guest.cpu_base, (top + 1) & 7, empty | (1 << top));
-    put_u32(guest.cpu_base + REG32 + 8, (value >> 32) as u32);
+    let value = guest.fpu.get(0)? as i64;
+    guest.fpu.pop();
+    put_u32(guest.regs + 8, (value >> 32) as u32);
     Some(value as u32)
 }
 
-unsafe fn absolute_double(guest: Guest) -> Option<u32> {
-    let top = byte(guest.cpu_base + FPU_TOP).wrapping_sub(1) & 7;
-    let empty = byte(guest.cpu_base + FPU_EMPTY);
-    if empty & (1 << top) == 0 {
-        return None;
+/// The CRT's math functions. Those with a `_CI` name have their operands on the x87 stack and replace
+/// them with the result; the others take doubles from the stack and push it.
+unsafe fn math(guest: Guest, id: u8) -> Option<u32> {
+    let operation = match id {
+        18..=26 => id + 12,
+        27..=29 => id + 14,
+        _ => id,
+    };
+    let two = matches!(operation, 41..=43);
+    let intrinsic = operation != id;
+    let (x, y) = if intrinsic {
+        let last = guest.fpu.get(0)?;
+        if two { (guest.fpu.get(1)?, last) } else { (last, 0.0) }
+    } else {
+        let arguments = u32_at(guest.regs + 16).checked_add(4)?;
+        if !guest.span(arguments, if two { 16 } else { 8 }, false) {
+            return None;
+        }
+        (f64_at(arguments), if two { f64_at(arguments + 8) } else { 0.0 })
+    };
+    let result = if operation == 40 { x.abs() } else { crt_math(u32::from(operation), x, y) };
+    if intrinsic {
+        if two {
+            guest.fpu.pop();
+        }
+        guest.fpu.put(result);
+    } else {
+        guest.fpu.push(result)?;
     }
-    let address = u32_at(guest.cpu_base + REG32 + 16).checked_add(4)?;
-    if !guest.span(address, 8, false) {
-        return None;
-    }
-    let bits = read_unaligned(address as *const u64) & 0x7fff_ffff_ffff_ffff;
-    let register = guest.cpu_base + FPU_REGISTERS + 16 * u32::from(top);
-    write_unaligned(register as *mut u64, bits);
-    put_u32(register + 8, RELAXED_F80);
-    mark_fpu_slot(guest.cpu_base, top, empty & !(1 << top));
-    Some(u32_at(guest.cpu_base + REG32))
+    Some(0)
 }
-
 unsafe fn performance_counter(guest: Guest, page: u32, frequency: bool) -> Option<u32> {
     let ptr = guest.arg(0)?;
     if ptr == 0 {
@@ -946,7 +1045,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
             Some(0)
         }
         17 => float_to_integer(guest),
-        40 => absolute_double(guest),
+        18..=45 => math(guest, id),
         51 | 58 => {
             let start = guest.arg(0)?;
             if start == 0 {
@@ -1147,7 +1246,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=17 | 40 | 51..=68 | 70..=94 | 128..=132) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=94 | 128..=132) as u32
 }
 
 #[no_mangle]
@@ -1174,8 +1273,9 @@ pub unsafe extern "C" fn dispatch(
 }
 
 /// Called directly from a translated OUT. The host-created config holds offsets
-/// for [hypercall page, store map, compatibility state, WWT GPR, WWT retired].
-/// Where WWT counts no instructions, the last is NO_RETIRED, and the count is
+/// for [hypercall page, store map, compatibility state, WWT GPR, WWT retired,
+/// whether it runs on the wall clock, WWT FPU_TOP, FPU_TAG, FPU_ST, FPU_I64_VALID].
+/// Where WWT counts no instructions, retired is NO_RETIRED, and the count is
 /// that of the compatibility state.
 /// Return 0 when this is not an integer hypercall, -1 when it declines, 1 on success.
 #[no_mangle]
@@ -1186,7 +1286,8 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
         return 0;
     }
     let handler = lookup_handler(page, u32_at(regs));
-    if matches!(handler, 0 | 17..=45) {
+    let fpu = X87::translated(config, wwt_cpu);
+    if handler == 0 || (fpu.is_none() && matches!(handler, 17..=45)) {
         return 0;
     }
     let store_map = u32_at(config + 4);
@@ -1208,7 +1309,10 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
         record_success(page, handler, regs, tick_count(page, retired));
         return 1;
     }
-    let guest = Guest::with_registers(cpu_base, store_map, regs, retired);
+    let mut guest = Guest::with_registers(cpu_base, store_map, regs, retired);
+    if let Some(fpu) = fpu {
+        guest.fpu = fpu;
+    }
     if dispatch_handler(guest, page, handler) {
         1
     } else {
