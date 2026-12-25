@@ -54,7 +54,8 @@ export const enum GLDrawCommandType {
 /** Int32 slots per command record. */
 export const CMD_I32 = 37;
 /** Float32 slots per command record. */
-export const CMD_F32 = 18;
+export const CMD_F32 = 20;
+export const LEGACY_CMD_F32 = 18;
 
 export const CI_TYPE = 0;
 
@@ -130,6 +131,8 @@ export const CF_DEPTH_RANGE_FAR = 9;
 /** GL_TEXTURE_ENV_COLOR per unit — the GL_CONSTANT combiner argument. */
 export const CF_ENV_COLOR0 = 10; // ..13
 export const CF_ENV_COLOR1 = 14; // ..17
+export const CF_POLYGON_OFFSET_FACTOR = 18;
+export const CF_POLYGON_OFFSET_UNITS = 19;
 
 // CLEAR — float aliases
 export const CF_CLEAR_R = 0;
