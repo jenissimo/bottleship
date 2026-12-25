@@ -428,6 +428,7 @@ export function createVolumeExports(): Record<string, ThunkImplementation> {
         const state = ensureBaseTextureState(ptr, resource.levels);
         const previous = state.lod >>> 0;
         state.lod = Math.min(args[1] >>> 0, Math.max(0, resource.levels - 1));
+        if (state.lod !== previous) resourceToDevice.get(ptr)?.setTextureLod?.(ptr, state.lod);
         return previous;
     };
     exports['IDirect3DVolumeTexture9_GetLOD'] = (_ctx, _mem, args) => {

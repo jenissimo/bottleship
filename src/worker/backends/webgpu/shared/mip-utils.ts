@@ -23,18 +23,20 @@ export function mipExtent(dim: number, level: number): number {
  *
  * @param declaredLevels  the game's requested level count (0 => full chain, i.e. CreateTexture Levels=0)
  * @param hasLevel        predicate: is authored pixel data present for mip `level` (>0)?
+ * @param baseLevel       the most detailed level kept in video memory (IDirect3DBaseTexture::SetLOD)
  */
 export function effectiveMipLevels(
     declaredLevels: number,
     width: number,
     height: number,
     hasLevel: (level: number) => boolean,
+    baseLevel = 0,
 ): number {
     const maxLevels = mipLevelCountFor(width, height);
     const declared = declaredLevels > 0 ? Math.min(declaredLevels, maxLevels) : maxLevels;
-    let n = 1;
+    let n = baseLevel + 1;
     while (n < declared && hasLevel(n)) n++;
-    return n;
+    return n - baseLevel;
 }
 
 /**
@@ -54,10 +56,11 @@ export function d3dTextureMipUploadPlan(
     height: number,
     declaredLevels: number,
     hasLevel: (level: number) => boolean,
+    baseLevel = 0,
 ): D3DTextureMipUploadLevel[] {
-    const count = effectiveMipLevels(declaredLevels, width, height, hasLevel);
+    const count = effectiveMipLevels(declaredLevels, width, height, hasLevel, baseLevel);
     const result: D3DTextureMipUploadLevel[] = [];
-    for (let level = 0; level < count; level++) {
+    for (let level = baseLevel; level < baseLevel + count; level++) {
         result.push({
             level,
             width: mipExtent(width, level),
@@ -76,11 +79,12 @@ export function effectiveCubeMipLevels(
     width: number,
     height: number,
     hasFaceLevel: (face: number, level: number) => boolean,
+    baseLevel = 0,
 ): number {
     return effectiveMipLevels(declaredLevels, width, height, (level) => {
         for (let face = 0; face < 6; face++) {
             if (!hasFaceLevel(face, level)) return false;
         }
         return true;
-    });
+    }, baseLevel);
 }

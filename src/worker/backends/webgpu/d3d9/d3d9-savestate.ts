@@ -149,7 +149,7 @@ export const D3D9_INDEX_BUFFER_FIELDS: Readonly<Record<string, D3D9FieldPolicy>>
 
 export const D3D9_TEXTURE_STORE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     capacity: "derive", count: "derive", freeList: "derive", widths: "save", heights: "save", levels: "save",
-    pools: "save", handles: "save", formats: "save", data: "save", gpuTextures: "derive", views: "derive",
+    pools: "save", handles: "save", formats: "save", data: "save", gpuTextures: "derive", views: "derive", lods: "derive", gpuBaseLevels: "derive",
     lockedPtrs: "derive", guestPtrs: "save", pitches: "derive", dirtyFlags: "derive", generations: "derive",
     dataSerials: "save", guestSerials: "save", rtFlags: "save", cubeFlags: "save", handleToIndex: "derive",
 };
