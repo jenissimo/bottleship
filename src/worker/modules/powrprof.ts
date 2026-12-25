@@ -7,7 +7,7 @@ import type { Process } from "../core/process";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
 import { Logger, LogCategory } from "../core/logger";
-import { GUEST_CPU_MHZ, GUEST_NUMBER_OF_PROCESSORS } from "../core/guest-cpu-identity";
+import { GUEST_CPU_MHZ, guestProcessorCount } from "../core/guest-cpu-identity";
 
 const STATUS_SUCCESS = 0;
 const STATUS_ACCESS_VIOLATION = 0xc0000005;
@@ -42,8 +42,8 @@ function batteryState(): Uint8Array {
 
 /** One PROCESSOR_POWER_INFORMATION per processor, at full speed. */
 function processorInformation(): Uint8Array {
-    const out = new Uint32Array(GUEST_NUMBER_OF_PROCESSORS * 6);
-    for (let i = 0; i < GUEST_NUMBER_OF_PROCESSORS; i++) {
+    const out = new Uint32Array(guestProcessorCount() * 6);
+    for (let i = 0; i < guestProcessorCount(); i++) {
         // Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState
         out.set([i, GUEST_CPU_MHZ, GUEST_CPU_MHZ, GUEST_CPU_MHZ, 0, 0], i * 6);
     }

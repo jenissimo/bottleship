@@ -27,6 +27,7 @@ scope.onmessage = ({ data: request }: MessageEvent<PeAotWorkerRequest>) => {
         const { file, profile, guestLimit, codeWrites, inlineProfile } = request;
         const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
         const compiler = createCompiler(request, progress.update);
+        compiler.atomics = !!request.atomics;
         scope.postMessage({ type: "compiling", startedAt });
         const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile);
         // A browser takes seconds to end a worker that is blocked, and the shared heap lives as long.

@@ -29,7 +29,7 @@ import { serializeLocaleStubTable, writeLocaleStubDestLimit } from '../modules/k
 import { writeMbwcStubs, resetMbwcInlineStubs, type MbwcInlineStubs } from '../modules/kernel32/mbwc-stubs';
 import { serializeMbwcStubTable, writeMbwcStubDestLimit } from '../modules/kernel32/codepage-lut';
 import { writeTebStubs, TEB_STUB_EXPORTS, type TebInlineStubs } from '../modules/kernel32/teb-stubs';
-import { writeSyncStubs, SYNC_STUB_EXPORTS, type SyncInlineStubs } from '../modules/kernel32/sync-stubs';
+import { contendedEnter, writeSyncStubs, SYNC_STUB_EXPORTS, type SyncInlineStubs } from '../modules/kernel32/sync-stubs';
 import { writeThreadInformationStub } from '../modules/ntdll/thread-information';
 import { loadDiagnostics } from './diagnostics/load-diagnostics';
 import { writeGuestCode, invalidateGuestCode } from './memory/guest-code';
@@ -364,9 +364,12 @@ export class PELoader {
         this.syncInlineStubs = saved.sync ?? null;
         const scheduler = System.getInstance().scheduler;
         for (const stubs of [saved.heap, saved.crt]) {
-            if (stubs) scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.regionEnd);
+            if (stubs) scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.regionEnd, true);
         }
-        if (saved.sync) scheduler?.registerNonPreemptibleRange(saved.sync.regionBase, saved.sync.atomicEnd);
+        if (saved.sync) {
+            scheduler?.registerNonPreemptibleRange(saved.sync.regionBase, saved.sync.atomicEnd, true);
+            scheduler?.setContendedEnter(contendedEnter(saved.sync));
+        }
     }
 
     async readImageFile(path: string): Promise<Uint8Array | null> {
@@ -480,7 +483,8 @@ export class PELoader {
             return null;
         }
         const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, { enter, tryEnter, leave });
-        sys.scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd);
+        sys.scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
+        sys.scheduler?.setContendedEnter(contendedEnter(stubs));
         const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;
         for (const [exportKey, field] of Object.entries(SYNC_STUB_EXPORTS)) {
             redirectHleImageExport(this.thunkGenerator, 'kernel32', exportKey, stubs[field],
@@ -1823,7 +1827,7 @@ export class PELoader {
                                 // on shared slab state — mark the stub block non-preemptible so a
                                 // 1ms-quantum thread switch can't interleave two threads mid-RMW.
                                 sys.scheduler?.registerNonPreemptibleRange(
-                                    this.heapInlineStubs.regionBase, this.heapInlineStubs.regionEnd);
+                                    this.heapInlineStubs.regionBase, this.heapInlineStubs.regionEnd, true);
                             }
                         } catch (e) {
                             Logger.warn(LogCategory.SYSTEM, `[PE] Inline heap stubs unavailable: ${e}`);
@@ -1961,7 +1965,7 @@ export class PELoader {
                                 this.crtInlineStubs = writeCrtSlabStubs(tmm.stubAllocator,
                                     this.getMemory, slabCtlAddr, lutAddr, mallocTrap, freeTrap);
                                 sys.scheduler?.registerNonPreemptibleRange(
-                                    this.crtInlineStubs.regionBase, this.crtInlineStubs.regionEnd);
+                                    this.crtInlineStubs.regionBase, this.crtInlineStubs.regionEnd, true);
                             } else {
                                 Logger.warn(LogCategory.SYSTEM,
                                     `[PE] Inline CRT slab stubs skipped for ${dllName}: tmm=${!!tmm} ` +

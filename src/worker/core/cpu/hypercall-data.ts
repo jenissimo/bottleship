@@ -6,6 +6,7 @@
  * lastError after context switches, and manages the dispatch table.
  */
 
+import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
 import { TimeService } from '../../runtime/time';
 import { readRetiredInsns } from './cpu-views';
 import { Logger, LogCategory } from '../logger';
@@ -630,6 +631,8 @@ export class HypercallDataManager {
     private readonly threadSuspendSlots = new Map<number, number>();
 
     private backendSupportsHandler?: (id: number) => boolean;
+    /** Counts the changes of the dispatch table, for whoever keeps a copy of it. */
+    dispatchVersion = 0;
 
     initialize(cpu: any, hpBase: number, supportsHandler?: (id: number) => boolean): void {
         this.cpu = cpu;
@@ -713,8 +716,19 @@ export class HypercallDataManager {
         if (functionId <= 0 || functionId >= HC_DISPATCH_LIMIT || handlerId < 0 || handlerId > 255) return false;
         this.refreshViews();
         if (!this.view) return false;
-        this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), handlerId);
+        this.writeDispatchEntry(functionId, handlerId);
         return true;
+    }
+
+    private writeDispatchEntry(functionId: number, handlerId: number): void {
+        this.view!.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), handlerId);
+        this.dispatchVersion++;
+    }
+
+    private clearDispatchTable(): void {
+        new Uint8Array(this.view!.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE, 4096).fill(0);
+        new Uint8Array(this.view!.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE_EXT, HC_DISPATCH_EXT_COUNT).fill(0);
+        this.dispatchVersion++;
     }
 
     captureState(): HypercallState {
@@ -761,8 +775,7 @@ export class HypercallDataManager {
         this.threadSuspendSlots.clear();
         for (const [h, slot] of state.suspendSlots) this.threadSuspendSlots.set(h, slot);
         new Uint8Array(view.buffer, this.hpBase + OFF_HC_THREAD_SUSPEND, HC_THREAD_SUSPEND_SLOTS * 8).set(state.suspendTable);
-        new Uint8Array(view.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE, 4096).fill(0);
-        new Uint8Array(view.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE_EXT, HC_DISPATCH_EXT_COUNT).fill(0);
+        this.clearDispatchTable();
         this.mutexMirrorShadow.fill(0);
         this.rewriteState();
         this.writeEventMirrorState(false);
@@ -1266,9 +1279,7 @@ export class HypercallDataManager {
         if (this.backendSupportsHandler?.(handlerId) === false) return;
         this.registeredEntries.set(functionId, handlerId);
         this.refreshViews();
-        if (this.view) {
-            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), handlerId);
-        }
+        if (this.view) this.writeDispatchEntry(functionId, handlerId);
         Logger.log(LogCategory.SYSTEM,
             `[HYPERCALL] Registered raw funcId=${functionId} → handler ${handlerId} (inner-loop HLE)`);
     }
@@ -1304,7 +1315,7 @@ export class HypercallDataManager {
     private publishHandler(functionId: number, handlerId: number): void {
         const suppressed = this.isSuppressed(handlerId)
             || (this.multibyteIds.has(functionId) && !isSingleByteCodePage(EmulatorConfig.getInstance().ansiCodePage));
-        this.view?.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), suppressed ? 0 : handlerId);
+        if (this.view) this.writeDispatchEntry(functionId, suppressed ? 0 : handlerId);
     }
 
     /** The ANSI code page changed. */
@@ -1349,9 +1360,7 @@ export class HypercallDataManager {
         this.registeredEntries.delete(functionId);
         this.multibyteIds.delete(functionId);
         this.refreshViews();
-        if (this.view) {
-            this.view.setUint8(this.hpBase + this.dispatchEntryOffset(functionId), 0);
-        }
+        if (this.view) this.writeDispatchEntry(functionId, 0);
     }
 
     /**
@@ -1443,8 +1452,7 @@ export class HypercallDataManager {
     resetDispatchTable(): void {
         this.refreshViews();
         if (this.view && this.hpBase !== 0) {
-            new Uint8Array(this.view.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE, 4096).fill(0);
-            new Uint8Array(this.view.buffer, this.hpBase + OFF_HC_DISPATCH_TABLE_EXT, HC_DISPATCH_EXT_COUNT).fill(0);
+            this.clearDispatchTable();
             this.view.setUint32(this.hpBase + OFF_HC_ENABLED, 0, true);
         }
         this.registeredEntries.clear();
@@ -1806,6 +1814,7 @@ export class HypercallDataManager {
         this.refreshViews();
         if (!this.view) return;
         const B = this.slabBlockBase();
+        const locked = lockGuestStubs();
         this.view.setUint32(B + OFF_HC_SLAB_BASE, slabBase, true);
         this.view.setUint32(B + OFF_HC_SLAB_END, slabEnd, true);
         this.view.setUint32(B + OFF_HC_SLAB_BUMP, slabBase, true);
@@ -1825,6 +1834,7 @@ export class HypercallDataManager {
         }
         const gen = this.view.getUint32(B + OFF_HC_SLAB_GENERATION, true);
         this.view.setUint32(B + OFF_HC_SLAB_GENERATION, gen + 1, true);
+        unlockGuestStubs(locked);
     }
 
     /**

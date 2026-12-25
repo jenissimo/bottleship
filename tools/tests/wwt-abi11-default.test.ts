@@ -5,7 +5,7 @@ import { WwtCompiler, WwtTranslationStackOverflow } from "../../src/worker/wwt/t
 import { WwtWallClock } from "../../src/worker/wwt/wall-clock";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
-import { GUEST_CPU_SIGNATURE, GUEST_NUMBER_OF_PROCESSORS } from "../../src/worker/core/guest-cpu-identity";
+import { GUEST_CPU_SIGNATURE, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 
 const GUEST_LIMIT = 4 << 20;
 const PARK = 0x20000;
@@ -385,8 +385,8 @@ describe("fast ABI11 in the BottleShip runtime", () => {
             core.instruction_pointer[0] = PARK;
             for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
             expect(core.reg32[6]).toBe(GUEST_CPU_SIGNATURE);
-            expect((core.reg32[7] >>> 16) & 0xff).toBe(GUEST_NUMBER_OF_PROCESSORS);
-            expect((core.reg32[0] >>> 26) + 1).toBe(GUEST_NUMBER_OF_PROCESSORS);
+            expect((core.reg32[7] >>> 16) & 0xff).toBe(guestProcessorCount());
+            expect((core.reg32[0] >>> 26) + 1).toBe(guestProcessorCount());
         } finally {
             machine.dispose();
         }

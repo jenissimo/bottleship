@@ -56,6 +56,8 @@ let requestedWwtMemory: unknown = import.meta.env.VITE_WWT_MEMORY;
 let requestedWwtLinkage: unknown;
 // @transient(mode of the live CPU instance, updated when that runtime is replaced)
 let activeWwtMode: WwtMode = "fast";
+// @transient(processors of the live CPU instance, updated when that runtime is replaced)
+let activeWwtProcessors = 1;
 const wwtModeFor = (manifest?: WgbManifest): WwtMode =>
   resolveWwtMode(requestedWwtMode, manifest?.emulator?.wwtMode, requestedWwtMemory, requestedWwtLinkage);
 execHealth.setSinks((hint) => self.postMessage(hint), (snapshot) => {
@@ -68,6 +70,7 @@ setChildBootContext(() => ({
   jitReason: execHealth.getPolicyReason(),
   cpuBackend,
   wwtMode: activeWwtMode,
+  wwtProcessors: activeWwtProcessors,
   config: EmulatorConfig.getInstance().snapshotForChild(),
   registry: System.getInstance().registry.serialize(),
   namedObjects: namedObjects.snapshot(),
@@ -186,7 +189,7 @@ import {
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
 import { WgbLoader, buildRomIndex, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
-import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
+import { parseWwtMode, resolveWwtMode, resolveWwtProcessors, type WwtMode } from "./wwt/mode";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
 import { shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
 import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
@@ -1261,7 +1264,7 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   if (!skipReset) {
     await prepareFullGameSwitch();
     beginPeAotLaunch(launchId);
-    if (await switchWwtRuntime(wwtModeFor(), () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
+    if (await switchWwtRuntime(undefined, () => { pendingPeData = { bytes: peData, launchId }; })) return "queued";
   }
 
   await bundledFontsReady();
@@ -1687,9 +1690,10 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
 };
 
 /** Replace the WWT runtime at a clean game switch, reusing the worker's canvas. */
-async function switchWwtRuntime(mode: WwtMode, queueBoot: () => void): Promise<boolean> {
-  const current = System.getInstance().process?.v86;
-  if (!(current instanceof WwtEmulator) || activeWwtMode === mode) return false;
+async function switchWwtRuntime(manifest: WgbManifest | undefined, queueBoot: () => void): Promise<boolean> {
+  const current = System.getInstance().process?.v86, mode = wwtModeFor(manifest);
+  if (!(current instanceof WwtEmulator) || (activeWwtMode === mode &&
+    activeWwtProcessors === resolveWwtProcessors(mode, manifest?.emulator?.processors))) return false;
   const canvas = state.canvas;
   if (!canvas) throw new Error("No canvas for WWT mode switch");
   queueBoot();
@@ -1978,7 +1982,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       }
     }
 
-    if (await switchWwtRuntime(wwtModeFor(bundle.manifest), () => {
+    if (await switchWwtRuntime(bundle.manifest, () => {
       bootsInThisWorker--;
       pendingBundle = payload;
       preparedPendingBundle = { payload, bundle };
@@ -2666,6 +2670,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
   // Try to apply RAM configuration from pending bundle if available
   let ramSize = EMU_MEMORY_SIZE;
   let wwtMode = childBoot?.wwtMode ?? (childBoot?.wwtFlatRam === false ? "protected" : wwtModeFor());
+  let wwtProcessors = resolveWwtProcessors(wwtMode, childBoot?.wwtProcessors);
   if (childBoot?.config) ramSize = EmulatorConfig.getInstance().memory.ram;
   if (pendingBundle) {
     try {
@@ -2691,6 +2696,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       emulatorConfig.reset();
       emulatorConfig.applyFromManifest(bundle.manifest);
       wwtMode = wwtModeFor(bundle.manifest);
+      wwtProcessors = resolveWwtProcessors(wwtMode, bundle.manifest.emulator?.processors);
       postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
       if (bundle.manifest.emulator?.memory?.ram !== undefined) {
         ramSize = emulatorConfig.memory.ram;
@@ -2713,6 +2719,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const cpu = await createWwtCpu({
         memorySize: ramSize,
         mode: wwtMode,
+        processors: wwtProcessors,
         peAotSkipSignal: canSkipPeAot ? () => peAotLaunch.skip.signal : undefined,
         beginPeAot: module => {
           const { id: launchId, skip } = peAotLaunch;
@@ -2727,6 +2734,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
         },
       });
       activeWwtMode = wwtMode;
+      activeWwtProcessors = wwtProcessors;
       return new WwtEmulator(cpu, error => System.getInstance().reportGuestCrash({
         reason: `WWT execution failed: ${error instanceof Error ? error.message : String(error)}`,
         eip: readEip(cpu),
@@ -2769,6 +2777,11 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const system = System.getInstance();
       system.initialize(process);
       if (v86 instanceof WwtEmulator) {
+        const { cpu } = v86;
+        if (cpu.second) {
+          system.scheduler.attachSecondProcessor(cpu.second);
+          cpu.attendSecondProcessor = () => system.scheduler.attendSecondProcessor();
+        }
         v86.cpu.setCodePermissionReader(address => {
           const region = process.addressSpace.getRegion(address);
           return region?.perms.includes("w") ?? true;

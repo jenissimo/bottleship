@@ -12,6 +12,8 @@ const FLAG_PROTECTED = 1 << 8;
 const FLAG_MMIO = 1 << 9;
 const FLAG_FLAT = 1 << 10;
 const FLAG_PAGE_LOCAL_PE = 1 << 11;
+// LOCK and XCHG become atomic operations. Only for fast code.
+const FLAG_ATOMICS = 1 << 12;
 // Always so with FLAG_PROTECTED.
 const FLAG_PORT_OUT32 = 1 << 13;
 
@@ -81,6 +83,8 @@ export class WwtCompiler {
     readonly memTraps: boolean;
     /** Built with threads: its heap is a shared memory, which other workers' instances can use too. */
     readonly threaded: boolean;
+    /** The guest runs on more than one processor. */
+    atomics = false;
     private wasm: TranslatorExports;
 
     private constructor(readonly module: WebAssembly.Module, readonly target: WwtTarget, readonly cacheId: string,
@@ -133,7 +137,7 @@ export class WwtCompiler {
             // Until the machine turns precise tracking on, no page holding a translation is
             // writable (turning it on drops every translation and unwinds first), so
             // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
-            return fixedLimit | FLAG_PORT_OUT32 | (this.memTraps ? FLAG_MEM_TRAPS : 0)
+            return fixedLimit | FLAG_PORT_OUT32 | (this.memTraps ? FLAG_MEM_TRAPS : 0) | (this.atomics ? FLAG_ATOMICS : 0)
                 | (codeWrites === "ignore" ? FLAG_NO_SMC_CHECKS : codeWrites === "record" ? FLAG_SMC_RECORD : FLAG_SMC_DEOPT);
         }
         return fixedLimit | FLAG_PROTECTED | (guestMmio ? FLAG_MMIO : this.target === "protected-flat" ? FLAG_FLAT : 0);

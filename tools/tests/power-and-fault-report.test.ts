@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { faultrepModule } from "../../src/worker/api/faultrep.api";
 import { powrprofModule } from "../../src/worker/api/powrprof.api";
 import { shlwapiModule } from "../../src/worker/api/shlwapi.api";
-import { GUEST_CPU_MHZ, GUEST_NUMBER_OF_PROCESSORS } from "../../src/worker/core/guest-cpu-identity";
+import { GUEST_CPU_MHZ, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { Faultrep } from "../../src/worker/modules/faultrep";
 import { Powrprof } from "../../src/worker/modules/powrprof";
@@ -25,7 +25,7 @@ describe("POWRPROF", () => {
     powrprof.initialize({} as never);
 
     test("ProcessorInformation fills one record per processor and nothing after it", () => {
-        const size = GUEST_NUMBER_OF_PROCESSORS * 24;
+        const size = guestProcessorCount() * 24;
         expect(call(powrprof, "CallNtPowerInformation", 11, 0, 0, OUT, size + 24)).toBe(0);
         const view = new DataView(mem.buffer, OUT);
         const record = Array.from({ length: 6 }, (_, i) => view.getUint32(i * 4, true));

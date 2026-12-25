@@ -7,8 +7,9 @@ import { PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
-import { trapAddress, WwtTrapMap } from "./traps";
+import { locateTrap, trapAddress, WwtTrapMap } from "./traps";
 import { holdsCode, IdleTranslations, type CodeSnapshot } from "./idle-translations";
+import { x87Math } from "./x87-math";
 
 const PAGE = 4096;
 const PAGE_COUNT = 1 << 20;
@@ -45,28 +46,15 @@ interface LinkedModule {
     slotCount: number;
 }
 
-function x87Math(op: number, a: number, b: number): number {
-    switch (op) {
-        case 0: return Math.sin(a);
-        case 1: return Math.cos(a);
-        case 2: return Math.tan(a);
-        case 3: return Math.atan2(a, b);
-        case 4: return Math.log2(a);
-        case 5: return Math.expm1(a * Math.LN2);
-        case 6: return a % b;
-        case 7: {
-            const remainder = a % b;
-            const distance = Math.abs(remainder);
-            const halfway = Math.abs(b) / 2;
-            if (distance > halfway || (distance === halfway && Math.abs(Math.trunc(a / b) % 2) === 1)) {
-                return remainder - Math.sign(a) * Math.abs(b);
-            }
-            return remainder;
-        }
-        case 8: return a * 2 ** Math.trunc(b);
-        case 9: return Math.log1p(a) / Math.LN2;
-        default: throw new Error(`Unknown x87 math operation ${op}`);
-    }
+/** A translation as another processor needs it, for a function table and an instance of its own. */
+export interface LinkedCode {
+    readonly module: WebAssembly.Module;
+    /** The bytes of `module`. A PE image has none. */
+    readonly wasm?: Uint8Array<ArrayBuffer>;
+    /** The guest code it was made from, as pairs of start and end. */
+    readonly ranges?: Uint32Array;
+    readonly firstSlot: number;
+    readonly slotCount: number;
 }
 
 /** Hosts the i386 compiler's generated modules in the BottleShip worker. */
@@ -144,6 +132,11 @@ export class BottleShipMachine implements WwtMachine {
     onPreempt?: WwtMachine["onPreempt"];
     onMmio?: WwtMachine["onMmio"];
     onMiss = (cpu: number, address: number): number => this.translateAt(cpu, address >>> 0);
+    /** For the other processors: a translation was linked, went out of use, or needs a longer function table. */
+    onLink?: (code: LinkedCode) => void;
+    onUnlink?: () => void;
+    onTableGrowth?: () => void;
+    private kernelModule!: WebAssembly.Module;
 
     constructor(private readonly compiler: WwtCompiler, readonly guestLimit: number,
         private readonly regionWindow = TRANSLATION_WINDOW, private readonly regionOpt = 1) {
@@ -172,7 +165,8 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     async init(): Promise<void> {
-        const kernel = new WebAssembly.Instance(new WebAssembly.Module(this.compiler.kernel()), {env: {
+        this.kernelModule = new WebAssembly.Module(this.compiler.kernel());
+        const kernel = new WebAssembly.Instance(this.kernelModule, {env: {
             memory: this.memory, table: this.table, lookup_l1: this.lookupL1,
             thunk_base: 0, thunk_size: 0, miss: (cpu: number, address: number) => this.onMiss(cpu, address),
             host_call: () => { throw new Error("WWT host call outside BottleShip thunk dispatch"); },
@@ -456,6 +450,7 @@ export class BottleShipMachine implements WwtMachine {
 
     /** Take a module out of every lookup. Its table slots stay until `releaseSlots`. */
     private unlinkModule(module: LinkedModule): void {
+        this.onUnlink?.();
         for (const page of module.sourcePages) {
             const dependencies = this.linkedBySource.get(page)!;
             dependencies.delete(module);
@@ -781,7 +776,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (resumeEnd && end === resumeEnd && ranges && ranges[ranges.length - 1] > end - MAX_INSTRUCTION_BYTES) this.resumeCuts.add(end);
         this.installCompiledModule(module, address.toString(16), undefined, undefined, this.wallClock !== undefined,
-            ranges && { root: address, ranges, wasmBytes: wasm.byteLength }, codeWrites);
+            ranges && { root: address, ranges, wasm }, codeWrites);
         if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
                 this.markCodePage(page);
@@ -874,7 +869,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
         const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges,
-            loadThreaded: this.loadThreadedCompiler };
+            atomics: this.compiler.atomics, loadThreaded: this.loadThreadedCompiler };
         const store = async (wasm: Uint8Array<ArrayBuffer>) => {
             await writePeAot(key, wasm, profile);
             await bundle?.record(key);
@@ -956,7 +951,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false,
-        demand?: { root: number; ranges: Uint32Array; wasmBytes: number }, codeWrites: CodeWrites = "ignore",
+        demand?: { root: number; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }, codeWrites: CodeWrites = "ignore",
         relink?: RelinkImage): WwtModule & { entries: number } {
         const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
         if (!section) throw new Error(`Missing i386 function map in ${name}`);
@@ -1022,7 +1017,7 @@ export class BottleShipMachine implements WwtMachine {
         const instance = new WebAssembly.Instance(module, {env: {
             memory: this.memory, table: this.table, table_base: base, lookup_l1: this.lookupL1,
             store_map: this.storeMap, zero_l2: this.zeroL2, tick: this.tickAddr,
-            guest_limit: this.guestLimit - this.abi.null_limit - 16,
+            guest_limit: this.accessLimit,
             fault: (cpu: number, code: number, pc: number, info: number) => this.resumeFault(cpu, code, pc, info),
             preempt: (cpu: number, pc: number) => this.resumePreempt(cpu, pc >>> 0),
             math: x87Math, sin: Math.sin, cos: Math.cos,
@@ -1030,10 +1025,11 @@ export class BottleShipMachine implements WwtMachine {
             hle_out32: () => 0, hle_out32_config: 0, ...this.natives,
         }});
         this.evalFlags ??= instance.exports.eflags as WasmFn;
+        this.onLink?.({ module, wasm: demand?.wasm, ranges: demand?.ranges, firstSlot: base, slotCount: map[0] });
         const entries = map.subarray(1);
         const trapSection = this.abi.traps_section && WebAssembly.Module.customSections(module, this.abi.traps_section)[0];
         const traps = this.traps && trapSection ? WwtTrapMap.parse(trapSection) : undefined;
-        this.linkModule({ code, codeWrites, relink, root: demand?.root, wasmBytes: demand?.wasmBytes ?? 0, traps, entries,
+        this.linkModule({ code, codeWrites, relink, root: demand?.root, wasmBytes: demand?.wasm.byteLength ?? 0, traps, entries,
             sourcePages: sourcePages ?? new Uint32Array(), firstSlot: base, slotCount: map[0],
             entryPages: new Set(entries.map(pc => pc >>> 12)) }, keepExisting);
         return {instance, entries: map[0]};
@@ -1058,7 +1054,10 @@ export class BottleShipMachine implements WwtMachine {
     private reserveUpstreamTableSlots(count: number): number {
         const base = this.tableUsed;
         const end = base + count;
-        if (end > this.table.length) this.table.grow(Math.max(this.table.length, end - this.table.length));
+        if (end > this.table.length) {
+            this.table.grow(Math.max(this.table.length, end - this.table.length));
+            this.onTableGrowth?.();
+        }
         this.tableUsed = end;
         return base;
     }
@@ -1134,6 +1133,55 @@ export class BottleShipMachine implements WwtMachine {
         if (this.parkExit?.address === pc) this.wrapParkEntry(pc, slot);
     }
 
+    /** Highest address that a translated access may start at. */
+    private get accessLimit(): number { return this.guestLimit - this.abi.null_limit - 16; }
+
+    /** What a processor in another worker builds its imports from. */
+    processorLayout() {
+        const { EIP, GPR, FS_BASE, CALL_DEPTH, PREEMPT_AT } = this.abi.cpu;
+        return { memory: this.memory, kernel: this.kernelModule, tick: this.tickAddr, lookupL1: this.lookupL1, storeMap: this.storeMap,
+            zeroL2: this.zeroL2, accessLimit: this.accessLimit, yieldAddress: this.yieldAddress,
+            cpuFields: { EIP, GPR, FS_BASE, CALL_DEPTH, PREEMPT_AT } };
+    }
+
+    /** Has the compiler use atomic operations for the guest's. Before the first translation, as it makes other code. */
+    useAtomics(): void { this.compiler.atomics = true; }
+
+    /** The access that a trap in translated code stands for. */
+    trapFault(cpu: number, entry: number, offset: number): { code: number; eip: number; address: number } | undefined {
+        const site = this.traps?.at(entry, offset);
+        return site && { eip: site.eip, address: trapAddress(this.words, this.abi, cpu, site),
+            code: (site.flags & this.abi.trap!.WRITE) ? this.abi.fault.ACCESS_VIOLATION_WRITE : this.abi.fault.ACCESS_VIOLATION };
+    }
+
+    /** The imports `fault`, `miss` and `preempt` of a CPU that runs in another worker. */
+    remoteFault(cpu: number, code: number, eip: number, info: number): number {
+        return this.remotely(() => this.resumeFault(cpu, code, eip, info));
+    }
+    remoteMiss(cpu: number, address: number): number { return this.remotely(() => this.onMiss(cpu, address)); }
+    remotePreempt(cpu: number, eip: number): number {
+        return this.remotely(() => {
+            if (this.flushSmc(cpu, eip)) this.restartAfterSmc = eip;
+            return 0;
+        });
+    }
+
+    /** Set by the calls above: the CPU's frames have to go, and its thread goes on here. */
+    remoteRestart: number | undefined;
+
+    /** This worker's own CPU may have a restart pending meanwhile. */
+    private remotely(serve: () => number): number {
+        const pending = this.restartAfterSmc;
+        this.restartAfterSmc = undefined;
+        try {
+            const result = serve();
+            this.remoteRestart = this.restartAfterSmc;
+            return result;
+        } finally {
+            this.restartAfterSmc = pending;
+        }
+    }
+
     eflags(cpu: number): number {
         const A = this.abi.cpu;
         const get = (offset: number) => this.words[(cpu + offset) >>> 2];
@@ -1157,13 +1205,12 @@ export class BottleShipMachine implements WwtMachine {
                 try {
                     result = this.kernelRun(cpu, eip) >>> 0;
                 } catch (error) {
-                    const site = this.traps?.find(error);
-                    if (!site) throw error;
+                    const trap = locateTrap(error);
+                    const fault = trap && this.trapFault(cpu, trap.entry, trap.offset);
+                    if (!fault) throw error;
                     if (savedDepth !== undefined) this.words[depthWord] = savedDepth;
-                    this.words[(cpu + this.abi.cpu.EIP) >>> 2] = site.eip;
-                    const fault = (site.flags & this.abi.trap!.WRITE)
-                        ? this.abi.fault.ACCESS_VIOLATION_WRITE : this.abi.fault.ACCESS_VIOLATION;
-                    eip = this.resumeFault(cpu, fault, site.eip, trapAddress(this.words, this.abi, cpu, site));
+                    this.words[(cpu + this.abi.cpu.EIP) >>> 2] = fault.eip;
+                    eip = this.resumeFault(cpu, fault.code, fault.eip, fault.address);
                     if (eip === this.stopAddress || eip === this.yieldAddress) return eip;
                     continue;
                 } finally {

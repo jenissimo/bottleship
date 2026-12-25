@@ -1,8 +1,11 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
-import { GUEST_CPU_SIGNATURE, GUEST_NUMBER_OF_PROCESSORS } from "../core/guest-cpu-identity";
+import { GUEST_CPU_SIGNATURE, guestProcessorCount, setGuestProcessorCount } from "../core/guest-cpu-identity";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
+import type { BottleShipMachine } from "./machine";
+import { GuestProcessorClient } from "./processors/guest-processor-client";
+import { DUE } from "./processors/protocol";
 import { deliverProtectedFault, emulateDescriptorInstruction, emulateProtectedInstruction, updateSegment } from "./cpu-protected";
 import { emulateWwtPortIo } from "./port-io";
 import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
@@ -80,6 +83,8 @@ interface WwtCpuOptions {
     directHypercall?: boolean;
     mode?: WwtMode;
     flatRam?: boolean;
+    /** 2: one more guest thread runs in a worker of its own. Fast mode only. */
+    processors?: number;
     beginPeAot?: (name: string) => (status: PeAotStatus) => void;
     peAotSkipSignal?: () => AbortSignal;
 }
@@ -99,13 +104,17 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     // BottleShip implements host thunks in its own PE address space. Passing the
     // real RAM limit lets the compiler specialize bounds and lookup-table addresses.
     const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam);
+    const processors = machine.wallClock ? options.processors ?? 1 : 1;
+    setGuestProcessorCount(processors);
     try {
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
-        const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase);
+        const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase, undefined, processors);
         const portable = directHypercall ? hypercall.directInteger : undefined;
         machine.natives.hle_out32 = portable?.dispatch ?? (() => 0);
         machine.natives.hle_out32_config = portable?.configAddress ?? 0;
-        return new WwtCpu(machine, memorySize, hypercall, cpuStateBase, options.beginPeAot, options.peAotSkipSignal);
+        const cpu = new WwtCpu(machine, memorySize, hypercall, cpuStateBase, options.beginPeAot, options.peAotSkipSignal);
+        if (processors > 1) cpu.addProcessor(machine);
+        return cpu;
     } catch (error) {
         machine.dispose?.();
         throw error;
@@ -162,8 +171,7 @@ export class WwtCpu {
     is_jumping = false;
     private readonly data: DataView;
     private readonly hostState: DataView;
-    private guestStateCpu = -1;
-    private guestStateView?: DataView;
+    private readonly guestStates = new Map<number, DataView>();
     private readonly words: Int32Array;
     private readonly bytes: Uint8Array;
     private readonly cycleBudget: Uint32Array;
@@ -203,6 +211,11 @@ export class WwtCpu {
     private sliceStart = 0;
     private sliceCapped = false;
     private inbandTimers = true;
+    /** One more processor, in a worker of its own. */
+    second?: GuestProcessorClient;
+    /** Lets the scheduler give the second processor its thread and serve it. The host registers hold the current thread. */
+    attendSecondProcessor?: () => void;
+    private clockRunning = false;
 
     constructor(
         private readonly machine: WwtMachine,
@@ -329,11 +342,45 @@ export class WwtCpu {
         if (deadline >= this.wallDeadline) return;
         this.wallDeadline = deadline;
         this.sliceCapped = true;
-        this.setCpuWord(this.cpu, this.machine.abi.cpu.PREEMPT_AT, deadline);
+        this.armPreemption();
     }
 
-    setClockRunning(running: boolean): void { this.machine.wallClock?.setRunning(running); }
-    dispose(): void { this.machine.dispose?.(); }
+    /** The guest stops here for the deadline, or at once for a request of the second processor. */
+    private armPreemption(): void {
+        const { PREEMPT_AT } = this.machine.abi.cpu;
+        Atomics.store(this.words, (this.cpu + PREEMPT_AT) >>> 2, this.wallDeadline);
+        // It writes the same word, after its request.
+        if (this.second?.calling) this.setCpuWord(this.cpu, PREEMPT_AT, DUE);
+    }
+
+    addProcessor(machine: BottleShipMachine): void {
+        machine.useAtomics();
+        this.second = new GuestProcessorClient(machine, {
+            hostState: { address: this.cpuStateBase, bytes: PAGE },
+            publish: (cpu, eip) => this.publishGuestState(cpu, eip),
+            apply: cpu => this.applyHostState(cpu),
+            started: () => this.setClockRunning(this.clockRunning),
+        }, this.wwtHypercall, this.newCpu(), this.cpu + machine.abi.cpu.PREEMPT_AT);
+    }
+
+    /**
+     * Returns whether the current thread can go on in its translated frames. The scheduler may have
+     * run another one meanwhile, or have given this one to the second processor.
+     */
+    private attend(): boolean {
+        const eip = this.instruction_pointer[0], esp = this.reg32[4], fs = this.segment_offsets[4];
+        this.attendSecondProcessor?.();
+        return eip === this.instruction_pointer[0] && esp === this.reg32[4] && fs === this.segment_offsets[4];
+    }
+
+    setClockRunning(running: boolean): void {
+        this.clockRunning = running;
+        this.machine.wallClock?.setRunning(running || !!this.second?.busy);
+    }
+    dispose(): void {
+        this.second?.dispose();
+        this.machine.dispose?.();
+    }
 
     setCodePermissionReader(canWrite: (address: number) => boolean): void {
         this.readCodePermission = canWrite;
@@ -369,6 +416,8 @@ export class WwtCpu {
     }
 
     reset(): void {
+        // The scheduler takes its thread back later, and until then nobody answers it.
+        if (this.second?.busy) this.second.stop();
         this.peAotGeneration++;
         this.bundlePeAot = undefined;
         this.profileRecorder?.reset();
@@ -552,7 +601,7 @@ export class WwtCpu {
             if (!clock) this.words[this.machine.tickAddr >>> 2] = TimeService.getInstance().nowMs();
             const A = this.machine.abi.cpu;
             if (clock) {
-                this.setCpuWord(this.cpu, A.PREEMPT_AT, this.wallDeadline);
+                this.armPreemption();
             } else if (A.RETIRED_INSNS !== undefined) {
                 const deadline = (this.cpuWord(this.cpu, A.RETIRED_INSNS) + this.cycleBudget[0]) >>> 0;
                 this.setCpuWord(this.cpu, A.PREEMPT_AT, deadline);
@@ -690,7 +739,7 @@ export class WwtCpu {
         const cpu = this.machine.newCpu();
         const { CPU_SIGNATURE, CPU_COUNT } = this.machine.abi.cpu;
         this.setCpuWord(cpu, CPU_SIGNATURE, GUEST_CPU_SIGNATURE);
-        this.setCpuWord(cpu, CPU_COUNT, GUEST_NUMBER_OF_PROCESSORS);
+        this.setCpuWord(cpu, CPU_COUNT, guestProcessorCount());
         return cpu;
     }
 
@@ -701,11 +750,9 @@ export class WwtCpu {
     // non-int32, and V8 then deoptimizes the per-exit sync code for good. Views
     // based at the state blocks keep every offset small.
     private guestState(cpu: number): DataView {
-        if (cpu !== this.guestStateCpu || !this.guestStateView) {
-            this.guestStateView = new DataView(this.data.buffer, cpu, this.machine.abi.cpu.SIZE);
-            this.guestStateCpu = cpu;
-        }
-        return this.guestStateView;
+        let view = this.guestStates.get(cpu);
+        if (!view) this.guestStates.set(cpu, view = new DataView(this.data.buffer, cpu, this.machine.abi.cpu.SIZE));
+        return view;
     }
 
     private readFpuSlot(index: number): number {
@@ -793,6 +840,8 @@ export class WwtCpu {
      */
     private runHotSmc(cpu: number, entry: number): { pc: number; hot: boolean } {
         const { abi, wallClock, yieldAddress } = this.machine;
+        // The slices that this loop ends with are the main CPU's.
+        if (cpu !== this.cpu) return { pc: entry, hot: false };
         const A = abi.cpu;
         const directory = A.PAGE_DIRECTORY === undefined ? 0 : this.cpuWord(cpu, A.PAGE_DIRECTORY) >>> 0;
         if ((directory && directory !== this.managedPageDirectory) || this.io.mmio.hasApertures ||
@@ -853,7 +902,7 @@ export class WwtCpu {
         const next = budget > 0 ? Math.min(end, now + Math.ceil(budget)) : end;
         this.sliceCapped = next < end;
         this.wallDeadline = next;
-        this.setCpuWord(cpu, this.machine.abi.cpu.PREEMPT_AT, next);
+        this.armPreemption();
         this.contract.timerExtensions++;
         return false;
     }
@@ -861,6 +910,15 @@ export class WwtCpu {
     private preempt(cpu: number, eip: number): boolean {
         const A = this.machine.abi.cpu;
         if (this.machine.wallClock) {
+            if (this.second) {
+                // The stub that holds the lock ends by itself in a moment.
+                if (this.second.lock.held) return false;
+                if (this.second.calling) {
+                    this.publishGuestState(cpu, eip);
+                    if (!this.attend()) return true;
+                }
+                this.armPreemption();
+            }
             if (!this.yieldAtDeadline(cpu, eip, true)) return false;
             this.contract.preemptYields++;
             this.publishGuestState(cpu, eip);
@@ -944,13 +1002,31 @@ export class WwtCpu {
         // Misses between a slice resuming and its first HLE call are mostly the outer frames
         // of an unwound stack re-entering at their return addresses.
         this.resumedSlice = false;
+        // A stub that leaves for the host is done with its data.
+        const main = cpu === this.cpu;
+        const { second } = this;
+        if (main && second) {
+            second.lock.release();
+            if (second.isContendedEnter(eip)) {
+                const again = second.enterAgain(this.words[(cpu + this.machine.abi.cpu.GPR + 4) >>> 2]);
+                if (again) return again;
+                if (second.calling) {
+                    // The owner may need the answer before it can leave. This thread comes back to the same trap.
+                    this.publishGuestState(cpu, eip);
+                    this.attend();
+                    const yieldNow = this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false);
+                    this.applyHostState(cpu);
+                    return yieldNow ? this.machine.yieldAddress : this.instruction_pointer[0] >>> 0;
+                }
+            }
+        }
         const F = this.machine.abi.fault;
         const directDeclined = code === F.PORT_OUT32 && (info | 0) < 0;
         if (code === F.PORT_OUT32) code = F.PRIVILEGED_INSTRUCTION;
         const portable = directDeclined ? false
             : code === F.PRIVILEGED_INSTRUCTION ? this.dispatchIntegerPort(cpu, eip) : null;
         if (typeof portable === "number") {
-            if (!this.yieldAtDeadline(cpu, portable, true)) return portable;
+            if (!main || !this.yieldAtDeadline(cpu, portable, true)) return portable;
             this.contract.thunkYields++;
             this.publishGuestState(cpu, portable);
             this.previous_ip[0] = eip;
@@ -1003,7 +1079,8 @@ export class WwtCpu {
                 this.contract.unwinds++;
             }
         }
-        const yieldNow = this.in_hlt[0] !== 0 || this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false);
+        if (main && second) this.attend();
+        const yieldNow = main && (this.in_hlt[0] !== 0 || this.yieldAtDeadline(cpu, this.instruction_pointer[0] >>> 0, false));
         this.applyHostState(cpu);
         if (yieldNow) {
             if (portIo) this.contract.thunkYields++;

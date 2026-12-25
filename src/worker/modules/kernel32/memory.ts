@@ -18,7 +18,7 @@ import { isValidUserAddress } from '../../core/memory/address-guard';
 import { invalidateGuestCode } from '../../core/memory/guest-code';
 import { isGuestMemoryTracked, markGuestPagesClean, markGuestPagesDirty, zeroGuestRange } from '../../core/memory/guest-page-dirty';
 import { profiler } from '../../core/profiler';
-import { GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
+import { guestProcessorCount, guestProcessorMask, GUEST_PROCESSOR_TYPE, GUEST_PROCESSOR_LEVEL, GUEST_PROCESSOR_REVISION } from '../../core/guest-cpu-identity';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { toPlainGuestMemory } from '../../core/memory/guest-memory';
 import {
@@ -1771,8 +1771,8 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         view.setUint32(lpSystemInfo + 4, 0x1000, true); // dwPageSize
         view.setUint32(lpSystemInfo + 8, 0x00010000, true); // lpMinimumApplicationAddress
         view.setUint32(lpSystemInfo + 12, maxAppAddr, true); // lpMaximumApplicationAddress
-        view.setUint32(lpSystemInfo + 16, 1, true); // dwActiveProcessorMask
-        view.setUint32(lpSystemInfo + 20, 1, true); // dwNumberOfProcessors
+        view.setUint32(lpSystemInfo + 16, guestProcessorMask(), true); // dwActiveProcessorMask
+        view.setUint32(lpSystemInfo + 20, guestProcessorCount(), true); // dwNumberOfProcessors
         view.setUint32(lpSystemInfo + 24, GUEST_PROCESSOR_TYPE, true); // dwProcessorType
         view.setUint32(lpSystemInfo + 28, 0x10000, true); // dwAllocationGranularity
         // Both derived from the same family/model/stepping CPUID reports, the way NT derives

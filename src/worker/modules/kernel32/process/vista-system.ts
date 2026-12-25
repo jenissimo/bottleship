@@ -8,6 +8,7 @@
  */
 
 import { ThunkImplementation, X86Context } from '../../../core/thunking/thunk-dispatcher';
+import { guestProcessorCount, guestProcessorMask } from '../../../core/guest-cpu-identity';
 import { Logger, LogCategory } from '../../../core/logger';
 import { System } from '../../../core/system';
 import { Mem } from '../../../core/memory/mem-accessor';
@@ -36,8 +37,6 @@ const STATUS_NO_MEMORY = 0xC0000017;
 const STATUS_FAIL_FAST_EXCEPTION = 0xC0000602;
 
 const CURRENT_PROCESS_PSEUDO_HANDLE = 0xFFFFFFFF;
-const PROCESSOR_COUNT = 1;
-const ACTIVE_PROCESSOR_MASK = 0x1;
 
 /** Return a 64-bit value the way the ABI does: low half in EAX, high half in EDX. */
 function return64(value: bigint): number {
@@ -193,7 +192,7 @@ function buildProcessorRecords(relationship: number): Uint8Array {
         records.push(rec);
     };
     const groupAffinity = (v: DataView, at: number) => {
-        v.setUint32(at, ACTIVE_PROCESSOR_MASK, true); // Mask
+        v.setUint32(at, guestProcessorMask(), true); // Mask
         v.setUint16(at + 4, 0, true);                 // Group
     };
     const wants = (rel: number) => relationship === RELATION_ALL || relationship === rel;
@@ -216,9 +215,9 @@ function buildProcessorRecords(relationship: number): Uint8Array {
         add(RELATION_GROUP, GROUP_RELATIONSHIP_SIZE, (v, at) => {
             v.setUint16(at, 1, true);                 // MaximumGroupCount
             v.setUint16(at + 2, 1, true);             // ActiveGroupCount
-            v.setUint8(at + 24, PROCESSOR_COUNT);     // MaximumProcessorCount
-            v.setUint8(at + 25, PROCESSOR_COUNT);     // ActiveProcessorCount
-            v.setUint32(at + 64, ACTIVE_PROCESSOR_MASK, true); // ActiveProcessorMask
+            v.setUint8(at + 24, guestProcessorCount());     // MaximumProcessorCount
+            v.setUint8(at + 25, guestProcessorCount());     // ActiveProcessorCount
+            v.setUint32(at + 64, guestProcessorMask(), true); // ActiveProcessorMask
         });
     }
 
@@ -346,7 +345,7 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
         }
         if (previous) {
             const prev = new Uint8Array(12);
-            new DataView(prev.buffer).setUint32(0, ACTIVE_PROCESSOR_MASK, true);
+            new DataView(prev.buffer).setUint32(0, guestProcessorMask(), true);
             if (Mem.writeBytes(previous, prev) !== prev.length) {
                 sched.setLastError(ERROR_NOACCESS);
                 return { value: 0, stackCleanup: 12 };
@@ -360,7 +359,7 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
         const v = new DataView(req.buffer, req.byteOffset, req.byteLength);
         const mask = v.getUint32(0, true);
         const reserved = v.getUint16(6, true) | v.getUint16(8, true) | v.getUint16(10, true);
-        if (v.getUint16(4, true) !== 0 || reserved !== 0 || mask === 0 || (mask & ~ACTIVE_PROCESSOR_MASK) !== 0) {
+        if (v.getUint16(4, true) !== 0 || reserved !== 0 || mask === 0 || (mask & ~guestProcessorMask()) !== 0) {
             sched.setLastError(ERROR_INVALID_PARAMETER);
             return { value: 0, stackCleanup: 12 };
         }
@@ -370,7 +369,7 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
     // DWORD GetActiveProcessorCount(WORD GroupNumber) — ALL_PROCESSOR_GROUPS is 0xFFFF.
     exports['GetActiveProcessorCount'] = (_ctx, _mem, args) => {
         const group = args[0] & 0xFFFF;
-        if (group === 0 || group === 0xFFFF) return { value: PROCESSOR_COUNT, stackCleanup: 4 };
+        if (group === 0 || group === 0xFFFF) return { value: guestProcessorCount(), stackCleanup: 4 };
         System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
         return { value: 0, stackCleanup: 4 };
     };

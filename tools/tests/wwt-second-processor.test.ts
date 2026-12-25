@@ -1,0 +1,255 @@
+/**
+ * Two guest threads on two processors: one on the main CPU, one in the worker of
+ * wwt/processors/guest-processor-client.ts, under the real scheduler. The guest code is x86 that
+ * counts in shared memory with `lock`, under a critical section and through host calls, so a lost
+ * update, a lost wake-up or a register that another thread's call left behind changes a total.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { BottleShipMachine } from "../../src/worker/wwt/machine";
+import { WwtCompiler } from "../../src/worker/wwt/translator";
+import { WwtCpu } from "../../src/worker/wwt/cpu";
+import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
+import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
+import { exports as sync } from "../../src/worker/modules/kernel32/sync";
+import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
+import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
+import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { ThreadState, ThunkBoundaryKind, type Thread } from "../../src/worker/core/scheduler/types";
+import { System } from "../../src/worker/core/system";
+import { progress, untilProgress } from "./helpers/progress-wait";
+
+const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
+const RAM = 64 << 20;
+/** Guest code starts at 1 MiB for the scheduler. */
+const CODE = 0x200000, STUBS = 0x210000, SPIN = 0x220000, DATA = 0x300000, TEBS = 0x310000, STACKS = 0x400000;
+const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, CS = DATA + 0x40, RESULTS = DATA + 0x100;
+const TRAPS = { enter: 101, tryEnter: 102, leave: 103 };
+const HOST_CALL = 200, FINISHED = 201;
+const MAIN = 1, SECOND = 2;
+
+let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs;
+let scheduler: any;
+const finished = new Set<number>();
+const system = System.getInstance() as any;
+const savedProcess = system.process, savedScheduler = system.scheduler;
+
+/** A tiny assembler: labels, and numbers as bytes. */
+function assemble(at: number, parts: Array<number[] | string | { to: string; op: number[] } | { call: number }>): void {
+    const labels = new Map<string, number>(), fixups: Array<[number, string]> = [];
+    let pc = at;
+    for (const part of parts) {
+        if (typeof part === "string") labels.set(part, pc);
+        else if (Array.isArray(part)) { mem.set(part, pc); pc += part.length; }
+        else if ("call" in part) {
+            mem[pc] = 0xe8;
+            view.setInt32(pc + 1, part.call - (pc + 5), true);
+            pc += 5;
+        } else {
+            mem.set(part.op, pc);
+            pc += part.op.length + 4;
+            fixups.push([pc - 4, part.to]);
+        }
+    }
+    for (const [site, label] of fixups) view.setInt32(site, labels.get(label)! - (site + 4), true);
+    cpu.invalidateCode(at, pc);
+}
+const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
+
+const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020;
+
+/**
+ * ebx = rounds. Each round counts once with `lock`, once inside the critical section, does floating
+ * point work whose sum depends on every round, and makes a host call every 16th round.
+ */
+function writeProgram(rounds: number): void {
+    assemble(CODE, [
+        [0xbb, ...u32(rounds)],                                  // mov ebx, rounds
+        [0xd9, 0xee],                                            // fldz
+        [0x31, 0xf6],                                            // xor esi, esi
+        "round",
+        [0xf0, 0xff, 0x05, ...u32(LOCKED)],                      // lock inc [LOCKED]
+        [0x68, ...u32(CS)], { call: stubs.enterStub },
+        [0xff, 0x05, ...u32(GUARDED)],                           // inc [GUARDED]
+        [0x68, ...u32(CS)], { call: stubs.leaveStub },
+        [0xd9, 0xe8, 0xde, 0xc1],                                // fld1 ; faddp
+        [0x46],                                                  // inc esi
+        [0xf7, 0xc3, 15, 0, 0, 0], { op: [0x0f, 0x85], to: "next" }, // test ebx, 15 ; jnz next
+        [0x53], { call: HOST_STUB },                             // push ebx ; call
+        [0x39, 0xd8], { op: [0x0f, 0x85], to: "bad" },           // cmp eax, ebx ; jne bad
+        "next",
+        [0x4b], { op: [0x0f, 0x85], to: "round" },               // dec ebx ; jnz round
+        [0x83, 0xec, 4, 0xdb, 0x1c, 0x24],                       // sub esp, 4 ; fistp dword [esp]
+        [0x56], { call: FINISHED_STUB },                         // push esi ; call
+        [0xeb, 0xfe],
+        "bad", [0x68, 0xff, 0xff, 0xff, 0xff], { call: FINISHED_STUB }, [0xeb, 0xfe],
+    ]);
+}
+
+function addThread(id: number): Thread {
+    const stackTop = STACKS + id * 0x10000, teb = TEBS + id * 0x1000;
+    view.setUint32(teb + TEB_OFFSETS.clientIdThread, id, true);
+    const t: Thread = {
+        id, handle: SystemResourceProvider.getInstance().registerKernelObject({ kind: "thread", threadId: id }),
+        state: ThreadState.RUNNING, context: null, stackBase: stackTop - 0x10000, stackSize: 0x10000, stackTop,
+        startAddress: CODE, parameter: 0, waitInfo: null, exitCode: null, tlsValues: new Map(), lastError: 0,
+        suspendCount: 0, priority: 0, lastSwitchTime: 0, lastSwitchInsn: 0, tebAddress: teb, kernelPinCount: 0,
+        apcQueue: [], quitPosted: false, quitExitCode: 0, asyncParkGeneration: 0,
+    };
+    scheduler.threads.set(id, t);
+    cpu.reg32.fill(0);
+    cpu.reg32[4] = stackTop - 0x100;
+    cpu.instruction_pointer[0] = CODE;
+    cpu.flags[0] = 0x202;
+    cpu.segment_offsets[4] = teb;
+    cpu.fpu_stack_ptr[0] = 0;
+    cpu.fpu_stack_empty[0] = 0xff;
+    return t;
+}
+
+beforeAll(async () => {
+    machine = new BottleShipMachine(await WwtCompiler.fromBytes(await asset("wwt-provider/wwt_abi11.wasm"), "fast"), RAM);
+    await machine.init();
+    await machine.wallClock!.init();
+    setGuestProcessorCount(2);
+    const state = machine.nativeAlloc(4096, 4096);
+    const hypercall = await installWwtHypercall(machine, RAM, state, {
+        hypercall: await asset("wwt-hypercall.wasm"), d3d9Arena: await asset("wwt-d3d9-arena.wasm"),
+    }, 2);
+    cpu = new WwtCpu(machine, RAM, hypercall, state);
+    cpu.addProcessor(machine);
+    mem = cpu.mem8 as Uint8Array;
+    view = new DataView(mem.buffer, mem.byteOffset);
+    Mem.bind(() => mem);
+    let bump = STUBS;
+    stubs = writeSyncStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem, TRAPS);
+    mem.set(trap(HOST_CALL, 4), HOST_STUB);
+    mem.set(trap(FINISHED, 8), FINISHED_STUB);
+    mem.set([0xeb, 0xfe], SPIN);
+    cpu.wm.exports.set_wwt_park_exit!(SPIN);
+    cpu.enterProtectedMode({ eip: CODE, esp: STACKS, gdtBase: 0, idtBase: 0 });
+    cpu.io.register_write(0xb077, null, undefined, undefined, (id: number) => hostCall(id >>> 0));
+    await untilProgress(() => cpu.second!.idle, "the worker starts", progress("nothing", () => 0));
+});
+afterAll(() => {
+    cpu.dispose();
+    setGuestProcessorCount(1);
+});
+
+/** The parts of ThunkDispatcher that these calls need: a blocked thread parks at the spin loop, a runnable one gets its turn. */
+function hostCall(id: number): void {
+    const esp = cpu.reg32[4]! >>> 0, argument = view.getUint32(esp + 4, true), me = scheduler.getCurrentThreadId();
+    scheduler.getCurrentThread().hostCalls = (scheduler.getCurrentThread().hostCalls ?? 0) + 1;
+    if (id === HOST_CALL) {
+        view.setUint32(CALLED, view.getUint32(CALLED, true) + 1, true);
+        cpu.reg32[0] = argument;
+        scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
+        return;
+    }
+    if (id === FINISHED) {
+        view.setUint32(RESULTS + me * 8, argument, true);
+        view.setUint32(RESULTS + me * 8 + 4, view.getUint32(esp + 8, true), true);
+        finished.add(me);
+        scheduler.terminateThread(me, 0);
+        scheduler.requestSwitch();
+    } else {
+        const name = id === TRAPS.enter ? "EnterCriticalSection" : id === TRAPS.tryEnter ? "TryEnterCriticalSection" : "LeaveCriticalSection";
+        const ctx = { eax: id, esp, ecx: cpu.reg32[1], edx: cpu.reg32[2], ebx: cpu.reg32[3], ebp: cpu.reg32[5], esi: cpu.reg32[6], edi: cpu.reg32[7], eflags: 0x202 };
+        const result = sync[name]!(ctx as never, mem, [argument] as never) as { value: number; blockedNoSwitch?: boolean };
+        cpu.reg32[0] = result.value;
+        if (!result.blockedNoSwitch) {
+            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
+            return;
+        }
+    }
+    view.setUint32(esp, SPIN, true);
+    cpu.instruction_pointer[0] = SPIN;
+    scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.SPIN_LOOP, 0);
+    if (scheduler.getCurrentThread()?.state !== ThreadState.RUNNING) cpu.requestYield();
+}
+
+beforeEach(() => {
+    finished.clear();
+    mem.fill(0, DATA, DATA + 0x1000);
+    view.setInt32(CS + 4, -1, true);
+    system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu } };
+    scheduler = system.scheduler = new Scheduler();
+    scheduler.process = system.process;
+    scheduler.spinLoopBase = SPIN;
+    scheduler.spinLoopEnd = SPIN + 0x1000;
+    // The event loop of the test is the host's.
+    scheduler.yieldToHost = () => {};
+    scheduler.attachSecondProcessor(cpu.second);
+    scheduler.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
+    scheduler.setContendedEnter(contendedEnter(stubs));
+    // The loads are the policy's test. Here the thread is given.
+    scheduler.assignSecondProcessor = () => {};
+    scheduler.assignedThreadId = SECOND;
+    cpu.attendSecondProcessor = () => scheduler.attendSecondProcessor();
+});
+afterEach(() => {
+    scheduler.recallAwayThread();
+    cpu.attendSecondProcessor = undefined;
+    system.process = savedProcess;
+    system.scheduler = savedScheduler;
+});
+
+function start(ids: number[]): void {
+    for (const id of ids) {
+        const t = addThread(id);
+        scheduler.currentThreadId = id;
+        if (id !== ids[ids.length - 1]) {
+            t.context = scheduler.saveCurrentThreadContext(cpu);
+            t.state = ThreadState.READY;
+            scheduler.enqueueReady(id);
+        }
+    }
+}
+
+/** What the worker's tick does, until every thread has finished. */
+async function runUntilFinished(count: number): Promise<void> {
+    await untilProgress(() => {
+        scheduler.preemptAtTickBoundary(cpu);
+        if (scheduler.getCurrentThread()?.state === ThreadState.RUNNING) {
+            cpu.in_hlt[0] = 0;
+            cpu.main_loop();
+        } else {
+            scheduler.serveWhileIdle(cpu);
+        }
+        return finished.size === count;
+    }, `${count} threads finish`, progress("rounds", () => view.getUint32(LOCKED, true)), { pollMs: 0 });
+}
+const totals = () => [LOCKED, GUARDED, CALLED].map(at => view.getUint32(at, true));
+const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];
+
+describe("two processors", () => {
+    test("one thread on the second processor computes and calls as on the main CPU", async () => {
+        writeProgram(5000);
+        const started = spyStarts();
+        start([SECOND]);
+        await runUntilFinished(1);
+        expect(started()).toBeGreaterThan(0);
+        expect(totals()).toEqual([5000, 5000, Math.floor(5000 / 16)]);
+        expect(result(SECOND)).toEqual([5000, 5000]);
+    });
+
+    test("two threads lose no update and no wake-up", async () => {
+        writeProgram(200_000);
+        const started = spyStarts();
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        expect(started()).toBeGreaterThan(0);
+        expect(totals()).toEqual([400_000, 400_000, 2 * Math.floor(200_000 / 16)]);
+        expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
+        expect(view.getUint32(CS + 12, true)).toBe(0);
+    }, 60_000);
+});
+
+function spyStarts(): () => number {
+    const second = cpu.second as any, original = second.start;
+    let starts = 0;
+    second.start = (...args: unknown[]) => { starts++; return original.apply(second, args); };
+    return () => { second.start = original; return starts; };
+}

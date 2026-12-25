@@ -126,6 +126,8 @@ export interface WgbManifest {
     emulator?: {
         /** Per-game Windows x86 execution compatibility mode. */
         wwtMode?: import("../../wwt/mode").WwtMode;
+        /** 2: the guest gets a second processor, which runs one of its threads in parallel (Fast mode). Default 1. */
+        processors?: number;
         /** Virtual adapter identity used by legacy driver databases. */
         graphicsAdapter?: GraphicsAdapterConfig;
         osVersion?: {

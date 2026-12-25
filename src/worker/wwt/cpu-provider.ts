@@ -96,7 +96,7 @@ export function threadedCompilerLoader(url: string, sha256: string): () => Promi
     });
 }
 
-export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast"): Promise<WwtMachine> {
+export async function loadWwtProvider(base: string, guestLimit: number, mode: WwtMode | boolean = "fast"): Promise<BottleShipMachine> {
     const prefix = base.endsWith("/") ? base : base + "/";
     const fast = mode === "fast";
     if (typeof SharedArrayBuffer === "undefined" || globalThis.crossOriginIsolated === false) {

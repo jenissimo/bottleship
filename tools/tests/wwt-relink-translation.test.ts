@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { IdleTranslations } from "../../src/worker/wwt/idle-translations";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
-import { WwtTrapMap } from "../../src/worker/wwt/traps";
+import { locateTrap, WwtTrapMap } from "../../src/worker/wwt/traps";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 
 const GUEST_LIMIT = 4 << 20;
@@ -239,7 +239,8 @@ test("a module's trap sites leave and return without touching another module's",
         const error = new WebAssembly.RuntimeError("memory access out of bounds");
         Object.defineProperty(error, "stack",
             { value: `RuntimeError\n    at x86_1000 (wasm://wasm/1:wasm-function[3]:0x${offset.toString(16)})` });
-        return traps.find(error)?.eip;
+        const trap = locateTrap(error)!;
+        return traps.at(trap.entry, trap.offset)?.eip;
     };
     const first = sites(0x20, 0x1004), second = sites(0x30, 0x1008);
     traps.add(entries, first);
