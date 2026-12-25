@@ -75,3 +75,29 @@ test('native interface list rejects IPv6 provider with EINVAL rather than invent
  const {api,socket}=socketApi(23);set(ptr,0xdeadbeef);ram.fill(0xa5,out,out+capacity);
  expect(ioctl(api,socket)).toBe(-1);expect(error).toBe(10022);expect(word(ptr)).toBe(0);expect(ram[out]).toBe(0xa5);
 });
+const wide=(p:number)=>{let text='';for(let c;(c=ram[p]|ram[p+1]<<8);p+=2)text+=String.fromCharCode(c);return text;};
+const ascii=(p:number,length:number)=>String.fromCharCode(...ram.subarray(p,p+length));
+const direct=(name:string,...args:number[])=>value(module.exports[name](ctx,ram,args));
+test('GetInterfaceInfo negotiates its size and lists the LAN adapter without loopback',()=>{
+ expect(direct('GetInterfaceInfo',out,0)).toBe(87);
+ set(ptr,0);expect(direct('GetInterfaceInfo',0,ptr)).toBe(122);const needed=word(ptr);expect(needed).toBe(4+260);
+ ram.fill(0xa5,out,out+needed+1);set(ptr,needed-1);expect(direct('GetInterfaceInfo',out,ptr)).toBe(122);expect(word(ptr)).toBe(needed);expect(ram[out]).toBe(0xa5);
+ expect(direct('GetInterfaceInfo',out,ptr)).toBe(0);expect(word(out)).toBe(1);expect(word(out+4)).toBe(2);
+ expect(wide(out+8)).toBe('\\DEVICE\\TCPIP_{42534C4E-0000-4000-8000-020000070605}');expect(ram[out+needed]).toBe(0xa5);
+});
+test('GetIfEntry fills the MIB_IFROW of the index GetInterfaceInfo names',()=>{
+ set(ptr,capacity);direct('GetInterfaceInfo',out,ptr);const name=wide(out+8),row=0x30000;
+ ram.fill(0xa5,row,row+861);set(row+512,word(out+4));expect(direct('GetIfEntry',row)).toBe(0);
+ expect(wide(row)).toBe(name);
+ // dwIndex, dwType, dwMtu, dwSpeed, dwPhysAddrLen
+ expect([512,516,520,524,528].map(at=>word(row+at))).toEqual([2,6,1500,100_000_000,6]);
+ expect([...ram.slice(row+532,row+540)]).toEqual([2,0,0,7,6,5,0,0]);
+ // dwAdminStatus, dwOperStatus, dwInOctets, dwOutQLen
+ expect([540,544,552,596].map(at=>word(row+at))).toEqual([1,5,0,0]);
+ expect(ascii(row+604,word(row+600))).toBe('BottleShip virtual LAN');expect(ram[row+859]).toBe(0);expect(ram[row+860]).toBe(0xa5);
+ set(row+512,1);expect(direct('GetIfEntry',row)).toBe(0);expect(word(row+516)).toBe(24);expect(word(row+528)).toBe(0);
+});
+test('GetIfEntry refuses NULL and an index that no interface has',()=>{
+ expect(direct('GetIfEntry',0)).toBe(87);ram.fill(0xa5,out,out+860);set(out+512,0xffffffff);
+ expect(direct('GetIfEntry',out)).toBe(13);expect(ram[out]).toBe(0xa5);
+});

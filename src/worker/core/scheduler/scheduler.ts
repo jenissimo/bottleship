@@ -4278,6 +4278,10 @@ export class Scheduler {
         return this.syncObjects.resetEvent(handle);
     }
 
+    isWaitable(handle: number): boolean {
+        return this.syncObjects.validateHandles([handle >>> 0]);
+    }
+
     /**
      * Satisfy a wait on `handle` for `threadId` without parking anyone — a thread-pool wait
      * object's check. Consumes the signal exactly as a real wait would (auto-reset, semaphore

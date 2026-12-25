@@ -1,7 +1,7 @@
 import type { IModule } from "../core/module";
 import type { Process } from "../core/process";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
-import {getVirtualNetworkTopology,getVirtualInterfacePrefixes,prefixMask,type VirtualNetworkTopology,type VirtualUnicastAddress} from "../net/virtual-topology";
+import {getVirtualNetworkTopology,getVirtualInterfacePrefixes,prefixMask,type VirtualNetworkInterface,type VirtualNetworkTopology,type VirtualUnicastAddress} from "../net/virtual-topology";
 import {lanNetwork,type LanNetwork} from "../net/lan-network";
 import {Mem} from "../core/memory/mem-accessor";
 import {isValidUserAddress} from "../core/memory/address-guard";
@@ -12,6 +12,14 @@ export const IP_ADAPTER_INFO_SIZE=640;
 export const IP_ADAPTER_ADDRESSES_SIZE=376;
 export const IP_ADAPTER_UNICAST_SIZE=48;
 export const IP_ADAPTER_PREFIX_SIZE=24;
+export const IP_ADAPTER_INDEX_MAP_SIZE=260;
+export const MIB_IFROW_SIZE=860;
+const MIB_IFROW_INDEX=512;
+
+const ERROR_INVALID_DATA=13;
+const ERROR_INVALID_PARAMETER=87;
+const ERROR_INSUFFICIENT_BUFFER=122;
+const ERROR_NO_DATA=232;
 
 class AdapterBuffer {
     private bytes=new Uint8Array(2048);
@@ -103,6 +111,40 @@ export function encodeAdaptersAddresses(topology:VirtualNetworkTopology,base:num
     return output.finish();
 }
 
+const utf16Field=(view:DataView,offset:number,text:string):void=>{
+    for(let i=0;i<text.length;i++)view.setUint16(offset+i*2,text.charCodeAt(i),true);
+};
+/** The name GetIfEntry and GetInterfaceInfo know an adapter by, not the bare GUID of the others. */
+const deviceName=(adapter:VirtualNetworkInterface):string=>"\\DEVICE\\TCPIP_"+adapter.name;
+
+/** MIB_IFROW. The virtual LAN counts no bytes, so the traffic counters and dwLastChange stay zero. */
+export function encodeInterfaceRow(adapter:VirtualNetworkInterface):Uint8Array{
+    const bytes=new Uint8Array(MIB_IFROW_SIZE),view=new DataView(bytes.buffer);
+    utf16Field(view,0,deviceName(adapter));
+    view.setUint32(MIB_IFROW_INDEX,adapter.index,true);view.setUint32(516,adapter.type,true);
+    view.setUint32(520,adapter.mtu,true);
+    // Bits per second: a 100 Mbit card, and what Windows XP says of its loopback interface.
+    view.setUint32(524,adapter.loopback?10_000_000:100_000_000,true);
+    view.setUint32(528,adapter.physicalAddress.length,true);bytes.set(adapter.physicalAddress.subarray(0,8),532);
+    view.setUint32(540,1,true); // MIB_IF_ADMIN_STATUS_UP
+    view.setUint32(544,adapter.up?5:0,true); // MIB_IF_OPER_STATUS_OPERATIONAL or NON_OPERATIONAL
+    view.setUint32(600,adapter.description.length,true);asciiField(bytes,604,256,adapter.description);
+    return bytes;
+}
+
+/** IP_INTERFACE_INFO: a count, then an index and a WCHAR[128] name for each IPv4 adapter but loopback. */
+export function encodeInterfaceInfo(topology:VirtualNetworkTopology):Uint8Array|undefined{
+    const adapters=topology.interfaces.filter(adapter=>!adapter.loopback&&adapter.addresses.some(address=>address.family===2));
+    if(!adapters.length)return undefined;
+    const bytes=new Uint8Array(4+adapters.length*IP_ADAPTER_INDEX_MAP_SIZE),view=new DataView(bytes.buffer);
+    view.setUint32(0,adapters.length,true);
+    for(const [i,adapter]of adapters.entries()){
+        view.setUint32(4+i*IP_ADAPTER_INDEX_MAP_SIZE,adapter.index,true);
+        utf16Field(view,8+i*IP_ADAPTER_INDEX_MAP_SIZE,deviceName(adapter));
+    }
+    return bytes;
+}
+
 const ZERO_BLOCK=new Uint8Array(65536);
 /** Longest readable/writable prefix; permission changes inside a coarse region remain visible. */
 function accessiblePrefix(mem:Uint8Array,address:number,length:number,perms:"r"|"rw"):number{
@@ -149,6 +191,30 @@ export class Iphlpapi implements IModule {
             Mem.writeBytes(output,bytes);System.getInstance().scheduler.setLastError(0);
             return {value:0,stackCleanup:cleanup};
         };
-        this.exports.GetAdaptersInfo=query(false);this.exports.GetAdaptersAddresses=query(true);
+        this.exports["GetAdaptersInfo"]=query(false);this.exports["GetAdaptersAddresses"]=query(true);
+
+        // DWORD GetIfEntry(PMIB_IFROW pIfRow): dwIndex selects the interface.
+        this.exports["GetIfEntry"]=(_ctx,mem,args)=>{
+            const row=args[0]>>>0;
+            if(!row||!isValidUserAddress(mem,row,MIB_IFROW_SIZE,"rw"))return ERROR_INVALID_PARAMETER;
+            const index=Mem.readUint32(row+MIB_IFROW_INDEX);
+            const adapter=getVirtualNetworkTopology(this.network).interfaces.find(adapter=>adapter.index===index);
+            if(!adapter)return ERROR_INVALID_DATA;
+            Mem.writeBytes(row,encodeInterfaceRow(adapter));
+            return 0;
+        };
+
+        // DWORD GetInterfaceInfo(PIP_INTERFACE_INFO pIfTable, PULONG dwOutBufLen)
+        this.exports["GetInterfaceInfo"]=(_ctx,mem,args)=>{
+            const output=args[0]>>>0,sizePointer=args[1]>>>0;
+            if(!sizePointer||!isValidUserAddress(mem,sizePointer,4,"rw"))return ERROR_INVALID_PARAMETER;
+            const bytes=encodeInterfaceInfo(getVirtualNetworkTopology(this.network));
+            if(!bytes)return ERROR_NO_DATA;
+            const capacity=Mem.readUint32(sizePointer)!;
+            if(!output||capacity<bytes.length){Mem.writeUint32(sizePointer,bytes.length);return ERROR_INSUFFICIENT_BUFFER;}
+            if(!isValidUserAddress(mem,output,bytes.length,"rw"))return ERROR_INVALID_PARAMETER;
+            Mem.writeBytes(output,bytes);
+            return 0;
+        };
     }
 }

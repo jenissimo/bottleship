@@ -25,5 +25,7 @@ export const iphlpapiModule: ModuleDescriptor = {
     functions: [
         makeFunc("GetAdaptersInfo", 2),
         makeFunc("GetAdaptersAddresses", 5),
+        makeFunc("GetIfEntry", 1),
+        makeFunc("GetInterfaceInfo", 2),
     ],
 };

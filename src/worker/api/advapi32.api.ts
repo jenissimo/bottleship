@@ -132,7 +132,5 @@ export const advapi32Module: ModuleDescriptor = {
         makeFunc("RegisterApplicationRestart", 2, { onUnimplemented: "hresult" }),
         makeFunc("RegisterEventSourceA", 2, { onUnimplemented: "zero" }),
         makeFunc("RegisterEventSourceW", 2),
-        makeFunc("RegisterWaitForSingleObject", 6),
-        makeFunc("RegisterWaitForSingleObjectEx", 5),
     ]
 };

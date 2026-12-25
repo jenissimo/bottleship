@@ -270,7 +270,6 @@ const syncModule = (() => {
     const waitableTimers: Map<number, { wheelId: number | null; periodMs: number }> = new Map();
     const timerQueueHandles = new Set<number>();
     const timerQueueTimers = new Map<number, { queue: number; wheelId: number | null; periodMs: number; callback: number; parameter: number }>();
-    const registeredWaits = new Set<number>();
     let nextTimerQueueHandle = 0x00060000;
     let nextTimerQueueTimerHandle = 0x00070000;
     let cachedScheduler = System.getInstance().scheduler;
@@ -1945,28 +1944,6 @@ const syncModule = (() => {
         return 1;
     };
 
-    exports['UnregisterWait'] = (_ctx, _mem, args) => {
-        const waitHandle = args[0] >>> 0;
-        if (!waitHandle) {
-            cachedScheduler.setLastError(6);
-            return 0;
-        }
-        registeredWaits.delete(waitHandle);
-        return 1;
-    };
-
-    exports['UnregisterWaitEx'] = (_ctx, _mem, args) => {
-        const waitHandle = args[0] >>> 0;
-        const completionEvent = args[1] >>> 0;
-        if (!waitHandle) {
-            cachedScheduler.setLastError(6);
-            return 0;
-        }
-        registeredWaits.delete(waitHandle);
-        if (completionEvent) cachedScheduler.setEvent(completionEvent);
-        return 1;
-    };
-
     /**
      * Fast-path implementations for high-frequency synchronization functions.
      * ZERO-OVERHEAD: Optimized to the absolute limit.
@@ -2083,7 +2060,6 @@ const syncModule = (() => {
         }
         timerQueueTimers.clear();
         timerQueueHandles.clear();
-        registeredWaits.clear();
         ioCompletionAssociations.clear();
         for (const scope of socketCompletionScopes.values()) scope.unsubscribe();
         socketCompletionScopes.clear();

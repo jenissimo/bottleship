@@ -144,6 +144,8 @@ export const enum WaitCompletionKind {
     WAIT_ON_ADDRESS = 1,
     OVERLAPPED_RESULT = 2,
     RERUN_FROM_STUB = 3,
+    /** Thread-pool callbacks have returned; `a` is what the call answers. */
+    POOL_IDLE = 4,
 }
 
 export interface WaitCompletion {
@@ -441,6 +443,7 @@ export const enum TimerKind {
     THREADPOOL_WAIT = 13,
     MSS_HEARTBEAT = 14,
     MIDI_SYNTH = 15,
+    REGISTERED_WAIT = 16,
 }
 
 // ─── Scheduler Configuration ────────────────────────────────────────────────────
