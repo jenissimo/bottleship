@@ -140,8 +140,9 @@ export const deviceBoundDepthStencil: Map<number, number> = new Map();
 /** Per-device bound render-target surface COM pointers by render-target index. */
 // @participant(d3d9)
 export const deviceBoundRenderTarget: Map<number, Map<number, number>> = new Map();
+export const AUTO_DEPTH_STENCIL_SLOT = 'auto-ds';
 /**
- * Per-device binding slot ('ds', 'rt0'..'rt3') -> the COM ptr whose reference that
+ * Per-device binding slot ('ds', 'rt0'..'rt3', the implicit depth-stencil) -> the COM ptr whose reference that
  * binding actually holds. Recorded at BIND time: a surface reference lands on the
  * parent texture when there is one, and that link can be gone by the time we
  * release (a texture teardown clears its subresource metadata), so re-deriving it
@@ -175,12 +176,22 @@ export function takeDeviceSlotRef(devicePtr: number, slot: string): number {
 }
 
 /** Hand back (and forget) every reference a device's binding slots hold. */
-export function takeAllDeviceSlotRefs(devicePtr: number): number[] {
+export function takeAllDeviceSlotRefs(devicePtr: number, keepImplicitDepth = false): number[] {
     const slots = deviceSlotRefs.get(devicePtr >>> 0);
     if (!slots) return [];
+    const implicitDepth = keepImplicitDepth ? slots.get(AUTO_DEPTH_STENCIL_SLOT) : undefined;
+    if (implicitDepth !== undefined) slots.delete(AUTO_DEPTH_STENCIL_SLOT);
     const held = [...slots.values()];
     deviceSlotRefs.delete(devicePtr >>> 0);
+    if (implicitDepth !== undefined) setDeviceSlotRef(devicePtr, AUTO_DEPTH_STENCIL_SLOT, implicitDepth);
     return held;
+}
+
+function isImplicitDepthStencilSurface(surfacePtr: number): boolean {
+    for (const slots of deviceSlotRefs.values()) {
+        if (slots.get(AUTO_DEPTH_STENCIL_SLOT) === surfacePtr) return true;
+    }
+    return false;
 }
 
 /**
@@ -245,7 +256,7 @@ export function summarizeDefaultPoolResources(device: D3D9Device): DefaultPoolRe
     }
     for (const [ptr, meta] of surfaceMeta) {
         if (meta.pool !== 0 || meta.texturePtr !== undefined || meta.implicitBackBuffer
-            || isImplicitBackBufferSurface(ptr)) continue;
+            || isImplicitBackBufferSurface(ptr) || isImplicitDepthStencilSurface(ptr)) continue;
         if (bound.has(ptr >>> 0)) continue;
         if (resourceToDevice.get(ptr) === device) out.surfaces++;
     }
@@ -299,7 +310,7 @@ export function describeDefaultPoolResources(device: D3D9Device, limit = 6): str
     for (const targets of deviceBoundRenderTarget.values()) for (const p of targets.values()) bound.add(p >>> 0);
     for (const [ptr, meta] of surfaceMeta) {
         if (meta.pool !== 0 || meta.texturePtr !== undefined || meta.implicitBackBuffer
-            || isImplicitBackBufferSurface(ptr)) continue;
+            || isImplicitBackBufferSurface(ptr) || isImplicitDepthStencilSurface(ptr)) continue;
         if (bound.has(ptr >>> 0) || resourceToDevice.get(ptr) !== device) continue;
         push("surface", ptr, `${meta.width ?? "?"}x${meta.height ?? "?"},usage=0x${((meta.usage ?? 0) >>> 0).toString(16)},` +
             `fmt=${meta.format},standalone=${meta.standalone ? 1 : 0}`);

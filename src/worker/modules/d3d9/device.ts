@@ -50,6 +50,7 @@ import {
 import { bindAutoDepthStencil } from './auto-depth-stencil';
 import { addBindingRef, releaseBindingRef } from './com-refs';
 import {
+    AUTO_DEPTH_STENCIL_SLOT,
     clearDeviceRenderTargets,
     deviceBoundDepthStencil,
     dropDeviceBackBufferSurface,
@@ -161,12 +162,13 @@ function renderTargetSlot(index: number): string {
  *  identity before the census makes an app that merely kept its GetBackBuffer pointer look
  *  like it leaked a render target. */
 function releaseDeviceBindingRefs(devicePtr: number): void {
-    for (const held of takeAllDeviceSlotRefs(devicePtr)) releaseBindingRef(held);
+    for (const held of takeAllDeviceSlotRefs(devicePtr, true)) releaseBindingRef(held);
 }
 
-/** The above plus the implicit back buffers — device teardown, or a Reset that succeeded. */
+/** The above plus the implicit surfaces — device teardown, or a Reset that succeeded. */
 function releaseDeviceSurfaceRefs(devicePtr: number): void {
     releaseDeviceBindingRefs(devicePtr);
+    releaseSurfaceSlot(devicePtr, AUTO_DEPTH_STENCIL_SLOT);
     for (const surfacePtr of takeDeviceBackBufferSurfaces(devicePtr)) releaseComRef(surfacePtr);
 }
 
