@@ -8,6 +8,7 @@ import { type HleDispatcher, FastPathImplementation, ThunkImplementation, type X
 import type { ThunkMemoryRegions } from '../../core/thunking/thunk-memory-manager';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
+import { guestMemoryStatus } from '../../core/guest-memory-status';
 import { MemoryManager } from '../../core/process';
 import type { PESection } from '../../core/module-registry';
 import { type RegionPerms } from '../../core/memory/address-space';
@@ -1809,9 +1810,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             return 0;
         }
 
-        const system = System.getInstance();
-        const total = system.process?.getCurrentMemory().length ?? (256 * 1024 * 1024);
-        const avail = Math.max(0, Math.floor(total * 0.75));
+        const { total, available: avail } = guestMemoryStatus();
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
 
         view.setUint32(lpBuffer + 0, 32, true); // dwLength
@@ -1839,9 +1838,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             Logger.warn(LogCategory.KERNEL32, `GlobalMemoryStatusEx: unexpected length ${length}, filling anyway`);
         }
 
-        const system = System.getInstance();
-        const total = system.process?.getCurrentMemory().length ?? (256 * 1024 * 1024);
-        const avail = Math.max(0, Math.floor(total * 0.75));
+        const { total, available: avail } = guestMemoryStatus();
         const total64 = BigInt(total >>> 0);
         const avail64 = BigInt(avail >>> 0);
 
@@ -3130,8 +3127,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
     // Win16 "try to free at least N bytes" hint). Return a generous value consistent with
     // GlobalMemoryStatus' available-physical figure so feasibility/allocation checks pass.
     exports['GlobalCompact'] = (_ctx, _mem, args) => {
-        const total = System.getInstance().process?.getCurrentMemory().length ?? (256 * 1024 * 1024);
-        const largestFree = Math.max(0, Math.floor(total * 0.75)) >>> 0;
+        const largestFree = guestMemoryStatus().available >>> 0;
         Logger.verbose(LogCategory.KERNEL32, `GlobalCompact(dwMinFree=0x${(args[0] >>> 0).toString(16)}) -> ${largestFree}`);
         return largestFree;
     };
