@@ -2454,6 +2454,9 @@ export class Scheduler {
     private lastLoads = new Map<number, number>();
     private secondChoice = new SecondProcessorChoice();
 
+    /** The thread that the second processor may run, 0 for none. */
+    get secondProcessorThread(): number { return this.assignedThreadId; }
+
     attachSecondProcessor(second: SecondProcessor): void {
         this.second = second;
         this.shareRanges();

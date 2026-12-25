@@ -1,6 +1,6 @@
 import { X } from "@phosphor-icons/react";
 import React, { useEffect, useState } from "react";
-import { getEffectiveManifest, saveOverride, type ManifestOverride } from "../wgb-library";
+import { getEffectiveManifest, getProcessorAdvice, saveOverride, type ManifestOverride } from "../wgb-library";
 import { cx } from "../ui/cx";
 import s from "./ManifestEditorModal.module.css";
 import ms from "../ui/Modal/Modal.module.css";
@@ -8,6 +8,7 @@ import { useHostModal } from "../harness/use-host-modal";
 import { ActionButton } from "../ui/ActionButton";
 import { detectLanguagePreset, languageFieldsForSave, type LanguageFields } from "./language-presets";
 import { LanguagePicker } from "./LanguagePicker";
+import { ProcessorPicker, processorChoice, type ProcessorChoice } from "./ProcessorPicker";
 
 interface ManifestEditorModalProps {
   gameKey: string | null;
@@ -54,9 +55,10 @@ interface FormState {
   cdPath: string;
   skipVideo: boolean;
   touchLayout: string;
+  processors: ProcessorChoice;
 }
 
-const EMPTY: FormState = { name: "", entrypoint: "", args: "", ramMB: "", resW: "", resH: "", resBpp: "", os: "", language: "", cdPath: "", skipVideo: false, touchLayout: "" };
+const EMPTY: FormState = { name: "", entrypoint: "", args: "", ramMB: "", resW: "", resH: "", resBpp: "", os: "", language: "", cdPath: "", skipVideo: false, touchLayout: "", processors: "" };
 
 export default function ManifestEditorModal({ gameKey, onClose, onSaved }: ManifestEditorModalProps) {
   const [form, setForm] = useState<FormState>(EMPTY);
@@ -64,6 +66,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [originalLanguage, setOriginalLanguage] = useState<LanguageFields>({});
+  const [processorAdvice, setProcessorAdvice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!gameKey) return;
@@ -89,10 +92,15 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
           // Only a preset id is editable here; an authored ControlLayout object is left
           // untouched by the select (the layout editor owns that form).
           touchLayout: typeof e.touch?.layout === "string" ? e.touch.layout : "",
+          processors: processorChoice(e.processors),
         });
       })
       .catch((err) => setError(`Failed to read manifest: ${err?.message ?? err}`))
       .finally(() => setLoading(false));
+    let current = true;
+    setProcessorAdvice(null);
+    void getProcessorAdvice(gameKey).then((advice) => { if (current) setProcessorAdvice(advice); });
+    return () => { current = false; };
   }, [gameKey]);
 
   // Host modal, not a guest one — see harness/use-host-modal.ts.
@@ -119,6 +127,7 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
     if (form.cdPath.trim()) emulator.cdPath = form.cdPath.trim();
     emulator.skipVideo = form.skipVideo;
     if (form.touchLayout) emulator.touch = { layout: form.touchLayout };
+    if (form.processors) emulator.processors = Number(form.processors);
 
     const patch: ManifestOverride = { emulator };
     if (form.name.trim()) patch.name = form.name.trim();
@@ -223,6 +232,11 @@ export default function ManifestEditorModal({ gameKey, onClose, onSaved }: Manif
                   {TOUCH_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
                 </select>
               </label>
+              <label className={s["medit-row"]}>
+                <span className={s["medit-label"]}>Processors</span>
+                <ProcessorPicker className={s["addgame__field"]} value={form.processors} onChange={(value) => set("processors", value)} />
+              </label>
+              {processorAdvice && <div className={s["medit-hint"]}>{processorAdvice}</div>}
               <label className={cx(s, "medit-row", "medit-row--check")}>
                 <span className={s["medit-label"]}>Skip intro video</span>
                 <input type="checkbox" checked={form.skipVideo} onChange={(e) => set("skipVideo", e.target.checked)} />

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LANGUAGE_PRESETS, detectLanguagePreset } from "./language-presets";
 import { LanguagePicker } from "./LanguagePicker";
+import { ProcessorPicker, processorChoice, type ProcessorChoice } from "./ProcessorPicker";
 import { cx } from "../ui/cx";
 import s from "./WgbWizardModal.module.css";
 import os from "../ui/Overlay/Overlay.module.css";
@@ -240,6 +241,7 @@ interface FormState {
   os: string;
   language: string;
   skipVideo: boolean;
+  processors: ProcessorChoice;
   cdPath: string;
 }
 
@@ -269,6 +271,7 @@ function manifestToForm(m: Manifest): FormState {
     os: osKeyFromManifest(m),
     language: detectLanguagePreset(emu),
     skipVideo: Boolean(emu.skipVideo),
+    processors: processorChoice(emu.processors),
     cdPath: String(emu.cdPath ?? ""),
   };
 }
@@ -305,6 +308,7 @@ function applyFormToManifest(base: Manifest, f: FormState): Manifest {
   const language = LANGUAGE_PRESETS.find((p) => p.id === f.language);
   if (language && language.id !== detectLanguagePreset(emu)) Object.assign(emu, language.v);
   emu.skipVideo = f.skipVideo;
+  if (f.processors) emu.processors = Number(f.processors); else delete emu.processors;
   if (f.cdPath) emu.cdPath = f.cdPath; else delete emu.cdPath;
   out.emulator = emu;
   return out;
@@ -633,6 +637,20 @@ export default function WgbWizardModal({
       return next;
     });
   }, []);
+
+  // What the game's files say about a second processor, for the staged bundle.
+  const [processorAdvice, setProcessorAdvice] = useState<string | null>(null);
+  useEffect(() => {
+    setProcessorAdvice(null);
+    if (!stagedPath) return;
+    const worker = getWorker();
+    const handler = (e: MessageEvent) => {
+      if (e.data?.type === "wgb_processor_advice_done" && e.data.stagedPath === stagedPath) setProcessorAdvice(String(e.data.text));
+    };
+    worker.addEventListener("message", handler);
+    worker.postMessage({ type: "wgb_processor_advice", stagedPath });
+    return () => worker.removeEventListener("message", handler);
+  }, [stagedPath, getWorker]);
 
   // The hierarchical tree (rebuilt when entries change).
   const tree = useMemo(() => buildTree(entries), [entries]);
@@ -1099,6 +1117,12 @@ export default function WgbWizardModal({
                         <option value="yes">yes</option>
                       </select>
                     </div>
+                  </div>
+
+                  <div className={s["field"]}>
+                    <label>Processors</label>
+                    <ProcessorPicker value={form.processors} onChange={(value) => setForm({ ...form, processors: value })} />
+                    {processorAdvice && <div className={hm["hint"]}>{processorAdvice}</div>}
                   </div>
 
                   <div className={s["field"]}>

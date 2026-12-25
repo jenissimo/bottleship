@@ -19,6 +19,7 @@ import {
 import { defaultGameDir, installerGuestPath, isDriveTree, synthesizeInstallerManifest } from "@bottleship/repack/installer-layout";
 import { loadOverrides, getOverride, type GogOverridesDb } from "@bottleship/repack/overrides";
 import { isGogJunk, detectExeFromPaths } from "@bottleship/repack/gog-filter";
+import { bundleProcessorAdvice } from "@bottleship/repack/processor-advice";
 import { detectInstallShield, detectLegacyInstaller, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
 import { IsoImage, detectSectorLayout, extractIsoToMap } from "@bottleship/formats/iso";
 import { extract7z } from "../archive/unpack-buffered";
@@ -788,6 +789,13 @@ export async function readStagedEntry(stagedPath: string, name: string): Promise
     const maxBytes = 16 * 1024 * 1024;
     if (entry.uncompressedSize > maxBytes) throw new Error("Text editor supports files up to 16 MB");
     return archive.readEntry(entry, maxBytes);
+}
+
+/** Whether a second guest processor is worth a try for a staged bundle. */
+export async function stagedProcessorAdvice(stagedPath: string): Promise<string> {
+    const archive = new ZipArchive(new BlobSource(await stagedFile(stagedPath)), WGB_ZIP_OPTIONS);
+    await archive.init();
+    return (await bundleProcessorAdvice(archive)).text;
 }
 
 /**

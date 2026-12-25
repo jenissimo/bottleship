@@ -26,6 +26,7 @@ import { extractInno, parseInnoHeader, parseSliceSource, MultiSliceReader, detec
 import { UnpackDecoder } from "@bottleship/formats/unpack";
 import { FileSource } from "./internal/file-source";
 import { createInnoAssemblyStore } from "./internal/inno-assembly-store";
+import { printProcessorAdvice } from "./internal/processor-advice";
 import { resolveArchiveExtractPath } from "./internal/archive-extract-path";
 import { collectGamePaths, discoverGogRarParts, planGogRarLayout, installGogRar, synthesizeInstalledGog, packInstalledGog } from "./internal/gog-rar";
 import { isGogJunk, detectExeFromPaths } from "@bottleship/repack/gog-filter";
@@ -234,6 +235,7 @@ async function run() {
     console.log(`Created ${output} (${packed.entries} files, ${(packed.bytes / 1024 / 1024).toFixed(1)} MB)`);
     console.log(`  name: ${String(synth.manifest.name)}\n  gameId: ${String(synth.manifest.gameId)}\n  entrypoint: ${String(synth.manifest.entrypoint)}`);
     if (languages.length) console.log(`  language: ${language ?? "(none)"} (available: ${languages.join(", ")})`);
+    await printProcessorAdvice(output);
     if (!explicitDir) rmSync(destination, { recursive: true }); // Only our random staging dir, after final publication.
 }
 

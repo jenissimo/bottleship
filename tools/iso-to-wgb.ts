@@ -56,6 +56,7 @@ import { discLabelForCdPath } from "@bottleship/repack/disc-label";
 import { detectInstallShield, extractInstallerFromFiles } from "@bottleship/repack/container-extract";
 import { defaultGameDir, installerGuestPath, normalizeInstallDir, romPrefixOf } from "@bottleship/repack/installer-layout";
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from "@bottleship/formats/wgb/container-id";
+import { printProcessorAdvice } from "./internal/processor-advice";
 
 // ---------------------------------------------------------------------------
 // File-backed random-access source (no full-file load)
@@ -654,3 +655,4 @@ console.log(`  gameId:     ${gameId}`);
 console.log(`  source:     ${installed ? `${installed.via} installer` : "raw disc filesystem"}`);
 console.log(`  files:      ${entries.length + 2}`);
 console.log(`  size:       ${(finalSize / 1024 / 1024).toFixed(1)} MB`);
+await printProcessorAdvice(output!);
