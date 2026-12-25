@@ -6409,7 +6409,7 @@ export class Scheduler {
     /** A thread is named by what the handle refers to NOW, never by the value its creation
      *  handle once had: a closed handle's value can come back for any other object. The
      *  current-thread pseudo handle needs no handle table entry at all. */
-    private threadFromHandle(handle: number): Thread | null {
+    threadFromHandle(handle: number): Thread | null {
         const h = handle >>> 0;
         if (h === 0xFFFFFFFE) return this.getCurrentThread();
         const kobj = this.resourceProvider.getKernelObject(h) as KernelThreadObject | null;

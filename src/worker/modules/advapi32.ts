@@ -10,6 +10,7 @@ import { RegistryValue } from "../runtime/filesystem/registry";
 import { Logger, LogCategory } from "../core/logger";
 import { encodeAnsi } from "./codepage-utils";
 import { tokenInformationLayout } from "./advapi32-token";
+import { createSecurityExports, impersonationLevel, PROCESS_TOKEN, readableSidLength } from "./advapi32-security";
 import { objectCodecs } from "../savestate/object-codecs";
 import { Md5, Sha1 } from "@bottleship/formats/unpack";
 
@@ -32,7 +33,6 @@ const SERVICE_KERNEL_DRIVER = 1;
 const SERVICE_STOPPED = 1;
 const SERVICE_NO_CHANGE = 0xffffffff;
 const ERROR_UNKNOWN_REVISION = 1305;
-const ERROR_NO_TOKEN = 1008;
 const SECURITY_DESCRIPTOR_REVISION = 1;
 const SECURITY_DESCRIPTOR_MIN_LENGTH = 20;
 const SE_DACL_PRESENT = 0x0004;
@@ -76,13 +76,6 @@ function makeCryptHasher(algId: number): CryptHasher | null {
         return { update: (d) => h.update(d), digest: () => h.finalize(), size: 20 };
     }
     return null;
-}
-
-/** Probe the header before reading its count, then the entire SID before consuming bytes. */
-function readableSidLength(mem: Uint8Array, address: number): number | undefined {
-    if (!address || address + 8 > mem.length || !isValidAddress(mem, address, 8, "r")) return undefined;
-    const length = 8 + mem[address + 1]! * 4;
-    return address + length <= mem.length && isValidAddress(mem, address, length, "r") ? length : undefined;
 }
 
 interface RegistryKeyHandle {
@@ -1782,6 +1775,8 @@ export class Advapi32 implements IModule {
             return { value: 1, stackCleanup: 8 }; // TRUE
         };
 
+        Object.assign(this.exports, createSecurityExports());
+
         // AllocateAndInitializeSid - allocate a SID with up to 8 sub-authorities
         // BOOL AllocateAndInitializeSid(pIdentifierAuthority, nSubAuthorityCount,
         //   sa0..sa7, pSid)
@@ -1843,20 +1838,6 @@ export class Advapi32 implements IModule {
         // BOOL IsTextUnicode(const VOID *lpv, int iSize, LPINT lpiResult)
         this.exports["IsTextUnicode"] = (ctx, mem, args) => {
             return { value: 0, stackCleanup: 12 }; // FALSE = not unicode
-        };
-
-        // InitializeAcl - initialize an ACL structure
-        // BOOL InitializeAcl(PACL pAcl, DWORD nAclLength, DWORD dwAclRevision)
-        this.exports["InitializeAcl"] = (ctx, mem, args) => {
-            const pAcl = args[0] >>> 0;
-            const nAclLength = args[1] >>> 0;
-            if (pAcl && nAclLength >= 8 && pAcl + nAclLength <= mem.length) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                mem.fill(0, pAcl, pAcl + nAclLength);
-                view.setUint8(pAcl, 2);            // AclRevision = ACL_REVISION
-                view.setUint16(pAcl + 2, nAclLength, true); // AclSize
-            }
-            return { value: 1, stackCleanup: 12 }; // TRUE
         };
 
         // InitializeSecurityDescriptor - initialize an absolute SECURITY_DESCRIPTOR
@@ -1929,41 +1910,15 @@ export class Advapi32 implements IModule {
             return { value: 1, stackCleanup: 16 };
         };
 
-        // AddAccessAllowedAce - add an access-allowed ACE to an ACL
-        // BOOL AddAccessAllowedAce(PACL pAcl, DWORD dwAceRevision, DWORD AccessMask, PSID pSid)
-        this.exports["AddAccessAllowedAce"] = (ctx, mem, args) => {
-            // Stub: accept without actually modifying the ACL
-            return { value: 1, stackCleanup: 16 }; // TRUE
-        };
-
-        // AddAccessDeniedAce - add an access-denied ACE to an ACL
-        // BOOL AddAccessDeniedAce(PACL pAcl, DWORD dwAceRevision, DWORD AccessMask, PSID pSid)
-        this.exports["AddAccessDeniedAce"] = (ctx, mem, args) => {
-            return { value: 1, stackCleanup: 16 }; // TRUE
-        };
-
         // OpenProcessToken - open the access token for a process
         // BOOL OpenProcessToken(HANDLE ProcessHandle, DWORD DesiredAccess, PHANDLE TokenHandle)
         this.exports["OpenProcessToken"] = (ctx, mem, args) => {
             const pTokenHandle = args[2] >>> 0;
             if (pTokenHandle && pTokenHandle + 4 <= mem.length) {
                 const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(pTokenHandle, 0x1ACC, true); // dummy token handle
+                view.setUint32(pTokenHandle, PROCESS_TOKEN, true);
             }
             return { value: 1, stackCleanup: 12 }; // TRUE
-        };
-
-        // OpenThreadToken - open the access token of a thread
-        // BOOL OpenThreadToken(HANDLE ThreadHandle, DWORD DesiredAccess, BOOL OpenAsSelf, PHANDLE TokenHandle)
-        // A thread only has a token while impersonating; ours never does, so the faithful
-        // answer is failure with ERROR_NO_TOKEN — the branch callers take to fall back to
-        // OpenProcessToken. Handing out the process token instead makes an impersonation
-        // check silently succeed.
-        this.exports["OpenThreadToken"] = (ctx, mem, args) => {
-            const pTokenHandle = args[3] >>> 0;
-            if (pTokenHandle) Mem.writeUint32(pTokenHandle, 0);
-            system.scheduler.setLastError(ERROR_NO_TOKEN);
-            return { value: 0, stackCleanup: 16 }; // FALSE
         };
 
         // GetTokenInformation - retrieve information about an access token
@@ -1978,7 +1933,7 @@ export class Advapi32 implements IModule {
                 system.scheduler.setLastError(ERROR_INVALID_PARAMETER);
                 return { value: 0, stackCleanup: 20 };
             }
-            const layout = tokenInformationLayout(tokenInfoClass);
+            const layout = tokenInformationLayout(tokenInfoClass, impersonationLevel(args[0] >>> 0));
             if (layout) {
                 view.setUint32(pReturnLength, layout.size, true);
                 if (tokenInfoLength < layout.size || !pTokenInfo || pTokenInfo + layout.size > mem.length || !isValidAddress(mem, pTokenInfo, layout.size, "rw")) {
@@ -2042,22 +1997,6 @@ export class Advapi32 implements IModule {
             }
             for (let i = 0; i < length; i++) if (mem[a + i] !== mem[b + i]) return { value: 0, stackCleanup: 8 };
             return { value: 1, stackCleanup: 8 };
-        };
-
-        // CheckTokenMembership - check if a SID is in the current token
-        // BOOL CheckTokenMembership(HANDLE TokenHandle, PSID SidToCheck, PBOOL IsMember)
-        this.exports["CheckTokenMembership"] = (ctx, mem, args) => {
-            const hToken = args[0] >>> 0;
-            const pSidToCheck = args[1] >>> 0;
-            const pIsMember = args[2] >>> 0;
-
-            // Always report "not a member" — safe default (not admin).
-            if (pIsMember && pIsMember + 4 <= mem.length) {
-                const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-                view.setUint32(pIsMember, 0, true); // FALSE — not a member
-            }
-
-            return { value: 1, stackCleanup: 12 }; // TRUE (call succeeded)
         };
 
         // BOOL CryptAcquireContextA(PHCRYPTPROV, LPCSTR, LPCSTR, DWORD, DWORD)
