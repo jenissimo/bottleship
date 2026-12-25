@@ -227,9 +227,6 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         return 0;
     };
 
-    exports["sprintf_s"] = (_ctx, _mem, args) => host.snprintf(args);
-    exports["_snprintf_s"] = (_ctx, _mem, args) => host.snprintf(args);
-
     exports["vfprintf"] = (_ctx, _mem, args) => {
         const filePtr = args[0] ?? 0;
         const fmtPtr = args[1] ?? 0;

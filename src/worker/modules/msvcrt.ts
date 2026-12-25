@@ -48,10 +48,10 @@ import { registerMsvcrtTimeLocaleExports } from "./msvcrt-time-locale";
 import { MsvcrtTimezoneState } from "./msvcrt-timezone";
 import { readWindowsTimezoneSnapshot } from "../runtime/windows-timezone";
 import { crtFileCharBytes, decodeCrtFileChar, encodeCrtFileChar } from "./crt-file-codec";
-import { registerCrtWideFormatExports } from "./crt-wide-format";
-import { registerCrtWideIntegerExports } from "./crt-wide-integer";
+import { registerCrtBoundedFormatExports } from "./crt-bounded-format";
+import { registerCrtIntegerTextExports } from "./crt-integer-text";
 import { captureCrtConvStatics, registerCrtConvExports, resetCrtConvStatics, restoreCrtConvStatics } from "./crt-conv";
-import { registerCrtWidePathExports } from "./crt-wide-path";
+import { registerCrtCheckedPathExports } from "./crt-checked-path";
 import { registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtWideCopyExports } from "./crt-wide-copy";
@@ -646,11 +646,9 @@ export class Msvcrt implements IModule {
             readCString: (p, max) => this.readCString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
             readWString: (p, max) => this.readWString(p, max),
-            writeWString: (p, v, max) => this.writeWString(p, v, max),
             malloc: (n) => this.malloc(n),
             free: (p) => this.free(p),
             setErrno: (e) => { this.setErrno(e); },
-            vsnprintf: (dest, count, fmt, va) => this.vsnprintf(dest, count, fmt, va),
         });
 
         registerCrtWideCopyExports(exports, { setErrno: (e) => { this.setErrno(e); } });
@@ -670,7 +668,7 @@ export class Msvcrt implements IModule {
         });
 
         // --- Conversion functions — see crt-conv.ts ---
-        registerCrtWideIntegerExports(exports, { setErrno: e => { this.setErrno(e); } });
+        registerCrtIntegerTextExports(exports, { setErrno: e => { this.setErrno(e); } });
         registerCrtConvExports(exports, {
             process: this.process,
             readCString: (p, max) => this.readCString(p, max),
@@ -683,7 +681,7 @@ export class Msvcrt implements IModule {
         exports["setlocale"] = (ctx, mem, args) => this.setlocale(args[0] ?? 0, args[1] ?? 0);
         exports["localeconv"] = () => this.localeconv();
 
-        registerCrtWideFormatExports(exports, {
+        registerCrtBoundedFormatExports(exports, {
             setErrno: (e) => { this.setErrno(e); },
         });
 
@@ -701,7 +699,7 @@ export class Msvcrt implements IModule {
             setErrno: (e) => this.setErrno(e),
             nextTempnamSeq: () => (this.tempnamCounter++ & 0xffff),
         });
-        registerCrtWidePathExports(exports, {
+        registerCrtCheckedPathExports(exports, {
             malloc: (n) => this.malloc(n),
             setErrno: (e) => { this.setErrno(e); },
         });

@@ -22,7 +22,7 @@ function read(ptr: number, max = 32768): string {
 }
 const str = (value: string): number => { const ptr = next; next += value.length * 2 + 16; return put(ptr, value); };
 const call = (name: string, ...args: number[]): number => exports[name]!(null as never, mem, args) as number;
-import { registerCrtWidePathExports } from "../../src/worker/modules/crt-wide-path";
+import { registerCrtCheckedPathExports } from "../../src/worker/modules/crt-checked-path";
 import { System } from "../../src/worker/core/system";
 let cwd: string, allocated: number[], failAllocation: boolean;
 beforeEach(() => {
@@ -32,7 +32,7 @@ beforeEach(() => {
     errno = 123; next = 0x2000; exports = {}; allocated = []; failAllocation = false;
     cwd = System.getInstance().fileSystem.currentDir;
     System.getInstance().fileSystem.currentDir = "C:\\Game\\data\\";
-    registerCrtWidePathExports(exports, {
+    registerCrtCheckedPathExports(exports, {
         malloc: bytes => { allocated.push(bytes); return failAllocation ? 0 : 0x8000; },
         setErrno: e => { errno = e; } });
 });
