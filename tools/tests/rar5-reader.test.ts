@@ -9,7 +9,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { BufferSource } from "@bottleship/formats/unpack";
-import { parseRar, assertExtractable, isRar, volumeName, RarError } from "@bottleship/formats/rar";
+import { parseRar, assertExtractable, isRar, joinVolumes, RarError } from "@bottleship/formats/rar";
 
 const RAR5_SIG = [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00];
 
@@ -34,6 +34,9 @@ interface FileSpec {
     extra?: number[];
     /** Corrupt the extra area so the record walk cannot finish. */
     extraGarbage?: boolean;
+    /** Header flags of a split file: 8 = continues from the previous volume, 16 = goes on in the next. */
+    split?: number;
+    crc?: number;
 }
 
 /** One extra-area record: [size][type][payload]; size covers type+payload. */
@@ -43,11 +46,11 @@ function extraRecord(type: number, payload: number[] = []): number[] {
 }
 
 /** Minimal RAR5 writer: main header + one file header per spec + end-of-archive. */
-function buildArchive(files: FileSpec[]): Uint8Array {
+function buildArchive(files: FileSpec[], volume?: { number: number; more: boolean }): Uint8Array {
     const bytes: number[] = [...RAR5_SIG];
 
-    const block = (type: number, body: number[], data: number[] | null, extra: number[] = []) => {
-        const flags = (data ? 0x0002 : 0) | (extra.length ? 0x0001 : 0);
+    const block = (type: number, body: number[], data: number[] | null, extra: number[] = [], split = 0) => {
+        const flags = (data ? 0x0002 : 0) | (extra.length ? 0x0001 : 0) | split;
         const head = [
             ...vint(type),
             ...vint(flags),
@@ -61,14 +64,16 @@ function buildArchive(files: FileSpec[]): Uint8Array {
         bytes.push(0, 0, 0, 0, ...vint(head.length), ...head, ...(data ?? []));
     };
 
-    block(1, [...vint(0)], null); // main: no archive flags
+    // The first volume has no number.
+    block(1, !volume ? vint(0) : volume.number ? [3, ...vint(volume.number)] : [1], null);
     for (const f of files) {
         const nameBytes = [...new TextEncoder().encode(f.name)];
         const compInfo = ((f.method ?? 0) << 7) | ((f.solid ? 1 : 0) << 6) | 0;
         const body = [
-            ...vint(f.directory ? 0x0001 : 0), // file flags: no mtime/crc
+            ...vint((f.directory ? 0x0001 : 0) | (f.crc === undefined ? 0 : 0x0004)), // file flags: no mtime
             ...vint(f.directory ? 0 : f.data.length), // unpacked size
             ...vint(0x20), // attributes
+            ...(f.crc === undefined ? [] : [0, 8, 16, 24].map((shift) => (f.crc! >>> shift) & 255)),
             ...vint(compInfo),
             ...vint(0), // host os
             ...vint(nameBytes.length),
@@ -77,9 +82,9 @@ function buildArchive(files: FileSpec[]): Uint8Array {
         const extra = f.extraGarbage
             ? [0xff, 0xff, 0xff] // a record claiming to run past the header end
             : (f.extra ?? []).flatMap((t) => extraRecord(t));
-        block(2, body, f.directory ? null : f.data, extra);
+        block(2, body, f.directory ? null : f.data, extra, f.split);
     }
-    block(5, [...vint(0)], null); // end of archive
+    block(5, vint(volume?.more ? 1 : 0), null); // end of archive
     return Uint8Array.from(bytes);
 }
 
@@ -184,9 +189,15 @@ describe("helpers", () => {
         expect(isRar(Uint8Array.from([0x50, 0x4b, 0x03, 0x04]))).toBe(false);
     });
 
-    test("volumeName follows a .partN.rar set, preserving digit width", () => {
-        expect(volumeName("game.part01.rar", 1)).toBe("game.part02.rar");
-        expect(volumeName("game.part9.rar", 1)).toBe("game.part10.rar");
-        expect(volumeName("game.rar", 1)).toBeNull();
+    test("joinVolumes takes the checksum of a split file from its last part", () => {
+        const set = [
+            buildArchive([{ name: "a.bin", data: HELLO.slice(0, 4), split: 16, crc: 1 }], { number: 0, more: true }),
+            buildArchive([{ name: "a.bin", data: HELLO.slice(4), split: 8, crc: 2 }], { number: 1, more: false }),
+        ].map((bytes) => parseRar(new BufferSource(bytes)));
+        const [file, ...rest] = joinVolumes(set);
+        expect(rest).toEqual([]);
+        expect(file!.crc32).toBe(2);
+        expect(new TextDecoder().decode(file!.packed.readRangeSync(0, file!.packed.size))).toBe("hello rar");
+        expect(() => joinVolumes(set.slice(0, 1))).toThrow("volume 2 of the set is missing");
     });
 });

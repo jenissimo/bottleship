@@ -2,35 +2,19 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { crc32 } from '../../packages/formats/src/installer/binary';
 import { BufferSource, ZipArchive } from '@bottleship/formats/zip';
 import type { InnoParseResult } from '@bottleship/formats/inno';
 import type { UnpackDecoder } from '@bottleship/formats/unpack';
 import { discoverGogRarParts, planGogRarLayout, installGogRar, synthesizeInstalledGog, packInstalledGog, publishGogBundle } from '../internal/gog-rar';
+import { rar4, rar4Volumes, text } from './helpers/rar4-fixture';
 
-const text = (s: string) => new TextEncoder().encode(s);
-const u16 = (n: number) => [n & 255, n >>> 8 & 255];
-const u32 = (n: number) => [...u16(n), ...u16(n >>> 16)];
 interface File { name: string; body?: string; directory?: boolean; flags?: number; }
-function rar(entries: File[], mainFlags = 0) {
-    const block = (type: number, flags: number, body: number[]) => {
-        const tail = Uint8Array.from([type, ...u16(flags), ...u16(body.length + 7), ...body]);
-        return [...u16(crc32(tail) & 65535), ...tail];
-    };
-    const files = entries.flatMap(e => {
-        const data = text(e.body ?? ''), name = text(e.name);
-        return [...block(0x74, 0x8000 | (e.directory ? 0xe0 : 0) | (e.flags ?? 0),
-            [...u32(data.length), ...u32(data.length), 2, ...u32(crc32(data)), ...u32(0), 29, 0x30,
-                ...u16(name.length), ...u32(e.directory ? 16 : 0), ...name]), ...data];
-    });
-    return Uint8Array.from([0x52, 0x61, 0x72, 0x21, 0x1a, 7, 0,
-        ...block(0x73, mainFlags, [0, 0, 0, 0, 0, 0]), ...files, ...block(0x7b, 0, [])]);
-}
+const rar = (entries: File[]) => rar4(entries.map(e => ({ name: e.name, data: text(e.body ?? ''), dir: e.directory, flags: e.flags })));
 function fixture() {
     const dir = mkdtempSync(join(tmpdir(), 'gog-rar-'));
     const installer = join(dir, 'setup_fixture.exe');
     writeFileSync(installer, 'Inno metadata supplied by the parser fixture');
-    return { dir, installer, part: (number: number, entries: File[], flags = 0) => writeFileSync(join(dir, `setup_fixture-${number}.bin`), rar(entries, flags)) };
+    return { dir, installer, part: (number: number, entries: File[]) => writeFileSync(join(dir, `setup_fixture-${number}.bin`), rar(entries)) };
 }
 const codec = {} as UnpackDecoder; // Stored fixtures never request the real PPM backend.
 const parsed = {
@@ -53,8 +37,8 @@ test('old GOG independent RAR parts install game + support/app overlay, preserve
         ]);
         f.part(2, [{ name: 'support/app/options.ini', body: 'installed bytes' }, { name: 'support/alternative/options.ini', body: 'not the default' }]);
         const parts = discoverGogRarParts(f.installer)!;
-        expect(parts.map(p => p.path.endsWith('-1.bin') || p.path.endsWith('-2.bin'))).toEqual([true, true]);
-        const app = await installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec);
+        expect(parts.map(files => files.length)).toEqual([5, 2]);
+        const app = installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec);
         expect(readFileSync(join(app, 'options.ini'), 'utf8')).toBe('installed bytes');
         expect(existsSync(join(app, '__unpacker'))).toBe(false);
         expect(existsSync(join(app, 'support'))).toBe(false);
@@ -77,15 +61,32 @@ test('old GOG independent RAR parts install game + support/app overlay, preserve
         expect(JSON.parse(new TextDecoder().decode(await zip.readEntry(zip.getEntry('manifest.json')!)))).toEqual(synth.manifest);
         await expect(packInstalledGog(app, output, synth, false)).rejects.toThrow('already exists');
         expect(readFileSync(output)).toEqual(original);
-        await expect(installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec)).rejects.toThrow('already exists');
+        expect(() => installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec)).toThrow('already exists');
     } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test('missing/duplicate parts, true volumes, split members and helper-only layouts are refused before publication', () => {
-    for (const which of ['gap', 'duplicate', 'volume', 'split', 'helpers', 'collision']) {
+test('one archive over several numbered volumes installs like independent ones, and an incomplete set is refused', () => {
+    const f = fixture();
+    try {
+        const data = Uint8Array.from({ length: 5000 }, (_, i) => i);
+        const volumes = rar4Volumes({ name: 'game/data.pak', data }, [100, 4000], [{ name: 'game/game.exe', data: text('game') }], [{ name: 'support/app/options.ini', data: text('installed') }]);
+        const write = (i: number) => writeFileSync(join(f.dir, `setup_fixture-${i + 1}.bin`), volumes[i]!);
+        write(0); write(1);
+        expect(() => discoverGogRarParts(f.installer)).toThrow('volume 3 of the set is missing');
+        write(2);
+        f.part(4, [{ name: 'game/extra.txt', body: 'an archive of its own' }]);
+        const parts = discoverGogRarParts(f.installer)!;
+        const app = installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec);
+        expect(new Uint8Array(readFileSync(join(app, 'data.pak')))).toEqual(data);
+        expect(readdirSync(app).sort()).toEqual(['data.pak', 'extra.txt', 'game.exe', 'options.ini']);
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('missing/duplicate parts, split members and helper-only layouts are refused before publication', () => {
+    for (const which of ['gap', 'duplicate', 'split', 'helpers', 'collision']) {
         const f = fixture();
         try {
-            f.part(which === 'gap' ? 2 : 1, [{ name: which === 'helpers' ? '__unpacker/helper.exe' : 'game/game.exe', body: 'game', flags: which === 'split' ? 1 : 0 }], which === 'volume' ? 1 : 0);
+            f.part(which === 'gap' ? 2 : 1, [{ name: which === 'helpers' ? '__unpacker/helper.exe' : 'game/game.exe', body: 'game', flags: which === 'split' ? 1 : 0 }]);
             if (which === 'duplicate') writeFileSync(join(f.dir, 'setup_fixture-01.bin'), rar([{ name: 'game/other.exe', body: 'x' }]));
             if (which === 'collision') f.part(2, [{ name: 'game/GAME.EXE', body: 'different' }]);
             expect(() => { const parts = discoverGogRarParts(f.installer)!; planGogRarLayout(parts); }).toThrow();
@@ -102,7 +103,7 @@ test('standard Inno BIN siblings are left to the existing Inno path; icons remai
         rmSync(join(f.dir, 'setup_fixture-1.bin'));
         f.part(1, [{ name: 'game/game.exe', body: 'game' }]);
         const parts = discoverGogRarParts(f.installer)!;
-        const app = await installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec);
+        const app = installGogRar(parts, planGogRarLayout(parts), join(f.dir, 'extract'), codec);
         const synth = await synthesizeInstalledGog(app, parsed, {}, {});
         expect(synth.manifest.args).toBe('--icon-argument');
         expect(synth.manifest.entrypoint).toBe('rom/Games/app-installer-name/game.exe');
@@ -119,7 +120,7 @@ test('installation folds parent directory casing and omits absent createDirs', a
         const layout = planGogRarLayout(parts);
         expect(layout.files).toContain('Data/a.bin');
         expect(layout.files).toContain('Data/b.bin');
-        const app = await installGogRar(parts, layout, join(f.dir, 'extract'), codec);
+        const app = installGogRar(parts, layout, join(f.dir, 'extract'), codec);
         expect(readdirSync(app).filter(name => name.toLowerCase() === 'data')).toEqual(['Data']);
         const synth = await synthesizeInstalledGog(app, { ...parsed, directories: [] }, {}, {});
         expect(Object.hasOwn(synth.manifest.emulator as object, 'createDirs')).toBe(false);

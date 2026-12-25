@@ -6,10 +6,10 @@ import { extractVise, parseVise } from '@bottleship/formats/vise';
 import { extractInstallShield3 } from '@bottleship/formats/installshield3';
 import { extractRar4, findRar4, parseRar4 } from '@bottleship/formats/rar';
 import { BufferSource, UnpackDecoder } from '@bottleship/formats/unpack';
-import { decodeRar29 } from '../../packages/formats/src/rar/lz29';
 import { inflateRawSync, inflateViseSync } from '../../packages/formats/src/zip/inflate';
 import { extractInstallerFromFiles } from '@bottleship/repack/container-extract';
 import { detectSource } from '../../src/worker/runtime/filesystem/wgb-build';
+import { decodeRar29 } from './helpers/rar4-fixture';
 
 const text = (s: string) => new TextEncoder().encode(s);
 const u16 = (n: number) => [n & 255, (n >>> 8) & 255];
@@ -63,9 +63,9 @@ test('RAR4 SFX offsets, stored/LZ bytes and CRC agree with the independent trans
         expect(findRar4(bytes)).toBe(64);
         expect(extractRar4(new BufferSource(bytes), 64).get('game.bin')).toEqual(data);
     }
-    expect(decodeRar29(rarLz(text('A'), true), 4)).toEqual(text('AAAA'));
-    expect(() => decodeRar29(rarLz(text('A'), true), 3)).toThrow('invalid match');
-    expect(() => decodeRar29(rarLz(new Uint8Array(), true), 3)).toThrow('invalid match');
+    expect(decodeRar29({ input: rarLz(text('A'), true), size: 4 })).toEqual([text('AAAA')]);
+    expect(() => decodeRar29({ input: rarLz(text('A'), true), size: 3 })).toThrow('invalid match');
+    expect(() => decodeRar29({ input: rarLz(new Uint8Array(), true), size: 3 })).toThrow('invalid match');
 });
 
 test('RAR4 rejects damaged headers, payloads, orphaned solid/encrypted files and unsafe paths', () => {
@@ -83,19 +83,22 @@ test('RAR PPMd/LZ table switches retain the model and unfiltered history (libarc
     await codec.init(await Bun.file(new URL('../../public/unpack-streaming.wasm', import.meta.url)).arrayBuffer());
     const bytes = new Uint8Array(await Bun.file(new URL('./fixtures/rar/ppm-lz.rar.bin', import.meta.url)).arrayBuffer());
     let blocks = 0, closes = 0;
-    const files = extractRar4(new BufferSource(bytes), 0, { createPpmSession: input => {
-        const session = codec.createRarPpmSession(input);
+    const files = extractRar4(new BufferSource(bytes), 0, () => {
+        const session = codec.createRarPpmSession();
         return {
-            decodeBlock: (offset, out, base) => { blocks++; return session.decodeBlock(offset, out, base); },
+            ...session,
+            start: (input, offset) => { blocks++; return session.start(input, offset); },
             close: () => { closes++; session.close(); },
         };
-    } });
+    });
     const data = files.get('ppmd_lzss_conversion_test.txt')!;
     expect(data.length).toBe(241647978); expect(blocks).toBe(3); expect(closes).toBe(1);
     expect(new TextDecoder().decode(data.subarray(data.length - 42))).toBe('gin-bottom: 0in"><BR>\n</P>\n</BODY>\n</HTML>');
-    const invalid = codec.createRarPpmSession(new Uint8Array([0xa7, 255, 0, 0, 0, 0]));
-    try { expect(() => invalid.decodeBlock(0, new Uint8Array(10), 0)).toThrow('model size'); }
-    finally { invalid.close(); }
+    const session = codec.createRarPpmSession();
+    try {
+        expect(() => session.start(new BufferSource(new Uint8Array([0xa7, 255, 0, 0, 0, 0])), 0)).toThrow('model size');
+        expect(() => session.start(new BufferSource(new Uint8Array([0xa7, 1, 0])), 0)).toThrow('decode failed');
+    } finally { session.close(); }
 });
 
 function dcl(data: Uint8Array) {

@@ -16,7 +16,7 @@ export {
 
 // Generic primitives shared by the format readers (inno/freearc/iso/installshield) — the
 // dependency-free core of the module, so the whole `formats/*` group is repo-extractable.
-export { type RandomAccessSource, BufferSource } from "./source";
+export { type RandomAccessSource, type ExtractSink, BufferSource } from "./source";
 export {
     Crc32,
     Md5,
