@@ -79,6 +79,7 @@ import { dwordToFloat } from "../ddraw/dword-float";
 import { legacyDepthBias } from "../ddraw/depth-bias";
 import { mapDepthCompareFunction } from "../ddraw/pipeline-factory";
 import { pixelCenterClipDx, pixelCenterClipDy, withPixelCenterVersion } from "../pixel-center";
+import { contentKeyOfWords } from "../shared/content-key";
 import { buildD3D8PipelineKey, D3D8ShaderRegistry } from "./d3d8-shader-registry";
 import {
     ffpProjectedMask,
@@ -327,24 +328,6 @@ export class D3D8ProgrammableRenderer {
                 out[ffpStageOffset(s) + 4 + 2] = 1;
             }
         }
-    }
-
-    /**
-     * Content hash of `len` uniform words, mirroring d3d9-device.ts's
-     * copyConstantPrefixWithKey. The hybrid path has no SetPixelShaderConstant call to derive
-     * a version from (it's driven by SetRenderState/SetTextureStageState instead), so the
-     * cached-draw-state elision in render-frame.ts needs a real hash of the packed bytes —
-     * a stage-state change between two otherwise-identical draws must not be cached away.
-     */
-    private hashConstants(bits: Uint32Array, len: number): number {
-        let h1 = 0x811c9dc5;
-        let h2 = (0x9e3779b9 ^ len) >>> 0;
-        for (let i = 0; i < len; i++) {
-            const w = bits[i]!;
-            h1 = Math.imul(h1 ^ w, 0x01000193) >>> 0;
-            h2 = (Math.imul(h2 ^ w, 0x85ebca6b) + 0x9e3779b9) >>> 0;
-        }
-        return ((h1 & 0x1fffff) * 0x100000000) + h2;
     }
 
     private ensureTextureSurface(
@@ -612,11 +595,11 @@ export class D3D8ProgrammableRenderer {
         // The synthesized bank follows SetTransform, which bumps no constant version, so its
         // identity for draw-state elision is the packed content itself.
         state.vsVersion = ffpVertex
-            ? this.hashConstants(state.vsBits, vsLen)
+            ? contentKeyOfWords(state.vsBits, vsLen)
             : withPixelCenterVersion(shaders.vsConstantsVersion, dx, dy);
         if (ps) {
             this.packPixelShaderBlock(adapter, shaders, ps, state.psConst, psCVecs, psBankLen, psLen);
-            state.psVersion = this.hashConstants(state.psBits, psLen);
+            state.psVersion = contentKeyOfWords(state.psBits, psLen);
         } else {
             this.packFfpHybridPixelState(adapter, hybridStages, this.ffpHybridBlock);
             state.psConst.fill(0, 0, psLen);
@@ -634,7 +617,7 @@ export class D3D8ProgrammableRenderer {
                 ),
                 8 + FFP_MAX_STAGES * 8,
             );
-            state.psVersion = this.hashConstants(state.psBits, psLen);
+            state.psVersion = contentKeyOfWords(state.psBits, psLen);
         }
 
         const cubeMask = computeCubeMask(ps) | this.boundCubeMask(adapter);
