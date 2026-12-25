@@ -60,6 +60,7 @@ import { registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { registerCrtVc8Exports } from "./crt-vc8";
+import { CTYPE_MASK } from "./crt-char-stubs";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
 import { registerUcrtExports } from "./crt-ucrt";
@@ -601,7 +602,7 @@ export class Msvcrt implements IModule {
         exports["_CrtDumpMemoryLeaks"] = () => 0;
         exports["_assert"] = (ctx, mem, args) => this.crtAssert(mem, args, false);
         exports["_wassert"] = (ctx, mem, args) => this.crtAssert(mem, args, true);
-        exports["_isctype"] = (ctx, mem, args) => this.isctype(args[0] ?? 0, args[1] ?? 0);
+        exports["_isctype"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, args[1] ?? 0);
         exports["exit"] = (ctx, mem, args) => this.exitWithHandlers(args[0] ?? 0);
         // _exit() is the "skip the atexit table" flavour by contract, not an alias.
         exports["_exit"] = (ctx, mem, args) => this.exitProcess(args[0] ?? 0);
@@ -874,17 +875,17 @@ export class Msvcrt implements IModule {
         exports["strerror"] = (ctx, mem, args) => this.strerror(args[0] ?? 0);
 
         // --- Character classification ---
-        exports["isalpha"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002);
-        exports["isdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0004);
-        exports["isspace"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0008);
-        exports["isupper"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0001);
-        exports["islower"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0002);
-        exports["isalnum"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004);
-        exports["isprint"] = (ctx, mem, args) => this.isprint(args[0] ?? 0);
-        exports["ispunct"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0010);
-        exports["isgraph"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004 | 0x0010);
-        exports["iscntrl"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0020);
-        exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0080);
+        exports["isalpha"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isalpha);
+        exports["isdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isdigit);
+        exports["isspace"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isspace);
+        exports["isupper"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isupper);
+        exports["islower"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.islower);
+        exports["isalnum"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isalnum);
+        exports["isprint"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isprint);
+        exports["ispunct"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.ispunct);
+        exports["isgraph"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isgraph);
+        exports["iscntrl"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.iscntrl);
+        exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, CTYPE_MASK.isxdigit);
         exports["isleadbyte"] = () => 0;
         exports["iswalpha"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002);
         exports["iswdigit"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0004);
@@ -1332,6 +1333,12 @@ export class Msvcrt implements IModule {
     /** End the guest process the way the CRT's own fatal paths do. */
     terminateGuestProcess(code: number, reason: string): ThunkResult {
         return this.terminateProcess(code, reason);
+    }
+
+    /** The table _pctype points to: 256 words of character class bits. */
+    getCtypeTableAddr(): number {
+        if (this.pctypeTableAddr === 0) this.ensureRuntimeStorage();
+        return this.pctypeTableAddr;
     }
 
     getCaseTableAddrs(): { lower: number; upper: number } {
@@ -2131,11 +2138,6 @@ export class Msvcrt implements IModule {
         return (this.randSeed >>> 16) & 0x7fff;
     }
 
-    private isctype(ch: number, mask: number): number {
-        const flags = this.computeCtypeFlags(ch & 0xff);
-        return (flags & mask) !== 0 ? 1 : 0;
-    }
-
     /** The CRT's _dosmaperr for a failed open: the Win32 error decides errno, not "ENOENT" for all. */
     private static errnoForOpenFailure(win32Error: number): number {
         if (win32Error === 5 || win32Error === 32) return 13;      // ACCESS_DENIED / SHARING_VIOLATION -> EACCES
@@ -2907,8 +2909,8 @@ export class Msvcrt implements IModule {
         if (ch >= 0x30 && ch <= 0x39) {
             flags |= C_DIGIT | C_HEX;
         }
-        if (ch === 0x20 || ch === 0x09) flags |= C_SPACE | C_BLANK;
-        if (ch === 0x0a || ch === 0x0d || ch === 0x0b || ch === 0x0c) flags |= C_SPACE;
+        if (ch === 0x20) flags |= C_SPACE | C_BLANK;
+        if (ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x0b || ch === 0x0c) flags |= C_SPACE;
         if (ch < 0x20 || ch === 0x7f) flags |= C_CONTROL;
         if (ch >= 0x21 && ch <= 0x7e && (flags & (C_ALPHA | C_DIGIT)) === 0) flags |= C_PUNCT;
         if (ch >= 0x41 && ch <= 0x46) flags |= C_HEX;
@@ -4063,21 +4065,14 @@ export class Msvcrt implements IModule {
 
     // ==================== Character classification ====================
 
+    /** The CRT returns the bits that match, not 1. */
     private ischartype(ch: number, mask: number): number {
-        const flags = this.computeCtypeFlags(ch & 0xff);
-        return (flags & mask) !== 0 ? 1 : 0;
+        return this.computeCtypeFlags(ch & 0xff) & mask;
     }
 
     private iswctype(ch: number, mask: number): number {
         const code = ch & 0xffff;
-        if (code > 0xff) return 0;
-        const flags = this.computeCtypeFlags(code);
-        return (flags & mask) !== 0 ? 1 : 0;
-    }
-
-    private isprint(ch: number): number {
-        const c = ch & 0xff;
-        return (c >= 0x20 && c <= 0x7e) ? 1 : 0;
+        return code > 0xff ? 0 : this.computeCtypeFlags(code) & mask;
     }
 
     // ==================== Memory (new) ====================
