@@ -3,11 +3,9 @@
  */
 
 import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
-import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import { ensureSrwWaitEvent, releaseSrwLock, tryAcquireSrwLock } from "./kernel32/srw-lock";
-import { VaListReader, formatCLazy } from "./crt-format";
 import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
 import { getCPU } from "../core/thunking/thunk-utils";
 import type { Process } from "../core/process";
@@ -25,12 +23,7 @@ export interface Vc9CrtHost {
     exitProcess(code: number): ThunkResult;
     terminateProcess(code: number, reason: string): ThunkResult;
     getcwd(buffer: number, maxLen: number): number;
-    snprintf(args: number[]): number;
-    vsnprintf(dest: number, max: number, fmt: number, va: number): number;
-    strncpy(dest: number, src: number, count: number): number;
-    strncat(dest: number, src: number, count: number): number;
     memmove(dest: number, src: number, count: number): number;
-    sprintf(args: number[]): number;
     computeCtypeFlags(ch: number): number;
     ischartype(ch: number, mask: number): number;
     /** The CRT's _locktable: CRT_LOCK_COUNT SRW locks in guest memory. */
@@ -206,16 +199,6 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         return truncated ? 80 : 0;
     };
 
-    exports["strncat_s"] = (_ctx, _mem, args) => {
-        const dest = args[0] ?? 0;
-        const destSize = args[1] ?? 0;
-        const src = args[2] ?? 0;
-        const count = args[3] ?? 0;
-        if (!dest || destSize === 0) { invalidParam(); return 22; }
-        const existing = host.readCString(dest, destSize).length;
-        if (existing + count >= destSize) { invalidParam(); return 22; }
-        return host.strncat(dest, src, count);
-    };
 
     exports["memmove_s"] = (_ctx, _mem, args) => {
         const dest = args[0] ?? 0;
@@ -227,19 +210,6 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
         return 0;
     };
 
-    exports["vfprintf"] = (_ctx, _mem, args) => {
-        const filePtr = args[0] ?? 0;
-        const fmtPtr = args[1] ?? 0;
-        const vaPtr = args[2] ?? 0;
-        if (!filePtr || !fmtPtr) return -1;
-        const format = host.readCString(fmtPtr, 0x100000);
-        const reader = new VaListReader(vaPtr);
-        const text = formatCLazy(format, reader, (addr, maxLen) => host.readCString(addr, maxLen));
-        Logger.verbose(LogCategory.SYSTEM, `[CRT] vfprintf: ${text.slice(0, 200)}`);
-        return text.length;
-    };
-
-    exports["setbuf"] = () => 0;
 
     exports["_getdrive"] = () => 3;
 

@@ -24,7 +24,7 @@ function read(ptr: number, max = 32768): string {
 }
 const str = (value: string): number => { const ptr = next; next += value.length * 2 + 16; return put(ptr, value); };
 const call = (name: string, ...args: number[]): number => exports[name]!(null as never, mem, args) as number;
-import { registerCrtWideCopyExports } from "../../src/worker/modules/crt-wide-copy";
+import { registerCrtCheckedCopyExports } from "../../src/worker/modules/crt-checked-copy";
 let quietLog: ReturnType<typeof spyOn>, quietError: ReturnType<typeof spyOn>;
 afterEach(() => { quietLog.mockRestore(); quietError.mockRestore(); });
 beforeEach(() => {
@@ -34,7 +34,7 @@ beforeEach(() => {
     quietError = spyOn(Logger, "error").mockImplementation(() => {});
     mem = new Uint8Array(0x10000).fill(0x55); Mem.bind(() => mem);
     errno = 123; next = 0x2000; exports = {};
-    registerCrtWideCopyExports(exports, { setErrno: e => { errno = e; } });
+    registerCrtCheckedCopyExports(exports, { setErrno: e => { errno = e; } });
 });
 for (const name of ["wcscpy_s", "wcscat_s", "wcsncpy_s", "wcsncat_s"]) {
     test(name + " declares a cdecl ABI", () => {

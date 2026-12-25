@@ -18,6 +18,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { fpuGetST, fpuPop, fpuPush, fpuSetST0, xmmGetLowDouble, xmmSetLowDouble } from "../core/fpu-helper";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
+import { besselJ } from "./crt-bessel";
 
 export interface CrtMathHost {
     process: Process;
@@ -181,6 +182,9 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
         fpuPush(host.process.v86, result);
         return 0;
     };
+
+    exports["_j0"] = (_c, _m, a) => mathUnary((x) => besselJ(0, x), a[0] ?? 0, a[1] ?? 0);
+    exports["_j1"] = (_c, _m, a) => mathUnary((x) => besselJ(1, x), a[0] ?? 0, a[1] ?? 0);
 
     exports["fmod"] = (_c, _m, a) => {
         const x = host.u32PairToDouble(a[0] ?? 0, a[1] ?? 0);

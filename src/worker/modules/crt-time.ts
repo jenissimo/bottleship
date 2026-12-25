@@ -18,13 +18,19 @@ import { System } from "../core/system";
 import { WAIT_BLOCKED_NO_SWITCH } from "../core/scheduler/types";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
+import { clearCrtText, NARROW, WIDE, writeCrtText, type CrtText } from "./crt-text";
 
 export interface CrtTimeHost {
     process: Process;
     writeUint16(addr: number, value: number): void;
     writeCString(ptr: number, value: string): void;
-    writeWString(ptr: number, value: string, maxChars?: number): void;
+    setErrno(code: number): void;
+    /** The CRT's _timezone, in minutes. */
+    timezoneMinutes(): number;
 }
+
+const EINVAL = 22;
+const ERANGE = 34;
 
 const WDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -113,18 +119,22 @@ export function registerCrtTimeExports(exports: Record<string, ThunkImplementati
         return 0;
     };
 
-    exports["_ftime"] = (_c, _m, a) => {
-        const ptr = a[0] ?? 0;
-        if (!ptr) return 0;
-        const now = Date.now();
-        const seconds = Math.floor(now / 1000) >>> 0;
-        const millis = now % 1000;
-        Mem.writeUint32(ptr, seconds);
-        host.writeUint16(ptr + 4, millis);
-        host.writeUint16(ptr + 6, 0);
-        host.writeUint16(ptr + 8, 0);
+    /** struct _timeb: time_t (32 or 64 bits), milliseconds, minutes west of UTC, daylight saving flag. */
+    const ftime = (time64: boolean): ThunkImplementation => (_c, _m, a) => {
+        const ptr = (a[0] ?? 0) >>> 0;
+        if (!ptr) { host.setErrno(EINVAL); return EINVAL; }
+        const now = Date.now(), seconds = Math.floor(now / 1000);
+        Mem.writeUint32(ptr, seconds >>> 0);
+        if (time64) Mem.writeUint32(ptr + 4, Math.floor(seconds / 0x100000000));
+        const rest = ptr + (time64 ? 8 : 4);
+        host.writeUint16(rest, now % 1000);
+        host.writeUint16(rest + 2, host.timezoneMinutes() & 0xffff);
+        // The browser reports the current offset, daylight saving included, and not whether it is in effect.
+        host.writeUint16(rest + 4, 0);
         return 0;
     };
+    exports["_ftime"] = exports["_ftime32"] = exports["_ftime32_s"] = ftime(false);
+    exports["_ftime64"] = exports["_ftime64_s"] = ftime(true);
 
     exports["difftime"] = (_c, _m, a) => {
         // Win32 time_t is 32-bit; difftime(time_t t1, time_t t0) — the first two
@@ -289,47 +299,38 @@ export function registerCrtTimeExports(exports: Record<string, ThunkImplementati
         return 0;
     };
 
-    exports["_strdate"] = (_c, _m, a) => {
-        const buffer = a[0] ?? 0;
-        if (!buffer) return 0;
+    const two = (value: number): string => String(value % 100).padStart(2, "0");
+    const currentDate = (): string => {
         const now = new Date();
-        const mm = String(now.getMonth() + 1).padStart(2, "0");
-        const dd = String(now.getDate()).padStart(2, "0");
-        const yy = String(now.getFullYear() % 100).padStart(2, "0");
-        host.writeCString(buffer, `${mm}/${dd}/${yy}`);
-        return buffer >>> 0;
+        return `${two(now.getMonth() + 1)}/${two(now.getDate())}/${two(now.getFullYear())}`;
     };
-
-    exports["_strtime"] = (_c, _m, a) => {
-        const buffer = a[0] ?? 0;
-        if (!buffer) return 0;
+    const currentTime = (): string => {
         const now = new Date();
-        const hh = String(now.getHours()).padStart(2, "0");
-        const mm = String(now.getMinutes()).padStart(2, "0");
-        const ss = String(now.getSeconds()).padStart(2, "0");
-        host.writeCString(buffer, `${hh}:${mm}:${ss}`);
-        return buffer >>> 0;
+        return `${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}`;
     };
-
-    exports["_wstrdate"] = (_c, _m, a) => {
-        const buffer = a[0] ?? 0;
+    const stamp = (form: CrtText, text: () => string): ThunkImplementation => (ctx, mem, a) => {
+        const buffer = (a[0] ?? 0) >>> 0;
         if (!buffer) return 0;
-        const now = new Date();
-        const mm = String(now.getMonth() + 1).padStart(2, "0");
-        const dd = String(now.getDate()).padStart(2, "0");
-        const yy = String(now.getFullYear() % 100).padStart(2, "0");
-        host.writeWString(buffer, `${mm}/${dd}/${yy}`);
-        return buffer >>> 0;
+        return writeCrtText(ctx, mem, form, buffer, form.units(text())) ?? buffer;
     };
-
-    exports["_wstrtime"] = (_c, _m, a) => {
-        const buffer = a[0] ?? 0;
-        if (!buffer) return 0;
-        const now = new Date();
-        const hh = String(now.getHours()).padStart(2, "0");
-        const mm = String(now.getMinutes()).padStart(2, "0");
-        const ss = String(now.getSeconds()).padStart(2, "0");
-        host.writeWString(buffer, `${hh}:${mm}:${ss}`);
-        return buffer >>> 0;
+    const checkedStamp = (form: CrtText, text: () => string): ThunkImplementation => (ctx, mem, a) => {
+        const buffer = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
+        if (!buffer || !size) { host.setErrno(EINVAL); return EINVAL; }
+        const units = form.units(text());
+        if (units.length >= size) {
+            const fault = clearCrtText(ctx, mem, form, buffer);
+            if (fault) return fault;
+            host.setErrno(ERANGE);
+            return ERANGE;
+        }
+        return writeCrtText(ctx, mem, form, buffer, units) ?? 0;
     };
+    exports["_strdate"] = stamp(NARROW, currentDate);
+    exports["_strtime"] = stamp(NARROW, currentTime);
+    exports["_wstrdate"] = stamp(WIDE, currentDate);
+    exports["_wstrtime"] = stamp(WIDE, currentTime);
+    exports["_strdate_s"] = checkedStamp(NARROW, currentDate);
+    exports["_strtime_s"] = checkedStamp(NARROW, currentTime);
+    exports["_wstrdate_s"] = checkedStamp(WIDE, currentDate);
+    exports["_wstrtime_s"] = checkedStamp(WIDE, currentTime);
 }

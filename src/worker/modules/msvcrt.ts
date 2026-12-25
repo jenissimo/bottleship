@@ -43,6 +43,8 @@ import { CI_X87_LEAVES, registerCrtMathExports } from "./crt-math";
 import { captureCrtTimeStatics, registerCrtTimeExports, resetCrtTimeStatics, restoreCrtTimeStatics, type CrtTimeStatics } from "./crt-time";
 import { registerCrtStringExports, type CrtStringState } from "./crt-string";
 import { registerCrtMbExports } from "./crt-mb";
+import { registerCrtSignalExports, NO_SIGNALS, type CrtSignalState, type CrtSignalStatics } from "./crt-signal";
+import { NARROW, WIDE } from "./crt-text";
 import { registerLegacyCrtStringExports } from "./crt-legacy-strings";
 import { registerMsvcrtTimeLocaleExports } from "./msvcrt-time-locale";
 import { MsvcrtTimezoneState } from "./msvcrt-timezone";
@@ -54,7 +56,7 @@ import { captureCrtConvStatics, registerCrtConvExports, resetCrtConvStatics, res
 import { registerCrtCheckedPathExports } from "./crt-checked-path";
 import { registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
-import { registerCrtWideCopyExports } from "./crt-wide-copy";
+import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
@@ -104,7 +106,7 @@ export const MSVCRT_FIELDS = {
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
     encodedNullAddr: 'derive', hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
     localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
-    stringState: 'host', vc9AbiState: 'host',
+    sbhThreshold: 'save', stringState: 'host', vc9AbiState: 'host', signalState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
 
 export interface MsvcrtState {
@@ -117,6 +119,8 @@ export interface MsvcrtState {
     newMode: number;
     strerrorBuf: number;
     lockTable: number;
+    sbhThreshold: number;
+    signals: CrtSignalStatics;
     crtDbgFlag: number;
     controlFpDnBits: number;
     tempnamCounter: number;
@@ -154,11 +158,13 @@ export const MSVCRT_SCHEMA = {
     cvtBufferRow: ['threadId', 'address'],
     environment: stateKeys<CrtEnvironmentState>({ entries: true, narrow: true, wide: true }),
     environmentBlock: ['ptr', 'values'],
+    signals: stateKeys<CrtSignalStatics>({ handlers: true, purecallHandler: true }),
+    signalRow: ['signal', 'handler'],
     time: stateKeys<CrtTimeStatics>({ gmtimeBuf: true, localtimeBuf: true, ctimeBuf: true }),
     vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true, asctimeBuf: true, localtime64Buf: true }),
     state: stateKeys<MsvcrtState>({
         randSeed: true, envpVectorAddr: true, tmpnamBuf: true, appType: true, userMathErrHandler: true, newHandlerPtr: true,
-        newMode: true, strerrorBuf: true, lockTable: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
+        newMode: true, strerrorBuf: true, lockTable: true, sbhThreshold: true, signals: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
         fdNext: true, crtAllocations: true, localeAddr: true, currentLocale: true, lconvAddr: true, nextFilePtr: true,
         useRealFileStructs: true, environment: true, strtok: true, umask: true, time: true, cvtBuffers: true, vc9Io: true,
         bootAddresses: true, files: true, streams: true,
@@ -166,6 +172,10 @@ export const MSVCRT_SCHEMA = {
     file: stateKeys<SavedCrtFile>({ path: true, position: true, access: true, source: true, sequential: true }),
     stream: stateKeys<SavedCrtStream>({ fd: true, ungetChar: true, ungetWide: true, wideRead: true, text: true, eof: true, err: true, structPtr: true, bufPtr: true, own: true }),
 };
+
+/** What a snapshot of version 3 or older does not have. */
+// @transient(constant)
+const ADDED_IN_4 = { sbhThreshold: 0, signals: NO_SIGNALS as unknown as SaveValue };
 
 export class Msvcrt implements IModule {
     name = "msvcrt";
@@ -211,6 +221,9 @@ export class Msvcrt implements IModule {
     private newMode = 0;
     private strerrorBuf = 0;
     private lockTable = 0;
+    /** The small-block heap is a choice of allocator the program cannot see, so only its setting is kept. */
+    private sbhThreshold = 0;
+    private static readonly MAX_SBH_THRESHOLD = 1016;
     private timezoneState: MsvcrtTimezoneState | null = null;
     /** tmpfile() streams: the file is deleted when that stream closes or the process exits. */
     private temporaryFiles = new Map<string, { vfs: VirtualFileSystem; owner: MsvcrtFileStream; deleting?: Promise<void> }>();
@@ -307,6 +320,7 @@ export class Msvcrt implements IModule {
     private bsearchCodeAddr = 0;
     private readonly crtAllocations = new Map<number, number>();
     private stringState: CrtStringState | null = null;
+    private signalState: CrtSignalState | null = null;
     private vc9AbiState: Vc9AbiState | null = null;
 
     captureSavestate(): MsvcrtState {
@@ -337,6 +351,8 @@ export class Msvcrt implements IModule {
             newMode: this.newMode,
             strerrorBuf: this.strerrorBuf,
             lockTable: this.lockTable,
+            sbhThreshold: this.sbhThreshold,
+            signals: this.signalState?.capture() ?? NO_SIGNALS,
             crtDbgFlag: this.crtDbgFlag,
             controlFpDnBits: this.controlFpDnBits,
             tempnamCounter: this.tempnamCounter,
@@ -383,6 +399,8 @@ export class Msvcrt implements IModule {
         this.newMode = s.newMode;
         this.strerrorBuf = s.strerrorBuf;
         this.lockTable = s.lockTable;
+        this.sbhThreshold = s.sbhThreshold;
+        this.signalState?.restore(s.signals);
         this.crtDbgFlag = s.crtDbgFlag;
         this.controlFpDnBits = s.controlFpDnBits;
         this.tempnamCounter = s.tempnamCounter;
@@ -429,10 +447,11 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 3, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            id: 'msvcrt', version: 4, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
             migrations: {
-                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0 }) },
-                2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0 }) },
+                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0, ...ADDED_IN_4 }) },
+                2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0, ...ADDED_IN_4 }) },
+                3: { schemaHash: '38e054dda3e267b5', migrate: saved => ({ ...(saved as Record<string, SaveValue>), ...ADDED_IN_4 }) },
             },
             capture: () => {
                 try {
@@ -493,7 +512,8 @@ export class Msvcrt implements IModule {
         exports["wcsstr"] = (ctx, mem, args) => { if (this.dbgStrCap) this._dbgCapCaller('wcsstr', ctx, mem, args[1] ?? 0); return this.wcsstr(args[0] ?? 0, args[1] ?? 0); };
         exports["_wcsicmp"] = (ctx, mem, args) => { if (this.dbgStrCap) this._dbgCapCaller('_wcsicmp', ctx, mem, args[0] ?? 0); return this.wcsicmp(args[0] ?? 0, args[1] ?? 0); };
         exports["_wcsnicmp"] = (ctx, mem, args) => this.wcsnicmp(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-        exports["_wcsupr"] = (ctx, mem, args) => this.wcsupr(args[0] ?? 0);
+        exports["_wcsupr"] = (ctx, mem, args) => this.wideCase(args[0] ?? 0, 0x61, -0x20);
+        exports["_wcslwr"] = (ctx, mem, args) => this.wideCase(args[0] ?? 0, 0x41, 0x20);
         exports["_strlwr"] = (ctx, mem, args) => this.strlwr(args[0] ?? 0);
         exports["_strdup"] = (ctx, mem, args) => this.strdup(args[0] ?? 0);
         exports["_strdup_dbg"] = (ctx, mem, args) => this.strdup(args[0] ?? 0);
@@ -503,6 +523,8 @@ export class Msvcrt implements IModule {
         exports["printf"] = (ctx, mem, args) => this.printf(args);
         exports["sscanf"] = (ctx, mem, args) => this.sscanf(args);
         exports["sscanf_s"] = (ctx, mem, args) => this.sscanf(args, true);
+        exports["_snscanf"] = (ctx, mem, args) => this.sscanf(args, false, true);
+        exports["_snscanf_s"] = (ctx, mem, args) => this.sscanf(args, true, true);
         exports["fscanf"] = (ctx, mem, args) => this.fscanf(args);
         // setbuf/setvbuf — buffering is internal to our VFS; accept and no-op.
         exports["setbuf"] = () => 0;
@@ -516,7 +538,8 @@ export class Msvcrt implements IModule {
             process: this.process,
             writeUint16: (addr, value) => this.writeUint16(addr, value),
             writeCString: (ptr, value) => this.writeCString(ptr, value),
-            writeWString: (ptr, value, maxChars) => this.writeWString(ptr, value, maxChars),
+            setErrno: (e) => { this.setErrno(e); },
+            timezoneMinutes: () => Math.trunc(((Mem.readUint32(this.timezoneState!.timezone) ?? 0) | 0) / 60),
         });
 
         // /GZ stack-check stub — no-op in HLE (release builds omit calls).
@@ -602,8 +625,7 @@ export class Msvcrt implements IModule {
             setFpuStatusWord(v86, 0);
             return prior;
         };
-        exports["_vsnwprintf"] = (ctx, mem, args) =>
-            this.vsnwprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
+        exports["_vsnwprintf"] = (ctx, mem, args) => this.countedPrintf(args, new VaListReader((args[3] ?? 0) >>> 0), true);
 
         exports["_open"] = (ctx, mem, args) => this.open(args[0] ?? 0, args[1] ?? 0);
         exports["_wopen"] = (ctx, mem, args) => this.open(args[0] ?? 0, args[1] ?? 0, true);
@@ -651,12 +673,13 @@ export class Msvcrt implements IModule {
             setErrno: (e) => { this.setErrno(e); },
         });
 
-        registerCrtWideCopyExports(exports, { setErrno: (e) => { this.setErrno(e); } });
+        registerCrtCheckedCopyExports(exports, { setErrno: (e) => { this.setErrno(e); } });
 
         // --- String functions (see crt-string.ts) ---
         this.stringState = registerCrtStringExports(exports, {
             readCString: (p, max) => this.readCString(p, max),
             compareCString: (a, b, ci, n) => this.compareCString(a, b, ci, n),
+            setErrno: (e) => { this.setErrno(e); },
         });
 
         registerCrtMbExports(exports, {
@@ -675,6 +698,7 @@ export class Msvcrt implements IModule {
             readWString: (p, max) => this.readWString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
             writeUint16: (addr, value) => this.writeUint16(addr, value),
+            hasCLocale: () => this.currentLocale === "C",
             caseLowerTableAddr: () => this.caseLowerTableAddr,
             caseUpperTableAddr: () => this.caseUpperTableAddr,
         });
@@ -686,9 +710,9 @@ export class Msvcrt implements IModule {
         });
 
         // --- Formatted output ---
-        exports["_vsnprintf"] = (ctx, mem, args) => this.vsnprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
+        exports["_vsnprintf"] = (ctx, mem, args) => this.countedPrintf(args, new VaListReader((args[3] ?? 0) >>> 0), false);
         exports["vsprintf"] = (ctx, mem, args) => this.vsprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-        exports["_snprintf"] = (ctx, mem, args) => this.snprintf(args);
+        exports["_snprintf"] = (ctx, mem, args) => this.countedPrintf(args, new ArrayVaListReader(args, 3), false);
 
         // --- Path/directory — see crt-path.ts ---
         // (also registers _access/_mkdir/_splitpath/_tempnam and the EACCES stubs)
@@ -784,12 +808,16 @@ export class Msvcrt implements IModule {
             System.getInstance().scheduler.exitThread(retCode);
             return { value: 0, terminated: true, stackCleanup: 4 };
         };
-        exports["signal"] = () => 0;
+        this.signalState = registerCrtSignalExports(exports, {
+            process: this.process,
+            setErrno: (e) => { this.setErrno(e); },
+            terminateProcess: (c, r) => this.terminateProcess(c, r),
+            endProcessAfterChain: (c) => this.endProcessAfterChain(c),
+        });
         exports["perror"] = (ctx, mem, args) => {
             this.perror(args[0] ?? 0);
             return 0;
         };
-        exports["abort"] = () => this.terminateProcess(3, "msvcrt: abort() called");
         exports["_kbhit"] = () => 0; // no keyboard input pending
         exports["_getch"] = () => 0;
 
@@ -800,6 +828,8 @@ export class Msvcrt implements IModule {
         exports["_fsopen"] = (ctx, mem, args) => this.fopen(args[0] ?? 0, args[1] ?? 0);
         exports["_wfsopen"] = (ctx, mem, args) => this.wfopen(args[0] ?? 0, args[1] ?? 0);
         exports["_wfopen"] = (ctx, mem, args) => this.wfopen(args[0] ?? 0, args[1] ?? 0);
+        exports["fopen_s"] = (ctx, mem, args) => this.openChecked(args[0] ?? 0, () => this.fopen(args[1] ?? 0, args[2] ?? 0));
+        exports["_wfopen_s"] = (ctx, mem, args) => this.openChecked(args[0] ?? 0, () => this.wfopen(args[1] ?? 0, args[2] ?? 0));
         exports["wfopen"] = exports["_wfopen"];
         exports["fclose"] = (ctx, mem, args) => this.fclose(args[0] ?? 0);
         exports["fread"] = (ctx, mem, args) => this.fread(ctx, mem, args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
@@ -812,6 +842,8 @@ export class Msvcrt implements IModule {
         exports["fseek"] = (ctx, mem, args) => this.fseek(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["ftell"] = (ctx, mem, args) => this.ftell(args[0] ?? 0);
         exports["fflush"] = () => 0;
+        // Writes are not buffered, so all that is left is the answer: the number of open streams.
+        exports["_flushall"] = () => 3 + [...this.fileStreams.keys()].filter((file) => this.stdStreamIndex(file) < 0).length;
         exports["fprintf"] = (ctx, mem, args) => this.fprintf(args);
         exports["vfprintf"] = (ctx, mem, args) => this.vfprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
         exports["feof"] = (ctx, mem, args) => this.feof_fn(args[0] ?? 0);
@@ -849,6 +881,7 @@ export class Msvcrt implements IModule {
         exports["isalnum"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004);
         exports["isprint"] = (ctx, mem, args) => this.isprint(args[0] ?? 0);
         exports["ispunct"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0010);
+        exports["isgraph"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004 | 0x0010);
         exports["iscntrl"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0020);
         exports["isxdigit"] = (ctx, mem, args) => this.ischartype(args[0] ?? 0, 0x0080);
         exports["isleadbyte"] = () => 0;
@@ -856,6 +889,7 @@ export class Msvcrt implements IModule {
         exports["iswdigit"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0004);
         exports["iswalnum"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004);
         exports["iswpunct"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0010);
+        exports["iswgraph"] = (ctx, mem, args) => this.iswctype(args[0] ?? 0, 0x0100 | 0x0001 | 0x0002 | 0x0004 | 0x0010);
 
         // --- Memory ---
         exports["_msize"] = (ctx, mem, args) => this.msize(args[0] ?? 0);
@@ -863,6 +897,13 @@ export class Msvcrt implements IModule {
         exports["__msize"] = (ctx, mem, args) => this.msize(args[0] ?? 0);
         exports["_expand"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
         exports["__expand"] = (ctx, mem, args) => this.realloc(args[0] ?? 0, args[1] ?? 0);
+        exports["_set_sbh_threshold"] = (ctx, mem, args) => {
+            const threshold = (args[0] ?? 0) >>> 0;
+            if (threshold > Msvcrt.MAX_SBH_THRESHOLD) return 0;
+            this.sbhThreshold = (threshold + 15) & ~15;
+            return 1;
+        };
+        exports["_get_sbh_threshold"] = () => this.sbhThreshold;
         exports["_heapmin"] = () => 0;
         exports["__heapmin"] = () => 0;
         exports["_heapadd"] = () => -1;
@@ -880,7 +921,12 @@ export class Msvcrt implements IModule {
         // VC8 stopped exporting `_iob` as DATA and made stdin/stdout/stderr call this
         // instead; it returns the same array base, so `stdout` is __iob_func() + 1*sizeof(FILE).
         exports["__iob_func"] = () => this.iobAddr >>> 0;
-        exports["freopen"] = (ctx, mem, args) => this.freopen(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+        exports["freopen"] = (ctx, mem, args) => this.freopen(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, false);
+        exports["_wfreopen"] = (ctx, mem, args) => this.freopen(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, true);
+        exports["freopen_s"] = (ctx, mem, args) =>
+            this.openChecked(args[0] ?? 0, () => this.freopen(args[1] ?? 0, args[2] ?? 0, args[3] ?? 0, false));
+        exports["_wfreopen_s"] = (ctx, mem, args) =>
+            this.openChecked(args[0] ?? 0, () => this.freopen(args[1] ?? 0, args[2] ?? 0, args[3] ?? 0, true));
         exports["tmpnam"] = (ctx, mem, args) => this.tmpnam(args[0] ?? 0);
         // No command processor exists here. system(NULL) asks whether one does — "no" is 0;
         // any actual command fails, which is -1, NOT a silent success the caller acts on.
@@ -905,8 +951,7 @@ export class Msvcrt implements IModule {
             timezoneName: isDst => { this.timezoneState!.tzset(); return this.timezoneState!.name(isDst); },
             setErrno: value => { this.setErrno(value); },
         });
-        exports["_snwprintf"] = (ctx, mem, args) =>
-            this.vsnwprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
+        exports["_snwprintf"] = (ctx, mem, args) => this.countedPrintf(args, new ArrayVaListReader(args, 3), true);
         exports["swprintf"] = (ctx, mem, args) => this.swprintf(args);
 
         exports["_onexit"]             = (ctx, mem, args) => this.registerExitHandler(args[0] ?? 0);
@@ -920,7 +965,6 @@ export class Msvcrt implements IModule {
             process: this.process,
             terminateProcess: (c, r) => this.terminateProcess(c, r),
         });
-        exports["_purecall"]           = () => { Logger.error(LogCategory.SYSTEM, "msvcrt: pure virtual function call"); return 0; };
         registerRttiExports(exports, {
             throwBadCast: () => this.terminateProcess(3, "msvcrt: bad_cast from __RTDynamicCast"),
             throwBadTypeid: () => this.terminateProcess(3, "msvcrt: bad_typeid from __RTtypeid"),
@@ -976,12 +1020,7 @@ export class Msvcrt implements IModule {
             exitProcess: (c) => this.exitProcess(c),
             terminateProcess: (c, r) => this.terminateProcess(c, r),
             getcwd: (b, m) => pathFns.getcwd(b, m),
-            snprintf: (a) => this.snprintf(a),
-            vsnprintf: (d, m, f, v) => this.vsnprintf(d, m, f, v),
-            strncpy: (d, s, c) => this.strncpy(d, s, c),
-            strncat: (d, s, c) => this.strncat(d, s, c),
             memmove: (d, s, c) => this.memmove(d, s, c),
-            sprintf: (a) => this.sprintf(a),
             computeCtypeFlags: (ch) => this.computeCtypeFlags(ch),
             ischartype: (ch, mask) => this.ischartype(ch, mask),
             lockTable: () => this.lockTable ||= this.allocateLockTable(),
@@ -1015,12 +1054,7 @@ export class Msvcrt implements IModule {
             formatWide: (fmt, reader) => this.formatWide(fmt, reader),
             setErrno: (e) => this.setErrno(e),
             terminateProcess: (c, r) => this.terminateProcess(c, r),
-            endProcessAfterChain: (c) => {
-                Logger.log(LogCategory.SYSTEM, `msvcrt: quick_exit(0x${(c >>> 0).toString(16)}) chain done`);
-                this.beginProcessExit(c >>> 0);
-                this.process.dispatcher.parkTerminatedThreadAtSpinLoop();
-                return null;
-            },
+            endProcessAfterChain: (c) => this.endProcessAfterChain(c),
             setAppType: (t) => this.setAppType(t),
             registerExitHandler: (fn) => this.registerExitHandler(fn) !== 0,
             stdioFile: (i) => this.stdioFile(i),
@@ -1041,6 +1075,8 @@ export class Msvcrt implements IModule {
         this.newMode = 0;
         this.strerrorBuf = 0;
         this.lockTable = 0;
+        this.sbhThreshold = 0;
+        this.signalState?.restore(NO_SIGNALS);
         this.crtDbgFlag = 0;
         this.tempnamCounter = 0;
         this.exitHandlers.length = 0;
@@ -1656,6 +1692,14 @@ export class Msvcrt implements IModule {
         return target;
     }
 
+    /** The last step of a callback chain that ends the process: there is no caller to return to. */
+    private endProcessAfterChain(exitCode: number): null {
+        Logger.log(LogCategory.SYSTEM, `msvcrt: callback chain done, exit code 0x${(exitCode >>> 0).toString(16)}`);
+        this.beginProcessExit(exitCode >>> 0);
+        this.process.dispatcher.parkTerminatedThreadAtSpinLoop();
+        return null;
+    }
+
     /** Terminating half of exit(), shared with the atexit chain's terminal step. */
     private beginProcessExit(exitCode: number): void {
         // CRT termination ends every thread in this process, while children survive.
@@ -1705,9 +1749,7 @@ export class Msvcrt implements IModule {
         let ran = 0;
         const finish = (): null => {
             Logger.log(LogCategory.SYSTEM, `msvcrt.exit: atexit chain done (${ran} handler(s) ran)`);
-            this.beginProcessExit(exitCode);
-            this.process.dispatcher.parkTerminatedThreadAtSpinLoop();
-            return null;
+            return this.endProcessAfterChain(exitCode);
         };
         // Pop rather than iterate a snapshot: a handler may register another one, and
         // the CRT runs those too. The cap bounds a handler that re-registers itself.
@@ -2054,15 +2096,18 @@ export class Msvcrt implements IModule {
         return text.length;
     }
 
-    private sscanf(args: number[], secure = false): number {
+    /** (input, [length,] format, ...): the counted forms look at no more than `length` characters. */
+    private sscanf(args: number[], secure = false, counted = false): number {
+        const formatIndex = counted ? 2 : 1;
         const inputPtr = args[0] ?? 0;
-        const fmtPtr = args[1] ?? 0;
-        if (!inputPtr || !fmtPtr) return 0;
+        const fmtPtr = args[formatIndex] ?? 0;
+        if (!inputPtr || !fmtPtr) { this.setErrno(22); return -1; } // EINVAL, EOF
+        const length = counted ? (args[1] ?? 0) >>> 0 : 0x100000;
         // Route through the faithful streaming scanf core (crt-scanf.ts): %d/%i/%u/%x/%o/%p/%f/%lf/
         // %s/%c/%[scanset]/%n, width, '*' suppression, length modifiers, literal/whitespace matching.
-        const input = this.readCString(inputPtr, 0x100000);
+        const input = length ? this.readCString(inputPtr, length) : "";
         const format = this.readCString(fmtPtr, 0x100000);
-        const { assigned, eof } = scanfCore(input, format, args, 2, secure);
+        const { assigned, eof } = scanfCore(input, format, args, formatIndex + 1, secure);
         // C: EOF (-1) when input runs out before the first conversion; otherwise the assigned count.
         return eof && assigned === 0 ? -1 : assigned;
     }
@@ -2611,13 +2656,14 @@ export class Msvcrt implements IModule {
         return this.compareWString(aPtr, bPtr, true, count >>> 0);
     }
 
-    private wcsupr(ptr: number): number {
+    /** Moves the ASCII letters that start at `firstLetter` by `shift`, as the "C" locale does. */
+    private wideCase(ptr: number, firstLetter: number, shift: number): number {
         if (!ptr) return 0;
         for (let i = 0; i < Msvcrt.MAX_WIDE_SCAN_CHARS; i++) {
             const ch = Mem.readUint16(ptr + i * 2) ?? 0;
             if (ch === 0) break;
-            if (ch >= 0x61 && ch <= 0x7a) {
-                this.writeUint16(ptr + i * 2, ch - 0x20);
+            if (ch >= firstLetter && ch < firstLetter + 26) {
+                this.writeUint16(ptr + i * 2, ch + shift);
             }
         }
         return ptr >>> 0;
@@ -2657,42 +2703,6 @@ export class Msvcrt implements IModule {
             (addr, maxLen) => this.readCString(addr, maxLen),
             { wide: true, readWString: (addr, maxChars) => this.readWString(addr, maxChars) }
         );
-    }
-
-    private vsnwprintf(buffer: number, count: number, formatPtr: number, argListPtr: number): number {
-        if (!buffer || !count || !formatPtr) return -1;
-        const maxChars = count >>> 0;
-        const format = this.readWString(formatPtr, Msvcrt.MAX_WIDE_SCAN_CHARS);
-
-        // Fast path: no format specifiers at all — just copy the string directly
-        if (format.indexOf('%') === -1) {
-            if (format.length >= maxChars) {
-                this.writeWString(buffer, format.slice(0, maxChars - 1), maxChars);
-                return -1;
-            }
-            this.writeWString(buffer, format, maxChars);
-            return format.length;
-        }
-
-        const out = this.formatWide(format, new VaListReader(argListPtr >>> 0));
-
-        // Always log _vsnwprintf output for runtime text diagnostics.
-        // Escape CR/LF to keep logs single-line and cap very long lines.
-        const escapedOut = out.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
-        const preview = escapedOut.length > 512 ? `${escapedOut.slice(0, 512)}...` : escapedOut;
-        const willTruncate = out.length >= maxChars;
-        Logger.log(
-            LogCategory.THUNK,
-            `_vsnwprintf: len=${out.length} cap=${maxChars} truncated=${willTruncate ? 1 : 0} text="${preview}"`
-        );
-
-
-        if (out.length >= maxChars) {
-            this.writeWString(buffer, out.slice(0, maxChars - 1), maxChars);
-            return -1;
-        }
-        this.writeWString(buffer, out, maxChars);
-        return out.length;
     }
 
     /**
@@ -3059,23 +3069,6 @@ export class Msvcrt implements IModule {
 
     // ==================== Formatted output (new) ====================
 
-    private vsnprintf(dest: number, count: number, fmtPtr: number, vaList: number): number {
-        if (!dest || !fmtPtr) return -1;
-        const max = count >>> 0;
-        if (max === 0) return -1;
-        const format = this.readCString(fmtPtr, 0x100000);
-        const reader = vaList ? new VaListReader(vaList) : new VaListReader(0);
-        const text = formatCLazy(format, reader, (addr, maxLen) => this.readCString(addr, maxLen));
-        const bytes = encodeAnsi(text);
-        if (bytes.length < max) {
-            Mem.writeBytes(dest, bytes);
-            Mem.writeBytes(dest + bytes.length, new Uint8Array([0]));
-            return bytes.length | 0;
-        }
-        Mem.writeBytes(dest, bytes.subarray(0, max));
-        return -1;
-    }
-
     private vsprintf(dest: number, fmtPtr: number, vaList: number): number {
         if (!dest || !fmtPtr) return -1;
         const format = this.readCString(fmtPtr, 0x100000);
@@ -3087,26 +3080,27 @@ export class Msvcrt implements IModule {
         return text.length;
     }
 
-    private snprintf(args: number[]): number {
-        const dest = args[0] ?? 0;
-        const count = args[1] ?? 0;
+    /**
+     * (buffer, count, format, ...): _snprintf and its relatives. The terminator is only written when
+     * there is room for it, and without a buffer the result is the length the text would have.
+     */
+    private countedPrintf(args: number[], reader: VaListReader | ArrayVaListReader, wide: boolean): number {
+        const dest = (args[0] ?? 0) >>> 0;
+        const count = (args[1] ?? 0) >>> 0;
         const fmtPtr = args[2] ?? 0;
-        if (!dest || !fmtPtr) return -1;
-        const max = count >>> 0;
-        if (max === 0) return -1;
-        const format = this.readCString(fmtPtr, 0x100000);
-        const reader = new ArrayVaListReader(args, 3);
-        const text = formatCLazy(format, reader, (addr, maxLen) => this.readCString(addr, maxLen));
-        const bytes = encodeAnsi(text);
-        if (bytes.length < max) {
-            Mem.writeBytes(dest, bytes);
-            Mem.writeBytes(dest + bytes.length, new Uint8Array([0]));
-            return bytes.length | 0;
-        }
-        Mem.writeBytes(dest, bytes.subarray(0, max));
-        return -1;
+        if (!fmtPtr || (!dest && count)) { this.setErrno(22); return -1; } // EINVAL
+        const text = wide
+            ? this.formatWide(this.readWString(fmtPtr, Msvcrt.MAX_WIDE_SCAN_CHARS), reader)
+            : formatCLazy(this.readCString(fmtPtr, 0x100000), reader, (addr, maxLen) => this.readCString(addr, maxLen));
+        if (wide) Logger.log(LogCategory.THUNK, `_vsnwprintf: len=${text.length} cap=${count} text=${JSON.stringify(text.slice(0, 512))}`);
+        const units = (wide ? WIDE : NARROW).units(text);
+        if (!dest) return units.length;
+        const kept = units.length < count ? units.length + 1 : count;
+        const out = wide ? new Uint16Array(kept) : new Uint8Array(kept);
+        out.set(units.subarray(0, kept));
+        if (kept) Mem.writeBytes(dest, new Uint8Array(out.buffer));
+        return units.length > count ? -1 : units.length;
     }
-
     private swprintf(args: number[]): number {
         const dest = args[0] ?? 0;
         const fmtPtr = args[1] ?? 0;
@@ -3216,10 +3210,10 @@ export class Msvcrt implements IModule {
      * stream and returning that pointer instead would leave the caller's own `stdout` still
      * pointing at the console.
      */
-    private freopen(pathPtr: number, modePtr: number, filePtr: number): number {
-        if (!filePtr) return 0;
-        const path = this.readCString(pathPtr, 512);
-        const mode = this.readCString(modePtr, 16);
+    private freopen(pathPtr: number, modePtr: number, filePtr: number, wide: boolean): number {
+        if (!filePtr) { this.setErrno(22); return 0; } // EINVAL
+        const path = wide ? this.readWString(pathPtr, Msvcrt.MAX_WIDE_SCAN_CHARS) : this.readCString(pathPtr, 512);
+        const mode = wide ? this.readWString(modePtr, 16) : this.readCString(modePtr, 16);
         const existing = this.fileStreams.get(filePtr);
         if (existing) {
             this.dropFd(existing.fd);
@@ -3228,8 +3222,6 @@ export class Msvcrt implements IModule {
             // pointer and the new stream is about to be re-homed onto it.
             if (existing.bufPtr) { try { this.free(existing.bufPtr); } catch { /* best-effort */ } }
         }
-        if (!path || !mode) return 0;
-
         const fresh = this.fopenPath(path, mode);
         if (!fresh) return 0;
         const stream = this.fileStreams.get(fresh);
@@ -3263,8 +3255,16 @@ export class Msvcrt implements IModule {
         return this.fopenPath(path, mode);
     }
 
+    /** The *_s forms: the stream goes to `*filePtr` and the error code is the result. */
+    private openChecked(filePtr: number, open: () => number): number {
+        if (!filePtr) { this.setErrno(22); return 22; } // EINVAL
+        const file = open();
+        Mem.writeUint32(filePtr, file);
+        return file ? 0 : Mem.readUint32(this.errnoAddr) ?? 22;
+    }
+
     private fopenPath(path: string, mode: string): number {
-        if (!path || !mode) return 0;
+        if (!path || !/^ *[rwa]/.test(mode)) { this.setErrno(22); return 0; } // EINVAL
 
         const GENERIC_READ = 0x80000000;
         const GENERIC_WRITE = 0x40000000;
@@ -3288,7 +3288,10 @@ export class Msvcrt implements IModule {
 
         const vfs = System.getInstance().fileSystem;
         const handle = vfs.openSync(path, access, disposition);
-        if (!handle) return 0;
+        if (!handle) {
+            this.setErrno(Msvcrt.errnoForOpenFailure(vfs.classifyOpenFailure(path, disposition)));
+            return 0;
+        }
 
         if (mode.includes("a")) {
             handle.position = vfs.getFileSize(handle.path);

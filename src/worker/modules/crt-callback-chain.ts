@@ -1,9 +1,9 @@
 /**
- * Running a table of guest `void (__cdecl *)(void)` pointers from inside a thunk.
+ * Running guest `void (__cdecl *)()` pointers from inside a thunk, one after another.
  *
- * The CRT does this in three places — _initterm/_initterm_e over the .CRT$X sections
- * and _execute_onexit_table over a caller-owned onexit table — and all three have the
- * same requirement: the thunk cannot return until every entry has run, but JS cannot
+ * The CRT does this in _initterm/_initterm_e over the .CRT$X sections, in
+ * _execute_onexit_table over a caller-owned onexit table and for signal handlers, always
+ * with the same requirement: the thunk cannot return until every entry has run, but JS cannot
  * call guest code synchronously. The callback manager re-enters the guest at each
  * pointer and chains the next one from the completion, restoring the thunk's own ESP
  * and return address when the last one finishes.
@@ -22,7 +22,7 @@ import type { Process } from "../core/process";
  * `onComplete` runs after the last callback and decides what the chain answers with —
  * a `[[noreturn]]` caller uses it to end the process rather than resume.
  *
- * An empty list is answered immediately.
+ * An empty list is answered immediately. Every entry gets the same `args`; the tables have none.
  */
 export function invokeGuestVoidChain(
     process: Process,
@@ -30,6 +30,7 @@ export function invokeGuestVoidChain(
     label: string,
     result = 0,
     onComplete?: () => number | null,
+    args: number[] = [],
 ): ThunkResult {
     if (fns.length === 0) {
         onComplete?.();
@@ -50,7 +51,7 @@ export function invokeGuestVoidChain(
     const step = (): number | null => {
         index++;
         if (index < fns.length) {
-            callbackManager.invokeCallback(fns[index], [], 0, step, true, label);
+            callbackManager.invokeCallback(fns[index], args, 0, step, true, label);
             return null;
         }
         Logger.info(LogCategory.SYSTEM, `${label}: all ${fns.length} callback(s) completed`);
@@ -59,7 +60,7 @@ export function invokeGuestVoidChain(
         return onComplete ? onComplete() : result;
     };
 
-    callbackManager.invokeCallback(fns[0], [], 0, step, true, label);
+    callbackManager.invokeCallback(fns[0], args, 0, step, true, label);
     return { value: result, skipStackCheck: true };
 }
 
