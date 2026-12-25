@@ -21,3 +21,56 @@ an unqualified prediction of overall FPS.
 generation using fixed guest iteration counts. [`tools/guestbench`](../tools/guestbench/README.md)
 provides synthetic guest fixtures. Their READMEs describe repeatable commands and correctness
 checks; individual experiment results stay with the local evidence.
+
+## A second guest processor
+
+Many games from 2005 on have two busy threads, usually the game itself and its renderer. With
+`emulator.processors: 2` one of them runs in a worker of its own. If you work on the speed of such
+a game, try this first: Half-Life 2 went from 24 to about 14 ms per frame.
+
+**Is it worth a try?** `bun tools/wgb.ts processors game.wgb` looks for programs and libraries that
+place their threads on processors. Games without that sign rarely gain, and may rely on their
+threads never running at once.
+
+**Is it faster?** Compare both in the same scene:
+
+```sh
+bun tools/harness.ts processors game.wgb --args "<straight into a level>" --warmup 120
+bun tools/harness.ts processors game.wgb --play tools/probes/start-level.ts --warmup 60
+```
+
+`--play` names a module that brings the game into the scene:
+
+```ts
+import type { HarnessChain } from "../../src/harness/dsl";
+export default (chain: HarnessChain) => chain.waitForControl("New Game").click("New Game");
+```
+
+The command runs the game four times, in the order one, two, two, one. It gives no answer if the
+runs showed different scenes, and saves a picture of each run in `logs/processors`: look at them,
+two loading screens are the same scene too. Close other games and heavy programs, and use a level
+with the usual load, not a menu.
+
+**Try it by hand** without changing the bundle:
+
+```ts
+await harness().setWorkerFlag("__guestProcessors", 2).openWgb("game.wgb").run();
+await harness().guestProcessors().run(); // { count: 2, secondRuns: <thread id> }
+```
+
+`count: 1` means that the bundle does not run in the fast CPU mode. `secondRuns: 0` means that the
+scheduler found no second busy thread, or that moving one cost more than it gained: Windows calls
+of both threads are still handled one after the other by the main worker, so a thread that mostly
+calls Windows is better off there. `state(["threads"])` shows how the threads share the time.
+
+**If it breaks**, run the same scene with one processor first.
+
+- It fails there too: the second processor is not the cause.
+- A crash, or data that changes under a thread, with two only: compare `report()` of both runs. The
+  game may have a race of its own that Windows machines of its time rarely hit, but first suspect
+  a function of ours that is answered in the worker of the thread, without the main one, and lacks
+  a lock there.
+- A hang: `report().threads` names what each thread waits for.
+
+Fix what is wrong in our code for every game. If the game itself cannot stand two processors, leave
+the setting out.

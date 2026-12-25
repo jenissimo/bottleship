@@ -1,11 +1,13 @@
 import { resolve } from "node:path";
 import type { HarnessChain } from "../../src/harness/dsl";
 import { processorVerdict, type ProcessorRun } from "../../src/harness/processor-verdict";
+import { sessionArtifactPath } from "../../src/harness/session";
+import { cdpSession } from "../cdp-core";
 
 const USAGE = `usage: bun tools/harness.ts processors <bundle.wgb> [--args "<command line>"] [--play <script.ts>] [--warmup <sec>] [--window <sec>] [--pairs <n>]
   --args    command line that takes the game straight into a scene
   --play    module whose default export gets the chain after the load and brings the game into a scene: (chain) => chain.click("Play")
-  --warmup  time in the scene before the measurement (default 30)
+  --warmup  time from the load to the measurement: the game has to be in the scene by then (default 60)
   --window  length of the measurement (default 15)
   --pairs   runs with each number of processors (default 2)`;
 
@@ -25,7 +27,7 @@ function parse(args: string[]) {
     };
     return {
         bundle, args: options.get("args"), play: options.get("play"),
-        warmup: number("warmup", 30) * 1000, window: number("window", 15) * 1000, pairs: Math.ceil(number("pairs", 2)),
+        warmup: number("warmup", 60) * 1000, window: number("window", 15) * 1000, pairs: Math.ceil(number("pairs", 2)),
     };
 }
 
@@ -40,8 +42,9 @@ export async function compareProcessors(argv: string[], harness: () => HarnessCh
     let sceneHeld = true;
     try {
         for (const processors of order) {
-            const chain = play(harness().setWorkerFlag("__guestProcessors", processors).openWgb(options.bundle, { args: options.args }));
-            const result = await chain.sleep(options.warmup).guestProcessors().measureWindow({ ms: options.window }).report().run();
+            const chain = play(harness().setWorkerFlag("__guestProcessors", processors).reload().networkConsent("offline")
+                .openWgb(options.bundle, { args: options.args, reload: false }));
+            const result = await chain.sleep(options.warmup).guestProcessors().measureWindow({ ms: options.window }).shot().report().run();
             const guest = result.named.guestProcessors as { count: number; secondRuns: number } | undefined;
             const measured = result.named.measureWindow as Measured | undefined;
             const crash = (result.named.report as { crash?: { reason: string } | null } | undefined)?.crash;
@@ -52,6 +55,12 @@ export async function compareProcessors(argv: string[], harness: () => HarnessCh
             if (measured?.sceneAfter) scenes.push(measured.sceneAfter);
             if (measured && !measured.usable) { sceneHeld = false; console.log(`  ${measured.reason}`); }
             console.log(`  ${processors} processor${processors === 1 ? " " : "s"}: ${run.failed ?? `${run.frameMs?.toFixed(1) ?? "-"} ms per frame`}${run.second && run.second !== "used" ? ` (second processor ${run.second})` : ""}`);
+            const picture = (result.named.shot as { base64?: string } | undefined)?.base64;
+            if (picture) {
+                const file = sessionArtifactPath(`logs/processors/${runs.length}-with-${processors}.png`, cdpSession());
+                await Bun.write(file, Buffer.from(picture, "base64"));
+                console.log(`    ${file}`);
+            }
             if (run.failed) break;
         }
         for (const scene of scenes.slice(1)) {

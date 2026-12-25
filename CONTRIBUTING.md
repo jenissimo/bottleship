@@ -24,7 +24,8 @@ conventions we hold to, and how to get a change merged.
   benefits. `if (game === …)` is a smell.
 - **Performance is part of correctness.** Hot paths are zero-allocation and cache-friendly
   (data-oriented design); GPU work is batched. A correct-but-slow path that starves the audio
-  pump or frame loop isn't acceptable.
+  pump or frame loop isn't acceptable. Working on the speed of a game with a render thread? Try a
+  [second guest processor](docs/performance.md#a-second-guest-processor) first.
 
 ## Contributing with an AI agent
 

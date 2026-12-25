@@ -679,8 +679,8 @@ export default function App() {
       state: () => ({ waiting: !!networkConsentApiRef.current.consentRequest, decision: consentDecisionRef.current, status: networkStatusRef.current }),
       answer: (choice: string, room?: string, serverUrl?: string) => {
         const api = networkConsentApiRef.current;
-        if (!api.consentRequest) throw new Error("no network permission prompt is open");
         if (choice === "offline") { api.handleConsentNotNow(false); return { answered: "offline" }; }
+        if (!api.consentRequest) throw new Error("no network permission prompt is open");
         const hint = networkSuggestion(window.location.search, window.location.hash, networkRef.current);
         const config = normalizeNetworkConfig({ serverUrl: serverUrl ?? hint.serverUrl, room: room ?? (choice === "join" ? hint.room : generateRoomName()) });
         if (!config) throw new Error("no room");
