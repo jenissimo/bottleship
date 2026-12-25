@@ -38,6 +38,8 @@ const SCAN_LIMIT: u32 = 0x10000;
 extern "C" {
     /// The host republishes the guest clock in the hypercall page if it has aged.
     fn refresh_clock();
+    /// Gives way for a moment while the lock at `address` holds `owner`.
+    fn wait_for_lock(address: u32, owner: u32);
 }
 
 unsafe fn u32_at(address: u32) -> u32 {

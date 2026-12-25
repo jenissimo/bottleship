@@ -20,7 +20,7 @@ const REQUEST_SPINS = 2000;
 
 /**
  * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory,
- * or the clock. The others share state with the scheduler or change it, and stay with the main worker.
+ * the clock, or the heap slab under the lock. The others share state with the scheduler or change it, and stay with the main worker.
  */
 // @transient(constant set)
 const LOCAL_HANDLERS = new Set([
@@ -28,12 +28,13 @@ const LOCAL_HANDLERS = new Set([
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,             // memory and strings
     63,                                                         // Sleep(0)
     64, 86,                                                     // TLS
+    70, 71,                                                     // HeapAlloc, HeapFree
     66, 67, 68, 73, 74, 75, 76, 77, 78, 79, 84, 85, 87, 88, 89, 90, 91, 92, 93, 94,
 ]);
 /** The hypercall page (hypercall-data.ts): its dispatch tables as start and length, and fields by their offsets. */
 const DISPATCH_TABLES = [[0x100, 0x1000], [0x4000, 0xf000]];
 const ENABLED = 0x08, LAST_ERROR = 0x24, TEB_BASE = 0x28, MIPS_ESTIMATE = 0x30, CURRENT_THREAD_ID = 0x34, HAS_RUNNABLE_PEERS = 0x9c,
-    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64;
+    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64, STUB_LOCK = 0x1c58, STUB_LOCK_OWNER = 0x1c5c;
 
 interface SharedCode extends Omit<LinkedCode, "wasm"> {
     /** Until the other worker has them. */
@@ -108,7 +109,9 @@ export class GuestProcessorClient implements SecondProcessor {
         const lock = machine.nativeAlloc(64, 64);
         this.lock = new StubLock(memory, lock, MAIN);
         setGuestStubLock(this.lock);
-        const { pageBytes, stackBytes } = hypercall;
+        const { pageBytes, stackBytes, pageAddress } = hypercall;
+        this.ints[(pageAddress + STUB_LOCK_OWNER) >>> 2] = MAIN;
+        this.ints[(pageAddress + STUB_LOCK) >>> 2] = lock;
         this.page = machine.nativeAlloc(pageBytes, 64);
         const stack = machine.nativeAlloc(stackBytes, 64);
         this.hostState = machine.nativeAlloc(PAGE, PAGE);
@@ -162,6 +165,7 @@ export class GuestProcessorClient implements SecondProcessor {
 
     dispose(): void {
         this.worker.terminate();
+        this.ints[(this.hypercall.pageAddress + STUB_LOCK) >>> 2] = 0;
         setGuestStubLock(null);
     }
 
@@ -379,6 +383,7 @@ export class GuestProcessorClient implements SecondProcessor {
         if (this.dispatchVersion !== hypercallDataManager.dispatchVersion) {
             this.dispatchVersion = hypercallDataManager.dispatchVersion;
             bytes.copyWithin(page, main, main + this.hypercall.pageBytes);
+            ints[(page + STUB_LOCK_OWNER) >>> 2] = SECOND;
             for (const [from, length] of DISPATCH_TABLES) {
                 for (let at = page + from; at < page + from + length; at++) if (!LOCAL_HANDLERS.has(bytes[at])) bytes[at] = 0;
             }
