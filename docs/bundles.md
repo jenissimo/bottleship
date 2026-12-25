@@ -169,6 +169,14 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
 
 An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
 
+A game whose threads work at the same time, such as one with a render thread, can get a second processor:
+
+```sh
+bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
+```
+
+The game then finds two processors, and one of its busy threads runs in a worker of its own. Windows calls of both threads are still handled one after the other. The setting works in the fast CPU mode only. Leave it out for a game made for one processor: its threads may rely on never running at once. A game with one busy thread gains nothing from it.
+
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by

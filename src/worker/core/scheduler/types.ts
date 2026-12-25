@@ -252,9 +252,6 @@ export interface Thread {
     quantumUsedInsns?: number;
     quantumUsedMs?: number;
 
-    // Thunks since the thread started; decides which thread a second processor gets.
-    hostCalls?: number;
-
     // HLE kernel pin — prevents preemptive switch when > 0
     kernelPinCount: number;
 

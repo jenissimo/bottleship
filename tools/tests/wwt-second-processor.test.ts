@@ -13,6 +13,7 @@ import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
+import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
@@ -32,6 +33,8 @@ const MAIN = 1, SECOND = 2;
 let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs;
 let scheduler: any;
 const finished = new Set<number>();
+/** The guest's clocks take a step back of this counter for 2^32 instructions. */
+let retired = 0, retiredSteppedBack = false;
 const system = System.getInstance() as any;
 const savedProcess = system.process, savedScheduler = system.scheduler;
 
@@ -138,10 +141,16 @@ afterAll(() => {
     setGuestProcessorCount(1);
 });
 
+function watchRetired(): void {
+    const now = readRetiredInsns(cpu as never);
+    if (((now - retired) | 0) < 0) retiredSteppedBack = true;
+    retired = now;
+}
+
 /** The parts of ThunkDispatcher that these calls need: a blocked thread parks at the spin loop, a runnable one gets its turn. */
 function hostCall(id: number): void {
     const esp = cpu.reg32[4]! >>> 0, argument = view.getUint32(esp + 4, true), me = scheduler.getCurrentThreadId();
-    scheduler.getCurrentThread().hostCalls = (scheduler.getCurrentThread().hostCalls ?? 0) + 1;
+    watchRetired();
     if (id === HOST_CALL) {
         view.setUint32(CALLED, view.getUint32(CALLED, true) + 1, true);
         cpu.reg32[0] = argument;
@@ -172,6 +181,8 @@ function hostCall(id: number): void {
 
 beforeEach(() => {
     finished.clear();
+    retired = readRetiredInsns(cpu as never);
+    retiredSteppedBack = false;
     mem.fill(0, DATA, DATA + 0x1000);
     view.setInt32(CS + 4, -1, true);
     system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu } };
@@ -218,6 +229,7 @@ async function runUntilFinished(count: number): Promise<void> {
         } else {
             scheduler.serveWhileIdle(cpu);
         }
+        watchRetired();
         return finished.size === count;
     }, `${count} threads finish`, progress("rounds", () => view.getUint32(LOCKED, true)), { pollMs: 0 });
 }
@@ -233,6 +245,7 @@ describe("two processors", () => {
         expect(started()).toBeGreaterThan(0);
         expect(totals()).toEqual([5000, 5000, Math.floor(5000 / 16)]);
         expect(result(SECOND)).toEqual([5000, 5000]);
+        expect(retiredSteppedBack).toBe(false);
     });
 
     test("two threads lose no update and no wake-up", async () => {
@@ -244,7 +257,15 @@ describe("two processors", () => {
         expect(totals()).toEqual([400_000, 400_000, 2 * Math.floor(200_000 / 16)]);
         expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
         expect(view.getUint32(CS + 12, true)).toBe(0);
+        expect(retiredSteppedBack).toBe(false);
     }, 60_000);
+});
+
+test("a process that starts anew may have other code where the last one had its main-only stubs", () => {
+    scheduler.registerNonPreemptibleRange(CODE, CODE + 16);
+    expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([false, false]);
+    scheduler.reset();
+    expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([true, false]);
 });
 
 function spyStarts(): () => number {

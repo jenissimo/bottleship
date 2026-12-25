@@ -1,3 +1,4 @@
+import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
 import { setGuestStubLock } from "../../core/guest-stub-lock";
 import type { SecondProcessor } from "../../core/scheduler/second-processor";
@@ -90,7 +91,7 @@ export class GuestProcessorClient implements SecondProcessor {
     private slot = 0;
     private threadId = 0;
     private teb = 0;
-    private busyMs = 0;
+    private threadLoad = { ms: 0, calls: 0 };
     private dispatchVersion = -1;
 
     /** `cpu`: its registers. `mainPreemptAt`: the word that makes the main CPU look for requests. */
@@ -134,6 +135,7 @@ export class GuestProcessorClient implements SecondProcessor {
     /** Whether a guest thread is there, so that the guest's clock has to go on without the main CPU. */
     get busy(): boolean { return this.occupied; }
 
+    clearRanges(): void { this.lockedRanges.length = this.homeRanges.length = 0; }
     addLockedRange(start: number, end: number): void { this.lockedRanges.push({ start, end }); }
     addHomeRange(start: number, end: number): void { this.homeRanges.push({ start, end }); }
 
@@ -167,12 +169,18 @@ export class GuestProcessorClient implements SecondProcessor {
         this.savedRegisters.set(this.bytes.subarray(address, address + bytes));
     }
 
-    restoreRegisters(): void { this.bytes.set(this.savedRegisters, this.host.hostState.address); }
+    restoreRegisters(): void {
+        const { address } = this.host.hostState, counter = (address + CPU_VIEW_OFFSETS.instructionCounter) >>> 2;
+        // It only counts up: the guest's clocks go by it.
+        const retired = this.ints[counter];
+        this.bytes.set(this.savedRegisters, address);
+        this.ints[counter] = retired;
+    }
 
-    takeBusyMs(): number {
-        const ms = this.busyMs;
-        this.busyMs = 0;
-        return ms;
+    takeLoad(): { ms: number; calls: number } {
+        const load = this.threadLoad;
+        this.threadLoad = { ms: 0, calls: 0 };
+        return load;
     }
 
     start(eip: number, threadId: number): void {
@@ -194,9 +202,12 @@ export class GuestProcessorClient implements SecondProcessor {
     serve(): number {
         const { ints, control, machine, cpu } = this;
         const a = ints[control + P.ARG_A] >>> 0, b = ints[control + P.ARG_B] >>> 0;
-        this.busyMs += Math.max(0, this.times[P.CALLED_AT] - this.times[P.ANSWERED_AT]);
+        this.threadLoad.ms += Math.max(0, this.times[P.CALLED_AT] - this.times[P.ANSWERED_AT]);
+        this.threadLoad.calls++;
         this.unwind = false;
         this.slot = 0;
+        // The thread has seen a later time than the main CPU's clocks may still show.
+        this.hypercall.expireClock();
         switch (ints[control + P.KIND]) {
             case P.CALL_FAULT: return this.moved(machine.remoteFault(cpu, a, b, ints[control + P.ARG_C] >>> 0), b);
             case P.CALL_PREEMPT: return this.moved(machine.remotePreempt(cpu, a), a);
@@ -303,8 +314,11 @@ export class GuestProcessorClient implements SecondProcessor {
 
     private setRunning(): void {
         const { ints, control } = this;
+        const time = TimeService.getInstance();
         this.stale = false;
-        this.times[P.ANSWERED_AT] = TimeService.getInstance().nowMs();
+        ints[control + P.CLOCK_SETTING] = time.settings;
+        this.times[P.TICK_ORIGIN] = time.fromPerformanceNow(this.machine.wallClock!.origin);
+        this.times[P.ANSWERED_AT] = time.nowMs();
         Atomics.store(ints, (this.cpu + this.machine.abi.cpu.PREEMPT_AT) >>> 2, P.NEVER);
         if (Atomics.exchange(ints, control + P.STATE, P.RUNNING) === P.ASLEEP) Atomics.notify(ints, control + P.STATE);
     }

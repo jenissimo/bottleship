@@ -27,41 +27,56 @@ export interface SecondProcessor {
     restoreRegisters(): void;
     /** Whether the code at `eip` may run there. */
     canRun(eip: number): boolean;
+    /** Forgets the ranges below. */
+    clearRanges(): void;
     /** Code in this range may run on one processor at a time. */
     addLockedRange(start: number, end: number): void;
     /** Code in this range runs on the main CPU only: it shares data with host functions. */
     addHomeRange(start: number, end: number): void;
     /** The trap of a contended EnterCriticalSection, where a processor may wait a moment for the other, and where to try again. */
     setContendedEnter(trap: number, retry: number): void;
-    /** Milliseconds that its thread has run since the last time this was asked. */
-    takeBusyMs(): number;
+    /** For how long its thread has run and how often it was served, since the last time this was asked. */
+    takeLoad(): { ms: number; calls: number };
 }
 
 export interface ThreadLoad {
     id: number;
     /** How long it ran in the window. */
     ms: number;
-    /** How often it asked the host for something. */
-    hostCalls: number;
 }
 
 /** A thread that runs less than this share of the time does not need a processor of its own. */
 const BUSY_SHARE = 0.1;
 /** Moving a thread costs its translated frames, so the numbers have to differ clearly. */
 const CLEARLY_MORE = 1.5;
+/** After this the game may do something else, and the other thread gets another try. */
+const TRIAL_VALID_MS = 10_000;
 
 /**
- * The thread for the second processor, 0 for none. A host call from there costs more than one from
- * the main worker, so of the two busiest threads it gets the one that makes fewer.
+ * Chooses the thread for the second processor. Being served from the main worker costs time on both
+ * processors, so of the two busiest threads it gets the one that needs it less often. What a thread
+ * needs only shows there: on the main CPU, native handlers answer most calls and nobody counts them.
+ * So each of the two is tried for a window.
  */
-export function chooseSecondProcessorThread(loads: readonly ThreadLoad[], windowMs: number, current: number): number {
-    const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms);
-    if (busy.length < 2) return current;
-    const [first, second] = busy;
-    const now = first.id === current ? first : second.id === current ? second : undefined;
-    if (now) {
-        const other = now === first ? second : first;
-        return now.hostCalls > other.hostCalls * CLEARLY_MORE ? other.id : current;
+export class SecondProcessorChoice {
+    /** How often a thread was served per ms of its time there, and when that was measured. */
+    private readonly trials = new Map<number, { rate: number; at: number }>();
+
+    /** `calls`: how often the thread `current` (0: none) was served in this window. */
+    choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: number, calls: number): number {
+        const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms).slice(0, 2);
+        const mine = busy.find(load => load.id === current);
+        if (mine) this.trials.set(current, { rate: calls / mine.ms, at: now });
+        // Alone it would only be served from farther away.
+        if (busy.length < 2) return 0;
+        const rate = (id: number) => {
+            const trial = this.trials.get(id);
+            return trial && now - trial.at < TRIAL_VALID_MS ? trial.rate : undefined;
+        };
+        const untried = busy.find(load => rate(load.id) === undefined);
+        if (untried) return untried.id;
+        const [first, second] = busy.map(load => ({ id: load.id, rate: rate(load.id)! }));
+        const better = first.rate <= second.rate ? first : second, other = better === first ? second : first;
+        return other.id === current && other.rate <= better.rate * CLEARLY_MORE ? current : better.id;
     }
-    return first.hostCalls < second.hostCalls ? first.id : second.id;
 }

@@ -29,6 +29,8 @@ export interface WwtHypercall {
     readonly pageBytes: number;
     readonly stackBytes: number;
     readonly pageAddress: number;
+    /** The next clock read is not served from the page as it is. */
+    expireClock(): void;
     readonly d3d9ArenaExports: WebAssembly.Exports;
     readonly directInteger?: {
         readonly configAddress: number;
@@ -129,6 +131,7 @@ export async function installWwtHypercall(
         pageBytes: PAGE_SIZE,
         stackBytes: STACK_SIZE,
         pageAddress,
+        expireClock: () => { publishedAtMs = -Infinity; },
         d3d9ArenaExports: arena.exports,
         directInteger,
         supportsHandler: id => supported[id] === 1,

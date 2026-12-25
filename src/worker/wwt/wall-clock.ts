@@ -11,7 +11,8 @@ export class WwtWallClock {
     private error?: Error;
     private resetting = false;
     private running = false;
-    private origin = 0;
+    /** `performance.now()` when the tick was 0. */
+    origin = 0;
     private readonly cell: Uint32Array;
 
     constructor(memory: WebAssembly.Memory, readonly address: number) {

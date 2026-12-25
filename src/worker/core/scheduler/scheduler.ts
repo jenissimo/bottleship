@@ -45,7 +45,7 @@ import { SyncObjectManager, recordSyncEvent } from './sync-objects';
 import { WaitEngine } from './wait-engine';
 import { CallbackCoordinator } from './callback-coord';
 import { postHostTask } from '../host-task';
-import { chooseSecondProcessorThread, type SecondProcessor, type ThreadLoad } from './second-processor';
+import { SecondProcessorChoice, type SecondProcessor, type ThreadLoad } from './second-processor';
 import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
@@ -203,7 +203,7 @@ export const THREAD_FIELDS = {
     lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
     readySinceMs: 'transient', starvationBoostInsns: 'transient', dynPriority: 'transient',
-    quantumUsedInsns: 'transient', quantumUsedMs: 'transient', hostCalls: 'transient',
+    quantumUsedInsns: 'transient', quantumUsedMs: 'transient',
     apcQueue: 'save', quitPosted: 'save', quitExitCode: 'save', asyncParkGeneration: 'save',
     dllNotify: 'save',
 } as const satisfies Record<keyof Thread, 'save' | 'derive' | 'host' | 'transient'>;
@@ -1036,6 +1036,7 @@ export class Scheduler {
         this.recallAwayThread();
         this.assignedThreadId = 0;
         this.lastLoads.clear();
+        this.secondChoice = new SecondProcessorChoice();
         this.releaseWwtPark?.();
         this.releaseWwtPark = undefined;
         this.parkEipArmed = false;
@@ -1086,6 +1087,7 @@ export class Scheduler {
         // Stubs are regenerated after reset() (pe-loader re-runs writeHeapSlabStubs), which
         // re-registers the ranges — so drop the stale ones here.
         this.nonPreemptibleRanges.length = 0;
+        this.shareRanges();
         this.nonPreemptibleDeferEip = 0;
         this.nonPreemptibleConsecutive = 0;
         this.sehDeferredSwitchCount = 0;
@@ -1436,7 +1438,6 @@ export class Scheduler {
 
         const running = this.currentThreadId !== null ? this.threads.get(this.currentThreadId) : undefined;
         if (running && running.state === ThreadState.RUNNING && !this.legacyDispatch()) {
-            running.hostCalls = (running.hostCalls ?? 0) + 1;
             running.lastSwitchInsn = (running.lastSwitchInsn - SYSCALL_QUANTUM_CHARGE_INSNS) >>> 0;
             this.stintStartInsn = (this.stintStartInsn - SYSCALL_QUANTUM_CHARGE_INSNS) >>> 0;
         }
@@ -2443,13 +2444,19 @@ export class Scheduler {
     /** The thread that the main CPU left for that, null if it idled. */
     private displaced: Thread | null = null;
     private loadsAtMs = 0;
-    /** Each thread's totals when the loads were last compared. */
-    private lastLoads = new Map<number, { ms: number; hostCalls: number }>();
+    /** How long each thread had run when the loads were last compared. */
+    private lastLoads = new Map<number, number>();
+    private secondChoice = new SecondProcessorChoice();
 
     attachSecondProcessor(second: SecondProcessor): void {
         this.second = second;
+        this.shareRanges();
+    }
+
+    private shareRanges(): void {
+        this.second?.clearRanges();
         // The write-buffer trampolines are there too.
-        if (this.spinLoopBase > 0) second.addHomeRange(this.spinLoopBase, this.spinLoopEnd);
+        if (this.spinLoopBase > 0) this.second?.addHomeRange(this.spinLoopBase, this.spinLoopEnd);
         for (const { base, end, lockable } of this.nonPreemptibleRanges) this.shareRange(base, end, lockable);
     }
 
@@ -2604,8 +2611,6 @@ export class Scheduler {
         }
         if (!this.canLend(thread, eip)) {
             second.load(eip);
-            // It comes back, which costs no less than a host call.
-            thread.hostCalls = (thread.hostCalls ?? 0) + 1;
             this.stintStartMs = performance.now();
             this.stintStartInsn = this.retiredInsns(cpu);
             return;
@@ -2648,17 +2653,16 @@ export class Scheduler {
         const windowMs = now - this.loadsAtMs;
         this.loadsAtMs = now;
         this.accumThreadCpu();
-        const awayMs = second.takeBusyMs();
+        const away = second.takeLoad();
         const loads: ThreadLoad[] = [], lastLoads = this.lastLoads;
         this.lastLoads = new Map();
         for (const t of this.threads.values()) {
-            const ms = this.threadCpuMs.get(t.id) ?? 0, hostCalls = t.hostCalls ?? 0, last = lastLoads.get(t.id);
-            this.lastLoads.set(t.id, { ms, hostCalls });
-            if (!last || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
-            loads.push({ id: t.id, ms: ms - last.ms + (t.id === this.assignedThreadId ? awayMs : 0),
-                hostCalls: hostCalls - last.hostCalls });
+            const ms = this.threadCpuMs.get(t.id) ?? 0, last = lastLoads.get(t.id);
+            this.lastLoads.set(t.id, ms);
+            if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
+            loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0) });
         }
-        const chosen = chooseSecondProcessorThread(loads, windowMs, this.assignedThreadId);
+        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away.calls);
         if (chosen === this.assignedThreadId) return;
         this.recallAwayThread();
         this.assignedThreadId = chosen;

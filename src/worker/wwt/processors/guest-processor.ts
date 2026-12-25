@@ -1,5 +1,6 @@
 import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
 import { locateTrap } from "../traps";
+import { publishWwtWallTick } from "../wall-clock-tick";
 import { x87Math } from "../x87-math";
 import * as P from "./protocol";
 import { StubLock } from "./stub-lock";
@@ -23,6 +24,8 @@ export class GuestProcessor {
     private readonly lock: StubLock;
     private readonly images: P.ProcessorImage[] = [];
     private readonly dispatchInteger: WasmFn;
+    private readonly tick: Uint32Array;
+    private clockSetting = 0;
     private clockOffset = -Infinity;
     private lastNow = 0;
 
@@ -32,6 +35,7 @@ export class GuestProcessor {
         this.words = new Uint32Array(memory.buffer);
         this.times = new Float64Array(memory.buffer, start.control, P.CONTROL_BYTES / 8);
         this.control = start.control >>> 2;
+        this.tick = new Uint32Array(memory.buffer, start.tick, 1);
         this.lock = new StubLock(memory, start.lock, start.lockOwner);
         this.table = new WebAssembly.Table({ initial: 2, element: "anyfunc" });
         const kernel = new WebAssembly.Instance(start.kernel, { env: {
@@ -162,7 +166,13 @@ export class GuestProcessor {
     private takeAnswer(): void {
         const missing = this.ints[this.control + P.TABLE_LENGTH] - this.table.length;
         if (missing > 0) this.table.grow(missing, this.missEntry);
-        // The main worker read its clock before it answered, so the guest's clock is not behind that.
+        const setting = this.ints[this.control + P.CLOCK_SETTING];
+        if (setting !== this.clockSetting) {
+            this.clockSetting = setting;
+            this.clockOffset = -Infinity;
+            this.lastNow = 0;
+        }
+        // The main worker read its clock before it answered, so this one never runs ahead of it.
         this.clockOffset = Math.max(this.clockOffset, this.times[P.ANSWERED_AT] - performance.now());
     }
 
@@ -171,7 +181,9 @@ export class GuestProcessor {
     }
 
     private refreshClock(): void {
-        const page = this.start.hypercallPage >>> 2, micros = Math.floor(this.now() * 1000);
+        const now = this.now(), page = this.start.hypercallPage >>> 2, micros = Math.floor(now * 1000);
+        // As on the main CPU, RDTSC keeps up with the clocks that a guest compares it with.
+        publishWwtWallTick(this.tick, now - this.times[P.TICK_ORIGIN]);
         this.words[page + TICK_COUNT / 4] = Math.floor(micros / 1000) + this.start.bootUptimeMs;
         this.words[page + PERF_COUNTER / 4] = micros;
         this.words[page + PERF_COUNTER / 4 + 1] = Math.floor(micros / 0x100000000);

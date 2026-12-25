@@ -161,6 +161,7 @@ export class TimeService {
 
     /** Drop harness/manual/replay time state so the next game starts from a clean clock. */
     resetForGameSwitch(): void {
+        this.settings++;
         this.mode = "realtime";
         this.manualNowMs = 0;
         this.manualUnixMs = 0;
@@ -282,7 +283,14 @@ export class TimeService {
         return { nowMs: this.nowMs() };
     }
 
+    /** Counts the times the clock was set, which may take it back. */
+    settings = 0;
+
+    /** What the wall clock showed at that `performance.now()`. */
+    fromPerformanceNow(ms: number): number { return ms + this.wallOffsetMs; }
+
     restoreClock(saved: ClockState): void {
+        this.settings++;
         this.wallOffsetMs = saved.nowMs - performance.now();
         this.lastReturnedMs = saved.nowMs;
         if (this.virtualTimeActive) this.virtualTimeMs = saved.nowMs;

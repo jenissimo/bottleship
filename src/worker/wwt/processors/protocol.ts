@@ -29,9 +29,15 @@ export const MODULE_LOCKED = 12;
 /** The trap of a contended EnterCriticalSection, and where to try again. 0 until the guest has them. */
 export const ENTER_TRAP = 13;
 export const ENTER_RETRY = 18;
-/** Float64 values, by their index in the block: the guest's clock in ms at the last answer, and at the last call. */
+/** Changes when the guest's clock was set, so that it may go back. */
+export const CLOCK_SETTING = 19;
+/**
+ * Float64 values, by their index in the block: the guest's clock in ms at the last answer, at the
+ * last call, and when RDTSC's tick was 0.
+ */
 export const ANSWERED_AT = 7;
 export const CALLED_AT = 8;
+export const TICK_ORIGIN = 10;
 export const CONTROL_BYTES = 128;
 
 /** The guest runs, or the main worker has answered. */
