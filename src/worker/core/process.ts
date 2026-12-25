@@ -27,6 +27,7 @@ import { isGuestMemoryTracked, markGuestPagesDirty, zeroGuestRange } from './mem
 import type { PageTableManager } from './memory/page-table-manager';
 import { SEH_SCRATCH_TOTAL_SIZE } from './thunking/seh-layout';
 import { AllocTable } from './memory/alloc-table';
+import { FreeBlocks, type FreeBlock } from './memory/free-blocks';
 import { RecentBlocks } from './memory/recent-blocks';
 
 export interface MemoryMetrics {
@@ -117,14 +118,13 @@ export class MemoryManager {
     private currentBytes = 0;
     private peakBytes = 0;
 
-    // Free list: bucketKind → sorted array of {addr, size} blocks
-    private freeBlocks: Map<RegionKind, Array<{ addr: number; size: number }>> = new Map();
+    private freeBlocks: Map<RegionKind, FreeBlocks> = new Map();
     // Released VirtualAlloc-class (≥LARGE_ALLOC_FRESH_THRESHOLD) ranges, kept apart from
     // the small-block free list. Reused FIRST-FIT BY ADDRESS and zeroed, mirroring real
     // VirtualAlloc: a same-size realloc sequence lands on the SAME addresses. Games lean
     // on that determinism — e.g. an engine that re-creates its UI pools on re-entry and
     // still holds stale pointers into the old (identically re-laid-out) pool.
-    private largeFreeBlocks: Map<RegionKind, Array<{ addr: number; size: number }>> = new Map();
+    private largeFreeBlocks: Map<RegionKind, FreeBlock[]> = new Map();
     private bucketState: Map<RegionKind, BucketState> = new Map();
 
     // [DIAG] Large-allocation (≥64KB) lifecycle log. VirtualAlloc-class blocks are
@@ -166,7 +166,7 @@ export class MemoryManager {
             totalAllocated: this.totalAllocated,
             currentBytes: this.currentBytes,
             peakBytes: this.peakBytes,
-            freeBlocks: [...this.freeBlocks].map(([k, v]) => [k, v.map(b => [b.addr, b.size])]),
+            freeBlocks: [...this.freeBlocks].map(([k, v]) => [k, v.entries.map(b => [b.addr, b.size])]),
             largeFreeBlocks: [...this.largeFreeBlocks].map(([k, v]) => [k, v.map(b => [b.addr, b.size])]),
             bucketState: [...this.bucketState].map(([k, b]) => [k, { ...b }]),
             sysPoolArena: this.sysPoolArena ? { ...this.sysPoolArena } : null,
@@ -186,7 +186,7 @@ export class MemoryManager {
         this.peakBytes = state.peakBytes;
         const blocks = (list: Array<[RegionKind, number[][]]>) =>
             new Map(list.map(([k, v]) => [k, v.map(([addr, size]) => ({ addr, size }))]));
-        this.freeBlocks = blocks(state.freeBlocks);
+        this.freeBlocks = new Map([...blocks(state.freeBlocks)].map(([k, v]) => [k, FreeBlocks.from(v)]));
         this.largeFreeBlocks = blocks(state.largeFreeBlocks);
         this.bucketState = new Map(state.bucketState.map(([k, b]) => [k, { ...b }]));
         this.sysPoolArena = state.sysPoolArena ? { ...state.sysPoolArena } : null;
@@ -462,14 +462,12 @@ export class MemoryManager {
 
     /** Move the frontier down over everything released right below it, large blocks included. */
     private retreatOverReleased(kind: RegionKind, bucket: BucketState): void {
-        const lists = [this.freeBlocks.get(kind) ?? [], this.largeFreeBlocks.get(kind) ?? []];
+        const small = this.freeBlocks.get(kind), large = this.largeFreeBlocks.get(kind);
+        const touches = (block: Readonly<FreeBlock> | undefined) => block !== undefined && block.addr + block.size === bucket.next;
         for (;;) {
-            const list = lists.find(blocks => {
-                const top = blocks[blocks.length - 1];
-                return top !== undefined && top.addr + top.size === bucket.next;
-            });
-            if (!list) return;
-            bucket.next = list.pop()!.addr;
+            if (touches(small?.last)) bucket.next = small!.pop()!.addr;
+            else if (touches(large?.at(-1))) bucket.next = large!.pop()!.addr;
+            else return;
         }
     }
 
@@ -662,21 +660,20 @@ export class MemoryManager {
 
     /** Remove [addr, addr+size) from both free pools of a bucket, keeping the remainders. */
     private claimFromFreeLists(bucketKind: RegionKind, addr: number, size: number): void {
+        this.freeBlocks.get(bucketKind)?.claim(addr, size);
+        const list = this.largeFreeBlocks.get(bucketKind);
+        if (!list || list.length === 0) return;
         const end = addr + size;
-        for (const pools of [this.freeBlocks, this.largeFreeBlocks]) {
-            const list = pools.get(bucketKind);
-            if (!list || list.length === 0) continue;
-            let touched = false;
-            const kept: Array<{ addr: number; size: number }> = [];
-            for (const block of list) {
-                const blockEnd = block.addr + block.size;
-                if (blockEnd <= addr || block.addr >= end) { kept.push(block); continue; }
-                touched = true;
-                if (block.addr < addr) kept.push({ addr: block.addr, size: addr - block.addr });
-                if (blockEnd > end) kept.push({ addr: end, size: blockEnd - end });
-            }
-            if (touched) pools.set(bucketKind, kept);
+        let touched = false;
+        const kept: FreeBlock[] = [];
+        for (const block of list) {
+            const blockEnd = block.addr + block.size;
+            if (blockEnd <= addr || block.addr >= end) { kept.push(block); continue; }
+            touched = true;
+            if (block.addr < addr) kept.push({ addr: block.addr, size: addr - block.addr });
+            if (blockEnd > end) kept.push({ addr: end, size: blockEnd - end });
         }
+        if (touched) this.largeFreeBlocks.set(bucketKind, kept);
     }
 
     /** free() for a block of the guest's heap, which may soon want the same size again. */
@@ -727,90 +724,36 @@ export class MemoryManager {
     }
 
     /**
-     * Return a block to its bucket's free list with three invariants:
-     *   1. **Sorted by address ascending** — O(log n) insert + O(1) neighbor lookup.
-     *   2. **Coalesce with immediate neighbors** — avoids death-by-fragmentation when
-     *      games alloc/free same-size textures in interleaved order.
-     *   3. **Retreat bump pointer** — if the (possibly coalesced) block ends at
-     *      `bucket.next`, reclaim it directly into the bump arena and don't store it.
-     *      Handles the runaway case where `used` keeps climbing even though frees
-     *      outnumber allocs (NB scene transitions create transient per-frame
-     *      surfaces; free list ends up with a tall stack of same-size chunks but
-     *      bump marched past all of them).
-     *
-     * Called from `free()` and from the pre-waste/post-waste split path in the
-     * allocator — both must funnel through here to keep invariants consistent.
+     * Return a block to its bucket's free list, merged with its neighbours so that blocks freed in
+     * an interleaved order do not fragment the heap. A block that ends at the bump frontier moves
+     * the frontier back instead: otherwise it keeps climbing although frees outnumber allocations.
      */
     private releaseToFreeList(bucketKind: RegionKind, addr: number, size: number): void {
         if (size <= 0) return;
         let list = this.freeBlocks.get(bucketKind);
         if (!list) {
-            list = [];
+            list = new FreeBlocks();
             this.freeBlocks.set(bucketKind, list);
         }
 
-        // Binary-search insertion point (sorted by addr ascending).
-        let lo = 0, hi = list.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (list[mid].addr < addr) lo = mid + 1;
-            else hi = mid;
-        }
-
-        // [DIAG/SAFETY] Double-free / overlap detector: a block must not already be in the
-        // free list, nor fall inside an existing free block. A hit means the SAME block is
-        // about to be free-listed twice → two later allocs return it → overlapping live
-        // allocations → UAF (the Morrowind UpdateLights pointer stomp). Self-heal: refuse
-        // the second push so the corruption can't proceed, and log it loudly with the
-        // colliding entries so the next repro names the path.
-        if (lo < list.length && list[lo].addr === addr) {
+        // A block that is free already must not go in twice: two later allocations would both get
+        // it, and each would write over the other. Refuse it and name the ranges that collide.
+        const taken = list.conflict(addr);
+        if (taken) {
+            const what = taken.addr === addr ? "DOUBLE-FREE" : "FREE-LIST OVERLAP";
             Logger.error(LogCategory.SYSTEM,
-                `[MemoryManager] DOUBLE-FREE into ${bucketKind} free-list: 0x${addr.toString(16)} ` +
-                `(size=0x${size.toString(16)}) is already free (existingSize=0x${list[lo].size.toString(16)}) ` +
-                `— refusing re-push to avoid a double-hand-out UAF.`);
-            return;
-        }
-        if (lo > 0 && list[lo - 1].addr + list[lo - 1].size > addr) {
-            Logger.error(LogCategory.SYSTEM,
-                `[MemoryManager] FREE-LIST OVERLAP in ${bucketKind}: freeing 0x${addr.toString(16)} ` +
-                `(size=0x${size.toString(16)}) overlaps existing free block 0x${list[lo - 1].addr.toString(16)} ` +
-                `(size=0x${list[lo - 1].size.toString(16)}) — refusing to avoid corruption.`);
+                `[MemoryManager] ${what} in ${bucketKind}: freeing 0x${addr.toString(16)} (size=0x${size.toString(16)}), ` +
+                `but 0x${taken.addr.toString(16)} (size=0x${taken.size.toString(16)}) is already free — refused.`);
             return;
         }
 
-        let mergedAddr = addr;
-        let mergedSize = size;
-
-        // Coalesce with right neighbour if adjacent.
-        if (lo < list.length && list[lo].addr === mergedAddr + mergedSize) {
-            mergedSize += list[lo].size;
-            list.splice(lo, 1);
-        }
-        // Coalesce with left neighbour if adjacent.
-        if (lo > 0 && list[lo - 1].addr + list[lo - 1].size === mergedAddr) {
-            mergedAddr = list[lo - 1].addr;
-            mergedSize += list[lo - 1].size;
-            list.splice(lo - 1, 1);
-            lo -= 1;
-        }
-
+        const merged = list.add(addr, size);
         const bucket = this.bucketState.get(bucketKind);
-        if (bucket && mergedAddr + mergedSize === bucket.next) {
-            // Block is right at the bump frontier — retreat rather than storing.
-            // May expose further absorbable blocks below; repeat until the top
-            // of the sorted free list no longer touches `bucket.next`.
-            bucket.next = mergedAddr;
-            while (list.length > 0) {
-                const top = list[list.length - 1];
-                if (top.addr + top.size === bucket.next) {
-                    bucket.next = top.addr;
-                    list.pop();
-                } else {
-                    break;
-                }
-            }
-        } else {
-            list.splice(lo, 0, { addr: mergedAddr, size: mergedSize });
+        if (!bucket || merged.addr + merged.size !== bucket.next) return;
+        // Right at the bump frontier: retreat instead of storing, over every range this exposes.
+        for (let top = list.last; top && top.addr + top.size === bucket.next; top = list.last) {
+            bucket.next = top.addr;
+            list.pop();
         }
     }
 
@@ -899,9 +842,7 @@ export class MemoryManager {
             // together) as genuine demand — the exact reading heapBuckets exists to make.
             let freeBytes = 0;
             for (const b of this.largeFreeBlocks.get(kind) ?? []) freeBytes += b.size;
-            if (list) {
-                for (let i = 0; i < list.length; i++) freeBytes += list[i].size;
-            }
+            for (const b of list?.entries ?? []) freeBytes += b.size;
             rows.push({
                 kind,
                 base: state.base,
@@ -1001,39 +942,9 @@ export class MemoryManager {
      *  until a same-class allocation claims it; games with benign UAFs (an engine
      *  list still holding a deleted object) rely on that. */
     private carveFromFreeList(bucketKind: RegionKind, size: number, alignment: number, maxWaste: number): number {
-        const list = this.freeBlocks.get(bucketKind);
-        if (!list || list.length === 0) return 0;
-        let bestIdx = -1;
-        let bestWaste = Infinity;
-        for (let i = 0; i < list.length; i++) {
-            const block = list[i];
-            const alignedAddr = this.alignUp(block.addr, alignment);
-            const usable = block.size - (alignedAddr - block.addr);
-            if (usable >= size) {
-                const waste = usable - size;
-                if (waste < bestWaste && waste <= maxWaste) {
-                    bestWaste = waste;
-                    bestIdx = i;
-                }
-            }
-        }
-        if (bestIdx < 0) return 0;
-        const block = list[bestIdx];
-        list.splice(bestIdx, 1);
-        let alignedAddr = (block.addr + block.size - size) & ~(alignment - 1);
-        if (alignedAddr < block.addr) alignedAddr = this.alignUp(block.addr, alignment);
-        const preWaste = alignedAddr - block.addr;
-        const tailStart = alignedAddr + size;
-        const tailSize = block.addr + block.size - tailStart;
-        // Push back unused head (now the bulk of an oversized block) and any
-        // tail alignment slack. Threshold: 16 bytes — smaller fragments not
-        // worth tracking and would inflate the free-list search cost.
-        if (preWaste >= 16) {
-            this.releaseToFreeList(bucketKind, block.addr, preWaste);
-        }
-        if (tailSize >= 16) {
-            this.releaseToFreeList(bucketKind, tailStart, tailSize);
-        }
+        // Leftovers under 16 bytes are not worth tracking.
+        const alignedAddr = this.freeBlocks.get(bucketKind)?.takeBestFit(size, alignment, maxWaste, 16) ?? 0;
+        if (alignedAddr === 0) return 0;
         // Hand out zeroed memory. Strictly, Win32 HeapAlloc without HEAP_ZERO_MEMORY
         // leaves a reused block dirty — but this best-fit free list reuses far more
         // aggressively than the real heap (which prefers per-size-class fresh commits,
