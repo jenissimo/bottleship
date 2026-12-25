@@ -27,6 +27,7 @@ import { getWsaNativeSocketTable } from '../../wsa-stub-shared';
 import { encodeAnsi } from '../../codepage-utils';
 import { isDifferentCommandLine } from '../../shell32';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
+import { listProcesses, listThreads, type ProcessEntry, type ThreadEntry } from './process-list';
 import { hostToolsEnabled } from '../../../core/host-tool-bridge';
 import { startProcessRuntime } from './runtime-child';
 import { applyInheritFlag, collectInheritedHandles, terminateForeignProcess } from '../inherited-handles';
@@ -105,8 +106,8 @@ let threadExecutionState = 0x80000000; // ES_CONTINUOUS
 interface ToolhelpSnapshot {
     flags: number;
     pid: number;
-    processes: Array<{ pid: number; parentPid: number; exeName: string }>;
-    threads: Array<{ tid: number; ownerPid: number; basePri: number }>;
+    processes: ProcessEntry[];
+    threads: ThreadEntry[];
     modules: Array<{ name: string; path: string; baseAddr: number; size: number }>;
     procIdx: number;
     threadIdx: number;
@@ -2384,34 +2385,12 @@ export const exports: Record<string, ThunkImplementation> = {
         const th32ProcessID = args[1] >>> 0;
 
         const system = System.getInstance();
-        const sched = system.scheduler;
-        const manager = getVirtualProcessManager();
         const TH32CS_SNAPPROCESS = 0x2;
         const TH32CS_SNAPTHREAD = 0x4;
         const TH32CS_SNAPMODULE = 0x8;
-        const OUR_PID = VIRTUAL_CURRENT_PROCESS_ID;
 
-        // Build process list
-        const processes: ToolhelpSnapshot['processes'] = [];
-        if (dwFlags & TH32CS_SNAPPROCESS) {
-            for (const p of manager.listProcessSnapshotEntries()) {
-                processes.push({ pid: p.pid, parentPid: p.parentPid, exeName: p.exeName });
-            }
-            if (!processes.some(p => p.pid === OUR_PID)) {
-                processes.unshift({ pid: OUR_PID, parentPid: 0, exeName: system.executableName });
-            }
-        }
-
-        // Build thread list
-        const threads: ToolhelpSnapshot['threads'] = [];
-        if (dwFlags & TH32CS_SNAPTHREAD) {
-            for (const t of sched.getAllThreadInfo()) {
-                threads.push({ tid: t.id, ownerPid: OUR_PID, basePri: t.priority });
-            }
-            for (const t of manager.listThreadSnapshotEntries()) {
-                threads.push({ tid: t.tid, ownerPid: t.ownerPid, basePri: t.basePri });
-            }
-        }
+        const processes = dwFlags & TH32CS_SNAPPROCESS ? listProcesses() : [];
+        const threads = dwFlags & TH32CS_SNAPTHREAD ? listThreads() : [];
 
         // Build module list
         const modules: ToolhelpSnapshot['modules'] = [];

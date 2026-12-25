@@ -1,0 +1,143 @@
+{
+  "source": "wine .spec (arity only)",
+  "generated": "2026-12-25T13:47:37.416Z",
+  "module": "powrprof",
+  "functions": [
+    {
+      "name": "CallNtPowerInformation",
+      "argCount": 5
+    },
+    {
+      "name": "CanUserWritePwrScheme",
+      "argCount": 0
+    },
+    {
+      "name": "DeletePwrScheme",
+      "argCount": 1
+    },
+    {
+      "name": "EnumPwrSchemes",
+      "argCount": 2
+    },
+    {
+      "name": "GetActivePwrScheme",
+      "argCount": 1
+    },
+    {
+      "name": "GetCurrentPowerPolicies",
+      "argCount": 2
+    },
+    {
+      "name": "GetPwrCapabilities",
+      "argCount": 1
+    },
+    {
+      "name": "GetPwrDiskSpindownRange",
+      "argCount": 2
+    },
+    {
+      "name": "IsAdminOverrideActive",
+      "argCount": 1
+    },
+    {
+      "name": "IsPwrHibernateAllowed",
+      "argCount": 0
+    },
+    {
+      "name": "IsPwrShutdownAllowed",
+      "argCount": 0
+    },
+    {
+      "name": "IsPwrSuspendAllowed",
+      "argCount": 0
+    },
+    {
+      "name": "PowerDeterminePlatformRole",
+      "argCount": 0
+    },
+    {
+      "name": "PowerDeterminePlatformRoleEx",
+      "argCount": 1
+    },
+    {
+      "name": "PowerEnumerate",
+      "argCount": 7
+    },
+    {
+      "name": "PowerGetActiveScheme",
+      "argCount": 2
+    },
+    {
+      "name": "PowerReadACValueIndex",
+      "argCount": 5
+    },
+    {
+      "name": "PowerReadDCValue",
+      "argCount": 7
+    },
+    {
+      "name": "PowerReadFriendlyName",
+      "argCount": 6
+    },
+    {
+      "name": "PowerRegisterForEffectivePowerModeNotifications",
+      "argCount": 4
+    },
+    {
+      "name": "PowerRegisterSuspendResumeNotification",
+      "argCount": 3
+    },
+    {
+      "name": "PowerSetActiveScheme",
+      "argCount": 2
+    },
+    {
+      "name": "PowerSettingRegisterNotification",
+      "argCount": 4
+    },
+    {
+      "name": "PowerSettingUnregisterNotification",
+      "argCount": 1
+    },
+    {
+      "name": "PowerUnregisterSuspendResumeNotification",
+      "argCount": 1
+    },
+    {
+      "name": "PowerWriteACValueIndex",
+      "argCount": 5
+    },
+    {
+      "name": "ReadGlobalPwrPolicy",
+      "argCount": 1
+    },
+    {
+      "name": "ReadProcessorPwrScheme",
+      "argCount": 2
+    },
+    {
+      "name": "ReadPwrScheme",
+      "argCount": 2
+    },
+    {
+      "name": "SetActivePwrScheme",
+      "argCount": 3
+    },
+    {
+      "name": "SetSuspendState",
+      "argCount": 3
+    },
+    {
+      "name": "WriteGlobalPwrPolicy",
+      "argCount": 1
+    },
+    {
+      "name": "WriteProcessorPwrScheme",
+      "argCount": 2
+    },
+    {
+      "name": "WritePwrScheme",
+      "argCount": 4
+    }
+  ]
+}
