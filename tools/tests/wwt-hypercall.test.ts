@@ -255,6 +255,37 @@ test("slab bump, free and reuse preserve the guest heap headers and counters", (
     expect(get32(control + 0x24)).toBe(0);
 });
 
+test("a recent block above the slab's sizes is handed out zeroed and given back", () => {
+    const control = 0x20000, base = 0x21000, recent = 0x23000, block = 0x24000, size = 5120;
+    bytes.fill(0, control, control + 0x80);
+    bytes.fill(0, recent, recent + 256);
+    set32(page + 0x1444, control);
+    [base, base + 0x1000, base].forEach((v, i) => set32(control + 4 * i, v));
+    bind(20, 70, [0, 0, size]);
+    expect(portable.dispatch(20)).toBe(false);
+    set32(control + 0x70, recent);
+    set32(recent + 8, block);
+    set32(recent + 12, size | 1);
+    bytes.fill(0x42, block, block + size + 8);
+    const alloc = (n: number) => { bind(20, 70, [0, 0, n]); return portable.dispatch(20) ? cpu.reg32[0]! >>> 0 : null; };
+    const free = (ptr: number) => { bind(21, 71, [0, 0, ptr]); return portable.dispatch(21); };
+    expect(alloc(size + 1)).toBeNull();
+    expect(alloc(size - 7)).toBe(block);
+    expect(bytes.subarray(block, block + size).every(value => value === 0)).toBe(true);
+    expect(get32(block + size)).toBe(0x42424242);
+    expect(get32(recent + 12)).toBe(size);
+    expect(alloc(size)).toBeNull();
+    expect(free(block + 16)).toBe(false);
+    expect(free(block)).toBe(true);
+    expect(get32(recent + 12)).toBe(size | 1);
+    expect(free(block)).toBe(false);
+    // Translated code in the block: the host has to drop it.
+    bytes[storeMap + (block >>> 12)] = 1;
+    expect(alloc(size)).toBeNull();
+    bytes[storeMap + (block >>> 12)] = 0;
+    expect(alloc(size)).toBe(block);
+});
+
 test("EAGL token routing appends validated state and class-6 records to the existing WBUF", () => {
     const config = 0x20000, table = 0x21000, control = 0x22000, ring = 0x23000;
     const context = 0x24000, device = 0x25000, vtable = 0x26000, stub = 0x27000, node = 0x28000;

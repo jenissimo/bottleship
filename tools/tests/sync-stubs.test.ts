@@ -1,5 +1,5 @@
 /**
- * Critical sections, Interlocked* and the pseudo handles answered in guest code
+ * Critical sections, SRW locks, Interlocked* and the pseudo handles answered in guest code
  * (kernel32/sync-stubs.ts), EXECUTED as translated x86. The oracle is the JS handler each stub
  * stands in for: from the same section and thread, both must leave the same bytes and return the
  * same value, and a stub that cannot answer must trap with the section untouched.
@@ -21,7 +21,10 @@ import { System } from "../../src/worker/core/system";
 const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.meta.url)).arrayBuffer();
 const RAM = 4 << 20, STACK = 0x40000, DONE = 0x21000, TEB = 0x50000, CS = 0x60000, WORD = 0x61000, GATE = 0x62000;
 const LOCK_SEMAPHORE = 16, ME = 7, OTHER = 9;
-const TRAPS = { enter: 101, tryEnter: 102, leave: 103 };
+const TRAPS = {
+    enter: 101, tryEnter: 102, leave: 103, acquireExclusive: 104, tryAcquireExclusive: 105, releaseExclusive: 106,
+    acquireShared: 107, tryAcquireShared: 108, releaseShared: 109,
+};
 
 let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs, gated: number;
 let answer = -1, trapped: number[] = [];
@@ -167,6 +170,44 @@ describe("critical section stubs", () => {
         handler("DeleteCriticalSection", [CS]);
         expect(system.resourceProvider.isValidHandle(event)).toBe(false);
     });
+});
+
+describe("SRW lock stubs", () => {
+    const FREE = 0, EXCLUSIVE = 1, ONE = 0x11, TWO = 0x21, QUEUED = 2;
+    const stub = (name: string) => stubs[SYNC_STUB_EXPORTS[name.toLowerCase()]!];
+    const lock = () => view.getUint32(WORD, true);
+
+    for (const [name, words] of [
+        ["AcquireSRWLockExclusive", [FREE]], ["TryAcquireSRWLockExclusive", [FREE, EXCLUSIVE, ONE, TWO, EXCLUSIVE | QUEUED]],
+        ["ReleaseSRWLockExclusive", [EXCLUSIVE]],
+        ["AcquireSRWLockShared", [FREE, ONE, TWO]], ["TryAcquireSRWLockShared", [FREE, ONE, TWO, EXCLUSIVE]],
+        ["ReleaseSRWLockShared", [ONE, TWO, 0x31]],
+    ] as Array<[string, number[]]>) {
+        for (const before of words) test(`${name} of 0x${before.toString(16)} leaves what the handler does`, () => {
+            view.setUint32(WORD, before, true);
+            const value = handler(name, [WORD]), after = lock();
+            view.setUint32(WORD, before, true);
+            const ran = run(stub(name), [WORD]);
+            expect(ran.trapped).toEqual([]);
+            expect(lock()).toBe(after);
+            if (name.startsWith("Try")) expect(ran.value).toBe(value);
+        });
+    }
+
+    for (const [name, id, words] of [
+        ["AcquireSRWLockExclusive", TRAPS.acquireExclusive, [EXCLUSIVE, ONE, QUEUED]],
+        ["TryAcquireSRWLockExclusive", TRAPS.tryAcquireExclusive, [QUEUED]],
+        ["ReleaseSRWLockExclusive", TRAPS.releaseExclusive, [FREE, ONE, EXCLUSIVE | QUEUED]],
+        ["AcquireSRWLockShared", TRAPS.acquireShared, [EXCLUSIVE, QUEUED, ONE | QUEUED]],
+        ["TryAcquireSRWLockShared", TRAPS.tryAcquireShared, [QUEUED, ONE | QUEUED]],
+        ["ReleaseSRWLockShared", TRAPS.releaseShared, [FREE, EXCLUSIVE, ONE | QUEUED, TWO | QUEUED]],
+    ] as Array<[string, number, number[]]>) {
+        for (const before of words) test(`${name} leaves 0x${before.toString(16)} to the handler`, () => {
+            view.setUint32(WORD, before, true);
+            expect(run(stub(name), [WORD]).trapped).toEqual([id]);
+            expect(lock()).toBe(before);
+        });
+    }
 });
 
 describe("Interlocked and pseudo-handle stubs", () => {

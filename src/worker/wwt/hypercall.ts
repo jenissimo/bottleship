@@ -1,4 +1,5 @@
 import type { WwtMachine } from "./cpu-provider";
+import { lockWaiter } from "./processors/stub-lock";
 
 const ABI_VERSION = 1;
 const PAGE_SIZE = 0x14000;
@@ -7,11 +8,11 @@ const STACK_SIZE = 0x10000;
  *  QPC/GetTickCount can lag the host (performance.now() itself resolves to ~5 us). */
 const CLOCK_REPUBLISH_MS = 0.05;
 /**
- * Handlers whose data the guest's own stubs change too: Interlocked*, the uncontended critical
- * section, the heap slab. Between two processors only those stubs and the host's functions keep the order.
+ * Handlers whose data the guest's own stubs change too: Interlocked* and the uncontended critical
+ * section. Between two processors only those stubs and the host's functions keep the order.
  */
 // @transient(constant set)
-const ONE_PROCESSOR_HANDLERS = new Set([7, 8, 9, 10, 11, 12, 70, 71]);
+const ONE_PROCESSOR_HANDLERS = new Set([7, 8, 9, 10, 11, 12]);
 /** In place of the offset of a retired count the CPU does not keep (hypercall.rs). */
 const NO_RETIRED = 0xffff_ffff;
 
@@ -83,7 +84,9 @@ export async function installWwtHypercall(
         machine.refreshWallTimers();
         publishedAtMs = now;
     };
-    const { module, instance } = await WebAssembly.instantiate(bytes, { env: { memory: machine.memory, refresh_clock: refreshClock } });
+    const { module, instance } = await WebAssembly.instantiate(bytes, { env: {
+        memory: machine.memory, refresh_clock: refreshClock, wait_for_lock: lockWaiter(machine.memory),
+    } });
     const wasm = instance.exports as HypercallExports;
     if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");
     wasm.__stack_pointer.value = stackBottom + STACK_SIZE;

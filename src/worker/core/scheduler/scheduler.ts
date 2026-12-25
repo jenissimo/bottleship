@@ -81,7 +81,7 @@ import {
     buildYieldReport,
 } from './scheduler-diagnostics';
 import { isRecoverableHandlerEip, PF_HALT_TARGET } from '../bootloader';
-import { grantSrwOnWake, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
+import { acquireSrwLockOrQueue, ensureSrwWaitEvent } from '../../modules/kernel32/srw-lock';
 import type { WinMM, PendingTimerCallback as PostedTimerCallback } from '../../modules/winmm';
 
 // Max virtual-time advance per idle pollTimeouts() pump. Bounds the jump when the
@@ -3955,6 +3955,7 @@ export class Scheduler {
         return true;
     }
 
+    /** For a lock found taken. True: it is this thread's now. False: the thread is parked until it is. */
     enterSrwLockWithContext(
         lockPtr: number,
         wantExclusive: boolean,
@@ -3965,20 +3966,13 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return false;
 
-        if (grantSrwOnWake(lockPtr, thread.id, wantExclusive)) {
-            return true;
-        }
-
         const decision = this.syncObjects.checkWait(
             [waitEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null
         );
-        if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
-            if (grantSrwOnWake(lockPtr, thread.id, wantExclusive)) {
-                return true;
-            }
-        }
+        // A signal nobody took would only wake this thread for another look at the lock.
+        if (decision.ready) this.syncObjects.consumeWait(decision, thread.id);
+        if (acquireSrwLockOrQueue(lockPtr, wantExclusive)) return true;
 
         if (!isValidGuestEip(returnAddr)) {
             Logger.error(LogCategory.THREAD,
@@ -3997,7 +3991,7 @@ export class Scheduler {
         }
 
         this.requestSwitch();
-        return true;
+        return false;
     }
 
     sleepConditionVariableSrwWithContext(
@@ -4092,10 +4086,10 @@ export class Scheduler {
             ? this.ensureCsLockSemaphore(lockPtr) : ensureSrwWaitEvent(lockPtr, this);
     }
 
-    /** Take the lock back for a finished CV wait; false while another thread holds it. */
+    /** Take the lock back for a finished CV wait; false while another thread holds it, whose release then wakes a waiter. */
     private retakeLock(kind: ConditionLock, lockPtr: number, exclusive: boolean, threadId: number): boolean {
         if (!lockPtr) return true;
-        if (kind === WaitReason.SRW_LOCK) return grantSrwOnWake(lockPtr, threadId, exclusive);
+        if (kind === WaitReason.SRW_LOCK) return acquireSrwLockOrQueue(lockPtr, exclusive);
         const locked = lockGuestStubs();
         try {
             return this.retakeCriticalSection(lockPtr, threadId);
@@ -4299,6 +4293,13 @@ export class Scheduler {
     hasWaitersForHandle(handle: number): boolean {
         const aliases = this.syncObjects.getEventAliases(handle);
         return (aliases.length ? aliases : [handle]).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0);
+    }
+
+    /** Whether the thread that the event of an SRW lock wakes next wants the lock shared. */
+    nextSrwWaiterShares(handle: number): boolean {
+        const next = this.waitEngine.getHandleWaiters(handle).map(id => this.threads.get(id))
+            .find(thread => thread?.state === ThreadState.WAITING && thread.suspendCount === 0);
+        return next?.waitInfo?.srwWantExclusive === false;
     }
 
     createSemaphore(initialCount: number, maxCount: number): number {
@@ -6125,7 +6126,7 @@ export class Scheduler {
         } else if (reason === WaitReason.SRW_LOCK && thread.waitInfo?.csAddress) {
             const lockPtr = thread.waitInfo.csAddress;
             const exclusive = thread.waitInfo.srwWantExclusive;
-            if (!grantSrwOnWake(lockPtr, thread.id, exclusive)) {
+            if (!acquireSrwLockOrQueue(lockPtr, exclusive)) {
                 this.requeueForLock(thread, reason, lockPtr, exclusive);
                 return;
             }

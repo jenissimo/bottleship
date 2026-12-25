@@ -15,6 +15,12 @@ const section = (id: number, data: number[]) => [id, ...leb(data.length), ...dat
 /** Tries before a processor gives way: the other one may have lost its host thread inside a stub. */
 const PATIENCE = 4096;
 
+/** The same for the native handlers, which count their tries themselves (heap_slab.rs). Nobody notifies. */
+export function lockWaiter(memory: WebAssembly.Memory): (address: number, owner: number) => void {
+    const cells = new Int32Array(memory.buffer);
+    return (address, owner) => { Atomics.wait(cells, address >>> 2, owner, 1); };
+}
+
 /**
  * (func (param $cpu i32) (result i32) (local $next i32) (local $tries i32))
  * Takes the lock, unless this processor has it already, around the call of `original`.

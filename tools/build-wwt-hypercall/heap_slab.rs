@@ -1,7 +1,12 @@
 //! HeapAlloc/HeapFree slab fast paths for the existing BottleShip guest control ABI.
 //! The same blocks are shared with the generated x86 allocator stubs and JS heap.
 
-use super::{put_u32, u32_at, write_bytes, Guest, OFF_HC_SLAB_CTL_PTR};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use super::{
+    put_u32, u32_at, wait_for_lock, write_bytes, Guest, OFF_HC_SLAB_CTL_PTR,
+    OFF_HC_STUB_LOCK_OWNER, OFF_HC_STUB_LOCK_PTR,
+};
 const CONTROL_SIZE: u32 = 128;
 const BUMP: u32 = 0x08;
 const ALLOC_COUNT: u32 = 0x10;
@@ -9,12 +14,57 @@ const FREE_COUNT: u32 = 0x14;
 const FALLBACK_COUNT: u32 = 0x18;
 const FREELIST: u32 = 0x20;
 const FREELIST_TAIL: u32 = 0x48;
+/// The address of the blocks above the slab's sizes that were given back lately (recent-blocks.ts), or 0.
+/// Each entry is an address and a size, with RECENT_FREE in the size until the block is taken again.
+const RECENT_POINTER: u32 = 0x70;
+const RECENT_BLOCKS: u32 = 32;
+const RECENT_FREE: u32 = 1;
+const RECENT_LARGEST: u32 = 0x10000;
 const FIFO_BIN: u32 = 6;
 const MAX_BIN: u32 = 8;
 const HEADER_SIZE: u32 = 16;
 const SLAB_LINK: u32 = 8;
 const MAGIC_BUSY: u32 = 0x534c4100;
 const MAGIC_FREE: u32 = 0x534c4600;
+
+/// Tries before a processor gives way: the other one may have lost its host thread in the slab.
+const LOCK_PATIENCE: u32 = 4096;
+
+/// Keeps the other guest processor out of the slab, where it may be in this code or in a guest stub.
+/// The lock is that of StubLock (wwt/processors/stub-lock.ts). Its address is 0 on one processor,
+/// where no thread switch can split this code.
+struct StubLock(Option<&'static AtomicU32>);
+
+impl StubLock {
+    unsafe fn take(page: u32) -> Self {
+        let address = u32_at(page + OFF_HC_STUB_LOCK_PTR);
+        if address == 0 {
+            return Self(None);
+        }
+        let cell = &*(address as *const AtomicU32);
+        let owner = u32_at(page + OFF_HC_STUB_LOCK_OWNER);
+        // A guest stub that came here has taken it, and frees it.
+        if cell.load(Ordering::Acquire) == owner {
+            return Self(None);
+        }
+        let mut tries = 0;
+        while let Err(other) = cell.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed) {
+            tries += 1;
+            if tries >= LOCK_PATIENCE {
+                wait_for_lock(address, other);
+            }
+        }
+        Self(Some(cell))
+    }
+}
+
+impl Drop for StubLock {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0 {
+            cell.store(0, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Slab {
@@ -64,6 +114,32 @@ impl Slab {
         self.writable_block(ptr, size) && u32_at(ptr - 4) == MAGIC_FREE | bin
     }
 
+    unsafe fn recent(self, wanted: impl Fn(u32, u32) -> bool) -> Option<u32> {
+        let list = u32_at(self.control + RECENT_POINTER);
+        if list == 0 || !self.guest.span(list, 8 * RECENT_BLOCKS, true) {
+            return None;
+        }
+        (0..RECENT_BLOCKS)
+            .map(|i| list + 8 * i)
+            .find(|&entry| u32_at(entry) != 0 && wanted(u32_at(entry), u32_at(entry + 4)))
+    }
+
+    /// Zeroed, as every block that the host hands out.
+    unsafe fn take_recent(self, requested: u32) -> Option<u32> {
+        if requested > RECENT_LARGEST {
+            return None;
+        }
+        let size = (requested + 7) & !7;
+        let entry = self.recent(|_, word| word == size | RECENT_FREE)?;
+        let ptr = u32_at(entry);
+        if !self.guest.span(ptr, size, true) {
+            return None;
+        }
+        put_u32(entry + 4, size);
+        write_bytes(ptr as *mut u8, 0, size as usize);
+        Some(ptr)
+    }
+
     unsafe fn alloc(self) -> Option<u32> {
         let flags = self.guest.arg(1)?;
         let requested = self.guest.arg(2)?;
@@ -71,8 +147,11 @@ impl Slab {
             return None;
         }
         if requested > 4096 {
-            self.bump_counter(FALLBACK_COUNT);
-            return None;
+            let recent = self.take_recent(requested);
+            if recent.is_none() {
+                self.bump_counter(FALLBACK_COUNT);
+            }
+            return recent;
         }
         let size = requested.max(16).next_power_of_two();
         let bin = size.trailing_zeros() - 4;
@@ -117,6 +196,11 @@ impl Slab {
         if ptr == 0 {
             return Some(1);
         }
+        if ptr < self.base || ptr >= self.end {
+            let entry = self.recent(|block, size| block == ptr && size & RECENT_FREE == 0)?;
+            put_u32(entry + 4, u32_at(entry + 4) | RECENT_FREE);
+            return Some(1);
+        }
         let header = self.guest.read32(ptr.checked_sub(4)?)?;
         let bin = header & 0xff;
         if header & 0xffff_ff00 != MAGIC_BUSY
@@ -158,6 +242,7 @@ impl Slab {
 }
 
 pub(super) unsafe fn dispatch(guest: Guest, page: u32, alloc: bool) -> Option<u32> {
+    let _lock = StubLock::take(page);
     let slab = Slab::new(guest, page)?;
     if alloc {
         slab.alloc()

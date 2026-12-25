@@ -3,7 +3,7 @@ import { locateTrap } from "../traps";
 import { publishWwtWallTick } from "../wall-clock-tick";
 import { x87Math } from "../x87-math";
 import * as P from "./protocol";
-import { StubLock } from "./stub-lock";
+import { lockWaiter, StubLock } from "./stub-lock";
 
 type WasmFn = (...args: number[]) => number;
 
@@ -48,7 +48,7 @@ export class GuestProcessor {
         this.table.set(0, this.missEntry);
         this.table.set(1, kernel.resume as WasmFn);
         const hypercall = new WebAssembly.Instance(start.hypercall, { env: {
-            memory, refresh_clock: () => this.refreshClock(),
+            memory, refresh_clock: () => this.refreshClock(), wait_for_lock: lockWaiter(memory),
         } }).exports;
         (hypercall.__stack_pointer as WebAssembly.Global).value = start.hypercallStackTop;
         this.dispatchInteger = hypercall.dispatch_integer_native as WasmFn;

@@ -1,17 +1,20 @@
 // Trap-free guest x86 for the kernel32 exports that are a few instructions on Windows too:
-// the uncontended half of Enter/TryEnter/LeaveCriticalSection, the Interlocked* family and the
-// two pseudo-handle getters. The RTL_CRITICAL_SECTION fields are the ones the JS handlers
-// (sync.ts) and the Wasm hypercalls read and write, so the three tiers share one state.
+// the uncontended half of Enter/TryEnter/LeaveCriticalSection and of the SRW locks, the Interlocked*
+// family and the two pseudo-handle getters. The RTL_CRITICAL_SECTION fields and the SRWLOCK word are
+// the ones the JS handlers (sync.ts, srw-lock.ts) read and write, so the tiers share one state.
 // Caller: pe-loader (first kernel32 import), via ThunkMemoryManager.stubAllocator.
 // Executed against the JS handlers in tools/tests/sync-stubs.test.ts.
 
 import { Logger, LogCategory } from '../../core/logger';
 import type { StubAllocator } from '../../core/thunking/thunk-memory-manager';
 import { TEB_OFFSETS } from '../../core/teb-manager';
+import { SRW_HELD, SRW_QUEUED, SRW_SHARE } from './srw-lock';
 
 export type SyncStubName =
     'enterStub' | 'tryEnterStub' | 'leaveStub' | 'reenterStub'
     | 'incrementStub' | 'decrementStub' | 'exchangeStub' | 'compareExchangeStub' | 'exchangeAddStub'
+    | 'acquireExclusiveStub' | 'tryAcquireExclusiveStub' | 'releaseExclusiveStub'
+    | 'acquireSharedStub' | 'tryAcquireSharedStub' | 'releaseSharedStub'
     | 'currentThreadStub' | 'currentProcessStub';
 
 /** [regionBase, atomicEnd) holds the read-modify-write sequences a thread switch must not split. */
@@ -34,18 +37,30 @@ export const SYNC_STUB_EXPORTS: Readonly<Record<string, SyncStubName>> = {
     interlockedexchange: 'exchangeStub',
     interlockedcompareexchange: 'compareExchangeStub',
     interlockedexchangeadd: 'exchangeAddStub',
+    acquiresrwlockexclusive: 'acquireExclusiveStub',
+    tryacquiresrwlockexclusive: 'tryAcquireExclusiveStub',
+    releasesrwlockexclusive: 'releaseExclusiveStub',
+    acquiresrwlockshared: 'acquireSharedStub',
+    tryacquiresrwlockshared: 'tryAcquireSharedStub',
+    releasesrwlockshared: 'releaseSharedStub',
     getcurrentthread: 'currentThreadStub',
     getcurrentprocess: 'currentProcessStub',
 };
 
-/** functionIds the stubs OUT with when the section is contended, not ours, or has waiters. */
+/** functionIds the stubs OUT with when the lock is contended, not ours, or has waiters. */
 export interface SyncStubTraps {
     enter: number;
     tryEnter: number;
     leave: number;
+    acquireExclusive: number;
+    tryAcquireExclusive: number;
+    releaseExclusive: number;
+    acquireShared: number;
+    tryAcquireShared: number;
+    releaseShared: number;
 }
 
-const REGION_SIZE = 480;
+const REGION_SIZE = 800;
 const LOCK_COUNT = 4, RECURSION = 8, OWNER = 12, LOCK_SEMAPHORE = 16;
 
 /**
@@ -71,7 +86,8 @@ export function writeSyncStubs(
     };
     const u32 = (v: number) => w(v, v >>> 8, v >>> 16, v >>> 24);
     const jcc = (cc: number): number => { w(0x0F, cc); const at = off; u32(0); return at; };
-    const JZ = 0x84, JNZ = 0x85, JLE = 0x8E;
+    const JB = 0x82, JZ = 0x84, JNZ = 0x85, JLE = 0x8E;
+    const jumpBack = (cc: number, to: number) => { dv.setInt32(jcc(cc), to - off, true); };
     const bind = (...sites: number[]) => { for (const at of sites) dv.setInt32(at, off - (at + 4), true); };
     const retN = (n: number) => w(0xC2, n, n >> 8);
     const loadArg = (reg: number, index: number) => w(0x8B, 0x44 | (reg << 3), 0x24, 4 + index * 4);
@@ -131,19 +147,91 @@ export function writeSyncStubs(
     retN(4);
     const atomicEnd = off;
 
-    // The export's own OUT trap. Outside the atomic part: the handler may switch threads here.
-    for (const [sites, id] of [[enterTraps, traps.enter], [tryEnterTraps, traps.tryEnter], [leaveTraps, traps.leave]] as const) {
+    /** The export's own OUT trap. Outside the atomic part: the handler may switch threads here. */
+    const trap = (sites: number[], id: number) => {
         bind(...sites);
         w(0xB8); u32(id);
         w(0xBA); u32(0xB077);
         w(0xEF);
         retN(4);
-    }
+    };
+    trap(enterTraps, traps.enter);
+    trap(tryEnterTraps, traps.tryEnter);
+    trap(leaveTraps, traps.leave);
 
     // A blocked thread parks through the return address's slot, so that comes from the stack's top again.
     const reenterStub = off;
     w(0x8F, 0x04, 0x24);                                    // pop dword [esp], the slot above
     w(0xE9); u32(enterStub - (off + 4));                    // jmp enterStub
+
+    const cmpxchg = () => w(0xF0, 0x0F, 0xB1, 0x11);        // lock cmpxchg [ecx], edx
+    const answer = (value: number) => { w(0xB8); u32(value); retN(4); };
+
+    const acquireExclusive = (id: number, tries: boolean): number => {
+        const at = off;
+        loadArg(ECX, 0);
+        w(0x31, 0xC0);                                      // xor eax, eax
+        w(0xBA); u32(SRW_HELD);
+        cmpxchg();
+        const taken = jcc(JNZ);
+        answer(1);
+        if (tries) {
+            bind(taken);
+            w(0xA8, SRW_HELD);                              // test al, HELD
+            const queuedOnly = jcc(JZ);
+            answer(0);
+            trap([queuedOnly], id);
+        } else trap([taken], id);
+        return at;
+    };
+    const acquireShared = (id: number, tries: boolean): number => {
+        const at = off;
+        loadArg(ECX, 0);
+        w(0x8B, 0x01);                                      // mov eax, [ecx]
+        const again = off;
+        w(0x83, 0xF8, SRW_HELD);                            // cmp eax, held exclusively
+        const exclusive = jcc(JZ);
+        w(0xA8, SRW_QUEUED);
+        const queued = jcc(JNZ);
+        w(0x8D, 0x50, SRW_SHARE);                           // lea edx, [eax+SHARE]
+        w(0x83, 0xCA, SRW_HELD);                            // or edx, HELD
+        cmpxchg();
+        jumpBack(JNZ, again);
+        answer(1);
+        if (tries) { bind(exclusive); answer(0); }
+        trap(tries ? [queued] : [exclusive, queued], id);
+        return at;
+    };
+    const acquireExclusiveStub = acquireExclusive(traps.acquireExclusive, false);
+    const tryAcquireExclusiveStub = acquireExclusive(traps.tryAcquireExclusive, true);
+    const acquireSharedStub = acquireShared(traps.acquireShared, false);
+    const tryAcquireSharedStub = acquireShared(traps.tryAcquireShared, true);
+
+    const releaseExclusiveStub = off;
+    loadArg(ECX, 0);
+    w(0xB8); u32(SRW_HELD);
+    w(0x31, 0xD2);                                          // xor edx, edx
+    cmpxchg();
+    const notAlone = jcc(JNZ);
+    answer(0);
+    trap([notAlone], traps.releaseExclusive);
+
+    const releaseSharedStub = off;
+    loadArg(ECX, 0);
+    w(0x8B, 0x01);
+    const releaseAgain = off;
+    w(0xA8, SRW_QUEUED);
+    const awaited = jcc(JNZ);
+    w(0x83, 0xF8, SRW_SHARE | SRW_HELD);
+    const notShared = jcc(JB);
+    w(0x8D, 0x50, -SRW_SHARE);                              // lea edx, [eax-SHARE], keeps the flags
+    const others = jcc(JNZ);
+    w(0x31, 0xD2);
+    bind(others);
+    cmpxchg();
+    jumpBack(JNZ, releaseAgain);
+    answer(0);
+    trap([awaited, notShared], traps.releaseShared);
 
     const add = (delta: number, last: number): number => {  // lock xadd [ecx], eax ; inc/dec eax
         const at = off;
@@ -180,6 +268,8 @@ export function writeSyncStubs(
     return {
         enterStub, tryEnterStub, leaveStub, reenterStub,
         incrementStub, decrementStub, exchangeStub, compareExchangeStub, exchangeAddStub,
+        acquireExclusiveStub, tryAcquireExclusiveStub, releaseExclusiveStub,
+        acquireSharedStub, tryAcquireSharedStub, releaseSharedStub,
         currentThreadStub, currentProcessStub,
         regionBase: base, atomicEnd, regionEnd: base + regionSize,
     };

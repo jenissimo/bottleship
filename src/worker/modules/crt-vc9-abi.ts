@@ -6,7 +6,7 @@ import { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatc
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
-import { ensureSrwWaitEvent, releaseSrwExclusive, tryAcquireSrwExclusive } from "./kernel32/srw-lock";
+import { ensureSrwWaitEvent, releaseSrwLock, tryAcquireSrwLock } from "./kernel32/srw-lock";
 import { VaListReader, formatCLazy } from "./crt-format";
 import { fpuGetST, fpuPop, fpuSetST0 } from "../core/fpu-helper";
 import { getCPU } from "../core/thunking/thunk-utils";
@@ -33,10 +33,12 @@ export interface Vc9CrtHost {
     sprintf(args: number[]): number;
     computeCtypeFlags(ch: number): number;
     ischartype(ch: number, mask: number): number;
+    /** The CRT's _locktable: CRT_LOCK_COUNT SRW locks in guest memory. */
+    lockTable(): number;
 }
 
-/** Synthetic guest addresses for MSVC CRT _lock/_unlock file numbers. */
-const CRT_LOCK_BASE = 0xE0000000;
+/** More than any CRT version numbers. */
+export const CRT_LOCK_COUNT = 64;
 
 export interface Vc9AbiState {
     umask(): number;
@@ -64,32 +66,26 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
     // EXCEPTION_CONTINUE_SEARCH — let outer handlers run.
     exports["__CppXcptFilter"] = () => 0;
     exports["__clean_type_info_names_internal"] = () => 0;
+    const crtLock = (number: number) => host.lockTable() + 4 * (number & (CRT_LOCK_COUNT - 1));
     exports["_lock"] = (ctx, mem, args): number | ThunkResult => {
-        const lockPtr = (CRT_LOCK_BASE + (args[0] ?? 0)) >>> 0;
-        const sched = System.getInstance().scheduler;
-        const tid = sched.getCurrentThreadId();
-        if (tryAcquireSrwExclusive(lockPtr, tid)) return 0;
+        const lockPtr = crtLock(args[0] ?? 0);
+        if (tryAcquireSrwLock(lockPtr, true)) return 0;
 
-        const waitEvent = ensureSrwWaitEvent(lockPtr, sched);
+        const sched = System.getInstance().scheduler;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const returnAddr = view.getUint32(ctx.esp, true);
-        sched.enterSrwLockWithContext(
+        const granted = sched.enterSrwLockWithContext(
             lockPtr,
             true,
-            waitEvent,
+            ensureSrwWaitEvent(lockPtr, sched),
             returnAddr,
-            ctx.esp + 8,
+            ctx.esp + 4,
             { ecx: ctx.ecx, edx: ctx.edx, ebx: ctx.ebx, ebp: ctx.ebp, esi: ctx.esi, edi: ctx.edi, eflags: ctx.eflags },
         );
-        return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
+        return { value: 0, blockedNoSwitch: !granted };
     };
     exports["_unlock"] = (_ctx, _mem, args) => {
-        const lockPtr = (CRT_LOCK_BASE + (args[0] ?? 0)) >>> 0;
-        const sched = System.getInstance().scheduler;
-        const wakeEvent = releaseSrwExclusive(lockPtr, sched.getCurrentThreadId());
-        if (wakeEvent && sched.hasWaitersForHandle(wakeEvent)) {
-            sched.setEvent(wakeEvent);
-        }
+        releaseSrwLock(crtLock(args[0] ?? 0), true, System.getInstance().scheduler);
         return 0;
     };
     exports["??_V@YAXPAX@Z"] = (_ctx, _mem, args) => host.free(args[0] ?? 0);

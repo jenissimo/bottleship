@@ -469,20 +469,25 @@ export class PELoader {
         return this.thunkGenerator.findStubsByName('kernel32', name)[0]?.functionId;
     }
 
-    /** Emit the critical-section, Interlocked* and pseudo-handle stubs and point the image bodies
+    /** Emit the critical-section, SRW lock, Interlocked* and pseudo-handle stubs and point the image bodies
      *  at them, as emitTebStubs does. */
     private emitSyncStubs(exportTable: Map<string, number>): SyncInlineStubs | null {
         const sys = System.getInstance();
         const tmm = sys.process?.thunkMemoryManager;
-        const enter = this.kernel32FunctionId(exportTable, 'EnterCriticalSection');
-        const tryEnter = this.kernel32FunctionId(exportTable, 'TryEnterCriticalSection');
-        const leave = this.kernel32FunctionId(exportTable, 'LeaveCriticalSection');
-        if (!tmm || !enter || !tryEnter || !leave) {
+        const id = (name: string) => this.kernel32FunctionId(exportTable, name) ?? 0;
+        const traps = {
+            enter: id('EnterCriticalSection'), tryEnter: id('TryEnterCriticalSection'), leave: id('LeaveCriticalSection'),
+            acquireExclusive: id('AcquireSRWLockExclusive'), tryAcquireExclusive: id('TryAcquireSRWLockExclusive'),
+            releaseExclusive: id('ReleaseSRWLockExclusive'),
+            acquireShared: id('AcquireSRWLockShared'), tryAcquireShared: id('TryAcquireSRWLockShared'),
+            releaseShared: id('ReleaseSRWLockShared'),
+        };
+        if (!tmm || Object.values(traps).includes(0)) {
             Logger.warn(LogCategory.SYSTEM,
-                `[PE] sync stubs skipped: tmm=${!!tmm} traps=${JSON.stringify({ enter, tryEnter, leave })}`);
+                `[PE] sync stubs skipped: tmm=${!!tmm} traps=${JSON.stringify(traps)}`);
             return null;
         }
-        const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, { enter, tryEnter, leave });
+        const stubs = writeSyncStubs(tmm.stubAllocator, this.getMemory, traps);
         sys.scheduler?.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
         sys.scheduler?.setContendedEnter(contendedEnter(stubs));
         const allowImage = !(globalThis as { __noImageIatBinding?: boolean }).__noImageIatBinding;

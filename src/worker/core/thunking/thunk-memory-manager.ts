@@ -224,7 +224,7 @@ export class ThunkMemoryManager {
         }
 
         // Guest-RAM slab control block (zero-initialised). Layout = HYPERCALL_PAGE slab
-        // fields rebased to 0 (FREELIST ends at 0x20+9*4 = 0x44); 128B gives slack.
+        // fields rebased to 0 (FREELIST ends at 0x20+9*4 = 0x44); at 0x70 the address of the recent blocks.
         const slabControlAddr = memoryManager.alloc(128, 'THUNK_DATA');
         mem.fill(0, slabControlAddr, slabControlAddr + 128);
 
@@ -348,6 +348,9 @@ export class ThunkMemoryManager {
         }
         return this.regions;
     }
+
+    /** 0 before initialize(). */
+    get slabControlAddr(): number { return this.regions?.slabControlAddr ?? 0; }
 
     /**
      * Compute checksums for static thunk regions

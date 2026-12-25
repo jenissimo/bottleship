@@ -4,6 +4,7 @@ import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { msvcr90Module } from "../../src/worker/api/msvcr90.api";
 import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
 import { registerVc9AbiExports, type Vc9CrtHost } from "../../src/worker/modules/crt-vc9-abi";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 
 /** Exact decorated import names from VC9 boot log (source of truth). */
@@ -140,12 +141,15 @@ describe("msvcr90 ABI closure", () => {
             sprintf: () => 0,
             computeCtypeFlags: () => 0,
             ischartype: () => 0,
+            lockTable: () => 0x100,
         };
         registerVc9AbiExports(exports, host);
         expect(typeof exports["_initterm_e"]).toBe("function");
         expect(typeof exports["_encode_pointer"]).toBe("function");
         expect(typeof exports["_lock"]).toBe("function");
         expect(exports["_encode_pointer"](null as any, new Uint8Array(0), [0x12345])).toBe(0x12345);
-        expect(exports["_lock"](null as any, new Uint8Array(0), [0])).toBe(0);
+        const mem = new Uint8Array(0x1000);
+        Mem.bind(() => mem);
+        expect(exports["_lock"](null as any, mem, [0])).toBe(0);
     });
 });

@@ -4,8 +4,8 @@ const hypercall = readFileSync(new URL("../../public/wwt-hypercall.wasm", import
 const module = new WebAssembly.Module(hypercall);
 const imports = WebAssembly.Module.imports(module);
 const imported = imports.map(entry => `${entry.module}.${entry.name}:${entry.kind}`).sort().join();
-if (imported !== "env.memory:memory,env.refresh_clock:function") {
-    throw new Error("WWT hypercall must import only the guest memory and the clock refresh, not " + imported);
+if (imported !== "env.memory:memory,env.refresh_clock:function,env.wait_for_lock:function") {
+    throw new Error("WWT hypercall must import only the guest memory, the clock refresh and the lock's wait, not " + imported);
 }
 
 let cursor = 8;
