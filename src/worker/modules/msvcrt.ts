@@ -35,7 +35,7 @@ import { getSlabSizeForPtr, freeHeapBlock, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_M
 import { ensureNativeQsort } from "./crt-qsort";
 import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
-import { registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
+import { CRT_LOCK_COUNT, registerVc9AbiExports, type Vc9AbiState } from "./crt-vc9-abi";
 import { captureVc9IoStatics, openFindHandleCount, registerVc9IoExports, resetVc9TimeStatics, restoreVc9IoStatics, fillStatStruct, STAT32_OFFSETS, type Vc9IoStatics } from "./crt-vc9-io";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { registerVc9SetjmpExports } from "./crt-vc9-setjmp";
@@ -99,7 +99,7 @@ export const MSVCRT_FIELDS = {
     argcAddr: 'derive', argvPtrVarAddr: 'derive', dosErrnoAddr: 'derive', mbctypeAddr: 'derive', ehPrologAddr: 'derive',
     envpVectorAddr: 'save', environVarAddr: 'derive', crtEnvironment: 'save', iobAddr: 'derive', tmpnamBuf: 'save', pioinfoAddr: 'derive',
     badioinfoAddr: 'derive', lcCodepageAddr: 'derive', osVerVarsAddr: 'derive', appType: 'save', userMathErrHandler: 'save',
-    newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
+    newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', lockTable: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
     controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
     encodedNullAddr: 'derive', hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
@@ -116,6 +116,7 @@ export interface MsvcrtState {
     newHandlerPtr: number;
     newMode: number;
     strerrorBuf: number;
+    lockTable: number;
     crtDbgFlag: number;
     controlFpDnBits: number;
     tempnamCounter: number;
@@ -157,7 +158,7 @@ export const MSVCRT_SCHEMA = {
     vc9Io: stateKeys<Vc9IoStatics>({ nextFindHandle: true, asctimeBuf: true, localtime64Buf: true }),
     state: stateKeys<MsvcrtState>({
         randSeed: true, envpVectorAddr: true, tmpnamBuf: true, appType: true, userMathErrHandler: true, newHandlerPtr: true,
-        newMode: true, strerrorBuf: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
+        newMode: true, strerrorBuf: true, lockTable: true, crtDbgFlag: true, controlFpDnBits: true, tempnamCounter: true, exitHandlers: true,
         fdNext: true, crtAllocations: true, localeAddr: true, currentLocale: true, lconvAddr: true, nextFilePtr: true,
         useRealFileStructs: true, environment: true, strtok: true, umask: true, time: true, cvtBuffers: true, vc9Io: true,
         bootAddresses: true, files: true, streams: true,
@@ -209,6 +210,7 @@ export class Msvcrt implements IModule {
     private newHandlerPtr = 0;
     private newMode = 0;
     private strerrorBuf = 0;
+    private lockTable = 0;
     private timezoneState: MsvcrtTimezoneState | null = null;
     /** tmpfile() streams: the file is deleted when that stream closes or the process exits. */
     private temporaryFiles = new Map<string, { vfs: VirtualFileSystem; owner: MsvcrtFileStream; deleting?: Promise<void> }>();
@@ -334,6 +336,7 @@ export class Msvcrt implements IModule {
             newHandlerPtr: this.newHandlerPtr,
             newMode: this.newMode,
             strerrorBuf: this.strerrorBuf,
+            lockTable: this.lockTable,
             crtDbgFlag: this.crtDbgFlag,
             controlFpDnBits: this.controlFpDnBits,
             tempnamCounter: this.tempnamCounter,
@@ -379,6 +382,7 @@ export class Msvcrt implements IModule {
         this.newHandlerPtr = s.newHandlerPtr;
         this.newMode = s.newMode;
         this.strerrorBuf = s.strerrorBuf;
+        this.lockTable = s.lockTable;
         this.crtDbgFlag = s.crtDbgFlag;
         this.controlFpDnBits = s.controlFpDnBits;
         this.tempnamCounter = s.tempnamCounter;
@@ -425,8 +429,11 @@ export class Msvcrt implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'msvcrt', version: 2, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
-            migrations: { 1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [] }) } },
+            id: 'msvcrt', version: 3, order: 7, covers: ['msvcrt'], schema: MSVCRT_SCHEMA as unknown as SaveValue,
+            migrations: {
+                1: { schemaHash: '1f2216ea6607ed22', migrate: saved => ({ ...(saved as Record<string, SaveValue>), files: [], streams: [], lockTable: 0 }) },
+                2: { schemaHash: '50c26570761fd01a', migrate: saved => ({ ...(saved as Record<string, SaveValue>), lockTable: 0 }) },
+            },
             capture: () => {
                 try {
                     return this.captureSavestate() as unknown as SaveValue;
@@ -979,6 +986,7 @@ export class Msvcrt implements IModule {
             sprintf: (a) => this.sprintf(a),
             computeCtypeFlags: (ch) => this.computeCtypeFlags(ch),
             ischartype: (ch, mask) => this.ischartype(ch, mask),
+            lockTable: () => this.lockTable ||= this.allocateLockTable(),
         });
 
         const ioHost = {
@@ -1034,6 +1042,7 @@ export class Msvcrt implements IModule {
         this.newHandlerPtr = 0;
         this.newMode = 0;
         this.strerrorBuf = 0;
+        this.lockTable = 0;
         this.crtDbgFlag = 0;
         this.tempnamCounter = 0;
         this.exitHandlers.length = 0;
@@ -1482,6 +1491,12 @@ export class Msvcrt implements IModule {
             case 34: return "Result too large";
             default: return `Unknown error (${errnoVal})`;
         }
+    }
+
+    private allocateLockTable(): number {
+        const bytes = 4 * CRT_LOCK_COUNT, table = this.process.memory.alloc(bytes, "THUNK_DATA", "rw");
+        Mem.writeBytes(table, new Uint8Array(bytes));
+        return table;
     }
 
     private strerror(errnum: number): number {

@@ -320,6 +320,28 @@ export class Mem {
         return value;
     }
 
+    /** Read-modify-write that no guest processor can split. The old value, or null when it is refused. */
+    static updateUint32(address: number, change: (old: number) => number): number | null {
+        const mem = this.ensure(address, 4, "rw", "Mem.updateUint32", "write");
+        if (!mem) return null;
+        const at = mem.byteOffset + address;
+        // Like `lock`, this takes any address, but JS has atomic access to aligned ones only.
+        if ((at & 3) !== 0 || this.dataRoutes?.hasMappings) {
+            const old = this.readUint32(address)!;
+            this.writeUint32(address, change(old) >>> 0);
+            return old;
+        }
+        const cell = new Uint32Array(mem.buffer, at, 1);
+        for (let old = Atomics.load(cell, 0); ;) {
+            const value = change(old) >>> 0, seen = Atomics.compareExchange(cell, 0, old, value);
+            if (seen === old) {
+                jsWriteTrap.note(address, 4, value);
+                return old;
+            }
+            old = seen;
+        }
+    }
+
     static writeUint16(address: number, value: number): boolean {
         this.logStackWrite(address, 2, value);
         this.checkWatch(address, 2, value);

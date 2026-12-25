@@ -1,14 +1,17 @@
 /**
  * Two guest threads on two processors: one on the main CPU, one in the worker of
  * wwt/processors/guest-processor-client.ts, under the real scheduler. The guest code is x86 that
- * counts in shared memory with `lock`, under a critical section and through host calls, so a lost
- * update, a lost wake-up or a register that another thread's call left behind changes a total.
+ * counts in shared memory with `lock`, under a critical section, under an SRW lock and through host
+ * calls, and takes and returns heap blocks. So a lost update, a lost wake-up, a block with two owners
+ * or a register that another thread's call left behind changes a total.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { BottleShipMachine } from "../../src/worker/wwt/machine";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { WwtCpu } from "../../src/worker/wwt/cpu";
 import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
+import { writeHeapSlabStubs } from "../../src/worker/modules/kernel32/heap-slab-stubs";
+import { resetAllSrwLocks } from "../../src/worker/modules/kernel32/srw-lock";
 import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
@@ -25,12 +28,22 @@ const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.
 const RAM = 64 << 20;
 /** Guest code starts at 1 MiB for the scheduler. */
 const CODE = 0x200000, STUBS = 0x210000, SPIN = 0x220000, DATA = 0x300000, TEBS = 0x310000, STACKS = 0x400000;
-const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, CS = DATA + 0x40, RESULTS = DATA + 0x100;
-const TRAPS = { enter: 101, tryEnter: 102, leave: 103 };
-const HOST_CALL = 200, FINISHED = 201;
+const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, SHARED = DATA + 12, CS = DATA + 0x40, SRW = DATA + 0x80, RESULTS = DATA + 0x100;
+/** The heap slab: its control block (hypercall-data.ts), the bin of each size, the arena. */
+const SLAB = DATA + 0x200, BINS = DATA + 0x2000, ARENA = 0x1000000, ARENA_END = 0x1800000;
+const ALLOCATED = SLAB + 0x10, FREED = SLAB + 0x14;
+const TRAPS = {
+    enter: 101, tryEnter: 102, leave: 103, acquireExclusive: 104, tryAcquireExclusive: 105, releaseExclusive: 106,
+    acquireShared: 107, tryAcquireShared: 108, releaseShared: 109,
+};
+const HANDLERS: Record<number, string> = {
+    101: "EnterCriticalSection", 102: "TryEnterCriticalSection", 103: "LeaveCriticalSection",
+    104: "AcquireSRWLockExclusive", 106: "ReleaseSRWLockExclusive",
+};
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203;
 const MAIN = 1, SECOND = 2;
 
-let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs;
+let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs, heap: ReturnType<typeof writeHeapSlabStubs>;
 let scheduler: any;
 const finished = new Set<number>();
 /** The guest's clocks take a step back of this counter for 2^32 instructions. */
@@ -61,11 +74,12 @@ function assemble(at: number, parts: Array<number[] | string | { to: string; op:
 const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
 const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
 
-const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020;
+const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060;
 
 /**
- * ebx = rounds. Each round counts once with `lock`, once inside the critical section, does floating
- * point work whose sum depends on every round, and makes a host call every 16th round.
+ * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
+ * SRW lock while it owns a heap block of up to 4 KB (small ones come from the inline stub, large ones
+ * from the native handler), does floating point work whose sum depends on every round, and makes a host call every 16th round.
  */
 function writeProgram(rounds: number): void {
     assemble(CODE, [
@@ -77,6 +91,15 @@ function writeProgram(rounds: number): void {
         [0x68, ...u32(CS)], { call: stubs.enterStub },
         [0xff, 0x05, ...u32(GUARDED)],                           // inc [GUARDED]
         [0x68, ...u32(CS)], { call: stubs.leaveStub },
+        [0x89, 0xd8, 0x25, 0xff, 0x0f, 0, 0, 0x40],              // mov eax, ebx ; and eax, 0xfff ; inc eax
+        [0x50, 0x6a, 0, 0x6a, 0], { call: heap.heapAllocStub },  // push eax ; push 0 ; push 0 ; call
+        [0x85, 0xc0], { op: [0x0f, 0x84], to: "bad" },           // test eax, eax ; jz bad
+        [0x89, 0xc7, 0x89, 0x27],                                // mov edi, eax ; mov [edi], esp
+        [0x68, ...u32(SRW)], { call: stubs.acquireExclusiveStub },
+        [0xff, 0x05, ...u32(SHARED)],                            // inc [SHARED]
+        [0x68, ...u32(SRW)], { call: stubs.releaseExclusiveStub },
+        [0x39, 0x27], { op: [0x0f, 0x85], to: "bad" },           // cmp [edi], esp ; jne bad
+        [0x57, 0x6a, 0, 0x6a, 0], { call: heap.heapFreeStub },   // push edi ; push 0 ; push 0 ; call
         [0xd9, 0xe8, 0xde, 0xc1],                                // fld1 ; faddp
         [0x46],                                                  // inc esi
         [0xf7, 0xc3, 15, 0, 0, 0], { op: [0x0f, 0x85], to: "next" }, // test ebx, 15 ; jnz next
@@ -130,6 +153,17 @@ beforeAll(async () => {
     stubs = writeSyncStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem, TRAPS);
     mem.set(trap(HOST_CALL, 4), HOST_STUB);
     mem.set(trap(FINISHED, 8), FINISHED_STUB);
+    mem.set(trap(HEAP_ALLOC, 12), ALLOC_STUB);
+    mem.set(trap(HEAP_FREE, 12), FREE_STUB);
+    heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
+        SLAB, BINS, ALLOC_STUB, FREE_STUB);
+    for (let i = 0; i < 256; i++) mem[BINS + i] = Math.max(0, 32 - Math.clz32(i));
+    // Dispatch table, enabled, slab control block (hypercall-data.ts).
+    const page = new DataView(machine.memory.buffer, hypercall.pageAddress);
+    page.setUint8(0x100 + HEAP_ALLOC, 70);
+    page.setUint8(0x100 + HEAP_FREE, 71);
+    page.setUint32(0x08, 1, true);
+    page.setUint32(0x1444, SLAB, true);
     mem.set([0xeb, 0xfe], SPIN);
     cpu.wm.exports.set_wwt_park_exit!(SPIN);
     cpu.enterProtectedMode({ eip: CODE, esp: STACKS, gdtBase: 0, idtBase: 0 });
@@ -164,7 +198,8 @@ function hostCall(id: number): void {
         scheduler.terminateThread(me, 0);
         scheduler.requestSwitch();
     } else {
-        const name = id === TRAPS.enter ? "EnterCriticalSection" : id === TRAPS.tryEnter ? "TryEnterCriticalSection" : "LeaveCriticalSection";
+        const name = HANDLERS[id];
+        if (!name) throw new Error(`The native handler left call ${id} to the host`);
         const ctx = { eax: id, esp, ecx: cpu.reg32[1], edx: cpu.reg32[2], ebx: cpu.reg32[3], ebp: cpu.reg32[5], esi: cpu.reg32[6], edi: cpu.reg32[7], eflags: 0x202 };
         const result = sync[name]!(ctx as never, mem, [argument] as never) as { value: number; blockedNoSwitch?: boolean };
         cpu.reg32[0] = result.value;
@@ -185,6 +220,8 @@ beforeEach(() => {
     retiredSteppedBack = false;
     mem.fill(0, DATA, DATA + 0x1000);
     view.setInt32(CS + 4, -1, true);
+    [ARENA, ARENA_END, ARENA].forEach((v, i) => view.setUint32(SLAB + 4 * i, v, true));
+    resetAllSrwLocks();
     system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu } };
     scheduler = system.scheduler = new Scheduler();
     scheduler.process = system.process;
@@ -194,6 +231,7 @@ beforeEach(() => {
     scheduler.yieldToHost = () => {};
     scheduler.attachSecondProcessor(cpu.second);
     scheduler.registerNonPreemptibleRange(stubs.regionBase, stubs.atomicEnd, true);
+    scheduler.registerNonPreemptibleRange(heap.regionBase, heap.regionEnd, true);
     scheduler.setContendedEnter(contendedEnter(stubs));
     // The loads are the policy's test. Here the thread is given.
     scheduler.assignSecondProcessor = () => {};
@@ -234,7 +272,11 @@ async function runUntil(done: () => boolean, what: string): Promise<void> {
     }, what, progress("rounds", () => view.getUint32(LOCKED, true)), { pollMs: 0 });
 }
 const runUntilFinished = (count: number) => runUntil(() => finished.size === count, `${count} threads finish`);
-const totals = () => [LOCKED, GUARDED, CALLED].map(at => view.getUint32(at, true));
+const totals = () => {
+    const [locked, called, ...others] = [LOCKED, CALLED, GUARDED, SHARED, ALLOCATED, FREED].map(at => view.getUint32(at, true));
+    for (const other of others) expect(other).toBe(locked!);
+    return [locked, called];
+};
 const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];
 
 describe("two processors", () => {
@@ -244,7 +286,7 @@ describe("two processors", () => {
         start([SECOND]);
         await runUntilFinished(1);
         expect(started()).toBeGreaterThan(0);
-        expect(totals()).toEqual([5000, 5000, Math.floor(5000 / 16)]);
+        expect(totals()).toEqual([5000, Math.floor(5000 / 16)]);
         expect(result(SECOND)).toEqual([5000, 5000]);
         expect(retiredSteppedBack).toBe(false);
     });
@@ -255,7 +297,7 @@ describe("two processors", () => {
         start([MAIN, SECOND]);
         await runUntilFinished(2);
         expect(started()).toBeGreaterThan(0);
-        expect(totals()).toEqual([400_000, 400_000, 2 * Math.floor(200_000 / 16)]);
+        expect(totals()).toEqual([400_000, 2 * Math.floor(200_000 / 16)]);
         expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
         expect(view.getUint32(CS + 12, true)).toBe(0);
         expect(retiredSteppedBack).toBe(false);
@@ -271,7 +313,7 @@ describe("two processors", () => {
         const before = started();
         await runUntilFinished(2);
         expect(started()).toBe(before);
-        expect(totals()).toEqual([400_000, 400_000, 2 * Math.floor(200_000 / 16)]);
+        expect(totals()).toEqual([400_000, 2 * Math.floor(200_000 / 16)]);
         expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
     }, 60_000);
 

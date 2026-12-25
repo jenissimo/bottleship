@@ -1,122 +1,78 @@
 /**
- * Slim reader/writer lock state for kernel32 SRW APIs.
- * Guest SRWLOCK is an opaque pointer-sized word; real state lives here.
+ * Slim reader/writer locks. The SRWLOCK word in guest memory is the whole state of a lock, so that the
+ * guest stubs (sync-stubs.ts) take and free one with `lock cmpxchg`. Its bits are those of Windows:
+ * held, threads are queued, and from bit 4 on the number of shared holders, 0 for an exclusive one.
+ * While threads are queued the stubs leave every call to the handlers. The queue itself is an event.
  */
 
 import { Mem } from "../../core/memory/mem-accessor";
 
-export interface SrwEventFactory {
+export const SRW_HELD = 1, SRW_QUEUED = 2, SRW_SHARE = 16;
+
+export interface SrwEvents {
     createEvent(manualReset: boolean, initialState: boolean): number;
+    setEvent(handle: number): boolean;
+    hasWaitersForHandle(handle: number): boolean;
+    nextSrwWaiterShares(handle: number): boolean;
 }
 
-export type SrwMode = "free" | "exclusive" | "shared";
-
-export interface SrwLockState {
-    mode: SrwMode;
-    exclusiveOwner: number;
-    sharedHolders: Set<number>;
-    waitEvent: number;
-}
-
+/** Lock -> the event its queued threads wait on. Condition variables have theirs here too. */
 // @participant(kernel32)
-const locks = new Map<number, SrwLockState>();
+const waitEvents = new Map<number, number>();
 
 export function resetSrwLock(lockPtr: number): void {
     if (!lockPtr) return;
-    locks.delete(lockPtr);
+    waitEvents.delete(lockPtr);
     Mem.writeUint32(lockPtr, 0);
 }
 
 /** Drop every host-side SRWLOCK record on game switch (guest memory is rewound). */
 export function resetAllSrwLocks(): void {
-    locks.clear();
+    waitEvents.clear();
 }
 
-export function captureSrwLocks(): Array<[number, SrwMode, number, number[], number]> {
-    return [...locks].map(([ptr, st]) => [ptr, st.mode, st.exclusiveOwner, [...st.sharedHolders], st.waitEvent]);
+export function captureSrwLocks(): Array<[number, number]> {
+    return [...waitEvents];
 }
 
-export function restoreSrwLocks(state: Array<[number, SrwMode, number, number[], number]>): void {
-    locks.clear();
-    for (const [ptr, mode, exclusiveOwner, shared, waitEvent] of state) {
-        locks.set(ptr, { mode, exclusiveOwner, sharedHolders: new Set(shared), waitEvent });
-    }
+export function restoreSrwLocks(state: Array<[number, number]>): void {
+    waitEvents.clear();
+    for (const [ptr, event] of state) waitEvents.set(ptr, event);
 }
 
-function getOrCreate(lockPtr: number): SrwLockState {
-    let st = locks.get(lockPtr);
-    if (!st) {
-        st = { mode: "free", exclusiveOwner: 0, sharedHolders: new Set(), waitEvent: 0 };
-        locks.set(lockPtr, st);
-    }
-    return st;
+export function ensureSrwWaitEvent(lockPtr: number, sched: Pick<SrwEvents, "createEvent">): number {
+    let event = waitEvents.get(lockPtr);
+    if (event === undefined) waitEvents.set(lockPtr, event = sched.createEvent(false, false));
+    return event;
 }
 
-export function ensureSrwWaitEvent(lockPtr: number, sched: SrwEventFactory): number {
-    const st = getOrCreate(lockPtr);
-    if (!st.waitEvent) {
-        st.waitEvent = sched.createEvent(false, false);
-    }
-    return st.waitEvent;
+const heldAs = (word: number, exclusive: boolean) => (word & SRW_HELD) !== 0 && (word < SRW_SHARE) === exclusive;
+const canTake = (word: number, exclusive: boolean) => (word & SRW_HELD) === 0 || (!exclusive && !heldAs(word, true));
+const taken = (word: number, exclusive: boolean) => (exclusive ? word : word + SRW_SHARE) | SRW_HELD;
+
+export function tryAcquireSrwLock(lockPtr: number, exclusive: boolean): boolean {
+    const old = Mem.updateUint32(lockPtr, word => canTake(word, exclusive) ? taken(word, exclusive) : word);
+    return old !== null && canTake(old, exclusive);
 }
 
 /**
- * The lock's lazily-created wait event, or 0 when nothing has ever blocked on it.
- * A release must consult this BEFORE applying itself — a release cannot be undone — to
- * learn whether it also owes the scheduler a wake.
+ * Takes the lock, or announces that this thread is about to wait for it: from then on a release by
+ * another processor comes to releaseSrwLock, however soon after this it is.
  */
-export function srwWaitEvent(lockPtr: number): number {
-    return locks.get(lockPtr)?.waitEvent ?? 0;
+export function acquireSrwLockOrQueue(lockPtr: number, exclusive: boolean): boolean {
+    const old = Mem.updateUint32(lockPtr, word => canTake(word, exclusive) ? taken(word, exclusive) : word | SRW_QUEUED);
+    return old !== null && canTake(old, exclusive);
 }
 
-export function tryAcquireSrwExclusive(lockPtr: number, threadId: number): boolean {
-    if (!lockPtr) return false;
-    const st = getOrCreate(lockPtr);
-    if (st.mode !== "free") return false;
-    st.mode = "exclusive";
-    st.exclusiveOwner = threadId;
-    Mem.writeUint32(lockPtr, 1);
-    return true;
-}
-
-export function tryAcquireSrwShared(lockPtr: number, threadId: number): boolean {
-    if (!lockPtr) return false;
-    const st = getOrCreate(lockPtr);
-    if (st.mode === "exclusive") return false;
-    if (st.sharedHolders.has(threadId)) return false;
-    st.mode = "shared";
-    st.sharedHolders.add(threadId);
-    Mem.writeUint32(lockPtr, st.sharedHolders.size);
-    return true;
-}
-
-export function grantSrwOnWake(lockPtr: number, threadId: number, exclusive: boolean): boolean {
-    return exclusive
-        ? tryAcquireSrwExclusive(lockPtr, threadId)
-        : tryAcquireSrwShared(lockPtr, threadId);
-}
-
-export function releaseSrwExclusive(lockPtr: number, threadId: number): number {
-    if (!lockPtr) return 0;
-    const st = locks.get(lockPtr);
-    if (!st || st.mode !== "exclusive") return 0;
-    if (st.exclusiveOwner !== 0 && st.exclusiveOwner !== threadId) return 0;
-    st.mode = "free";
-    st.exclusiveOwner = 0;
-    Mem.writeUint32(lockPtr, 0);
-    return st.waitEvent;
-}
-
-export function releaseSrwShared(lockPtr: number, threadId: number): number {
-    if (!lockPtr) return 0;
-    const st = locks.get(lockPtr);
-    if (!st || st.mode !== "shared" || !st.sharedHolders.has(threadId)) return 0;
-    st.sharedHolders.delete(threadId);
-    if (st.sharedHolders.size === 0) {
-        st.mode = "free";
-        Mem.writeUint32(lockPtr, 0);
-        return st.waitEvent;
-    }
-    Mem.writeUint32(lockPtr, st.sharedHolders.size);
-    return 0;
+/** Frees one hold. A free lock goes to the queue: to an exclusive waiter, or to all shared ones up to the next exclusive. */
+export function releaseSrwLock(lockPtr: number, exclusive: boolean, sched: SrwEvents): void {
+    const last = (word: number) => word < 2 * SRW_SHARE;
+    const old = Mem.updateUint32(lockPtr, word =>
+        !heldAs(word, exclusive) ? word : last(word) ? word & SRW_QUEUED : word - SRW_SHARE);
+    if (old === null || !heldAs(old, exclusive) || !last(old) || (old & SRW_QUEUED) === 0) return;
+    const event = waitEvents.get(lockPtr);
+    const awaited = () => event !== undefined && sched.hasWaitersForHandle(event);
+    if (awaited()) sched.setEvent(event!);
+    while (heldAs(Mem.readUint32(lockPtr) ?? 0, false) && awaited() && sched.nextSrwWaiterShares(event!)) sched.setEvent(event!);
+    if (!awaited()) Mem.updateUint32(lockPtr, word => word & ~SRW_QUEUED);
 }

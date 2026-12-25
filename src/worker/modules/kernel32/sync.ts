@@ -22,11 +22,8 @@ import { setTimerHandler, TIMER_PHASE_DUE, TIMER_PHASE_EVERY } from '../../core/
 import { asBufferSource } from '../../../dom-buffer';
 import {
     ensureSrwWaitEvent,
-    releaseSrwExclusive,
-    releaseSrwShared,
-    srwWaitEvent,
-    tryAcquireSrwExclusive,
-    tryAcquireSrwShared,
+    releaseSrwLock,
+    tryAcquireSrwLock,
 } from './srw-lock';
 import { namedObjects } from './named-objects';
 import { applyInheritFlag } from './inherited-handles';
@@ -839,21 +836,8 @@ const syncModule = (() => {
         return view.getUint32(ListHead + 4, true);
     };
 
-    /** Atomic for other processors as well. Returns the old value. Like `lock`, it accepts any address. */
-    const interlocked = (mem: Uint8Array, address: number, change: (old: number) => number): number => {
-        const at = mem.byteOffset + address;
-        if (at & 3) {
-            const view = new DataView(mem.buffer, at, 4), old = view.getInt32(0, true);
-            view.setInt32(0, change(old), true);
-            return old;
-        }
-        const cell = new Int32Array(mem.buffer, at, 1);
-        for (let old = Atomics.load(cell, 0); ;) {
-            const seen = Atomics.compareExchange(cell, 0, old, change(old));
-            if (seen === old) return old;
-            old = seen;
-        }
-    };
+    const interlocked = (address: number, change: (old: number) => number): number =>
+        Mem.updateUint32(address, change) ?? 0;
 
     // Interlocked atomic operations
     exports['InterlockedExchange'] = (ctx, mem, args) => {
@@ -865,7 +849,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const oldValue = interlocked(mem, Target, () => Value);
+        const oldValue = interlocked(Target, () => Value);
         return { value: oldValue >>> 0, stackCleanup: 8 };
     };
 
@@ -878,7 +862,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const oldValue = interlocked(mem, Destination, old => old === (Comparand | 0) ? Exchange : old);
+        const oldValue = interlocked(Destination, old => old === Comparand >>> 0 ? Exchange : old);
         return { value: oldValue >>> 0, stackCleanup: 12 };
     };
 
@@ -889,7 +873,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const oldValue = interlocked(mem, Addend, old => old + 1);
+        const oldValue = interlocked(Addend, old => old + 1);
         return { value: (oldValue + 1) >>> 0, stackCleanup: 4 };
     };
 
@@ -900,7 +884,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const oldValue = interlocked(mem, Addend, old => old - 1);
+        const oldValue = interlocked(Addend, old => old - 1);
         return { value: (oldValue - 1) >>> 0, stackCleanup: 4 };
     };
 
@@ -912,7 +896,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const oldValue = interlocked(mem, Addend, old => old + (Value | 0));
+        const oldValue = interlocked(Addend, old => old + (Value | 0));
         return { value: oldValue >>> 0, stackCleanup: 8 };
     };
 
@@ -1678,69 +1662,35 @@ const syncModule = (() => {
         lockPtr: number,
         wantExclusive: boolean,
     ) => {
+        if (tryAcquireSrwLock(lockPtr, wantExclusive)) return { value: 0, stackCleanup: 4 };
+
         const sched = getScheduler();
-        const tid = sched.getCurrentThreadId();
-        const tryGrant = wantExclusive
-            ? () => tryAcquireSrwExclusive(lockPtr, tid)
-            : () => tryAcquireSrwShared(lockPtr, tid);
-
-        if (tryGrant()) {
-            return { value: 0, stackCleanup: 4 };
-        }
-
-        const waitEvent = ensureSrwWaitEvent(lockPtr, sched);
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const returnAddr = view.getUint32(ctx.esp, true);
-        const postReturnEsp = ctx.esp + 8;
-        const blocked = sched.enterSrwLockWithContext(
+        const granted = sched.enterSrwLockWithContext(
             lockPtr,
             wantExclusive,
-            waitEvent,
-            returnAddr,
-            postReturnEsp,
+            ensureSrwWaitEvent(lockPtr, sched),
+            view.getUint32(ctx.esp, true),
+            ctx.esp + 8,
             { ecx: ctx.ecx, edx: ctx.edx, ebx: ctx.ebx, ebp: ctx.ebp, esi: ctx.esi, edi: ctx.edi, eflags: ctx.eflags },
         );
-        if (!blocked) {
-            return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
-        }
-        return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
-    };
-
-    const releaseSrwAndWake = (lockPtr: number, wakeEvent: number): void => {
-        if (!wakeEvent) return;
-        const sched = getScheduler();
-        if (sched.hasWaitersForHandle(wakeEvent)) {
-            sched.setEvent(wakeEvent);
-        }
+        return { value: 0, blockedNoSwitch: !granted, stackCleanup: 4 };
     };
 
     exports['AcquireSRWLockShared'] = (ctx, mem, args) =>
         acquireSrwLock(ctx, mem, args[0] >>> 0, false);
     exports['AcquireSRWLockExclusive'] = (ctx, mem, args) =>
         acquireSrwLock(ctx, mem, args[0] >>> 0, true);
-    exports['ReleaseSRWLockShared'] = (ctx, _mem, args) => {
-        const wakeEvent = releaseSrwShared(args[0] >>> 0, getScheduler().getCurrentThreadId());
-        releaseSrwAndWake(args[0] >>> 0, wakeEvent);
+    exports['ReleaseSRWLockShared'] = (_ctx, _mem, args) => {
+        releaseSrwLock(args[0] >>> 0, false, getScheduler());
         return { value: 0, stackCleanup: 4 };
     };
-    exports['ReleaseSRWLockExclusive'] = (ctx, _mem, args) => {
-        const wakeEvent = releaseSrwExclusive(args[0] >>> 0, getScheduler().getCurrentThreadId());
-        releaseSrwAndWake(args[0] >>> 0, wakeEvent);
+    exports['ReleaseSRWLockExclusive'] = (_ctx, _mem, args) => {
+        releaseSrwLock(args[0] >>> 0, true, getScheduler());
         return { value: 0, stackCleanup: 4 };
     };
-
-    exports['TryAcquireSRWLockExclusive'] = (_ctx, _mem, args) => {
-        const lockPtr = args[0] >>> 0;
-        const tid = getScheduler().getCurrentThreadId();
-        return tryAcquireSrwExclusive(lockPtr, tid) ? 1 : 0;
-    };
-
-    exports['TryAcquireSRWLockShared'] = (_ctx, _mem, args) => {
-        const lockPtr = args[0] >>> 0;
-        const tid = getScheduler().getCurrentThreadId();
-        return tryAcquireSrwShared(lockPtr, tid) ? 1 : 0;
-    };
-
+    exports['TryAcquireSRWLockExclusive'] = (_ctx, _mem, args) => Number(tryAcquireSrwLock(args[0] >>> 0, true));
+    exports['TryAcquireSRWLockShared'] = (_ctx, _mem, args) => Number(tryAcquireSrwLock(args[0] >>> 0, false));
 
     exports['WakeConditionVariable'] = (_ctx, _mem, args) => {
         const cvPtr = args[0] >>> 0;
@@ -1767,12 +1717,10 @@ const syncModule = (() => {
         const flags = args[3] >>> 0;
         const sharedHeld = (flags & 1) !== 0;
         const sched = getScheduler();
-        const tid = sched.getCurrentThreadId();
 
         // Same wake contract as ReleaseSRWLock*: threads queued on the lock must
         // be signalled when this wait releases it, or they sleep on a free lock.
-        const srwWake = sharedHeld ? releaseSrwShared(lockPtr, tid) : releaseSrwExclusive(lockPtr, tid);
-        releaseSrwAndWake(lockPtr, srwWake);
+        releaseSrwLock(lockPtr, !sharedHeld, sched);
 
         const cvEvent = ensureSrwWaitEvent(cvPtr, sched);
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -2118,59 +2066,6 @@ const syncModule = (() => {
         return 0;
     };
 
-    /**
-     * SRW acquire/release, uncontended only — the CriticalSection pair above is the model.
-     * SRWLOCK state is ours (srw-lock.ts), not a guest struct, so these call the very same
-     * helpers the slow path does; the fast path buys only the skipped thunk marshalling.
-     *
-     * Both refuse anything that could block or wake a thread: blocking and waking are thread
-     * switches, and those may only happen through the scheduler's switch primitive (§3.6).
-     */
-    const srwLockPtrArg = (esp: number, mem8: Uint8Array, dataView: DataView): number => {
-        if (esp + 8 > mem8.length) return 0;
-        return dataView.getUint32(esp + 4, true) >>> 0;
-    };
-
-    const srwCurrentThreadId = (): number => {
-        const sched: any = cachedScheduler || getScheduler();
-        return typeof sched?.getCurrentThreadId === 'function'
-            ? ((sched.getCurrentThreadId() as number) >>> 0)
-            : ((sched?.currentThreadId ?? 0) >>> 0);
-    };
-
-    const makeFastPathAcquireSrw = (exclusive: boolean): FastPathImplementation =>
-        (esp, dataView, mem8) => {
-            const lockPtr = srwLockPtrArg(esp, mem8, dataView);
-            if (lockPtr === 0) return null;
-            const tid = srwCurrentThreadId();
-            if (tid === 0) return null;
-            // A refused grant means this thread must park on the lock's wait event.
-            const granted = exclusive
-                ? tryAcquireSrwExclusive(lockPtr, tid)
-                : tryAcquireSrwShared(lockPtr, tid);
-            return granted ? 0 : null;
-        };
-
-    const makeFastPathReleaseSrw = (exclusive: boolean): FastPathImplementation =>
-        (esp, dataView, mem8) => {
-            const lockPtr = srwLockPtrArg(esp, mem8, dataView);
-            if (lockPtr === 0) return null;
-            const tid = srwCurrentThreadId();
-            if (tid === 0) return null;
-            // Mirrors the LockSemaphore check in fastPathLeaveCriticalSection. The slow path's
-            // wake is itself conditional on hasWaitersForHandle, so the question is not "was
-            // this lock ever contended" but "is a thread queued right now" — locks that
-            // blocked once and never again are the common case and stay on this tier.
-            const waitEvent = srwWaitEvent(lockPtr);
-            if (waitEvent !== 0) {
-                const sched: any = cachedScheduler || getScheduler();
-                if (sched?.hasWaitersForHandle?.(waitEvent)) return null;
-            }
-            if (exclusive) releaseSrwExclusive(lockPtr, tid);
-            else releaseSrwShared(lockPtr, tid);
-            return 0;
-        };
-
     const reset = (): void => {
         const wheel = cachedScheduler?.timerWheel;
         for (const timer of waitableTimers.values()) {
@@ -2204,10 +2099,6 @@ const syncModule = (() => {
             if (dispatcher && typeof dispatcher.registerFastPath === 'function') {
                 dispatcher.registerFastPath('kernel32', 'EnterCriticalSection', fastPathEnterCriticalSection);
                 dispatcher.registerFastPath('kernel32', 'LeaveCriticalSection', fastPathLeaveCriticalSection);
-                dispatcher.registerFastPath('kernel32', 'AcquireSRWLockExclusive', makeFastPathAcquireSrw(true));
-                dispatcher.registerFastPath('kernel32', 'AcquireSRWLockShared', makeFastPathAcquireSrw(false));
-                dispatcher.registerFastPath('kernel32', 'ReleaseSRWLockExclusive', makeFastPathReleaseSrw(true));
-                dispatcher.registerFastPath('kernel32', 'ReleaseSRWLockShared', makeFastPathReleaseSrw(false));
             }
         }
     };
