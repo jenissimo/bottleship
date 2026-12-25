@@ -6,9 +6,9 @@ import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "ac02ca82b471e28f15c1e2e3e5d03844fa07731a5d2fba9e2745c97bc29976ca";
+export const WWT_ABI11_SHA256 = "9ab75e38b112f1d0509ab0ed444695887797674985627175d844164ba0136601";
 /** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
-export const WWT_ABI11_THREADS_SHA256: string = "c105baeaca180f8d448d8d4e900ea7618e7cc5269d9ccff70bd5286f04e0d2a2";
+export const WWT_ABI11_THREADS_SHA256: string = "7de6de48a4c2fd0aa9fdf3a7ecdd655c06bed66ca22d99e54639f14c89bbcf1e";
 
 export interface WwtAbi {
     version: number;

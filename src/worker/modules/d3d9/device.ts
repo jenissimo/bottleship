@@ -13,12 +13,10 @@ import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { gammaService } from '../../core/gamma-service';
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
 import { D3D9Device } from '../../backends/webgpu/d3d9/d3d9-device';
-import { D3DRS_ZENABLE } from '../../backends/webgpu/d3d9/d3d9-blend';
 import {
     PP_BACKBUFFER_WIDTH, PP_BACKBUFFER_HEIGHT, PP_BACKBUFFER_FORMAT,
     PP_MULTISAMPLE_TYPE, PP_MULTISAMPLE_QUALITY,
-    PP_WINDOWED, PP_ENABLE_AUTO_DEPTHSTENCIL,
-    PP_AUTO_DEPTHSTENCIL_FORMAT, PP_PRESENTATION_INTERVAL, readD3d9SwapEffect,
+    PP_WINDOWED, PP_PRESENTATION_INTERVAL, readD3d9SwapEffect,
 } from './presentation-params';
 import {
     defaultPresentationParameters9,
@@ -49,7 +47,8 @@ import {
     releaseComRef, resourceToDevice, deviceToD3D9, deviceCreationParams,
     deviceBackBufferInfo, D3D9EX_SHADOWED_SETTERS,
 } from './shared-state';
-import { addBindingRef, adoptBindingRef, releaseBindingRef } from './com-refs';
+import { bindAutoDepthStencil } from './auto-depth-stencil';
+import { addBindingRef, releaseBindingRef } from './com-refs';
 import {
     clearDeviceRenderTargets,
     deviceBoundDepthStencil,
@@ -95,9 +94,7 @@ const D3DFMT_INDEX32 = 102;
 
 const D3DRTYPE_SURFACE = 1;
 const D3DUSAGE_RENDERTARGET = 0x1;
-const D3DUSAGE_DEPTHSTENCIL = 0x2;
 const D3DPOOL_DEFAULT = 0;
-const D3DFMT_D24S8 = 75;
 const D3DDEVTYPE_HAL = 1;
 const D3D9_MAX_RENDER_TARGETS = 4;
 const D3DBACKBUFFER_TYPE_MONO = 0;
@@ -147,16 +144,6 @@ function rebindSurfaceSlot(devicePtr: number, slot: string, surfacePtr: number):
     if (target) addBindingRef(target);
     releaseSurfaceSlot(devicePtr, slot);
     if (target) setDeviceSlotRef(devicePtr, slot, target);
-}
-
-/** Hand a slot a reference it already owns (an implicit surface created for it). */
-function adoptSurfaceSlot(devicePtr: number, slot: string, surfacePtr: number): void {
-    const target = surfaceRefTarget(surfacePtr);
-    releaseSurfaceSlot(devicePtr, slot);
-    if (target) {
-        adoptBindingRef(target);
-        setDeviceSlotRef(devicePtr, slot, target);
-    }
 }
 
 function releaseSurfaceSlot(devicePtr: number, slot: string): void {
@@ -214,63 +201,6 @@ function recordBackBufferInfo(devicePtr: number, pPresentationParameters: number
     });
     Logger.log(LogCategory.D3D9,
         `backbuffer geometry: ${width}x${height} fmt=${rawFormat || formatForBpp(cfg.bpp)} windowed=${windowed}`);
-}
-
-/**
- * Faithful auto depth-stencil: a device created (or Reset) with
- * EnableAutoDepthStencil=TRUE gets an IMPLICIT depth-stencil surface that
- * IDirect3DDevice9::GetDepthStencilSurface returns. Games retrieve it (e.g. to
- * Release it during a mode-switch teardown) and assume it is non-NULL — without
- * it GetDepthStencilSurface returns 0 and the game's teardown loop calls Release
- * on a NULL pointer → access violation (NFSU's resolution-change crash). Creates
- * a surface object identical to CreateDepthStencilSurface and binds it as the
- * device's current depth-stencil.
- */
-function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8Array, pPresentationParameters: number): void {
-    if (!pPresentationParameters) return;
-    const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-    const enableAutoDS = view.getUint32(pPresentationParameters + PP_ENABLE_AUTO_DEPTHSTENCIL, true);
-    releaseSurfaceSlot(devicePtr, 'ds');
-    // D3DRS_ZENABLE is the one render state whose default the present parameters decide:
-    // D3DZB_TRUE with an automatic depth-stencil buffer, D3DZB_FALSE without. Through the
-    // setter, so the render twin and the guest-side setter shadow follow.
-    device.setRenderState(D3DRS_ZENABLE, enableAutoDS ? 1 : 0);
-    if (!enableAutoDS) {
-        // No implicit DS — clear any stale binding so Get returns NULL faithfully.
-        deviceBoundDepthStencil.delete(devicePtr);
-        device.setDepthStencilTexture(0);
-        return;
-    }
-    const vtableAddr = getVTables()['IDirect3DSurface9']?.address;
-    if (!vtableAddr) {
-        Logger.error(LogCategory.D3D9, 'auto depth-stencil: IDirect3DSurface9 vtable not found');
-        return;
-    }
-    const w = Math.max(1, view.getUint32(pPresentationParameters + PP_BACKBUFFER_WIDTH, true) || 800);
-    const h = Math.max(1, view.getUint32(pPresentationParameters + PP_BACKBUFFER_HEIGHT, true) || 600);
-    const format = view.getUint32(pPresentationParameters + PP_AUTO_DEPTHSTENCIL_FORMAT, true) || D3DFMT_D24S8;
-    const multiSampleType = view.getUint32(pPresentationParameters + PP_MULTISAMPLE_TYPE, true) >>> 0;
-    const multiSampleQuality = view.getUint32(pPresentationParameters + PP_MULTISAMPLE_QUALITY, true) >>> 0;
-
-    const surfacePtr = createComObject(vtableAddr);
-    resourceToDevice.set(surfacePtr, device);
-    surfaceMeta.set(surfacePtr, {
-        format,
-        type: D3DRTYPE_SURFACE,
-        usage: D3DUSAGE_DEPTHSTENCIL,
-        pool: D3DPOOL_DEFAULT,
-        multiSampleType,
-        multiSampleQuality,
-        width: w,
-        height: h,
-        standalone: true,
-    });
-    registerComFinalizer(surfacePtr, () => releaseSurfaceMetadata(surfacePtr));
-    device.setDepthStencilSurface(surfacePtr, w, h, format, multiSampleType);
-    deviceBoundDepthStencil.set(devicePtr, surfacePtr);
-    // The implicit DS is device-owned: its creation reference IS the binding's.
-    adoptSurfaceSlot(devicePtr, 'ds', surfacePtr);
-    Logger.log(LogCategory.D3D9, `auto depth-stencil ${w}x${h} fmt=${format} -> 0x${surfacePtr.toString(16)} (bound)`);
 }
 
 /**

@@ -193,6 +193,9 @@ describe("D3D9Ex lifecycle contracts", () => {
             setRenderTarget: () => D3D_OK,
             setDepthStencilTexture: () => D3D_OK,
             reset: () => { resetCalls++; return D3D_OK; },
+            restoreViewportSnapshot() {},
+            supportsD3D9MultisampleType: () => true,
+            configureD3D9MultisampleType: () => true,
             resetSubsystemPerf() {},
         } as any;
         devices.set(DEVICE, state);
@@ -270,6 +273,8 @@ describe("D3D9Ex lifecycle contracts", () => {
                 return D3D_OK;
             },
             restoreViewportSnapshot(v: typeof this.viewport) { this.viewport = { ...v }; },
+            supportsD3D9MultisampleType: () => true,
+            configureD3D9MultisampleType: () => true,
             resetSubsystemPerf() {},
         };
         devices.set(DEVICE, state as any);

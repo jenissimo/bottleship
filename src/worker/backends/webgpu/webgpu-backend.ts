@@ -1,4 +1,5 @@
 import { RenderBackend } from "../../runtime/runtime-services";
+import { withGpuTimeout } from "../../../gpu-timeout";
 import { Logger, LogCategory } from "../../core/logger";
 import { recordGpuError } from "../../core/gpu-error-log";
 import { gpuDeviceLifecycle } from "../../core/gpu/gpu-device-lifecycle";
@@ -141,7 +142,7 @@ export class WebGPUBackend implements RenderBackend {
 
     /** requestAdapter + requestDevice. Throws with the reason a caller can act on. */
     private async requestDevice(): Promise<GPUDevice> {
-        const adapter = await navigator.gpu.requestAdapter();
+        const adapter = await withGpuTimeout("requestAdapter()", navigator.gpu.requestAdapter());
         if (!adapter) {
             throw new Error("WebGPU unavailable: requestAdapter() returned no adapter — no usable GPU (hardware acceleration disabled, GPU blocklisted, or VM/Remote Desktop with no GPU).");
         }
@@ -164,7 +165,7 @@ export class WebGPUBackend implements RenderBackend {
         if (adapter.features.has("float32-blendable" as GPUFeatureName)) {
             requiredFeatures.push("float32-blendable" as GPUFeatureName);
         }
-        return await adapter.requestDevice({ requiredFeatures });
+        return await withGpuTimeout("requestDevice()", adapter.requestDevice({ requiredFeatures }));
     }
 
     /** Take ownership of a device: capabilities, queue, and the two error channels. */
