@@ -22,6 +22,7 @@ import { d3dim700Module } from "../api/d3dim700.api";
 import { d3dxofModule } from "../api/d3dxof.api";
 import { kernel32VistaSupplement } from "../api/kernel32-vista-supplement";
 import { REFERENCE_ARG_COUNTS } from "../reference-argcounts.generated";
+import { urlmonFallbackExports } from "../api/urlmon-fallback";
 import { Logger, LogCategory } from "./logger";
 
 /**
@@ -138,6 +139,8 @@ export class APIRegistry {
 
         // After glob: merge GetProcAddress-only exports (static import survives stale Vite glob).
         this.mergeModuleFunctions(kernel32VistaSupplement);
+
+        for (const func of urlmonFallbackExports) this.cacheFunction("urlmon", func);
     }
 
     /** Add exports to an existing module descriptor (deduped by function name). */
