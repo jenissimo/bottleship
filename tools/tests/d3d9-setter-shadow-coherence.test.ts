@@ -32,8 +32,8 @@ const STUB_ARENA = 0x60000;
 const RIG_HEAP = 0x100000;
 const STACK = 0x5f000;
 const VECTORS = 0x24000, SCRATCH = 0x24800;
-/** How an OUT ends here, where no trap handler is attached: STATUS_PRIVILEGED_INSTRUCTION. */
-const OUT_TRAP = 'exception 0xc0000096';
+/** How an OUT ends here, where no trap handler is attached: the ABI's fault.PORT_OUT32. */
+const OUT_TRAP = 'exception 0xe0570006';
 
 const DEV = 'IDirect3DDevice9_';
 const SETTERS: Record<string, number> = {
