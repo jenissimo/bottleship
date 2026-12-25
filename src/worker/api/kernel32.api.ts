@@ -343,6 +343,8 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("RtlFillMemory", 3, { callingConvention: "cdecl" }),
         makeFunc("GetSystemDirectoryA", 2),
         makeFunc("GetSystemDirectoryW", 2),
+        makeFunc("GetSystemWow64DirectoryA", 2),
+        makeFunc("GetSystemWow64DirectoryW", 2),
         makeFunc("GetWindowsDirectoryA", 2),
         makeFunc("GetWindowsDirectoryW", 2),
         // NLS / memory validation / debug (often imported by games and Bink)

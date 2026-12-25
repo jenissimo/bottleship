@@ -18,6 +18,7 @@
 import { Logger, LogCategory } from "../core/logger";
 import { Marshaler } from "../core/memory/marshaler";
 import { getCPU } from "../core/thunking/thunk-utils";
+import { readEsp } from "../core/cpu/cpu-views";
 import { dispatchCxxException, evaluateSimpleFilter } from "../core/seh-dispatch";
 import { captureCxxThrow } from "./kernel32/exception";
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
@@ -115,7 +116,7 @@ export function registerCrtSeh3Exports(exports: Record<string, ThunkImplementati
         // that is the handler's: below it are the saved ESP and the function's own locals. The structure
         // is in the handler's argument slots, which stay in place while the filter runs: the first is the
         // record already.
-        const recordSlot = ((cpu.reg32[4] >>> 0) + 4 + recordArg * 4) >>> 0;
+        const recordSlot = (readEsp(cpu) + 4 + recordArg * 4) >>> 0;
         if (frameAddr >= 4 && recordSlot + 8 <= mem.length) {
             dv.setUint32(recordSlot, pExcRec, true);
             dv.setUint32(recordSlot + 4, pContext, true);
