@@ -6,6 +6,12 @@ const STACK_SIZE = 0x10000;
 /** Real time after which a clock read republishes the guest clock; bounds how far a polled
  *  QPC/GetTickCount can lag the host (performance.now() itself resolves to ~5 us). */
 const CLOCK_REPUBLISH_MS = 0.05;
+/**
+ * Handlers whose data the guest's own stubs change too: Interlocked*, the uncontended critical
+ * section, the heap slab. Between two processors only those stubs and the host's functions keep the order.
+ */
+// @transient(constant set)
+const ONE_PROCESSOR_HANDLERS = new Set([7, 8, 9, 10, 11, 12, 70, 71]);
 /** In place of the offset of a retired count the CPU does not keep (hypercall.rs). */
 const NO_RETIRED = 0xffff_ffff;
 
@@ -19,7 +25,13 @@ interface HypercallExports extends WebAssembly.Exports {
 }
 
 export interface WwtHypercall {
+    /** For one more instance over the same memory, with a page and a stack of its own. */
+    readonly module: WebAssembly.Module;
+    readonly pageBytes: number;
+    readonly stackBytes: number;
     readonly pageAddress: number;
+    /** The next clock read is not served from the page as it is. */
+    expireClock(): void;
     readonly d3d9ArenaExports: WebAssembly.Exports;
     readonly directInteger?: {
         readonly configAddress: number;
@@ -42,6 +54,7 @@ export async function installWwtHypercall(
     guestSize: number,
     cpuStateBase: number,
     assets?: { hypercall: BufferSource; d3d9Arena: BufferSource },
+    processors = 1,
 ): Promise<WwtHypercall> {
     const [bytes, arenaBytes] = await Promise.all([
         assets?.hypercall ?? loadWasmAsset("wwt-hypercall.wasm"),
@@ -70,7 +83,7 @@ export async function installWwtHypercall(
         machine.refreshWallTimers();
         publishedAtMs = now;
     };
-    const { instance } = await WebAssembly.instantiate(bytes, { env: { memory: machine.memory, refresh_clock: refreshClock } });
+    const { module, instance } = await WebAssembly.instantiate(bytes, { env: { memory: machine.memory, refresh_clock: refreshClock } });
     const wasm = instance.exports as HypercallExports;
     if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");
     wasm.__stack_pointer.value = stackBottom + STACK_SIZE;
@@ -83,7 +96,8 @@ export async function installWwtHypercall(
         }
         return wasm.dispatch(pageAddress, storeMap, cpuStateBase, id) !== 0;
     };
-    const supported = Uint8Array.from({ length: 256 }, (_unused, id) => wasm.supports_handler(id));
+    const supported = Uint8Array.from({ length: 256 }, (_unused, id) =>
+        processors > 1 && ONE_PROCESSOR_HANDLERS.has(id) ? 0 : wasm.supports_handler(id));
     const { GPR, RETIRED_INSNS, SIZE } = machine.abi?.cpu ?? {};
     let directInteger: WwtHypercall["directInteger"];
     const isField = (offset: number, size: number) =>
@@ -114,7 +128,11 @@ export async function installWwtHypercall(
     (arena.exports.initialize_guest_reader as () => void)();
 
     return {
+        module,
+        pageBytes: PAGE_SIZE,
+        stackBytes: STACK_SIZE,
         pageAddress,
+        expireClock: () => { publishedAtMs = -Infinity; },
         d3d9ArenaExports: arena.exports,
         directInteger,
         supportsHandler: id => supported[id] === 1,

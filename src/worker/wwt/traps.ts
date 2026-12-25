@@ -2,6 +2,17 @@ import type { WwtAbi } from "./cpu-provider";
 
 interface Site { eip: number; flags: number; displacement: number }
 
+/** Where translated code trapped: the guest address its function is for, and the offset in its module. */
+export function locateTrap(error: unknown): { entry: number; offset: number } | undefined {
+    if (!(error instanceof WebAssembly.RuntimeError)) return undefined;
+    const frame = error.stack?.split("\n").find(line => line.includes("wasm-function["));
+    const offset = frame && /wasm-function\[\d+\]:0x([0-9a-f]+)/i.exec(frame);
+    if (!frame || !offset) return undefined;
+    const label = /^\s*at (\S+) \(/.exec(frame)?.[1] ?? /^(.*?)@[a-z-]+:/.exec(frame)?.[1];
+    const entry = label && /(?:@|^x86_)([0-9a-f]+)$/i.exec(label);
+    return entry ? { entry: Number.parseInt(entry[1], 16), offset: Number.parseInt(offset[1], 16) } : undefined;
+}
+
 export class WwtTrapMap {
     private readonly modules = new Map<number, Set<Uint32Array>>();
 
@@ -39,17 +50,9 @@ export class WwtTrapMap {
     removeAll(pc: number): void { this.modules.delete(pc); }
     clear(): void { this.modules.clear(); }
 
-    find(error: unknown): Site | undefined {
-        if (!(error instanceof WebAssembly.RuntimeError)) return undefined;
-        const frame = error.stack?.split("\n").find(line => line.includes("wasm-function["));
-        const offset = frame && /wasm-function\[\d+\]:0x([0-9a-f]+)/i.exec(frame);
-        if (!frame || !offset) return undefined;
-        const label = /^\s*at (\S+) \(/.exec(frame)?.[1] ?? /^(.*?)@[a-z-]+:/.exec(frame)?.[1];
-        const entry = label && /(?:@|^x86_)([0-9a-f]+)$/i.exec(label);
-        if (!entry) return undefined;
-        const target = Number.parseInt(offset[1], 16);
+    at(entry: number, target: number): Site | undefined {
         let result: Site | undefined;
-        for (const words of this.modules.get(Number.parseInt(entry[1], 16)) ?? []) {
+        for (const words of this.modules.get(entry) ?? []) {
             let lo = 0, hi = words[0];
             while (lo < hi) {
                 const mid = (lo + hi) >>> 1;

@@ -13,7 +13,7 @@ import { EmulatorConfig, VER_PLATFORM_WIN32_NT } from './emulator-config-manager
 import { Logger, LogCategory } from './logger';
 import { GUEST_COMPUTER_NAME } from './guest-identity';
 import {
-    GUEST_NUMBER_OF_PROCESSORS,
+    guestProcessorCount,
     GUEST_PROCESSOR_ARCHITECTURE,
     GUEST_PROCESSOR_IDENTIFIER,
     GUEST_PROCESSOR_LEVEL,
@@ -1379,7 +1379,7 @@ export class Process {
         this.environment.set("TMP", "C:\\TEMP");
         this.environment.set("USERNAME", "BottleShip");
         this.environment.set("COMPUTERNAME", GUEST_COMPUTER_NAME);
-        this.environment.set("NUMBER_OF_PROCESSORS", String(GUEST_NUMBER_OF_PROCESSORS));
+        this.environment.set("NUMBER_OF_PROCESSORS", String(guestProcessorCount()));
         this.environment.set("PROCESSOR_ARCHITECTURE", GUEST_PROCESSOR_ARCHITECTURE);
         this.environment.set("PROCESSOR_IDENTIFIER", GUEST_PROCESSOR_IDENTIFIER);
         this.environment.set("PROCESSOR_LEVEL", String(GUEST_PROCESSOR_LEVEL));

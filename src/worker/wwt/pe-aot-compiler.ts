@@ -11,6 +11,8 @@ interface PeAotTranslation {
     inlineProfile?: Uint8Array<ArrayBuffer>;
     guestLimit: number;
     codeWrites?: CodeWrites;
+    /** WwtCompiler.atomics */
+    atomics?: boolean;
 }
 
 export interface PeAotCompileRequest extends PeAotTranslation {

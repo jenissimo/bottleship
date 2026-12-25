@@ -451,7 +451,7 @@ function initVistaRuntime(): Record<string, ThunkImplementation> {
         return { value: 0, stackCleanup: 8 };
     };
 
-    exports['GetCurrentProcessorNumber'] = () => 0;
+    exports['GetCurrentProcessorNumber'] = () => System.getInstance().scheduler.getProcessorNumber();
 
     exports['GetCurrentPackageId'] = (_ctx, _mem, args) => {
         const APPMODEL_ERROR_NO_PACKAGE = 15700;

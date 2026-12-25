@@ -45,6 +45,9 @@ import { SyncObjectManager, recordSyncEvent } from './sync-objects';
 import { WaitEngine } from './wait-engine';
 import { CallbackCoordinator } from './callback-coord';
 import { postHostTask } from '../host-task';
+import { SecondProcessorChoice, type SecondProcessor, type ThreadLoad } from './second-processor';
+import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
+import { guestProcessorMask } from '../guest-cpu-identity';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
 import { setFsBase } from './fs-base';
@@ -91,6 +94,8 @@ type ConditionLock = WaitReason.CRITICAL_SECTION | WaitReason.SRW_LOCK;
 
 /** Sole-runnable Sleep(ms): credit+yield only for short pump sleeps; longer → blockThread. */
 const SOLE_RUNNABLE_SLEEP_CREDIT_MAX_MS = 50;
+/** How often the thread for the second processor is chosen anew. */
+const LOAD_WINDOW_MS = 250;
 
 // Fairness budget for the winmm timer thread before its queued callbacks are deferred.
 // The software audio mixer runs as a timeSetEvent callback on this thread, and cutting it
@@ -185,7 +190,7 @@ export interface SavedThread {
     context: CpuContext | null; lastFpuState: Uint8Array | null; lastSimdState: Uint8Array | null;
     stackBase: number; stackSize: number; stackTop: number; startAddress: number; parameter: number;
     waitInfo: WaitInfo | null; exitCode: number | null; tlsValues: number[][]; lastError: number;
-    suspendCount: number; priority: number; backgroundMode: boolean; tebAddress: number; kernelPinCount: number;
+    suspendCount: number; priority: number; backgroundMode: boolean; affinity?: number; tebAddress: number; kernelPinCount: number;
     apcQueue: Array<{ routine: number; arg0: number; arg1: number; arg2: number; arg3: number | null; kind: ApcKind }>;
     quitPosted: boolean; quitExitCode: number; asyncParkGeneration: number;
     /** DllNotifyPhase plus DLL_NOTIFY_WAITING; absent in savestates that predate it (= NONE). */
@@ -196,7 +201,7 @@ export const THREAD_FIELDS = {
     kernelObject: 'save', id: 'save', handle: 'save', state: 'save', context: 'save',
     lastFpuState: 'save', lastSimdState: 'save', stackBase: 'save', stackSize: 'save', stackTop: 'save',
     startAddress: 'save', parameter: 'save', waitInfo: 'save', exitCode: 'save', tlsValues: 'save',
-    lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
+    lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save', affinity: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
     readySinceMs: 'transient', starvationBoostInsns: 'transient', dynPriority: 'transient',
     quantumUsedInsns: 'transient', quantumUsedMs: 'transient',
@@ -238,6 +243,8 @@ export interface SchedulerState {
     /** DLL thread-notification bookkeeping; absent in savestates that predate it. */
     dllNotify?: DllThreadNotifyState;
     threadStartStubAddr?: number;
+    /** Absent in savestates that predate it (= all processors). */
+    processAffinity?: number;
 }
 
 export class Scheduler {
@@ -791,7 +798,7 @@ export class Scheduler {
     // defers the switch so two threads can't interleave a non-atomic free-list pop/push/bump
     // → "two owners, one block" (D2 Fog/Storm corruption). Faithful single-core analogue of
     // RtlAllocateHeap's per-heap serialization. Bounded: the stub is ~tens of instrs ≪ 1 quantum.
-    private nonPreemptibleRanges: Array<{ base: number; end: number }> = [];
+    private nonPreemptibleRanges: Array<{ base: number; end: number; lockable: boolean }> = [];
     private nonPreemptibleDeferCount = 0;
     private nonPreemptibleDeferEip = 0;
     private nonPreemptibleConsecutive = 0;
@@ -897,6 +904,7 @@ export class Scheduler {
     }
 
     captureState(ref: (obj: unknown, where: string) => number): SchedulerState {
+        this.recallAwayThread();
         this.syncObjects.syncFromMirrors();
         this.accumThreadCpu();
         const threads: SavedThread[] = [];
@@ -912,7 +920,7 @@ export class Scheduler {
                 startAddress: t.startAddress, parameter: t.parameter,
                 waitInfo: t.waitInfo ? { ...t.waitInfo } : null,
                 exitCode: t.exitCode, tlsValues: [...t.tlsValues], lastError: t.lastError,
-                suspendCount: t.suspendCount, priority: t.priority, backgroundMode: t.backgroundMode ?? false,
+                suspendCount: t.suspendCount, priority: t.priority, backgroundMode: t.backgroundMode ?? false, affinity: t.affinity ?? 0,
                 tebAddress: t.tebAddress, kernelPinCount: t.kernelPinCount,
                 apcQueue: t.apcQueue.map(a => ({ routine: a.routine, arg0: a.arg0, arg1: a.arg1, arg2: a.arg2, arg3: a.arg3 ?? null, kind: a.kind })),
                 quitPosted: t.quitPosted, quitExitCode: t.quitExitCode, asyncParkGeneration: t.asyncParkGeneration,
@@ -946,6 +954,7 @@ export class Scheduler {
             sync: this.syncObjects.captureState(),
             dllNotify: this.dllNotify.captureState(),
             threadStartStubAddr: this.threadStartStubAddr,
+            processAffinity: this.processAffinity,
         };
     }
 
@@ -965,7 +974,7 @@ export class Scheduler {
                 waitInfo: saved.waitInfo ? { ...saved.waitInfo } : null,
                 exitCode: saved.exitCode, tlsValues: new Map(saved.tlsValues.map(([k, v]) => [k, v])),
                 lastError: saved.lastError, suspendCount: saved.suspendCount, priority: saved.priority,
-                backgroundMode: saved.backgroundMode || undefined,
+                backgroundMode: saved.backgroundMode || undefined, affinity: saved.affinity || undefined,
                 lastSwitchTime: performance.now(), lastSwitchInsn: insn,
                 tebAddress: saved.tebAddress, kernelPinCount: saved.kernelPinCount,
                 apcQueue: saved.apcQueue.map(a => ({ routine: a.routine, arg0: a.arg0, arg1: a.arg1, arg2: a.arg2, arg3: a.arg3 ?? undefined, kind: a.kind })),
@@ -1005,6 +1014,7 @@ export class Scheduler {
         this.syncObjects.restoreState(state.sync);
         this.dllNotify.restoreState(state.dllNotify);
         this.threadStartStubAddr = state.threadStartStubAddr ?? 0;
+        this.processAffinity = state.processAffinity ?? 0;
         this.loaderWaiters = 0;
         for (const t of this.threads.values()) if ((t.dllNotify ?? 0) & DLL_NOTIFY_WAITING) this.loaderWaiters++;
         this.fpuLiveOwnerThreadId = null;
@@ -1028,6 +1038,11 @@ export class Scheduler {
     }
 
     reset(): void {
+        this.recallAwayThread();
+        this.assignedThreadId = 0;
+        this.processAffinity = 0;
+        this.lastLoads.clear();
+        this.secondChoice = new SecondProcessorChoice();
         this.releaseWwtPark?.();
         this.releaseWwtPark = undefined;
         this.parkEipArmed = false;
@@ -1078,6 +1093,7 @@ export class Scheduler {
         // Stubs are regenerated after reset() (pe-loader re-runs writeHeapSlabStubs), which
         // re-registers the ranges — so drop the stale ones here.
         this.nonPreemptibleRanges.length = 0;
+        this.shareRanges();
         this.nonPreemptibleDeferEip = 0;
         this.nonPreemptibleConsecutive = 0;
         this.sehDeferredSwitchCount = 0;
@@ -1274,15 +1290,15 @@ export class Scheduler {
 
     /** A thread became READY: on NT it takes the CPU at once only from a lower-priority thread. */
     requestPreempt(readied: Thread): void {
+        if (readied === this.away) return;
         if (this.legacyDispatch()) { this.requestSwitch(); return; }
-        const current = this.getCurrentThread();
-        if (current && current.state === ThreadState.RUNNING && current.id !== readied.id &&
-            this.effectivePriority(readied) <= this.effectivePriority(current)) {
+        const current = this.serving ? this.displaced : this.getCurrentThread();
+        const running = !!current && (this.serving || current.state === ThreadState.RUNNING) && current.id !== readied.id;
+        if (running && this.effectivePriority(readied) <= this.effectivePriority(current)) {
             this.dispatchStats.preemptsRefused++;
             return;
         }
-        if (current && current.state === ThreadState.RUNNING && current.id !== readied.id &&
-            !readied.starvationBoostInsns && this.basePri(readied) <= this.basePri(current) && this.deferWakePreempt()) return;
+        if (running && !readied.starvationBoostInsns && this.basePri(readied) <= this.basePri(current) && this.deferWakePreempt()) return;
         this.requestPreemptSwitch();
     }
 
@@ -1470,6 +1486,8 @@ export class Scheduler {
         // 5. Perform switch if requested (but respect callback chain pin)
         if (this.switchRequested) {
             const current = this.getCurrentThread();
+            // It has a processor of its own: the request is for the thread that the main CPU goes back to.
+            if (this.serving && current?.state === ThreadState.RUNNING) return;
             // Pin defers PREEMPTIVE switches mid callback-chain (keeps the callback's
             // stack intact). But a thread that has voluntarily BLOCKED (WAITING) has
             // already yielded the CPU — its peers (e.g. Storm's async-I/O worker that
@@ -1525,6 +1543,7 @@ export class Scheduler {
 
         if (this.handleUnhandledFaultHalt(cpu, "preemptAtTickBoundary")) return;
         if (isRecoverableHandlerEip(readEip(cpu))) return;
+        this.attendSecondProcessor(cpu);
 
         // Lazy one-shot: arm the wasm park-exit (see set_park_eip in v86 hypercall.rs).
         // Done here, not in initialize(): wasm exports are not reliably wired that early,
@@ -1591,7 +1610,7 @@ export class Scheduler {
         // 6. Check if all threads are waiting or sole thread stuck at spin loop — yield to browser
         if (this.runQueue.length === 0) {
             const current = this.getCurrentThread();
-            if (current && (current.state === ThreadState.WAITING || current.state === ThreadState.SUSPENDED)) {
+            if (current && this.leftMainCpu(current)) {
                 this.yieldToHost(cpu, this.computeYieldMs(4), "allBlocked");
                 return;
             }
@@ -2269,7 +2288,7 @@ export class Scheduler {
         const next = this.pickNextRunnable(current?.id, cpu);
         if (!next) {
             this.roundTripStats.noRunnable++;
-            if (current?.state === ThreadState.SUSPENDED && this.spinLoopBase > 0) {
+            if (current && (current.state === ThreadState.SUSPENDED || current === this.away) && this.spinLoopBase > 0) {
                 // A self-suspend must stop caller code even when every peer is blocked.
                 // Keep its saved continuation intact; only the live CPU enters the park.
                 if (kind === ThunkBoundaryKind.THUNK_STUB) {
@@ -2356,28 +2375,24 @@ export class Scheduler {
             }
         }
 
-        // Update FS segment for new thread's TEB
-        if (next.tebAddress > 0) {
-            setFsBase(cpu, next.tebAddress);
-        }
-
-        // Notify ThunkDispatcher
-        const oldId = current?.id ?? 0;
-        if (this.onThreadSwitchCallback) {
-            this.onThreadSwitchCallback(oldId, next.id);
-        }
-
-        // Deterministic quantum baseline for the resumed thread, minus what it used before a preemption.
+        this.enterThread(cpu, next, current?.id ?? 0);
         this.stintStartMs = performance.now();
         this.stintStartInsn = this.retiredInsns(cpu);
         this.wakePreemptPending = false;
-        next.lastSwitchTime = this.stintStartMs - (next.quantumUsedMs ?? 0);
-        next.lastSwitchInsn = (this.stintStartInsn - (next.quantumUsedInsns ?? 0)) >>> 0;
-        next.quantumUsedInsns = next.quantumUsedMs = undefined;
         // An urgent exit requested for the outgoing thread must not starve the incoming one.
         const park = this.spinLoopBase >>> 0;
         if ((savedCtx.eip >>> 0) !== park && readEip(cpu) !== park) preemptionManager.resumeSliceForIncomingThread();
         return true;
+    }
+
+    /** `thread` has the register file now. The rest of a switch: FS, the dispatcher, the quantum. */
+    private enterThread(cpu: V86Cpu, thread: Thread, previousId: number): void {
+        if (thread.tebAddress > 0) setFsBase(cpu, thread.tebAddress);
+        this.onThreadSwitchCallback?.(previousId, thread.id);
+        // Deterministic quantum baseline, minus what the thread used before a preemption.
+        thread.lastSwitchTime = performance.now() - (thread.quantumUsedMs ?? 0);
+        thread.lastSwitchInsn = (this.retiredInsns(cpu) - (thread.quantumUsedInsns ?? 0)) >>> 0;
+        thread.quantumUsedInsns = thread.quantumUsedMs = undefined;
     }
 
     /**
@@ -2415,6 +2430,307 @@ export class Scheduler {
         // GPRs (ESP = adjustedEsp, RET N pops EIP off the stack) + EFLAGS + FPU + SSE.
         // EIP is delivered via the stack; don't set is_jumping — let RET N execute naturally.
         this.applyContextState(cpu, target, adjustedEsp, ownerThreadId);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Second Processor
+    // ═══════════════════════════════════════════════════════════════════════
+
+    private second: SecondProcessor | null = null;
+    /** Where a thread that was blocked on a critical section tries again, 0 if the section is handed over to it. */
+    private sectionRetry = 0;
+    /** The one thread that may run there, 0 for none. */
+    private assignedThreadId = 0;
+    /** That thread while the processor has it: READY for everybody else, and in no run queue. */
+    private away: Thread | null = null;
+    /** `away` still has its registers in its context: the processor has yet to take it. */
+    private awayOffered = false;
+    /** `away` is current on the main CPU while the host does what it asked for. */
+    private serving = false;
+    /** The thread that the main CPU left for that, null if it idled. */
+    private displaced: Thread | null = null;
+    private loadsAtMs = 0;
+    /** How long each thread had run when the loads were last compared. */
+    private lastLoads = new Map<number, number>();
+    private secondChoice = new SecondProcessorChoice();
+
+    attachSecondProcessor(second: SecondProcessor): void {
+        this.second = second;
+        this.shareRanges();
+    }
+
+    private shareRanges(): void {
+        this.second?.clearRanges();
+        // The write-buffer trampolines are there too.
+        if (this.spinLoopBase > 0) this.second?.addHomeRange(this.spinLoopBase, this.spinLoopEnd);
+        for (const { base, end, lockable } of this.nonPreemptibleRanges) this.shareRange(base, end, lockable);
+    }
+
+    private shareRange(base: number, end: number, lockable: boolean): void {
+        if (lockable) this.second?.addLockedRange(base, end);
+        else this.second?.addHomeRange(base, end);
+    }
+
+    setContendedEnter({ trap, retry, blockedRetry }: { trap: number; retry: number; blockedRetry: number }): void {
+        if (!this.second) return;
+        this.second.setContendedEnter(trap, retry);
+        this.sectionRetry = blockedRetry;
+    }
+
+    /** The main CPU is between two guest instructions, with the current thread in its registers. */
+    attendSecondProcessor(cpu: V86Cpu | null = this.getCpu()): void {
+        const second = this.second;
+        if (!second || !cpu || this.serving) return;
+        const now = performance.now();
+        if (now - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, now);
+        const current = this.getCurrentThread();
+        if (second.idle && this.awayOffered) {
+            this.startOffered(cpu, second, this.away!);
+        } else if (second.idle && current?.id === this.assignedThreadId && current.state === ThreadState.RUNNING
+            && this.canLeaveCurrent(cpu) && this.canLend(current, readEip(cpu))) {
+            this.accumThreadCpu();
+            this.sendAway(current);
+            second.start(readEip(cpu), current.id);
+            this.switchMainCpu(cpu);
+        }
+        if (second.calling && this.canLeaveCurrent(cpu)) this.serveSecondProcessor(cpu, second, this.away!);
+    }
+
+    private switchMainCpu(cpu: V86Cpu): void {
+        this.performSwitch(cpu, ThunkBoundaryKind.GUEST_CODE, 0);
+        this.tryDispatchTimerThreadCallbacks(cpu);
+    }
+
+    /** `thread` does not run on the main CPU, even if that has no other thread since. */
+    private leftMainCpu(thread: Thread): boolean {
+        return thread.state === ThreadState.WAITING || thread.state === ThreadState.SUSPENDED || thread === this.away;
+    }
+
+    private canLeaveCurrent(cpu: V86Cpu): boolean {
+        const current = this.getCurrentThread();
+        if (current?.state !== ThreadState.RUNNING) return true;
+        const eip = readEip(cpu);
+        return isValidGuestEip(eip) && !this.isEipNonPreemptible(eip) && this.activeCriticalRuntime?.ownerThreadId !== current.id;
+    }
+
+    /** Whether `thread` can go on at `eip` in the other worker, which has no scheduler, timers or callback frames. */
+    private canLend(thread: Thread, eip: number): boolean {
+        const phase = thread.dllNotify ?? DllNotifyPhase.NONE;
+        return thread.id === this.assignedThreadId && thread.suspendCount === 0 && thread.kernelPinCount === 0
+            && thread.apcQueue.length === 0 && (phase === DllNotifyPhase.NONE || phase === DllNotifyPhase.RUNNING)
+            && !this.bootstrapUntilFirstWait.has(thread.id) && this.activeCriticalRuntime?.ownerThreadId !== thread.id
+            && isValidGuestEip(eip) && this.second!.canRun(eip);
+    }
+
+    private sendAway(thread: Thread): void {
+        this.setThreadState(thread, ThreadState.READY);
+        this.away = thread;
+        this.awayOffered = false;
+        this.fpuLiveOwnerThreadId = null;
+    }
+
+    /** The assigned thread became READY. Returns whether it waits for the second processor instead of the main CPU. */
+    private offerToSecondProcessor(): boolean {
+        const thread = this.threads.get(this.assignedThreadId);
+        if (!thread) return false;
+        if (thread === this.away) return true;
+        if (!this.second?.idle || !thread.context || !this.canLend(thread, thread.context.eip)) return false;
+        this.away = thread;
+        this.awayOffered = true;
+        return true;
+    }
+
+    private startOffered(cpu: V86Cpu, second: SecondProcessor, thread: Thread): void {
+        const context = thread.context!, owner = this.fpuLiveOwnerThreadId;
+        second.saveRegisters();
+        this.fpuLiveOwnerThreadId = null;
+        this.restoreContext(cpu, context);
+        cpuViews(cpu).segmentOffsets[4] = thread.tebAddress;
+        thread.context = null;
+        this.awayOffered = false;
+        second.start(context.eip, thread.id);
+        second.restoreRegisters();
+        this.fpuLiveOwnerThreadId = owner;
+    }
+
+    /** Takes the thread back into the run queue. It may be in the middle of translated code. */
+    private recallAwayThread(): void {
+        const thread = this.away, second = this.second, cpu = this.getCpu();
+        if (!thread || !second || !cpu) return;
+        if (!this.awayOffered) {
+            const eip = second.stop();
+            second.saveRegisters();
+            second.load(eip);
+            thread.context = saveCpuContext(cpu);
+            second.restoreRegisters();
+        }
+        this.away = null;
+        this.awayOffered = false;
+        this.queueReady(thread.id, false);
+    }
+
+    /**
+     * Does what the thread on the second processor asked for. It is current meanwhile, and the main
+     * CPU's own thread is first in the run queue, so host functions find what they find on one processor.
+     */
+    private serveSecondProcessor(cpu: V86Cpu, second: SecondProcessor, thread: Thread): void {
+        const previousId = this.currentThreadId, previous = this.getCurrentThread();
+        this.accumThreadCpu();
+        const displaced = this.displaced = previous?.state === ThreadState.RUNNING ? previous : null;
+        if (displaced) {
+            const context = this.saveCurrentThreadContext(cpu);
+            this.transitionTo(displaced, ThreadState.READY, null, context);
+            this.queueReady(displaced.id, true);
+            displaced.quantumUsedInsns = this.insnsSinceSwitch(displaced, cpu);
+            displaced.quantumUsedMs = performance.now() - displaced.lastSwitchTime;
+        } else {
+            second.saveRegisters();
+        }
+        const { switchRequested, switchMode, yieldToHostMs } = this;
+        this.switchRequested = false;
+        this.switchMode = SwitchMode.NONE;
+        this.away = null;
+        this.fpuLiveOwnerThreadId = null;
+        this.transitionTo(thread, ThreadState.RUNNING, null, null);
+        this.enterThread(cpu, thread, previousId ?? 0);
+
+        this.serving = true;
+        let eip: number;
+        try {
+            eip = second.serve();
+        } finally {
+            this.serving = false;
+            this.displaced = null;
+        }
+        this.accumThreadCpu();
+        // Of what was requested meanwhile, only a readied thread concerns the main CPU.
+        if ((this.switchMode as SwitchMode) !== SwitchMode.PREEMPT) {
+            this.switchRequested = switchRequested;
+            this.switchMode = switchMode;
+        }
+        this.yieldToHostMs = yieldToHostMs;
+
+        if (this.currentThreadId !== thread.id || thread.state !== ThreadState.RUNNING) {
+            second.release();
+            if (this.getCurrentThread()?.state !== ThreadState.RUNNING && this.runQueue.length > 0) this.switchMainCpu(cpu);
+            return;
+        }
+        if (!this.canLend(thread, eip)) {
+            second.load(eip);
+            this.stintStartMs = performance.now();
+            this.stintStartInsn = this.retiredInsns(cpu);
+            return;
+        }
+        this.sendAway(thread);
+        second.resume(eip);
+        if (displaced && this.isRunnable(displaced) && displaced.context) {
+            const { context } = displaced;
+            this.transitionTo(displaced, ThreadState.RUNNING, null, null);
+            this.restoreContext(cpu, context, displaced.id);
+            this.enterThread(cpu, displaced, thread.id);
+            preemptionManager.resumeSliceForIncomingThread();
+            if (this.switchRequested) (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(0);
+        } else if (displaced) {
+            this.switchMainCpu(cpu);
+        } else {
+            this.currentThreadId = previousId;
+            second.restoreRegisters();
+            if (previous) this.enterThread(cpu, previous, thread.id);
+        }
+    }
+
+    /** Serves the second processor in place of a turn of the event loop, for up to a millisecond. */
+    private serveWhileIdle(cpu: V86Cpu): void {
+        const second = this.second;
+        if (!second) return;
+        const end = performance.now() + Math.min(1, this.timerWheel.nextFireIn(this.timeService.nowMs()));
+        while (this.getCurrentThread()?.state !== ThreadState.RUNNING) {
+            this.attendSecondProcessor(cpu);
+            if (this.getCurrentThread()?.state === ThreadState.RUNNING) return;
+            if (this.runQueue.length > 0) return this.switchMainCpu(cpu);
+            const left = end - performance.now();
+            if (!this.away || left <= 0) return;
+            second.wait(left);
+            this.accumThreadCpu(false);
+        }
+    }
+
+    private assignSecondProcessor(second: SecondProcessor, now: number): void {
+        const windowMs = now - this.loadsAtMs;
+        this.loadsAtMs = now;
+        this.accumThreadCpu();
+        const away = second.takeLoad();
+        const loads: ThreadLoad[] = [], lastLoads = this.lastLoads;
+        this.lastLoads = new Map();
+        for (const t of this.threads.values()) {
+            const ms = this.threadCpuMs.get(t.id) ?? 0, last = lastLoads.get(t.id);
+            this.lastLoads.set(t.id, ms);
+            if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
+            loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0), bound: this.sharesItsProcessor(t) });
+        }
+        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away);
+        if (chosen === this.assignedThreadId) return;
+        this.recallAwayThread();
+        this.assignedThreadId = chosen;
+        Logger.log(LogCategory.THREAD, `Second processor: T${chosen}`);
+    }
+
+    /** What SetProcessAffinityMask allowed, 0 for all processors. */
+    private processAffinity = 0;
+
+    getProcessAffinity(): number { return this.processAffinity || guestProcessorMask(); }
+
+    private affinityOf(thread: Thread): number { return thread.affinity ?? this.getProcessAffinity(); }
+
+    /** Applies to every thread, whatever was set for it before. Returns false for a mask that names no processor or an unknown one. */
+    setProcessAffinity(mask: number): boolean {
+        if (mask === 0 || (mask & ~guestProcessorMask()) !== 0) return false;
+        this.processAffinity = mask;
+        for (const thread of this.threads.values()) {
+            thread.affinity = undefined;
+            this.forgetPriorityMirror(thread);
+        }
+        this.obeyAffinity();
+        return true;
+    }
+
+    /** Returns the previous mask, 0 if the process may not use one of the processors. */
+    setThreadAffinity(threadId: number, mask: number): number {
+        const thread = this.threads.get(threadId);
+        if (!thread || mask === 0 || (mask & ~this.getProcessAffinity()) !== 0) return 0;
+        const previous = this.affinityOf(thread);
+        thread.affinity = mask;
+        this.forgetPriorityMirror(thread);
+        this.obeyAffinity();
+        return previous;
+    }
+
+    getThreadAffinity(threadId: number): number {
+        const thread = this.threads.get(threadId);
+        return thread ? this.affinityOf(thread) : 0;
+    }
+
+    /** The one that the current thread runs on. */
+    getProcessorNumber(): number {
+        const thread = this.getCurrentThread(), mask = thread ? this.affinityOf(thread) : 1;
+        return (mask & (mask - 1)) === 0 ? 31 - Math.clz32(mask) : Number(this.serving);
+    }
+
+    /** Bound to one processor together with another thread, which it then never runs at the same time as. */
+    private sharesItsProcessor(thread: Thread): boolean {
+        const mask = this.affinityOf(thread);
+        if ((mask & (mask - 1)) !== 0) return false;
+        for (const other of this.threads.values()) {
+            if (other !== thread && other.state !== ThreadState.TERMINATED && this.affinityOf(other) === mask) return true;
+        }
+        return false;
+    }
+
+    private obeyAffinity(): void {
+        const assigned = this.threads.get(this.assignedThreadId);
+        if (!assigned || !this.sharesItsProcessor(assigned)) return;
+        this.recallAwayThread();
+        this.assignedThreadId = 0;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -2811,6 +3127,7 @@ export class Scheduler {
     private terminateThread(threadId: number, exitCode: number): void {
         const thread = this.threads.get(threadId);
         if (!thread || thread.state === ThreadState.TERMINATED) return;
+        if (thread === this.away) this.recallAwayThread();
 
         Logger.log(LogCategory.THREAD,
             `terminateThread: T${threadId} ${THREAD_STATE_NAMES[thread.state]} -> TERMINATED`);
@@ -3586,7 +3903,31 @@ export class Scheduler {
             return false; // Caller (EnterCriticalSection) treats false as "use spin loop"
         }
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
-        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSemHandle], false, null, false, lpCriticalSection, context);
+        return this.blockOnCriticalSection(thread, lockSemHandle, lpCriticalSection, context);
+    }
+
+    /**
+     * With a second processor: blocks the current thread, which called EnterCriticalSection, until
+     * the section's owner has left it. Then it tries again. To hand the section over to it, as on
+     * one processor, would let nobody in until it runs, and the thread that left would wait for it
+     * at its next try, and so on in turns. Returns false on one processor.
+     */
+    waitForCriticalSection(lockSemHandle: number, returnAddr: number, call: Omit<CpuContext, "eip" | "domain">): boolean {
+        const thread = this.getCurrentThread();
+        if (!thread || !this.sectionRetry) return false;
+        const esp = (call.esp - 4) >>> 0;
+        guardStackWrite(esp, 4, 'sched:sectionRetry', returnAddr);
+        Mem.writeUint32(esp, returnAddr);
+        const { eax, ecx, edx, ebx, ebp, esi, edi, eflags } = call;
+        // The section has an owner, so a signal from before means nothing now.
+        this.resetEvent(lockSemHandle);
+        this.blockOnCriticalSection(thread, lockSemHandle, 0,
+            { eax, ecx, edx, ebx, esp, ebp, esi, edi, eflags, eip: this.sectionRetry, domain: "guest" });
+        return true;
+    }
+
+    private blockOnCriticalSection(thread: Thread, lockSemHandle: number, handOver: number, context: CpuContext): boolean {
+        this.blockThread(thread, WaitReason.CRITICAL_SECTION, [lockSemHandle], false, null, false, handOver, context);
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
             // No runnable peers (CS owner is sleeping) — yield to browser so
@@ -3755,7 +4096,15 @@ export class Scheduler {
     private retakeLock(kind: ConditionLock, lockPtr: number, exclusive: boolean, threadId: number): boolean {
         if (!lockPtr) return true;
         if (kind === WaitReason.SRW_LOCK) return grantSrwOnWake(lockPtr, threadId, exclusive);
+        const locked = lockGuestStubs();
+        try {
+            return this.retakeCriticalSection(lockPtr, threadId);
+        } finally {
+            unlockGuestStubs(locked);
+        }
+    }
 
+    private retakeCriticalSection(lockPtr: number, threadId: number): boolean {
         const owner = Mem.readUint32((lockPtr + 12) >>> 0) ?? 0;
         if (owner !== 0 && this.isThreadAlive(owner)) {
             // A release that found only suspended waiters keeps the old owner in the section and
@@ -4074,6 +4423,7 @@ export class Scheduler {
         this.publishSuspendCount(thread);
 
         if (thread.state === ThreadState.READY || thread.state === ThreadState.RUNNING) {
+            if (thread === this.away) this.recallAwayThread();
             this.setThreadState(thread, ThreadState.SUSPENDED);
             this.removeFromRunQueue(thread.id);
             // Suspending YOURSELF yields the CPU at that instruction — NT parks the thread on
@@ -4185,6 +4535,7 @@ export class Scheduler {
     getThreadContext(handle: number): CpuContext | null {
         const thread = this.threadFromHandle(handle);
         if (!thread) return null;
+        if (thread === this.away) this.recallAwayThread();
 
         // If this is the currently running thread, read live CPU registers
         if (thread.state === ThreadState.RUNNING) {
@@ -4200,6 +4551,7 @@ export class Scheduler {
     setThreadContext(handle: number, ctx: Partial<CpuContext>, flags: number): boolean {
         const thread = this.threadFromHandle(handle);
         if (!thread) return false;
+        if (thread === this.away) this.recallAwayThread();
 
         // Can only set context on suspended/waiting threads (not running)
         if (thread.state === ThreadState.RUNNING) return false;
@@ -4240,20 +4592,20 @@ export class Scheduler {
     }
 
     /** Native query snapshot; aliases resolve by kernel-object identity, closed handles fail. */
-    getThreadBasicInformation(handle: number): { id: number; tebAddress: number; exitStatus: number; relativePriority: number; currentPriority?: number } | null {
+    getThreadBasicInformation(handle: number): { id: number; tebAddress: number; exitStatus: number; relativePriority: number; currentPriority?: number; affinity?: number } | null {
         const h = handle >>> 0;
         if (h === 0xfffffffe) {
             const thread = this.getCurrentThread();
             return thread ? { id: thread.id, tebAddress: thread.tebAddress,
                 exitStatus: thread.exitCode ?? 259, relativePriority: thread.priority,
-                currentPriority: this.effectivePriority(thread) } : null;
+                currentPriority: this.effectivePriority(thread), affinity: this.affinityOf(thread) } : null;
         }
         const object = this.resourceProvider.getKernelObject(h) as KernelThreadObject | null;
         if (!object || object.kind !== 'thread') return null;
         const thread = this.threads.get(object.threadId);
         if (thread) return { id: thread.id, tebAddress: thread.tebAddress,
             exitStatus: thread.exitCode ?? 259, relativePriority: thread.priority,
-            currentPriority: this.effectivePriority(thread) };
+            currentPriority: this.effectivePriority(thread), affinity: this.affinityOf(thread) };
         if (object.terminated && object.basicInformation && object.exitCode !== undefined) {
             return { id: object.threadId, ...object.basicInformation, exitStatus: object.exitCode };
         }
@@ -5239,12 +5591,16 @@ export class Scheduler {
      * thread's EIP is inside, preemptAtTickBoundary defers the thread switch (see field
      * doc). Used for the inline heap/CRT slab stubs whose free-list pop/push/bump are
      * multi-instruction non-atomic RMWs on shared slab state. Idempotent.
+     *
+     * `lockable`: host code changes the same data only under lockGuestStubs, so a second
+     * processor may run the region too. It leaves any other one to the main CPU.
      */
-    registerNonPreemptibleRange(base: number, end: number): void {
+    registerNonPreemptibleRange(base: number, end: number, lockable = false): void {
         const lo = base >>> 0, hi = end >>> 0;
         if (hi <= lo) return;
         if (this.nonPreemptibleRanges.some(r => r.base === lo && r.end === hi)) return;
-        this.nonPreemptibleRanges.push({ base: lo, end: hi });
+        this.nonPreemptibleRanges.push({ base: lo, end: hi, lockable });
+        this.shareRange(lo, hi, lockable);
         Logger.log(LogCategory.THREAD,
             `Registered non-preemptible range [0x${lo.toString(16)}, 0x${hi.toString(16)})`);
     }
@@ -5943,7 +6299,7 @@ export class Scheduler {
      *  thread may execute — state alone is not, now that a suspended thread can sit in
      *  WAITING with a live wait (see suspendThread). */
     private isRunnable(t: Thread | undefined): t is Thread {
-        return !!t && t.state === ThreadState.READY && t.suspendCount === 0;
+        return !!t && t.state === ThreadState.READY && t.suspendCount === 0 && t !== this.away;
     }
 
     private bootstrapPreferenceSpent(t: Thread, cpu: V86Cpu): boolean {
@@ -6006,6 +6362,11 @@ export class Scheduler {
 
     /** Queues a READY thread once; `first` moves it to the head. */
     private enqueueReady(threadId: number, first = false): void {
+        if (threadId === this.assignedThreadId && this.offerToSecondProcessor()) return;
+        this.queueReady(threadId, first);
+    }
+
+    private queueReady(threadId: number, first: boolean): void {
         if (first) this.removeFromRunQueue(threadId);
         else if (this.runQueue.includes(threadId)) return;
         if (first) this.runQueue.unshift(threadId); else this.runQueue.push(threadId);
@@ -6019,7 +6380,7 @@ export class Scheduler {
 
     hasOtherRunnableThreads(excludeId: number): boolean {
         for (const t of this.threads.values()) {
-            if (t.id === excludeId) continue;
+            if (t.id === excludeId || t === this.away) continue;
             if (t.state === ThreadState.READY || t.state === ThreadState.RUNNING) return true;
         }
         return false;
@@ -6086,6 +6447,8 @@ export class Scheduler {
 
     private yieldToHost(cpu: V86Cpu, ms: number, source?: string): void {
         if (ms <= 0) return;
+        // The thread on the second processor may ask for something at any moment.
+        if (this.away) ms = Math.min(ms, 1);
         const yieldSource = source ?? this.pendingYieldSource;
         this.pendingYieldSource = "req";
         this.accumThreadCpu();
@@ -6176,14 +6539,14 @@ export class Scheduler {
             if (!(globalThis as { __noYieldResumePoll?: boolean }).__noYieldResumePoll) {
                 this.pollTimeouts();
             }
+            this.serveWhileIdle(cpu);
             // If after draining the current thread is still WAITING and no
             // other thread can run, re-yield instead of restarting v86 — its
             // only runnable target would be the spin loop. Each iteration is
             // scheduled via setTimeout or a host task (a macrotask), so this
             // cannot blow the stack.
             const current = this.getCurrentThread();
-            if (current && (current.state === ThreadState.WAITING || current.state === ThreadState.SUSPENDED) &&
-                this.runQueue.length === 0) {
+            if (current && this.leftMainCpu(current) && this.runQueue.length === 0) {
                 // Clamp to ≥1: a 0 from computeYieldMs (overdue timer) would make the
                 // nested yieldToHost early-return with v86 stopped and NO resume scheduled.
                 this.yieldToHost(cpu, Math.max(1, this.computeYieldMs(4)), "reYield");

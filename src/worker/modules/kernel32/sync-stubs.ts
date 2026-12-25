@@ -10,12 +10,19 @@ import type { StubAllocator } from '../../core/thunking/thunk-memory-manager';
 import { TEB_OFFSETS } from '../../core/teb-manager';
 
 export type SyncStubName =
-    'enterStub' | 'tryEnterStub' | 'leaveStub'
+    'enterStub' | 'tryEnterStub' | 'leaveStub' | 'reenterStub'
     | 'incrementStub' | 'decrementStub' | 'exchangeStub' | 'compareExchangeStub' | 'exchangeAddStub'
     | 'currentThreadStub' | 'currentProcessStub';
 
 /** [regionBase, atomicEnd) holds the read-modify-write sequences a thread switch must not split. */
 export type SyncInlineStubs = Record<SyncStubName, number> & { regionBase: number; atomicEnd: number; regionEnd: number };
+
+/**
+ * The OUT of an EnterCriticalSection that found another owner, where to try again from there, and
+ * where a thread that was blocked tries again, with the return address on top of its stack.
+ */
+export const contendedEnter = (stubs: SyncInlineStubs) =>
+    ({ trap: stubs.atomicEnd + 10, retry: stubs.enterStub, blockedRetry: stubs.reenterStub });
 
 /** Export (lower-case) -> stub. */
 export const SYNC_STUB_EXPORTS: Readonly<Record<string, SyncStubName>> = {
@@ -133,6 +140,11 @@ export function writeSyncStubs(
         retN(4);
     }
 
+    // A blocked thread parks through the return address's slot, so that comes from the stack's top again.
+    const reenterStub = off;
+    w(0x8F, 0x04, 0x24);                                    // pop dword [esp], the slot above
+    w(0xE9); u32(enterStub - (off + 4));                    // jmp enterStub
+
     const add = (delta: number, last: number): number => {  // lock xadd [ecx], eax ; inc/dec eax
         const at = off;
         loadArg(ECX, 0);
@@ -166,7 +178,7 @@ export function writeSyncStubs(
 
     Logger.log(LogCategory.SYSTEM, `Sync stubs emitted (${off - base}B) at 0x${base.toString(16)}`);
     return {
-        enterStub, tryEnterStub, leaveStub,
+        enterStub, tryEnterStub, leaveStub, reenterStub,
         incrementStub, decrementStub, exchangeStub, compareExchangeStub, exchangeAddStub,
         currentThreadStub, currentProcessStub,
         regionBase: base, atomicEnd, regionEnd: base + regionSize,

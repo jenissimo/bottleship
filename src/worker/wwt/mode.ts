@@ -11,3 +11,9 @@ export function resolveWwtMode(explicit: unknown, manifest: unknown, memory?: un
         ?? parseWwtMode(manifest)
         ?? "fast";
 }
+
+/** How many processors the guest gets. The worker flag overrides the manifest. */
+export function resolveWwtProcessors(mode: WwtMode, manifest: unknown): number {
+    const wanted = (globalThis as { __guestProcessors?: unknown }).__guestProcessors ?? manifest;
+    return mode === "fast" && wanted === 2 ? 2 : 1;
+}

@@ -35,7 +35,7 @@ import { MemoryAllocationError } from './memory/allocation-error';
 
 import { Logger, LogCategory } from './logger';
 import { EmulatorConfig } from './emulator-config-manager';
-import { GUEST_NUMBER_OF_PROCESSORS } from './guest-cpu-identity';
+import { guestProcessorCount } from './guest-cpu-identity';
 
 // TEB field offsets
 const TEB_EXCEPTION_LIST    = 0x00;
@@ -310,7 +310,7 @@ export class TebManager {
         view.setUint16(this.pebAddress + PEB_OS_BUILD_NUMBER, build & 0xFFFF, true);
         view.setUint16(this.pebAddress + PEB_OS_CSD_VERSION, 0, true); // no service pack
         view.setUint32(this.pebAddress + PEB_OS_PLATFORM_ID, platformId >>> 0, true);
-        view.setUint32(this.pebAddress + PEB_NUMBER_OF_PROCESSORS, GUEST_NUMBER_OF_PROCESSORS, true);
+        view.setUint32(this.pebAddress + PEB_NUMBER_OF_PROCESSORS, guestProcessorCount(), true);
     }
 
     /**

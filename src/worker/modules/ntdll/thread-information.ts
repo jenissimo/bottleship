@@ -6,6 +6,7 @@ import { VIRTUAL_CURRENT_PROCESS_ID } from '../kernel32/process/virtual-process-
 import { TEB_OFFSETS } from '../../core/teb-manager';
 import type { StubAllocator } from '../../core/thunking/thunk-memory-manager';
 import { basePriority } from '../../core/scheduler/thread-priority';
+import { guestProcessorMask } from '../../core/guest-cpu-identity';
 
 const SIZE = 28;
 const STATUS_NOT_IMPLEMENTED = 0xc0000002, STATUS_INFO_LENGTH_MISMATCH = 0xc0000004;
@@ -51,7 +52,7 @@ export const queryThreadBasicInformation: ThunkImplementation = (_ctx, mem, args
     if (!thread) return STATUS_INVALID_HANDLE;
     const base = effectiveThreadPriority(getCurrentProcessPriorityClass(), thread.relativePriority);
     if (base === null) return STATUS_NOT_SUPPORTED;
-    const priority = thread.currentPriority ?? base;
+    const priority = thread.currentPriority ?? base, affinity = thread.affinity ?? guestProcessorMask();
     // No temporary struct/view: retain Mem validation, write traps and watchpoints.
     // Preflight both extents above; there is no yield between these writes.
     // Signed priorities retain their two's-complement DWORD representation.
@@ -59,14 +60,15 @@ export const queryThreadBasicInformation: ThunkImplementation = (_ctx, mem, args
         || !Mem.writeUint32(out + 4, thread.tebAddress)
         || !Mem.writeUint32(out + 8, VIRTUAL_CURRENT_PROCESS_ID)
         || !Mem.writeUint32(out + 12, thread.id)
-        || !Mem.writeUint32(out + 16, 1) // Existing single-vCPU affinity model.
+        || !Mem.writeUint32(out + 16, affinity)
         || !Mem.writeUint32(out + 20, priority)
         || !Mem.writeUint32(out + 24, thread.relativePriority)) return STATUS_ACCESS_VIOLATION;
     // Deliberately last: ReturnLength may alias any DWORD in the struct.
     if (returnLength && !Mem.writeUint32(returnLength, SIZE)) return STATUS_ACCESS_VIOLATION;
     // The guest stub answers the next calls on this thread from these two TEB words until a
-    // priority input changes (Scheduler.forgetPriorityMirror clears the first one).
-    const proven = thread.tebAddress ? provenStack(system, mem.length, thread.tebAddress) : null;
+    // priority input changes (Scheduler.forgetPriorityMirror clears the first one). It knows no
+    // affinity but the full one.
+    const proven = thread.tebAddress && affinity === guestProcessorMask() ? provenStack(system, mem.length, thread.tebAddress) : null;
     if (proven) {
         Mem.writeUint32(thread.tebAddress + TEB_OFFSETS.provenStackBase, proven[0]);
         Mem.writeUint32(thread.tebAddress + TEB_OFFSETS.provenStackLimit, proven[1]);
@@ -137,7 +139,7 @@ export function writeThreadInformationStub(
     fs([0xA1], TEB_OFFSETS.self); w(0x89, 0x42, 0x04);                               // TebBaseAddress
     fs([0xA1], TEB_OFFSETS.clientIdProcess); w(0x89, 0x42, 0x08);                    // ClientId.UniqueProcess
     fs([0xA1], TEB_OFFSETS.clientIdThread); w(0x89, 0x42, 0x0C);                     // ClientId.UniqueThread
-    w(0xC7, 0x42, 0x10); u32(1);                                                     // AffinityMask
+    w(0xC7, 0x42, 0x10); u32(guestProcessorMask());                                  // AffinityMask
     w(0x85, 0xC9); w(0x74, 6); w(0xC7, 0x01); u32(SIZE);                             // ReturnLength last
     w(0x31, 0xC0); w(0xC2, 20, 0);                                                   // STATUS_SUCCESS
     const trap = off;

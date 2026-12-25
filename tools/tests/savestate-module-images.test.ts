@@ -544,7 +544,7 @@ describe("inline stubs a run-time image made the loader emit", () => {
         const before = ranges().length;
         await restoreInto(b, state);
         expect(b.loader.captureInlineStubs()).toEqual(state.inlineStubs);
-        expect(ranges().slice(before)).toEqual([{ base: emitted.regionBase, end: emitted.regionEnd }]);
+        expect(ranges().slice(before)).toEqual([{ base: emitted.regionBase, end: emitted.regionEnd, lockable: true }]);
         const later = (await b.loader.loadDll("second.dll"))!;
         expect(later.baseAddress).toBe(second.baseAddress);
         expect(b.view.getUint32(later.baseAddress + IAT_RVA, true)).toBe(bound);

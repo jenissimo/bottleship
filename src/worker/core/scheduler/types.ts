@@ -232,6 +232,8 @@ export interface Thread {
     priority: number;
     // Inside SetThreadPriority(THREAD_MODE_BACKGROUND_BEGIN) .. END (Vista+). Absent = no.
     backgroundMode?: boolean;
+    // The processors it may run on, if that was set for the thread itself. Absent = the process's.
+    affinity?: number;
 
     // Timing — wall-clock stamp (diagnostics / timer-thread fairness budget).
     lastSwitchTime: number;

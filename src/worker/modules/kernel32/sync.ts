@@ -10,6 +10,8 @@ import type { DeferredWrite, FastPathImplementation } from '../../core/thunking/
 import { Logger, LogCategory } from '../../core/logger';
 import { recordSyncEvent } from '../../core/scheduler/sync-objects';
 import { System } from '../../core/system';
+import { guestProcessorCount } from '../../core/guest-cpu-identity';
+import { lockGuestStubs, unlockGuestStubs } from '../../core/guest-stub-lock';
 import { IO_COMPLETION_MODIFY_STATE } from '../../core/resources/system-resource-provider';
 import { EmulatorConfig, getCodePageDecoder } from '../../core/emulator-config-manager';
 import { WAIT_FAILED, WAIT_TIMEOUT, WAIT_BLOCKED_NO_SWITCH, WAIT_IO_COMPLETION, TimerKind } from '../../core/scheduler/types';
@@ -383,6 +385,17 @@ const syncModule = (() => {
     const CS_OFFSET_RECURSION = 8;
     const CS_OFFSET_OWNER = 12;
     const CS_OFFSET_LOCKSEMAPHORE = 16;
+    const CS_OFFSET_SPINCOUNT = 20;
+
+    /** Between the look at the owner and the change, no stub may take or free the section. */
+    const withGuestStubsLocked = (handler: ThunkImplementation): ThunkImplementation => (ctx, mem, args) => {
+        const locked = lockGuestStubs();
+        try {
+            return handler(ctx, mem, args);
+        } finally {
+            unlockGuestStubs(locked);
+        }
+    };
 
     const registerCsOwner = (lpCriticalSection: number, ownerThreadId: number): void => {
         try {
@@ -413,11 +426,29 @@ const syncModule = (() => {
      * handler release on their own only while that field is 0; the scheduler keeps the event.
      */
     const releaseCriticalSection = (lpCriticalSection: number, ownerThread: number): void => {
+        const locked = lockGuestStubs();
+        try {
+            releaseUnderLock(lpCriticalSection, ownerThread);
+        } finally {
+            unlockGuestStubs(locked);
+        }
+    };
+
+    const releaseUnderLock = (lpCriticalSection: number, ownerThread: number): void => {
         const sched = getScheduler();
         const lockSem = Mem.readUint32((lpCriticalSection + CS_OFFSET_LOCKSEMAPHORE) >>> 0) ?? 0;
         const valid = lockSem !== 0 && isValidSyncHandle(lockSem);
         Mem.writeUint32((lpCriticalSection + CS_OFFSET_RECURSION) >>> 0, 0);
-        if (valid && sched.hasWaitersForHandle(lockSem)) {
+        const awaited = valid && sched.hasWaitersForHandle(lockSem);
+        if (awaited && guestProcessorCount() > 1) {
+            // Free for whoever comes first: see waitForCriticalSection. LockSemaphore stays for the others who wait.
+            Mem.writeUint32((lpCriticalSection + CS_OFFSET_LOCKCOUNT) >>> 0, 0xffffffff);
+            Mem.writeUint32((lpCriticalSection + CS_OFFSET_OWNER) >>> 0, 0);
+            clearCsOwner(lpCriticalSection, ownerThread);
+            sched.setEvent(lockSem);
+            return;
+        }
+        if (awaited) {
             // OwnerThread and LockCount stay: wakeThread transfers the ownership atomically.
             clearCsOwner(lpCriticalSection, ownerThread);
             sched.setEvent(lockSem);
@@ -518,14 +549,27 @@ const syncModule = (() => {
 
         if (lpCriticalSection !== 0 && lpCriticalSection + CS_SIZE <= mem.length) {
             setCriticalSectionUnlocked(mem, lpCriticalSection);
+            setSpinCount(lpCriticalSection, dwSpinCount);
         }
 
         return { value: 1, stackCleanup: 8 }; // TRUE
     };
 
-    // DWORD SetCriticalSectionSpinCount(LPCRITICAL_SECTION, DWORD) returns the previous count.
-    // On one processor Windows ignores spin counts and keeps 0.
-    exports['SetCriticalSectionSpinCount'] = () => ({ value: 0, stackCleanup: 8 });
+    /** Returns the previous count. On one processor Windows ignores spin counts and keeps 0. */
+    const setSpinCount = (lpCriticalSection: number, count: number): number => {
+        const field = (lpCriticalSection + CS_OFFSET_SPINCOUNT) >>> 0;
+        if (guestProcessorCount() === 1) return 0;
+        const previous = Mem.readUint32(field) ?? 0;
+        Mem.writeUint32(field, count >>> 0);
+        return previous;
+    };
+
+    // DWORD SetCriticalSectionSpinCount(LPCRITICAL_SECTION, DWORD)
+    exports['SetCriticalSectionSpinCount'] = (_ctx, mem, args) => {
+        const lpCriticalSection = args[0];
+        const valid = lpCriticalSection !== 0 && lpCriticalSection + CS_SIZE <= mem.length;
+        return { value: valid ? setSpinCount(lpCriticalSection, args[1]) : 0, stackCleanup: 8 };
+    };
 
     exports['InitializeCriticalSection'] = (ctx, mem, args) => {
         const lpCriticalSection = args[0];
@@ -582,7 +626,7 @@ const syncModule = (() => {
         return { value: 0, stackCleanup: 4 };
     };
 
-    exports['TryEnterCriticalSection'] = (ctx, mem, args) => {
+    exports['TryEnterCriticalSection'] = withGuestStubsLocked((ctx, mem, args) => {
         const lpCriticalSection = args[0];
         const sched = getScheduler();
         const currentThreadId = sched.getCurrentThreadId();
@@ -614,9 +658,9 @@ const syncModule = (() => {
         }
 
         return { value: 0, stackCleanup: 4 };
-    };
+    });
 
-    exports['EnterCriticalSection'] = (ctx, mem, args) => {
+    exports['EnterCriticalSection'] = withGuestStubsLocked((ctx, mem, args) => {
         const lpCriticalSection = args[0];
 
         if (lpCriticalSection === 0 || lpCriticalSection + CS_SIZE > mem.length) {
@@ -652,6 +696,9 @@ const syncModule = (() => {
             // CONTENTION: CS is held by another thread — block until released.
             // Use LockSemaphore event for proper auto-reset wake signaling.
             const lockSemHandle = sched.ensureCsLockSemaphore(lpCriticalSection);
+            if (sched.waitForCriticalSection(lockSemHandle, Mem.readUint32(ctx.esp) ?? 0, ctx)) {
+                return { value: 0, blockedNoSwitch: true, stackCleanup: 4 };
+            }
             const system = System.getInstance();
             const cpu = system.process?.v86?.cpu || system.process?.v86?.v86?.cpu;
             if (cpu) {
@@ -702,9 +749,9 @@ const syncModule = (() => {
         registerCsOwner(lpCriticalSection, currentThreadId);
 
         return { value: 0, stackCleanup: 4 };
-    };
+    });
 
-    exports['LeaveCriticalSection'] = (ctx, mem, args) => {
+    exports['LeaveCriticalSection'] = withGuestStubsLocked((ctx, mem, args) => {
         const lpCriticalSection = args[0];
         const sched = getScheduler();
         const currentThreadId = sched.getCurrentThreadId();
@@ -736,7 +783,7 @@ const syncModule = (() => {
 
         releaseCriticalSection(lpCriticalSection, ownerThread);
         return { value: 0, stackCleanup: 4 };
-    };
+    });
 
     exports['IsDebuggerPresent'] = (ctx, mem, args) => {
         Logger.verbose(LogCategory.KERNEL32, `IsDebuggerPresent() -> 0`);
@@ -792,6 +839,22 @@ const syncModule = (() => {
         return view.getUint32(ListHead + 4, true);
     };
 
+    /** Atomic for other processors as well. Returns the old value. Like `lock`, it accepts any address. */
+    const interlocked = (mem: Uint8Array, address: number, change: (old: number) => number): number => {
+        const at = mem.byteOffset + address;
+        if (at & 3) {
+            const view = new DataView(mem.buffer, at, 4), old = view.getInt32(0, true);
+            view.setInt32(0, change(old), true);
+            return old;
+        }
+        const cell = new Int32Array(mem.buffer, at, 1);
+        for (let old = Atomics.load(cell, 0); ;) {
+            const seen = Atomics.compareExchange(cell, 0, old, change(old));
+            if (seen === old) return old;
+            old = seen;
+        }
+    };
+
     // Interlocked atomic operations
     exports['InterlockedExchange'] = (ctx, mem, args) => {
         const Target = args[0];
@@ -802,10 +865,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Target, true);
-        view.setInt32(Target, Value, true);
-
+        const oldValue = interlocked(mem, Target, () => Value);
         return { value: oldValue >>> 0, stackCleanup: 8 };
     };
 
@@ -818,13 +878,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Destination, true);
-
-        if (oldValue === Comparand) {
-            view.setInt32(Destination, Exchange, true);
-        }
-
+        const oldValue = interlocked(mem, Destination, old => old === (Comparand | 0) ? Exchange : old);
         return { value: oldValue >>> 0, stackCleanup: 12 };
     };
 
@@ -835,12 +889,8 @@ const syncModule = (() => {
             return 0;
         }
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Addend, true);
-        const newValue = (oldValue + 1) | 0;
-        view.setInt32(Addend, newValue, true);
-
-        return { value: newValue >>> 0, stackCleanup: 4 };
+        const oldValue = interlocked(mem, Addend, old => old + 1);
+        return { value: (oldValue + 1) >>> 0, stackCleanup: 4 };
     };
 
     exports['InterlockedDecrement'] = (ctx, mem, args) => {
@@ -850,12 +900,8 @@ const syncModule = (() => {
             return 0;
         }
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Addend, true);
-        const newValue = (oldValue - 1) | 0;
-        view.setInt32(Addend, newValue, true);
-
-        return { value: newValue >>> 0, stackCleanup: 4 };
+        const oldValue = interlocked(mem, Addend, old => old - 1);
+        return { value: (oldValue - 1) >>> 0, stackCleanup: 4 };
     };
 
     exports['InterlockedExchangeAdd'] = (ctx, mem, args) => {
@@ -866,11 +912,7 @@ const syncModule = (() => {
             return 0;
         }
 
-        const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        const oldValue = view.getInt32(Addend, true);
-        const newValue = (oldValue + (Value | 0)) | 0;
-        view.setInt32(Addend, newValue, true);
-
+        const oldValue = interlocked(mem, Addend, old => old + (Value | 0));
         return { value: oldValue >>> 0, stackCleanup: 8 };
     };
 

@@ -1,6 +1,7 @@
 // Process-related functions for kernel32
 // GetCurrentProcessId, GetCurrentThreadId, ExitProcess, GetStartupInfo*, IsProcessorFeaturePresent
 
+import { guestProcessorCount, guestProcessorMask } from '../../../core/guest-cpu-identity';
 import { ERROR_NO_SYSTEM_RESOURCES } from '../../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult } from '../../../core/thunking/thunk-dispatcher';
 import {
@@ -1639,7 +1640,7 @@ export const exports: Record<string, ThunkImplementation> = {
      * Returns the PREVIOUS ideal processor, not a BOOL — MAXIMUM_PROCESSORS when the thread had
      * none, and (DWORD)-1 on failure. The unimplemented default answered 0, which reads as "the
      * previous ideal processor was CPU 0" and is a plausible-looking lie; a pool that records it
-     * to restore later then pins every thread to one core. We are single-core, so the request is
+     * to restore later then pins every thread to one core. It is only a hint, so the request is
      * recorded and echoed back rather than acted on.
      */
     'SetThreadIdealProcessor': (ctx, mem, args) => {
@@ -2082,21 +2083,32 @@ export const exports: Record<string, ThunkImplementation> = {
     },
 
     'SetProcessAffinityMask': (ctx, mem, args) => {
-        return 1; // TRUE
+        const scheduler = System.getInstance().scheduler;
+        if (isVirtualChildProcessHandle(args[0])) return 1;
+        if (!isCurrentProcessHandle(args[0])) {
+            scheduler.setLastError(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (scheduler.setProcessAffinity(args[1] >>> 0)) return 1;
+        scheduler.setLastError(ERROR_INVALID_PARAMETER);
+        return 0;
     },
 
     'GetProcessAffinityMask': (ctx, mem, args) => {
         const lpProcessAffinityMask = args[1] >>> 0;
         const lpSystemAffinityMask = args[2] >>> 0;
-        if (lpProcessAffinityMask) Mem.writeUint32(lpProcessAffinityMask, 1);
-        if (lpSystemAffinityMask) Mem.writeUint32(lpSystemAffinityMask, 1);
+        if (lpProcessAffinityMask) {
+            Mem.writeUint32(lpProcessAffinityMask, isCurrentProcessHandle(args[0])
+                ? System.getInstance().scheduler.getProcessAffinity() : guestProcessorMask());
+        }
+        if (lpSystemAffinityMask) Mem.writeUint32(lpSystemAffinityMask, guestProcessorMask());
         return 1; // TRUE
     },
 
     'GetLogicalProcessorInformation': (ctx, mem, args) => {
         const bufferPtr = args[0] >>> 0;
         const returnLengthPtr = args[1] >>> 0;
-        const required = 24; // sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) on x86
+        const required = 24 * guestProcessorCount(); // SYSTEM_LOGICAL_PROCESSOR_INFORMATION, one per core
 
         if (!returnLengthPtr) {
             System.getInstance().scheduler.setLastError(87); // ERROR_INVALID_PARAMETER
@@ -2115,10 +2127,11 @@ export const exports: Record<string, ThunkImplementation> = {
         }
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-        view.setUint32(bufferPtr + 0, 1, true); // ProcessorMask
-        view.setUint32(bufferPtr + 4, 0, true); // Relationship = RelationProcessorCore
-        for (let i = 8; i < required; i += 4) {
-            view.setUint32(bufferPtr + i, 0, true);
+        for (let i = 0; i < required; i += 4) {
+            view.setUint32(bufferPtr + i, 0, true); // Relationship 0 = RelationProcessorCore
+        }
+        for (let core = 0; core < guestProcessorCount(); core++) {
+            view.setUint32(bufferPtr + core * 24, 1 << core, true); // ProcessorMask
         }
         return 1;
     },
@@ -2667,8 +2680,19 @@ export const exports: Record<string, ThunkImplementation> = {
     },
 
     // DWORD_PTR SetThreadAffinityMask(HANDLE hThread, DWORD_PTR dwThreadAffinityMask)
-    // Returns previous mask (1 = single CPU); 0 on failure
-    'SetThreadAffinityMask': () => 1,
+    // Returns the previous mask, 0 on failure.
+    'SetThreadAffinityMask': (ctx, mem, args) => {
+        const scheduler = System.getInstance().scheduler, thread = scheduler.getThreadIdByHandle(args[0] >>> 0);
+        if (thread === null) {
+            // A virtual child's threads never run.
+            if (getVirtualProcessManager().getThreadIdByHandle(args[0] >>> 0) !== null) return guestProcessorMask();
+            scheduler.setLastError(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        const previous = scheduler.setThreadAffinity(thread, args[1] >>> 0);
+        if (!previous) scheduler.setLastError(ERROR_INVALID_PARAMETER);
+        return previous;
+    },
 
     // BOOL SetProcessDEPPolicy(DWORD dwFlags)
     // DEP is irrelevant in emulation — always succeed

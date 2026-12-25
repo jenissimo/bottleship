@@ -816,31 +816,15 @@ export class EmulatorConfig {
     }
 
     // Validation helpers
+    /**
+     * The guest's memory is its address space, which a program finds just as large on a PC with less RAM.
+     * So the default is the least, and a manifest can only ask for more. Untouched memory costs nothing.
+     */
     private validateRam(ram: number): number {
-        // Minimum 64MB, maximum 2GB
-        const minRam = 64 * 1024 * 1024;
-        const maxRam = 2 * 1024 * 1024 * 1024;
-        let validated = Math.max(minRam, Math.min(maxRam, ram));
-        if (validated !== ram) {
-            Logger.warn(
-                LogCategory.SYSTEM,
-                `EmulatorConfig: RAM value ${(ram / 1024 / 1024).toFixed(0)} MB clamped to ${(validated / 1024 / 1024).toFixed(0)} MB (min: 64MB, max: 2GB)`
-            );
-        }
-        // v86 identity-maps guest RAM in mem8[0..memory_size). Addresses >= memory_size
-        // route to mmap (writes discarded). SURFACE_PIXELS starts at MEM_SURFACE_BASE
-        // (704MB) — manifest RAM below that makes every Lock/write→Unlock texture fill silent.
-        const layoutMinRam = MEM_SURFACE_BASE + (64 * 1024 * 1024);
-        if (validated < layoutMinRam) {
-            Logger.warn(
-                LogCategory.SYSTEM,
-                `EmulatorConfig: RAM ${(validated / 1024 / 1024).toFixed(0)} MB is below SURFACE layout ` +
-                `(0x${MEM_SURFACE_BASE.toString(16)}). Guest CPU writes to textures would hit v86 mmap void. ` +
-                `Raising to ${(layoutMinRam / 1024 / 1024).toFixed(0)} MB.`
-            );
-            validated = layoutMinRam;
-        }
-        return validated;
+        const least = Math.max(EMU_MEMORY_SIZE, MEM_SURFACE_BASE + 64 * 1024 * 1024);
+        const most = 2 * 1024 * 1024 * 1024;
+        if (ram > most) Logger.warn(LogCategory.SYSTEM, `EmulatorConfig: RAM ${ram / 1024 / 1024} MB clamped to ${most / 1024 / 1024} MB`);
+        return Math.max(least, Math.min(most, ram));
     }
 
     private validateVram(vram: number): number {

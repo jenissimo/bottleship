@@ -22,8 +22,12 @@ export const GUEST_PROCESSOR_LEVEL = GUEST_CPU_FAMILY;
 /** SYSTEM_INFO.wProcessorRevision is (model << 8) | stepping. */
 export const GUEST_PROCESSOR_REVISION = (GUEST_CPU_MODEL << 8) | GUEST_CPU_STEPPING;
 
-/** Single-threaded scheduler: one logical processor, everywhere. */
-export const GUEST_NUMBER_OF_PROCESSORS = 1;
+// @transient(set with the CPU, before the guest's process exists)
+let processors = 1;
+export function setGuestProcessorCount(count: number): void { processors = count; }
+/** Logical processors, the same number everywhere. */
+export function guestProcessorCount(): number { return processors; }
+export function guestProcessorMask(): number { return (1 << processors) - 1; }
 
 /** Clock rate in MHz, the rate RDTSC counts at (2^32 per second), so a measured and a reported speed agree. */
 export const GUEST_CPU_MHZ = 4295;

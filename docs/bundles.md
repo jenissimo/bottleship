@@ -32,7 +32,7 @@ The high-level, one-step creator. Point it at a game directory and pass a few fl
 bun tools/make-wgb.ts <game-dir> <out.wgb> \
   --name "My Game" --exe game.exe \
   --width 640 --height 480 --bpp 16 \
-  --ram 128 --os win98 \
+  --os win98 \
   --reg-path "Software\\Vendor\\Game" \
   --skip-video
 ```
@@ -45,7 +45,7 @@ It generates `manifest.json` + `registry.json` and packs everything in one step.
 | `--install-dir` | the game's folder in the guest; default `C:\Games\<game id>` |
 | `--drive <dir>` | files that belong to the drive (`Windows\System32`, `Program Files`, `My Documents`) |
 | `--width` / `--height` / `--bpp` | display mode |
-| `--ram` | guest RAM (MB) |
+| `--ram` | guest RAM (MB), if the game needs more than the usual 1536 |
 | `--os` | `win95` \| `win98` \| `winnt` \| `win2k` \| `winxp` |
 | `--reg-path` / `--reg-hive` / `--reg-install` | registry seed for the game's install key |
 | `--args` | command-line arguments |
@@ -168,6 +168,14 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
 ```
 
 An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
+
+A game whose threads work at the same time, such as one with a render thread, can get a second processor:
+
+```sh
+bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
+```
+
+The game then finds two processors, and one of its busy threads runs in a worker of its own. Windows calls of both threads are still handled one after the other. The setting works in the fast CPU mode only. Leave it out for a game made for one processor: its threads may rely on never running at once. A game with one busy thread gains nothing from it.
 
 ## Bringing your own game
 
