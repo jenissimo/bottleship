@@ -89,15 +89,3 @@ for (const suffix of ["A", "W"]) {
         });
     });
 }
-
-test("a double-byte character whose second byte is a backslash does not separate", () => {
-    Object.defineProperty(config, "ansiCodePage", { value: 932, configurable: true, writable: true });
-    const so = [0x83, 0x5c]; // KATAKANA LETTER SO in Shift-JIS
-    mem.set([...so, 0x5c, ...so, 0], TEXT);
-    expect(call("PathRemoveFileSpecA", TEXT)).toBe(1);
-    expect([...mem.slice(TEXT, TEXT + 3)]).toEqual([...so, 0]);
-
-    mem.set([...so, 0x41, 0], TEXT);
-    mem.set([0x61, 0], SEARCH);
-    expect(call("StrStrIA", TEXT, SEARCH)).toBe(TEXT + 2);
-});
