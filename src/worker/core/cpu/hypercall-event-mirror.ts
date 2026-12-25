@@ -8,6 +8,9 @@ export const EVENT_TABLE_SLOTS = 2048;
 export const OFF_HC_EVENT_TABLE = 0x1448;
 export const OFF_HC_EVENT_STARVATION_COUNTER = 0x1C48;
 export const OFF_HC_EVENT_STARVATION_LIMIT = 0x1C4C;
+/** How many threads wait for an object on processors of their own, and a count of changes that they sleep on. */
+export const OFF_HC_OBJECT_WAITS = 0x1c64;
+export const OFF_HC_OBJECT_CHANGES = 0x1c68;
 
 export const EVT_VALID = 0x01;
 export const EVT_SIGNALED = 0x02;

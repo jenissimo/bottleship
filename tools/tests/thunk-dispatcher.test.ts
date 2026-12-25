@@ -991,7 +991,7 @@ describe('ThunkDispatcher - implementation-lookup miss cache', () => {
         const ts = TimeService.getInstance() as any;
         const FIELDS = ['virtualTimeActive', 'virtualTimeMs', 'wallOffsetMs', 'lastReturnedMs', 'unixEpochOffsetMs', 'mode'];
         let saved: unknown[];
-        beforeEach(() => { saved = FIELDS.map(f => ts[f]); ts.mode = 'realtime'; ts.enableVirtualTime(); });
+        beforeEach(() => { saved = FIELDS.map(f => ts[f]); ts.mode = 'realtime'; ts.wallOffsetMs = ts.lastReturnedMs = 0; ts.enableVirtualTime(); });
         afterEach(() => { FIELDS.forEach((f, i) => { ts[f] = saved[i]; }); });
         const spin = (ms: number) => { const until = performance.now() + ms; while (performance.now() < until) { /* wall passes */ } };
         const thunks = (n: number, gapMs: number): number => {

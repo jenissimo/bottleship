@@ -1,5 +1,5 @@
 import type { WwtMachine } from "./cpu-provider";
-import { lockWaiter } from "./processors/stub-lock";
+import { lockWaiter, processorWaker } from "./processors/stub-lock";
 
 const ABI_VERSION = 1;
 const PAGE_SIZE = 0x14000;
@@ -86,6 +86,9 @@ export async function installWwtHypercall(
     };
     const { module, instance } = await WebAssembly.instantiate(bytes, { env: {
         memory: machine.memory, refresh_clock: refreshClock, wait_for_lock: lockWaiter(machine.memory),
+        wake_processors: processorWaker(machine.memory),
+        // Only another processor's thread waits or signals without the scheduler.
+        wake_waiters: () => {}, sleep_processor: () => 0,
     } });
     const wasm = instance.exports as HypercallExports;
     if (wasm.abi_version?.() !== ABI_VERSION) throw new Error("WWT hypercall ABI mismatch");

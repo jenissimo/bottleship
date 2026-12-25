@@ -580,6 +580,7 @@ export class Scheduler {
     private static readonly PIN_STARVATION_MAX_MS = 8;
     /** When the pin first refused a switch with peers already queued (0 = not deferring). */
     private pinDeferSinceMs = 0;
+    private pinDeferThreadId = 0;
     private pinDeferCount = 0;
     public pinStarvationForced = 0;
     /** Virtual ms of the last balance-set pass (see balanceSetScan). */
@@ -630,8 +631,9 @@ export class Scheduler {
             return false;
         }
         const now = performance.now();
-        if (this.pinDeferSinceMs === 0) {
+        if (this.pinDeferSinceMs === 0 || this.pinDeferThreadId !== current.id) {
             this.pinDeferSinceMs = now;
+            this.pinDeferThreadId = current.id;
             this.pinDeferCount = 1;
             return true;
         }
@@ -2484,6 +2486,10 @@ export class Scheduler {
     attendSecondProcessor(cpu: V86Cpu | null = this.getCpu()): void {
         const second = this.second;
         if (!second || !cpu || this.serving) return;
+        if (second.signalled) {
+            this.takeSignals();
+            this.hurryRequestedSwitch(cpu);
+        }
         const now = performance.now();
         if (now - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, now);
         const current = this.getCurrentThread();
@@ -2497,6 +2503,19 @@ export class Scheduler {
             this.switchMainCpu(cpu);
         }
         if (second.calling && this.canLeaveCurrent(cpu)) this.serveSecondProcessor(cpu, second, this.away!);
+    }
+
+    /**
+     * Wakes a thread for each event that the thread on the second processor signalled. Before anything
+     * else is done with events: that thread did it earlier.
+     */
+    private takeSignals(): void {
+        if (!this.second?.signalled) return;
+        for (const handle of this.second.takeSignals()) this.wakeWaitingThreadsForHandle(handle);
+    }
+
+    private hurryRequestedSwitch(cpu: V86Cpu): void {
+        if (this.switchRequested) (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(0);
     }
 
     private switchMainCpu(cpu: V86Cpu): void {
@@ -2562,6 +2581,7 @@ export class Scheduler {
         if (!thread || !second || !cpu) return;
         if (!this.awayOffered) {
             const eip = second.stop();
+            this.takeSignals();
             second.saveRegisters();
             second.load(eip);
             thread.context = saveCpuContext(cpu);
@@ -2577,6 +2597,7 @@ export class Scheduler {
      * CPU's own thread is first in the run queue, so host functions find what they find on one processor.
      */
     private serveSecondProcessor(cpu: V86Cpu, second: SecondProcessor, thread: Thread): void {
+        this.takeSignals();
         const previousId = this.currentThreadId, previous = this.getCurrentThread();
         this.accumThreadCpu();
         const displaced = this.displaced = previous?.state === ThreadState.RUNNING ? previous : null;
@@ -2632,7 +2653,7 @@ export class Scheduler {
             this.restoreContext(cpu, context, displaced.id);
             this.enterThread(cpu, displaced, thread.id);
             preemptionManager.resumeSliceForIncomingThread();
-            if (this.switchRequested) (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(0);
+            this.hurryRequestedSwitch(cpu);
         } else if (displaced) {
             this.switchMainCpu(cpu);
         } else {
@@ -3467,14 +3488,15 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
+        this.takeSignals();
 
         const resolved = this.resolveHandles(handles, thread);
         if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
         // NtWaitForMultipleObjects(WaitAll) refuses one object twice: STATUS_INVALID_PARAMETER_MIX.
         if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
 
-        const decision = this.syncObjects.checkWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-        if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+        const decision = this.syncObjects.tryWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
+        if (decision.ready) return decision.result;
 
         if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
         if (timeoutMs === 0) {
@@ -3553,15 +3575,16 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
+        this.takeSignals();
 
         let resolved: number[] = [];
         if (handles.length > 0) {
             resolved = this.resolveHandles(handles, thread);
             if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
             if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
-            const decision = this.syncObjects.checkWait(
+            const decision = this.syncObjects.tryWait(
                 resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-            if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+            if (decision.ready) return decision.result;
         }
 
         if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
@@ -3637,12 +3660,11 @@ export class Scheduler {
 
         // Check if event is already signaled (race: setEvent fired while T was not WAITING).
         // If so, consume the signal (auto-reset) and don't block — stay runnable.
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [wakeEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null
         );
         if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
             this.traceTimerThread(`blockTimer T${thread.id}: wake event pre-signaled, staying runnable`);
             return;
         }
@@ -3888,13 +3910,12 @@ export class Scheduler {
 
         // In our cooperative model, no other thread runs between JS statements.
         // Check if event is already signaled before blocking (avoids RUNNING→WAITING→READY→RUNNING dance).
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [lockSemHandle], false, thread.id,
             (tid) => this.threads.get(tid) ?? null
         );
         if (decision.ready) {
             // Event already signaled — acquire CS directly, no state transitions needed
-            this.syncObjects.consumeWait(decision, thread.id);
             this.takeCriticalSection(lpCriticalSection, thread.id);
             return true;
         }
@@ -3969,12 +3990,8 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return false;
 
-        const decision = this.syncObjects.checkWait(
-            [waitEvent], false, thread.id,
-            (tid) => this.threads.get(tid) ?? null
-        );
         // A signal nobody took would only wake this thread for another look at the lock.
-        if (decision.ready) this.syncObjects.consumeWait(decision, thread.id);
+        this.syncObjects.tryWait([waitEvent], false, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (acquireSrwLockOrQueue(lockPtr, wantExclusive)) return true;
 
         if (!isValidGuestEip(returnAddr)) {
@@ -4035,13 +4052,12 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
 
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [cvEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null,
         );
         let result: number | undefined;
         if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
             result = 1;
         } else if (timeoutMs === 0) {
             this.setThreadLastError(thread, ERROR_TIMEOUT);
@@ -4106,10 +4122,9 @@ export class Scheduler {
         if (owner !== 0 && this.isThreadAlive(owner)) {
             // A release that found only suspended waiters keeps the old owner in the section and
             // leaves the event signalled: that section is free to whoever consumes the signal.
-            const handover = this.syncObjects.checkWait(
+            const handover = this.syncObjects.tryWait(
                 [this.ensureCsLockSemaphore(lockPtr)], false, threadId, (tid) => this.threads.get(tid) ?? null);
-            if (handover.ready) this.syncObjects.consumeWait(handover, threadId);
-            else if (owner !== threadId) return false;
+            if (!handover.ready && owner !== threadId) return false;
         }
         this.takeCriticalSection(lockPtr, threadId);
         return true;
@@ -4250,6 +4265,7 @@ export class Scheduler {
     }
 
     setEvent(handle: number): boolean {
+        this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
@@ -4260,6 +4276,7 @@ export class Scheduler {
     }
 
     resetEvent(handle: number): boolean {
+        this.takeSignals();
         return this.syncObjects.resetEvent(handle);
     }
 
@@ -4270,11 +4287,14 @@ export class Scheduler {
 
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
+        this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
         if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
         }
+        // It was waiting at the pulse, so what is left of that is for it.
+        if (this.second?.waitsFor(handle)) return true;
         return this.syncObjects.resetEvent(handle);
     }
 
@@ -4285,11 +4305,7 @@ export class Scheduler {
      */
     tryConsumeWait(handle: number, threadId: number): boolean | null {
         if (!this.syncObjects.validateHandles([handle >>> 0])) return null;
-        const decision = this.syncObjects.checkWait(
-            [handle >>> 0], false, threadId, (tid) => this.threads.get(tid) ?? null);
-        if (!decision.ready) return false;
-        this.syncObjects.consumeWait(decision, threadId);
-        return true;
+        return this.syncObjects.tryWait([handle >>> 0], false, threadId, (tid) => this.threads.get(tid) ?? null).ready;
     }
 
     /** Check if any threads are currently waiting on the given handle. */
@@ -4378,11 +4394,10 @@ export class Scheduler {
         if (info.reason === WaitReason.SLEEP || info.reason === WaitReason.MESSAGE) return;
 
         this.suspendWaitStats.reevalOnResume++;
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             info.handles, info.waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (!decision.ready) return;
         this.suspendWaitStats.reevalSatisfied++;
-        this.syncObjects.consumeWait(decision, thread.id);
         this.wakeThread(thread, decision.result);
     }
 
@@ -4942,9 +4957,12 @@ export class Scheduler {
         if (t) t.kernelPinCount++;
     }
 
-    unpinCurrentThread(): void {
-        const t = this.getCurrentThread();
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
+    unpinCurrentThread(): void { this.unpin(this.getCurrentThread()); }
+
+    private unpin(thread: Thread | null | undefined): void {
+        if (!thread || thread.kernelPinCount <= 0 || --thread.kernelPinCount > 0) return;
+        // The next callback has its own time (pinDefersSwitch).
+        if (thread.id === this.pinDeferThreadId) this.pinDeferSinceMs = 0;
     }
 
     /** Release a pin taken by a specific thread. Callers that pin a thread and release the
@@ -4952,10 +4970,7 @@ export class Scheduler {
      *  one that was pinned (a pinned thread that blocks still switches away), and unpinning
      *  "current" then leaves the owner pinned for the rest of its life — permanently
      *  unpreemptible, which starves every peer. */
-    unpinThread(threadId: number): void {
-        const t = this.threads.get(threadId >>> 0);
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
-    }
+    unpinThread(threadId: number): void { this.unpin(this.threads.get(threadId >>> 0)); }
 
     /**
      * Pin the WinMM timer thread for the duration of ONE timer callback so it runs
@@ -4983,8 +4998,7 @@ export class Scheduler {
         if (!this.timerCallbackPinActive) return;
         this.timerCallbackPinActive = false;
         const tid = this.getTimerThreadId();
-        const t = tid ? this.threads.get(tid) : this.getCurrentThread();
-        if (t && t.kernelPinCount > 0) t.kernelPinCount--;
+        this.unpin(tid ? this.threads.get(tid) : this.getCurrentThread());
     }
 
     private apcDispatchStub = 0;
@@ -6072,10 +6086,9 @@ export class Scheduler {
         // semantics are identical. SLEEP/MESSAGE waits carry no handles → skipped.
         if (handles.length > 0 &&
             reason !== WaitReason.SLEEP && reason !== WaitReason.MESSAGE) {
-            const recheck = this.syncObjects.checkWait(
+            const recheck = this.syncObjects.tryWait(
                 handles, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
             if (recheck.ready) {
-                this.syncObjects.consumeWait(recheck, thread.id);
                 this.wakeThread(thread, recheck.result);
             }
         }
@@ -6205,13 +6218,12 @@ export class Scheduler {
             // waiter that can use it; the last ResumeThread re-evaluates instead.
             if (thread.suspendCount > 0) { this.suspendWaitStats.skippedSuspendedWaiter++; continue; }
 
-            const decision = this.syncObjects.checkWait(
+            const decision = this.syncObjects.tryWait(
                 thread.waitInfo.handles, thread.waitInfo.waitAll, thread.id,
                 (tid) => this.threads.get(tid) ?? null
             );
 
             if (decision.ready) {
-                this.syncObjects.consumeWait(decision, thread.id);
                 this.wakeThread(thread, decision.result);
                 if (decision.consumeAutoReset.length > 0) break;
             }

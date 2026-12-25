@@ -6,6 +6,7 @@
 import { Logger, LogCategory } from '../logger';
 import { SystemResourceProvider } from '../resources/system-resource-provider';
 import { hypercallDataManager } from '../cpu/hypercall-data';
+import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
 import {
     KernelEventObject,
     KernelSemaphoreObject,
@@ -179,12 +180,9 @@ export class SyncObjectManager {
     duplicateEvent(handle: number): number | null {
         const event = this._getEvent(handle);
         if (!event) return null;
-        const state = this._getEventState(event, handle);
-        event.signaled = state.signaled; event.pendingWake = state.pendingWake;
-        event.manualReset = state.manualReset;
         this.eventHandles.add(handle);
         const aliases = this.eventAliasGroups.get(event) ?? new Set([handle]);
-        for (const alias of aliases) hypercallDataManager.unregisterEventMirror(alias);
+        this.takeFromMirror(event, handle, aliases);
         const duplicate = this.resourceProvider.registerKernelObject(event);
         if (!duplicate) return null;
         this.eventHandles.add(duplicate); aliases.add(duplicate); this.eventAliasGroups.set(event, aliases);
@@ -201,11 +199,17 @@ export class SyncObjectManager {
     shareEvent(handle: number): KernelEventObject | null {
         const event = this._getEvent(handle);
         if (!event) return null;
-        const state = this._getEventState(event, handle);
-        event.signaled = state.signaled; event.pendingWake = state.pendingWake;
-        event.manualReset = state.manualReset;
-        for (const alias of this.getEventAliases(handle)) hypercallDataManager.unregisterEventMirror(alias);
+        this.takeFromMirror(event, handle, this.getEventAliases(handle));
         return event;
+    }
+
+    /** From now on the event's state is in the JS object only. */
+    private takeFromMirror(event: KernelEventObject, handle: number, aliases: Iterable<number>): void {
+        const locked = lockGuestStubs();
+        const { signaled, pendingWake, manualReset } = this._getEventState(event, handle);
+        Object.assign(event, { signaled, pendingWake, manualReset });
+        for (const alias of aliases) hypercallDataManager.unregisterEventMirror(alias);
+        unlockGuestStubs(locked);
     }
 
     /**
@@ -319,6 +323,13 @@ export class SyncObjectManager {
     }
 
     releaseMutex(handle: number, ownerThreadId: number): boolean {
+        const locked = lockGuestStubs();
+        const released = this.releaseMutexLocked(handle, ownerThreadId);
+        unlockGuestStubs(locked);
+        return released;
+    }
+
+    private releaseMutexLocked(handle: number, ownerThreadId: number): boolean {
         const mutex = this._getMutex(handle);
         if (!mutex) {
             recordSyncEvent("mux-rel", handle, ownerThreadId, "REFUSED no-such-mutex");
@@ -406,7 +417,19 @@ export class SyncObjectManager {
             : this._checkWaitAny(handles, threadId, threadLookup);
     }
 
-    consumeWait(decision: WaitDecision, threadId: number): void {
+    /**
+     * Takes what the wait needs if all of it is there. In one step, since native handlers of
+     * another processor take and signal the same events and mutexes.
+     */
+    tryWait(handles: number[], waitAll: boolean, threadId: number, threadLookup: ThreadLookupFn): WaitDecision {
+        const locked = lockGuestStubs();
+        const decision = this.checkWait(handles, waitAll, threadId, threadLookup);
+        if (decision.ready) this.consumeWait(decision, threadId);
+        unlockGuestStubs(locked);
+        return decision;
+    }
+
+    private consumeWait(decision: WaitDecision, threadId: number): void {
         for (const h of decision.consumeAutoReset) {
             const e = this._getEvent(h);
             if (e && !e.manualReset) {

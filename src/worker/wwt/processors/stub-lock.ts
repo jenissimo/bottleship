@@ -21,6 +21,15 @@ export function lockWaiter(memory: WebAssembly.Memory): (address: number, owner:
     return (address, owner) => { Atomics.wait(cells, address >>> 2, owner, 1); };
 }
 
+/** For native handlers that changed an object while a processor waits for one. `changes`: a word that counts. */
+export function processorWaker(memory: WebAssembly.Memory): (changes: number) => void {
+    const cells = new Int32Array(memory.buffer);
+    return changes => {
+        Atomics.add(cells, changes >>> 2, 1);
+        Atomics.notify(cells, changes >>> 2);
+    };
+}
+
 /**
  * (func (param $cpu i32) (result i32) (local $next i32) (local $tries i32))
  * Takes the lock, unless this processor has it already, around the call of `original`.

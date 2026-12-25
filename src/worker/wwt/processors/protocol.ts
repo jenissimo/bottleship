@@ -31,14 +31,21 @@ export const ENTER_TRAP = 13;
 export const ENTER_RETRY = 18;
 /** Changes when the guest's clock was set, so that it may go back. */
 export const CLOCK_SETTING = 19;
+/** Whether the thread signalled events that threads of the main worker wait for: a bit for each, by its slot in the event table. */
+export const SIGNALLED = 22;
+export const SIGNALS = 32;
+export const SIGNAL_WORDS = 64;
 /**
  * Float64 values, by their index in the block: the guest's clock in ms at the last answer, at the
- * last call, and when RDTSC's tick was 0.
+ * last call, and when RDTSC's tick was 0. How long the processor has slept for want of an object, and
+ * since when it does, 0 if it does not.
  */
 export const ANSWERED_AT = 7;
 export const CALLED_AT = 8;
 export const TICK_ORIGIN = 10;
-export const CONTROL_BYTES = 128;
+export const SLEPT = 12;
+export const ASLEEP_SINCE = 13;
+export const CONTROL_BYTES = 384;
 
 /** The guest runs, or the main worker has answered. */
 export const RUNNING = 1;

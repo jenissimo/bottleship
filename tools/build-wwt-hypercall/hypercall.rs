@@ -7,6 +7,7 @@ use hypercall_layout::*;
 
 use core::panic::PanicInfo;
 use core::ptr::{copy, read_unaligned, write_bytes, write_unaligned};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
@@ -40,6 +41,12 @@ extern "C" {
     fn refresh_clock();
     /// Gives way for a moment while the lock at `address` holds `owner`.
     fn wait_for_lock(address: u32, owner: u32);
+    /// Counts a change of an object at changes, and wakes the processors that sleep there.
+    fn wake_processors(changes: u32);
+    /// Has the host wake a thread that waits for the event slot.
+    fn wake_waiters(slot: u32);
+    /// Sleeps for at most ms while changes holds seen. Returns 0 if the host wants the processor.
+    fn sleep_processor(changes: u32, seen: u32, ms: f64) -> u32;
 }
 
 unsafe fn u32_at(address: u32) -> u32 {
@@ -167,6 +174,13 @@ impl Guest {
 
     unsafe fn arg(self, n: u32) -> Option<u32> {
         self.read32(u32_at(self.regs + 16).checked_add(4 + 4 * n)?)
+    }
+
+    unsafe fn put_arg(self, n: u32, value: u32) {
+        let address = u32_at(self.regs + 16) + 4 + 4 * n;
+        if self.span(address, 4, true) {
+            put_u32(address, value);
+        }
     }
 
     unsafe fn length(self, addr: u32, width: u32) -> Option<u32> {
@@ -313,6 +327,8 @@ fn ascii_lower(ch: u32) -> u32 {
 mod heap_slab;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
+mod stub_lock;
+use stub_lock::StubLock;
 
 unsafe fn string_copy(guest: Guest, width: u32, append: bool) -> Option<u32> {
     let dst = guest.arg(0)?;
@@ -532,17 +548,146 @@ const MUTEX_DECLINE: u32 = 0x6000_0000; // waiter or abandoned
 const MUTEX_OWNER: u32 = 0xffff;
 const MUTEX_RECURSION: u32 = 0xff_0000;
 const WAIT_TIMEOUT: u32 = 0x102;
+const INFINITE: u32 = 0xffff_ffff;
 
-unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32> {
+/// What came of a thread's request for an object.
+enum Object {
+    Done(u32),
+    /// It has to wait.
+    Busy,
+    /// The host has to do it.
+    Host,
+}
+
+/// SetEvent (72), ReleaseMutex (80), WaitForSingleObject (81).
+unsafe fn synchronization(guest: Guest, page: u32, id: u8) -> Option<u32> {
     let slot = guest.arg(0)?.checked_sub(0x30000)? >> 2;
     if slot >= 2048 {
         return None;
     }
-    let event_address = (page + OFF_HC_EVENT_TABLE + slot) as *mut u8;
+    let objects = match u32_at(page + OFF_HC_OBJECTS_PAGE) {
+        0 => page,
+        main_page if id == 81 => return wait_on_processor(guest, page, main_page, slot),
+        main_page => main_page,
+    };
+    match object_request(guest, page, objects, slot, id) {
+        Object::Done(result) => Some(result),
+        _ => None,
+    }
+}
+
+/// Looks at the objects this often before it sleeps: to wake a processor takes longer than most waits.
+const WAIT_SPINS: u32 = 20_000;
+/// After this many microseconds the processor is of more use to another thread.
+const WAIT_LIMIT: f64 = 5000.0;
+
+/// WaitForSingleObject for a thread that has a processor to itself. It sleeps there, so neither the
+/// wait nor its end needs the scheduler.
+unsafe fn wait_on_processor(guest: Guest, page: u32, objects: u32, slot: u32) -> Option<u32> {
+    let timeout = guest.arg(1)?;
+    let waits = &*((objects + OFF_HC_OBJECT_WAITS) as *const AtomicU32);
+    let changes = &*((objects + OFF_HC_OBJECT_CHANGES) as *const AtomicU32);
+    waits.fetch_add(1, Ordering::SeqCst);
+    put_u32(page + OFF_HC_WAITS_FOR, slot + 1);
+    let started = clock_us(page);
+    let result = loop {
+        // Whoever changes an object after this look at it sees that somebody waits, and counts.
+        let seen = changes.load(Ordering::SeqCst);
+        match object_request(guest, page, objects, slot, 81) {
+            Object::Done(result) => break Some(result),
+            Object::Host => break None,
+            Object::Busy => {}
+        }
+        if (0..WAIT_SPINS).any(|_| changes.load(Ordering::Relaxed) != seen) {
+            continue;
+        }
+        let waited = clock_us(page) - started;
+        let left = if timeout == INFINITE {
+            f64::INFINITY
+        } else {
+            1000.0 * f64::from(timeout) - waited
+        };
+        if left <= 0.0 {
+            break Some(WAIT_TIMEOUT);
+        }
+        if waited >= WAIT_LIMIT || !sleep_us(changes, seen, left.min(WAIT_LIMIT - waited)) {
+            // The host waits for the rest. The callee owns its arguments.
+            if timeout != INFINITE {
+                guest.put_arg(1, (left / 1000.0) as u32 + 1);
+            }
+            break None;
+        }
+    };
+    put_u32(page + OFF_HC_WAITS_FOR, 0);
+    waits.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+/// Sleep(ms) for a thread that has a processor to itself.
+unsafe fn sleep_on_processor(guest: Guest, page: u32) -> Option<u32> {
+    let objects = u32_at(page + OFF_HC_OBJECTS_PAGE);
+    let left = 1000.0 * f64::from(guest.arg(0)?);
+    if objects == 0 || left > WAIT_LIMIT {
+        return None;
+    }
+    let changes = &*((objects + OFF_HC_OBJECT_CHANGES) as *const AtomicU32);
+    let started = clock_us(page);
+    loop {
+        let seen = changes.load(Ordering::SeqCst);
+        let left = left - (clock_us(page) - started);
+        if left <= 0.0 {
+            return Some(0);
+        }
+        if !sleep_us(changes, seen, left) {
+            guest.put_arg(0, (left / 1000.0) as u32 + 1);
+            return None;
+        }
+    }
+}
+
+/// Returns whether the thread may go on waiting here.
+unsafe fn sleep_us(changes: &AtomicU32, seen: u32, time: f64) -> bool {
+    sleep_processor(changes.as_ptr() as u32, seen, time / 1000.0) != 0
+}
+
+/// The guest's clock.
+unsafe fn clock_us(page: u32) -> f64 {
+    refresh_clock();
+    f64::from(u32_at(page + OFF_HC_PERF_COUNTER_HI)) * 4_294_967_296.0
+        + f64::from(u32_at(page + OFF_HC_PERF_COUNTER_LO))
+}
+
+/// `objects`: the page of the main CPU, which has the events and mutexes of all processors.
+unsafe fn object_request(guest: Guest, page: u32, objects: u32, slot: u32, id: u8) -> Object {
+    let _lock = StubLock::take(page);
+    let done = object_mirror(guest, page, objects, slot, id).unwrap_or(Object::Host);
+    if id != 81
+        && matches!(done, Object::Done(_))
+        && (*((objects + OFF_HC_OBJECT_WAITS) as *const AtomicU32)).load(Ordering::SeqCst) != 0
+    {
+        wake_processors(objects + OFF_HC_OBJECT_CHANGES);
+    }
+    done
+}
+
+unsafe fn object_mirror(
+    guest: Guest,
+    page: u32,
+    objects: u32,
+    slot: u32,
+    id: u8,
+) -> Option<Object> {
+    let event_address = (objects + OFF_HC_EVENT_TABLE + slot) as *mut u8;
     let flags = *event_address;
     if id == 72 {
-        if flags & EVENT_VALID == 0 || flags & EVENT_HAS_WAITERS != 0 {
+        if flags & EVENT_VALID == 0 {
             return None;
+        }
+        if flags & EVENT_HAS_WAITERS != 0 {
+            // Each signal has to release a thread of its own, so one that the host has not seen yet goes first.
+            if objects == page || flags & (EVENT_SIGNALED | EVENT_PENDING_WAKE) != 0 {
+                return None;
+            }
         }
         let counter = u32_at(page + OFF_HC_EVENT_STARVATION_COUNTER);
         let limit = u32_at(page + OFF_HC_EVENT_STARVATION_LIMIT);
@@ -557,7 +702,10 @@ unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32>
             0
         };
         *event_address = flags | EVENT_SIGNALED | wake;
-        return Some(1);
+        if flags & EVENT_HAS_WAITERS != 0 {
+            wake_waiters(slot);
+        }
+        return Some(Object::Done(1));
     }
     let thread = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
     if thread == 0 || thread > MUTEX_OWNER {
@@ -565,17 +713,26 @@ unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32>
     }
     let wait = id == 81;
     let timeout = if wait { guest.arg(1)? } else { 0 };
+    let busy = if timeout == 0 {
+        Object::Done(WAIT_TIMEOUT)
+    } else {
+        Object::Busy
+    };
     if wait && flags & EVENT_VALID != 0 {
         if flags & (EVENT_MANUAL | EVENT_PENDING_WAKE) != 0 {
             return None;
         }
-        if flags & EVENT_SIGNALED != 0 {
-            *event_address = flags & !EVENT_SIGNALED;
-            return Some(0);
+        if flags & EVENT_SIGNALED == 0 {
+            return Some(busy);
         }
-        return (timeout == 0).then_some(WAIT_TIMEOUT);
+        // It belongs to a thread that waited before.
+        if flags & EVENT_HAS_WAITERS != 0 {
+            return None;
+        }
+        *event_address = flags & !EVENT_SIGNALED;
+        return Some(Object::Done(0));
     }
-    let mirror = u32_at(page + OFF_HC_MUTEX_MIRROR_PTR);
+    let mirror = u32_at(objects + OFF_HC_MUTEX_MIRROR_PTR);
     if mirror == 0 {
         return None;
     }
@@ -598,9 +755,9 @@ unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32>
             }
             put_u32(address, MUTEX_VALID | owner | ((recursion + 1) << 16));
         } else {
-            return (timeout == 0).then_some(WAIT_TIMEOUT);
+            return Some(busy);
         }
-        return Some(0);
+        return Some(Object::Done(0));
     }
     if owner != thread {
         return None;
@@ -611,9 +768,8 @@ unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32>
         mutex & !(MUTEX_OWNER | MUTEX_RECURSION)
     };
     put_u32(address, next);
-    Some(1)
+    Some(Object::Done(1))
 }
-
 unsafe fn mark_fpu_slot(cpu_base: u32, top: u8, empty: u8) {
     *((cpu_base + FPU_TOP) as *mut u8) = top;
     *((cpu_base + FPU_EMPTY) as *mut u8) = empty;
@@ -867,7 +1023,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         }
         63 => {
             if guest.arg(0)? != 0 {
-                return None;
+                return sleep_on_processor(guest, page);
             }
             if u32_at(page + OFF_HC_HAS_RUNNABLE_PEERS) == 0 {
                 return Some(0);
@@ -907,7 +1063,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         76 => atoi(guest),
         68 | 92 => counted_copy(guest, if id == 68 { 2 } else { 1 }),
         70 | 71 => heap_slab::dispatch(guest, page, id == 70),
-        72 | 80 | 81 => synchronization_mirror(guest, page, id),
+        72 | 80 | 81 => synchronization(guest, page, id),
         73 => {
             let tid = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
             (tid != 0).then_some(tid)

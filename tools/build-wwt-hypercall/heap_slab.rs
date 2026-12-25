@@ -1,12 +1,7 @@
 //! HeapAlloc/HeapFree slab fast paths for the existing BottleShip guest control ABI.
 //! The same blocks are shared with the generated x86 allocator stubs and JS heap.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
-use super::{
-    put_u32, u32_at, wait_for_lock, write_bytes, Guest, OFF_HC_SLAB_CTL_PTR,
-    OFF_HC_STUB_LOCK_OWNER, OFF_HC_STUB_LOCK_PTR,
-};
+use super::{put_u32, stub_lock::StubLock, u32_at, write_bytes, Guest, OFF_HC_SLAB_CTL_PTR};
 const CONTROL_SIZE: u32 = 128;
 const BUMP: u32 = 0x08;
 const ALLOC_COUNT: u32 = 0x10;
@@ -26,45 +21,6 @@ const HEADER_SIZE: u32 = 16;
 const SLAB_LINK: u32 = 8;
 const MAGIC_BUSY: u32 = 0x534c4100;
 const MAGIC_FREE: u32 = 0x534c4600;
-
-/// Tries before a processor gives way: the other one may have lost its host thread in the slab.
-const LOCK_PATIENCE: u32 = 4096;
-
-/// Keeps the other guest processor out of the slab, where it may be in this code or in a guest stub.
-/// The lock is that of StubLock (wwt/processors/stub-lock.ts). Its address is 0 on one processor,
-/// where no thread switch can split this code.
-struct StubLock(Option<&'static AtomicU32>);
-
-impl StubLock {
-    unsafe fn take(page: u32) -> Self {
-        let address = u32_at(page + OFF_HC_STUB_LOCK_PTR);
-        if address == 0 {
-            return Self(None);
-        }
-        let cell = &*(address as *const AtomicU32);
-        let owner = u32_at(page + OFF_HC_STUB_LOCK_OWNER);
-        // A guest stub that came here has taken it, and frees it.
-        if cell.load(Ordering::Acquire) == owner {
-            return Self(None);
-        }
-        let mut tries = 0;
-        while let Err(other) = cell.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed) {
-            tries += 1;
-            if tries >= LOCK_PATIENCE {
-                wait_for_lock(address, other);
-            }
-        }
-        Self(Some(cell))
-    }
-}
-
-impl Drop for StubLock {
-    fn drop(&mut self) {
-        if let Some(cell) = self.0 {
-            cell.store(0, Ordering::Release);
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Slab {
