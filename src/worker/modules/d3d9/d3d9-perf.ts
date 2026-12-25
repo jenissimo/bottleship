@@ -161,13 +161,13 @@ export interface D3D9PerfSnapshot {
  *
  * - after D3DLOCK_NOOVERWRITE the guest promised not to touch bytes an earlier draw reads,
  *   so the earlier draw reads what it asked for (`overwriteNoOverwrite`, benign);
- * - after D3DLOCK_DISCARD that promise is off, and a fresh ring slot is what keeps the
- *   earlier draw correct (`overwriteRenamed`);
- * - after a PLAIN lock it is off too and nothing covers it (`overwriteUnhandled`) — the
- *   earlier draw silently renders the later object's vertices wherever the ranges overlap.
+ * - after D3DLOCK_DISCARD, or a PLAIN lock over bytes a draw of the open pass reads, another
+ *   buffer keeps the earlier draw correct (`overwriteRenamed`);
+ * - after a PLAIN lock over bytes no such draw reads, writing in place is right
+ *   (`overwriteDisjoint`).
  *
- * `lockDiscard` vs `lockPlain` is what says which of those a fix must target: keying renaming
- * on DISCARD cannot help a guest that re-fills with plain locks.
+ * A high `overwriteRenamed` next to a high `lockPlain` is a guest that pays a whole-buffer upload
+ * per lock.
  */
 export interface D3D9BufferPerf {
     lockDiscard: number;
@@ -176,7 +176,7 @@ export interface D3D9BufferPerf {
     uploads: number;
     overwriteRenamed: number;
     overwriteNoOverwrite: number;
-    overwriteUnhandled: number;
+    overwriteDisjoint: number;
     /** Highest number of uploads any single buffer took in one frame. */
     maxUploadsPerBufferPerFrame: number;
     /**
@@ -639,7 +639,7 @@ const buffers: D3D9BufferPerf = {
     uploads: 0,
     overwriteRenamed: 0,
     overwriteNoOverwrite: 0,
-    overwriteUnhandled: 0,
+    overwriteDisjoint: 0,
     maxUploadsPerBufferPerFrame: 0,
     indexedVertexRangeOOB: 0,
     indexedVertexRangeOOBMaxBytes: 0,
@@ -677,10 +677,10 @@ export function d3d9PerfBufferUpload(
     uploadsThisFrame: number,
 ): void {
     buffers.uploads++;
-    if (overwrote) {
-        if (renamed) buffers.overwriteRenamed++;
-        else if (lastLockFlags & 0x1000) buffers.overwriteNoOverwrite++;
-        else buffers.overwriteUnhandled++;
+    if (renamed) buffers.overwriteRenamed++;
+    else if (overwrote) {
+        if (lastLockFlags & 0x1000) buffers.overwriteNoOverwrite++;
+        else buffers.overwriteDisjoint++;
     }
     if (uploadsThisFrame > buffers.maxUploadsPerBufferPerFrame) {
         buffers.maxUploadsPerBufferPerFrame = uploadsThisFrame;

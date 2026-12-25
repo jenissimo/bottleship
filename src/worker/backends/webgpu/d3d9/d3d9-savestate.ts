@@ -92,6 +92,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     vbVersions: "derive", ibVersions: "derive", vbSlotThisFrame: "derive", ibSlotThisFrame: "derive",
     vbUploadedThisFrame: "derive", ibUploadedThisFrame: "derive", vbUploadCountThisFrame: "derive",
     ibUploadCountThisFrame: "derive", vbLastLockFlags: "derive", ibLastLockFlags: "derive", bufferFrameSerial: "derive",
+    vbPassReads: "derive", ibPassReads: "derive", plainLockedVb: "derive", plainLockedIb: "derive", spareBuffers: "derive",
     presentBoundarySerial: "transient", fetchAuditFramesLeft: "transient", fetchAuditShadow: "transient",
     fetchAuditRecords: "transient", fetchAuditReport: "transient", swvpBankStale: "derive",
     ffpUniformBlock: "transient", ffpClipPlanesScratch: "transient", ffpNormalMatrix: "transient",
