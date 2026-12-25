@@ -49,37 +49,37 @@ export interface ThreadLoad {
 
 /** A thread that runs less than this share of the time does not need a processor of its own. */
 const BUSY_SHARE = 0.1;
-/** Moving a thread costs its translated frames, so the numbers have to differ clearly. */
-const CLEARLY_MORE = 1.5;
+/** What serving one call costs the main CPU beside the work asked for: two thread switches and the way back into the translated code. Measured. */
+const CALL_COST_MS = 0.05;
+/** Moving a thread costs its translated frames, so it has to gain at least this share of the time. */
+const CLEARLY_MORE = 0.05;
 /** After this the game may do something else, and the other thread gets another try. */
-const TRIAL_VALID_MS = 10_000;
+const TRIAL_VALID_MS = 30_000;
 
 /**
- * Chooses the thread for the second processor. Being served from the main worker costs time on both
- * processors, so of the two busiest threads it gets the one that needs it less often. What a thread
- * needs only shows there: on the main CPU, native handlers answer most calls and nobody counts them.
- * So each of the two is tried for a window.
+ * Chooses the thread for the second processor: of the two busiest the one that takes more off the
+ * main CPU than serving it costs there, or neither. What a thread needs only shows there: on the main
+ * CPU, native handlers answer most calls and nobody counts them. So each of the two is tried for a window.
  */
 export class SecondProcessorChoice {
-    /** How often a thread was served per ms of its time there, and when that was measured. */
-    private readonly trials = new Map<number, { rate: number; at: number }>();
+    /** The share of the main CPU's time that a thread freed from its place there, and when that was measured. */
+    private readonly trials = new Map<number, { gain: number; at: number }>();
 
-    /** `calls`: how often the thread `current` (0: none) was served in this window. */
-    choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: number, calls: number): number {
+    /** `away`: how long the thread `current` (0: none) ran on the second processor in this window, and how often it was served. */
+    choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: number, away: { ms: number; calls: number }): number {
         const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms).slice(0, 2);
-        const mine = busy.find(load => load.id === current);
-        if (mine) this.trials.set(current, { rate: calls / mine.ms, at: now });
-        const movable = busy.filter(load => !load.bound);
+        if (busy.some(load => load.id === current)) this.trials.set(current, { gain: (away.ms - away.calls * CALL_COST_MS) / windowMs, at: now });
         // Alone it would only be served from farther away.
-        if (busy.length < 2 || movable.length === 0) return 0;
-        const rate = (id: number) => {
+        if (busy.length < 2) return 0;
+        const gains = new Map([[0, 0]]);
+        for (const { id, bound } of busy) {
+            if (bound) continue;
             const trial = this.trials.get(id);
-            return trial && now - trial.at < TRIAL_VALID_MS ? trial.rate : undefined;
-        };
-        const untried = movable.find(load => rate(load.id) === undefined);
-        if (untried) return untried.id;
-        const [first, second = first] = movable.map(load => ({ id: load.id, rate: rate(load.id)! }));
-        const better = first.rate <= second.rate ? first : second, other = better === first ? second : first;
-        return other.id === current && other.rate <= better.rate * CLEARLY_MORE ? current : better.id;
+            if (!trial || now - trial.at >= TRIAL_VALID_MS) return id;
+            gains.set(id, trial.gain);
+        }
+        const [best, gain] = [...gains].reduce((a, b) => b[1] > a[1] ? b : a);
+        const kept = gains.get(current);
+        return kept !== undefined && gain - kept <= CLEARLY_MORE ? current : best;
     }
 }

@@ -2668,7 +2668,7 @@ export class Scheduler {
             if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
             loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0), bound: this.sharesItsProcessor(t) });
         }
-        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away.calls);
+        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away);
         if (chosen === this.assignedThreadId) return;
         this.recallAwayThread();
         this.assignedThreadId = chosen;
