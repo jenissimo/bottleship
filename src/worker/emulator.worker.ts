@@ -1,3 +1,4 @@
+import { keepFilesInMemoryWhenBlocked } from "./runtime/filesystem/memory-opfs";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
@@ -4430,4 +4431,15 @@ const handleWorkerMessage = (event: MessageEvent): void => {
 
 // Host messages run BETWEEN v86 ticks like the present chain does, so they are named
 // rather than left to swell the idle residual (idleReport, roadmap 08).
-self.onmessage = (event: MessageEvent) => { workerTime.measure("message", () => handleWorkerMessage(event)); };
+const receiveMessage = (event: MessageEvent): void => { workerTime.measure("message", () => handleWorkerMessage(event)); };
+// @transient(startup queue, emptied once before the first session boots)
+const waitingMessages: MessageEvent[] = [];
+self.onmessage = (event: MessageEvent) => { waitingMessages.push(event); };
+void keepFilesInMemoryWhenBlocked(navigator.storage).then(replaced => {
+  if (replaced) {
+    Logger.warn(LogCategory.SYSTEM, "Persistent storage is blocked by the browser; saves last until this page closes");
+    self.postMessage({ type: "storage_memory_only" });
+  }
+  self.onmessage = receiveMessage;
+  for (const event of waitingMessages.splice(0)) receiveMessage(event);
+});
