@@ -400,6 +400,22 @@ describe("two processors", () => {
         expect([result(MAIN), result(SECOND)]).toEqual([[1, 0], [1, 0]]);
     }, 60_000);
 
+    test("a signal that nobody has taken when its thread is called back still releases the waiting thread", async () => {
+        const event = scheduler.createEvent(false, false);
+        writeCalls(event, [{ stub: SET_STUB, args: [event] }]);
+        start([MAIN]);
+        await runUntil(() => scheduler.threads.get(MAIN).state === ThreadState.WAITING, "it waits");
+        start([SECOND]);
+        await untilProgress(() => {
+            // Its calls are for code that it does not have yet.
+            if (!cpu.second!.busy || (cpu.second!.calling && !cpu.second!.signalled)) scheduler.attendSecondProcessor(cpu);
+            return cpu.second!.signalled || scheduler.threads.get(MAIN).state !== ThreadState.WAITING;
+        }, "it signals", progress("state", () => cpu.second!.calling), { pollMs: 0 });
+        expect(scheduler.setProcessAffinity(1)).toBe(true);
+        await runUntilFinished(2);
+        expect([MAIN, SECOND].map(result)).toEqual([[1, 0], [2, 1]]);
+    });
+
     test("two signals in a row release two waiting threads", async () => {
         const event = scheduler.createEvent(false, false), set = { stub: SET_STUB, args: [event] };
         writeCalls(event, [set, set]);

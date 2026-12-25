@@ -2581,6 +2581,7 @@ export class Scheduler {
         if (!thread || !second || !cpu) return;
         if (!this.awayOffered) {
             const eip = second.stop();
+            this.takeSignals();
             second.saveRegisters();
             second.load(eip);
             thread.context = saveCpuContext(cpu);
@@ -2596,6 +2597,7 @@ export class Scheduler {
      * CPU's own thread is first in the run queue, so host functions find what they find on one processor.
      */
     private serveSecondProcessor(cpu: V86Cpu, second: SecondProcessor, thread: Thread): void {
+        this.takeSignals();
         const previousId = this.currentThreadId, previous = this.getCurrentThread();
         this.accumThreadCpu();
         const displaced = this.displaced = previous?.state === ThreadState.RUNNING ? previous : null;

@@ -145,7 +145,7 @@ export class GuestProcessorClient implements SecondProcessor {
 
     get idle(): boolean { return this.ready && !this.occupied; }
     get calling(): boolean { return this.occupied && Atomics.load(this.ints, this.control + P.STATE) !== P.RUNNING; }
-    get signalled(): boolean { return this.occupied && Atomics.load(this.ints, this.control + P.SIGNALLED) !== 0; }
+    get signalled(): boolean { return Atomics.load(this.ints, this.control + P.SIGNALLED) !== 0; }
     /** Whether a guest thread is there, so that the guest's clock has to go on without the main CPU. */
     get busy(): boolean { return this.occupied; }
 
