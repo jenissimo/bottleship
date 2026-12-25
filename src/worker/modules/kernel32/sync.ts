@@ -4,7 +4,7 @@
  * Atomic implementation for critical sections and debugging
  */
 
-import { ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
+import { ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES } from '../../core/thunking/thunk-errors';
 import { type HleDispatcher, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import type { DeferredWrite, FastPathImplementation } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
@@ -1171,6 +1171,7 @@ const syncModule = (() => {
         const returnAddr = view.getUint32(ctx.esp >>> 0, true) >>> 0;
         const ok = sched.setEvent(hEvent);
         logSetEvent(sched, hEvent, ok, returnAddr);
+        if (!ok) sched.setLastError(ERROR_INVALID_HANDLE);
         return ok ? 1 : 0;
     };
 
@@ -1182,6 +1183,7 @@ const syncModule = (() => {
             `ret=0x${returnAddr.toString(16)}`);
         const ok = System.getInstance().scheduler.resetEvent(hEvent);
         logResetEvent(hEvent, ok, returnAddr);
+        if (!ok) System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
         return ok ? 1 : 0;
     };
 
@@ -1190,6 +1192,7 @@ const syncModule = (() => {
         const ok = System.getInstance().scheduler.pulseEvent(hEvent);
         Logger.log(LogCategory.KERNEL32,
             `PulseEvent: handle=0x${hEvent.toString(16)} -> ${ok ? 'pulsed' : 'FAILED (invalid handle?)'}`);
+        if (!ok) System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
         return ok ? 1 : 0;
     };
 
@@ -1301,7 +1304,10 @@ const syncModule = (() => {
 
     exports['ReleaseMutex'] = (ctx, mem, args) => {
         const hMutex = args[0];
-        return System.getInstance().scheduler.releaseMutex(hMutex) ? 1 : 0;
+        const sched = System.getInstance().scheduler;
+        if (sched.releaseMutex(hMutex)) return 1;
+        sched.setLastError(sched.releaseError(hMutex, 'mutex'));
+        return 0;
     };
 
     exports['CreateSemaphoreA'] = (ctx, mem, args) => {
@@ -1381,11 +1387,14 @@ const syncModule = (() => {
         const hSemaphore = args[0];
         const lReleaseCount = args[1] | 0;
         const lpPreviousCount = args[2];
-        const result = System.getInstance().scheduler.releaseSemaphore(hSemaphore, lReleaseCount);
-        if (lpPreviousCount) {
-            Mem.writeUint32(lpPreviousCount, result.previousCount >>> 0);
+        const sched = System.getInstance().scheduler;
+        const result = sched.releaseSemaphore(hSemaphore, lReleaseCount);
+        if (!result.ok) {
+            sched.setLastError(lReleaseCount <= 0 ? ERROR_INVALID_PARAMETER : sched.releaseError(hSemaphore, 'semaphore'));
+            return 0;
         }
-        return result.ok ? 1 : 0;
+        if (lpPreviousCount) Mem.writeUint32(lpPreviousCount, result.previousCount >>> 0);
+        return 1;
     };
 
     exports['WaitForSingleObject'] = (ctx, mem, args) => {
@@ -1631,8 +1640,9 @@ const syncModule = (() => {
         const cpu = system.process?.v86?.cpu || system.process?.v86?.v86?.cpu;
         if (!cpu) return WAIT_FAILED;
 
-        if (!sched.setEvent(hObjectToSignal)) {
-            sched.setLastError(6); // ERROR_INVALID_HANDLE
+        const error = sched.signalBeforeWait(hObjectToSignal, hObjectToWait);
+        if (error !== 0) {
+            sched.setLastError(error);
             return WAIT_FAILED;
         }
 

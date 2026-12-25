@@ -24,7 +24,9 @@ import { TimeService } from '../../runtime/time';
 import { clearAllActiveExceptions } from '../seh-dispatch';
 import { cpuViews, readEip, readEsp, readRetiredInsns, PROXY_BASELINE } from '../cpu/cpu-views';
 import { Mem } from '../memory/mem-accessor';
-import { ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES, ERROR_TIMEOUT } from '../thunking/thunk-errors';
+import {
+    ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_OWNER, ERROR_SUCCESS, ERROR_TIMEOUT, ERROR_TOO_MANY_POSTS,
+} from '../thunking/thunk-errors';
 import { setParkedStackProvider, guardStackWrite } from '../memory/stack-write-guard';
 import { TebManager, TLS_INDEX_LIMIT, IMPLICIT_TLS_FIRST, IMPLICIT_TLS_LIMIT, TEB_OFFSETS } from '../teb-manager';
 import {
@@ -4346,6 +4348,27 @@ export class Scheduler {
         const ok = this.syncObjects.releaseMutex(handle, thread.id);
         if (ok) this.wakeWaitingThreadsForHandle(handle);
         return ok;
+    }
+
+    /**
+     * The first half of SignalObjectAndWait: sets an event, releases a mutex, or releases a semaphore by
+     * one. Returns the Win32 error. Without an object to wait for, nothing is signalled.
+     */
+    signalBeforeWait(handle: number, waitHandle: number): number {
+        const thread = this.getCurrentThread();
+        if (!thread || !this.syncObjects.validateHandles(this.resolveHandles([waitHandle], thread))) return ERROR_INVALID_HANDLE;
+        switch (this.syncObjects.kindOf(handle)) {
+            case 'event': return this.setEvent(handle) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+            case 'mutex': return this.releaseMutex(handle) ? ERROR_SUCCESS : ERROR_NOT_OWNER;
+            case 'semaphore': return this.releaseSemaphore(handle, 1).ok ? ERROR_SUCCESS : ERROR_TOO_MANY_POSTS;
+            default: return ERROR_INVALID_HANDLE;
+        }
+    }
+
+    /** Why a release of this mutex or semaphore failed. */
+    releaseError(handle: number, kind: 'mutex' | 'semaphore'): number {
+        if (this.syncObjects.kindOf(handle) !== kind) return ERROR_INVALID_HANDLE;
+        return kind === 'mutex' ? ERROR_NOT_OWNER : ERROR_TOO_MANY_POSTS;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
