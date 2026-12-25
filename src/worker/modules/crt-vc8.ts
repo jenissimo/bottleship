@@ -12,8 +12,7 @@
  * held data.
  */
 import { Mem } from "../core/memory/mem-accessor";
-import { getCPU } from "../core/thunking/thunk-utils";
-import { cpuViews } from "../core/cpu/cpu-views";
+import { returnInt64 } from "./crt-int64";
 import {
     setFpuControlWord, setFpuStatusWord, getFpuStatusWord, msvcStatusWordFromX87,
 } from "../core/fpu-helper";
@@ -40,12 +39,7 @@ const ALIGN_HEADER = 8;
 export function registerCrtVc8Exports(exports: Record<string, ThunkImplementation>, host: CrtVc8Host): void {
     const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-    /** Return a 64-bit value the way the ABI does: low half in EAX, high half in EDX. */
-    const return64 = (value: bigint): number => {
-        const cpu = getCPU(host.process.v86);
-        if (cpu) cpuViews(cpu).reg32[2] = Number((value >> 32n) & 0xffffffffn) | 0;
-        return Number(value & 0xffffffffn) >>> 0;
-    };
+    const return64 = (value: bigint): number => returnInt64(host.process.v86, value);
 
 
     // ---- string / character ----

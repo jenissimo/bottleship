@@ -4,6 +4,7 @@ import { System } from '../../src/worker/core/system';
 import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { VirtualFileSystem } from '../../src/worker/runtime/filesystem/vfs';
 import { msvcrtModule } from '../../src/worker/api/msvcrt.api';
+import { registerVc9IoExports } from '../../src/worker/modules/crt-vc9-io';
 import { installFakeOpfs } from './fixtures/fake-opfs';
 let crt: any, vfs: VirtualFileSystem, mem: Uint8Array, fp: number, errno: number;
 let saved: any, oldMem: any, oldNavigator: unknown, seq = 0;
@@ -47,6 +48,40 @@ afterEach(async () => {
     Object.assign(Mem, oldMem);
     (globalThis as any).navigator = oldNavigator;
 });
+test("the 64-bit calls take the offset in two words and return the position in EDX:EAX", () => {
+    const reg32 = new Int32Array(8), exports: Record<string, any> = {};
+    crt.process = { v86: { cpu: { reg32 } } };
+    registerVc9IoExports(exports, { process: crt.process, fseek: (...a: [number, number, number]) => crt.fseek(...a),
+        ftell: (a: number) => crt.ftell(a), tell: (a: number) => crt.tell(a), filelength: (a: number) => crt.filelength(a) } as never);
+    const call = (name: string, ...args: number[]) => {
+        reg32[2] = 0x55;
+        const low = exports[name]({}, mem, args) >>> 0;
+        return (BigInt(reg32[2]!) << 32n) | BigInt(low);
+    };
+    const seek = (offset: bigint, origin: number) => exports._fseeki64({}, mem,
+        [fp, Number(offset & 0xffffffffn), Number((offset >> 32n) & 0xffffffffn), origin]);
+    expect(seek(0n, 2)).toBe(0); expect(call("_ftelli64", fp)).toBe(6n);
+    expect(seek(-2n, 2)).toBe(0); expect(call("_ftelli64", fp)).toBe(4n);
+    expect(seek(-3n, 1)).toBe(0); expect(call("_telli64", 3)).toBe(1n);
+    expect(seek(0x1_8000_0007n, 0)).toBe(0); expect(call("_ftelli64", fp)).toBe(0x1_8000_0007n);
+    for (const [offset, origin] of [[-1n, 0], [-7n, 2], [0n, 3]] as const) {
+        errno = 0;
+        expect(seek(offset, origin)).toBe(-1); expect(errno).toBe(22);
+        expect(call("_ftelli64", fp)).toBe(0x1_8000_0007n);
+    }
+    expect(call("_filelengthi64", 3)).toBe(6n);
+    expect(call("_filelengthi64", 99)).toBe(-1n);
+    expect(msvcrtModule.functions.find(f => f.name === "_fseeki64")!.params.length).toBe(4);
+});
+
+test("a pushed-back character counts as unread for ftell and a relative fseek", () => {
+    expect(crt.fgetc(fp)).toBe(0xff); expect(crt.fgetc(fp)).toBe(0xd8);
+    stream().ungetChar = 0xd8;
+    expect(crt.ftell(fp)).toBe(1);
+    expect(crt.fseek(fp, 0, 1)).toBe(0); expect(stream().ungetChar).toBe(-1);
+    expect(crt.fgetc(fp)).toBe(0xd8);
+});
+
 test('fgetpos/fsetpos are cdecl with two arguments', () => {
     for (const name of ['fgetpos', 'fsetpos']) {
         const descriptor = msvcrtModule.functions.find(f => f.name === name)!;

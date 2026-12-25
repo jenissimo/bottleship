@@ -22,6 +22,7 @@ import {
     msvcControlWordFromX87, msvcStatusWordFromX87, x87ControlWordFromMsvc, MSVC_MCW_DN,
 } from "../core/fpu-helper";
 import { getCPU, getMemory } from "../core/thunking/thunk-utils";
+import { int64Argument, returnInt64 } from "./crt-int64";
 import { Marshaler } from "../core/memory/marshaler";
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy } from "./crt-format";
 import { scanfCore } from "./crt-scanf";
@@ -838,7 +839,7 @@ export class Msvcrt implements IModule {
         exports["puts"] = (ctx, mem, args) => this.puts(args[0] ?? 0);
         exports["putchar"] = (ctx, mem, args) => (args[0] ?? 0) & 0xff;
         exports["_getdrives"] = () => 0x0C;
-        exports["fseek"] = (ctx, mem, args) => this.fseek(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+        exports["fseek"] = (ctx, mem, args) => this.fseek(args[0] ?? 0, (args[1] ?? 0) | 0, args[2] ?? 0);
         exports["ftell"] = (ctx, mem, args) => this.ftell(args[0] ?? 0);
         exports["fflush"] = () => 0;
         // Writes are not buffered, so all that is left is the answer: the number of open streams.
@@ -1032,6 +1033,7 @@ export class Msvcrt implements IModule {
             statImpl: (a: number, b: number, w: boolean) => this.statImpl(a, b, w),
             fseek: (a: number, b: number, c: number) => this.fseek(a, b, c),
             ftell: (a: number) => this.ftell(a),
+            tell: (a: number) => this.tell(a),
             filelength: (a: number) => this.filelength(a),
             malloc: (n: number) => this.malloc(n),
             writeCString: (p: number, v: string) => this.writeCString(p, v),
@@ -2338,26 +2340,28 @@ export class Msvcrt implements IModule {
             this.setErrno(9);
             return -1;
         }
+        return this.seekHandle(handle, offset | 0, origin) | 0;
+    }
+
+    /** Moves a file cursor. An unknown origin or a place before the start of the file is EINVAL and moves nothing. */
+    private seekHandle(handle: VfsFileHandle, offset: number, origin: number, current = handle.position): number {
         const vfs = System.getInstance().fileSystem;
-        const newPos = vfs.setPosition(handle, offset | 0, origin | 0);
-        return newPos | 0;
+        const from = origin === 0 ? 0 : origin === 1 ? current : origin === 2 ? vfs.getFileSize(handle.path) : NaN;
+        const target = from + offset;
+        if (!(target >= 0)) {
+            this.setErrno(22);
+            return -1;
+        }
+        return vfs.setPosition(handle, target, 0);
     }
 
     private lseeki64(fd: number, offsetLo: number, offsetHi: number, origin: number): number {
         const handle = this.fds.get(fd);
         if (!handle) {
             this.setErrno(9);
-            const cpu = getCPU(this.process.v86);
-            if (cpu) cpuViews(cpu).reg32[2] = 0xffffffff;
-            return -1;
+            return returnInt64(this.process.v86, -1);
         }
-
-        const signedOffset = (offsetHi | 0) * 0x100000000 + (offsetLo >>> 0);
-        const vfs = System.getInstance().fileSystem;
-        const newPos = vfs.setPosition(handle, signedOffset, origin | 0);
-        const cpu = getCPU(this.process.v86);
-        if (cpu) cpuViews(cpu).reg32[2] = Math.floor(newPos / 0x100000000) >>> 0;
-        return newPos >>> 0;
+        return returnInt64(this.process.v86, this.seekHandle(handle, int64Argument(offsetLo, offsetHi), origin));
     }
 
     private tell(fd: number): number {
@@ -2366,7 +2370,7 @@ export class Msvcrt implements IModule {
             this.setErrno(9);
             return -1;
         }
-        return handle.position | 0;
+        return handle.position;
     }
 
     private filelength(fd: number): number {
@@ -2375,8 +2379,7 @@ export class Msvcrt implements IModule {
             this.setErrno(9);
             return -1;
         }
-        const size = System.getInstance().fileSystem.getFileSize(handle.path);
-        return size | 0;
+        return System.getInstance().fileSystem.getFileSize(handle.path);
     }
 
     private eof(fd: number): number {
@@ -3783,9 +3786,9 @@ export class Msvcrt implements IModule {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
         this.flushGetcBuffer(filePtr, stream.handle);
+        if (this.seekHandle(stream.handle, offset, origin, this.logicalPosition(stream)) < 0) return -1;
+        stream.ungetChar = -1;
         this.discardWidePushback(stream);
-        const vfs = System.getInstance().fileSystem;
-        vfs.setPosition(stream.handle, offset | 0, origin | 0);
         return 0;
     }
 
@@ -3793,7 +3796,21 @@ export class Msvcrt implements IModule {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
         this.flushGetcBuffer(filePtr, stream.handle);
-        return stream.handle.position | 0;
+        const pos = this.logicalPosition(stream);
+        return Number.isNaN(pos) ? -1 : pos;
+    }
+
+    /** Where the next read starts: a pushed-back character has not been read yet. NaN when it has no encoding. */
+    private logicalPosition(stream: MsvcrtFileStream): number {
+        let pos = stream.handle.position;
+        if (stream.ungetChar >= 0) pos--;
+        if (stream.ungetWide !== undefined) {
+            const bytes = stream.text ? encodeCrtFileChar(stream.ungetWide,
+                this.currentLocale === "C" ? 0 : EmulatorConfig.getInstance().ansiCodePage) : new Uint8Array(2);
+            if (!bytes) return NaN;
+            pos -= bytes.length + (stream.text && stream.ungetWide === 10 ? 1 : 0);
+        }
+        return pos;
     }
 
     private feof_fn(filePtr: number): number {
@@ -3901,15 +3918,8 @@ export class Msvcrt implements IModule {
         const fail = (error: number): number => { this.setErrno(error); return -1; };
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !posPtr) return fail(22);
-        // The logical position: a pushed-back character has not been read yet.
-        let pos = stream.handle.position;
-        if (stream.ungetChar >= 0) pos--;
-        if (stream.ungetWide !== undefined) {
-            const bytes = stream.text ? encodeCrtFileChar(stream.ungetWide,
-                this.currentLocale === "C" ? 0 : EmulatorConfig.getInstance().ansiCodePage) : new Uint8Array(2);
-            if (!bytes) return fail(42);
-            pos -= bytes.length + (stream.text && stream.ungetWide === 10 ? 1 : 0);
-        }
+        const pos = this.logicalPosition(stream);
+        if (Number.isNaN(pos)) return fail(42);
         if (!Number.isSafeInteger(pos) || pos < 0) return fail(22);
         const bytes = new Uint8Array(8);
         new DataView(bytes.buffer).setBigInt64(0, BigInt(pos), true);
