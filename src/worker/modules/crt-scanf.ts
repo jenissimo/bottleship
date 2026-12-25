@@ -334,3 +334,35 @@ export function scanfCore(
 
     return { assigned, consumed: ip, eof };
 }
+
+/**
+ * How many assignment targets a scanf format consumes — `%` conversions that are not
+ * `%%` and not suppressed with `*`. Needed because a va_list gives no count and
+ * scanfCore wants the targets as an array.
+ */
+export function countScanfConversions(format: string): number {
+    const SPECIFIER = /[a-zA-Z\[]/;
+    let count = 0;
+    for (let i = 0; i < format.length; i++) {
+        if (format[i] !== "%") continue;
+        i++;
+        if (format[i] === "%") continue;
+        const suppressed = format[i] === "*";
+        // Skip width, precision and length modifiers to the conversion character.
+        while (i < format.length && !SPECIFIER.test(format[i]!)) i++;
+        if (!suppressed) count++;
+        // A scanset swallows everything to its closing bracket, `%` included.
+        if (format[i] === "[") {
+            i++;
+            if (format[i] === "^") i++;
+            if (format[i] === "]") i++;
+            while (i < format.length && format[i] !== "]") i++;
+        }
+    }
+    return count;
+}
+
+/** The argument slots of a scanf format: the secure functions may pass a size with every target. */
+export function countScanfSlots(format: string, secure = false): number {
+    return countScanfConversions(format) * (secure ? 2 : 1);
+}

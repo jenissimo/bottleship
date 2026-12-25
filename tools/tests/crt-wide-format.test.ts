@@ -104,8 +104,8 @@ for (const name of ["swprintf_s", "_snwprintf_s"]) {
         expect(read(0x1000)).toBe("% 0x00002a   07");
     });
 }
-test("legacy formatter retains its existing %n and unknown-format behavior", () => {
-    expect(formatCLazy("x%n %q", new ArrayVaListReader([0x1800], 0), () => "")).toBe("x %q");
+test("the legacy formatter stores %n and prints an unknown conversion without its percent sign", () => {
+    expect(formatCLazy("x%n %q", new ArrayVaListReader([0x1800], 0), () => "")).toBe("x q");
     expect(Mem.readUint32(0x1800)).toBe(1);
 });
 

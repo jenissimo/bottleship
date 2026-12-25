@@ -594,6 +594,7 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("ShowWindowAsync", 2),
         makeFunc("TranslateMDISysAccel", 2),
         makeFunc("wsprintfW", 16, { callingConvention: "cdecl" }),
+        makeFunc("wvsprintfW", 3),
         // Win7+ touch and Win8+ pointer input
         makeFunc("RegisterTouchWindow", 2),
         makeFunc("UnregisterTouchWindow", 1),

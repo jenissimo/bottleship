@@ -131,6 +131,22 @@ describe("wsprintf", () => {
         expect(getA(OUT)).toBe("[wide]");
     });
 
+    test("the flags, 64-bit numbers and pointers", () => {
+        putA(ARG, "abc");
+        putA(FMT, "%-5s|%-4d|%-3c|%#x|%#X|%#06x|%p|%I64x|%I64d|%I32u|%d");
+        const args = [ARG, 7, 0x5a, 0xbe, 0xbe, 0xbe, 0x1234, 0x04000001, 0x40, 0xffffffff, 0xffffffff, 5, 6];
+        const expected = "abc  |7   |Z  |0xbe|0XBE|0x00be|00001234|4004000001|-1|5|6";
+        expect(call("wsprintfA", varargs(OUT, FMT, ...args))).toBe(expected.length);
+        expect(getA(OUT)).toBe(expected);
+
+        const VA = 0x4000;
+        args.forEach((value, i) => view.setUint32(VA + i * 4, value, true));
+        putW(ARG, "abc");
+        putW(FMT, "%-5s|%-4d|%-3c|%#x|%#X|%#06x|%p|%I64x|%I64d|%I32u|%d");
+        expect(call("wvsprintfW", [OUT, FMT, VA])).toBe(expected.length);
+        expect(getW(OUT)).toBe(expected);
+    });
+
     test("a NULL buffer or format returns -1", () => {
         putW(FMT, "x");
         expect(call("wsprintfW", varargs(0, FMT))).toBe(-1);

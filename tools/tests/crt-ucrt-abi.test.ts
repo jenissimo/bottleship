@@ -5,7 +5,8 @@ import { ThunkGenerator } from "../../src/worker/core/thunking/thunk-generator";
 import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
 import { msvcp140Module } from "../../src/worker/api/msvcp140.api";
 import { resolveThunkedDllAlias } from "../../src/worker/core/dll-aliases";
-import { registerUcrtExports, countScanfConversions, type UcrtHost } from "../../src/worker/modules/crt-ucrt";
+import { countScanfConversions } from "../../src/worker/modules/crt-scanf";
+import { registerUcrtExports, type UcrtHost } from "../../src/worker/modules/crt-ucrt";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 
 /** The 46 names whose absence made The Bard's Tale's image fail to map at all. */
@@ -92,7 +93,6 @@ describe("UCRT ABI surface", () => {
             writeCString,
             readWString,
             writeWString,
-            formatWide: (format) => format,
             setErrno: () => true,
             terminateProcess: (code, reason) => { terminations.push(reason); return { value: 0, terminated: true }; },
             setAppType: (t) => t,

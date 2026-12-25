@@ -10,7 +10,8 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
-import { fltout, fptostr, registerCrtConvExports, resetCrtConvStatics } from "../../src/worker/modules/crt-conv";
+import { registerCrtConvExports, resetCrtConvStatics } from "../../src/worker/modules/crt-conv";
+import { fltout, fptostr } from "../../src/worker/modules/crt-float-digits";
 import { registerCrtPathExports, type CrtPathHost } from "../../src/worker/modules/crt-path";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 

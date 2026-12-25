@@ -4,8 +4,11 @@
  */
 
 import { Mem } from "../core/memory/mem-accessor";
-import { encodeAnsiString } from "../core/emulator-config-manager";
+import { encodeAnsiString, getCodePageDecoder } from "../core/emulator-config-manager";
 import { EmulatorConfig } from "../core/emulator-config-manager";
+import {
+    formatFloat, formatInteger, MSVCRT_PRINTF, padConversion, type ConversionSpec, type PrintfDialect,
+} from "./crt-format-number";
 
 /** Lazy reader for va_list — reads uint32 values on demand from guest memory */
 export class VaListReader {
@@ -18,22 +21,9 @@ export class VaListReader {
         this.offset += 4;
         return val;
     }
-    /** Read next double (two consecutive uint32 in little-endian, 8 bytes on x86 stack) */
-    nextDouble(): number {
-        const lo = this.nextUint32();
-        const hi = this.nextUint32();
-        const buf = new ArrayBuffer(8);
-        const view = new DataView(buf);
-        view.setUint32(0, lo, true);
-        view.setUint32(4, hi, true);
-        return view.getFloat64(0, true);
-    }
 }
 
-/**
- * VaListReader that reads from a pre-extracted args array (for sprintf/printf/snprintf).
- * Consumes uint32 values sequentially; doubles consume two consecutive slots.
- */
+/** The same over an array of argument slots; a slot the array does not have reads as 0. */
 export class ArrayVaListReader {
     private offset: number;
     constructor(private args: number[], startIndex: number) {
@@ -42,15 +32,25 @@ export class ArrayVaListReader {
     nextUint32(): number {
         return this.args[this.offset++] ?? 0;
     }
-    nextDouble(): number {
-        const lo = this.nextUint32();
-        const hi = this.nextUint32();
-        const buf = new ArrayBuffer(8);
-        const view = new DataView(buf);
-        view.setUint32(0, lo, true);
-        view.setUint32(4, hi, true);
-        return view.getFloat64(0, true);
-    }
+}
+
+/** Where a call's arguments are: [esp] is the return address while a thunk runs. */
+type CallFrame = { esp?: number } | null | undefined;
+
+/**
+ * The arguments of a `...` call from slot `index` on. A caller may push any number of them,
+ * while `args` holds only as many as the export declares, so they are read from the stack.
+ */
+export function variadicArgs(ctx: CallFrame, args: number[], index: number): VaListReader | ArrayVaListReader {
+    return ctx?.esp ? new VaListReader(ctx.esp + 4 + index * 4) : new ArrayVaListReader(args, index);
+}
+
+/** `args` with `count` slots from slot `index` on, taken from the stack like {@link variadicArgs}. */
+export function variadicSlots(ctx: CallFrame, args: number[], index: number, count: number): number[] {
+    const reader = variadicArgs(ctx, args, index);
+    const slots = args.slice(0, index);
+    for (let i = 0; i < count; i++) slots.push(reader.nextUint32() >>> 0);
+    return slots;
 }
 
 /** Encode string as ANSI using the active code page — 1 byte per char, no multi-byte */
@@ -58,36 +58,45 @@ export function encodeAnsi(text: string): Uint8Array {
     return encodeAnsiString(text, EmulatorConfig.getInstance().ansiCodePage);
 }
 
+/** The character a byte of the active code page stands for. */
+function ansiChar(byte: number): string {
+    return byte < 0x80 ? String.fromCharCode(byte)
+        : getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(Uint8Array.of(byte));
+}
+
+function readWideString(addr: number, maxChars: number): string {
+    let text = "";
+    for (let i = 0; i < maxChars; i++) {
+        const unit = Mem.readUint16(addr + i * 2);
+        if (!unit) break;
+        text += String.fromCharCode(unit);
+    }
+    return text;
+}
+
 /** Options for {@link formatCLazy}. */
 export interface FormatCLazyOptions {
-    /**
-     * Wide-context formatting (wide printf family: swprintf/_vsnwprintf/...).
-     * Flips the default string width: %s/%c default to wide instead of narrow.
-     * When set, `readWString` SHOULD be provided so wide %s can be resolved.
-     */
+    /** A function of the wide printf family (swprintf, _vsnwprintf, ...). */
     wide?: boolean;
     /** Secure callers can bound checked string reads by the output precision. */
     readString?: (addr: number, wide: boolean, precision: number | null) => string;
-    /** Reader for wide (UTF-16) guest strings; required for wide %s/%S resolution. */
+    /** Reader for wide (UTF-16) guest strings, when the plain one is not wanted. */
     readWString?: (addr: number, maxChars: number) => string;
+    /** The runtime whose output is wanted; msvcrt unless given. */
+    dialect?: PrintfDialect;
 }
+
+const MAX_STRING = 0x100000;
+const INTEGER_CONVERSION = /[diouxX]/;
 
 /**
  * Format a C printf-style string with lazy arg reading from VaListReader.
  *
- * Supports: %d/%i/%u/%x/%X/%o/%s/%S/%c/%p/%f/%F/%e/%E/%g/%G/%n,
- * flags -/0/+/space/#, * for width/precision, and length modifiers
- * h/hh/l/ll/L/w/I/I32/I64/z/t/j.
+ * The SAME engine serves both the narrow and the wide CRT printf families: %s of a wide
+ * function is a wide string and %S a narrow one, in a narrow function it is the reverse,
+ * and h, l and w name the width themselves.
  *
- * The SAME engine serves both the narrow and the wide CRT printf families.
- * Pass `opts.wide = true` (plus `opts.readWString`) for the wide family; in
- * that mode %s defaults to a wide guest string and %hs/%S select narrow. In
- * narrow mode (default) %s is narrow and %ls/%ws/%S select wide. (The length
- * modifier selects the OPPOSITE width of the function family's default — the
- * standard wide/narrow printf string-conversion rule.)
- *
- * Float specifiers consume a C-promoted double (TWO 32-bit va_list slots) via
- * `reader.nextDouble()`.
+ * On the x86 stack a double and a 64-bit integer take TWO slots, everything else one.
  */
 export function formatCLazy(
     format: string,
@@ -95,319 +104,142 @@ export function formatCLazy(
     readCString: (addr: number, maxLen: number) => string,
     opts?: FormatCLazyOptions
 ): string {
-    const wideCtx = opts?.wide === true;
-    const readWString = opts?.readWString;
+    const wideApi = opts?.wide === true;
+    const readWString = opts?.readWString ?? readWideString;
+    const dialect = opts?.dialect ?? MSVCRT_PRINTF;
     let result = "";
-    const isDigit = (ch: string): boolean => ch >= "0" && ch <= "9";
-
-    const pad = (str: string, width: number, leftAlign: boolean): string => {
-        if (width <= str.length) return str;
-        const fill = " ".repeat(width - str.length);
-        return leftAlign ? str + fill : fill + str;
-    };
-
-    const formatInt = (
-        raw: number, base: number, uppercase: boolean, signed: boolean,
-        width: number, precision: number | null, zeroPad: boolean, leftAlign: boolean,
-        plus: boolean, space: boolean, alt: boolean
-    ): string => {
-        let sign = "";
-        let value: number;
-        if (signed) {
-            const sv = raw | 0;
-            if (sv < 0) { sign = "-"; value = Math.abs(sv); } else { value = sv; if (plus) sign = "+"; else if (space) sign = " "; }
-        } else {
-            value = raw >>> 0;
-        }
-        let str = value.toString(base);
-        if (uppercase) str = str.toUpperCase();
-        // '#' adds 0/0x/0X prefix for o/x/X (not on a zero value for x/X).
-        let prefix = "";
-        if (alt && value !== 0) {
-            if (base === 16) prefix = uppercase ? "0X" : "0x";
-        }
-        if (alt && base === 8 && str[0] !== "0") str = "0" + str;
-        // C: precision 0 with value 0 produces empty digits.
-        if (precision !== null && value === 0 && precision === 0) str = "";
-        if (precision !== null) { str = str.padStart(precision, "0"); zeroPad = false; }
-        if (zeroPad && !leftAlign && width > 0) {
-            str = str.padStart(Math.max(width - sign.length - prefix.length, 0), "0");
-        }
-        return pad(sign + prefix + str, width, leftAlign);
-    };
-
-    const formatFloat = (
-        val: number, spec: string, width: number, precision: number | null,
-        zeroPad: boolean, leftAlign: boolean, plus: boolean, space: boolean
-    ): string => {
-        const prec = precision ?? 6;
-        const neg = val < 0 || Object.is(val, -0);
-        const abs = Math.abs(val);
-        let body: string;
-        switch (spec) {
-            case "f": case "F": body = abs.toFixed(prec); break;
-            case "e": body = abs.toExponential(prec); break;
-            case "E": body = abs.toExponential(prec).toUpperCase(); break;
-            case "g": body = prec > 0 ? abs.toPrecision(prec) : abs.toString(); break;
-            case "G": body = (prec > 0 ? abs.toPrecision(prec) : abs.toString()).toUpperCase(); break;
-            default: body = abs.toFixed(prec); break;
-        }
-        let sign = neg ? "-" : (plus ? "+" : (space ? " " : ""));
-        if (zeroPad && !leftAlign && width > sign.length + body.length) {
-            body = body.padStart(width - sign.length, "0");
-        }
-        return pad(sign + body, width, leftAlign);
+    const digitAt = (at: number): number => {
+        const digit = format.charCodeAt(at) - 48;
+        return digit >= 0 && digit <= 9 ? digit : -1;
     };
 
     let i = 0;
     while (i < format.length) {
-        if (format[i] !== "%" || i + 1 >= format.length) { result += format[i++]; continue; }
+        const percent = format.indexOf("%", i);
+        if (percent !== i) {
+            const end = percent < 0 ? format.length : percent;
+            result += format.slice(i, end);
+            i = end;
+            continue;
+        }
         i++;
         if (format[i] === "%") { result += "%"; i++; continue; }
 
-        let leftAlign = false;
-        let zeroPad = false;
-        let plus = false;
-        let space = false;
-        let alt = false;
-        let width = 0;
-        let precision: number | null = null;
-
-        // Flags
-        while (i < format.length && (format[i] === "-" || format[i] === "0" || format[i] === "+" || format[i] === " " || format[i] === "#")) {
-            if (format[i] === "-") leftAlign = true;
-            else if (format[i] === "0") zeroPad = true;
-            else if (format[i] === "+") plus = true;
-            else if (format[i] === " ") space = true;
-            else if (format[i] === "#") alt = true;
-            i++;
-        }
-        if (leftAlign) zeroPad = false;
-
-        // Width
-        if (i < format.length && format[i] === "*") {
-            width = reader.nextUint32() | 0;
-            if (width < 0) { leftAlign = true; zeroPad = false; width = -width; }
-            i++;
-        } else {
-            while (i < format.length && isDigit(format[i])) {
-                width = width * 10 + (format.charCodeAt(i) - 48); i++;
-            }
+        const spec: ConversionSpec = {
+            left: false, zero: false, plus: false, space: false, alt: false, width: 0, precision: null,
+        };
+        for (; i < format.length; i++) {
+            const flag = format[i];
+            if (flag === "-") spec.left = true;
+            else if (flag === "0") spec.zero = true;
+            else if (flag === "+") spec.plus = true;
+            else if (flag === " ") spec.space = true;
+            else if (flag === "#") spec.alt = true;
+            else break;
         }
 
-        // Precision
-        if (i < format.length && format[i] === ".") {
+        if (format[i] === "*") {
             i++;
-            if (i < format.length && format[i] === "*") {
-                precision = reader.nextUint32() | 0;
-                if (precision < 0) precision = null; // negative precision is ignored per C
+            spec.width = reader.nextUint32() | 0;
+            if (spec.width < 0) { spec.left = true; spec.width = -spec.width; }
+            if (dialect.universal && digitAt(i) >= 0) spec.width = 0;
+        }
+        for (; digitAt(i) >= 0; i++) spec.width = spec.width * 10 + digitAt(i);
+
+        if (format[i] === ".") {
+            i++;
+            if (format[i] === "*") {
                 i++;
+                spec.precision = reader.nextUint32() | 0;
+                if (spec.precision < 0) spec.precision = null; // negative precision is ignored per C
             } else {
-                precision = 0;
-                while (i < format.length && isDigit(format[i])) {
-                    precision = precision * 10 + (format.charCodeAt(i) - 48); i++;
-                }
+                spec.precision = 0;
+                for (; digitAt(i) >= 0; i++) spec.precision = spec.precision * 10 + digitAt(i);
             }
         }
 
-        // Length modifiers — track which width the string/char specifiers want.
-        // narrowMod = saw 'h'/'hh'; wideMod = saw 'l'/'ll'/'L'/'w'.
-        let narrowMod = false;
-        let wideMod = false;
-        if (i < format.length && format[i] === "h") {
-            narrowMod = true; i++;
-            if (i < format.length && format[i] === "h") i++;
-        } else if (i < format.length && format[i] === "l") {
-            wideMod = true; i++;
-            if (i < format.length && format[i] === "l") i++;
-        } else if (i < format.length && (format[i] === "L" || format[i] === "w")) {
-            wideMod = true; i++;
-        } else if (i < format.length && (format[i] === "z" || format[i] === "t" || format[i] === "j")) {
-            i++;
-        } else if (i < format.length && format[i] === "I") {
-            i++;
-            if (i + 1 < format.length && format[i] === "6" && format[i + 1] === "4") i += 2;
-            else if (i + 1 < format.length && format[i] === "3" && format[i + 1] === "2") i += 2;
+        // Length modifiers. The runtime takes any number of them, in any order.
+        let short = false, char = false, long = false, wide = false, int64 = false;
+        for (; i < format.length; i++) {
+            const m = format[i];
+            const next = format[i + 1] ?? "";
+            if (m === "l" && next === "l") { int64 = true; i++; }
+            else if (m === "l") long = true;
+            else if (m === "h" && next === "h" && dialect.universal) { char = true; i++; }
+            else if (m === "h") short = true;
+            else if (m === "w") wide = true;
+            else if (m === "j") int64 = true;
+            else if (m === "I" && format.startsWith("64", i + 1)) { int64 = true; i += 2; }
+            else if (m === "I" && format.startsWith("32", i + 1)) i += 2;
+            else if ((m === "I" || m === "z" || m === "t") && INTEGER_CONVERSION.test(next)) continue;
+            else if (m !== "L" && !(dialect.legacyNames && (m === "F" || m === "N"))) break;
         }
 
-        if (i >= format.length) break;
-        const spec = format[i++];
+        const conv = format[i++];
+        if (conv === undefined) break;
 
-        // Decide whether a string/char arg is wide for THIS conversion.
-        // Rule: the function family sets the default width, the length modifier
-        // selects the OPPOSITE, and %S is always the opposite of the default.
-        const sIsWide = (defaultWide: boolean): boolean => {
-            if (narrowMod) return false;   // %hs/%hS → narrow
-            if (wideMod) return true;       // %ls/%ws/%lS → wide
-            return defaultWide;
+        /** Whether the string or character of this conversion is a wide one. */
+        const isWide = (): boolean => {
+            if (wide || long) return true;
+            if (short || char) return false;
+            return (conv === "s" || conv === "c") === (wideApi && dialect.wideStrings);
         };
 
-        switch (spec) {
-            case "s": {
-                const strAddr = reader.nextUint32();
-                const useWide = sIsWide(wideCtx);
-                let str: string;
-                if (!strAddr) {
-                    str = "(null)";
-                } else if (opts?.readString) {
-                    str = opts.readString(strAddr, useWide, precision);
-                } else if (useWide && readWString) {
-                    str = readWString(strAddr, 0x100000);
+        switch (conv) {
+            case "s": case "S": {
+                const addr = reader.nextUint32();
+                const { precision } = spec;
+                const useWide = isWide();
+                // The precision counts units of the output, so only a string of the same width ends there.
+                const limit = precision !== null && useWide === wideApi ? precision : MAX_STRING;
+                let text: string;
+                if (!addr) text = "(null)";
+                else if (opts?.readString) text = opts.readString(addr, useWide, precision);
+                else if (limit === 0) text = "";
+                else if (useWide) text = readWString(addr, limit);
+                else text = readCString(addr, limit);
+                result += padConversion("", precision === null ? text : text.slice(0, precision), spec);
+                break;
+            }
+            case "c": case "C": {
+                const code = reader.nextUint32();
+                result += padConversion("", isWide() ? String.fromCharCode(code & 0xffff) : ansiChar(code & 0xff), spec);
+                break;
+            }
+            case "d": case "i": case "u": case "x": case "X": case "o": {
+                const signed = conv === "d" || conv === "i";
+                const lo = reader.nextUint32() >>> 0;
+                let value: number | bigint;
+                if (int64) {
+                    const bits = (BigInt(reader.nextUint32() >>> 0) << 32n) | BigInt(lo);
+                    value = signed ? BigInt.asIntN(64, bits) : bits;
                 } else {
-                    str = readCString(strAddr, 0x100000);
+                    const unused = char ? 24 : short ? 16 : 0;
+                    value = signed ? (lo << unused) >> unused : (lo << unused) >>> unused;
                 }
-                if (precision !== null) str = str.slice(0, precision);
-                result += pad(str, width, leftAlign);
+                result += formatInteger(value, conv, spec);
                 break;
             }
-            case "S": {
-                // %S is the opposite width of the family default (unless overridden).
-                const strAddr = reader.nextUint32();
-                const useWide = sIsWide(!wideCtx);
-                let str: string;
-                if (!strAddr) {
-                    str = "(null)";
-                } else if (opts?.readString) {
-                    str = opts.readString(strAddr, useWide, precision);
-                } else if (useWide && readWString) {
-                    str = readWString(strAddr, 0x100000);
-                } else {
-                    str = readCString(strAddr, 0x100000);
-                }
-                if (precision !== null) str = str.slice(0, precision);
-                result += pad(str, width, leftAlign);
+            case "p":
+                result += formatInteger(reader.nextUint32() >>> 0, "X", { ...spec, precision: 8 });
+                break;
+            case "f": case "F": case "e": case "E": case "g": case "G": case "a": case "A": {
+                const lo = reader.nextUint32() >>> 0;
+                result += formatFloat(lo, reader.nextUint32() >>> 0, conv, spec, dialect);
                 break;
             }
-            case "d": case "i":
-                result += formatInt(reader.nextUint32(), 10, false, true, width, precision, zeroPad, leftAlign, plus, space, alt);
-                break;
-            case "u":
-                result += formatInt(reader.nextUint32(), 10, false, false, width, precision, zeroPad, leftAlign, false, false, false);
-                break;
-            case "x":
-                result += formatInt(reader.nextUint32(), 16, false, false, width, precision, zeroPad, leftAlign, false, false, alt);
-                break;
-            case "X":
-                result += formatInt(reader.nextUint32(), 16, true, false, width, precision, zeroPad, leftAlign, false, false, alt);
-                break;
-            case "o":
-                result += formatInt(reader.nextUint32(), 8, false, false, width, precision, zeroPad, leftAlign, false, false, alt);
-                break;
-            case "c": {
-                // Wide context (or %lc/%wc) → 16-bit char; narrow → 8-bit.
-                const useWide = sIsWide(wideCtx);
-                const ch = String.fromCharCode(reader.nextUint32() & (useWide ? 0xFFFF : 0xFF));
-                result += pad(ch, width, leftAlign);
-                break;
-            }
-            case "C": {
-                // %C is the opposite char width of the family default.
-                const useWide = sIsWide(!wideCtx);
-                const ch = String.fromCharCode(reader.nextUint32() & (useWide ? 0xFFFF : 0xFF));
-                result += pad(ch, width, leftAlign);
-                break;
-            }
-            case "p": {
-                const ptr = reader.nextUint32() >>> 0;
-                let hex = ptr.toString(16).toUpperCase().padStart(8, "0");
-                result += pad(hex, width, leftAlign);
-                break;
-            }
-            case "f": case "F": case "e": case "E": case "g": case "G":
-                result += formatFloat(reader.nextDouble(), spec, width, precision, zeroPad, leftAlign, plus, space);
-                break;
             case "n": {
-                const nPtr = reader.nextUint32();
-                if (nPtr) Mem.writeUint32(nPtr, result.length);
+                const addr = reader.nextUint32();
+                if (addr && short) Mem.writeUint16(addr, result.length & 0xffff);
+                else if (addr) Mem.writeUint32(addr, result.length);
                 break;
             }
             default:
-                result += "%" + spec;
+                // Not a conversion: the runtime drops the '%' and prints from this character on.
+                if (conv === "%") i--;
+                else result += conv;
                 break;
         }
     }
     return result;
-}
-
-/**
- * Minimal scanf-style parser for log-driven VC9 bring-up (%d %u %x %s %c %f).
- * Returns number of assignments made.
- */
-export function scanCLazy(
-    input: string,
-    format: string,
-    writeInt: (addr: number, value: number) => void,
-    writeFloat: (addr: number, value: number) => void,
-    readAddr: () => number,
-): number {
-    let pos = 0;
-    let assigned = 0;
-    let i = 0;
-    const skipWs = () => {
-        while (pos < input.length && /\s/.test(input[pos]!)) pos++;
-    };
-
-    while (i < format.length) {
-        if (format[i] !== "%" || i + 1 >= format.length) {
-            if (pos < input.length && format[i] === input[pos]) { pos++; i++; continue; }
-            break;
-        }
-        i++;
-        if (format[i] === "%") { i++; continue; }
-        while (i < format.length && format[i] === "*") i++;
-        if (i < format.length && format[i] === "l") i++;
-        if (i >= format.length) break;
-        const spec = format[i++];
-        skipWs();
-        const outPtr = readAddr();
-        if (!outPtr) continue;
-
-        switch (spec) {
-            case "d": case "i": {
-                const m = input.slice(pos).match(/^-?\d+/);
-                if (!m) return assigned;
-                writeInt(outPtr, parseInt(m[0], 10));
-                pos += m[0].length;
-                assigned++;
-                break;
-            }
-            case "u": case "x": case "X": case "o": {
-                const base = spec === "o" ? 8 : spec === "x" || spec === "X" ? 16 : 10;
-                const m = input.slice(pos).match(base === 16 ? /^(0x)?[0-9a-fA-F]+/ : /^-?\d+/);
-                if (!m) return assigned;
-                const raw = m[0].replace(/^0x/i, "");
-                writeInt(outPtr, parseInt(raw, base) >>> 0);
-                pos += m[0].length;
-                assigned++;
-                break;
-            }
-            case "s": {
-                const start = pos;
-                while (pos < input.length && !/\s/.test(input[pos]!)) pos++;
-                const str = input.slice(start, pos);
-                const bytes = new Uint8Array(str.length + 1);
-                for (let j = 0; j < str.length; j++) bytes[j] = str.charCodeAt(j) & 0xff;
-                Mem.writeBytes(outPtr, bytes);
-                assigned++;
-                break;
-            }
-            case "c": {
-                if (pos >= input.length) return assigned;
-                writeInt(outPtr, input.charCodeAt(pos++) & 0xff);
-                assigned++;
-                break;
-            }
-            case "f": case "g": case "e": {
-                const m = input.slice(pos).match(/^-?\d+(\.\d+)?([eE][+-]?\d+)?/);
-                if (!m) return assigned;
-                writeFloat(outPtr, parseFloat(m[0]));
-                pos += m[0].length;
-                assigned++;
-                break;
-            }
-            default:
-                break;
-        }
-    }
-    return assigned;
 }
