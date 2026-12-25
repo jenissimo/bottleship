@@ -108,30 +108,32 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
     exports["_strtoui64"] = strto64Export(false);
     exports["_strtoi64"] = strto64Export(true);
 
-    exports["strcpy_s"] = (_c, _m, a) => {
-        const dst = (a[0] ?? 0) >>> 0;
-        const size = (a[1] ?? 0) >>> 0;
-        const src = (a[2] ?? 0) >>> 0;
-        if (!dst || !src) return EINVAL;
-        if (size === 0) return EINVAL;
-        const s = host.readCString(src, MAX_STR);
-        // On overflow the secure forms leave the destination EMPTY rather than truncated —
-        // a truncated path or key read as valid is exactly what they exist to prevent.
-        if (s.length + 1 > size) { Mem.writeUint8(dst, 0); host.setErrno(ERANGE); return ERANGE; }
-        host.writeCString(dst, s);
+    /**
+     * Copies the text at `src` to `at` inside the buffer dst[0, size). On overflow the secure forms
+     * leave the destination EMPTY rather than truncated: a truncated path or key read as valid is
+     * exactly what they exist to prevent.
+     */
+    const copyChecked = (dst: number, size: number, at: number, src: number): number => {
+        const room = dst + size - at;
+        const length = src ? Mem.cStringEnd(src, room) - src : 0;
+        const error = !src || room === 0 ? EINVAL : length === room ? ERANGE : 0;
+        if (error) { Mem.writeUint8(dst, 0); host.setErrno(error); return error; }
+        if (length) Mem.memmove(at, src, length);
+        Mem.writeUint8(at + length, 0);
         return 0;
     };
 
+    exports["strcpy_s"] = (_c, _m, a) => {
+        const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
+        if (!dst || !size) { host.setErrno(EINVAL); return EINVAL; }
+        return copyChecked(dst, size, dst, (a[2] ?? 0) >>> 0);
+    };
+
+    // A destination without a terminator inside its size has no room left: EINVAL.
     exports["strcat_s"] = (_c, _m, a) => {
-        const dst = (a[0] ?? 0) >>> 0;
-        const size = (a[1] ?? 0) >>> 0;
-        const src = (a[2] ?? 0) >>> 0;
-        if (!dst || !src || size === 0) return EINVAL;
-        const head = host.readCString(dst, size);
-        const tail = host.readCString(src, MAX_STR);
-        if (head.length + tail.length + 1 > size) { Mem.writeUint8(dst, 0); host.setErrno(ERANGE); return ERANGE; }
-        host.writeCString(dst, head + tail);
-        return 0;
+        const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
+        if (!dst || !size) { host.setErrno(EINVAL); return EINVAL; }
+        return copyChecked(dst, size, Mem.cStringEnd(dst, size), (a[2] ?? 0) >>> 0);
     };
 
     /**

@@ -18,7 +18,7 @@ import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { VaListReader, encodeAnsi, formatCLazy } from "./crt-format";
 import type { PrintfDialect } from "./crt-format-number";
-import { countScanfSlots, scanfCore } from "./crt-scanf";
+import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { invokeGuestVoidChain } from "./crt-callback-chain";
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
@@ -199,7 +199,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
     };
 
     /** The shared body of __stdio_common_vsscanf/vswscanf. */
-    const commonScanf = (input: string, formatPtr: number, wide: boolean, argList: number, options: number): number => {
+    const commonScanf = (input: { text: string; more?: () => string }, formatPtr: number, wide: boolean, argList: number, options: number): number => {
         const format = wide ? host.readWString(formatPtr, MAX_WIDE_CHARS) : readFormat(formatPtr);
         // scanfCore takes its assignment targets from an argument ARRAY; a va_list is a
         // pointer to the same slots, so walk it into one rather than fork the parser.
@@ -208,7 +208,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const secure = (options & SCANF_SECURECRT) !== 0;
         const maxSlots = countScanfSlots(format, secure);
         for (let i = 0; i < maxSlots; i++) slots.push(reader.nextUint32() >>> 0);
-        const { assigned, eof } = scanfCore(input, format, slots, 0, secure);
+        const { assigned, eof } = scanfCore(input.text, format, slots, 0, secure, input.more);
         return eof && assigned === 0 ? -1 : assigned;
     };
 
@@ -218,7 +218,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!inputPtr || !formatPtr) { host.setErrno(EINVAL); return -1; }
-        return commonScanf(readFormat(inputPtr), formatPtr, false, argList, options);
+        return commonScanf(scanfText(inputPtr, MAX_FORMAT_CHARS), formatPtr, false, argList, options);
     };
 
     exports["__stdio_common_vswscanf"] = (_ctx, _mem, args) => {
@@ -227,7 +227,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!inputPtr || !formatPtr) { host.setErrno(EINVAL); return -1; }
-        return commonScanf(host.readWString(inputPtr, MAX_WIDE_CHARS), formatPtr, true, argList, options);
+        return commonScanf({ text: host.readWString(inputPtr, MAX_WIDE_CHARS) }, formatPtr, true, argList, options);
     };
 
     // The `_iob` array is opaque in the UCRT: a FILE* is only ever obtained through

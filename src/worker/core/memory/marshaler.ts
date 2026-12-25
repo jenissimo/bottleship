@@ -2,8 +2,8 @@
 // Handles data translation between x86 memory and JS objects
 
 import { MemoryGuard } from "./mem-guard";
-import { EmulatorConfig, getCodePageDecoder, encodeAnsiString } from "../emulator-config-manager";
-import { asBufferSource } from "../../../dom-buffer";
+import { EmulatorConfig, encodeAnsiString } from "../emulator-config-manager";
+import { decodeAnsi } from "./ansi-text";
 
 export interface StructField {
     name: string;
@@ -109,8 +109,7 @@ export class Marshaler {
         let end = address;
         while (end < memory.length && memory[end] !== 0) end++;
         if (end === address) return '';
-        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-            .decode(asBufferSource(memory.subarray(address, end)));
+        return decodeAnsi(memory.subarray(address, end));
     }
 
     /** At most `count` ANSI bytes, stopping at a NUL inside them: a counted string such as
@@ -121,8 +120,7 @@ export class Marshaler {
         let end = address;
         while (end < limit && memory[end] !== 0) end++;
         if (end === address) return '';
-        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-            .decode(asBufferSource(memory.subarray(address, end)));
+        return decodeAnsi(memory.subarray(address, end));
     }
 
     static readStringW(memory: Uint8Array, address: number): string {

@@ -2,10 +2,11 @@
  * What differs between the narrow and the wide form of a checked CRT function: how a unit is
  * read and written, and how text is stored. Each function is written once over a CrtText.
  */
-import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
+import { decodeAnsi } from "../core/memory/ansi-text";
+import { Mem } from "../core/memory/mem-accessor";
 import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkResult } from "../core/thunking/thunk-dispatcher";
-import { crtFaultAddress, readCrtUint16, readCrtUint8, writeCrtBytes, writeCrtUint16, writeCrtUint8 } from "./crt-guest-access";
+import { crtFaultAddress, crtReadableTo, readCrtUint16, readCrtUint8, writeCrtBytes, writeCrtUint16, writeCrtUint8 } from "./crt-guest-access";
 import { CrtReadFault, readCrtWString } from "./crt-checked-strings";
 import { encodeAnsi } from "./crt-format";
 
@@ -22,14 +23,17 @@ export interface CrtText {
 
 export function readCrtCString(ptr: number, maxBytes: number): string {
     if (!ptr) return "";
-    const limit = Math.max(1, maxBytes >>> 0), bytes: number[] = [];
-    for (let i = 0; i < limit; i++) {
-        const address = ptr + i, byte = readCrtUint8(address);
-        if (byte === null) throw new CrtReadFault(address);
-        if (byte === 0) break;
-        bytes.push(byte);
+    const stop = ptr + Math.max(1, maxBytes >>> 0);
+    let end = ptr;
+    while (end < stop) {
+        const run = Math.min(stop, crtReadableTo(end, 1));
+        end = Mem.cStringEnd(end, run - end);
+        if (end < run || run === 0) {
+            if (readCrtUint8(end) === null) throw new CrtReadFault(end);
+            break;
+        }
     }
-    return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(new Uint8Array(bytes));
+    return end > ptr ? decodeAnsi(Mem.readBytes(ptr, end - ptr)!) : "";
 }
 
 export const NARROW: CrtText = {

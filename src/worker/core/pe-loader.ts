@@ -23,6 +23,7 @@ import { EmulatorConfig } from './emulator-config-manager';
 import { installCw3220Stdio } from '../modules/cw3220/cw3220-stdio';
 import { writeHeapSlabStubs } from '../modules/kernel32/heap-slab-stubs';
 import { writeCrtSlabStubs, writeCaseFoldStubs } from '../modules/crt-slab-stubs';
+import { CRT_CHAR_STUB_EXPORTS, writeCrtCharStubs, type CrtCharStubs } from '../modules/crt-char-stubs';
 import { writeCrtMathStubs, type CrtMathStubs, type CrtMathStubName } from '../modules/crt-math-stubs';
 import { writeLocaleStubs, resetLocaleInlineStubs, type LocaleInlineStubs } from '../modules/kernel32/locale-stubs';
 import { serializeLocaleStubTable, writeLocaleStubDestLimit } from '../modules/kernel32/locale-data';
@@ -82,6 +83,7 @@ export interface InlineStubState {
     mbwc: MbwcInlineStubs | null;
     mbwcDeclined: boolean;
     math: CrtMathStubs | null;
+    chars: CrtCharStubs | null;
     teb: TebInlineStubs | null;
     sync: SyncInlineStubs | null;
 }
@@ -278,6 +280,9 @@ export class PELoader {
      */
     private mathInlineStubs: CrtMathStubs | null = null;
 
+    /** Guest x86 for the per-character CRT calls; see crt-char-stubs writeCrtCharStubs. */
+    private charInlineStubs: CrtCharStubs | null = null;
+
     /** Trap-free kernel32 LastError/TLS/FLS accessors over the TEB. Emitted on the first
      *  kernel32 import; see kernel32/teb-stubs writeTebStubs. */
     private tebInlineStubs: TebInlineStubs | null = null;
@@ -347,7 +352,7 @@ export class PELoader {
         return structuredClone({
             heap: this.heapInlineStubs, crt: this.crtInlineStubs, caseFold: this.caseFoldInlineStubs,
             locale: this.localeInlineStubs, mbwc: this.mbwcInlineStubs, mbwcDeclined: this.mbwcStubsDeclined,
-            math: this.mathInlineStubs, teb: this.tebInlineStubs, sync: this.syncInlineStubs,
+            math: this.mathInlineStubs, chars: this.charInlineStubs, teb: this.tebInlineStubs, sync: this.syncInlineStubs,
         });
     }
 
@@ -360,6 +365,7 @@ export class PELoader {
         this.mbwcInlineStubs = saved.mbwc;
         this.mbwcStubsDeclined = saved.mbwcDeclined;
         this.mathInlineStubs = saved.math;
+        this.charInlineStubs = saved.chars ?? null;
         this.tebInlineStubs = saved.teb ?? null;
         this.syncInlineStubs = saved.sync ?? null;
         const scheduler = System.getInstance().scheduler;
@@ -401,6 +407,7 @@ export class PELoader {
         this.mbwcStubsDeclined = false;
         resetMbwcInlineStubs();
         this.mathInlineStubs = null;
+        this.charInlineStubs = null;
         this.tebInlineStubs = null;
         this.syncInlineStubs = null;
         hypercallDataManager.setTebStubsBound(false);
@@ -2015,6 +2022,20 @@ export class PELoader {
                     }
                 }
 
+                // One-time guest x86 for the per-character CRT calls (is*, abs, strspn and its kin).
+                // DEFAULT-ON; set window.__noCrtCharStubs=true BEFORE loading a game for an A/B.
+                if (PELoader.CRT_SLAB_MODULES.has(dllName) && !this.charInlineStubs
+                    && !(globalThis as { __noCrtCharStubs?: boolean }).__noCrtCharStubs) {
+                    const process = System.getInstance().process;
+                    const msvcrt = process?.getModule?.('msvcrt') as { getCtypeTableAddr?: () => number } | undefined;
+                    const table = msvcrt?.getCtypeTableAddr?.();
+                    if (process?.thunkMemoryManager && table) {
+                        this.charInlineStubs = writeCrtCharStubs(process.thunkMemoryManager.stubAllocator, this.getMemory, table);
+                    } else {
+                        Logger.warn(LogCategory.SYSTEM, `[PE] CRT character stubs skipped for ${dllName}: ctype table ${table}`);
+                    }
+                }
+
                 // One-time native x86 micro-thunks for the pure-compute CRT math imports.
                 // DEFAULT-ON; set window.__noCrtMathStubs=true BEFORE loading a game to force
                 // the OUT-trap/hypercall path back on for an A/B. Global toggle, not a per-game
@@ -2096,6 +2117,11 @@ export class PELoader {
                         if (this.caseFoldInlineStubs && PELoader.CRT_SLAB_MODULES.has(dllName)) {
                             if (funcKey === 'tolower') inlineTarget = this.caseFoldInlineStubs.tolowerStub;
                             else if (funcKey === 'toupper') inlineTarget = this.caseFoldInlineStubs.toupperStub;
+                        }
+                        // Per-character CRT calls: answered in guest code.
+                        if (this.charInlineStubs && PELoader.CRT_SLAB_MODULES.has(dllName)) {
+                            const field = CRT_CHAR_STUB_EXPORTS.get(funcKey);
+                            if (field) inlineTarget = this.charInlineStubs[field];
                         }
                         // TEB accessors: answered in guest code through FS.
                         if (this.tebInlineStubs && dllName === 'kernel32'

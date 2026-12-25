@@ -204,6 +204,20 @@ export class Mem {
         return mem.subarray(address, address + length);
     }
 
+    /**
+     * Where the zero-terminated bytes at `address` end: at the terminator, at the first byte that
+     * cannot be read, or after `limit` bytes.
+     */
+    static cStringEnd(address: number, limit: number): number {
+        const mem = this.getMemory();
+        if (!mem || address < 0) return address;
+        const stop = Math.min(address + limit, mem.length);
+        let at = address;
+        if (this.validateRange || this.dataRoutes) while (at < stop && this.readUint8(at)) at++;
+        else while (at < stop && mem[at] !== 0) at++;
+        return at;
+    }
+
     static readInt32(address: number): number | null {
         const mem = this.ensure(address, 4, "r", "Mem.readInt32", "read");
         if (!mem) return null;

@@ -19,10 +19,11 @@ import { CI_X87_LEAVES, x87LeafThunk } from "./crt-math";
 const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_CIpow"]);
 
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared, variadicArgs } from "./crt-format";
-import { countScanfConversions, scanfCore } from "./crt-scanf";
+import { countScanfConversions, scanfCore, scanfText } from "./crt-scanf";
 import { getCodePageDecoder, getAnsiCodePage } from "./codepage-utils";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { asBufferSource } from "../../dom-buffer";
+import { readAnsi } from "../core/memory/ansi-text";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { ensureNativeQsort } from "./crt-qsort";
@@ -543,10 +544,10 @@ export class Crtdll implements IModule {
         if (!inputPtr || !fmtPtr) return 0;
         // Delegate to the shared faithful scanf core (crt-scanf.ts) so crtdll and msvcrt behave
         // identically — width/'*'/length-modifiers/scansets/literal matching all handled there.
-        const input = this.readCString(inputPtr, 0x100000);
+        const input = scanfText(inputPtr, 0x100000);
         const format = this.readCString(fmtPtr, 0x100000);
         const targets = Array.from({ length: countScanfConversions(format) }, () => reader.nextUint32() >>> 0);
-        const { assigned, eof } = scanfCore(input, format, targets, 0);
+        const { assigned, eof } = scanfCore(input.text, format, targets, 0, false, input.more);
         return eof && assigned === 0 ? -1 : assigned;
     }
 
@@ -1126,16 +1127,7 @@ export class Crtdll implements IModule {
     // ==================== Helpers ====================
 
     private readCString(ptr: number, maxLen: number): string {
-        if (!ptr) return "";
-        const limit = Math.max(1, maxLen >>> 0);
-        const bytes: number[] = [];
-        for (let i = 0; i < limit; i++) {
-            const b = Mem.readUint8(ptr + i);
-            if (b === null || b === 0) break;
-            bytes.push(b);
-        }
-        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-            .decode(new Uint8Array(bytes));
+        return ptr ? readAnsi(ptr, Math.max(1, maxLen >>> 0)) : "";
     }
 
     private writeCString(ptr: number, value: string): void {

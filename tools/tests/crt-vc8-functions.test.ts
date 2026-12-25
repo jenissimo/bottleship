@@ -348,7 +348,7 @@ describe("small functions", () => {
     test("isgraph is every printing character except the space", () => {
         const graph = Array.from({ length: 128 }, (_, c) => c).filter((c) => call("isgraph", c));
         expect(graph).toEqual(Array.from({ length: 0x7e - 0x20 }, (_, i) => 0x21 + i));
-        expect([call("iswgraph", 0x41), call("iswgraph", 0x20)]).toEqual([1, 0]);
+        expect([call("iswgraph", 0x41), call("iswgraph", 0x20)]).toEqual([0x101, 0]); // _UPPER | _ALPHA
     });
 
     test("the small-block heap threshold rounds up to 16 and has a limit", () => {

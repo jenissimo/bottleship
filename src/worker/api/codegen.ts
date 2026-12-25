@@ -18,7 +18,7 @@ import {
 } from "./types";
 import { System } from "../core/system";
 import { Logger, LogCategory } from "../core/logger";
-import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
+import { decodeAnsi } from "../core/memory/ansi-text";
 import { asBufferSource } from "../../dom-buffer";
 import { toPlainGuestMemory } from "../core/memory/guest-memory";
 
@@ -393,8 +393,7 @@ export function readString(mem: Uint8Array, ptr: number): string {
     const len = mem.length;
     let end = ptr;
     while (mem[end] !== 0 && end < len) end++;
-    return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-        .decode(asBufferSource(mem.subarray(ptr, end)));
+    return decodeAnsi(mem.subarray(ptr, end));
 }
 
 /**

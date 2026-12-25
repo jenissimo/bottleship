@@ -225,7 +225,7 @@ export function registerCoreParticipants(): void {
     });
     const moduleImages = moduleImagesHooks(() => ({ registry: process().moduleRegistry, loader: process().loader }));
     savestateParticipants.add({
-        id: 'module-images', version: 4, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
+        id: 'module-images', version: 5, order: 7, schema: schema(MODULE_IMAGES_SCHEMA),
         migrations: {
             2: {
                 schemaHash: '1bddd228a57c6e8c',
@@ -233,6 +233,8 @@ export function registerCoreParticipants(): void {
             },
             // v4 added the sync stubs; a session without them emits its own.
             3: { schemaHash: 'f34a9f3e18dd9b62', migrate: s => s },
+            // v5 added the character stubs, in the same way.
+            4: { schemaHash: 'cff2bde106adeef1', migrate: s => s },
         },
         capture: (ctx) => refusing('module images', () => moduleImages.capture(ctx)),
         verify: moduleImages.verify,
