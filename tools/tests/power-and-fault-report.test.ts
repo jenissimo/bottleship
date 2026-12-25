@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { faultrepModule } from "../../src/worker/api/faultrep.api";
 import { powrprofModule } from "../../src/worker/api/powrprof.api";
 import { shlwapiModule } from "../../src/worker/api/shlwapi.api";
 import { GUEST_CPU_MHZ, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { System } from "../../src/worker/core/system";
 import { Faultrep } from "../../src/worker/modules/faultrep";
 import { Powrprof } from "../../src/worker/modules/powrprof";
 import { Shlwapi } from "../../src/worker/modules/shlwapi";
@@ -52,6 +53,63 @@ describe("POWRPROF", () => {
     test("declares the stdcall ABI", () => {
         const args = (name: string) => powrprofModule.functions.find((f) => f.name === name)?.params.length;
         expect([args("CallNtPowerInformation"), args("GetPwrCapabilities")]).toEqual([5, 1]);
+        expect(["GetActivePwrScheme", "SetActivePwrScheme", "ReadProcessorPwrScheme", "WriteProcessorPwrScheme"].map(args)).toEqual([1, 3, 2, 2]);
+    });
+});
+
+describe("POWRPROF power schemes", () => {
+    const powrprof = new Powrprof();
+    powrprof.initialize({} as never);
+    const system = System.getInstance();
+    const oldScheduler = system.scheduler;
+    let lastError = 0;
+    beforeAll(() => { system.scheduler = { setLastError: (code: number) => { lastError = code; } } as never; });
+    afterAll(() => { system.scheduler = oldScheduler; system.registry.reset(); });
+    beforeEach(() => { lastError = 0; system.registry.reset(); });
+
+    test("the active scheme is the one that can be read and set", () => {
+        expect(call(powrprof, "GetActivePwrScheme", OUT)).toBe(1);
+        const scheme = new DataView(mem.buffer).getUint32(OUT, true);
+        expect(call(powrprof, "SetActivePwrScheme", scheme, 0, 0)).toBe(1);
+        expect(call(powrprof, "ReadProcessorPwrScheme", scheme, OUT)).toBe(1);
+        expect(lastError).toBe(0);
+    });
+
+    test("an unknown scheme and a missing buffer fail with the reason", () => {
+        for (const [name, ...args] of [["SetActivePwrScheme", 7, 0, 0], ["ReadProcessorPwrScheme", 7, OUT], ["WriteProcessorPwrScheme", 7, OUT]] as const) {
+            lastError = 0;
+            expect(call(powrprof, name, ...args)).toBe(0);
+            expect(lastError).toBe(2);
+        }
+        for (const [name, ...args] of [["GetActivePwrScheme", 0], ["ReadProcessorPwrScheme", 0, 0], ["WriteProcessorPwrScheme", 0, 0]] as const) {
+            lastError = 0;
+            expect(call(powrprof, name, ...args)).toBe(0);
+            expect(lastError).toBe(87);
+        }
+        expect(mem[OUT]).toBe(0xcc);
+    });
+
+    test("MACHINE_PROCESSOR_POWER_POLICY holds a 76-byte policy for mains and one for battery", () => {
+        expect(call(powrprof, "ReadProcessorPwrScheme", 0, OUT)).toBe(1);
+        const view = new DataView(mem.buffer, OUT);
+        expect(view.getUint32(0, true)).toBe(1);
+        for (const [at, throttle] of [[4, 0], [80, 3]] as const) {
+            expect(view.getUint32(at, true)).toBe(1);        // Revision
+            expect(view.getUint8(at + 4)).toBe(throttle);    // DynamicThrottle
+            expect(view.getUint32(at + 12, true)).toBe(1);   // PolicyCount
+        }
+        expect(mem[OUT + 155]).toBe(0);
+        expect(mem[OUT + 156]).toBe(0xcc);
+    });
+
+    test("a written processor policy is read back", () => {
+        call(powrprof, "ReadProcessorPwrScheme", 0, OUT);
+        mem[OUT + 8] = 1;    // PO_THROTTLE_CONSTANT on mains
+        mem[OUT + 155] = 0xab;
+        const written = mem.slice(OUT, OUT + 156);
+        expect(call(powrprof, "WriteProcessorPwrScheme", 0, OUT)).toBe(1);
+        expect(call(powrprof, "ReadProcessorPwrScheme", 0, OUT + 0x100)).toBe(1);
+        expect(mem.slice(OUT + 0x100, OUT + 0x100 + 156)).toEqual(written);
     });
 });
 

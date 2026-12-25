@@ -1,0 +1,207 @@
+{
+  "source": "wine .spec (arity only)",
+  "generated": "2026-12-25T13:47:37.409Z",
+  "module": "pdh",
+  "functions": [
+    {
+      "name": "PdhAddCounterA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhAddCounterW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhAddEnglishCounterA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhAddEnglishCounterW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhBindInputDataSourceA",
+      "argCount": 2
+    },
+    {
+      "name": "PdhBindInputDataSourceW",
+      "argCount": 2
+    },
+    {
+      "name": "PdhCalculateCounterFromRawValue",
+      "argCount": 5
+    },
+    {
+      "name": "PdhCloseQuery",
+      "argCount": 1
+    },
+    {
+      "name": "PdhCollectQueryData",
+      "argCount": 1
+    },
+    {
+      "name": "PdhCollectQueryDataEx",
+      "argCount": 3
+    },
+    {
+      "name": "PdhCollectQueryDataWithTime",
+      "argCount": 2
+    },
+    {
+      "name": "PdhConnectMachineA",
+      "argCount": 1
+    },
+    {
+      "name": "PdhEnumObjectItemsA",
+      "argCount": 9
+    },
+    {
+      "name": "PdhEnumObjectItemsW",
+      "argCount": 9
+    },
+    {
+      "name": "PdhEnumObjectsA",
+      "argCount": 6
+    },
+    {
+      "name": "PdhEnumObjectsW",
+      "argCount": 6
+    },
+    {
+      "name": "PdhExpandCounterPathA",
+      "argCount": 3
+    },
+    {
+      "name": "PdhExpandCounterPathW",
+      "argCount": 3
+    },
+    {
+      "name": "PdhExpandWildCardPathA",
+      "argCount": 5
+    },
+    {
+      "name": "PdhExpandWildCardPathW",
+      "argCount": 5
+    },
+    {
+      "name": "PdhGetCounterInfoA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhGetCounterInfoW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhGetCounterTimeBase",
+      "argCount": 2
+    },
+    {
+      "name": "PdhGetDllVersion",
+      "argCount": 1
+    },
+    {
+      "name": "PdhGetFormattedCounterArrayA",
+      "argCount": 5
+    },
+    {
+      "name": "PdhGetFormattedCounterArrayW",
+      "argCount": 5
+    },
+    {
+      "name": "PdhGetFormattedCounterValue",
+      "argCount": 4
+    },
+    {
+      "name": "PdhGetLogFileTypeA",
+      "argCount": 2
+    },
+    {
+      "name": "PdhGetLogFileTypeW",
+      "argCount": 2
+    },
+    {
+      "name": "PdhGetRawCounterArrayA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhGetRawCounterArrayW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhGetRawCounterValue",
+      "argCount": 3
+    },
+    {
+      "name": "PdhLookupPerfIndexByNameA",
+      "argCount": 3
+    },
+    {
+      "name": "PdhLookupPerfIndexByNameW",
+      "argCount": 3
+    },
+    {
+      "name": "PdhLookupPerfNameByIndexA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhLookupPerfNameByIndexW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhMakeCounterPathA",
+      "argCount": 4
+    },
+    {
+      "name": "PdhMakeCounterPathW",
+      "argCount": 4
+    },
+    {
+      "name": "PdhOpenQuery",
+      "argCount": 3
+    },
+    {
+      "name": "PdhOpenQueryA",
+      "argCount": 3
+    },
+    {
+      "name": "PdhOpenQueryW",
+      "argCount": 3
+    },
+    {
+      "name": "PdhRemoveCounter",
+      "argCount": 1
+    },
+    {
+      "name": "PdhSetCounterScaleFactor",
+      "argCount": 2
+    },
+    {
+      "name": "PdhSetDefaultRealTimeDataSource",
+      "argCount": 1
+    },
+    {
+      "name": "PdhValidatePathA",
+      "argCount": 1
+    },
+    {
+      "name": "PdhValidatePathExA",
+      "argCount": 2
+    },
+    {
+      "name": "PdhValidatePathExW",
+      "argCount": 2
+    },
+    {
+      "name": "PdhValidatePathW",
+      "argCount": 1
+    },
+    {
+      "name": "PdhVbAddCounter",
+      "argCount": 3
+    },
+    {
+      "name": "PdhVbGetDoubleCounterValue",
+      "argCount": 2
+    }
+  ]
+}

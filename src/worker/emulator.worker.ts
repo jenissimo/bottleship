@@ -139,6 +139,7 @@ import { Winspool } from "./modules/winspool";
 import { Dwmapi } from "./modules/dwmapi";
 import { Riched32 } from "./modules/riched32";
 import { Wtsapi32 } from "./modules/wtsapi32";
+import { Pdh } from "./modules/pdh";
 import { Powrprof } from "./modules/powrprof";
 import { Faultrep } from "./modules/faultrep";
 import { Secur32 } from "./modules/secur32";
@@ -2957,6 +2958,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const dwmapi = new Dwmapi();
       const riched32 = new Riched32();
       const wtsapi32 = new Wtsapi32();
+      const pdh = new Pdh();
       const powrprof = new Powrprof();
       const faultrep = new Faultrep();
       const secur32 = new Secur32();
@@ -3045,6 +3047,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       dwmapi.initialize(process);
       riched32.initialize(process);
       wtsapi32.initialize(process);
+      pdh.initialize(process);
       powrprof.initialize(process);
       faultrep.initialize(process);
       secur32.initialize(process);
@@ -3130,6 +3133,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(dwmapi.name, dwmapi);
       process.registerModule(riched32.name, riched32);
       process.registerModule(wtsapi32.name, wtsapi32);
+      process.registerModule(pdh.name, pdh);
       process.registerModule(powrprof.name, powrprof);
       process.registerModule(faultrep.name, faultrep);
       process.registerModule(secur32.name, secur32);
@@ -3218,6 +3222,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(dwmapi.name, dwmapi.exports);
       process.dispatcher.registerModule(riched32.name, riched32.exports);
       process.dispatcher.registerModule(wtsapi32.name, wtsapi32.exports);
+      process.dispatcher.registerModule(pdh.name, pdh.exports);
       process.dispatcher.registerModule(powrprof.name, powrprof.exports);
       process.dispatcher.registerModule(faultrep.name, faultrep.exports);
       process.dispatcher.registerModule(secur32.name, secur32.exports);

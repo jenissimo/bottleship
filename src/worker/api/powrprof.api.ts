@@ -15,5 +15,9 @@ export const powrprofModule: ModuleDescriptor = {
             u32("level"), ptr("input", "in"), u32("inputLength"), ptr("output", "out"), u32("outputLength"),
         ]),
         makeFunc("GetPwrCapabilities", [ptr("capabilities", "out")], { onUnimplemented: "zero" }),
+        makeFunc("GetActivePwrScheme", [ptr("id", "out")], { onUnimplemented: "zero" }),
+        makeFunc("SetActivePwrScheme", [u32("id"), ptr("globalPolicy", "in"), ptr("policy", "in")], { onUnimplemented: "zero" }),
+        makeFunc("ReadProcessorPwrScheme", [u32("id"), ptr("policy", "out")], { onUnimplemented: "zero" }),
+        makeFunc("WriteProcessorPwrScheme", [u32("id"), ptr("policy", "in")], { onUnimplemented: "zero" }),
     ],
 };
