@@ -4968,8 +4968,21 @@ export class ThunkDispatcher {
         return this.thunkGenerator.findStubsByName(dllName, functionName);
     }
 
+    /**
+     * May the handler of `functionName` serve this stub? The name lookup also finds `exit` for
+     * `_exit` and `strftime` for `_Strftime`, which are different functions: such a stub is only
+     * for the handler of its own name, when there is one.
+     */
+    private servesStub(stub: ThunkStub, dllName: string, functionName: string): boolean {
+        const own = `${stub.dllName}:${stub.functionName}`.toLowerCase();
+        if (own === `${dllName}:${functionName}`.toLowerCase()) return true;
+        const id = stub.functionId;
+        const bound = id < MAX_THUNK_ID && this.dispatchTable[id] ? this.namesTable[id] : null;
+        return bound?.toLowerCase() !== own && !this.pendingRegistrations.has(own);
+    }
+
     register(dllName: string, functionName: string, impl: ThunkImplementation): void {
-        const stub = this.findStubsByName(dllName, functionName)[0];
+        const stub = this.findStubsByName(dllName, functionName).find(s => this.servesStub(s, dllName, functionName));
 
         if (stub) {
             const id = stub.functionId;
@@ -4985,9 +4998,10 @@ export class ThunkDispatcher {
 
                 hypercallDataManager.registerFunction(dllName, functionName, id);
 
-                // Remove from pending if it was there
+                // A handler that only stands in for another name still waits for its own.
                 const key = `${dllName}:${functionName}`.toLowerCase();
-                this.pendingRegistrations.delete(key);
+                if (stub.functionName.toLowerCase() === functionName.toLowerCase()) this.pendingRegistrations.delete(key);
+                else this.pendingRegistrations.set(key, { impl, dllName, functionName });
             } else {
                 Logger.error(LogCategory.THUNK, `Thunk ID ${id} out of bounds for table`);
             }
@@ -9350,7 +9364,7 @@ export class ThunkDispatcher {
             }
             for (const stub of matchingStubs) {
                 const id = stub.functionId;
-                if (id < MAX_THUNK_ID) {
+                if (id < MAX_THUNK_ID && this.servesStub(stub, pending.dllName, pending.functionName)) {
                     this.dispatchTable[id] = pending.impl;
                     this.defWndProcCache[id] = 0;
                     this.argCountsTable[id] = stub.argCount ?? DEFAULT_ARGS_COUNT;
