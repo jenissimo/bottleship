@@ -1,4 +1,5 @@
 import { canPresentWithWebGL2 } from "./webgl2-support";
+import { withGpuTimeout } from "./gpu-timeout";
 // Capability-based browser-support gate for the host shell.
 
 export type BrowserSupportInfo = {
@@ -135,7 +136,7 @@ export async function probeWebGPU(): Promise<WebGPUProbeResult> {
   const gpu = (navigator as Navigator & { gpu: GPU }).gpu;
   let adapter: GPUAdapter | null = null;
   try {
-    adapter = await gpu.requestAdapter();
+    adapter = await withGpuTimeout("requestAdapter()", gpu.requestAdapter());
   } catch (e) {
     return {
       ok: false,
@@ -156,7 +157,7 @@ export async function probeWebGPU(): Promise<WebGPUProbeResult> {
   const info = await readAdapterInfo(adapter);
   try {
     // Mirror the backend: no required features so we test exactly what it would accept.
-    const device = await adapter.requestDevice();
+    const device = await withGpuTimeout("requestDevice()", adapter.requestDevice());
     device.destroy?.();
   } catch (e) {
     return {
