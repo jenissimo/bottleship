@@ -4,7 +4,7 @@ import { disposeEffectParameters } from '../../src/worker/modules/d3dx9/effect-l
 import { bindSharedParameters, createEffectPool, resetEffectPools } from '../../src/worker/modules/d3dx9/effect-pool';
 import { EffectParamClass, EffectParamType, registerEffectInstance, resetEffectInstances, type EffectInstance, type EffectParameter } from '../../src/worker/modules/d3dx9/effect-state';
 import { setObjectParam } from '../../src/worker/modules/d3dx9/effect-values';
-import { getComRefCount, releaseComRef, trackComObject, forgetComObject } from '../../src/worker/modules/d3d9/com-refs';
+import { getComRefCount, releaseComRef, trackComObject, forgetComObject, unpinGuestRefcountStoreForTests } from '../../src/worker/modules/d3d9/com-refs';
 import { textureMeta } from '../../src/worker/modules/d3d9/resource-registry';
 import { volumeTextureResources } from '../../src/worker/modules/d3d9/volume-resources';
 
@@ -21,6 +21,7 @@ function instance(parameters: EffectParameter[], poolPtr = 0): EffectInstance {
 beforeEach(() => {
     before = flags.__d3d9MirrorRefcount;
     flags.__d3d9MirrorRefcount = true;
+    unpinGuestRefcountStoreForTests();
     for (const p of [DEFAULT, MANAGED, VOLUME]) trackComObject(p);
     textureMeta.set(DEFAULT, { width: 4, height: 4, levels: 1, usage: 1, pool: 0, format: 21 });
     textureMeta.set(MANAGED, { width: 4, height: 4, levels: 1, usage: 0, pool: 1, format: 21 });
