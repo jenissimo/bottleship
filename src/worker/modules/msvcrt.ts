@@ -91,7 +91,7 @@ export const MSVCRT_BOOT_ADDRESSES = [
     'errnoAddr', 'pctypeVarAddr', 'pctypeTableAddr', 'caseLowerTableAddr', 'caseUpperTableAddr', 'mbCurMaxAddr', 'fmodeAddr',
     'commodeAddr', 'acmdlnAddr', 'arg0Addr', 'argvVectorAddr', 'argcAddr', 'argvPtrVarAddr', 'dosErrnoAddr', 'mbctypeAddr',
     'ehPrologAddr', 'environVarAddr', 'iobAddr', 'pioinfoAddr', 'badioinfoAddr', 'lcCodepageAddr', 'osVerVarsAddr',
-    'acmdlnVarAddr', 'adjustFdivAddr', 'encodedNullAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr',
+    'acmdlnVarAddr', 'adjustFdivAddr', 'hugeValAddr', 'qsortCodeAddr', 'bsearchCodeAddr',
 ] as const;
 
 export const MSVCRT_FIELDS = {
@@ -104,7 +104,7 @@ export const MSVCRT_FIELDS = {
     newHandlerPtr: 'save', newMode: 'save', strerrorBuf: 'save', lockTable: 'save', timezoneState: 'derive', temporaryFiles: 'transient', crtDbgFlag: 'save',
     controlFpDnBits: 'save', tempnamCounter: 'save', exitHandlers: 'save', exitChainRunning: 'transient', fdNext: 'save', fds: 'save',
     fdHandles: 'transient', handleFds: 'transient', dbgStrCap: 'transient', acmdlnVarAddr: 'derive', adjustFdivAddr: 'derive',
-    encodedNullAddr: 'derive', hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
+    hugeValAddr: 'derive', qsortCodeAddr: 'derive', bsearchCodeAddr: 'derive', crtAllocations: 'save',
     localeAddr: 'save', currentLocale: 'save', lconvAddr: 'save', fileStreams: 'save', nextFilePtr: 'save', useRealFileStructs: 'save',
     sbhThreshold: 'save', stringState: 'host', vc9AbiState: 'host', signalState: 'host',
 } as const satisfies Record<string, FieldPolicy>;
@@ -314,7 +314,6 @@ export class Msvcrt implements IModule {
     private static readonly STACK_WCSCPY_HARD_CAP_CHARS = 260;
     private acmdlnVarAddr = 0;   // 4-byte pointer-to-string: *acmdlnVarAddr → acmdlnAddr (string data)
     private adjustFdivAddr = 0;  // 4-byte int variable (value 0 = no FDIV bug)
-    private encodedNullAddr = 0; // VC9 _encoded_null DATA export (encoded NULL pointer cookie)
     private hugeValAddr = 0;     // _HUGE DATA export (8-byte double, DBL_MAX)
     private qsortCodeAddr = 0;
     private bsearchCodeAddr = 0;
@@ -1404,14 +1403,6 @@ export class Msvcrt implements IModule {
         if (this.ehPrologAddr) {
             tg.registerDataExport("msvcrt", "_EH_prolog", this.ehPrologAddr);
         }
-
-        // VC9 _encoded_null — DATA import used by msvcr90-linked DLLs (e.g. lgvid.dll).
-        if (this.encodedNullAddr === 0) {
-            this.encodedNullAddr = this.process.memory.alloc(4, "THUNK_DATA", "rw");
-            Mem.writeUint32(this.encodedNullAddr, 0);
-        }
-        tg.registerDataExport("msvcrt", "_encoded_null", this.encodedNullAddr);
-        tg.registerDataExport("msvcr90", "_encoded_null", this.encodedNullAddr);
 
         // Native x86 qsort (insertion sort) — shared with crtdll
         if (this.qsortCodeAddr === 0) {

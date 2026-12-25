@@ -616,6 +616,7 @@ export const msvcrtModule: ModuleDescriptor = {
         makeFunc("_invoke_watson", 0),
         makeFunc("_encode_pointer", 1),
         makeFunc("_decode_pointer", 1),
+        makeFunc("_encoded_null", 0),
         makeFunc("_lock", 1),
         makeFunc("_unlock", 1),
         // (cookie, check_cookie, rec, frame, context, dispatcher) — SIX, not the four of

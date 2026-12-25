@@ -323,7 +323,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 4, schemaHash: "f8ff0162359e90e0" });
+        expect(schema).toEqual({ version: 4, schemaHash: "b1242f7b447a004f" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {

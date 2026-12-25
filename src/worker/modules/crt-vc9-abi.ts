@@ -55,6 +55,8 @@ export function registerVc9AbiExports(exports: Record<string, ThunkImplementatio
     exports["_configthreadlocale"] = () => 0;
     exports["_encode_pointer"] = (_ctx, _mem, args) => (args[0] ?? 0) >>> 0;
     exports["_decode_pointer"] = (_ctx, _mem, args) => (args[0] ?? 0) >>> 0;
+    // A function, not a variable: a DLL calls it while it runs its exit handlers, to skip empty slots.
+    exports["_encoded_null"] = () => 0; // _encode_pointer(NULL)
     exports["_malloc_crt"] = (_ctx, _mem, args) => host.malloc(args[0] ?? 0);
     // EXCEPTION_CONTINUE_SEARCH — let outer handlers run.
     exports["__CppXcptFilter"] = () => 0;
