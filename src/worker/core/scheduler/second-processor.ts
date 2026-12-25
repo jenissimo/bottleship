@@ -8,6 +8,8 @@ export interface SecondProcessor {
     readonly idle: boolean;
     /** Its thread waits to be served. */
     readonly calling: boolean;
+    /** Its thread signalled events that other threads wait for. */
+    readonly signalled: boolean;
     /** Runs the thread whose registers are in the main CPU. */
     start(eip: number, threadId: number): void;
     /** Does what the thread asked for. Returns where it goes on. */
@@ -20,7 +22,11 @@ export interface SecondProcessor {
     release(): void;
     /** Stops the thread at its next request. Returns the address to resume it at; `load` gives its registers. */
     stop(): number;
-    /** Waits for a request, for at most that long. */
+    /** The handles of the events signalled since the last call. */
+    takeSignals(): number[];
+    /** Whether its thread waits there for the event, and will take a signal by itself. */
+    waitsFor(handle: number): boolean;
+    /** Waits for a request or a signal, for at most that long. */
     wait(ms: number): boolean;
     /** Keeps the main CPU's registers over a use of them for another thread. */
     saveRegisters(): void;

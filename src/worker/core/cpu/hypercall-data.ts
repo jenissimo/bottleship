@@ -25,6 +25,8 @@ import {
     OFF_HC_EVENT_STARVATION_COUNTER,
     OFF_HC_EVENT_STARVATION_LIMIT,
     OFF_HC_MUTEX_MIRROR_PTR,
+    OFF_HC_OBJECT_CHANGES,
+    OFF_HC_OBJECT_WAITS,
     MUX_VALID,
     MUX_HAS_WAITERS,
     mutexMirrorValuesInRange,
@@ -1021,6 +1023,16 @@ export class HypercallDataManager {
     private writeMutexMirrorSlot(slot: number): void {
         const u32 = this.mutexMirrorView();
         if (u32) u32[slot] = this.mutexMirrorShadow[slot]!;
+        this.noteObjectChange();
+    }
+
+    /** A thread on another processor may sleep until this object changes. */
+    private noteObjectChange(): void {
+        const { view, hpBase } = this;
+        if (!view || hpBase === 0 || view.getUint32(hpBase + OFF_HC_OBJECT_WAITS, true) === 0) return;
+        const changes = new Int32Array(view.buffer, hpBase + OFF_HC_OBJECT_CHANGES, 1);
+        Atomics.add(changes, 0, 1);
+        Atomics.notify(changes, 0);
     }
 
     private liveMutexWord(slot: number): number {
@@ -1173,6 +1185,7 @@ export class HypercallDataManager {
         this.refreshViews();
         if (!this.view || this.hpBase === 0) return;
         this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, flags);
+        this.noteObjectChange();
     }
 
     readEventMirrorState(handle: number): { signaled: boolean; manualReset: boolean; pendingWake: boolean } | null {

@@ -2484,6 +2484,10 @@ export class Scheduler {
     attendSecondProcessor(cpu: V86Cpu | null = this.getCpu()): void {
         const second = this.second;
         if (!second || !cpu || this.serving) return;
+        if (second.signalled) {
+            this.takeSignals();
+            this.hurryRequestedSwitch(cpu);
+        }
         const now = performance.now();
         if (now - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, now);
         const current = this.getCurrentThread();
@@ -2497,6 +2501,19 @@ export class Scheduler {
             this.switchMainCpu(cpu);
         }
         if (second.calling && this.canLeaveCurrent(cpu)) this.serveSecondProcessor(cpu, second, this.away!);
+    }
+
+    /**
+     * Wakes a thread for each event that the thread on the second processor signalled. Before anything
+     * else is done with events: that thread did it earlier.
+     */
+    private takeSignals(): void {
+        if (!this.second?.signalled) return;
+        for (const handle of this.second.takeSignals()) this.wakeWaitingThreadsForHandle(handle);
+    }
+
+    private hurryRequestedSwitch(cpu: V86Cpu): void {
+        if (this.switchRequested) (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(0);
     }
 
     private switchMainCpu(cpu: V86Cpu): void {
@@ -2632,7 +2649,7 @@ export class Scheduler {
             this.restoreContext(cpu, context, displaced.id);
             this.enterThread(cpu, displaced, thread.id);
             preemptionManager.resumeSliceForIncomingThread();
-            if (this.switchRequested) (cpu as V86Cpu & { capRunningSlice?(ms: number): void }).capRunningSlice?.(0);
+            this.hurryRequestedSwitch(cpu);
         } else if (displaced) {
             this.switchMainCpu(cpu);
         } else {
@@ -3467,6 +3484,7 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
+        this.takeSignals();
 
         const resolved = this.resolveHandles(handles, thread);
         if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
@@ -3553,6 +3571,7 @@ export class Scheduler {
     ): number {
         const thread = this.getCurrentThread();
         if (!thread) return WAIT_FAILED;
+        this.takeSignals();
 
         let resolved: number[] = [];
         if (handles.length > 0) {
@@ -4242,6 +4261,7 @@ export class Scheduler {
     }
 
     setEvent(handle: number): boolean {
+        this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
@@ -4252,6 +4272,7 @@ export class Scheduler {
     }
 
     resetEvent(handle: number): boolean {
+        this.takeSignals();
         return this.syncObjects.resetEvent(handle);
     }
 
@@ -4262,11 +4283,14 @@ export class Scheduler {
 
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
+        this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
         if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
         }
+        // It was waiting at the pulse, so what is left of that is for it.
+        if (this.second?.waitsFor(handle)) return true;
         return this.syncObjects.resetEvent(handle);
     }
 

@@ -46,10 +46,10 @@ const HANDLERS: Record<number, string> = {
     104: "AcquireSRWLockExclusive", 106: "ReleaseSRWLockExclusive",
     204: "SetEvent", 205: "ReleaseMutex", 206: "WaitForSingleObject",
 };
-const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206;
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207;
 /** Those that hypercall.rs has a handler for. */
-const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81]] as const;
-const MAIN = 1, SECOND = 2;
+const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63]] as const;
+const MAIN = 1, SECOND = 2, THIRD = 3;
 
 let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs, heap: ReturnType<typeof writeHeapSlabStubs>;
 let scheduler: any;
@@ -83,7 +83,7 @@ const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 2
 const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
 
 const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060,
-    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0;
+    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0, SLEEP_STUB = STUBS + 0x10e0;
 
 /**
  * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
@@ -161,6 +161,21 @@ function writeTurns(rounds: number, mutex: number, events: Array<[thread: number
     ]);
 }
 
+/** SECOND makes two calls, each with its result added up, and ends with the sum. The others wait for `event` once. */
+function writeCalls(event: number, calls: Array<{ stub: number; args: number[] }>): void {
+    assemble(CODE, [
+        [0x64, 0xa1, ...u32(TEB_OFFSETS.clientIdThread)],        // mov eax, fs:[thread id]
+        [0x83, 0xf8, SECOND], { op: [0x0f, 0x84], to: "second" }, // cmp eax, SECOND ; je second
+        [0x6a, 0xff, 0x68, ...u32(event)], { call: WAIT_STUB },  // push -1 ; push event ; call
+        [0x50, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],  // push eax ; push 1 ; call
+        "second", [0x31, 0xdb],                                  // xor ebx, ebx
+        ...calls.flatMap(({ stub, args }) => [
+            ...args.toReversed().map(arg => [0x68, ...u32(arg)]), { call: stub }, [0x01, 0xc3], // push ... ; call ; add ebx, eax
+        ]),
+        [0x53, 0x6a, 2], { call: FINISHED_STUB }, [0xeb, 0xfe],
+    ]);
+}
+
 function addThread(id: number): Thread {
     const stackTop = STACKS + id * 0x10000, teb = TEBS + id * 0x1000;
     view.setUint32(teb + TEB_OFFSETS.clientIdThread, id, true);
@@ -205,6 +220,7 @@ beforeAll(async () => {
     mem.set(trap(SET_EVENT, 4), SET_STUB);
     mem.set(trap(RELEASE_MUTEX, 4), RELEASE_STUB);
     mem.set(trap(WAIT, 8), WAIT_STUB);
+    mem.set(trap(SLEEP, 4), SLEEP_STUB);
     heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
         SLAB, BINS, ALLOC_STUB, FREE_STUB);
     for (let i = 0; i < 256; i++) mem[BINS + i] = Math.max(0, 32 - Math.clz32(i));
@@ -367,9 +383,45 @@ describe("two processors", () => {
         expect(started()).toBeGreaterThan(0);
         expect([LOCKED, GUARDED].map(at => view.getUint32(at, true))).toEqual([2000, 2000]);
         expect([result(MAIN), result(SECOND)]).toEqual([[1, 0], [1, 0]]);
-        // It answers most of its three or four calls a round by itself.
-        expect(served()).toBeLessThan(2000);
+        // It answers its three or four calls a round by itself, unless both want the mutex.
+        expect(served()).toBeLessThan(200);
     }, 60_000);
+
+    test("a thread that sleeps on its processor for an event can be called back, and gets the signal at home", async () => {
+        const [first, second] = [true, false].map(signaled => scheduler.createEvent(false, signaled));
+        writeTurns(1000, scheduler.createMutex(false), [[MAIN, first, second], [SECOND, second, first]]);
+        start([MAIN, SECOND]);
+        await runUntil(() => view.getUint32(LOCKED, true) > 100 && cpu.second!.waitsFor(second), "it waits");
+        expect(scheduler.setProcessAffinity(1)).toBe(true);
+        expect([scheduler.away, cpu.second!.busy, cpu.second!.waitsFor(second)]).toEqual([null, false, false]);
+        await runUntilFinished(2);
+        expect([LOCKED, GUARDED].map(at => view.getUint32(at, true))).toEqual([2000, 2000]);
+        expect([result(MAIN), result(SECOND)]).toEqual([[1, 0], [1, 0]]);
+    }, 60_000);
+
+    test("two signals in a row release two waiting threads", async () => {
+        const event = scheduler.createEvent(false, false), set = { stub: SET_STUB, args: [event] };
+        writeCalls(event, [set, set]);
+        start([MAIN, THIRD]);
+        await runUntil(() => [MAIN, THIRD].every(id => scheduler.threads.get(id).state === ThreadState.WAITING), "both wait");
+        const started = spyStarts();
+        start([SECOND]);
+        await runUntilFinished(3);
+        expect(started()).toBeGreaterThan(0);
+        expect([MAIN, SECOND, THIRD].map(result)).toEqual([[1, 0], [2, 2], [1, 0]]);
+    });
+
+    test("time runs for a thread that waits or sleeps on its processor", async () => {
+        const WAIT_TIMEOUT = 0x102, event = scheduler.createEvent(false, false);
+        writeCalls(event, [{ stub: WAIT_STUB, args: [event, 3] }, { stub: SLEEP_STUB, args: [3] }]);
+        const served = spyServed(), before = performance.now();
+        start([SECOND]);
+        await runUntilFinished(1);
+        expect(performance.now() - before).toBeGreaterThanOrEqual(6);
+        expect(result(SECOND)).toEqual([2, WAIT_TIMEOUT]);
+        // The end of the thread, and code that it did not have yet.
+        expect(served()).toBeLessThan(12);
+    });
 
     test("threads that get bound to one processor take turns from then on", async () => {
         writeProgram(200_000);
