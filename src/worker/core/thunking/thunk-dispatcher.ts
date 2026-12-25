@@ -35,8 +35,10 @@ import * as DispatcherForensics from './dispatcher-forensics';
 import { APIRegistry } from '../api-registry';
 import {
     COM_METHOD_UNIMPLEMENTED_RETURN, DEFAULT_UNIMPLEMENTED_RETURN,
-    ERROR_CALL_NOT_IMPLEMENTED, unimplementedReturnValue,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_NOT_ENOUGH_MEMORY, failedCallValue, unimplementedReturnValue,
 } from './unimplemented-return';
+import type { UnimplementedReturn } from '../../api/types';
+import { MemoryAllocationError } from '../memory/allocation-error';
 import { thunkChecksumManager } from '../memory/thunk-checksum';
 import { invalidateGuestCode } from '../memory/guest-code';
 import { hypercallDataManager } from '../cpu/hypercall-data';
@@ -4107,7 +4109,7 @@ export class ThunkDispatcher {
         }
         this.pendingAsyncRestores.push({
             info,
-            returnValue: 0,
+            returnValue: this.failedCallReturn(info.functionId, name, err, (info.returnAddr ?? 0) >>> 0),
             cleanupBytes: cleanupBytes >>> 0,
             deferredWrites: undefined,
             dllInits: undefined,
@@ -9153,11 +9155,11 @@ export class ThunkDispatcher {
     /** Full-detail #PF dumps left before the fault log degrades to one line each. */
     private pfDumpBudget = 8;
 
-    /** functionId -> failure value, memoized: an unimplemented export can be called per frame. */
-    private unimplementedReturnCache = new Map<number, number>();
+    /** functionId -> failure class, memoized: an unimplemented export can be called per frame. */
+    private failureClassCache = new Map<number, UnimplementedReturn>();
 
     /**
-     * The failure value for a declared export with no handler.
+     * How an export says "failed", for one with no handler or whose handler threw.
      *
      * Order: the descriptor's own `onUnimplemented` → "it is a COM vtable slot, so an
      * HRESULT" → the default (0). The COM test is the `IFoo_Method` naming every vtable
@@ -9165,8 +9167,8 @@ export class ThunkDispatcher {
      * covered by the first step, so this only catches interfaces implemented in JS
      * without an api-table entry.
      */
-    private unimplementedReturnFor(functionId: number, stub: ThunkStub | undefined, name: string): number {
-        const cached = this.unimplementedReturnCache.get(functionId);
+    private failureClassOf(functionId: number, stub: ThunkStub | undefined, name: string): UnimplementedReturn {
+        const cached = this.failureClassCache.get(functionId);
         if (cached !== undefined) return cached;
 
         // Fall back to parsing "module:Func" when no stub record exists (vtable dispatch).
@@ -9174,17 +9176,11 @@ export class ThunkDispatcher {
         const dll = stub?.dllName ?? (ci > 0 ? name.slice(0, ci) : "");
         const func = stub?.functionName ?? (ci > 0 ? name.slice(ci + 1) : name);
 
-        let value: number;
         const declared = dll ? APIRegistry.getInstance().getUnimplementedReturnClass(dll, func) : undefined;
-        if (declared) {
-            value = unimplementedReturnValue(declared);
-        } else if (/^I[A-Z][A-Za-z0-9]*_/.test(func)) {
-            value = COM_METHOD_UNIMPLEMENTED_RETURN;
-        } else {
-            value = DEFAULT_UNIMPLEMENTED_RETURN;
-        }
-        this.unimplementedReturnCache.set(functionId, value >>> 0);
-        return value >>> 0;
+        const cls = declared
+            ?? (/^I[A-Z][A-Za-z0-9]*_/.test(func) ? COM_METHOD_UNIMPLEMENTED_RETURN : DEFAULT_UNIMPLEMENTED_RETURN);
+        this.failureClassCache.set(functionId, cls);
+        return cls;
     }
 
     private _slowPathMissingImplementation(functionId: number, cpu: any, name: string): void {
@@ -9205,7 +9201,7 @@ export class ThunkDispatcher {
         const isVideoCodec = dllNameLower.includes('smack') || dllNameLower.includes('bink');
         // A stub for a DLL we refuse to load answers "absent" (NULL) — see ThunkStub.absentDll.
         const returnsNull = isVideoCodec || stub?.absentDll === true;
-        const returnValue = returnsNull ? 0 : this.unimplementedReturnFor(functionId, stub, name);
+        const returnValue = returnsNull ? 0 : unimplementedReturnValue(this.failureClassOf(functionId, stub, name));
 
         // Caller (guest return address) — the RE entry point for "who hit this stub".
         const caller = (this.cachedDataView && this.isDataViewValid() && esp < this.memLength - 4)
@@ -9251,7 +9247,18 @@ export class ThunkDispatcher {
 
     private _slowPathHandleThunkError(id: number, name: string, e: any, cpu: any): void {
         Logger.error(LogCategory.THUNK, `Error executing thunk ${name} (ID ${id}): ${e}`);
-        cpu.reg32[0] = 0;
+        cpu.reg32[0] = this.failedCallReturn(id, name, e, this.lastCensusCaller);
+        if (e instanceof MemoryAllocationError) {
+            try { this.ensureScheduler().setLastError(ERROR_NOT_ENOUGH_MEMORY); } catch { /* pre-scheduler */ }
+        }
+    }
+
+    /** The answer of a call whose handler threw. A reference count is not a status: those say 0. */
+    private failedCallReturn(id: number, name: string, error: unknown, caller: number): number {
+        const cls = /_(AddRef|Release)$/.test(name) ? "zero" : this.failureClassOf(id, this.thunkGenerator.getStubById(id), name);
+        const value = failedCallValue(cls, error instanceof MemoryAllocationError);
+        apiCensus.recordThrown(name, String(error), value, caller);
+        return value;
     }
 
     private _slowPathInvalidReturnPreCall(id: number, name: string, esp: number, cpu: any): void {
@@ -9624,7 +9631,7 @@ export class ThunkDispatcher {
         this.gatedReturnHandles.clear();
         this.refStubPredictSlots.clear();
         this.argCountsTable.fill(-1);
-        this.unimplementedReturnCache.clear();
+        this.failureClassCache.clear();
         this.namesTable.fill(null);
         if (this._callbackManager) this._callbackManager.reset();
         this.winApiRing.reset();

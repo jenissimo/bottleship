@@ -727,6 +727,31 @@ export class AddressSpace {
     }
 
     /**
+     * Give the top of SURFACE, from `start` up, to HEAP_HIGH, which begins where SURFACE ends.
+     * The two buckets stay neighbours and nothing else moves. False when they are not.
+     */
+    moveSurfaceTopToHeap(start: number): boolean {
+        const surface = this.layoutBucketMap.get("SURFACE");
+        if (!surface) return false;
+        const end = surface.base + surface.size;
+        const high = this.layoutBucketMap.get("HEAP_HIGH");
+        if (start <= surface.base || start >= end || (high && high.base !== end)) return false;
+
+        surface.size = surface.allocationSize = start - surface.base;
+        if (high) {
+            high.size = high.allocationSize = high.size + end - start;
+            high.base = high.allocationBase = start;
+            this.invalidateRegionIndex(); // sorted by base
+        } else {
+            this.registerRegion({
+                base: start, size: end - start, perms: "rw", kind: "HEAP_HIGH",
+                owner: "Layout", tag: "heap-high", allowOverlap: true,
+            });
+        }
+        return true;
+    }
+
+    /**
      * Find first region by kind (searches all regions, not just layout buckets)
      * Useful for finding THUNK_CODE region created by ThunkMemoryManager
      */

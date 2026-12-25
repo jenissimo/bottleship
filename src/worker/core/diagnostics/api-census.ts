@@ -102,6 +102,18 @@ export interface ApiFailureRecord {
     lastSeq: number;
 }
 
+/** A handler that threw: the guest was answered with a failure our code did not intend. */
+export interface ThrownHandlerRecord {
+    name: string;
+    /** Message of the most recent throw. */
+    error: string;
+    /** What the guest got in EAX, unsigned. */
+    returned: number;
+    count: number;
+    lastCaller: number;
+    lastSeq: number;
+}
+
 /** Does a failing return from this thunk mean an HRESULT failure? */
 export function isHresultThunk(name: string): boolean {
     const colon = name.indexOf(":");
@@ -112,6 +124,7 @@ class ApiCensus {
     private map = new Map<string, ApiCallRecord>();
     /** Keyed "name|hr" so one export failing two different ways stays two rows. */
     private failures = new Map<string, ApiFailureRecord>();
+    private thrown = new Map<string, ThrownHandlerRecord>();
     private seq = 0;
 
     /** Record one implemented dispatch. `arity` = impl.length (handler param count);
@@ -162,6 +175,20 @@ class ApiCensus {
         });
     }
 
+    recordThrown(name: string, error: string, returned: number, caller: number): void {
+        const known = this.thrown.get(name);
+        if (!known && this.thrown.size >= 512) return;
+        this.thrown.set(name, {
+            name, error: error.slice(0, 300), returned: returned >>> 0, count: (known?.count ?? 0) + 1,
+            lastCaller: caller >>> 0, lastSeq: ++this.seq,
+        });
+    }
+
+    /** Every handler that threw, most-recent first. */
+    thrownList(): ThrownHandlerRecord[] {
+        return [...this.thrown.values()].sort((a, b) => b.lastSeq - a.lastSeq);
+    }
+
     /** Every HRESULT failure the guest was handed, most-recent first. */
     failureList(): ApiFailureRecord[] {
         return [...this.failures.values()].sort((a, b) => b.lastSeq - a.lastSeq);
@@ -175,6 +202,7 @@ class ApiCensus {
     clear(): void {
         this.map.clear();
         this.failures.clear();
+        this.thrown.clear();
     }
 }
 

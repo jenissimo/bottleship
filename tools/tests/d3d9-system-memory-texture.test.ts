@@ -119,3 +119,39 @@ test('CreateTexture rejects unsupported wrapping contracts and validates the who
     expect(Mem.readUint32(0x1010)).toBe(0);
     expect(allocations).toBe(0);
 });
+
+test('a default-pool texture takes guest memory only when a lock gets through', () => {
+    const DEFAULT = 0, MANAGED = 1, RENDERTARGET = 1, DYNAMIC = 0x200;
+    expect(host.createTexture(SOURCE, 2, 2, 1, 21, 0, DEFAULT)).not.toBe(0);
+    expect(allocations).toBe(0);
+    host.setTextureLevelPixels(SOURCE, 0, pixels, 8);
+    expect(host.lockTexture(SOURCE, 0)).toMatchObject({ ptr: 0x4000, pitch: 8 });
+    expect(allocations).toBe(1);
+    expect(memory.slice(0x4000, 0x4010)).toEqual(pixels);
+    memory[0x4000] = 99;
+    host.unlockTexture(SOURCE, 0, memory);
+    expect(host.getTextureLevelPixels(SOURCE, 0).data[0]).toBe(99);
+    host.lockTexture(SOURCE, 0);
+    host.unlockTexture(SOURCE, 0, memory);
+    expect(allocations).toBe(1);
+    host.releaseTexture(SOURCE);
+    expect(frees).toEqual([0x4000]);
+
+    host.createTexture(SOURCE, 2, 2, 1, 21, RENDERTARGET, DEFAULT);
+    host.releaseTexture(SOURCE);
+    expect([allocations, frees.length]).toEqual([1, 1]);
+    for (const [usage, pool] of [[DYNAMIC, DEFAULT], [0, MANAGED]]) {
+        expect(host.createTexture(SOURCE, 2, 2, 1, 21, usage, pool)).toBe(0x4000);
+        host.releaseTexture(SOURCE);
+    }
+    expect([allocations, frees.length]).toEqual([3, 3]);
+});
+
+test('without memory a lock fails and leaves the texture unlocked', () => {
+    host.createTexture(SOURCE, 2, 2, 1, 21, 0, 0);
+    (system.process as any).memory.alloc = () => { throw new Error('exhausted'); };
+    expect(host.lockTexture(SOURCE, 0)).toBeNull();
+    (system.process as any).memory.alloc = () => 0x4000;
+    expect(host.lockTexture(SOURCE, 0)).toMatchObject({ ptr: 0x4000 });
+    expect(host.createTexture(DEST, 2, 2, 1, 21, 0, 1)).toBe(0x4000);
+});

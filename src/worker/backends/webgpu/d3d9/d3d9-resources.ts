@@ -729,6 +729,9 @@ export class IndexBufferStore {
     }
 }
 
+/** `guestPtr` of a texture whose level 0 has no copy in guest memory. */
+export const NO_GUEST_COPY = 0;
+
 // Texture Store - SoA layout
 export class TextureStore {
     private capacity: number;
@@ -879,10 +882,12 @@ export class TextureStore {
     getView(index: number): GPUTextureView | null { return this.views[index]; }
     getPitch(index: number): number { return this.pitches[index]; }
     getGuestPtr(index: number): number { return this.guestPtrs[index]; }
+    /** Back a texture created with NO_GUEST_COPY, for its first lock. */
+    attachGuestCopy(index: number, guestPtr: number): void { this.guestPtrs[index] = guestPtr; }
     isDirty(index: number): boolean { return this.dirtyFlags[index] !== 0; }
     isLocked(index: number): boolean { return this.lockedPtrs[index] !== -1; }
     getLockedPtr(index: number): number { return this.lockedPtrs[index]; }
-    restoreLock(index: number): void { if (this.guestPtrs[index] >= 0) this.lockedPtrs[index] = this.guestPtrs[index]; }
+    restoreLock(index: number): void { if (this.guestPtrs[index] > 0) this.lockedPtrs[index] = this.guestPtrs[index]; }
 
     /**
      * The level-0 lock whose staging bytes contain `addr`, if any.
