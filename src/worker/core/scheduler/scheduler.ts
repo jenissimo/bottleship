@@ -1176,10 +1176,10 @@ export class Scheduler {
 
     /** True once `thread` has retired a full quantum's worth of guest instructions since its last
      *  switch. Deterministic — independent of wall-clock and platform speed. */
-    private quantumExpired(thread: Thread, cpu: V86Cpu): boolean {
+    private quantumExpired(thread: Thread, cpu: V86Cpu, wallMs = performance.now()): boolean {
         const wallQuantum = (cpu as V86Cpu & { wallClockQuantumMs?: number }).wallClockQuantumMs;
         const scale = this.quantumScale();
-        if (wallQuantum !== undefined) return performance.now() - thread.lastSwitchTime >= wallQuantum * scale;
+        if (wallQuantum !== undefined) return wallMs - thread.lastSwitchTime >= wallQuantum * scale;
         const quantumInsns = (this.config.minQuantumMs * scale * TARGET_INSN_PER_MS) >>> 0;
         if (quantumInsns === 0) return true; // degenerate config → always eligible (matches old <=0 ms)
         const delta = this.insnsSinceSwitch(thread, cpu);
@@ -1353,8 +1353,7 @@ export class Scheduler {
      * because NT runs it off the clock tick; the boosted quantum, like every quantum, is
      * retired guest instructions.
      */
-    private balanceSetScan(): void {
-        const now = this.timeService.nowMs();
+    private balanceSetScan(now = this.timeService.nowMs()): void {
         if (now - this.lastBalanceScanMs < STARVATION_SCAN_PERIOD_MS) return;
         this.lastBalanceScanMs = now;
         this.starvationStats.scans++;
@@ -1459,9 +1458,10 @@ export class Scheduler {
         if (this.onPollAsyncRestores?.(cpu, "onThunkBoundary")) return;
 
         // 2. Poll timers
-        const now = this.timeService.nowMs();
+        const wallMs = this.boundaryAtMs = performance.now();
+        const now = this.timeService.nowMs(wallMs);
         this.timerWheel.poll(now);
-        this.balanceSetScan();
+        this.balanceSetScan(now);
 
         // 2b. Reap terminated threads (throttled)
         if (now - this.lastReapCheckMs >= Scheduler.REAP_THROTTLE_MS) {
@@ -1480,7 +1480,7 @@ export class Scheduler {
         if (!this.switchRequested && this.runQueue.length > 0 &&
             !(globalThis as { __noQuantumPreempt?: boolean }).__noQuantumPreempt) {
             const current = this.getCurrentThread();
-            if (current && this.quantumExpired(current, cpu)) {
+            if (current && this.quantumExpired(current, cpu, wallMs)) {
                 this.requestSwitch();
             }
         } else if (this.runQueue.length === 0) {
@@ -1547,6 +1547,7 @@ export class Scheduler {
 
         if (this.handleUnhandledFaultHalt(cpu, "preemptAtTickBoundary")) return;
         if (isRecoverableHandlerEip(readEip(cpu))) return;
+        this.boundaryAtMs = performance.now();
         this.attendSecondProcessor(cpu);
 
         // Lazy one-shot: arm the wasm park-exit (see set_park_eip in v86 hypercall.rs).
@@ -2454,6 +2455,8 @@ export class Scheduler {
     /** The thread that the main CPU left for that, null if it idled. */
     private displaced: Thread | null = null;
     private loadsAtMs = 0;
+    /** performance.now() of the last thunk or tick boundary, for what may be that much late. */
+    private boundaryAtMs = 0;
     /** How long each thread had run when the loads were last compared. */
     private lastLoads = new Map<number, number>();
     private secondChoice = new SecondProcessorChoice();
@@ -2492,8 +2495,7 @@ export class Scheduler {
             this.takeSignals();
             this.hurryRequestedSwitch(cpu);
         }
-        const now = performance.now();
-        if (now - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, now);
+        if (this.boundaryAtMs - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, performance.now());
         const current = this.getCurrentThread();
         if (second.idle && this.awayOffered) {
             this.startOffered(cpu, second, this.away!);
