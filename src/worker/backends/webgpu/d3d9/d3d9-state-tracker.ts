@@ -202,7 +202,7 @@ export class D3D9StateTracker {
         this.renderStates[176] = 0;          // D3DRS_ANTIALIASEDLINEENABLE = FALSE
         // Depth. D3DRS_ZENABLE defaults to D3DZB_TRUE only with an automatic depth-stencil
         // buffer; the present parameters are not known here, so CreateDevice and Reset settle it
-        // (bindAutoDepthStencil in modules/d3d9/device.ts). These MUST be seeded rather than inferred at the
+        // (modules/d3d9/auto-depth-stencil.ts). These MUST be seeded rather than inferred at the
         // read site: renderStates
         // is an Int32Array, so an unset entry reads 0, not undefined, and a `?? 1` fallback can
         // never fire — a game that relies on the defaults (or on their restoration after a

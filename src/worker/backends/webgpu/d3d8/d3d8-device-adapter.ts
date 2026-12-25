@@ -201,6 +201,8 @@ export function createD3D8DefaultRenderStates(): Int32Array {
     // Keep D3D8 defaults aligned with DX7 executor defaults.
     // The renderer consumes a single shared render-state namespace, so mismatched
     // indices here can silently turn on invalid states (e.g. ZFUNC=NEVER).
+        // The default of a device with an automatic depth-stencil buffer; the present parameters
+        // are not known here, so CreateDevice and Reset settle it (bindAutoDepthStencil).
         rs[D3DRENDERSTATE_ZENABLE] = D3DZB_TRUE;
         rs[D3DRENDERSTATE_ZWRITEENABLE] = 1;
         rs[D3DRENDERSTATE_ZFUNC] = D3DCMP_LESSEQUAL;
