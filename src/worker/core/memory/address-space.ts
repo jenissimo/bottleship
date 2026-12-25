@@ -811,12 +811,10 @@ export class AddressSpace {
     fill(address: number, size: number, value: number = 0): boolean {
         if (!this.validateRange(address, size, "w")) return false;
         const mem = this.getMemory();
-        if (value === 0) {
-            zeroGuestRange(mem, address, size);
-        } else {
-            mem.fill(value, address, address + size);
-            markGuestPagesDirty(address, size);
-        }
+        if (value === 0) zeroGuestRange(mem, address, size);
+        else mem.fill(value, address, address + size);
+        // Still the owner's to write.
+        markGuestPagesDirty(address, size);
         return true;
     }
 
