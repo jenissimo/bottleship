@@ -82,4 +82,75 @@ describe("HTTP range version and retry", () => {
         expect(requests).toBe(2);
         source.close();
     });
+    test("a 200 with the pinned ETag is cancelled and asked again", async () => {
+        let requests = 0, sent = 0;
+        const seen: string[] = [];
+        const url = serve(request => {
+            if (request.method === "HEAD") return head();
+            requests++;
+            seen.push(`${request.headers.get("range")} ${request.headers.get("if-range")}`);
+            if (requests <= 3) return new Response(new ReadableStream({ pull(controller) { sent++; controller.enqueue(new Uint8Array(65536)); } }), { headers: { etag: '"v1"' } });
+            return range(request);
+        });
+        const source = await HttpRangeSource.create(url, { retryDelayMs: 0, retries: 0 });
+        expect(await source.readRange(5, 32)).toEqual(content.slice(5, 32));
+        expect(requests).toBe(4);
+        expect(new Set(seen)).toEqual(new Set(['bytes=5-31 "v1"']));
+        const after = sent;
+        await Bun.sleep(100);
+        expect(sent - after).toBeLessThan(4);
+        source.close();
+    });
+    test("a server that keeps answering 200 with the pinned ETag ends in an error after the limit", async () => {
+        let requests = 0;
+        const url = serve(request => {
+            if (request.method === "HEAD") return head();
+            requests++;
+            return new Response(content, { headers: { etag: '"v1"' } });
+        });
+        const source = await HttpRangeSource.create(url, { retryDelayMs: 0 });
+        await expect(source.readRange(0, 16)).rejects.toThrow("Range ignored (200)");
+        expect(requests).toBe(5);
+        source.close();
+    });
+    test("a version change after an ignored range is refused at once", async () => {
+        let requests = 0;
+        const url = serve(request => {
+            if (request.method === "HEAD") return head();
+            requests++;
+            return new Response(content, { headers: requests === 1 ? { etag: '"v1"' } : { etag: '"v2"' } });
+        });
+        const source = await HttpRangeSource.create(url, { retryDelayMs: 0 });
+        await expect(source.readRange(0, 16)).rejects.toBeInstanceOf(BundleVersionError);
+        expect(requests).toBe(2);
+        source.close();
+    });
+    test("a 200 without an ETag is refused at once when a validator is pinned", async () => {
+        let requests = 0;
+        const url = serve(request => {
+            if (request.method === "HEAD") return head();
+            requests++;
+            return new Response(content);
+        });
+        const source = await HttpRangeSource.create(url, { retryDelayMs: 0 });
+        await expect(source.readRange(0, 16)).rejects.toBeInstanceOf(BundleVersionError);
+        expect(requests).toBe(1);
+        source.close();
+    });
+    test("closing during the pause after an ignored range stops the retries", async () => {
+        let requests = 0;
+        const url = serve(request => {
+            if (request.method === "HEAD") return head();
+            requests++;
+            return new Response(content, { headers: { etag: '"v1"' } });
+        });
+        const source = await HttpRangeSource.create(url, { retryDelayMs: 800 });
+        const pending = source.readRange(0, 16);
+        pending.catch(() => undefined);
+        await Bun.sleep(80);
+        source.close();
+        await expect(pending).rejects.toThrow("closed");
+        expect(requests).toBe(1);
+        source.close();
+    });
 });
