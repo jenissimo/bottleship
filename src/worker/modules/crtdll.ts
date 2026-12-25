@@ -18,8 +18,8 @@ import { CI_X87_LEAVES, x87LeafThunk } from "./crt-math";
  *  @transient(constant table) */
 const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_CIpow"]);
 
-import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared } from "./crt-format";
-import { scanfCore } from "./crt-scanf";
+import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared, variadicArgs } from "./crt-format";
+import { countScanfConversions, scanfCore } from "./crt-scanf";
 import { getCodePageDecoder, getAnsiCodePage } from "./codepage-utils";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { asBufferSource } from "../../dom-buffer";
@@ -108,11 +108,11 @@ export class Crtdll implements IModule {
         exports["wcstombs"] = (ctx, mem, args) => this.wcstombs(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
 
         // Formatting
-        exports["sprintf"] = (ctx, mem, args) => this.sprintf(args);
-        exports["printf"] = (ctx, mem, args) => this.printf(args);
-        exports["vsprintf"] = (ctx, mem, args) => this.vsprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+        exports["sprintf"] = (ctx, mem, args) => this.vsprintf(args[0] ?? 0, args[1] ?? 0, variadicArgs(ctx, args, 2));
+        exports["printf"] = (ctx, mem, args) => this.printf(args[0] ?? 0, variadicArgs(ctx, args, 1));
+        exports["vsprintf"] = (ctx, mem, args) => this.vsprintf(args[0] ?? 0, args[1] ?? 0, new VaListReader(args[2] ?? 0));
         exports["_vsnprintf"] = (ctx, mem, args) => this.vsnprintf(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
-        exports["sscanf"] = (ctx, mem, args) => this.sscanf(args);
+        exports["sscanf"] = (ctx, mem, args) => this.sscanf(args[0] ?? 0, args[1] ?? 0, variadicArgs(ctx, args, 2));
 
         // Conversion functions
         exports["atoi"] = (ctx, mem, args) => this.atoi(args[0] ?? 0);
@@ -521,33 +521,17 @@ export class Crtdll implements IModule {
 
     // ==================== Formatting ====================
 
-    private sprintf(args: number[]): number {
-        const dest = args[0] ?? 0;
-        const fmtPtr = args[1] ?? 0;
-        if (!dest || !fmtPtr) return -1;
-        const format = this.readCString(fmtPtr, 0x100000);
-        const reader = new ArrayVaListReader(args, 2);
-        const text = this.formatCLazy(format, reader);
-        const bytes = encodeAnsi(text);
-        Mem.writeBytes(dest, bytes);
-        Mem.writeBytes(dest + bytes.length, new Uint8Array([0]));
-        return text.length;
-    }
-
-    private printf(args: number[]): number {
-        const fmtPtr = args[0] ?? 0;
+    private printf(fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!fmtPtr) return -1;
         const format = this.readCString(fmtPtr, 0x100000);
-        const reader = new ArrayVaListReader(args, 1);
         const text = this.formatCLazy(format, reader);
         Logger.info(LogCategory.SYSTEM, `[CRT] ${text}`);
         return text.length;
     }
 
-    private vsprintf(dest: number, fmtPtr: number, vaList: number): number {
+    private vsprintf(dest: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!dest || !fmtPtr) return -1;
         const format = this.readCString(fmtPtr, 0x100000);
-        const reader = vaList ? new VaListReader(vaList) : new VaListReader(0);
         const text = this.formatCLazy(format, reader);
         const bytes = encodeAnsi(text);
         Mem.writeBytes(dest, bytes);
@@ -555,15 +539,14 @@ export class Crtdll implements IModule {
         return text.length;
     }
 
-    private sscanf(args: number[]): number {
-        const inputPtr = args[0] ?? 0;
-        const fmtPtr = args[1] ?? 0;
+    private sscanf(inputPtr: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader): number {
         if (!inputPtr || !fmtPtr) return 0;
         // Delegate to the shared faithful scanf core (crt-scanf.ts) so crtdll and msvcrt behave
         // identically — width/'*'/length-modifiers/scansets/literal matching all handled there.
         const input = this.readCString(inputPtr, 0x100000);
         const format = this.readCString(fmtPtr, 0x100000);
-        const { assigned, eof } = scanfCore(input, format, args, 2);
+        const targets = Array.from({ length: countScanfConversions(format) }, () => reader.nextUint32() >>> 0);
+        const { assigned, eof } = scanfCore(input, format, targets, 0);
         return eof && assigned === 0 ? -1 : assigned;
     }
 

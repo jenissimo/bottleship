@@ -23,6 +23,7 @@ let callbacks: Callback[], ended: number[], parked: number;
 let oldScheduler: unknown, oldProcess: unknown;
 
 const call = (name: string, ...args: number[]): number => {
+    args.forEach((value, i) => Mem.writeUint32(0x8004 + i * 4, value >>> 0));
     const result = crt.exports[name]!({ esp: 0x8000 } as never, mem, args);
     return typeof result === "number" ? result : (result as ThunkResult).value as number;
 };

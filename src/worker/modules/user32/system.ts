@@ -17,6 +17,7 @@ import { CONTROL_NONE, controlChar, hostTextToChar } from './translate-message';
 import { EMU_NATIVE_VIDEO_DLLS } from '../../core/cpu/emulator-config';
 import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { encodeAnsi, getAnsiCodePage, getCodePageDecoder, decodeAnsiString, readAnsiFromGuest, writeAnsiToGuest, encodeAnsiString } from '../codepage-utils';
+import { variadicArgs, VaListReader, type ArrayVaListReader } from '../crt-format';
 import { findResourceInPE } from '../kernel32/resource';
 import { loadBitmapFromPeResource } from '../kernel32/bitmap-extractor';
 import { savestateParticipants, savestatesEnabled, stateKeys } from '../../savestate/participant';
@@ -1137,10 +1138,10 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
     // `wide` selects the code-unit size of BOTH the format string and the output buffer; the
     // h/l/w length modifiers then select the width of each %s/%c argument independently, per
     // the WPRINTF_ParseFormat{A,W} tables (wine dlls/user32/wsprintf.c).
-    const wsprintfCore = (mem: Uint8Array, args: number[], wide: boolean): number => {
-        const lpOut = args[0] >>> 0;
-        const lpFmt = args[1] >>> 0;
-
+    const wsprintfCore = (
+        mem: Uint8Array, lpOut: number, lpFmt: number,
+        reader: VaListReader | ArrayVaListReader, wide: boolean,
+    ): number => {
         if (!lpOut || !lpFmt) {
             Logger.warn(LogCategory.USER32, `wsprintf${wide ? 'W' : 'A'}: NULL pointer`);
             return -1;
@@ -1214,37 +1215,35 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
         // Helper: format a number and write directly
         const writeNumber = (
-            raw: number, base: number, uppercase: boolean, signed: boolean,
-            width: number, precision: number | null, zeroPad: boolean
+            base: number, uppercase: boolean, signed: boolean, int64: boolean, prefix: boolean,
+            width: number, precision: number | null, zeroPad: boolean, leftAlign: boolean
         ): void => {
-            let sign = 0; // 0 = none, 0x2D = '-'
-            let value: number;
-            if (signed) {
-                const sv = raw | 0;
-                if (sv < 0) { sign = 0x2D; value = -sv; } else { value = sv; }
+            const lo = reader.nextUint32() >>> 0;
+            let value: number | bigint;
+            if (int64) {
+                const bits = (BigInt(reader.nextUint32() >>> 0) << 32n) | BigInt(lo);
+                value = signed ? BigInt.asIntN(64, bits) : bits;
             } else {
-                value = raw >>> 0;
+                value = signed ? lo | 0 : lo;
             }
+            let head = '';
+            if (value < 0) { head = '-'; value = -value; }
 
             let str = value.toString(base);
             if (uppercase) str = str.toUpperCase();
+            if (prefix) head += uppercase ? '0X' : '0x';
 
             if (precision !== null) {
                 str = str.padStart(precision, '0');
                 zeroPad = false;
             }
 
-            if (zeroPad && width > 0) {
-                str = str.padStart(Math.max(width - (sign ? 1 : 0), 0), '0');
+            if (zeroPad && !leftAlign && width > head.length) {
+                str = str.padStart(width - head.length, '0');
             }
 
-            const totalLen = (sign ? 1 : 0) + str.length;
-            // Right-align with spaces if needed
-            if (width > totalLen) {
-                for (let p = totalLen; p < width; p++) writeUnit(0x20);
-            }
-            if (sign) writeUnit(sign);
-            writeStr(str);
+            const text = head + str;
+            writeStr(leftAlign ? text.padEnd(width) : text.padStart(width));
         };
 
         // Helper: write one character argument, converting if its width differs from the output's
@@ -1257,7 +1256,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
         // Parse format string directly from guest memory
         let fi = lpFmt;
-        let argIndex = 2;
 
         while (fi + unit <= memEnd) {
             const ch = fmtAt(fi);
@@ -1278,9 +1276,15 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 continue;
             }
 
+            // [-][#][0][width][.precision], in this order only.
+            let leftAlign = false;
+            let hexPrefix = false;
             let zeroPad = false;
             let width = 0;
             let precision: number | null = null;
+
+            if (fmtAt(fi) === 0x2D) { leftAlign = true; fi += unit; } // '-'
+            if (fmtAt(fi) === 0x23) { hexPrefix = true; fi += unit; } // '#'
 
             if (fmtAt(fi) === 0x30) { // '0'
                 zeroPad = true;
@@ -1302,7 +1306,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             }
 
             // Length modifiers: they pick the argument width for %s/%S/%c/%C
-            let modShort = false, modLong = false, modWide = false;
+            let modShort = false, modLong = false, modWide = false, int64 = false;
             const mod = fmtAt(fi);
             if (mod === 0x68 || mod === 0x6C) { // 'h' or 'l'
                 if (mod === 0x68) modShort = true; else modLong = true;
@@ -1313,10 +1317,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
                 fi += unit;
             } else if (mod === 0x49) { // 'I'
                 fi += unit;
-                if (fmtAt(fi) === 0x33 || fmtAt(fi) === 0x36) { // '3' or '6'
-                    fi += unit;
-                    if (fmtAt(fi) >= 0x30 && fmtAt(fi) <= 0x39) fi += unit;
-                }
+                const bits = fmtAt(fi) * 256 + (fmtAt(fi) ? fmtAt(fi + unit) : 0);
+                if (bits === 0x3634) int64 = true; // '64'
+                if (int64 || bits === 0x3332) fi += 2 * unit; // '32'
             }
 
             const spec = fmtAt(fi);
@@ -1325,58 +1328,49 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
 
             switch (spec) {
                 case 0x73: // 's'
-                case 0x53: // 'S' — the opposite width of the function's own
-                    if (argIndex < args.length) {
-                        const isBigS = spec === 0x53;
-                        // Argument width per the WPRINTF_ParseFormat{A,W} tables verbatim
-                        // (wine dlls/user32/wsprintf.c) — note %S consults SHORT|WIDE in the
-                        // ANSI function and LONG|WIDE in the wide one, which is not symmetric.
-                        const srcWide = wide
-                            ? (isBigS ? (modLong || modWide) : !(modShort && !modWide))
-                            : (isBigS ? !(modShort || modWide) : (modLong || modWide));
-                        const strAddr = args[argIndex++] >>> 0;
-                        if (strAddr) {
-                            const slen = guestStrLen(strAddr, srcWide, precision !== null ? precision : 0x7FFFFFFF);
-                            if (width > slen) {
-                                for (let p = slen; p < width; p++) writeUnit(0x20);
-                            }
-                            writeGuestStr(strAddr, srcWide, slen);
-                        }
+                case 0x53: { // 'S' — the opposite width of the function's own
+                    const isBigS = spec === 0x53;
+                    // Argument width per the WPRINTF_ParseFormat{A,W} tables verbatim
+                    // (wine dlls/user32/wsprintf.c) — note %S consults SHORT|WIDE in the
+                    // ANSI function and LONG|WIDE in the wide one, which is not symmetric.
+                    const srcWide = wide
+                        ? (isBigS ? (modLong || modWide) : !(modShort && !modWide))
+                        : (isBigS ? !(modShort || modWide) : (modLong || modWide));
+                    const strAddr = reader.nextUint32() >>> 0;
+                    if (strAddr) {
+                        const slen = guestStrLen(strAddr, srcWide, precision !== null ? precision : 0x7FFFFFFF);
+                        if (!leftAlign) for (let p = slen; p < width; p++) writeUnit(0x20);
+                        writeGuestStr(strAddr, srcWide, slen);
+                        if (leftAlign) for (let p = slen; p < width; p++) writeUnit(0x20);
                     }
                     break;
+                }
                 case 0x64: // 'd'
                 case 0x69: // 'i'
-                    if (argIndex < args.length) {
-                        writeNumber(args[argIndex++], 10, false, true, width, precision, zeroPad);
-                    }
+                    writeNumber(10, false, true, int64, false, width, precision, zeroPad, leftAlign);
                     break;
                 case 0x75: // 'u'
-                    if (argIndex < args.length) {
-                        writeNumber(args[argIndex++], 10, false, false, width, precision, zeroPad);
-                    }
+                    writeNumber(10, false, false, int64, false, width, precision, zeroPad, leftAlign);
                     break;
                 case 0x78: // 'x'
-                    if (argIndex < args.length) {
-                        writeNumber(args[argIndex++], 16, false, false, width, precision, zeroPad);
-                    }
+                    writeNumber(16, false, false, int64, hexPrefix, width, precision, zeroPad, leftAlign);
                     break;
                 case 0x58: // 'X'
-                    if (argIndex < args.length) {
-                        writeNumber(args[argIndex++], 16, true, false, width, precision, zeroPad);
-                    }
+                    writeNumber(16, true, false, int64, hexPrefix, width, precision, zeroPad, leftAlign);
+                    break;
+                case 0x70: // 'p' — eight digits, whatever the width says
+                    writeNumber(16, true, false, false, hexPrefix, 0, 8, false, leftAlign);
                     break;
                 case 0x63: // 'c'
-                case 0x43: // 'C' — the opposite width of the function's own
-                    if (argIndex < args.length) {
-                        const isBigC = spec === 0x43;
-                        const srcWide = wide ? (isBigC ? modLong : !modShort) : (isBigC ? !modShort : modLong);
-                        const charVal = args[argIndex++];
-                        if (width > 1) {
-                            for (let p = 1; p < width; p++) writeUnit(0x20);
-                        }
-                        writeChar(charVal, srcWide);
-                    }
+                case 0x43: { // 'C' — the opposite width of the function's own
+                    const isBigC = spec === 0x43;
+                    const srcWide = wide ? (isBigC ? modLong : !modShort) : (isBigC ? !modShort : modLong);
+                    const charVal = reader.nextUint32();
+                    if (!leftAlign) for (let p = 1; p < width; p++) writeUnit(0x20);
+                    writeChar(charVal, srcWide);
+                    if (leftAlign) for (let p = 1; p < width; p++) writeUnit(0x20);
                     break;
+                }
                 case 0x25: // '%'
                     writeUnit(0x25);
                     break;
@@ -1396,31 +1390,15 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return truncated ? WSPRINTF_MAX_UNITS : charsWritten;
     };
 
-    exports['wsprintfA'] = (_ctx, mem, args) => wsprintfCore(mem, args, false);
-    exports['wsprintfW'] = (_ctx, mem, args) => wsprintfCore(mem, args, true);
+    exports['wsprintfA'] = (ctx, mem, args) =>
+        wsprintfCore(mem, args[0] >>> 0, args[1] >>> 0, variadicArgs(ctx, args, 2), false);
+    exports['wsprintfW'] = (ctx, mem, args) =>
+        wsprintfCore(mem, args[0] >>> 0, args[1] >>> 0, variadicArgs(ctx, args, 2), true);
 
-    // wvsprintfA - va_list variant of wsprintfA
-    // Hot path: called thousands of times per frame by some games.
-    // Pre-read only 16 args (wsprintfA max is ~10 in practice), avoid spread operator.
-    exports['wvsprintfA'] = (ctx, mem, args) => {
-        const lpOut = args[0] >>> 0;
-        const lpFmt = args[1] >>> 0;
-        const lpArgList = args[2] >>> 0;
-
-        if (!lpOut || !lpFmt) return -1;
-
-        // Build args array inline: [lpOut, lpFmt, varArg0, varArg1, ...]
-        const syntheticArgs: number[] = [lpOut, lpFmt];
-        if (lpArgList) {
-            const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-            const limit = Math.min(16, (mem.byteLength - lpArgList) >> 2);
-            for (let i = 0; i < limit; i++) {
-                syntheticArgs.push(view.getUint32(lpArgList + i * 4, true) >>> 0);
-            }
-        }
-
-        return exports['wsprintfA']!(ctx, mem, syntheticArgs) as number;
-    };
+    exports['wvsprintfA'] = (_ctx, mem, args) =>
+        wsprintfCore(mem, args[0] >>> 0, args[1] >>> 0, new VaListReader(args[2] >>> 0), false);
+    exports['wvsprintfW'] = (_ctx, mem, args) =>
+        wsprintfCore(mem, args[0] >>> 0, args[1] >>> 0, new VaListReader(args[2] >>> 0), true);
 
     // MapVirtualKeyA - convert virtual key code to scan code or character
     exports['MapVirtualKeyA'] = (ctx, mem, args) => {

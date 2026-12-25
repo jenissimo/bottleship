@@ -16,8 +16,9 @@
 
 import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
-import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy } from "./crt-format";
-import { scanfCore } from "./crt-scanf";
+import { VaListReader, encodeAnsi, formatCLazy } from "./crt-format";
+import type { PrintfDialect } from "./crt-format-number";
+import { countScanfSlots, scanfCore } from "./crt-scanf";
 import { invokeGuestVoidChain } from "./crt-callback-chain";
 import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
@@ -32,7 +33,6 @@ export interface UcrtHost {
     strdup(ptr: number): number;
     readCString(ptr: number, maxLen: number): string;
     readWString(ptr: number, maxChars: number): string;
-    formatWide(format: string, reader: VaListReader | ArrayVaListReader): string;
     setErrno(code: number): boolean;
     terminateProcess(code: number, reason: string): ThunkResult;
     /** End the process from inside a callback chain's completion: park, never resume. */
@@ -43,7 +43,7 @@ export interface UcrtHost {
     stdioFile(index: number): number;
     /** Which of the three standard streams `filePtr` is, or -1. */
     stdStreamIndex(filePtr: number): number;
-    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number): number;
+    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number, dialect: PrintfDialect): number;
     /** Guest address of the CRT's `int _fmode`. */
     fmodeAddr(): number;
     /** Guest address of the CRT's copy of the command line (`_acmdln`). */
@@ -103,9 +103,22 @@ function optionsOf(args: number[], warnTag: string, known: number): number {
     return lo;
 }
 
+function dialectOf(options: number): PrintfDialect {
+    return {
+        universal: true,
+        legacyNames: (options & PRINTF_LEGACY_MSVCRT_COMPATIBILITY) !== 0,
+        exponentDigits: options & PRINTF_LEGACY_THREE_DIGIT_EXPONENTS ? 3 : 2,
+        tiesToEven: (options & PRINTF_STANDARD_ROUNDING) !== 0,
+        wideStrings: (options & PRINTF_LEGACY_WIDE_SPECIFIERS) !== 0,
+    };
+}
+
 export function registerUcrtExports(exports: Record<string, ThunkImplementation>, host: UcrtHost): void {
     const readFormat = (ptr: number) => host.readCString(ptr, MAX_FORMAT_CHARS);
     const readCString = (addr: number, maxLen: number) => host.readCString(addr, maxLen);
+    const readWString = (addr: number, maxChars: number) => host.readWString(addr, maxChars);
+    const print = (format: string, argList: number, options: number, wide: boolean): string =>
+        formatCLazy(format, new VaListReader(argList), readCString, { wide, readWString, dialect: dialectOf(options) });
 
     // ==================== stdio: the __stdio_common_v* family ====================
 
@@ -141,7 +154,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!formatPtr) { host.setErrno(EINVAL); return -1; }
-        const bytes = encodeAnsi(formatCLazy(readFormat(formatPtr), new VaListReader(argList), readCString));
+        const bytes = encodeAnsi(print(readFormat(formatPtr), argList, options, false));
         return finishBufferedPrintf(
             buffer, len, options, bytes.length,
             (count, terminate) => {
@@ -159,7 +172,7 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!formatPtr) { host.setErrno(EINVAL); return -1; }
-        const text = host.formatWide(host.readWString(formatPtr, MAX_WIDE_CHARS), new VaListReader(argList));
+        const text = print(host.readWString(formatPtr, MAX_WIDE_CHARS), argList, options, true);
         return finishBufferedPrintf(
             buffer, len, options, text.length,
             (count, terminate) => {
@@ -171,49 +184,50 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
     };
 
     exports["__stdio_common_vfprintf"] = (_ctx, _mem, args) => {
-        optionsOf(args, "__stdio_common_vfprintf", PRINTF_KNOWN_OPTIONS);
+        const options = optionsOf(args, "__stdio_common_vfprintf", PRINTF_KNOWN_OPTIONS);
         const stream = (args[2] ?? 0) >>> 0;
         const formatPtr = (args[3] ?? 0) >>> 0;
         const argList = (args[5] ?? 0) >>> 0;
         if (!stream || !formatPtr) { host.setErrno(EINVAL); return -1; }
         const std = host.stdStreamIndex(stream);
         if (std >= 0) {
-            const text = formatCLazy(readFormat(formatPtr), new VaListReader(argList), readCString);
+            const text = print(readFormat(formatPtr), argList, options, false);
             Logger.log(LogCategory.SYSTEM, `crt:${std === 2 ? "stderr" : "stdout"}: ${text.replace(/\r?\n$/, "")}`);
             return encodeAnsi(text).length;
         }
-        return host.vfprintf(stream, formatPtr, argList);
+        return host.vfprintf(stream, formatPtr, argList, dialectOf(options));
     };
 
     /** The shared body of __stdio_common_vsscanf/vswscanf. */
-    const commonScanf = (input: string, formatPtr: number, wide: boolean, argList: number): number => {
+    const commonScanf = (input: string, formatPtr: number, wide: boolean, argList: number, options: number): number => {
         const format = wide ? host.readWString(formatPtr, MAX_WIDE_CHARS) : readFormat(formatPtr);
         // scanfCore takes its assignment targets from an argument ARRAY; a va_list is a
         // pointer to the same slots, so walk it into one rather than fork the parser.
         const reader = new VaListReader(argList);
         const slots: number[] = [];
-        const maxSlots = countScanfConversions(format);
+        const secure = (options & SCANF_SECURECRT) !== 0;
+        const maxSlots = countScanfSlots(format, secure);
         for (let i = 0; i < maxSlots; i++) slots.push(reader.nextUint32() >>> 0);
-        const { assigned, eof } = scanfCore(input, format, slots, 0);
+        const { assigned, eof } = scanfCore(input, format, slots, 0, secure);
         return eof && assigned === 0 ? -1 : assigned;
     };
 
     exports["__stdio_common_vsscanf"] = (_ctx, _mem, args) => {
-        optionsOf(args, "__stdio_common_vsscanf", SCANF_KNOWN_OPTIONS);
+        const options = optionsOf(args, "__stdio_common_vsscanf", SCANF_KNOWN_OPTIONS);
         const inputPtr = (args[2] ?? 0) >>> 0;
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!inputPtr || !formatPtr) { host.setErrno(EINVAL); return -1; }
-        return commonScanf(readFormat(inputPtr), formatPtr, false, argList);
+        return commonScanf(readFormat(inputPtr), formatPtr, false, argList, options);
     };
 
     exports["__stdio_common_vswscanf"] = (_ctx, _mem, args) => {
-        optionsOf(args, "__stdio_common_vswscanf", SCANF_KNOWN_OPTIONS);
+        const options = optionsOf(args, "__stdio_common_vswscanf", SCANF_KNOWN_OPTIONS);
         const inputPtr = (args[2] ?? 0) >>> 0;
         const formatPtr = (args[4] ?? 0) >>> 0;
         const argList = (args[6] ?? 0) >>> 0;
         if (!inputPtr || !formatPtr) { host.setErrno(EINVAL); return -1; }
-        return commonScanf(host.readWString(inputPtr, MAX_WIDE_CHARS), formatPtr, true, argList);
+        return commonScanf(host.readWString(inputPtr, MAX_WIDE_CHARS), formatPtr, true, argList, options);
     };
 
     // The `_iob` array is opaque in the UCRT: a FILE* is only ever obtained through
@@ -485,31 +499,4 @@ export function registerUcrtExports(exports: Record<string, ThunkImplementation>
         host.setErrno(EACCES);
         return -1;
     };
-}
-
-/**
- * How many assignment targets a scanf format consumes — `%` conversions that are not
- * `%%` and not suppressed with `*`. Needed because a va_list gives no count and
- * scanfCore wants the targets as an array.
- */
-export function countScanfConversions(format: string): number {
-    const SPECIFIER = /[a-zA-Z\[]/;
-    let count = 0;
-    for (let i = 0; i < format.length; i++) {
-        if (format[i] !== "%") continue;
-        i++;
-        if (format[i] === "%") continue;
-        const suppressed = format[i] === "*";
-        // Skip width, precision and length modifiers to the conversion character.
-        while (i < format.length && !SPECIFIER.test(format[i]!)) i++;
-        if (!suppressed) count++;
-        // A scanset swallows everything to its closing bracket, `%` included.
-        if (format[i] === "[") {
-            i++;
-            if (format[i] === "^") i++;
-            if (format[i] === "]") i++;
-            while (i < format.length && format[i] !== "]") i++;
-        }
-    }
-    return count;
 }

@@ -78,11 +78,9 @@ describe("formatCLazy — narrow integer/char/pointer", () => {
         expect(formatCLazy("%.*d", new ArrayVaListReader([3, 7], 0), rd([]))).toBe("007");
     });
 
-    test("length modifiers skip dwords for 64-bit and are tolerated", () => {
-        // %lld consumes a low+high dword pair; engine reads one uint32 for value,
-        // verify it does not crash and formats the low dword.
-        const out = formatCLazy("%lld", new ArrayVaListReader([123, 0], 0), rd([]));
-        expect(out).toBe("123");
+    test("%lld consumes a low+high dword pair", () => {
+        const out = formatCLazy("%lld|%d", new ArrayVaListReader([123, 1, 7], 0), rd([]));
+        expect(out).toBe("4294967419|7");
     });
 });
 
@@ -114,16 +112,16 @@ describe("formatCLazy — floating point (the Unreal fix)", () => {
 
     test("%e / %E", () => {
         expect(formatCLazy("%e", new ArrayVaListReader(doubleSlots(12345), 0), rd))
-            .toBe((12345).toExponential(6));
+            .toBe("1.234500e+004");
         expect(formatCLazy("%E", new ArrayVaListReader(doubleSlots(12345), 0), rd))
-            .toBe((12345).toExponential(6).toUpperCase());
+            .toBe("1.234500E+004");
     });
 
     test("%g / %G", () => {
         expect(formatCLazy("%g", new ArrayVaListReader(doubleSlots(100), 0), rd))
-            .toBe((100).toPrecision(6));
+            .toBe("100");
         expect(formatCLazy("%G", new ArrayVaListReader(doubleSlots(100), 0), rd))
-            .toBe((100).toPrecision(6).toUpperCase());
+            .toBe("100");
     });
 
     test("%+08.2f combined flags/width/precision", () => {

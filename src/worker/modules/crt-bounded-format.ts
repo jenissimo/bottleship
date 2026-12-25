@@ -5,9 +5,9 @@
  */
 import { crtFaultAddress } from "./crt-guest-access";
 import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
-import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
+import type { ThunkImplementation, X86Context } from "../core/thunking/thunk-dispatcher";
 import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
-import { ArrayVaListReader, formatCLazy, VaListReader } from "./crt-format";
+import { type ArrayVaListReader, formatCLazy, variadicArgs, VaListReader } from "./crt-format";
 import { CrtReadFault, readCrtWString, withCrtReadFault } from "./crt-checked-strings";
 import { readCrtUint8 } from "./crt-guest-access";
 import { clearCrtText, NARROW, readCrtCString, WIDE, writeCrtText, type CrtText } from "./crt-text";
@@ -48,8 +48,8 @@ function formatUnits(form: CrtText, fmt: number, args: VaListReader | ArrayVaLis
 
 export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImplementation>, host: BoundedFormatHost): void {
     /** The arguments of the conversions start at `index`, or `index` holds a va_list. */
-    const argsFrom = (a: number[], index: number, vaList: boolean) =>
-        vaList ? new VaListReader((a[index] ?? 0) >>> 0) : new ArrayVaListReader(a, index);
+    const argsFrom = (ctx: X86Context, a: number[], index: number, vaList: boolean) =>
+        vaList ? new VaListReader((a[index] ?? 0) >>> 0) : variadicArgs(ctx, a, index);
 
     // (buffer, size, [count,] format, ...): `count` limits the output below the size of the buffer.
     const secure = (form: CrtText, counted: boolean, vaList: boolean) => withCrtReadFault((ctx, mem, a) => {
@@ -67,7 +67,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
             host.setErrno(EINVAL);
             return -1;
         }
-        const units = formatUnits(form, fmt, argsFrom(a, counted ? 4 : 3, vaList));
+        const units = formatUnits(form, fmt, argsFrom(ctx, a, counted ? 4 : 3, vaList));
         const limit = counted && count < size ? count : size - 1;
         if (units.length > limit && (!counted || (count !== TRUNCATE && count >= size))) {
             const fault = clearCrtText(ctx, mem, form, dst);
@@ -84,7 +84,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     const conforming = (vaIndex: number) => withCrtReadFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, count = (a[1] ?? 0) >>> 0, fmt = (a[2] ?? 0) >>> 0;
         if (!fmt || (!dst && count)) { host.setErrno(EINVAL); return -1; }
-        const units = formatUnits(WIDE, fmt, argsFrom(a, vaIndex, true));
+        const units = formatUnits(WIDE, fmt, argsFrom(ctx, a, vaIndex, true));
         if (!dst) return units.length;
         if (!count) return -1;
         const fault = writeCrtText(ctx, mem, WIDE, dst, units.subarray(0, count - 1));
@@ -93,10 +93,10 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     });
 
     // (format, ...): the length the output would have.
-    const measure = (form: CrtText, vaList: boolean) => withCrtReadFault((_ctx, _mem, a) => {
+    const measure = (form: CrtText, vaList: boolean) => withCrtReadFault((ctx, _mem, a) => {
         const fmt = (a[0] ?? 0) >>> 0;
         if (!fmt) { host.setErrno(EINVAL); return -1; }
-        return formatUnits(form, fmt, argsFrom(a, 1, vaList)).length;
+        return formatUnits(form, fmt, argsFrom(ctx, a, 1, vaList)).length;
     });
 
     exports["sprintf_s"] = secure(NARROW, false, false);
