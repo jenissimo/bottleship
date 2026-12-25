@@ -20,6 +20,7 @@ function instance(parameters: EffectParameter[], poolPtr = 0): EffectInstance {
 }
 beforeEach(() => {
     before = flags.__d3d9MirrorRefcount;
+    unpinGuestRefcountStoreForTests();
     flags.__d3d9MirrorRefcount = true;
     unpinGuestRefcountStoreForTests();
     for (const p of [DEFAULT, MANAGED, VOLUME]) trackComObject(p);
