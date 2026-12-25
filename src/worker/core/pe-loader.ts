@@ -637,11 +637,17 @@ export class PELoader {
             peView.getUint32(optHeaderPtr + 56, true), 'EXE');
         const entryPointRVA = peView.getUint32(optHeaderPtr + 16, true);
 
-        // Use the PE's ImageBase as the load address. On real Windows, EXEs always
-        // load at their preferred base (they're the first module, no conflicts).
-        // Many EXEs (especially older ones like UE1 games) have no .reloc section
-        // and CANNOT be relocated — loading at the wrong base breaks all absolute addresses.
-        const baseAddress = imageBase;
+        const baseAddress = imageBase || 0x00400000;
+        if (imageBase === 0) {
+            const relocsStripped = (peView.getUint16(e_lfanew + 22, true) & 0x0001) !== 0;
+            const hasRelocations = sizeOfOptionalHeader >= 144 &&
+                peView.getUint32(optHeaderPtr + 92, true) > 5 &&
+                peView.getUint32(optHeaderPtr + 136, true) !== 0 &&
+                peView.getUint32(optHeaderPtr + 140, true) !== 0;
+            if (relocsStripped || !hasRelocations) {
+                throw new Error('PE executable has a zero image base without relocations');
+            }
+        }
 
         // Register the image range so AddressGuard accepts app reads/writes.
         const system = System.getInstance();

@@ -200,9 +200,9 @@ export class D3D9StateTracker {
         this.renderStates[161] = 1;          // D3DRS_MULTISAMPLEANTIALIAS = TRUE
         this.renderStates[162] = 0xffffffff; // D3DRS_MULTISAMPLEMASK = all samples
         this.renderStates[176] = 0;          // D3DRS_ANTIALIASEDLINEENABLE = FALSE
-        // Depth. D3DRS_ZENABLE defaults to D3DZB_TRUE when the device has an automatic
-        // depth-stencil buffer, which ours always does (every pipeline carries a
-        // depth24plus-stencil8 attachment). These MUST be seeded rather than inferred at the
+        // Depth. D3DRS_ZENABLE defaults to D3DZB_TRUE only with an automatic depth-stencil
+        // buffer; the present parameters are not known here, so CreateDevice and Reset settle it
+        // (bindAutoDepthStencil in modules/d3d9/device.ts). These MUST be seeded rather than inferred at the
         // read site: renderStates
         // is an Int32Array, so an unset entry reads 0, not undefined, and a `?? 1` fallback can
         // never fire — a game that relies on the defaults (or on their restoration after a

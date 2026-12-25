@@ -84,14 +84,14 @@ export function defineD3D9FailureSuite(split = false): void {
             await capture(r);
         });
 
-        test("a query whose result has not been read", async () => {
+        test("a query between Begin and End, but not an EVENT whose result has not been read", async () => {
             const { r, scene } = await sceneRig();
+            await ok(r, "IDirect3DDevice9_CreateQuery", r.devicePtr, 11, 0x6000);
+            const disjoint = r.u32(0x6000);
+            await ok(r, "IDirect3DQuery9_Issue", disjoint, 2);
+            expect(await refusal(r)).toBe(`d3d9: query ${hex(disjoint)} is between Begin and End`);
+            expect(await r.call("IDirect3DQuery9_Release", disjoint)).toBe(0);
             await ok(r, "IDirect3DQuery9_Issue", scene.query, 1);
-            expect(await refusal(r)).toBe(`d3d9: query ${hex(scene.query)} was issued and its result has not been read`);
-            const manager = priv(r.device).getQueryManager();
-            manager.notifySubmitted(manager.getSubmittedSerial() + 10);
-            const hr = await r.call("IDirect3DQuery9_GetData", scene.query, 0x6000, 4, 1);
-            expect(hr).toBe(0);
             const first = await capture(r);
             expect((first.saved as any).queries[0]).toMatchObject({ ptr: scene.query, issued: true });
             freshWorker(r, snapshotRam(r));

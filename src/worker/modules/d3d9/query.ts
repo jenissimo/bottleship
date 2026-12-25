@@ -128,7 +128,12 @@ type QueryRecord = {
     /** The last ship or submission an unfinished GetData saw, and how often since. */
     polledMark: number;
     polls: number;
+    /** The result a load brought back, until the guest issues the query again. */
+    restoredMeasurement: SavedMeasurement;
 };
+
+/** A measured result; false when the query can only answer NOTAVAILABLE, null when there is none. */
+type SavedMeasurement = { value: string; sampleScale: number; sampleScaleMixed: boolean } | false | null;
 
 /**
  * Query lifecycle ledger. A query that stops resolving is otherwise INVISIBLE: GetData
@@ -198,7 +203,7 @@ function noteRetired(query: QueryRecord): void {
 const queries: Map<number, QueryRecord> = new Map();
 /** Adapter-free fallback serials. A live query manager owns the only submission domain for
  * that device; this map is intentionally never consulted once a manager is attached. */
-// @transient(serials of adapter-free queries; only settled queries are saved, so a load restarts them)
+// @transient(serials of adapter-free queries; a load brings queries back as already submitted)
 const deviceSubmissionSerial = new Map<number, number>();
 
 /** Called by the device presentation boundary after its command buffer is submitted. */
@@ -375,6 +380,7 @@ export function tryFastGetData(queryPtr: number, pData: number, size: number, fl
     const query = queries.get(queryPtr >>> 0);
     if (!query) return null;
     if (query.begun || !query.issued) return null;
+    if (query.restoredMeasurement !== null) return null;
     if ((flags & D3DGETDATA_FLUSH) !== 0
         && !(query.remote && (query.remoteFlushed || query.remote.shipped(query.remoteShipMark)))) return null;
     if (!pData && size) return null;
@@ -464,6 +470,7 @@ function completeQueryEnd(query: QueryRecord): void {
     const hadOpenInterval = query.begun;
     query.begun = false;
     query.issued = true;
+    query.restoredMeasurement = null;
     ledger.end++;
     query.awaitingResult = true;
     query.lostNoted = false;
@@ -624,6 +631,7 @@ function installQuery(
         remoteShipMark: 0,
         polledMark: -1,
         polls: 0,
+        restoredMeasurement: null,
     };
     if (manager) {
         const handle = manager.acquire(queryPtr, record);
@@ -666,21 +674,66 @@ export interface SavedQuery {
     occlusionEndDraws: number | null;
     disjointBeginTime: string | null;
     disjointEndTime: string | null;
+    measurement: SavedMeasurement;
 }
 
+/** Whether a query's answer is measured by the GPU rather than known here. */
+export function isMeasured(type: number): boolean {
+    return type === D3DQUERYTYPE_OCCLUSION || type === D3DQUERYTYPE_TIMESTAMP;
+}
+
+/** undefined while the GPU still owes the result. */
+function measurementOf(ptr: number, query: QueryRecord): SavedMeasurement | undefined {
+    if (!query.issued || !isMeasured(query.type)) return null;
+    if (query.restoredMeasurement !== null) return query.restoredMeasurement;
+    if (!query.remote && !query.gpuManager) return null;
+    if (!query.remote && !query.gpuMode) return false;
+    const result = query.remote ? query.remote.result(query.remoteToken) : query.gpuManager!.poll(ptr);
+    if (!result || result.state === 'pending') return undefined;
+    if (result.state === 'unavailable' || result.value === undefined) return false;
+    const { sampleScale = 1, sampleScaleMixed = false } = result as { sampleScale?: number; sampleScaleMixed?: boolean };
+    return { value: result.value.toString(), sampleScale, sampleScaleMixed };
+}
+
+/** Submit what the issued queries measure and give their results up to `ms` to arrive. */
+export async function settleQueries(ms: number): Promise<void> {
+    const deadline = performance.now() + ms;
+    for (const [ptr, query] of [...queries]) {
+        if (query.gpuManager?.awaitsSubmission?.(ptr)) queryDeviceHooks(query.devicePtr)?.flushQueryCommands?.();
+        while (!query.begun && measurementOf(ptr, query) === undefined) {
+            const left = deadline - performance.now();
+            if (left <= 0) return;
+            await (query.remote ? query.remote.settledWithin(query.remoteToken, left) : query.gpuManager!.nextSettled(left));
+        }
+    }
+}
+
+export function verifySavedQuery(query: SavedQuery): void {
+    const m = query.measurement;
+    if (m === null) return;
+    const valid = query.issued && isMeasured(query.type) && (m === false
+        || (typeof m === 'object' && typeof m.value === 'string' && /^\d{1,20}$/.test(m.value) && BigInt(m.value) < 1n << 64n
+            && Number.isFinite(m.sampleScale) && m.sampleScale > 0 && typeof m.sampleScaleMixed === 'boolean'));
+    if (!valid) throw new Error(`d3d9: query 0x${query.ptr.toString(16)} has an invalid saved result`);
+}
+
+/**
+ * EVENT and TIMESTAMPDISJOINT need no result of their own: they fence submitted work, and a save
+ * has submitted everything before them, so a load brings them back as passed.
+ */
 export function captureQueries(): SavedQuery[] {
     const out: SavedQuery[] = [];
     for (const [ptr, q] of [...queries].sort((a, b) => a[0] - b[0])) {
         const who = `d3d9: query 0x${ptr.toString(16)}`;
         if (q.begun) throw new CaptureRefusal(`${who} is between Begin and End`);
-        if (q.issued && q.awaitingResult) throw new CaptureRefusal(`${who} was issued and its result has not been read`);
-        const measured = q.type === D3DQUERYTYPE_OCCLUSION || q.type === D3DQUERYTYPE_TIMESTAMP;
-        if (q.issued && (q.gpuMode || q.remote) && measured) throw new CaptureRefusal(`${who} holds a measured GPU result, which is not carried`);
+        const measurement = measurementOf(ptr, q);
+        if (measurement === undefined) throw new CaptureRefusal(`${who} was issued and the GPU has not returned its result`);
         out.push({
             ptr, devicePtr: q.devicePtr, type: q.type, issued: q.issued,
             occlusionBeginDraws: q.occlusionBeginDraws, occlusionEndDraws: q.occlusionEndDraws,
             disjointBeginTime: q.disjointBeginTime === null ? null : q.disjointBeginTime.toString(),
             disjointEndTime: q.disjointEndTime === null ? null : q.disjointEndTime.toString(),
+            measurement,
         });
     }
     return out;
@@ -698,6 +751,7 @@ export function restoreQuery(saved: SavedQuery): void {
     record.occlusionEndDraws = saved.occlusionEndDraws;
     record.disjointBeginTime = saved.disjointBeginTime === null ? null : BigInt(saved.disjointBeginTime);
     record.disjointEndTime = saved.disjointEndTime === null ? null : BigInt(saved.disjointEndTime);
+    record.restoredMeasurement = saved.measurement;
 }
 
 export function createQueryExports(): Record<string, ThunkImplementation> {
@@ -838,6 +892,7 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
                 query.lostNoted = false;
                 query.begun = true;
                 query.issued = false;
+                query.restoredMeasurement = null;
                 query.issueTime = 0n;
                 query.issueSerial = 0;
                 query.occlusionBeginDraws = query.type === D3DQUERYTYPE_OCCLUSION
@@ -923,6 +978,16 @@ export function createQueryExports(): Record<string, ThunkImplementation> {
 
         if (!pData && size) return D3DERR_INVALIDCALL;
         const count = pData ? Math.min(size, query.dataSize) : 0;
+        const restored = query.restoredMeasurement;
+        if (restored === false) return D3DERR_NOTAVAILABLE;
+        if (restored !== null) {
+            if (count === 0) return D3D_OK;
+            const value = BigInt(restored.value);
+            const written = query.type === D3DQUERYTYPE_TIMESTAMP
+                ? writeQueryUint64(pData, count, value)
+                : writeQueryData(pData, count, occlusionPixelsFromGpu(query, value, restored.sampleScale, restored.sampleScaleMixed));
+            return written ? D3D_OK : D3DERR_INVALIDCALL;
+        }
         if (query.begun) {
             // A failed WebGPU begin is surfaced by the manager as an explicit
             // fallback/error. Do not leave the D3D9 record pending forever merely
