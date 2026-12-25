@@ -11,7 +11,7 @@ standalone package (`@bottleship/unpack`) with no edits to its internals.
 ```
 unpack/   ← dependency-free CORE
   unpack.ts      WASM codec wrapper: UnpackDecoder + UNPACK_{STORE,LZMA1,LZMA2,SREP}
-  source.ts      RandomAccessSource interface + in-memory BufferSource
+  source.ts      RandomAccessSource and ExtractSink interfaces; BufferSource, JoinedSource
   checksums.ts   CRC32 / MD5 / SHA-1 (incremental)
   → built from tools/build-unpack-streaming (Rust → public/unpack-streaming.wasm)
 
@@ -45,7 +45,8 @@ The srep + LZMA decode is verified byte-exact against references compiled with M
 - `inno`: `parseInnoHeader`, `extractInnoToMap`, `MultiSliceReader`, …
 - `freearc`: `detectFreeArc`, `readFreeArcListing`, `extractFreeArc`, `extractFreeArcToMap`.
 - `iso`: `IsoImage`, `readDisc` (ISO9660 or UDF), `parseIso9660`, `parseUdf`, `extractIsoToMap`, `parseCue`.
-- `rar`: `parseRar`, `parseRar4`, `extractRar4`; RAR 2.9 solid groups share coding state.
+- `rar`: `parseRar`, `parseRar4`, `joinVolumes`; for RAR4 `rar4Files` with `extractRar4ToSink`
+  (volume sets, files in pieces) or `extractRar4` (one volume, in memory).
 - `msi`: `MsiDatabase`, `msiFilePaths`; the repack package resolves cabinet and loose media.
   MSI hashes are strict by default. The ISO CLI's `--allow-msi-hash-mismatch` reports each
   mismatch and preserves source bytes when an installer carries stale hash metadata.

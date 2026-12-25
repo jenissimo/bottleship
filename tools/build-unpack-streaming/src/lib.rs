@@ -18,10 +18,11 @@
 //!   - `props` for LZMA2: 4-byte LE dict size
 //!   - srep: no props; input is a raw SREP stream (already LZMA-decoded by the caller)
 //!   - Returns `0` on success, negative error code on failure
-//! - `rar_ppm_new(input, len)` / `rar_ppm_free(session)` — persistent PPMd model
-//! - `rar_ppm_block(session, input_offset, output, base, capacity)` — decode one coding block;
-//!   `0` = EOF, `1` = new table, negative = error. Dictionary bytes before `base` are caller-owned.
-//! - `rar_ppm_position(session)` / `rar_ppm_written(session)` — consumed/produced extents
+//! - `rar_ppm_new()` / `rar_ppm_free(session)` — persistent PPMd model
+//! - `rar_ppm_start(session)` — start a coding block, its packed bytes come from `unpack_read`;
+//!   returns the escape symbol, negative = error
+//! - `rar_ppm_next(session)` — next symbol, negative = error. Dictionary and commands are the caller's.
+//! - `rar_ppm_unread(session)` — pulled bytes that the block has not used
 //!
 //! `unpack_decode` runs the whole stream to EOF in one call, invoking imports in a loop.
 //! JS must copy bytes from `unpack_write` before returning — views are invalidated on memory growth.

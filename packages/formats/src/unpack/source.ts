@@ -20,6 +20,42 @@ export class BufferSource implements RandomAccessSource {
     }
 }
 
+/** Ranges of other sources read as one, such as a file cut up by archive volumes. */
+export class JoinedSource implements RandomAccessSource {
+    readonly size: number;
+
+    constructor(private readonly ranges: { source: RandomAccessSource; offset: number; length: number }[]) {
+        this.size = ranges.reduce((sum, range) => sum + range.length, 0);
+    }
+
+    readRangeSync(start: number, end: number): Uint8Array {
+        const chunks: Uint8Array[] = [];
+        let base = 0, total = 0;
+        for (const { source, offset, length } of this.ranges) {
+            const from = Math.max(0, start - base), to = Math.min(length, end - base);
+            if (from < to) {
+                const chunk = source.readRangeSync(offset + from, offset + to);
+                chunks.push(chunk);
+                total += chunk.length;
+            }
+            base += length;
+        }
+        if (chunks.length === 1) return chunks[0]!;
+        const out = new Uint8Array(total);
+        let at = 0;
+        for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
+        return out;
+    }
+}
+
+/** Receives one extracted file. */
+export interface ExtractSink {
+    begin(relPath: string, size: number): void;
+    /** `bytes` is valid only for the duration of this call — implementations must copy if retained. */
+    data(bytes: Uint8Array): void;
+    end(checksumOk: boolean): void;
+}
+
 /**
  * A sub-range of a larger buffer addressed from zero — an image embedded at some
  * offset in a bigger one (a WAV sitting in guest memory, a resource inside a PE)

@@ -252,10 +252,13 @@ The browser's installer and ZIP imports use the same readers:
 | VISE | ESIV static object tables with folder/file and shortcut records; word-swapped DEFLATE with 16-bit stored-block alignment, file CRCs and empty directories |
 | RAR4 / RAR SFX | Stored entries and version-29 LZ/PPMd blocks, solid groups and Unicode names included; header and file CRCs. Standard E8/E8E9, RGB, audio and delta filters; arbitrary VM programs are rejected |
 
-RAR4 split volumes, encryption, stored files inside a solid group and other compression
-versions are rejected explicitly. `bun tools/rar-extract.ts archive.rar output-dir` also
-detects RAR4 SFX files. RAR5 stored entries and stored multi-volume sets use the same
-command. For independent compressed RAR5 entries with codec version 0, pass `--rar50`.
+RAR4 encryption, stored files inside a solid group and other compression versions are
+rejected explicitly. `bun tools/rar-extract.ts archive.rar output-dir` also detects RAR4 SFX
+files. It writes files as they are decoded, so their size does not matter for memory. For a
+multi-volume set, name the first volume: the others are found beside it as `.part2.rar`,
+`-2.bin` or `.r00`. The browser import takes archives of one volume only. RAR5 stored entries
+and stored multi-volume sets use the same command. For independent compressed RAR5 entries
+with codec version 0, pass `--rar50`.
 That mode verifies the decompressed CRC and rejects split or solid compressed entries.
 PPMd uses the shared Rust WASM backend. The RAR4 reader handles recognized standard filters
 in LZ and PPMd blocks and rejects unsupported VM programs. Rebuild the codec with

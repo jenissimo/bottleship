@@ -1,103 +1,63 @@
 mod ppmd;
+use super::unpack_read;
 use ppmd::{ByteSource, ModelPPM};
 
-struct Input<'a> { data: &'a [u8], pos: usize, truncated: bool }
-impl ByteSource for Input<'_> {
+const CHUNK: usize = 64 * 1024;
+
+/// Packed bytes, pulled from the caller chunk by chunk.
+struct Input { data: Vec<u8>, pos: usize, truncated: bool }
+
+impl Input {
+    fn load(&mut self) {
+        self.data.resize(CHUNK, 0);
+        let loaded = unsafe { unpack_read(self.data.as_mut_ptr(), CHUNK as u32) };
+        self.data.truncate(loaded as usize);
+        self.pos = 0;
+    }
+}
+
+impl ByteSource for Input {
     fn get_char(&mut self) -> u8 {
-        if self.pos >= self.data.len() { self.truncated = true; return 0; }
-        let byte = self.data[self.pos]; self.pos += 1; byte
-    }
-}
-
-pub struct Session { input: Vec<u8>, model: ModelPPM, escape: u8, position: usize, written: usize, filters: Vec<u8> }
-
-#[no_mangle]
-pub unsafe extern "C" fn rar_ppm_new(input: *const u8, len: usize) -> *mut Session {
-    Box::into_raw(Box::new(Session { input: std::slice::from_raw_parts(input, len).to_vec(),
-        model: ModelPPM::new(), escape: 2, position: 0, written: 0, filters: Vec::new() }))
-}
-
-/// Resume a PPM block over the same unfiltered dictionary as the LZ decoder.
-/// Return 0 for EOF, 1 for a new coding table, or a negative decoding error.
-#[no_mangle]
-pub unsafe extern "C" fn rar_ppm_block(session: *mut Session, offset: usize, output: *mut u8, base: usize, capacity: usize) -> i32 {
-    let s = &mut *session;
-    if offset >= s.input.len() || base > capacity || capacity > 512 * 1024 * 1024 { return -6; }
-    let flags = s.input[offset];
-    if flags & 0x80 == 0 || (flags & 0x20 != 0 && s.input.get(offset + 1).copied().unwrap_or(255) >= 64) { return -6; }
-    let mut source = Input { data: &s.input, pos: offset, truncated: false };
-    if !s.model.decode_init(&mut source, &mut s.escape) || source.truncated { return -3; }
-    let out = std::slice::from_raw_parts_mut(output, capacity);
-    let mut pos = base;
-    s.filters.clear();
-    loop {
-        let ch = s.model.decode_char(&mut source);
-        if ch < 0 || source.truncated { return -3; }
-        if ch == s.escape as i32 {
-            let command = s.model.decode_char(&mut source);
-            if source.truncated { return -3; }
-            match command {
-                0 | 2 => { s.position = source.pos; s.written = pos; return if command == 0 { 1 } else { 0 }; }
-                3 => {
-                    let mut byte = || {
-                        let value = s.model.decode_char(&mut source);
-                        if value < 0 || source.truncated { None } else { Some(value as u8) }
-                    };
-                    let Some(flags) = byte() else { return -3; };
-                    let length = match (flags & 7) + 1 {
-                        7 => match byte() { Some(value) => value as usize + 7, None => return -3 },
-                        8 => match (byte(), byte()) {
-                            (Some(hi), Some(lo)) => u16::from_be_bytes([hi, lo]) as usize,
-                            _ => return -3,
-                        },
-                        size => size as usize,
-                    };
-                    if length == 0 || s.filters.len() + length + 7 > 16 * 1024 * 1024 { return -8; }
-                    // The shared RAR29 filter parser validates the program fingerprints.
-                    s.filters.extend_from_slice(&(pos as u32).to_le_bytes());
-                    s.filters.push(flags);
-                    s.filters.extend_from_slice(&(length as u16).to_le_bytes());
-                    for _ in 0..length {
-                        let Some(value) = byte() else { return -3; };
-                        s.filters.push(value);
-                    }
-                    continue;
-                },
-                4 | 5 => {
-                    let mut distance = 1usize;
-                    if command == 4 {
-                        distance = 0;
-                        for _ in 0..3 {
-                            let v = s.model.decode_char(&mut source);
-                            if v < 0 { return -3; }
-                            distance = (distance << 8) | v as usize;
-                        }
-                        distance += 2;
-                    }
-                    let v = s.model.decode_char(&mut source);
-                    if v < 0 || source.truncated { return -3; }
-                    let length = v as usize + if command == 4 { 32 } else { 4 };
-                    if distance > pos || pos + length > capacity { return -3; }
-                    for _ in 0..length { out[pos] = out[pos - distance]; pos += 1; }
-                    continue;
-                }
-                -1 => return -3,
-                _ => {} // Other escape codes encode the escape byte literally.
-            }
+        if self.pos == self.data.len() { self.load(); }
+        match self.data.get(self.pos) {
+            Some(&byte) => { self.pos += 1; byte }
+            None => { self.truncated = true; 0 }
         }
-        if pos >= capacity { return -3; }
-        out[pos] = ch as u8; pos += 1;
     }
 }
 
+pub struct Session { input: Input, model: ModelPPM, escape: u8 }
+
 #[no_mangle]
-pub unsafe extern "C" fn rar_ppm_position(s: *const Session) -> usize { (*s).position }
+pub extern "C" fn rar_ppm_new() -> *mut Session {
+    let input = Input { data: Vec::new(), pos: 0, truncated: false };
+    Box::into_raw(Box::new(Session { input, model: ModelPPM::new(), escape: 2 }))
+}
+
+/// Start a coding block with the bytes that `unpack_read` gives next.
+/// Return its escape symbol, or a negative error.
 #[no_mangle]
-pub unsafe extern "C" fn rar_ppm_written(s: *const Session) -> usize { (*s).written }
+pub unsafe extern "C" fn rar_ppm_start(session: *mut Session) -> i32 {
+    let s = &mut *session;
+    s.input.truncated = false;
+    s.input.load();
+    let &[flags, model_size, ..] = s.input.data.as_slice() else { return -3; };
+    if flags & 0x80 == 0 || (flags & 0x20 != 0 && model_size >= 64) { return -6; }
+    if !s.model.decode_init(&mut s.input, &mut s.escape) || s.input.truncated { return -3; }
+    s.escape.into()
+}
+
+/// Return the next symbol, or a negative number when the data is corrupt or too short.
 #[no_mangle]
-pub unsafe extern "C" fn rar_ppm_filters_ptr(s: *const Session) -> *const u8 { (*s).filters.as_ptr() }
+pub unsafe extern "C" fn rar_ppm_next(session: *mut Session) -> i32 {
+    let s = &mut *session;
+    let symbol = s.model.decode_char(&mut s.input);
+    if s.input.truncated { -1 } else { symbol }
+}
+
+/// How many pulled bytes the block has not used.
 #[no_mangle]
-pub unsafe extern "C" fn rar_ppm_filters_len(s: *const Session) -> usize { (*s).filters.len() }
+pub unsafe extern "C" fn rar_ppm_unread(s: *const Session) -> usize { (*s).input.data.len() - (*s).input.pos }
 
 #[no_mangle]
 pub unsafe extern "C" fn rar_ppm_free(s: *mut Session) { drop(Box::from_raw(s)); }

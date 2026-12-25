@@ -549,10 +549,12 @@ Archive / installer formats — USE OUR OWN READERS, never `apt install` a third
     - inno/         — Inno Setup headers; zlib (pako) and LZMA1/2 (Rust WASM backend) chunks. CLI: `tools/inno-inspect.ts`;
                       end-to-end GOG installer → bundle: `tools/gog-to-wgb.ts`.
     - freearc/      — FreeArc (`.arc`, srep+LZMA) used by some repacks.
-    - rar/          — RAR5 STORED data (incl. multi-volume `.partN.rar`); RAR4 Unicode names
+    - rar/          — RAR5 STORED data; RAR4 Unicode names
                       and RAR 2.9 LZ/PPMd coding, solid groups and standard filters.
                       CLI: `tools/rar-extract.ts <a.rar> <out> [--list] [--verbose]`.
-                      Encryption, RAR4 multi-volume and custom VM programs are refused.
+                      Volume sets of both are followed from the first one (`.partN.rar`, `-N.bin`,
+                      `.rar` + `.r00`); files are streamed whatever their size.
+                      Encryption and custom VM programs are refused.
     - msi/          — MSI tables + cabinet or loose-media payloads; restores installed long
                       names from the source tree without executing custom actions.
                       CLI: `tools/msi-extract.ts` (`--drive` + `--registry` turn a runtime's

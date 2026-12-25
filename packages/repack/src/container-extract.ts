@@ -614,9 +614,7 @@ const rar4Format: InstallerFormat<{ bytes: Uint8Array; offset: number }> = {
     },
     async extract(_files, match, ctx) {
         const codec = await makeLzma(ctx);
-        const files = extractRar4(new BufferSource(match.bytes), match.offset, {
-            createPpmSession: codec ? input => codec.createRarPpmSession(input) : undefined,
-        });
+        const files = extractRar4(new BufferSource(match.bytes), match.offset, codec ? () => codec.createRarPpmSession() : undefined);
         const inner = await extractInstallerFromFiles(files, ctx);
         return { gameFiles: inner.gameFiles, fileTimes: inner.fileTimes, note: `RAR4 → ${inner.via === 'none' ? 'installed file tree' : inner.note}` };
     },

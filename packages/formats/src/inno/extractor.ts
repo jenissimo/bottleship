@@ -23,16 +23,10 @@ import type { UnpackDecoder } from "../unpack";
 import { CaseInsensitivePathMap } from "./path-map";
 import { normalizeInnoDestination } from "./paths";
 import { parseInnoHeader, type InnoParseResult } from "./parser";
-import type { RandomAccessSource } from "../unpack/source";
+import type { ExtractSink, RandomAccessSource } from "../unpack/source";
 
 export { normalizeInnoDestination } from "./paths";
-
-export interface ExtractSink {
-    /** `bytes` is valid only for the duration of this call — implementations must copy if retained. */
-    begin(relPath: string, size: number): void;
-    data(bytes: Uint8Array): void;
-    end(checksumOk: boolean): void;
-}
+export type { ExtractSink };
 
 export interface ExtractOptions {
     wantFile(relPath: string): boolean;

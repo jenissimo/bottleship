@@ -29,12 +29,10 @@ type UnpackExports = {
     unpack_alloc: (size: number) => number;
     unpack_free: (ptr: number, size: number) => void;
     unpack_decode: (kind: number, propsPtr: number, propsLen: number) => number;
-    rar_ppm_new: (ptr: number, len: number) => number;
-    rar_ppm_block: (handle: number, offset: number, output: number, base: number, capacity: number) => number;
-    rar_ppm_position: (handle: number) => number;
-    rar_ppm_written: (handle: number) => number;
-    rar_ppm_filters_ptr?: (handle: number) => number;
-    rar_ppm_filters_len?: (handle: number) => number;
+    rar_ppm_new: () => number;
+    rar_ppm_start: (handle: number) => number;
+    rar_ppm_next: (handle: number) => number;
+    rar_ppm_unread: (handle: number) => number;
     rar_ppm_free: (handle: number) => void;
 };
 
@@ -101,7 +99,6 @@ function decodeError(code: number): never {
         [-4]: "output write aborted",
         [-5]: "invalid srep stream",
         [-6]: "unsupported RAR29 PPM framing or model size",
-        [-8]: "unsupported RAR29 PPM filter framing (or stale WASM codec)",
     };
     throw new UnpackError(messages[code] ?? `unpack_decode failed (code=${code})`, code);
 }
@@ -140,49 +137,30 @@ export class UnpackDecoder {
         return new Uint8Array(this.exp().memory.buffer);
     }
 
-    /** PPMd state survives coding-table switches; the caller owns the unfiltered LZ dictionary. */
-    createRarPpmSession(input: Uint8Array): import('../rar/lz29').RarPpmSession {
+    /** The RAR PPMd model. The caller owns the dictionary. */
+    createRarPpmSession(): import('../rar/lz29').RarPpmSession {
         const exp = this.exp();
-        if (!exp.rar_ppm_new) throw new Error('RAR PPMd requires a rebuilt unpack-streaming.wasm');
-        const ptr = exp.unpack_alloc(input.length);
-        if (!ptr) throw new UnpackError('RAR PPM input allocation failed', -99);
-        let handle: number;
-        try { this.memView().set(input, ptr); handle = exp.rar_ppm_new(ptr, input.length); }
-        finally { exp.unpack_free(ptr, input.length); }
+        let handle = exp.rar_ppm_new();
+        let session: DecodeSession;
         return {
-            decodeBlock: (offset, output, base, filter) => {
-                if (!handle) throw new Error('RAR PPM session is closed');
-                const outPtr = exp.unpack_alloc(Math.max(1, output.length));
-                if (!outPtr) throw new UnpackError('RAR PPM output allocation failed', -99);
-                try {
-                    this.memView().set(output.subarray(0, base), outPtr);
-                    const status = exp.rar_ppm_block(handle, offset, outPtr, base, output.length);
-                    if (status < 0) decodeError(status);
-                    const written = exp.rar_ppm_written(handle), consumed = exp.rar_ppm_position(handle);
-                    if (written < base || written > output.length || consumed <= offset || consumed > input.length) {
-                        throw new Error('RAR PPM: invalid codec extent');
-                    }
-                    output.set(this.memView().subarray(outPtr + base, outPtr + written), base);
-                    const filterLength = exp.rar_ppm_filters_len?.(handle) ?? 0;
-                    if (filterLength) {
-                        if (!filter || !exp.rar_ppm_filters_ptr) throw new Error("RAR29 PPM: missing filter handler");
-                        const frames = new DataView(exp.memory.buffer, exp.rar_ppm_filters_ptr(handle), filterLength);
-                        for (let at = 0; at < frames.byteLength;) {
-                            const position = frames.getUint32(at, true);
-                            const flags = frames.getUint8(at + 4);
-                            const size = frames.getUint16(at + 5, true);
-                            at += 7;
-                            if (position < base || position > written || at + size > frames.byteLength) {
-                                throw new Error("RAR29 PPM: invalid filter extent");
-                            }
-                            filter(position, flags, new Uint8Array(frames.buffer, frames.byteOffset + at, size));
-                            at += size;
-                        }
-                    }
-                    return { written, consumed, ended: status === 0 };
-                } finally { exp.unpack_free(outPtr, Math.max(1, output.length)); }
+            start: (input, offset) => {
+                wasmMemory = exp.memory;
+                activeSession = session = { input, cursor: offset, output: [], outputLen: 0 };
+                const escape = exp.rar_ppm_start(handle);
+                if (escape < 0) decodeError(escape);
+                return escape;
             },
-            close: () => { if (handle) { exp.rar_ppm_free(handle); handle = 0; } },
+            next: () => {
+                const symbol = exp.rar_ppm_next(handle);
+                if (symbol < 0) decodeError(-3);
+                return symbol;
+            },
+            offset: () => session.cursor - exp.rar_ppm_unread(handle),
+            close: () => {
+                if (handle) exp.rar_ppm_free(handle);
+                handle = 0;
+                activeSession = null;
+            },
         };
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * gog-to-wgb: Extract GOG Inno installers or old Inno + numbered independent RAR payloads.
+ * gog-to-wgb: Extract GOG Inno installers, also old ones with the payload in numbered RAR files.
  *
  * Usage:
  *   bun tools/gog-to-wgb.ts <gog-installer.exe> <output.wgb> [options]
@@ -16,15 +16,15 @@
  * --language selects an installer locale; --skip-video is opt-in.
  * --native is a deprecated no-op: the project's WASM parser is always used.
  * EXE/BIN reads are ranged; extraction and ZIP packing are disk-backed.
- * RAR decoding still buffers one verified member/solid group (GOG limit: 1 GiB).
  */
-import { readdirSync, statSync, readFileSync, existsSync, mkdirSync, rmSync, openSync, writeSync, closeSync } from "fs";
+import { readdirSync, statSync, readFileSync, existsSync, mkdirSync, rmSync } from "fs";
 import { join, basename, extname, dirname, resolve } from "path";
 import { randomBytes } from "crypto";
 import { extractInno, parseInnoHeader, parseSliceSource, MultiSliceReader, detectInstallerLanguages, defaultLanguage,
     type SliceData, type SliceSource, type InnoParseResult } from "@bottleship/formats/inno";
 import { UnpackDecoder } from "@bottleship/formats/unpack";
 import { FileSource } from "./internal/file-source";
+import { fileSink } from "./internal/file-sink";
 import { createInnoAssemblyStore } from "./internal/inno-assembly-store";
 import { resolveArchiveExtractPath } from "./internal/archive-extract-path";
 import { collectGamePaths, discoverGogRarParts, planGogRarLayout, installGogRar, synthesizeInstalledGog, packInstalledGog } from "./internal/gog-rar";
@@ -145,38 +145,24 @@ async function extractNative(source: FileSource, parsed: InnoParseResult, codec:
     const appDir = join(outDir, "app");
     mkdirSync(appDir, { recursive: true });
     let count = 0;
-    const open = new Set<number>();
-    try {
-        await extractInno(source, {
-            // Keep only the tiny metadata needed for manifest/registry synthesis, even
-            // when it is filtered from the final WGB. Never reload other payload files.
-            wantFile: rel => /^goggame-.*\.(info|script)$/i.test(basename(rel)) || keepGog || !isGogJunk(rel),
-            onProgress: (done, total) => progress(`  ${progressBar(done, total)} extracting`),
-            language,
-            createAssemblyStore: size => createInnoAssemblyStore(outDir, size),
-        }, relPath => {
-            const dest = resolveArchiveExtractPath(appDir, relPath);
-            let fd: number | undefined; // Per sink: deduplicated files can be open together.
-            return {
-                begin() { mkdirSync(dirname(dest), { recursive: true }); fd = openSync(dest, "wx"); open.add(fd); },
-                data(bytes) {
-                    if (fd === undefined) throw new Error("Inno output sink is not open");
-                    for (let at = 0; at < bytes.length;) {
-                        const written = writeSync(fd, bytes, at, bytes.length - at);
-                        if (written <= 0) throw new Error("Inno output write made no progress");
-                        at += written;
-                    }
-                },
-                end(ok) {
-                    if (fd !== undefined) { closeSync(fd); open.delete(fd); fd = undefined; }
-                    if (!ok) throw new Error("Inno output checksum mismatch");
-                    count++;
-                },
-            };
-        }, codec, parsed, sliceSource);
-    } finally {
-        for (const fd of open) { try { closeSync(fd); } catch { /* retain original error */ } }
-    }
+    await extractInno(source, {
+        // Keep only the tiny metadata needed for manifest/registry synthesis, even
+        // when it is filtered from the final WGB. Never reload other payload files.
+        wantFile: rel => /^goggame-.*\.(info|script)$/i.test(basename(rel)) || keepGog || !isGogJunk(rel),
+        onProgress: (done, total) => progress(`  ${progressBar(done, total)} extracting`),
+        language,
+        createAssemblyStore: size => createInnoAssemblyStore(outDir, size),
+    }, relPath => {
+        const file = fileSink(resolveArchiveExtractPath(appDir, relPath));
+        return {
+            ...file,
+            end(ok) {
+                file.end(ok);
+                if (!ok) throw new Error(`Inno checksum mismatch for ${relPath}`);
+                count++;
+            },
+        };
+    }, codec, parsed, sliceSource);
     progressDone(`  extracted ${count} files`);
     return appDir;
 }
@@ -202,7 +188,7 @@ async function run() {
     step(1, 2, `Extracting ${rarParts ? "GOG RAR payloads" : "Inno payload"} to ${destination}`);
     if (rarParts) {
         const layout = planGogRarLayout(rarParts); // Preflight every part before mkdir/write.
-        appDir = await installGogRar(rarParts, layout, destination, codec);
+        appDir = installGogRar(rarParts, layout, destination, codec);
     } else {
         appDir = await extractNative(source, parsed, codec, gatherSlices(installer, parsed), destination, keepGog, language);
     }
