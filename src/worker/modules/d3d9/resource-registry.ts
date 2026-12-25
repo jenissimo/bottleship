@@ -3,6 +3,7 @@
  */
 
 import { Mem } from '../../core/memory/mem-accessor';
+import { MemoryAllocationError } from '../../core/memory/allocation-error';
 import { Logger, LogCategory } from '../../core/logger';
 import { System } from '../../core/system';
 import {
@@ -370,6 +371,7 @@ export const cubeFaceSurfaces: Map<number, Map<string, number>> = new Map();
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DERR_OUTOFVIDEOMEMORY = 0x8876017c;
 const D3DFMT_A8R8G8B8 = 21;
 const D3DRTYPE_SURFACE = 1;
 const D3DMULTISAMPLE_NONE = 0;
@@ -514,20 +516,34 @@ export function ensureCubeFaceSurface(pCube: number, face: number, level: number
     return surfacePtr;
 }
 
-export function precreateTextureLevelSurfaces(pTexture: number, levelCount: number): boolean {
-    for (let level = 0; level < levelCount; level++) {
-        if (!ensureTextureLevelSurface(pTexture, level)) return false;
+/** False when guest memory ran out: the caller still owns the parent and has to release it. */
+function precreate(surfaces: () => boolean): boolean {
+    try {
+        return surfaces();
+    } catch (e) {
+        if (e instanceof MemoryAllocationError) return false;
+        throw e;
     }
-    return true;
+}
+
+export function precreateTextureLevelSurfaces(pTexture: number, levelCount: number): boolean {
+    return precreate(() => {
+        for (let level = 0; level < levelCount; level++) {
+            if (!ensureTextureLevelSurface(pTexture, level)) return false;
+        }
+        return true;
+    });
 }
 
 export function precreateCubeFaceSurfaces(pCube: number, levelCount: number): boolean {
-    for (let face = 0; face < 6; face++) {
-        for (let level = 0; level < levelCount; level++) {
-            if (!ensureCubeFaceSurface(pCube, face, level)) return false;
+    return precreate(() => {
+        for (let face = 0; face < 6; face++) {
+            for (let level = 0; level < levelCount; level++) {
+                if (!ensureCubeFaceSurface(pCube, face, level)) return false;
+            }
         }
-    }
-    return true;
+        return true;
+    });
 }
 
 export function clearResourceRegistry(): void {
@@ -649,7 +665,7 @@ export function createGuestTexture(
     if (guestPtr === 0) {
         releaseComRef(texPtr);
         if (ppTexture) initReturnPtr(ppTexture);
-        return D3DERR_INVALIDCALL;
+        return D3DERR_OUTOFVIDEOMEMORY;
     }
     resourceToDevice.set(texPtr, device);
     const maxLevels = Math.max(1, levelCount);
@@ -672,7 +688,7 @@ export function createGuestTexture(
     if (!precreateTextureLevelSurfaces(texPtr, maxLevels)) {
         releaseComRef(texPtr);
         if (ppTexture) initReturnPtr(ppTexture);
-        return D3DERR_INVALIDCALL;
+        return D3DERR_OUTOFVIDEOMEMORY;
     }
 
     if (ppTexture) {
@@ -685,7 +701,7 @@ export function createGuestTexture(
     return D3D_OK;
 }
 
-export { D3D_OK, D3DERR_INVALIDCALL, D3DFMT_A8R8G8B8 };
+export { D3D_OK, D3DERR_INVALIDCALL, D3DERR_OUTOFVIDEOMEMORY, D3DFMT_A8R8G8B8 };
 
 /**
  * Teach the pointer->id table what a live resource of each kind looks like. The table mints an id

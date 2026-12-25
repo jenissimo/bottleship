@@ -195,6 +195,8 @@ export interface HarnessReport {
      * later in its own code, so the crash site names nothing and this list does.
      */
     apiFailures: Array<{ api: string; hr: string; count: number; lastCaller: string; lastCallerSym: string | null }>;
+    /** Handlers that threw. Each is a fault of ours the guest was only told about as a failed call. */
+    thrownHandlers: Array<{ api: string; error: string; returned: string; count: number; lastCaller: string; lastCallerSym: string | null }>;
     getProcMisses: Array<{
         module: string; proc: string; count: number;
         firstCaller: string; firstCallerSym: string | null;
@@ -387,6 +389,14 @@ export function buildHarnessReport(esp?: number): HarnessReport {
             count: f.count,
             lastCaller: hx(f.lastCaller),
             lastCallerSym: symbolize(f.lastCaller),
+        })),
+        thrownHandlers: apiCensus.thrownList().map((t) => ({
+            api: t.name,
+            error: t.error,
+            returned: hx(t.returned),
+            count: t.count,
+            lastCaller: hx(t.lastCaller),
+            lastCallerSym: symbolize(t.lastCaller),
         })),
         getProcMisses: getProcAddressRegistry.misses().map((h) => ({
             module: hx(h.hModule),

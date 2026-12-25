@@ -63,6 +63,9 @@ const BUCKET_KINDS: RegionKind[] = ['HEAP', 'HEAP_HIGH', 'SURFACE', 'THUNK_CODE'
 
 const SPILLED_SURFACE_MIN = 0x1000;
 
+/** What a full heap takes from SURFACE at a time. */
+const SURFACE_LOAN_BYTES = 32 * 1024 * 1024;
+
 /** Both halves of the guest heap. HEAP sub-allocations are covered by the layout bucket and
  *  are never registered individually (see alloc), so every membership test has to name both. */
 function isHeapBucket(kind: RegionKind | undefined): boolean {
@@ -353,6 +356,10 @@ export class MemoryManager {
                 if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
             }
         }
+        if (addr === 0 && bucketKind === 'HEAP' && this.borrowFromSurface(aligned + minAlign)) {
+            addr = this.allocateInBucket(this.bucketState.get('HEAP_HIGH')!, aligned, minAlign, 'HEAP_HIGH');
+            if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
+        }
         if (addr === 0 && bucketKind === 'SURFACE') {
             const heap = this.bucketState.get('HEAP');
             if (heap) {
@@ -422,6 +429,48 @@ export class MemoryManager {
         maybeInvalidateExecutableRange(finalKind, finalPerms, addr, aligned);
 
         return addr;
+    }
+
+    /**
+     * Both heaps are full: take address space above the last live surface. Only DirectDraw and
+     * Direct3D up to 8 put pixels in SURFACE; for every other program it is a third of a
+     * gigabyte that no allocation could reach.
+     */
+    private borrowFromSurface(size: number): boolean {
+        const surface = this.bucketState.get('SURFACE');
+        if (!surface) return false;
+        this.retreatOverReleased('SURFACE', surface);
+        const end = surface.limit;
+        const available = end - this.alignUp(surface.next, DLL_IMAGE_GRANULARITY);
+        const loan = Math.min(available, Math.max(SURFACE_LOAN_BYTES, this.alignUp(size, DLL_IMAGE_GRANULARITY)));
+        const start = end - loan;
+        if (loan < size || !this.addressSpace.moveSurfaceTopToHeap(start)) return false;
+
+        surface.limit = surface.slabTop = start;
+        surface.everMax = Math.min(surface.everMax, start);
+        let high = this.bucketState.get('HEAP_HIGH');
+        if (!high) {
+            high = { base: end, limit: end, next: end, slabTop: end, everMax: end };
+            this.bucketState.set('HEAP_HIGH', high);
+        }
+        high.base = start;
+        this.releaseLargeBlock('HEAP_HIGH', start, loan);
+        Logger.log(LogCategory.SYSTEM,
+            `[MemoryManager] heap full: took 0x${start.toString(16)}..0x${end.toString(16)} from SURFACE`);
+        return true;
+    }
+
+    /** Move the frontier down over everything released right below it, large blocks included. */
+    private retreatOverReleased(kind: RegionKind, bucket: BucketState): void {
+        const lists = [this.freeBlocks.get(kind) ?? [], this.largeFreeBlocks.get(kind) ?? []];
+        for (;;) {
+            const list = lists.find(blocks => {
+                const top = blocks[blocks.length - 1];
+                return top !== undefined && top.addr + top.size === bucket.next;
+            });
+            if (!list) return;
+            bucket.next = list.pop()!.addr;
+        }
     }
 
     allocSurface(size: number): number {

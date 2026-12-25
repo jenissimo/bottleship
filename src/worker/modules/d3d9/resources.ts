@@ -29,6 +29,7 @@ import {
     ensureTextureLevelSurface,
     ensureCubeFaceSurface,
     precreateTextureLevelSurfaces,
+    D3DERR_OUTOFVIDEOMEMORY,
     precreateCubeFaceSurfaces,
     clearTextureSubresourceSurfaces,
     releaseSurfaceMetadata,
@@ -626,7 +627,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (guestPtr === 0) {
             releaseComRef(vbPtr);
             initReturnPtr(ppVertexBuffer);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
         resourceToDevice.set(vbPtr, device);
         vertexBufferMeta.set(vbPtr, {
@@ -702,7 +703,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (guestPtr === 0) {
             releaseComRef(ibPtr);
             initReturnPtr(ppIndexBuffer);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
         resourceToDevice.set(ibPtr, device);
         indexBufferMeta.set(ibPtr, {
@@ -813,7 +814,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (guestPtr === 0) {
             releaseComRef(texPtr);
             initReturnPtr(ppTexture);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
         resourceToDevice.set(texPtr, device);
         textureMeta.set(texPtr, {
@@ -830,7 +831,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (!precreateTextureLevelSurfaces(texPtr, maxLevels)) {
             releaseComRef(texPtr);
             initReturnPtr(ppTexture);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
 
         if (!Mem.writeUint32(ppTexture, texPtr)) {
@@ -904,7 +905,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (guestPtr === 0) {
             releaseComRef(cubePtr);
             initReturnPtr(ppCubeTexture);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
         resourceToDevice.set(cubePtr, device);
         textureMeta.set(cubePtr, {
@@ -922,7 +923,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         if (!precreateCubeFaceSurfaces(cubePtr, maxLevels)) {
             releaseComRef(cubePtr);
             initReturnPtr(ppCubeTexture);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
 
         if (!Mem.writeUint32(ppCubeTexture, cubePtr)) {
@@ -1046,7 +1047,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const guestPtr = device.createTexture(texPtr, width, height, 1, format, 0, pool);
         if (guestPtr === 0) {
             releaseComRef(texPtr);
-            return D3DERR_INVALIDCALL;
+            return D3DERR_OUTOFVIDEOMEMORY;
         }
         resourceToDevice.set(texPtr, device);
         textureMeta.set(texPtr, { width, height, levels: 1, usage: 0, pool, format });

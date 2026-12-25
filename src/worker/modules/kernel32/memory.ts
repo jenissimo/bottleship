@@ -1548,9 +1548,10 @@ export const exports: Record<string, ThunkImplementation> = (() => {
             // pages below the SURFACE frontier are backed — the rest fall through to the free-gap
             // coalescing and are skipped in one MEM_FREE step (ROM stays whole-span: PE images
             // there are already coalesced by the MEM_IMAGE branch above).
-            const surfaceEnd = MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
-            const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
             const addressSpace = system.process?.addressSpace;
+            const surface = addressSpace?.getLayoutBucket('SURFACE');
+            const surfaceEnd = surface ? surface.base + surface.size : MEM_SURFACE_BASE + MEM_SURFACE_SIZE;
+            const surfaceFrontier = system.process?.memory?.getBucketFrontier('SURFACE') ?? surfaceEnd;
             const high = addressSpace?.getLayoutBucket('HEAP_HIGH') ?? null;
             const spills = addressSpace && high && pageBase + 0x1000 > high.base
                 ? addressSpace.findRegionsIntersecting(pageBase, 0x1000).filter(r => r.kind === 'SURFACE')

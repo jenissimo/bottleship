@@ -5,7 +5,7 @@ import { Logger } from "../../src/worker/core/logger";
 import { System } from "../../src/worker/core/system";
 import { ModuleRegistry } from "../../src/worker/core/module-registry";
 import { exports as kernel32, resetHeapSlab } from "../../src/worker/modules/kernel32/memory";
-import { MEM_HEAP_HIGH_BASE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
+import { MEM_HEAP_HIGH_BASE, MEM_HEAP_SIZE, MEM_SURFACE_SIZE } from "../../src/worker/core/cpu/emulator-config";
 
 test("the CPU tail guard is reserved outside the high heap", () => {
     const ramEnd = 0x40100000;
@@ -67,9 +67,9 @@ test("surface backing can use upper RAM while retaining its own lifetime", () =>
     expect(ram[spilled]).toBe(0);
 });
 
-const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_FREE = 0x10000, OUT = 0x10000;
+const PAGE = 0x1000, MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_FREE = 0x10000, OUT = 0x10000;
 
-function withHighHeap(body: (memory: MemoryManager, query: (address: number) => { base: number; allocationBase: number; regionSize: number; state: number; type: number }, space: AddressSpace) => void, size = MEM_HEAP_HIGH_BASE + 0x400000) {
+function withHighHeap(body: (memory: MemoryManager, query: (address: number) => { base: number; allocationBase: number; regionSize: number; state: number; type: number }, space: AddressSpace) => void, size = MEM_HEAP_HIGH_BASE + 0x400000, surfaces = MEM_SURFACE_SIZE) {
     const ram = new Uint8Array(size);
     const view = new DataView(ram.buffer);
     const space = new AddressSpace(() => ram);
@@ -88,7 +88,7 @@ function withHighHeap(body: (memory: MemoryManager, query: (address: number) => 
         return { base, allocationBase, regionSize, state, type };
     };
     try {
-        expect(memory.allocSurface(MEM_SURFACE_SIZE)).not.toBe(0);
+        if (surfaces) expect(memory.allocSurface(surfaces)).not.toBe(0);
         body(memory, query, space);
     } finally {
         resetHeapSlab();
@@ -247,4 +247,85 @@ test("VirtualQuery stops the free gap at the unsigned high spill page", () => {
         expect(query(base - 3 * PAGE)).toMatchObject({ state: MEM_FREE, regionSize: 3 * PAGE });
         expect(query(base + 32)).toMatchObject({ state: MEM_COMMIT, allocationBase: base, regionSize: 2 * PAGE });
     }, base + 4 * PAGE);
+});
+
+const MB = 1024 * 1024;
+
+/** 1 MB of low heap, 48 MB of SURFACE and, above it, `high` bytes of HEAP_HIGH. */
+function fullHeap(high = 0x10000) {
+    const heapBase = MB, surfaceBase = 2 * MB, surfaceEnd = surfaceBase + 48 * MB;
+    const ram = new Uint8Array(surfaceEnd + high);
+    const space = new AddressSpace(() => ram);
+    space.registerRegion({ base: heapBase, size: MB, kind: "HEAP", perms: "rw", owner: "Layout" });
+    space.registerRegion({ base: surfaceBase, size: 48 * MB, kind: "SURFACE", perms: "rw", owner: "Layout" });
+    if (high) space.registerRegion({ base: surfaceEnd, size: high, kind: "HEAP_HIGH", perms: "rw", owner: "Layout" });
+    const memory = new MemoryManager(space);
+    memory.refreshLayoutBuckets();
+    memory.alloc(MB);
+    if (high) expect(memory.alloc(high)).toBe(surfaceEnd);
+    return { ram, space, memory, surfaceBase, surfaceEnd };
+}
+
+for (const high of [0x10000, 0]) {
+    test(`a full heap grows into the unused top of SURFACE (${high ? "with" : "without"} upper RAM)`, () => {
+        const { ram, space, memory, surfaceBase, surfaceEnd } = fullHeap(high);
+        const pixels = memory.allocSurface(0x1000);
+        expect(pixels).toBe(surfaceBase);
+        const old = memory.allocSurface(47 * MB);
+        ram.fill(0xAA, old, old + 47 * MB); // a level's surfaces, released before the heap filled up
+        memory.free(old);
+
+        const small = memory.alloc(0x100);
+        const large = memory.alloc(20 * MB);
+        for (const [ptr, size] of [[small, 0x100], [large, 20 * MB]] as const) {
+            expect(ptr).toBeGreaterThanOrEqual(surfaceEnd - 32 * MB);
+            expect(ptr + size).toBeLessThanOrEqual(surfaceEnd);
+            expect(space.getRegion(ptr)?.kind).toBe("HEAP_HIGH");
+            expect(ram.subarray(ptr, ptr + size).every(byte => byte === 0)).toBe(true);
+        }
+        expect(memory.snapshotHeapAllocations().map(entry => entry.addr)).toContain(large);
+
+        // The next loan is what is left above the live surface, and no more than that.
+        const second = memory.alloc(14 * MB);
+        expect(second).toBeGreaterThan(pixels + 0x1000);
+        expect(() => memory.alloc(14 * MB)).toThrow("exhausted");
+        expect(space.getRegion(pixels)?.kind).toBe("SURFACE");
+        memory.free(large);
+        expect(memory.alloc(20 * MB)).toBe(large);
+    });
+}
+
+test("SURFACE keeps working after a loan, and a savestate keeps the moved boundary", () => {
+    const { ram, space, memory, surfaceBase, surfaceEnd } = fullHeap();
+    const block = memory.alloc(0x4000);
+    const saved = structuredClone({ space: space.captureState(), memory: memory.captureState() });
+
+    const other = new AddressSpace(() => ram);
+    other.restoreState(saved.space);
+    const restored = new MemoryManager(other);
+    restored.restoreState(saved.memory);
+    for (const [where, heap] of [[space, memory], [other, restored]] as const) {
+        expect(where.getRegion(block)?.kind).toBe("HEAP_HIGH");
+        expect(heap.allocSurface(8 * MB)).toBe(surfaceBase);
+        expect(where.getRegion(surfaceEnd - 32 * MB - 1)?.kind).toBe("SURFACE");
+        const spilled = heap.allocSurface(10 * MB); // no longer fits below the boundary
+        expect(spilled).toBeGreaterThanOrEqual(surfaceEnd - 32 * MB);
+        expect(where.getRegion(spilled)?.kind).toBe("SURFACE");
+    }
+});
+
+test("VirtualAlloc reaches borrowed space and VirtualQuery ends the surface pool below it", () => {
+    withHighHeap((memory, query) => {
+        memory.alloc(MEM_HEAP_SIZE);
+        expect(memory.alloc(0x400000)).toBe(MEM_HEAP_HIGH_BASE);
+        const boundary = MEM_HEAP_HIGH_BASE - 32 * MB;
+        const ram = memory['addressSpace'].getMemory();
+        const block = (kernel32.VirtualAlloc as any)({}, ram, [0, 0x20000, MEM_COMMIT | MEM_RESERVE, 4]) >>> 0;
+        expect(block).toBeGreaterThanOrEqual(boundary);
+        expect(block).toBeLessThan(MEM_HEAP_HIGH_BASE);
+        expect(query(block + PAGE)).toMatchObject({ allocationBase: block, state: MEM_COMMIT });
+        const pool = query(boundary - PAGE);
+        expect(pool.state).toBe(MEM_RESERVE);
+        expect(pool.base + pool.regionSize).toBe(boundary);
+    }, MEM_HEAP_HIGH_BASE + 0x400000, 0);
 });

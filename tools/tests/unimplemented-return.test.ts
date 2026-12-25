@@ -16,6 +16,8 @@ import { ole32Module } from '../../src/worker/api/ole32.api';
 import { shfolderModule } from '../../src/worker/api/shfolder.api';
 import { ntdllModule } from '../../src/worker/api/ntdll.api';
 import { resolveHleExportAddress } from '../../src/worker/core/thunking/export-resolver';
+import { MemoryAllocationError } from '../../src/worker/core/memory/allocation-error';
+import { apiCensus } from '../../src/worker/core/diagnostics/api-census';
 
 const LEGACY_ERROR_NOT_SUPPORTED = 50;
 
@@ -134,5 +136,47 @@ describe('GetProcAddress does not hand out an export that cannot report failure'
 
     it('still resolves an ordinary unimplemented export (its stub CAN report failure)', () => {
         expect(resolveHleExportAddress(dispatcherWithStub, 'kernel32', 'WriteFileEx')).toBe(0x00401234);
+    });
+});
+
+/** Run the dispatcher's path for a handler that threw; return EAX and the last error it set. */
+function callThrowing(dllName: string, functionName: string, error: Error): { eax: number; lastError: number | null } {
+    const d: any = new ThunkDispatcher({ add_listener: () => { } } as any, {} as any);
+    let lastError: number | null = null;
+    d.thunkGenerator = { getStubById: () => ({ dllName, functionName, functionId: 0x100, argCount: 0 }) };
+    d.ensureScheduler = () => ({ setLastError: (code: number) => { lastError = code; } });
+    const cpu = { reg32: new Int32Array(8) };
+    d._slowPathHandleThunkError(0x100, `${dllName}:${functionName}`, error, cpu);
+    return { eax: cpu.reg32[0] >>> 0, lastError };
+}
+
+describe('a handler that throws is a failed call', () => {
+    const outOfMemory = new MemoryAllocationError('HEAP exhausted');
+    const broken = new TypeError('x is undefined');
+
+    it('answers with the failure of its own convention, and tells "no memory" apart', () => {
+        const answers = (dll: string, name: string) => [broken, outOfMemory].map(e => callThrowing(dll, name, e).eax);
+        expect(answers('d3d9', 'IDirect3DDevice9_CreateTexture')).toEqual([0x80004005, 0x8007000e]);
+        expect(answers('winmm', 'waveOutOpen')).toEqual([1, 7]);
+        expect(answers('ntdll', 'NtQuerySystemInformation')).toEqual([0xc0000001, 0xc0000017]);
+        expect(answers('kernel32', 'HeapAlloc')).toEqual([0, 0]);
+        expect(answers('kernel32', 'FindFirstFileExA')).toEqual([0xffffffff, 0xffffffff]);
+        expect(answers('d3d9', 'IDirect3DTexture9_Release')).toEqual([0, 0]);
+    });
+
+    it('sets ERROR_NOT_ENOUGH_MEMORY only when memory ran out', () => {
+        expect(callThrowing('kernel32', 'HeapAlloc', outOfMemory).lastError).toBe(8);
+        expect(callThrowing('kernel32', 'HeapAlloc', broken).lastError).toBeNull();
+    });
+
+    it('is listed for the report with its message', () => {
+        apiCensus.clear();
+        callThrowing('d3d9', 'IDirect3DDevice9_CreateTexture', broken);
+        callThrowing('d3d9', 'IDirect3DDevice9_CreateTexture', outOfMemory);
+        expect(apiCensus.thrownList()).toMatchObject([{
+            name: 'd3d9:IDirect3DDevice9_CreateTexture', count: 2, returned: 0x8007000e,
+            error: 'MemoryAllocationError: HEAP exhausted',
+        }]);
+        apiCensus.clear();
     });
 });

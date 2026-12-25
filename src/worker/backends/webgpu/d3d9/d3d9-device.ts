@@ -39,7 +39,7 @@ import { SplitQueryHost } from "./split-query-host";
 import { OcclusionPlanner, counterTargetsBeside } from "./occlusion-plan";
 import type { SplitQueryChannel, SplitQueryResult, RemoteGpuObserver } from "../../../render/split/remote-state";
 import type { DeviceLossSource } from "../../../core/gpu/gpu-device-loss-contract";
-import { VertexBufferStore, IndexBufferStore, TextureStore } from "./d3d9-resources";
+import { VertexBufferStore, IndexBufferStore, NO_GUEST_COPY, TextureStore } from "./d3d9-resources";
 import { copyD3D9SurfaceRectCpu, isD3D9CpuCopyDestinationFormat, writeD3D9Pixel } from "./copy-cpu";
 import {
     DxSamplerCache, dxSamplerShaderKey, dxSamplerShaderStatesKey, dxSrgbViewFormat, dxSrgbViewFormats,
@@ -307,6 +307,11 @@ const PIPELINE_VARIANTS_MAX_ENTRIES = 8192;
 const PIPELINE_STATE_IDS_MAX_ENTRIES = 4096;
 /** Size of the stand-in binding for a stream the declaration wants and the guest never bound. */
 const ZERO_STREAM_MIN_BYTES = 64 * 1024;
+
+const D3DPOOL_DEFAULT = 0;
+const D3DUSAGE_DYNAMIC = 0x200;
+/** createTexture's answer for a texture that takes no guest memory; 0 stays "failed". */
+const CREATED_WITHOUT_GUEST_COPY = -1;
 
 const D3DPT_POINTLIST = 1;
 const D3DPT_LINELIST = 2;
@@ -5132,12 +5137,21 @@ export class D3D9Device {
         return this.volumeEntry(index)?.view ?? null;
     }
 
+    /**
+     * Returns the address of the guest's copy of level 0, CREATED_WITHOUT_GUEST_COPY, or 0 on failure.
+     *
+     * On Windows a default-pool texture lives in video memory and LockRect refuses it unless it is
+     * dynamic, so it costs the process no address space. Render targets of a 1080p game would take
+     * over a hundred megabytes of its heap; lockTexture backs one if a lock does get through.
+     */
     createTexture(texPtr: number, width: number, height: number, levels: number, format: number, usage: number = 0, pool = 0, borrowedPtr = 0, adoptGuestPtr = 0): number {
         if (this.role !== "render" && !System.getInstance().process) return 0;
         const bytes = getD3DTextureLayout(format, width, height).bytes;
         try {
             const borrowed = this.role !== "render" && borrowedPtr !== 0;
-            const guestPtr = borrowed ? borrowedPtr : (adoptGuestPtr || this.guestAlloc(bytes));
+            const inVideoMemory = pool === D3DPOOL_DEFAULT && (usage & D3DUSAGE_DYNAMIC) === 0;
+            const guestPtr = borrowed ? borrowedPtr
+                : adoptGuestPtr || (inVideoMemory ? NO_GUEST_COPY : this.guestAlloc(bytes));
             const index = this.textures.create(texPtr, width, height, levels, format, guestPtr, pool);
             if (borrowed) {
                 (this.borrowedTextureMemory ??= new Map()).set(texPtr, { ptr: borrowedPtr, bytes });
@@ -5184,7 +5198,7 @@ export class D3D9Device {
                     this.textures.setDirty(index, false); // nothing to upload; content comes from rendering
                 }
             }
-            return guestPtr;
+            return guestPtr || CREATED_WITHOUT_GUEST_COPY;
         } catch (e) {
             Logger.error(LogCategory.D3D9, `createTexture: HEAP alloc failed ${width}x${height}: ${e}`);
             return 0;
@@ -5203,9 +5217,8 @@ export class D3D9Device {
         const e = Math.max(1, edge >>> 0);
         const levelCount = Math.max(1, levels >>> 0);
         try {
-            // Scratch HEAP backing keeps TextureStore.create's bookkeeping uniform with 2D
-            // textures; cube faces are locked into per-face scratch on demand (lockCubeFace).
-            const guestPtr = adoptGuestPtr || this.guestAlloc(getD3DTextureLayout(format, e, e).bytes);
+            // Cube faces are locked into per-face scratch on demand (lockCubeFace).
+            const guestPtr = adoptGuestPtr || NO_GUEST_COPY;
             const index = this.textures.create(cubePtr, e, e, levelCount, format, guestPtr, pool);
             this.textures.markCube(index);
             // Arena texture ids reserve zero for "unbound"; the resource store starts at
@@ -5250,7 +5263,7 @@ export class D3D9Device {
                     this.textures.setDirty(index, false); // content comes from rendering into faces
                 }
             }
-            return guestPtr;
+            return guestPtr || CREATED_WITHOUT_GUEST_COPY;
         } catch (e2) {
             Logger.error(LogCategory.D3D9, `createCubeTexture: alloc failed ${edge}px: ${e2}`);
             return 0;
@@ -5730,7 +5743,7 @@ export class D3D9Device {
             textureWriteLog.record(texPtr, 'lock', { level, discard });
         }
 
-        // Level 0 is backed by the per-texture HEAP allocation.
+        // Level 0 is backed by the per-texture HEAP allocation (made here for one without).
         if (level === 0) {
             const borrowed = this.borrowedTextureMemory?.get(texPtr);
             if (borrowed && !isValidAddress(this.memory, borrowed.ptr, borrowed.bytes, 'rw')) return null;
@@ -5738,6 +5751,16 @@ export class D3D9Device {
                 const ptr = this.textures.getLockedPtr(index);
                 if (ptr >= 0) {
                     return { ptr, pitch: this.textures.getPitch(index) };
+                }
+            }
+            if (this.textures.getGuestPtr(index) === NO_GUEST_COPY) {
+                const { bytes } = getD3DTextureLayout(
+                    this.textures.getFormat(index), this.textures.getWidth(index), this.textures.getHeight(index));
+                try {
+                    this.textures.attachGuestCopy(index, this.guestAlloc(bytes));
+                } catch (e) {
+                    Logger.error(LogCategory.D3D9, `lockTexture: no memory for ${bytes} bytes: ${e}`);
+                    return null;
                 }
             }
             const publish = !discard
