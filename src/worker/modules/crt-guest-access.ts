@@ -9,6 +9,19 @@ function admitted(address: number, size: number, access: "r" | "w"): boolean {
     return !System.getInstance().process?.addressSpace || isValidUserAddress(address, size, access === "w" ? "rw" : "r");
 }
 
+const PAGE = 0x1000;
+
+/**
+ * The end of the readable run that one check admits from `address` on: the end of its page, or
+ * `size` bytes where the page is not readable throughout, or 0 when not even those are. The run
+ * holds for the current call only.
+ */
+export function crtReadableTo(address: number, size: number): number {
+    const page = address + PAGE - (address & (PAGE - 1));
+    if (page - address > size && admitted(address, page - address, "r")) return page;
+    return admitted(address, size, "r") ? address + size : 0;
+}
+
 export function readCrtUint8(address: number): number | null {
     return admitted(address, 1, "r") ? Mem.readUint8(address) : null;
 }

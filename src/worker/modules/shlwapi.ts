@@ -3,7 +3,7 @@ import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
 import { encodeAnsi, getCodePageDecoder, readAnsiFromGuest, readWideFromGuest } from "./codepage-utils";
-import { EmulatorConfig } from "../core/emulator-config-manager";
+import { readAnsi } from "../core/memory/ansi-text";
 import { System } from "../core/system";
 import { exports as resourceExports } from "./kernel32/resource";
 import { exports as fileExports } from "./kernel32/file-io";
@@ -211,14 +211,7 @@ export class Shlwapi implements IModule {
     }
 
     private readAnsi(ptr: number, maxLen: number = MAX_PATH): string {
-        if (!ptr) return "";
-        const bytes: number[] = [];
-        for (let i = 0; i < maxLen; i++) {
-            const b = Mem.readUint8(ptr + i);
-            if (b === null || b === 0) break;
-            bytes.push(b);
-        }
-        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage).decode(new Uint8Array(bytes));
+        return ptr ? readAnsi(ptr, maxLen) : "";
     }
 
     private writeAnsi(ptr: number, value: string, maxLen: number = MAX_PATH): boolean {

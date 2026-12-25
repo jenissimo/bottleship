@@ -6,8 +6,8 @@
  */
 
 export { getCodePageDecoder, decodeAnsiString, encodeAnsiString } from "../core/emulator-config-manager";
-import { EmulatorConfig, encodeAnsiString, getCodePageDecoder } from "../core/emulator-config-manager";
-import { asBufferSource } from "../../dom-buffer";
+import { EmulatorConfig, encodeAnsiString } from "../core/emulator-config-manager";
+import { decodeAnsi } from "../core/memory/ansi-text";
 
 /** Get the active ANSI code page from EmulatorConfig. */
 export function getAnsiCodePage(): number {
@@ -25,8 +25,7 @@ export function readAnsiFromGuest(mem: Uint8Array, ptr: number, maxLen?: number)
     const stop = Math.min(ptr + limit, mem.length);
     while (end < stop && mem[end] !== 0) end++;
     if (end === ptr) return "";
-    return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-        .decode(asBufferSource(mem.subarray(ptr, end)));
+    return decodeAnsi(mem.subarray(ptr, end));
 }
 
 /**

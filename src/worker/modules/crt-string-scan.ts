@@ -13,13 +13,8 @@ export interface StringScan {
 }
 
 export function scanCString(ptr: number): StringScan {
-    let length = 0;
-    for (;;) {
-        const b = Mem.readUint8(ptr + length);
-        if (b == null || ptr + length > 0xffffffff) return { length, terminated: false };
-        if (b === 0) return { length, terminated: true };
-        length++;
-    }
+    const end = Mem.cStringEnd(ptr, Infinity);
+    return { length: end - ptr, terminated: Mem.readUint8(end) === 0 };
 }
 
 export function scanWString(ptr: number): StringScan {

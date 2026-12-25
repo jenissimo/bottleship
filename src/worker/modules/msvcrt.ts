@@ -26,7 +26,7 @@ import { int64Argument, returnInt64 } from "./crt-int64";
 import { Marshaler } from "../core/memory/marshaler";
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy, variadicArgs, variadicSlots } from "./crt-format";
 import type { PrintfDialect } from "./crt-format-number";
-import { countScanfSlots, scanfCore } from "./crt-scanf";
+import { countScanfSlots, scanfCore, scanfText } from "./crt-scanf";
 import { getCodePageDecoder } from "./codepage-utils";
 import { invalidateLocaleCache, retireLocaleStubTable } from "./kernel32/locale-data";
 import { retireMbwcStubTable } from "./kernel32/codepage-lut";
@@ -61,6 +61,7 @@ import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
+import { readAnsi } from "../core/memory/ansi-text";
 import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
 import { registerUcrtExports } from "./crt-ucrt";
@@ -2089,10 +2090,10 @@ export class Msvcrt implements IModule {
         const length = counted ? (args[1] ?? 0) >>> 0 : 0x100000;
         // Route through the faithful streaming scanf core (crt-scanf.ts): %d/%i/%u/%x/%o/%p/%f/%lf/
         // %s/%c/%[scanset]/%n, width, '*' suppression, length modifiers, literal/whitespace matching.
-        const input = length ? this.readCString(inputPtr, length) : "";
+        const input = scanfText(inputPtr, length);
         const format = this.readCString(fmtPtr, 0x100000);
         const targets = variadicSlots(ctx, args, formatIndex + 1, countScanfSlots(format, secure));
-        const { assigned, eof } = scanfCore(input, format, targets, formatIndex + 1, secure);
+        const { assigned, eof } = scanfCore(input.text, format, targets, formatIndex + 1, secure, input.more);
         // C: EOF (-1) when input runs out before the first conversion; otherwise the assigned count.
         return eof && assigned === 0 ? -1 : assigned;
     }
@@ -2430,16 +2431,7 @@ export class Msvcrt implements IModule {
     }
 
     private readCString(ptr: number, maxLen: number): string {
-        if (!ptr) return "";
-        const limit = Math.max(1, maxLen >>> 0);
-        const bytes: number[] = [];
-        for (let i = 0; i < limit; i++) {
-            const b = Mem.readUint8(ptr + i);
-            if (b === null || b === 0) break;
-            bytes.push(b);
-        }
-        return getCodePageDecoder(EmulatorConfig.getInstance().ansiCodePage)
-            .decode(new Uint8Array(bytes));
+        return ptr ? readAnsi(ptr, Math.max(1, maxLen >>> 0)) : "";
     }
 
     private writeCString(ptr: number, value: string): void {

@@ -18,8 +18,33 @@
  */
 
 import { Mem } from "../core/memory/mem-accessor";
+import { readAnsi } from "../core/memory/ansi-text";
+import { EmulatorConfig, isSingleByteCodePage } from "../core/emulator-config-manager";
 import { encodeAnsi } from "./crt-format";
 import { Logger, LogCategory } from "../core/logger";
+
+/** Characters of the text a scan starts with; it grows when the scan gets to the end. */
+const SCAN_WINDOW = 64;
+
+/**
+ * The input of a scanf over guest memory. A parser that walks a long text calls scanf once per
+ * number with the rest of that text, so the scan must not cost its whole length.
+ */
+export function scanfText(ptr: number, limit: number): { text: string; more: () => string } {
+    // A character of several bytes could be cut at the edge of the window.
+    let window = isSingleByteCodePage(EmulatorConfig.getInstance().ansiCodePage) ? Math.min(limit, SCAN_WINDOW) : limit;
+    let text = readAnsi(ptr, window);
+    return {
+        text,
+        more: () => {
+            if (window < limit && text.length === window) {
+                window = Math.min(limit, window * 8);
+                text = readAnsi(ptr, window);
+            }
+            return text;
+        },
+    };
+}
 
 export interface ScanfResult {
     /** Number of fields successfully assigned (the C scanf return value when >= 0). */
@@ -61,16 +86,21 @@ function writeNarrowOrWide(ptr: number, value: string, wide: boolean): void {
     if (wide) writeWideString(ptr, value); else writeNarrowString(ptr, value);
 }
 
-function writeInteger(ptr: number, big: bigint, sizeBytes: number): void {
+/** A number stays exact through one more digit of any base up to 16. */
+const EXACT_LIMIT = 2 ** 49;
+
+/** The low bytes of the value, as a store of that size keeps them. */
+function writeInteger(ptr: number, value: number | bigint, sizeBytes: number): void {
     if (!ptr) return;
+    const low = typeof value === "number" ? value >>> 0 : Number(BigInt.asUintN(32, value));
     switch (sizeBytes) {
-        case 1: Mem.writeUint8(ptr, Number(big & 0xffn)); break;
-        case 2: Mem.writeUint16(ptr, Number(big & 0xffffn)); break;
+        case 1: Mem.writeUint8(ptr, low & 0xff); break;
+        case 2: Mem.writeUint16(ptr, low & 0xffff); break;
         case 8:
-            Mem.writeUint32(ptr, Number(big & 0xffffffffn));
-            Mem.writeUint32(ptr + 4, Number((big >> 32n) & 0xffffffffn));
+            Mem.writeUint32(ptr, low);
+            Mem.writeUint32(ptr + 4, Number(BigInt.asUintN(32, BigInt(value) >> 32n)));
             break;
-        default: Mem.writeUint32(ptr, Number(big & 0xffffffffn)); break;
+        default: Mem.writeUint32(ptr, low); break;
     }
 }
 
@@ -92,6 +122,8 @@ const enum IntSize { Char = 1, Short = 2, Int = 4, Long8 = 8 }
  * the size happened to be. The size also bounds the write, which is the whole point of the
  * form: a field that does not fit empties the buffer and ends the scan, as the CRT does when
  * its invalid-parameter handler returns.
+ *
+ * `more` gives a longer beginning of the text, or the same one at its end.
  */
 export function scanfCore(
     input: string,
@@ -99,7 +131,17 @@ export function scanfCore(
     args: number[],
     argStart: number,
     secure = false,
+    more?: () => string,
 ): ScanfResult {
+    /** Is there a character at this index? Asks for more of the text at its end. */
+    const has = (at: number): boolean => {
+        while (at >= input.length) {
+            const longer = more?.() ?? "";
+            if (longer.length <= input.length) return false;
+            input = longer;
+        }
+        return true;
+    };
     let ip = 0;
     let assigned = 0;
     let argIndex = argStart;
@@ -111,15 +153,15 @@ export function scanfCore(
 
         // Whitespace in the format matches any run of input whitespace (including none).
         if (isSpace(fc)) {
-            while (ip < input.length && isSpace(input[ip])) ip++;
+            while (has(ip) && isSpace(input[ip])) ip++;
             fi++;
             continue;
         }
 
         // Ordinary character: must match literally.
         if (fc !== "%") {
-            if (ip < input.length && input[ip] === fc) { ip++; fi++; continue; }
-            if (ip >= input.length) eof = assigned === 0;
+            if (has(ip) && input[ip] === fc) { ip++; fi++; continue; }
+            if (!has(ip)) eof = assigned === 0;
             break;
         }
 
@@ -162,21 +204,21 @@ export function scanfCore(
 
         if (spec === "%") {
             // '%%' skips leading whitespace then matches a single '%'.
-            while (ip < input.length && isSpace(input[ip])) ip++;
-            if (ip < input.length && input[ip] === "%") { ip++; continue; }
-            if (ip >= input.length) eof = assigned === 0;
+            while (has(ip) && isSpace(input[ip])) ip++;
+            if (has(ip) && input[ip] === "%") { ip++; continue; }
+            if (!has(ip)) eof = assigned === 0;
             break;
         }
 
         if (spec === "n") {
             // Store count of chars consumed so far; not an assignment, doesn't consume input.
-            if (!suppress) { const p = args[argIndex++] ?? 0; writeInteger(p, BigInt(ip), intSize); }
+            if (!suppress) { const p = args[argIndex++] ?? 0; writeInteger(p, ip, intSize); }
             continue;
         }
 
         // All conversions except c, [, n skip leading whitespace.
         if (spec !== "c" && spec !== "[") {
-            while (ip < input.length && isSpace(input[ip])) ip++;
+            while (has(ip) && isSpace(input[ip])) ip++;
         }
 
         const outPtr = suppress ? 0 : (args[argIndex++] ?? 0);
@@ -187,9 +229,9 @@ export function scanfCore(
         if (spec === "d" || spec === "i" || spec === "u" || spec === "x" || spec === "X" || spec === "o" || spec === "p") {
             const start = ip;
             let count = 0;
-            let sign = 1n;
-            if (ip < input.length && count < max && (input[ip] === "+" || input[ip] === "-")) {
-                if (input[ip] === "-") sign = -1n;
+            let negative = false;
+            if (has(ip) && count < max && (input[ip] === "+" || input[ip] === "-")) {
+                negative = input[ip] === "-";
                 ip++; count++;
             }
 
@@ -201,29 +243,29 @@ export function scanfCore(
 
             // 0x / 0X prefix (hex specs and %i) — only consumed if a hex digit follows.
             const canHexPrefix = spec === "x" || spec === "X" || spec === "p" || spec === "i";
-            if (canHexPrefix && ip + 1 < input.length && input[ip] === "0" &&
+            if (canHexPrefix && has(ip + 1) && input[ip] === "0" &&
                 (input[ip + 1] === "x" || input[ip + 1] === "X") &&
-                count + 2 <= max && digitValue(input[ip + 2] ?? "") >= 0 && digitValue(input[ip + 2] ?? "") < 16) {
+                count + 2 <= max && has(ip + 2) && digitValue(input[ip + 2]) >= 0 && digitValue(input[ip + 2]) < 16) {
                 radix = 16; ip += 2; count += 2;
-            } else if (spec === "i" && ip < input.length && input[ip] === "0") {
+            } else if (spec === "i" && has(ip) && input[ip] === "0") {
                 radix = 8; // leading 0 (no x) → octal; the 0 itself is read by the digit loop
             }
 
-            let big = 0n;
-            const R = BigInt(radix);
+            // BigInt only past what a number holds exactly.
+            let value: number | bigint = 0;
             let ndigits = 0;
-            while (ip < input.length && count < max) {
+            while (has(ip) && count < max) {
                 const d = digitValue(input[ip]);
                 if (d < 0 || d >= radix) break;
-                big = big * R + BigInt(d);
+                value = typeof value === "number" && value < EXACT_LIMIT ? value * radix + d : BigInt(value) * BigInt(radix) + BigInt(d);
                 ip++; count++; ndigits++;
             }
             if (ndigits === 0) {
                 ip = start;
-                eof = assigned === 0 && start >= input.length;
+                eof = assigned === 0 && !has(start);
                 break;
             }
-            writeInteger(outPtr, sign * big, intSize);
+            writeInteger(outPtr, negative ? -value : value, intSize);
             if (!suppress) assigned++;
             continue;
         }
@@ -233,28 +275,28 @@ export function scanfCore(
             const start = ip;
             let count = 0;
             const take = (): boolean => {
-                if (ip >= input.length || count >= max) return false;
+                if (!has(ip) || count >= max) return false;
                 ip++; count++; return true;
             };
             // optional sign
-            if (ip < input.length && (input[ip] === "+" || input[ip] === "-")) take();
+            if (has(ip) && (input[ip] === "+" || input[ip] === "-")) take();
             let intDigits = 0, fracDigits = 0;
-            while (ip < input.length && input[ip] >= "0" && input[ip] <= "9" && take()) intDigits++;
-            if (ip < input.length && input[ip] === "." && take()) {
-                while (ip < input.length && input[ip] >= "0" && input[ip] <= "9" && take()) fracDigits++;
+            while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) intDigits++;
+            if (has(ip) && input[ip] === "." && take()) {
+                while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) fracDigits++;
             }
             if (intDigits === 0 && fracDigits === 0) {
                 ip = start;
-                eof = assigned === 0 && start >= input.length;
+                eof = assigned === 0 && !has(start);
                 break;
             }
             // optional exponent
-            if (ip < input.length && (input[ip] === "e" || input[ip] === "E")) {
+            if (has(ip) && (input[ip] === "e" || input[ip] === "E")) {
                 const expStart = ip; const expCount = count;
                 take(); // consume e/E
-                if (ip < input.length && (input[ip] === "+" || input[ip] === "-")) take();
+                if (has(ip) && (input[ip] === "+" || input[ip] === "-")) take();
                 let expDigits = 0;
-                while (ip < input.length && input[ip] >= "0" && input[ip] <= "9" && take()) expDigits++;
+                while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) expDigits++;
                 if (expDigits === 0) { ip = expStart; count = expCount; } // dangling 'e' — back it out
             }
             const val = parseFloat(input.slice(start, ip));
@@ -268,8 +310,8 @@ export function scanfCore(
         // ---- String ----
         if (spec === "s") {
             let s = ""; let n = 0;
-            while (ip < input.length && !isSpace(input[ip]) && n < max) { s += input[ip++]; n++; }
-            if (s.length === 0) { eof = assigned === 0 && ip >= input.length; break; }
+            while (has(ip) && !isSpace(input[ip]) && n < max) { s += input[ip++]; n++; }
+            if (s.length === 0) { eof = assigned === 0 && !has(ip); break; }
             if (s.length + 1 > bufChars) { if (outPtr) writeNarrowOrWide(outPtr, "", wide); break; }
             if (wide) writeWideString(outPtr, s); else writeNarrowString(outPtr, s);
             if (!suppress) assigned++;
@@ -279,7 +321,7 @@ export function scanfCore(
         // ---- Character(s) ----
         if (spec === "c") {
             const want = hasWidth ? width : 1;
-            if (ip + want > input.length) { eof = assigned === 0; ip = input.length; break; }
+            if (want > 0 && !has(ip + want - 1)) { eof = assigned === 0; ip = input.length; break; }
             if (want > bufChars) break;
             for (let n = 0; n < want; n++) {
                 if (outPtr) {
@@ -312,12 +354,12 @@ export function scanfCore(
             }
             if (fi < format.length) fi++; // consume closing ']'
             let s = ""; let n = 0;
-            while (ip < input.length && n < max) {
+            while (has(ip) && n < max) {
                 const inSet = set.has(input[ip]);
                 if (negate ? inSet : !inSet) break;
                 s += input[ip++]; n++;
             }
-            if (s.length === 0) { eof = assigned === 0 && ip >= input.length; break; }
+            if (s.length === 0) { eof = assigned === 0 && !has(ip); break; }
             if (s.length + 1 > bufChars) { if (outPtr) writeNarrowOrWide(outPtr, "", wide); break; }
             if (wide) writeWideString(outPtr, s); else writeNarrowString(outPtr, s);
             if (!suppress) assigned++;

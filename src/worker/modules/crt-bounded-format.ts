@@ -3,8 +3,6 @@
  * and the ones that only measure, each in a narrow and a wide form and with either variadic
  * arguments or a va_list.
  */
-import { crtFaultAddress } from "./crt-guest-access";
-import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkImplementation, X86Context } from "../core/thunking/thunk-dispatcher";
 import { EmulatorConfig, getCodePageDecoder } from "../core/emulator-config-manager";
 import { type ArrayVaListReader, formatCLazy, variadicArgs, VaListReader } from "./crt-format";
@@ -22,14 +20,7 @@ const TRUNCATE = 0xffffffff;
 const MAX_FORMAT = 0x10000;
 
 /** Validate every conversion before the permissive legacy formatter can consume arguments. */
-function validSecureFormat(form: CrtText, ptr: number): boolean | number {
-    let format = "";
-    for (let i = 0; ; i++) {
-        const address = ptr + i * form.bytes, unit = form.readUnit(address);
-        if (unit === null) return crtFaultAddress(address, form.bytes, "r");
-        if (unit === 0) break;
-        format += String.fromCharCode(unit);
-    }
+function validSecureFormat(format: string): boolean {
     const conversion = /%[-+ #0]*(?:\*|\d*)(?:\.(?:\*|\d*))?(?:hh|h|ll|l|L|w|I32|I64|I|z|t|j)?[diuoxXfFeEgGaAcCsSp]/y;
     for (let i = 0; i < format.length; i++) {
         if (format[i] !== "%") continue;
@@ -41,8 +32,8 @@ function validSecureFormat(form: CrtText, ptr: number): boolean | number {
     return true;
 }
 
-function formatUnits(form: CrtText, fmt: number, args: VaListReader | ArrayVaListReader): Uint8Array | Uint16Array {
-    return form.units(formatCLazy(form.read(fmt, MAX_FORMAT), args, readCrtCString,
+function formatUnits(form: CrtText, format: string, args: VaListReader | ArrayVaListReader): Uint8Array | Uint16Array {
+    return form.units(formatCLazy(format, args, readCrtCString,
         { wide: form === WIDE, readWString: readCrtWString, readString: readCrtFormatString }));
 }
 
@@ -59,15 +50,14 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
         const fmt = (a[counted ? 3 : 2] ?? 0) >>> 0;
         if (counted && !dst && !size && !count) return 0;
         if (!dst || !size || !fmt) { host.setErrno(EINVAL); return -1; }
-        const validation = validSecureFormat(form, fmt);
-        if (typeof validation === "number") return raiseGuestAccessViolation(ctx, mem, validation, "r", 0);
-        if (!validation) {
+        const format = form.read(fmt, MAX_FORMAT);
+        if (!validSecureFormat(format)) {
             const fault = clearCrtText(ctx, mem, form, dst);
             if (fault) return fault;
             host.setErrno(EINVAL);
             return -1;
         }
-        const units = formatUnits(form, fmt, argsFrom(ctx, a, counted ? 4 : 3, vaList));
+        const units = formatUnits(form, format, argsFrom(ctx, a, counted ? 4 : 3, vaList));
         const limit = counted && count < size ? count : size - 1;
         if (units.length > limit && (!counted || (count !== TRUNCATE && count >= size))) {
             const fault = clearCrtText(ctx, mem, form, dst);
@@ -84,7 +74,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     const conforming = (vaIndex: number) => withCrtReadFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, count = (a[1] ?? 0) >>> 0, fmt = (a[2] ?? 0) >>> 0;
         if (!fmt || (!dst && count)) { host.setErrno(EINVAL); return -1; }
-        const units = formatUnits(WIDE, fmt, argsFrom(ctx, a, vaIndex, true));
+        const units = formatUnits(WIDE, WIDE.read(fmt, MAX_FORMAT), argsFrom(ctx, a, vaIndex, true));
         if (!dst) return units.length;
         if (!count) return -1;
         const fault = writeCrtText(ctx, mem, WIDE, dst, units.subarray(0, count - 1));
@@ -96,7 +86,7 @@ export function registerCrtBoundedFormatExports(exports: Record<string, ThunkImp
     const measure = (form: CrtText, vaList: boolean) => withCrtReadFault((ctx, _mem, a) => {
         const fmt = (a[0] ?? 0) >>> 0;
         if (!fmt) { host.setErrno(EINVAL); return -1; }
-        return formatUnits(form, fmt, argsFrom(ctx, a, 1, vaList)).length;
+        return formatUnits(form, form.read(fmt, MAX_FORMAT), argsFrom(ctx, a, 1, vaList)).length;
     });
 
     exports["sprintf_s"] = secure(NARROW, false, false);
