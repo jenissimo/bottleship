@@ -155,7 +155,7 @@ describe("crt-vc9-setjmp", () => {
             expect(regs[4]).toBe(esp + 4);
             expect(mem.slice(esp, frame)).toEqual(caller);
             exports.longjmp(null as any, mem, [buf, 1]);
-            expect(regs[4]).toBe(target - 0x40);
+            expect(regs[4]).toBe(target - 0x40 + 4); // past the return address of the _setjmp3 call
             expect(instruction_pointer[0]).toBe(0x123456);
         } finally {
             system.mockRestore();

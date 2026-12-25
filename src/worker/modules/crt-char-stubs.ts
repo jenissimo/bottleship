@@ -1,7 +1,8 @@
 // Trap-free guest x86 for the C runtime functions a text parser calls once per character:
 // the is* family (one load from the table _pctype points to), abs/labs, and the span
-// searches strspn/strcspn/strpbrk. The handlers in msvcrt.ts, crt-conv.ts, crt-vc9-abi.ts
-// and crt-string.ts give the same answers and stay the path for a load with the stubs off.
+// searches strspn/strcspn/strpbrk; and for _setjmp3, which a script interpreter calls for
+// every protected call. The handlers in msvcrt.ts, crt-conv.ts, crt-vc9-abi.ts,
+// crt-string.ts and crt-vc9-setjmp.ts give the same answers and stay the path for a load with the stubs off.
 // Caller: pe-loader (CRT-module import), via ThunkMemoryManager.stubAllocator.
 // Executed against those handlers in tools/tests/crt-char-stubs.test.ts.
 
@@ -24,7 +25,7 @@ export const CTYPE_MASK = {
 } as const;
 
 type SpanName = 'strspn' | 'strcspn' | 'strpbrk';
-export type CrtCharStubName = keyof typeof CTYPE_MASK | 'abs' | SpanName;
+export type CrtCharStubName = keyof typeof CTYPE_MASK | 'abs' | 'setjmp' | SpanName;
 export type CrtCharStubs = Record<CrtCharStubName, number> & { regionBase: number; regionEnd: number };
 
 /** Export (lower-case) -> stub. */
@@ -33,6 +34,7 @@ export const CRT_CHAR_STUB_EXPORTS: ReadonlyMap<string, CrtCharStubName> = new M
     ...(Object.keys(CTYPE_MASK) as CrtCharStubName[]).map((name) => [name, name] as const),
     ['abs', 'abs'], ['labs', 'abs'],
     ['strspn', 'strspn'], ['strcspn', 'strcspn'], ['strpbrk', 'strpbrk'],
+    ['_setjmp3', 'setjmp'],
 ]);
 
 const REGION_SIZE = 512;
@@ -89,6 +91,25 @@ export function writeCrtCharStubs(
         return stub;
     };
 
+    // int _setjmp3(jmp_buf, count, ...): the layout of crt-vc9-setjmp.ts.
+    const emitSetjmp = (): number => {
+        const stub = off;
+        w(0x8B, 0x44, 0x24, 0x04);                          // mov  eax, [esp+4]
+        w(0x85, 0xC0); const noBuffer = jcc(0x74);          // test eax, eax ; jz none
+        w(0x89, 0x28);                                      // mov  [eax], ebp
+        w(0x89, 0x58, 0x04);                                // mov  [eax+4], ebx
+        w(0x89, 0x70, 0x08);                                // mov  [eax+8], esi
+        w(0x89, 0x78, 0x0C);                                // mov  [eax+12], edi
+        w(0x89, 0x60, 0x10);                                // mov  [eax+16], esp
+        w(0x8B, 0x0C, 0x24, 0x89, 0x48, 0x14);              // mov  ecx, [esp] ; mov [eax+20], ecx
+        w(0x64, 0x8B, 0x0D, 0, 0, 0, 0);                    // mov  ecx, fs:[0]
+        w(0x89, 0x48, 0x18);                                // mov  [eax+24], ecx
+        w(0x31, 0xC0, 0xC3);                                // xor  eax, eax ; ret
+        bind(noBuffer);
+        w(0x83, 0xC8, 0xFF, 0xC3);                          // none: or eax, -1 ; ret
+        return stub;
+    };
+
     /**
      * The CRT's own algorithm: a 256-bit map of the set on the stack, then one bit test per
      * character. The terminator's bit decides where the scan ends without a second compare:
@@ -133,6 +154,7 @@ export function writeCrtCharStubs(
     const stubs = {} as Record<CrtCharStubName, number>;
     for (const [name, mask] of Object.entries(CTYPE_MASK)) stubs[name as keyof typeof CTYPE_MASK] = emitClass(mask);
     stubs.abs = emitAbs();
+    stubs.setjmp = emitSetjmp();
     for (const name of ['strspn', 'strcspn', 'strpbrk'] as const) stubs[name] = emitSpan(name);
 
     Logger.log(LogCategory.SYSTEM,
