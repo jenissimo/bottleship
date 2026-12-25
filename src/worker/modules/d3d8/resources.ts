@@ -620,7 +620,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         // draw's upload can be skipped. Any other flags (or none) take the conservative,
         // always-dirty path — a wrongly-skipped upload is silent corruption.
         if ((Flags & D3DLOCK_READONLY) === 0) {
-            device.markBufferDirty("vb", pVB, Offset, lockSize, vb.size);
+            device.markBufferDirty("vb", pVB, Offset, lockSize, vb.size, Flags);
         }
         return D3D_OK;
     };
@@ -674,7 +674,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         noteD3D8BufferLock(true, Flags);
         // See VB Lock above: D3DLOCK_READONLY is the one unambiguous "skip the upload" case.
         if ((Flags & D3DLOCK_READONLY) === 0) {
-            device.markBufferDirty("ib", pIB, Offset, lockSize, ib.size);
+            device.markBufferDirty("ib", pIB, Offset, lockSize, ib.size, Flags);
         }
         return D3D_OK;
     };

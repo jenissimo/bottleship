@@ -79,7 +79,7 @@ function recordedSamples(): Record<string, unknown[]> {
         registerSurfaceAlias: [SURF + 4, D3D8DeviceAdapter.BACK_BUFFER_ID],
         releaseSurface: [SURF],
         ensureSurfaceGuestStorage: [SURF],
-        markBufferDirty: ["vb", VB, 0, 64, 256],
+        markBufferDirty: ["vb", VB, 0, 64, 256, 0x2000],
         unlockGeometryBuffer: ["vb", VB],
         noteTextureCpuWrite: [SURF],
         noteRenderSurfaceCpuWrite: [SURF],
