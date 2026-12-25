@@ -9,6 +9,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
+import { PassBufferReads, SpareBuffers } from "../../src/worker/backends/webgpu/pass-buffer-reads";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 useWebGpuFlags("GPUBufferUsage");
@@ -48,6 +49,8 @@ function makeRenderTwin(): { device: any; gpu: { created: number }; lockDiscardA
         vbUploadCountThisFrame: new Map(), ibUploadCountThisFrame: new Map(),
         vbLastLockFlags: new Map(), ibLastLockFlags: new Map(),
         discardedVb: new Set(), discardedIb: new Set(),
+        plainLockedVb: new Set(), plainLockedIb: new Set(),
+        vbPassReads: new PassBufferReads(), ibPassReads: new PassBufferReads(), spareBuffers: new SpareBuffers(),
         bufferFrameSerial: -1, presentBoundarySerial: 0,
         fetchAuditFramesLeft: 0,
         vertexBuffers: store, indexBuffers: store,

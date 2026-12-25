@@ -100,6 +100,7 @@ import {
     d3d9ResetDropDrawWarnings, d3d9NoteIndexedDrawUnencoded, d3d9DroppedDrawTotal,
     d3d9NoteFence, d3d9NoteStagedBytes, d3d9NoteRenderFrameBoundary, d3d9NoteTextureBind,
     d3d9NoteFfpSamplerDims } from "../../../modules/d3d9/d3d9-perf";
+import { D3DLOCK_DISCARD, D3DLOCK_NOOVERWRITE, D3DLOCK_READONLY } from "../../../modules/d3d-common/lock-flags";
 import { addBindingRef, releaseBindingRef } from "../../../modules/d3d9/com-refs";
 import { d3d9ReadbackCounters } from "../../../modules/d3d9/lock-stats";
 import { isValidAddress } from "../../../core/memory/address-guard";
@@ -160,6 +161,7 @@ import { d3dShaderTokenCount } from "./shader/bytecode-extent";
 import { resolveFfpVertexBlend } from "./ffp-vertex-blend";
 import { pixelCenterClipDx, pixelCenterClipDy, pixelCenterOffsetPx, withPixelCenterVersion } from "../pixel-center";
 import { alignUploadRange, noteUploadReason } from "../buffer-upload";
+import { PassBufferReads, SpareBuffers } from "../pass-buffer-reads";
 import { FFP_IMPLEMENTED_OPS, emitFfpCombinerWgsl } from "./ffp-combiner";
 import {
     D3D9StateBlockRecorder,
@@ -609,9 +611,6 @@ function multiplyD3dMatrices(a: Float32Array, b: Float32Array): Float32Array {
     }
     return out;
 }
-// D3DLOCK_DISCARD — the guest is refilling the whole buffer; D3D gives it fresh memory
-// rather than overwriting bytes already-issued draws read (see uploadBufferVersion).
-const D3DLOCK_DISCARD = 0x00002000;
 
 // Point-sprite render states (float-as-DWORD except the two BOOLs). Canonical d3d9types.h ordinals.
 const D3DRS_POINTSIZE = 154;
@@ -2333,6 +2332,7 @@ export class D3D9Device {
         this.rtDepthCache.clear();
         this.vbVersions.clear();
         this.ibVersions.clear();
+        this.spareBuffers.drop();
         this.fetchAuditShadow.clear();
         this.vbPool = null;
         this.invalidateLastResolve();
@@ -4199,6 +4199,17 @@ export class D3D9Device {
     // uploaded this buffer, swap in a different GPU buffer. Versions are kept in a per-index
     // ring that grows to the frame's high-water mark and is then reused forever, so the steady
     // state allocates nothing.
+    //
+    // A PLAIN lock makes the same demand and keeps the rest of the contents: a draw already
+    // issued reads the old bytes, a later one the new ones. Engines that repack a shared mesh
+    // buffer mid-frame rely on it. Only a write into bytes the open pass reads needs a new
+    // buffer, and then the old one leaves with the pass instead of joining the ring: the rewrite
+    // of a long-lived buffer is rare, and a ring would keep every copy.
+    private vbPassReads = new PassBufferReads();
+    private ibPassReads = new PassBufferReads();
+    private plainLockedVb = new Set<number>();
+    private plainLockedIb = new Set<number>();
+    private spareBuffers = new SpareBuffers();
     private discardedVb = new Set<number>();
     private discardedIb = new Set<number>();
     private vbVersions = new Map<number, GPUBuffer[]>();
@@ -4271,19 +4282,30 @@ export class D3D9Device {
             this.vbUploadCountThisFrame.delete(index);
             this.vbLastLockFlags.delete(index);
             this.discardedVb.delete(index);
+            this.plainLockedVb.delete(index);
+            this.vbPassReads.forget(index);
         } else {
             this.ibSlotThisFrame.delete(index);
             this.ibUploadedThisFrame.delete(index);
             this.ibUploadCountThisFrame.delete(index);
             this.ibLastLockFlags.delete(index);
             this.discardedIb.delete(index);
+            this.plainLockedIb.delete(index);
+            this.ibPassReads.forget(index);
         }
     }
 
+    /** Uploads from here on run after the draws of `frame`, so its reads bind them no more. */
+    private closeBufferPass(frame: Pick<RenderFrame, "registerTemporaryBuffer">): void {
+        this.vbPassReads.nextPass();
+        this.ibPassReads.nextPass();
+        this.spareBuffers.passClosed((buffer) => frame.registerTemporaryBuffer(buffer));
+    }
+
     /**
-     * The GPU buffer this draw must bind for `index`, with its data uploaded. Renames on a
-     * DISCARD that would otherwise overwrite bytes an earlier draw in this frame already
-     * references. Returns null only when the device is gone.
+     * The GPU buffer this draw must bind for `index`, with its data uploaded. Takes another
+     * buffer when the upload would otherwise overwrite bytes an earlier draw still reads.
+     * Returns null only when the device is gone.
      */
     private uploadBufferVersion(
         index: number,
@@ -4297,6 +4319,8 @@ export class D3D9Device {
         const slots = isVb ? this.vbSlotThisFrame : this.ibSlotThisFrame;
         const uploaded = isVb ? this.vbUploadedThisFrame : this.ibUploadedThisFrame;
         const discarded = isVb ? this.discardedVb : this.discardedIb;
+        const plainLocked = isVb ? this.plainLockedVb : this.plainLockedIb;
+        const reads = isVb ? this.vbPassReads : this.ibPassReads;
         // COPY_SRC: a slot a draw outruns is padded by COPYING its real bytes into a longer
         // buffer with a zeroed tail (executor robustness padding), which needs to read this one.
         const usage = (isVb ? GPUBufferUsage.VERTEX : GPUBufferUsage.INDEX)
@@ -4337,19 +4361,25 @@ export class D3D9Device {
         if (slot === undefined) { slot = 0; slots.set(index, 0); }
 
         if (store.isDirty(index)) {
-            // A DISCARD after this frame already uploaded the buffer is the renaming case.
             const overwrote = uploaded.has(index);
-            const renamed = overwrote && discarded.has(index);
+            const discard = discarded.has(index);
+            const renamed = discard && (overwrote || reads.any(index));
+            const replaced = !discard && plainLocked.has(index)
+                && reads.overlaps(index, store.getDirtyStart(index), store.getDirtyEnd(index), size);
             if (renamed) {
                 slot += 1;
                 while (ring.length <= slot) ring.push(device.createBuffer({ size: gpuSize, usage }));
                 slots.set(index, slot);
+            } else if (replaced) {
+                this.spareBuffers.retire(ring[slot]!);
+                ring[slot] = this.spareBuffers.take(device, gpuSize, usage);
             }
+            if (renamed || replaced) reads.forget(index);
             const counts = isVb ? this.vbUploadCountThisFrame : this.ibUploadCountThisFrame;
             const n = (counts.get(index) ?? 0) + 1;
             counts.set(index, n);
             const lastFlags = (isVb ? this.vbLastLockFlags : this.ibLastLockFlags).get(index) ?? 0;
-            d3d9PerfBufferUpload(renamed, overwrote, lastFlags, n);
+            d3d9PerfBufferUpload(renamed || replaced, overwrote, lastFlags, n);
             const target = ring[slot]!;
             store.setGpuBuffer(index, target);
             // Partial uploads are only sound into a slot that already holds this buffer's
@@ -4358,7 +4388,7 @@ export class D3D9Device {
             // frame ended on a higher slot. A renamed slot needs only what the guest wrote
             // since the DISCARD: D3DLOCK_DISCARD leaves the whole buffer's prior contents
             // undefined, so the app has rewritten everything it will draw from.
-            const whole = ringIsNew
+            const whole = ringIsNew || replaced
                 || (renamed && (globalThis as { __noDiscardPartialUpload?: boolean }).__noDiscardPartialUpload === true);
             const range = whole
                 ? { offset: 0, length: gpuSize }
@@ -4370,7 +4400,7 @@ export class D3D9Device {
             // (0..size) and would otherwise inflate the span row with surplus it did not cause.
             const covered = store.takeLockedSinceUpload(index);
             noteUploadReason("d3d9", range.length,
-                renamed ? "wholeRenamed" : ringIsNew ? "wholeRingNew"
+                renamed || replaced ? "wholeRenamed" : ringIsNew ? "wholeRingNew"
                     : covered === 0 ? "wholeRestore" : "dirtySpan",
                 covered);
             if (range.length > 0) {
@@ -4383,6 +4413,7 @@ export class D3D9Device {
             if (this.fetchAuditFramesLeft > 0) this.fetchAuditShadow.set(target, data.slice());
             store.setDirty(index, false);
             uploaded.add(index);
+            plainLocked.delete(index);
             if (this.frameSnapshot.frameCounters) {
                 this.frameSnapshot.frameCounters.uploads++;
                 this.frameSnapshot.frameCounters.vertexBytes += range.length;
@@ -4532,6 +4563,8 @@ export class D3D9Device {
         if (flags & D3DLOCK_DISCARD) {
             this.discardedVb.add(index);
             if ((globalThis as { __noDiscardPartialUpload?: boolean }).__noDiscardPartialUpload !== true) this.vertexBuffers.discardPendingDirty(index);
+        } else if ((flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY)) === 0) {
+            this.plainLockedVb.add(index);
         }
 
         const bufSize = this.vertexBuffers.getSize(index);
@@ -4585,6 +4618,8 @@ export class D3D9Device {
         if (flags & D3DLOCK_DISCARD) {
             this.discardedIb.add(index);
             if ((globalThis as { __noDiscardPartialUpload?: boolean }).__noDiscardPartialUpload !== true) this.indexBuffers.discardPendingDirty(index);
+        } else if ((flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY)) === 0) {
+            this.plainLockedIb.add(index);
         }
 
         const bufSize = this.indexBuffers.getSize(index);
@@ -8320,7 +8355,7 @@ export class D3D9Device {
         // size, which runs to the END of the buffer (the GPU applies startVertex itself).
         this.commandRecorder.recordDraw({
             pipelineId,
-            streams: this.resolveDrawStreams(slotMask, device, instancing.instanceCount),
+            streams: this.resolveDrawStreams(slotMask, device, instancing.instanceCount, startVertex, vertexCount),
             vertexCount,
             startVertex,
             instanceCount: instancing.instanceCount,
@@ -9304,8 +9339,10 @@ export class D3D9Device {
             if (pipelineId < 0) return d3d9DropDraw("drawIndexed:noPipeline");
             ffpStateIndex = this.captureFfpDrawState(slotMask);
         }
+        this.ibPassReads.note(ibIndex, startIndex * idxBytes, ibNeed, ibBytes);
         // Slot 0 comes out of the same resolver as every other slot (its upload included).
-        const plan = this.resolveDrawStreams(slotMask, device, instancing.instanceCount);
+        const plan = this.resolveDrawStreams(slotMask, device, instancing.instanceCount,
+            baseVertexIndex + minVertexIndex, numVertices);
         const slot0 = plan.find(0);
         if (this.fetchAuditFramesLeft > 0 && slot0) {
             this.fetchAuditRecord(
@@ -9522,7 +9559,9 @@ export class D3D9Device {
         const gpuDevice = this.backend.getDevice();
         if (!gpuDevice) return false;
         const ibBuffer = this.uploadBufferVersion(indexSource, ibData, "ib", gpuDevice);
-        const plan = this.resolveDrawStreams(1, gpuDevice, 1);
+        // The pairs each name their own range; the whole buffer stands for all of them.
+        this.ibPassReads.note(indexSource, 0, ibSize, ibSize);
+        const plan = this.resolveDrawStreams(1, gpuDevice, 1, 0, Infinity);
         if (!plan.find(0)) return false;
         if (phaseProfile) this.wbufRunResourcesMs += performance.now() - phaseStarted;
         phaseStarted = phaseProfile ? performance.now() : 0;
@@ -10750,8 +10789,12 @@ export class D3D9Device {
      *
      * Draws that build their own vertex buffer (*UP, the CPU rewinds) fill the plan directly
      * instead — those bytes never came from a bound stream.
+     *
+     * `firstVertex`/`vertexCount` is the range the draw reads, base vertex included.
      */
-    private resolveDrawStreams(slotMask: number, device: GPUDevice, instanceCount = 1): StreamBindingPlan {
+    private resolveDrawStreams(
+        slotMask: number, device: GPUDevice, instanceCount: number, firstVertex: number, vertexCount: number,
+    ): StreamBindingPlan {
         const plan = this.streamPlan;
         plan.reset();
         for (let slot = 0; slot < MAX_VERTEX_STREAMS; slot++) {
@@ -10797,6 +10840,12 @@ export class D3D9Device {
                 continue;
             }
             plan.add(slot, gpu, offset, size);
+            const stride = this.streams.strideBytes[slot]!;
+            const perVertex = stride > 0 && !isInstanceStream(this.streams.freq[slot]!);
+            this.vbPassReads.note(sourceIndex,
+                perVertex ? offset + firstVertex * stride : offset,
+                perVertex ? offset + (firstVertex + vertexCount) * stride : Infinity,
+                this.vertexBuffers.getSize(sourceIndex));
         }
         return plan;
     }
@@ -12870,6 +12919,7 @@ export class D3D9Device {
         this.backendExecutor.ensureBackbufferTarget();
         this.frameCount++;
         const frame = this.commandRecorder.finalize();
+        this.closeBufferPass(frame);
         if (this.occlusionRun !== null) {
             frame.occlusionPlan = this.occlusionRun.finish();
             const open = this.occlusionRun.openIds();
