@@ -64,7 +64,8 @@ export function registerCrtSeh3Exports(exports: Record<string, ThunkImplementati
         return { table, entries: (table + 16) >>> 0 };
     }
 
-    function exceptHandler3(ctx: any, mem: Uint8Array, args: number[], cookiePtr = 0): ThunkResult | number {
+    /** `recordArg` is the position of the exception record among the arguments on the guest's stack. */
+    function exceptHandler3(ctx: any, mem: Uint8Array, args: number[], cookiePtr = 0, recordArg = 0): ThunkResult | number {
         const pExcRec = args[0] >>> 0;
         const frameAddr = args[1] >>> 0;
         const pContext = args[2] >>> 0;
@@ -110,15 +111,15 @@ export function registerCrtSeh3Exports(exports: Record<string, ThunkImplementati
             `_except_handler3: frame=0x${frameAddr.toString(16)} scopeTable=0x${scopeTable.toString(16)} ` +
             `trylevel=${trylevel} EBP=0x${frameEbp.toString(16)}`);
 
-        // Write EXCEPTION_POINTERS below the frame (in dead stack area) for filter access via [EBP-0x14]
-        // Layout: EP struct at [frame-12] and [frame-8], pointer at [frame-4] = [EBP-0x14]
-        // This avoids overwriting frame+0 (next) and frame+4 (handler) which the old
-        // [frameEbp-0x10] / [frameEbp-0x0C] calculation would hit (frameEbp = frame+16).
-        const epAddr = (frameAddr - 12) >>> 0;
-        if (epAddr >= 4 && frameAddr <= mem.length) {
-            dv.setUint32(epAddr, pExcRec, true);                      // EP.ExceptionRecord
-            dv.setUint32(epAddr + 4, pContext, true);                  // EP.ContextRecord
-            dv.setUint32((frameAddr - 4) >>> 0, epAddr, true);        // [EBP-0x14] = &EP
+        // A filter finds EXCEPTION_POINTERS through [EBP-0x14] = [frame-4], the only slot of the frame
+        // that is the handler's: below it are the saved ESP and the function's own locals. The structure
+        // is in the handler's argument slots, which stay in place while the filter runs: the first is the
+        // record already.
+        const recordSlot = ((cpu.reg32[4] >>> 0) + 4 + recordArg * 4) >>> 0;
+        if (frameAddr >= 4 && recordSlot + 8 <= mem.length) {
+            dv.setUint32(recordSlot, pExcRec, true);
+            dv.setUint32(recordSlot + 4, pContext, true);
+            dv.setUint32(frameAddr - 4, recordSlot, true);
         }
 
         // Set EBP for filter access (filters use EBP to access enclosing function's locals)
@@ -391,7 +392,7 @@ export function registerCrtSeh3Exports(exports: Record<string, ThunkImplementati
      * table is XORed with (the cookie check itself is the compiler's, not ours).
      */
     exports["_except_handler4_common"] = (ctx, mem, args) =>
-        exceptHandler3(ctx, mem, args.slice(2), args[0] >>> 0);
+        exceptHandler3(ctx, mem, args.slice(2), args[0] >>> 0, 2);
     /** _local_unwind4(cookie, frame, trylevel) — the V4 spelling of _local_unwind2. */
     exports["_local_unwind4"] = (_ctx, mem, args) => {
         const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);

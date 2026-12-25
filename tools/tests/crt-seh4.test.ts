@@ -104,6 +104,26 @@ describe("_except_handler4_common", () => {
         expect(view.getInt32(FRAME + 12, true)).toBe(-1);
     });
 
+    test("only the slot of EXCEPTION_POINTERS* in the frame is written before a filter runs", () => {
+        for (const [name, before] of [["_except_handler3", []], ["_except_handler4_common", [COOKIE_PTR, 0]]] as const) {
+            resetMemory();
+            Mem.bind(() => mem);
+            if (name === "_except_handler3") view.setUint32(FRAME + 8, SCOPE + 16, true);
+            writeRecord(0, -1, 0x7000, 0x8000);
+            const saved = { local: 0x11111111, savedEsp: 0x22222222 };
+            view.setUint32(FRAME - 12, saved.local, true);
+            view.setUint32(FRAME - 8, saved.savedEsp, true);
+            const esp = 0x6000, args = [...before, EXC_REC, FRAME, CONTEXT, 0];
+            args.forEach((value, i) => view.setUint32(esp + 4 + i * 4, value, true));
+            reg32[4] = esp;
+            exports[name]!({} as never, mem, args);
+            expect([FRAME - 12, FRAME - 8].map(at => view.getUint32(at, true))).toEqual([saved.local, saved.savedEsp]);
+            const pointers = view.getUint32(FRAME - 4, true);
+            expect(pointers).toBeGreaterThan(esp);
+            expect([pointers, pointers + 4].map(at => view.getUint32(at, true))).toEqual([EXC_REC, CONTEXT]);
+        }
+    });
+
     test("a wrong cookie cannot be mistaken for a valid table", () => {
         resetMemory();
         view.setUint32(COOKIE_PTR, (COOKIE ^ 0x1234) >>> 0, true);
