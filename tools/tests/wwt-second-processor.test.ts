@@ -31,6 +31,8 @@ const CODE = 0x200000, STUBS = 0x210000, SPIN = 0x220000, DATA = 0x300000, TEBS 
 const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, SHARED = DATA + 12, CS = DATA + 0x40, SRW = DATA + 0x80, RESULTS = DATA + 0x100;
 /** The heap slab: its control block (hypercall-data.ts), the bin of each size, the arena. */
 const SLAB = DATA + 0x200, BINS = DATA + 0x2000, ARENA = 0x1000000, ARENA_END = 0x1800000;
+/** Two larger blocks that were given back (recent-blocks.ts), so each thread always gets one. */
+const RECENT = SLAB + 0x100, LARGE = 0x1900000, LARGE_SIZE = 8192;
 const ALLOCATED = SLAB + 0x10, FREED = SLAB + 0x14;
 const TRAPS = {
     enter: 101, tryEnter: 102, leave: 103, acquireExclusive: 104, tryAcquireExclusive: 105, releaseExclusive: 106,
@@ -100,6 +102,13 @@ function writeProgram(rounds: number): void {
         [0x68, ...u32(SRW)], { call: stubs.releaseExclusiveStub },
         [0x39, 0x27], { op: [0x0f, 0x85], to: "bad" },           // cmp [edi], esp ; jne bad
         [0x57, 0x6a, 0, 0x6a, 0], { call: heap.heapFreeStub },   // push edi ; push 0 ; push 0 ; call
+        [0x68, ...u32(LARGE_SIZE), 0x6a, 0, 0x6a, 0], { call: heap.heapAllocStub },
+        [0x85, 0xc0], { op: [0x0f, 0x84], to: "bad" },           // test eax, eax ; jz bad
+        [0x89, 0xc7, 0x31, 0xc0, 0x87, 0x07],                    // mov edi, eax ; xor eax, eax ; xchg [edi], eax
+        [0x85, 0xc0], { op: [0x0f, 0x85], to: "bad" },           // test eax, eax ; jnz bad
+        [0x89, 0x27, 0x89, 0xa7, ...u32(LARGE_SIZE - 4)],        // mov [edi], esp ; mov [edi+LARGE_SIZE-4], esp
+        [0x39, 0x27], { op: [0x0f, 0x85], to: "bad" },           // cmp [edi], esp ; jne bad
+        [0x57, 0x6a, 0, 0x6a, 0], { call: heap.heapFreeStub },
         [0xd9, 0xe8, 0xde, 0xc1],                                // fld1 ; faddp
         [0x46],                                                  // inc esi
         [0xf7, 0xc3, 15, 0, 0, 0], { op: [0x0f, 0x85], to: "next" }, // test ebx, 15 ; jnz next
@@ -221,6 +230,8 @@ beforeEach(() => {
     mem.fill(0, DATA, DATA + 0x1000);
     view.setInt32(CS + 4, -1, true);
     [ARENA, ARENA_END, ARENA].forEach((v, i) => view.setUint32(SLAB + 4 * i, v, true));
+    view.setUint32(SLAB + 0x70, RECENT, true);
+    [LARGE, LARGE_SIZE | 1, LARGE + LARGE_SIZE, LARGE_SIZE | 1].forEach((v, i) => view.setUint32(RECENT + 4 * i, v, true));
     resetAllSrwLocks();
     system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu } };
     scheduler = system.scheduler = new Scheduler();
@@ -274,7 +285,8 @@ async function runUntil(done: () => boolean, what: string): Promise<void> {
 const runUntilFinished = (count: number) => runUntil(() => finished.size === count, `${count} threads finish`);
 const totals = () => {
     const [locked, called, ...others] = [LOCKED, CALLED, GUARDED, SHARED, ALLOCATED, FREED].map(at => view.getUint32(at, true));
-    for (const other of others) expect(other).toBe(locked!);
+    expect(others).toEqual([locked, locked, locked, locked]);
+    expect([4, 12].map(at => view.getUint32(RECENT + at, true))).toEqual([LARGE_SIZE | 1, LARGE_SIZE | 1]);
     return [locked, called];
 };
 const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];

@@ -78,6 +78,7 @@ describe("HeapSize / HeapReAlloc fast path == slow path", () => {
             allocFromHigh: (size: number) => memoryManager.alloc(size, "HEAP", "rw", 0x10000),
             allocSlabArena: () => SLAB_BASE,
             free: (addr: number) => { allocations.delete(addr); },
+            recycle: (addr: number) => { allocations.delete(addr); },
             getSize: (addr: number) => allocations.get(addr >>> 0),
             getBucketFrontier: () => undefined,
             getBucketStats: () => [],

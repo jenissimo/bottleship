@@ -1997,7 +1997,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
                 }
                 return 1;
             }
-            process.memory.free(lpMem);
+            process.memory.recycle(lpMem);
         }
         return 1; // TRUE
     };
@@ -3697,7 +3697,7 @@ export function registerFastPathHeapFunctions(dispatcher: HleDispatcher): void {
         // VirtualAlloc regions also need the slow path (refuse with ERROR_INVALID_PARAMETER).
         if (lpMem !== 0) {
             if (isInAnySlab(lpMem) || isInVirtualAllocRegion(lpMem)) return null;
-            process.memory.free(lpMem);
+            process.memory.recycle(lpMem);
         }
         return 1;
     };

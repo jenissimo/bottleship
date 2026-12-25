@@ -14,6 +14,12 @@ const FREE_COUNT: u32 = 0x14;
 const FALLBACK_COUNT: u32 = 0x18;
 const FREELIST: u32 = 0x20;
 const FREELIST_TAIL: u32 = 0x48;
+/// The address of the blocks above the slab's sizes that were given back lately (recent-blocks.ts), or 0.
+/// Each entry is an address and a size, with RECENT_FREE in the size until the block is taken again.
+const RECENT_POINTER: u32 = 0x70;
+const RECENT_BLOCKS: u32 = 32;
+const RECENT_FREE: u32 = 1;
+const RECENT_LARGEST: u32 = 0x10000;
 const FIFO_BIN: u32 = 6;
 const MAX_BIN: u32 = 8;
 const HEADER_SIZE: u32 = 16;
@@ -108,6 +114,32 @@ impl Slab {
         self.writable_block(ptr, size) && u32_at(ptr - 4) == MAGIC_FREE | bin
     }
 
+    unsafe fn recent(self, wanted: impl Fn(u32, u32) -> bool) -> Option<u32> {
+        let list = u32_at(self.control + RECENT_POINTER);
+        if list == 0 || !self.guest.span(list, 8 * RECENT_BLOCKS, true) {
+            return None;
+        }
+        (0..RECENT_BLOCKS)
+            .map(|i| list + 8 * i)
+            .find(|&entry| u32_at(entry) != 0 && wanted(u32_at(entry), u32_at(entry + 4)))
+    }
+
+    /// Zeroed, as every block that the host hands out.
+    unsafe fn take_recent(self, requested: u32) -> Option<u32> {
+        if requested > RECENT_LARGEST {
+            return None;
+        }
+        let size = (requested + 7) & !7;
+        let entry = self.recent(|_, word| word == size | RECENT_FREE)?;
+        let ptr = u32_at(entry);
+        if !self.guest.span(ptr, size, true) {
+            return None;
+        }
+        put_u32(entry + 4, size);
+        write_bytes(ptr as *mut u8, 0, size as usize);
+        Some(ptr)
+    }
+
     unsafe fn alloc(self) -> Option<u32> {
         let flags = self.guest.arg(1)?;
         let requested = self.guest.arg(2)?;
@@ -115,8 +147,11 @@ impl Slab {
             return None;
         }
         if requested > 4096 {
-            self.bump_counter(FALLBACK_COUNT);
-            return None;
+            let recent = self.take_recent(requested);
+            if recent.is_none() {
+                self.bump_counter(FALLBACK_COUNT);
+            }
+            return recent;
         }
         let size = requested.max(16).next_power_of_two();
         let bin = size.trailing_zeros() - 4;
@@ -159,6 +194,11 @@ impl Slab {
     unsafe fn free(self) -> Option<u32> {
         let ptr = self.guest.arg(2)?;
         if ptr == 0 {
+            return Some(1);
+        }
+        if ptr < self.base || ptr >= self.end {
+            let entry = self.recent(|block, size| block == ptr && size & RECENT_FREE == 0)?;
+            put_u32(entry + 4, u32_at(entry + 4) | RECENT_FREE);
             return Some(1);
         }
         let header = self.guest.read32(ptr.checked_sub(4)?)?;

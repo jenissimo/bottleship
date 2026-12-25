@@ -27,6 +27,7 @@ import { isGuestMemoryTracked, markGuestPagesDirty, zeroGuestRange } from './mem
 import type { PageTableManager } from './memory/page-table-manager';
 import { SEH_SCRATCH_TOTAL_SIZE } from './thunking/seh-layout';
 import { AllocTable } from './memory/alloc-table';
+import { RecentBlocks } from './memory/recent-blocks';
 
 export interface MemoryMetrics {
     totalAllocated: number;  // Total bytes ever allocated
@@ -99,9 +100,13 @@ function maybeInvalidateExecutableRange(kind: RegionKind, perms: RegionPerms, ad
 }
 
 export class MemoryManager {
-    constructor(private addressSpace: AddressSpace) {
+    /** `slabControl`: the guest address of the heap slab's control block, 0 for none. */
+    constructor(private addressSpace: AddressSpace, slabControl: () => number = () => 0) {
         this.bucketState = new Map();
+        this.recent = new RecentBlocks(slabControl, bytes => this.alloc(bytes, 'THUNK_DATA'), () => this.getMemory());
     }
+
+    private readonly recent: RecentBlocks;
 
     // Memory tracking: each live allocation's size and the bucket it came from.
     private allocs = new AllocTable<RegionKind>();
@@ -325,6 +330,15 @@ export class MemoryManager {
             throw new Error(`MemoryManager: bucket ${bucketKind} is not available`);
         }
 
+        if (finalKind === 'HEAP' && finalPerms === 'rw' && minAlign === 8 && this.recent.accepts(aligned)) {
+            const block = this.recent.take(aligned);
+            if (block) {
+                zeroGuestRange(this.getMemory(), block, aligned);
+                markGuestPagesDirty(block, aligned);
+                return block;
+            }
+        }
+
         // A full HEAP spills into HEAP_HIGH when the bundle asked for RAM past the fixed
         // layout. Only after the low bucket genuinely refuses: keeping allocations low and
         // contiguous is what makes the bump frontier and the slab arena meet predictably,
@@ -532,7 +546,9 @@ export class MemoryManager {
         return this.alloc(size, 'HEAP', perms, alignment);
     }
 
+    /** Blocks that the guest gave back make room first. */
     liveBlockOverlapping(addr: number, size: number, skip: (base: number) => boolean): { addr: number; size: number } | null {
+        for (const block of this.recent.clear()) this.free(block);
         return this.allocs.firstOverlapping(addr >>> 0, (addr >>> 0) + size, skip);
     }
 
@@ -614,9 +630,21 @@ export class MemoryManager {
         }
     }
 
+    /** free() for a block of the guest's heap, which may soon want the same size again. */
+    recycle(ptr: number): void {
+        const size = this.allocs.getSize(ptr);
+        if (size === undefined || !this.recent.accepts(size) || !isHeapBucket(this.allocs.getBucket(ptr))) {
+            this.free(ptr);
+            return;
+        }
+        const dropped = this.recent.give(ptr, size);
+        if (dropped) this.free(dropped);
+    }
+
     free(ptr: number): void {
         const size = this.allocs.getSize(ptr);
         if (size === undefined) return;
+        if (this.recent.accepts(size) && !this.recent.remove(ptr)) return;
 
         // HEAP allocs are not registered in addressSpace.regions (skipped in alloc),
         // so skip releaseRegion for them to avoid O(n) scan of a non-existent entry.
@@ -747,7 +775,8 @@ export class MemoryManager {
     }
 
     getSize(ptr: number): number | undefined {
-        return this.allocs.getSize(ptr);
+        const size = this.allocs.getSize(ptr);
+        return size !== undefined && this.recent.accepts(size) && this.recent.isFree(ptr) ? undefined : size;
     }
 
     /**
@@ -785,7 +814,8 @@ export class MemoryManager {
     snapshotHeapAllocations(): Array<{ addr: number; size: number }> {
         const out: Array<{ addr: number; size: number }> = [];
         for (const { addr, size, bucket } of this.allocs.entriesByInsertion()) {
-            if (isHeapBucket(bucket) && !this.isSpilledSurface(addr, bucket, size)) {
+            if (isHeapBucket(bucket) && !this.isSpilledSurface(addr, bucket, size)
+                && !(this.recent.accepts(size) && this.recent.isFree(addr))) {
                 out.push({ addr, size });
             }
         }
@@ -1141,7 +1171,7 @@ export class Process {
     ) {
         this.getMemory = getMemory;
         this.addressSpace = new AddressSpace(getMemory);
-        this.memory = new MemoryManager(this.addressSpace);
+        this.memory = new MemoryManager(this.addressSpace, () => this.thunkMemoryManager?.slabControlAddr ?? 0);
         Mem.bind(getMemory);
         this.initializeMemoryLayout();
         this.memory.refreshLayoutBuckets();
