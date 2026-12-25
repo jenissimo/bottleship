@@ -17,6 +17,9 @@ import { createShaderExports, resetShaderAsmState } from './shaders';
 import { createCompileShaderExports, resetCompileShaderState } from './compile-shader';
 import { createConstantTableExports, resetD3DXConstantTables } from './constant-table';
 import { createTextureRequirementExports } from './texture-requirements';
+import { createSaveExports } from './save-image';
+import { createFillExports } from './fill-texture';
+import { createShaderSemanticsExports } from './shader-semantics';
 import { resetEffectInstances } from './effect-state';
 import { resetEffectApplyWarnings, resetEffectZeroConstantCensus } from './effect-apply';
 import { resetEffectParamWriteCensus } from './effect-values';
@@ -57,6 +60,9 @@ export class D3dx9 implements IModule {
         Object.assign(this.exports, createCompileShaderExports(process));
         Object.assign(this.exports, createConstantTableExports());
         Object.assign(this.exports, createTextureRequirementExports());
+        Object.assign(this.exports, createSaveExports(process));
+        Object.assign(this.exports, createFillExports(process));
+        Object.assign(this.exports, createShaderSemanticsExports());
 
         this.exports['D3DXTessellateNPatches'] = () => D3DERR_INVALIDCALL;
         this.exports['D3DXSavePRTCompBufferToFileW'] = () => D3DERR_INVALIDCALL;

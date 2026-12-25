@@ -11,6 +11,25 @@ export function u32AsFloat(value: number): number {
     return view.getFloat32(0, true);
 }
 
+/**
+ * D3DX halves have no infinity and no NaN: exponent 31 is one more binade, so the format reaches 131008.
+ * Everything beyond that becomes the largest value.
+ */
+function floatBitsToD3dxHalf(bits: number): number {
+    const sign = bits >>> 16 & 0x8000, magnitude = bits & 0x7fffffff;
+    const TOO_LARGE = 0x47fff000, SMALLEST_NORMAL = 0x38800000, EXPONENT_BIAS = 0x38000000;
+    if (magnitude >= TOO_LARGE) return sign | 0x7fff;
+    // D3DX drops the bits a denormal shifts out before it rounds, so they cannot break a tie.
+    const half = magnitude >= SMALLEST_NORMAL ? magnitude - EXPONENT_BIAS
+        : (0x800000 | magnitude & 0x7fffff) >>> Math.min(31, 113 - (magnitude >>> 23));
+    return sign | (half + 0xfff + (half >>> 13 & 1)) >>> 13;
+}
+
+function d3dxHalfToFloat(half: number): number {
+    const sign = half & 0x8000 ? -1 : 1, exponent = half >>> 10 & 31, fraction = half & 0x3ff;
+    return sign * (exponent ? (1024 + fraction) * 2 ** (exponent - 25) : fraction * 2 ** -24);
+}
+
 function readMatrix(addr: number): Float32Array | null {
     if (!addr) return null;
     const out = new Float32Array(16);
@@ -302,6 +321,25 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         }
         const t = -(a * v1[0] + b * v1[1] + c * v1[2] + d) / denom;
         writeVec3(pOut, v1[0] + dx * t, v1[1] + dy * t, v1[2] + dz * t);
+        return pOut;
+    };
+
+    // (pOut, pIn, n): the arrays may be the same memory, so all of the input is read first.
+    exports['D3DXFloat32To16Array'] = (_ctx, _mem, args) => {
+        const pOut = args[0]! >>> 0, n = args[2]! >>> 0;
+        const bytes = n ? Mem.readBytes(args[1]! >>> 0, n * 4) : null;
+        if (!bytes) return pOut;
+        const halves = Uint16Array.from(new Uint32Array(bytes.slice().buffer), floatBitsToD3dxHalf);
+        Mem.writeBytes(pOut, new Uint8Array(halves.buffer));
+        return pOut;
+    };
+
+    exports['D3DXFloat16To32Array'] = (_ctx, _mem, args) => {
+        const pOut = args[0]! >>> 0, n = args[2]! >>> 0;
+        const bytes = n ? Mem.readBytes(args[1]! >>> 0, n * 2) : null;
+        if (!bytes) return pOut;
+        const floats = Float32Array.from(new Uint16Array(bytes.slice().buffer), d3dxHalfToFloat);
+        Mem.writeBytes(pOut, new Uint8Array(floats.buffer));
         return pOut;
     };
 
