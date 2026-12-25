@@ -743,6 +743,9 @@ export class ThunkDispatcher {
      *  (the Re-Volt mac wedge: EBP=0x2130d16 inside the thunk band while the real saved-EBP
      *  chain was intact on the stack). Diagnostic only — NON-FATAL. */
     private lastWildEbpNote: string | null = null;
+    /** Page of the last EBP outside the stack that was found writable: a caller that keeps a pointer
+     *  there makes call after call, and a page that is gone since only costs the note. */
+    private writableEbpPage = -1;
 
     /** Most recent async-restore RET N mismatch note, surfaced in the crash report. Set when
      *  {@link _restoreAsyncContext} found v86 had already executed a stub `RET N` that disagrees
@@ -3292,14 +3295,17 @@ export class ThunkDispatcher {
             // virtual time by the deficit (capped at 16ms to avoid large jumps).
             // Also refresh the hypercall page so the WASM GetTickCount hypercall sees the
             // updated value within the same tick (it reads OFF_HC_TICK_COUNT directly).
+            // A guest on the wall clock cannot fall behind it, and its clock reads refresh the page themselves.
             const ts = this.cachedTimeService || (this.cachedTimeService = TimeService.getInstance());
-            const deficit = ts.wallMs() - ts.nowMs();
-            if (deficit > 0.5) {
-                ts.advanceVirtualTime(Math.min(deficit, 16));
+            if (ts.isVirtualTimeActive()) {
+                const deficit = ts.wallMs() - ts.nowMs();
+                if (deficit > 0.5) {
+                    ts.advanceVirtualTime(Math.min(deficit, 16));
+                }
+                // Always refresh the hypercall page so WASM GetTickCount sees current
+                // virtual time — even when deficit ≈ 0 (e.g. right after reanchorToWallClock).
+                hypercallDataManager.refreshTimeAfterThunk(cpu);
             }
-            // Always refresh the hypercall page so WASM GetTickCount sees current
-            // virtual time — even when deficit ≈ 0 (e.g. right after reanchorToWallClock).
-            hypercallDataManager.refreshTimeAfterThunk(cpu);
         }
 
         if (isAsync || (typeof result === 'object' && result !== null && result.suspendedForCallback)) {
@@ -6902,6 +6908,7 @@ export class ThunkDispatcher {
         const base = this.curStackBase, top = this.curStackTop;
         if (top <= base) return;                        // bounds unknown for this thread → skip
         if (ebp >= base && ebp < top) return;           // normal: frame pointer within thread stack
+        if (ebp >>> 12 === this.writableEbpPage) return;
         // SEH dispatch runs on its own stack (same whitelist as the ESP tripwire).
         if (this.sehStackTop > 0 && ebp >= (this.sehStackBase - 0x100 >>> 0) && ebp < this.sehStackTop) return;
         // FPO + synthetic-band tolerance: an EBP pointing into our own thunk/vtable band
@@ -6915,7 +6922,7 @@ export class ThunkDispatcher {
         if (ebp >= MEM_THUNK_CODE_BASE && ebp < (MEM_THUNK_DATA_BASE + MEM_THUNK_DATA_SIZE)) return;
         // FPO/alt-stack tolerance: EBP into committed writable memory is not corruption.
         const as: any = System.getInstance().process?.addressSpace;
-        if (as?.validateRange?.(ebp >>> 0, 4, "rw")) return;
+        if (as?.validateRange?.(ebp >>> 0, 4, "rw")) { this.writableEbpPage = ebp >>> 12; return; }
         const note =
             `wild EBP entering ${thunkName} on T${this.currentThreadId}: ` +
             `ebp=0x${(ebp >>> 0).toString(16)} outside stack ` +

@@ -1022,6 +1022,23 @@ describe('ThunkDispatcher - implementation-lookup miss cache', () => {
             expect(advanced).toBeGreaterThan(15);
             expect(advanced).toBeLessThan(200);
         });
+
+        it('a guest on the wall clock has nothing to catch up with, so its thunks do not ask for the time', () => {
+            const { d, id, cpu } = mkMissFixture('WallClockImpl');
+            d.register('kernel32', 'WallClockImpl', () => 1);
+            const call = () => { cpu.reg32[4] = 0x1000; d._handlePortWriteSlow(id, true); };
+            const { wallMs } = ts;
+            let reads = 0;
+            ts.wallMs = function () { reads++; return wallMs.call(this); };
+            try {
+                call();
+                expect(reads).toBeGreaterThan(0);
+                ts.useWallTime();
+                reads = 0;
+                call();
+                expect(reads).toBe(0);
+            } finally { delete ts.wallMs; }
+        });
     });
 
     it('throttles the full UNIMPLEMENTED log to 8 calls per id but keeps accounting', () => {

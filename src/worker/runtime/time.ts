@@ -35,7 +35,7 @@ export class TimeService {
             if (unixMs !== undefined) {
                 this.manualUnixMs = unixMs;
             } else if (nowMs !== undefined) {
-                const delta = nowMs - this.nowMsRealtime();
+                const delta = nowMs - this.wallMs();
                 this.manualUnixMs = Date.now() + delta;
             }
         }
@@ -47,7 +47,7 @@ export class TimeService {
         if (unixMs !== undefined) {
             this.manualUnixMs = unixMs;
         } else {
-            const delta = nowMs - this.nowMsRealtime();
+            const delta = nowMs - this.wallMs();
             this.manualUnixMs = Date.now() + delta;
         }
     }
@@ -210,14 +210,15 @@ export class TimeService {
         return this.nowMs() + TimeService.GUEST_BOOT_UPTIME_MS;
     }
 
-    nowMs(): number {
+    /** `hostMs`: the performance.now() the caller has just read. */
+    nowMs(hostMs?: number): number {
         let currentMs: number;
         if (this.mode === "manual") {
             currentMs = this.manualNowMs;
         } else if (this.virtualTimeActive) {
             currentMs = this.virtualTimeMs;
         } else {
-            currentMs = this.nowMsRealtime();
+            currentMs = hostMs === undefined ? this.wallMs() : this.fromPerformanceNow(hostMs);
         }
 
         // Safety net: clamp catastrophic dt spikes (tab backgrounded, heavy I/O).
@@ -268,10 +269,6 @@ export class TimeService {
 
     getMode(): TimeMode {
         return this.mode;
-    }
-
-    private nowMsRealtime(): number {
-        return this.wallMs();
     }
 
     wallMs(): number {
