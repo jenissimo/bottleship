@@ -383,6 +383,10 @@ export class SyncObjectManager {
 
     // ─── Wait checking ──────────────────────────────────────────────────────
 
+    kindOf(handle: number): string | undefined {
+        return (this.resourceProvider.getKernelObject(handle) as KernelObject | null)?.kind;
+    }
+
     validateHandles(handles: number[]): boolean {
         if (handles.length === 0) return false;
         for (const h of handles) {

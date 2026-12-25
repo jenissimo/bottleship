@@ -104,7 +104,7 @@ const PINNED = new Map<string, number>([
     ["modules/crt-seh3.ts", 3],
     ["modules/crt-time.ts", 2],
     ["modules/crt-vc9-abi.ts", 3],
-    ["modules/crt-vc9-io.ts", 3],
+    ["modules/crt-vc9-io.ts", 1],
     ["modules/crt-vc9-setjmp.ts", 3],
     ["modules/ffmpeg/avcodec-decode-hle.ts", 1],
     ["modules/kernel32/exception.ts", 1],

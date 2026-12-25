@@ -2266,6 +2266,32 @@ describe("scheduler/shouldPumpIdleVirtualTime — wheel-driven wakeups (audio-pu
     });
 });
 
+describe("scheduler/SignalObjectAndWait — the object it signals", () => {
+    const NOT_OWNER = 288, TOO_MANY_POSTS = 298, INVALID_HANDLE = 6;
+
+    test("an event is set, an owned mutex is released, a semaphore is released by one", () => {
+        const s = new Scheduler();
+        mkBlockableCurrent(s, 1);
+        const wait = s.createEvent(false, false), event = s.createEvent(true, false);
+        const mutex = s.createMutex(true), semaphore = s.createSemaphore(0, 2);
+        const isSignaled = (h: number) => (s as any).syncObjects.isSignaled(h, 2, () => ({ state: ThreadState.RUNNING }));
+        expect([event, mutex, semaphore].map(isSignaled)).toEqual([false, false, false]);
+        expect([event, mutex, semaphore].map(h => s.signalBeforeWait(h, wait))).toEqual([0, 0, 0]);
+        expect([event, mutex, semaphore].map(isSignaled)).toEqual([true, true, true]);
+        expect(s.signalBeforeWait(mutex, wait)).toBe(NOT_OWNER);
+        expect([s.signalBeforeWait(semaphore, wait), s.signalBeforeWait(semaphore, wait)]).toEqual([0, TOO_MANY_POSTS]);
+    });
+
+    test("nothing is signalled when there is nothing to wait for", () => {
+        const s = new Scheduler();
+        mkBlockableCurrent(s, 1);
+        const event = s.createEvent(true, false);
+        expect(s.signalBeforeWait(event, 0xdead)).toBe(INVALID_HANDLE);
+        expect(s.waitForSingleObjectWithContext(event, 0, 0x401000, 0x10ffa00, CALLER_CONTEXT)).toBe(WAIT_TIMEOUT);
+        expect(s.signalBeforeWait(0xdead, event)).toBe(INVALID_HANDLE);
+    });
+});
+
 describe("scheduler/waitForSingleObjectWithContext — blocked with runnable peer", () => {
     test("zero-timeout probe stays non-blocking but yields fairly to a READY peer", () => {
         const s = new Scheduler();

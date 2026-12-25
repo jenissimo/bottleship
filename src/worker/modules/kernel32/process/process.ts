@@ -49,6 +49,11 @@ const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_BAD_FORMAT = 11;
 const ERROR_BAD_EXE_FORMAT = 193;
 const ERROR_CALL_NOT_IMPLEMENTED = 120;
+
+const noWow64Directory = (): number => {
+    System.getInstance().scheduler.setLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
+};
 const ERROR_PARTIAL_COPY = 299;
 const ERROR_NO_MORE_FILES = 18;
 const ERROR_THREAD_MODE_ALREADY_BACKGROUND = 400;
@@ -2307,6 +2312,10 @@ export const exports: Record<string, ThunkImplementation> = {
 
     'GetSystemWindowsDirectoryA': (ctx, mem, args) => exports['GetWindowsDirectoryA'](ctx, mem, args),
     'GetSystemWindowsDirectoryW': (ctx, mem, args) => exports['GetWindowsDirectoryW'](ctx, mem, args),
+
+    // A 32-bit Windows has no SysWOW64: https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-getsystemwow64directorya
+    'GetSystemWow64DirectoryA': () => noWow64Directory(),
+    'GetSystemWow64DirectoryW': () => noWow64Directory(),
 
     // BOOL IsWow64Process(HANDLE hProcess, PBOOL Wow64Process)
     // A 32-bit process on a 32-bit Windows: never under WOW64. Callers branch on this to
