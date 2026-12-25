@@ -28,6 +28,7 @@ export type CrtCharStubName = keyof typeof CTYPE_MASK | 'abs' | SpanName;
 export type CrtCharStubs = Record<CrtCharStubName, number> & { regionBase: number; regionEnd: number };
 
 /** Export (lower-case) -> stub. */
+// @transient(constant name table)
 export const CRT_CHAR_STUB_EXPORTS: ReadonlyMap<string, CrtCharStubName> = new Map([
     ...(Object.keys(CTYPE_MASK) as CrtCharStubName[]).map((name) => [name, name] as const),
     ['abs', 'abs'], ['labs', 'abs'],

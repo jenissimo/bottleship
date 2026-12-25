@@ -10,7 +10,9 @@ import { Mem } from './mem-accessor';
 /** From this length on the native decoder is faster than the table. */
 const TABLE_TEXT_LIMIT = 128;
 
+// @transient(derived from the code page, which every call compares)
 let tablePage = -1;
+// @transient(derived from the code page, which every call compares)
 let table: Uint16Array | null = null;
 
 /** Byte -> UTF-16 unit for a single-byte page, null for a page whose characters take several bytes. */
