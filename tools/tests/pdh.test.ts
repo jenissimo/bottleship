@@ -6,6 +6,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { TimeService } from "../../src/worker/runtime/time";
 import { decodeValue, encodeValue, type SaveValue } from "../../src/worker/savestate/value-codec";
+import { getVirtualProcessManager } from "../../src/worker/modules/kernel32/process/virtual-process-manager";
 import { Pdh, PDH_FIELDS } from "../../src/worker/modules/pdh";
 
 const NO_MACHINE = 0x800007d0, NO_INSTANCE = 0x800007d1, MORE_DATA = 0x800007d2, NO_DATA = 0x800007d5;
@@ -53,6 +54,7 @@ beforeEach(() => {
     Mem.bind(() => mem);
     cpuMs[1] = 0;
     pass(1000, 0);
+    getVirtualProcessManager().reset();
     system.executableName = "Guest.exe";
     system.scheduler = {
         getThreadCpuMs: () => ({ ...cpuMs }),
@@ -69,7 +71,8 @@ beforeEach(() => {
 
 afterAll(() => {
     Object.assign(system, before);
-    time.useWallTime();
+    // The manual clock runs ahead of the worker; a later test must not be held at its last value.
+    time.resetForGameSwitch();
 });
 
 describe("PDH queries", () => {
