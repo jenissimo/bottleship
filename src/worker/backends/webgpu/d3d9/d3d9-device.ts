@@ -660,10 +660,11 @@ interface PendingArenaRecord {
     checkpoint: { commandCount: number; bumpCursor: number };
 }
 
-/** How many constant registers a frame capture carries per draw. Enough for the ps_1_x banks
- *  and a vertex transform, without turning every draw record into a 4 KB blob. */
+/** The least constant registers a frame capture carries per draw; a shader that reads more gets all it reads. */
 const PS_CAPTURE_REGISTERS = 32;
 const VS_CAPTURE_REGISTERS = 16;
+/** Indices a frame capture carries per indexed draw. */
+const CAPTURE_INDICES = 12;
 
 /** Words per cached hash block. 16 = four vec4 registers: small enough that a typical
  *  SetVertexShaderConstantF (one to four registers) dirties a single block, large enough that a
@@ -7447,6 +7448,23 @@ export class D3D9Device {
         };
     }
 
+    /** The index range of a draw and its first indices as the CPU copy has them. A range of equal indices draws
+     *  nothing, and no other field of a capture shows it. */
+    private captureIndices(range: { startIndex: number; baseVertex: number; minIndex: number; vertices: number }): Record<string, unknown> {
+        const source = this.stateTracker.getIndexSource();
+        const data = source === null ? null : this.indexBuffers.getData(source);
+        if (source === null || !data) return { ...range, first: null };
+        const bytes = this.indexBuffers.getFormat(source) === D3DFMT_INDEX16 ? 2 : 4;
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        const first: number[] = [];
+        for (let i = 0; i < CAPTURE_INDICES; i++) {
+            const at = (range.startIndex + i) * bytes;
+            if (at + bytes > data.byteLength) break;
+            first.push(bytes === 2 ? view.getUint16(at, true) : view.getUint32(at, true));
+        }
+        return { ...range, buffer: source, bufferBytes: data.byteLength, bytesPerIndex: bytes, first };
+    }
+
     private captureDrawIfArmed(
         primitiveType: number,
         primitiveCount: number,
@@ -7454,6 +7472,7 @@ export class D3D9Device {
         /** The slot mask this draw's pipeline will be built with, when the caller already
          *  knows it — so the reported colour sources match the shader's. */
         slotMask: number = this.activeSlotMask(),
+        indexed?: { startIndex: number; baseVertex: number; minIndex: number; vertices: number },
     ): void {
         if (!frameCapture.isCapturing()) return;
         const stage0 = this.stateTracker.getTexture(0);
@@ -7480,6 +7499,7 @@ export class D3D9Device {
             backend: "d3d9",
             primitiveType,
             primitiveTypeName: `D3DPT(${primitiveType})`,
+            ...(indexed ? { indexed: { primitiveCount, ...this.captureIndices(indexed) } } : {}),
             vertexCount: verts ? verts.count : primitiveCount * 3,
             programmable: (this as any).isProgrammable?.() ?? false,
             vertexShader: this.activeVertexShader,
@@ -7491,8 +7511,8 @@ export class D3D9Device {
             // "which constants did this draw see" is otherwise unanswerable after the fact.
             ...(((this as any).isProgrammable?.() ?? false)
                 ? {
-                    psConst: Array.from(this.psConstants.subarray(0, PS_CAPTURE_REGISTERS * 4)),
-                    vsConst: Array.from(this.vsConstants.subarray(0, VS_CAPTURE_REGISTERS * 4)),
+                    psConst: Array.from(this.psConstants.subarray(0, Math.max(PS_CAPTURE_REGISTERS, this.getActivePsShader()?.analysis.constantCount ?? 0) * 4)),
+                    vsConst: Array.from(this.vsConstants.subarray(0, Math.max(VS_CAPTURE_REGISTERS, activeVs?.analysis.constantCount ?? 0) * 4)),
                 }
                 : {}),
             vsWritesTexcoord: activeVs ? [...activeVs.analysis.writesTexcoord].sort((a, b) => a - b) : [],
@@ -9065,7 +9085,8 @@ export class D3D9Device {
             const vb = ss ? this.vertexBuffers.getData(ss.index) : null;
             this.captureDrawIfArmed(primitiveType, primitiveCount, ss && vb
                 ? { data: vb, offset: ss.offset + (baseVertexIndex + minVertexIndex) * ss.stride, stride: ss.stride, count: numVertices }
-                : undefined);
+                : undefined, undefined,
+                { startIndex, baseVertex: baseVertexIndex, minIndex: minVertexIndex, vertices: numVertices });
         }
         if (this.scrubbedOut()) { this.indexedDrawFate = "scrubBisect"; return 0; }
         if (this.currentRtIndex != null) this.prepareColorFeedback();
