@@ -38,6 +38,7 @@ export const PARTICIPANT_IDS = [
     'tapi32',
     'wtsapi32',
     'netapi32',
+    'pdh',
     'dsound',
     'mss32',
     'dinput',
