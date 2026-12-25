@@ -187,6 +187,105 @@ test("portable _ftol pops x87 and returns the full integer", () => {
     expect(bytes[cpuStateBase + 816]).toBe(0xff);
 });
 
+/** Handler: [what it computes, whether it takes two operands]. */
+const MATH: Record<number, [(x: number, y: number) => number, boolean]> = {
+    30: [Math.sin, false], 31: [Math.cos, false], 32: [Math.tan, false], 33: [Math.sqrt, false], 34: [Math.log, false],
+    35: [Math.exp, false], 36: [Math.acos, false], 37: [Math.asin, false], 38: [Math.log10, false], 39: [Math.atan, false],
+    40: [Math.abs, false], 41: [Math.atan2, true], 42: [(x, y) => y !== 0 ? x % y : 0, true], 43: [Math.pow, true],
+    44: [Math.ceil, false], 45: [Math.floor, false],
+};
+/** The _CI* handlers, which differ only in where the operands are. */
+const INTRINSIC: Record<number, number> = {
+    18: 30, 19: 31, 20: 32, 21: 33, 22: 34, 23: 35, 24: 36, 25: 37, 26: 38, 27: 41, 28: 42, 29: 43,
+};
+const OPERANDS = [[0.5, 0.25], [-0.75, 3], [2.5, -1.5], [1e300, 2], [-0, 0], [NaN, 1], [Infinity, -2]];
+const native = 0x80000, FPU = { FPU_TOP: 84, FPU_TAG: 92, FPU_ST: 96, FPU_I64_VALID: 400 };
+
+/** The x87 registers that a route works on. */
+function x87(translated: boolean) {
+    const top = translated ? native + FPU.FPU_TOP : cpuStateBase + 1032;
+    const slot = (index: number) => translated ? native + FPU.FPU_ST + 8 * index : cpuStateBase + 1152 + 16 * index;
+    return {
+        load(values: number[]) {
+            const first = 8 - values.length;
+            bytes[top] = first & 7;
+            const used = values.reduce((mask, value, i) => {
+                view.setFloat64(slot(first + i), value, true);
+                if (!translated) set32(slot(first + i) + 8, 0x7ffe);
+                return mask | 1 << (first + i);
+            }, 0);
+            if (translated) bytes[native + FPU.FPU_TAG] = used;
+            else bytes[cpuStateBase + 816] = ~used;
+        },
+        stack(): number[] {
+            const used = translated ? bytes[native + FPU.FPU_TAG]! : ~bytes[cpuStateBase + 816]! & 0xff;
+            const values: number[] = [];
+            for (let i = 0; i < 8; i++) {
+                const index = (bytes[top]! + i) & 7;
+                if (used & 1 << index) values.push(view.getFloat64(slot(index), true));
+            }
+            return values;
+        },
+    };
+}
+
+for (const translated of [false, true]) {
+    test(`CRT math computes what the thunks do in the ${translated ? "translated CPU" : "compatibility state"}`, async () => {
+        const { GPR, RETIRED_INSNS, SIZE } = machine.abi.cpu;
+        const target = await install({ ...machine, abi: { cpu: { GPR, RETIRED_INSNS, SIZE, ...FPU } } } as WwtMachine);
+        page = target.pageAddress;
+        set32(page + 8, 1);
+        const direct = target.directInteger!, fpu = x87(translated);
+        const call = (handler: number) => {
+            bind(12, handler, []);
+            if (!translated) return target.dispatch(12);
+            set32(native + GPR!, 12);
+            set32(native + GPR! + 8, 0xb077);
+            set32(native + GPR! + 16, stack);
+            return direct.dispatch(direct.configAddress, native) === 1;
+        };
+        const written = (value: number) => { view.setFloat64(native + 500, value, true); return view.getFloat64(native + 500, true); };
+        for (const [x, y] of OPERANDS) {
+            for (const [id, [compute]] of Object.entries(MATH)) {
+                view.setFloat64(stack + 4, x!, true);
+                view.setFloat64(stack + 12, y!, true);
+                fpu.load([7]);
+                expect(call(Number(id))).toBe(true);
+                expect([Number(id), ...fpu.stack()]).toEqual([Number(id), written(compute(x!, y!)), 7]);
+            }
+            for (const [id, cdecl] of Object.entries(INTRINSIC)) {
+                const [compute, two] = MATH[cdecl]!;
+                fpu.load(two ? [y!, x!, 7] : [x!, 7]);
+                expect(call(Number(id))).toBe(true);
+                expect([Number(id), ...fpu.stack()]).toEqual([Number(id), written(compute(x!, y!)), 7]);
+            }
+        }
+
+        // An operand that is not there and a full stack are the shared handler's business.
+        fpu.load([1]);
+        expect(call(29)).toBe(false);
+        expect(fpu.stack()).toEqual([1]);
+        fpu.load([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(call(30)).toBe(false);
+        expect(fpu.stack()).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    });
+}
+
+test("a native result replaces the exact integer that the translated CPU keeps for the register", async () => {
+    const { GPR, SIZE } = machine.abi.cpu;
+    const target = await install({ ...machine, abi: { cpu: { GPR, SIZE, ...FPU } } } as WwtMachine);
+    page = target.pageAddress;
+    set32(page + 8, 1);
+    bind(12, 21, []);
+    x87(true).load([16, 5]);
+    bytes[native + FPU.FPU_I64_VALID] = 0b1100_0000;
+    set32(native + GPR!, 12);
+    set32(native + GPR! + 8, 0xb077);
+    expect(target.directInteger!.dispatch(target.directInteger!.configAddress, native)).toBe(1);
+    expect(x87(true).stack()).toEqual([4, 5]);
+    expect(bytes[native + FPU.FPU_I64_VALID]).toBe(0b1000_0000);
+});
+
 test("EAGL register converter applies guest data and advances all cursors", () => {
     const descriptorCell = 0x20000, sourceCell = 0x20004, targetCell = 0x20008, budget = 0x2000c;
     const descriptor = 0x21000, source = 0x22000, target = 0x23000;

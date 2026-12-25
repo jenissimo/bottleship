@@ -1,3 +1,4 @@
+import { crtMath } from "../modules/crt-math-functions";
 import type { WwtMachine } from "./cpu-provider";
 import { lockWaiter, processorWaker } from "./processors/stub-lock";
 
@@ -43,6 +44,18 @@ export interface WwtHypercall {
     dispatchInteger(functionId: number): boolean | null;
 }
 
+/**
+ * What `dispatch_integer_native` needs of a processor (hypercall.rs). `retired`: the offset of its count, if it keeps one.
+ */
+export function allocateHandlerConfig(machine: WwtMachine, page: number, hostState: number, retired: number | undefined): number {
+    const { GPR, FPU_TOP, FPU_TAG, FPU_ST, FPU_I64_VALID } = machine.abi.cpu;
+    const fpu = [FPU_TOP, FPU_TAG, FPU_ST].every(offset => offset > 0) ? [FPU_TOP, FPU_TAG, FPU_ST, FPU_I64_VALID ?? 0] : [0, 0, 0, 0];
+    const config = [page, machine.storeMap, hostState, GPR, retired ?? NO_RETIRED, Number(!!machine.wallClock), ...fpu];
+    const address = machine.nativeAlloc(4 * config.length, 4);
+    new Uint32Array(machine.memory.buffer, address, config.length).set(config);
+    return address;
+}
+
 async function loadWasmAsset(file: string): Promise<ArrayBuffer> {
     const base = import.meta.env?.BASE_URL ?? "/";
     const response = await fetch(base + file);
@@ -85,7 +98,7 @@ export async function installWwtHypercall(
         publishedAtMs = now;
     };
     const { module, instance } = await WebAssembly.instantiate(bytes, { env: {
-        memory: machine.memory, refresh_clock: refreshClock, wait_for_lock: lockWaiter(machine.memory),
+        memory: machine.memory, refresh_clock: refreshClock, crt_math: crtMath, wait_for_lock: lockWaiter(machine.memory),
         wake_processors: processorWaker(machine.memory),
         // Only another processor's thread waits or signals without the scheduler.
         wake_waiters: () => {}, sleep_processor: () => 0,
@@ -110,10 +123,7 @@ export async function installWwtHypercall(
         Number.isInteger(offset) && offset >= 0 && offset % 4 === 0 && offset + size <= SIZE!;
     if (GPR !== undefined && SIZE !== undefined && isField(GPR, 32) &&
         (RETIRED_INSNS === undefined || isField(RETIRED_INSNS, 4))) {
-        const configAddress = machine.nativeAlloc(24, 4);
-        new Uint32Array(machine.memory.buffer, configAddress, 6).set([
-            pageAddress, storeMap, cpuStateBase, GPR, RETIRED_INSNS ?? NO_RETIRED, Number(!!machine.wallClock),
-        ]);
+        const configAddress = allocateHandlerConfig(machine, pageAddress, cpuStateBase, RETIRED_INSNS);
         directInteger = { configAddress, dispatch: wasm.dispatch_integer_native };
     }
 

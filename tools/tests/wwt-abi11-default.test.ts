@@ -433,6 +433,44 @@ describe("fast ABI11 in the BottleShip runtime", () => {
         expect(await run(true)).toEqual({ ...expected, byHost: 0 });
     });
 
+    test("a CRT math stub works on the x87 registers of the translated code without the host", async () => {
+        const { machine, hypercall, core } = await fastCpu();
+        try {
+            const view = new DataView(machine.memory.buffer), page = hypercall.pageAddress, data = 0x31000;
+            const stubs = [0x80000, 0x80010], pow = 29, sin = 30;
+            view.setUint32(page + 8, 1, true);
+            view.setUint8(page + 0x100 + 12, pow);
+            view.setUint8(page + 0x100 + 13, sin);
+            machine.natives.hle_out32 = hypercall.directInteger!.dispatch;
+            machine.natives.hle_out32_config = hypercall.directInteger!.configAddress;
+            stubs.forEach((stub, i) => core.mem8.set([0xb8, 12 + i, 0, 0, 0, 0xba, 0x77, 0xb0, 0, 0, 0xef, 0xc3], stub));
+            view.setFloat64(data, 1.7, true);
+            view.setFloat64(data + 8, 2.3, true);
+            core.mem8.set([
+                0xdd, 0x05, 0, 0x10, 0x03, 0,       // fld qword [data]
+                0xdd, 0x05, 8, 0x10, 0x03, 0,       // fld qword [data + 8]
+                0xe8, 0, 0, 0, 0,                   // call pow
+                0xdc, 0x05, 0, 0x10, 0x03, 0,       // fadd qword [data]
+                0x83, 0xec, 8,                      // sub esp, 8
+                0xdd, 0x1c, 0x24,                   // fstp qword [esp]
+                0xe8, 0, 0, 0, 0,                   // call sin
+                0x83, 0xc4, 8,                      // add esp, 8
+                0xdd, 0x1d, 16, 0x10, 0x03, 0,      // fstp qword [data + 16]
+                0xf4,
+            ], PARK);
+            view.setInt32(PARK + 13, stubs[0]! - (PARK + 17), true);
+            view.setInt32(PARK + 30, stubs[1]! - (PARK + 34), true);
+            core.io.register_write(0xb077, null, undefined, undefined, () => { throw new Error("declined"); });
+            core.reg32[4] = STACK;
+            core.instruction_pointer[0] = PARK;
+            for (let slices = 0; !core.in_hlt[0] && slices < 64; slices++) core.main_loop();
+            expect(view.getFloat64(data + 16, true)).toBe(Math.sin(Math.pow(1.7, 2.3) + 1.7));
+            expect(core.reg32[4]).toBe(STACK);
+            expect([pow, sin].map(handler => view.getUint32(page + 0x2000 + handler * 4, true))).toEqual([1, 1]);
+        } finally {
+            machine.dispose();
+        }
+    });
     // call [IAT] -> export body `jmp rel32` -> distant stub `mov eax,id; mov edx,0xb077; out dx,eax; ret 4`.
     // With `timer`, every HLE call advances the WWT clock 1 ms and the timer wheel shortens
     // each slice to `sliceMs`; `budget` is what serving the due timers in place answers.

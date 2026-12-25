@@ -19,6 +19,7 @@ import { fpuGetST, fpuPop, fpuPush, fpuSetST0, xmmGetLowDouble, xmmSetLowDouble 
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
 import { besselJ } from "./crt-bessel";
+import { crtFmod } from "./crt-math-functions";
 
 export interface CrtMathHost {
     process: Process;
@@ -57,7 +58,7 @@ export const CI_X87_LEAVES: ReadonlyArray<readonly [string, X87Leaf, number]> = 
     ["_CItanh", unaryLeaf(Math.tanh), 0],
     ["_CIpow", binaryLeaf((base, exponent) => Math.pow(base, exponent)), 1],
     ["_CIatan2", binaryLeaf((y, x) => Math.atan2(y, x)), 0],
-    ["_CIfmod", binaryLeaf((y, x) => x !== 0 ? y % x : 0), 0],
+    ["_CIfmod", binaryLeaf(crtFmod), 0],
 ];
 
 /** The thunk body for one x87 leaf: run it on the process FPU, or leave `fallback` in ST(0). */
@@ -189,7 +190,7 @@ export function registerCrtMathExports(exports: Record<string, ThunkImplementati
     exports["fmod"] = (_c, _m, a) => {
         const x = host.u32PairToDouble(a[0] ?? 0, a[1] ?? 0);
         const y = host.u32PairToDouble(a[2] ?? 0, a[3] ?? 0);
-        fpuPush(host.process.v86, y !== 0 ? x % y : 0);
+        fpuPush(host.process.v86, crtFmod(x, y));
         return 0;
     };
 

@@ -5,7 +5,7 @@ import { setGuestStubLock } from "../../core/guest-stub-lock";
 import type { SecondProcessor } from "../../core/scheduler/second-processor";
 import { TEB_OFFSETS } from "../../core/teb-manager";
 import { TimeService } from "../../runtime/time";
-import type { WwtHypercall } from "../hypercall";
+import { allocateHandlerConfig, type WwtHypercall } from "../hypercall";
 import type { BottleShipMachine, LinkedCode } from "../machine";
 import * as P from "./protocol";
 import { processorWaker, StubLock } from "./stub-lock";
@@ -27,6 +27,8 @@ const REQUEST_SPINS = 2000;
 // @transient(constant set)
 const LOCAL_HANDLERS = new Set([
     1, 3, 4, 5, 6,                                              // clock, last error
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,     // math
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,             // memory and strings
     63,                                                         // Sleep(0)
     64, 86,                                                     // TLS
@@ -107,7 +109,7 @@ export class GuestProcessorClient implements SecondProcessor {
     /** `cpu`: its registers. `mainPreemptAt`: the word that makes the main CPU look for requests. */
     constructor(private readonly machine: BottleShipMachine, private readonly host: ProcessorHost,
         private readonly hypercall: WwtHypercall, private readonly cpu: number, private readonly mainPreemptAt: number) {
-        const { memory } = machine, { GPR } = machine.abi.cpu;
+        const { memory } = machine;
         this.ints = new Int32Array(memory.buffer);
         this.bytes = new Uint8Array(memory.buffer);
         this.wakeProcessors = processorWaker(memory);
@@ -124,8 +126,7 @@ export class GuestProcessorClient implements SecondProcessor {
         this.page = machine.nativeAlloc(pageBytes, 64);
         const stack = machine.nativeAlloc(stackBytes, 64);
         this.hostState = machine.nativeAlloc(PAGE, PAGE);
-        const config = machine.nativeAlloc(24, 4);
-        this.ints.set([this.page, machine.storeMap, this.hostState, GPR, -1, 1], config >>> 2);
+        const config = allocateHandlerConfig(machine, this.page, this.hostState, undefined);
         this.savedRegisters = new Uint8Array(host.hostState.bytes);
 
         this.ints[this.control + P.TABLE_LENGTH] = Math.max(TABLE_LENGTH, machine.table.length);

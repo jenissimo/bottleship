@@ -1,4 +1,5 @@
 import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
+import { crtMath } from "../../modules/crt-math-functions";
 import { locateTrap } from "../traps";
 import { publishWwtWallTick } from "../wall-clock-tick";
 import { x87Math } from "../x87-math";
@@ -48,7 +49,7 @@ export class GuestProcessor {
         this.table.set(0, this.missEntry);
         this.table.set(1, kernel.resume as WasmFn);
         const hypercall = new WebAssembly.Instance(start.hypercall, { env: {
-            memory, refresh_clock: () => this.refreshClock(), wait_for_lock: lockWaiter(memory), wake_processors: processorWaker(memory),
+            memory, refresh_clock: () => this.refreshClock(), crt_math: crtMath, wait_for_lock: lockWaiter(memory), wake_processors: processorWaker(memory),
             wake_waiters: (slot: number) => this.wakeWaiters(slot),
             sleep_processor: (changes: number, seen: number, ms: number) => Number(this.sleep(changes >>> 2, seen, ms)),
         } }).exports;
