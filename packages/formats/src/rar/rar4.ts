@@ -1,10 +1,13 @@
-import type { RandomAccessSource } from '../unpack/source';
+import type { ExtractSink, RandomAccessSource } from '../unpack/source';
+import { Crc32 } from '../unpack/checksums';
 import { BinaryReader, crc32, payloadPath } from '../installer/binary';
-import { decodeRar29Solid, rar29OutputLimit, type RarPpmSession } from './lz29';
+import { Rar29Decoder, type RarPpmSession } from './lz29';
 import { decodeRar4Name } from './filename';
+import { joinVolumes, type JoinedFile, type Volume, type VolumeEntry } from './volumes';
 
-export interface Rar4Entry { name: string; dataOffset: number; packedSize: number; unpackedSize: number; crc32: number; version: number; method: number; flags: number; isDirectory: boolean; }
-export interface Rar4Archive { entries: Rar4Entry[]; multiVolume: boolean; }
+export interface Rar4Entry extends VolumeEntry { unpackedSize: number; crc32: number; version: number; method: number; flags: number; solid: boolean; isDirectory: boolean; }
+/** One volume of an archive. Most archives have only one. */
+export type Rar4Archive = Volume<Rar4Entry>;
 
 export function findRar4(bytes: Uint8Array): number | null {
     for (let i = 0; i + 7 <= Math.min(bytes.length, 1 << 20); i++) {
@@ -17,7 +20,7 @@ export function findRar4(bytes: Uint8Array): number | null {
 export function parseRar4(source: RandomAccessSource, offset = 0): Rar4Archive {
     if (findRar4(source.readRangeSync(offset, offset + 7)) !== 0) throw new Error('Not a RAR4 archive');
     const entries: Rar4Entry[] = [];
-    let pos = offset + 7, main = false, multiVolume = false, end = false;
+    let pos = offset + 7, main = false, end = false, moreVolumes = false, volumeNumber: number | null = null;
     while (pos + 7 <= source.size) {
         const fixed = new BinaryReader(source.readRangeSync(pos, pos + 7), 'RAR4');
         const checksum = fixed.u16(), type = fixed.u8(), flags = fixed.u16(), size = fixed.u16();
@@ -28,7 +31,7 @@ export function parseRar4(source: RandomAccessSource, offset = 0): Rar4Archive {
         let dataSize = (flags & 0x8000) ? r.u32() : 0;
         if (type === 0x73) {
             if (main) throw new Error('RAR4: duplicate main header');
-            main = true; multiVolume = !!(flags & 1);
+            main = true;
             if (flags & 128) throw new Error('RAR4: encrypted headers are unsupported');
         } else if (type === 0x74) {
             if (!main) throw new Error('RAR4: file before main header');
@@ -40,114 +43,92 @@ export function parseRar4(source: RandomAccessSource, offset = 0): Rar4Archive {
             const name = payloadPath(decodeRar4Name(bytes.subarray(r.pos, r.pos + nameSize), !!(flags & 512)));
             r.skip(nameSize);
             const isDirectory = (flags & 0xe0) === 0xe0 || (hostOS <= 2 && !!(attributes & 16));
-            entries.push({ name, dataOffset: pos + size, packedSize: dataSize, unpackedSize, crc32: checksum, version, method, flags, isDirectory });
-        } else if (type === 0x7b) { end = true; break; }
+            entries.push({
+                name, dataOffset: pos + size, packedSize: dataSize, unpackedSize, crc32: checksum, version, method, flags,
+                splitBefore: !!(flags & 1), splitAfter: !!(flags & 2), solid: !!(flags & 16), isDirectory,
+            });
+        } else if (type === 0x7b) {
+            moreVolumes = !!(flags & 1);
+            if (flags & 2) r.skip(4); // CRC of the volume
+            if (flags & 8) volumeNumber = r.u16();
+            end = true;
+            break;
+        }
         if (!Number.isSafeInteger(dataSize) || pos + size + dataSize > source.size) throw new Error(`RAR4: truncated data at ${pos}`);
         pos += size + dataSize;
     }
     if (!main || !end) throw new Error('RAR4: missing main/end header');
-    return { entries, multiVolume };
+    return { source, entries, volumeNumber, moreVolumes };
 }
 
-export interface Rar4Options {
-    createPpmSession?: (input: Uint8Array) => RarPpmSession;
-    /** Maximum decoded bytes per solid group or stored member; defaults to 512 MiB. */
-    maxOutputBytes?: number;
-    /** Publication filter only: all members still decode and pass CRC, including solid history. */
-    wantFile?: (entry: Rar4Entry) => boolean;
-}
+export type Rar4File = JoinedFile<Rar4Entry>;
 
-export type Rar4Sink = (name: string, data: Uint8Array, entry: Rar4Entry) => void | Promise<void>;
-
-/** Metadata-only preflight, shared with callers planning several sources before writing. */
-export function assertRar4Extractable(archive: Rar4Archive, options: Rar4Options = {}): void {
-    const limit = rar29OutputLimit(options), names = new Set<string>();
-    let groupSize = 0, compressed = false;
-    if (archive.multiVolume) throw new Error('RAR4: multi-volume decompression is unsupported');
-    for (const e of archive.entries) {
+/** The files of an archive, given all its volumes. Refuses what cannot be extracted before anything is written. */
+export function rar4Files(volumes: Rar4Archive[]): Rar4File[] {
+    const files = joinVolumes(volumes), names = new Set<string>();
+    let compressed = false;
+    for (const e of files) {
         const key = e.name.toLowerCase();
         if (names.has(key)) throw new Error(`RAR4: duplicate destination ${e.name}`);
         names.add(key);
         if (e.flags & 4) throw new Error(`RAR4: encrypted file ${e.name}`);
-        if (e.flags & 3) throw new Error(`RAR4: split file ${e.name}`);
         if (e.isDirectory) continue;
-        if (!Number.isSafeInteger(e.unpackedSize) || e.unpackedSize < 0) throw new Error('RAR4: invalid output size');
-        if (!(e.flags & 16)) { groupSize = 0; compressed = false; }
+        if (!Number.isSafeInteger(e.unpackedSize)) throw new Error('RAR4: invalid output size');
+        if (!e.solid) compressed = false;
         if (e.method === 0x30) {
-            if (e.flags & 16) throw new Error('RAR4: stored members in solid groups are unsupported');
-            if (e.packedSize !== e.unpackedSize) throw new Error(`RAR4: size/CRC mismatch for ${e.name}`);
-            groupSize = e.unpackedSize;
+            if (e.solid) throw new Error('RAR4: stored members in solid groups are unsupported');
+            if (e.packedSize !== e.unpackedSize) throw new Error(`RAR4: size mismatch for ${e.name}`);
         } else if (e.method >= 0x31 && e.method <= 0x35 && e.version === 29) {
-            if ((e.flags & 16) && !compressed) throw new Error(`RAR4: solid file without preceding compressed member ${e.name}`);
-            groupSize += e.unpackedSize;
+            if (e.solid && !compressed) throw new Error(`RAR4: solid file without preceding compressed member ${e.name}`);
             compressed = true;
         } else throw new Error(`RAR4: unsupported coding ${e.version}/${e.method} for ${e.name}`);
-        if (!Number.isSafeInteger(groupSize) || groupSize > limit) throw new Error('RAR4: output exceeds maxOutputBytes');
     }
+    return files;
 }
 
-interface DecodedEntry { name: string; data: Uint8Array; entry: Rar4Entry; }
-
-function* decodedEntries(source: RandomAccessSource, offset: number, options: Rar4Options): Generator<DecodedEntry> {
-    const archive = parseRar4(source, offset);
-    assertRar4Extractable(archive, options);
-    let group: Rar4Entry[] = [];
-    const read = (e: Rar4Entry) => {
-        const bytes = source.readRangeSync(e.dataOffset, e.dataOffset + e.packedSize);
-        if (bytes.length !== e.packedSize) throw new Error(`RAR4: truncated data for ${e.name}`);
-        return bytes;
-    };
-    const checked = (e: Rar4Entry, data: Uint8Array) => {
-        if (data.length !== e.unpackedSize || crc32(data) !== e.crc32) throw new Error(`RAR4: size/CRC mismatch for ${e.name}`);
-        return data;
-    };
-    const wanted = (e: Rar4Entry) => options.wantFile?.(e) ?? true;
-    function* flush(): Generator<DecodedEntry> {
-        const pending = group;
-        group = [];
-        const members = pending.filter(e => !e.isDirectory);
-        const files = members.length ? decodeRar29Solid(members.map(e => ({ input: read(e), expectedSize: e.unpackedSize })),
-            options.createPpmSession, options) : [];
-        // Authenticate the complete group before exposing a view backed by its shared history.
-        members.forEach((e, i) => checked(e, files[i]!));
-        let i = 0;
-        for (const entry of pending) {
-            const data = entry.isDirectory ? new Uint8Array(0) : files[i++]!;
-            if (wanted(entry)) yield { name: entry.isDirectory ? `${entry.name}/` : entry.name, data, entry };
-        }
-    }
-    for (const entry of archive.entries) {
-        if (entry.isDirectory) { group.push(entry); continue; }
-        if (!(entry.flags & 16)) yield* flush();
-        if (entry.method === 0x30) {
-            const data = checked(entry, read(entry).slice());
-            if (wanted(entry)) yield { name: entry.name, data, entry };
-        } else group.push(entry);
-    }
-    yield* flush();
-}
+const CHUNK = 1 << 20;
 
 /**
- * Publishes CRC-verified members in archive order, awaiting the consumer before continuing.
- * Buffers are retained for one solid group only unless the consumer keeps them. A later
- * group's failure can follow earlier callbacks; the caller owns rollback of its destination.
+ * Extracts in archive order, piece by piece, so that the size of a file does not matter for
+ * memory. `sinkFor` returns null for a file that is not wanted. A file is complete when its sink
+ * gets `end(true)`; after `end(false)` the extraction throws.
  */
-export async function extractRar4ToSink(source: RandomAccessSource, offset: number, options: Rar4Options, sink: Rar4Sink): Promise<void> {
-    const entries = decodedEntries(source, offset, options);
+export function extractRar4ToSink(files: Rar4File[], sinkFor: (file: Rar4File) => ExtractSink | null, createPpmSession?: () => RarPpmSession): void {
+    const decoder = new Rar29Decoder(createPpmSession);
+    const members = files.filter(file => !file.isDirectory);
     try {
-        for (;;) {
-            let result: IteratorResult<DecodedEntry> | undefined = entries.next();
-            if (result.done) return;
-            await sink(result.value.name, result.value.data, result.value.entry);
-            // Drop the last view before advancing into the next independent group's allocation.
-            result = undefined;
-        }
-    } finally { entries.return(undefined); }
+        members.forEach((file, i) => {
+            const sink = sinkFor(file);
+            // A file that is not wanted is still decoded when a solid one continues its history.
+            if (!sink && !members[i + 1]?.solid) return;
+            const crc = new Crc32();
+            const write = (bytes: Uint8Array) => { crc.update(bytes); sink?.data(bytes); };
+            let ok = false;
+            sink?.begin(file.name, file.unpackedSize);
+            try {
+                if (file.method !== 0x30) decoder.decode(file.packed, file.unpackedSize, file.solid, write);
+                else for (let at = 0; at < file.packedSize; at += CHUNK) write(file.packed.readRangeSync(at, at + CHUNK));
+                ok = crc.finalize() === file.crc32;
+            } finally { sink?.end(ok); }
+            if (!ok) throw new Error(`RAR4: CRC mismatch for ${file.name}`);
+        });
+    } finally { decoder.close(); }
 }
 
-/** Legacy collecting API; streaming callers should use extractRar4ToSink instead. */
-export function extractRar4(source: RandomAccessSource, offset = 0, options: Rar4Options = {}): Map<string, Uint8Array> {
-    const out = new Map<string, Uint8Array>();
-    for (const { name, data } of decodedEntries(source, offset, options)) out.set(name, data);
+/** A larger file has to go through `extractRar4ToSink`. */
+const IN_MEMORY_LIMIT = 512 * 1024 * 1024;
+
+/** Collects the files of a one-volume archive in memory. The key of a directory ends with a slash. */
+export function extractRar4(source: RandomAccessSource, offset = 0, createPpmSession?: () => RarPpmSession): Map<string, Uint8Array> {
+    const files = rar4Files([parseRar4(source, offset)]);
+    const large = files.find(file => file.unpackedSize > IN_MEMORY_LIMIT);
+    if (large) throw new Error(`RAR4: ${large.name} is too large to extract in memory`);
+    const out = new Map(files.map(file => file.isDirectory
+        ? [`${file.name}/`, new Uint8Array(0)] : [file.name, new Uint8Array(file.unpackedSize)]));
+    extractRar4ToSink(files, ({ name }) => {
+        const bytes = out.get(name)!;
+        let at = 0;
+        return { begin() {}, data(chunk) { bytes.set(chunk, at); at += chunk.length; }, end() {} };
+    }, createPpmSession);
     return out;
 }

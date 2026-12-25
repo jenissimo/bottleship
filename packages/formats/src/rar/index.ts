@@ -8,26 +8,23 @@
  * rather than returning wrong bytes. The separate rar4.ts reader handles RAR 2.9 coding.
  * This RAR5 entrypoint refuses older headers and encryption
  * in either form — whole-archive (a CRYPT header) or per-file (`rar -p`, an extra-area
- * record behind otherwise readable headers). Multi-volume sets are enumerated per volume;
- * a file split across volumes is reported as such so a caller can concatenate its parts.
+ * record behind otherwise readable headers). One call reads one volume; `joinVolumes` makes
+ * whole files out of a set.
  *
  * Format reference: the RAR 5.0 archive format spec (rarlab), block layout
  *   CRC32 | HeadSize(vint) | HeadType(vint) | HeadFlags(vint) | [ExtraSize] | [DataSize] | body
  */
 
 import type { RandomAccessSource } from "../unpack/source";
-export { findRar4, parseRar4, extractRar4, extractRar4ToSink, assertRar4Extractable } from './rar4';
-export type { Rar4Entry, Rar4Archive, Rar4Options, Rar4Sink } from './rar4';
+import { RarError } from "./errors";
+import type { Volume, VolumeEntry } from "./volumes";
+export { findRar4, parseRar4, rar4Files, extractRar4, extractRar4ToSink } from './rar4';
+export type { Rar4Entry, Rar4Archive, Rar4File } from './rar4';
+export { joinVolumes, volumeName } from "./volumes";
+export { RarError };
 
 export const RAR5_SIGNATURE = Uint8Array.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]);
 const RAR4_SIGNATURE = Uint8Array.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
-
-export class RarError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "RarError";
-    }
-}
 
 /** Header types (RAR5 §head type). */
 const HEAD_MAIN = 1;
@@ -57,28 +54,21 @@ const AFLAG_SOLID = 0x0004;
 const EXTRA_CRYPT = 0x01;
 const EXTRA_REDIR = 0x05;
 
-export interface RarEntry {
-    /** Path with `/` separators, as stored. */
-    name: string;
+/** `name` is the path with `/` separators, as stored. */
+export interface RarEntry extends VolumeEntry {
     isDirectory: boolean;
     /** Decompressed size as the header states it. Meaningless when `unknownSize` is set
      *  (RAR keeps the field but the writer did not know the size). */
     unpackedSize: number;
-    /** Bytes of data present in THIS volume (the stored slice for method 0). */
-    packedSize: number;
-    /** Absolute offset of the data area in the source. */
-    dataOffset: number;
     /** 0 = stored; 1-5 = the RAR LZSS/PPMd methods, which this reader cannot decode. */
     method: number;
     /** The packed codec version and dictionary declaration from the file header. */
     compressionInfo?: number;
     /** Part of a solid group — its data depends on preceding files' history. */
     solid: boolean;
-    /** Continues from the previous volume / continues into the next one. */
-    splitBefore: boolean;
-    splitAfter: boolean;
     unknownSize: boolean;
-    /** CRC32 of the unpacked file, when the header carries one. */
+    /** CRC32 of the unpacked file, when the header carries one. In a part that continues in the
+     *  next volume it covers only the packed bytes of that part. */
     crc32: number | null;
     /** DOS/Windows file attributes. */
     attributes: number;
@@ -95,16 +85,11 @@ export interface RarEntry {
     service: boolean;
 }
 
-export interface RarArchive {
-    entries: RarEntry[];
+export interface RarArchive extends Volume<RarEntry> {
     /** Part of a multi-volume set. */
     multiVolume: boolean;
-    /** Volume number from the main header (0-based), when present. */
-    volumeNumber: number | null;
     /** The archive as a whole uses solid compression. */
     solid: boolean;
-    /** True when an end-of-archive header said more volumes follow. */
-    moreVolumes: boolean;
 }
 
 function matches(buf: Uint8Array, sig: Uint8Array): boolean {
@@ -291,7 +276,7 @@ export function parseRar(src: RandomAccessSource, startOffset = 0): RarArchive {
         cur.pos = headerEnd + dataSize;
     }
 
-    return { entries, multiVolume, volumeNumber, solid: archiveSolid, moreVolumes };
+    return { source: src, entries, multiVolume, volumeNumber, solid: archiveSolid, moreVolumes };
 }
 
 /**
@@ -311,13 +296,4 @@ export function assertExtractable(entry: RarEntry): void {
     if (entry.extraUnreadable) {
         throw new RarError(`"${entry.name}": unreadable extra area — cannot rule out encryption`);
     }
-}
-
-/** Volume filenames for a multi-volume set: `name.part1.rar` → `name.part2.rar`, … */
-export function volumeName(firstVolume: string, index: number): string | null {
-    const m = /^(.*\.part)(\d+)(\.rar)$/i.exec(firstVolume);
-    if (!m) return null;
-    const digits = m[2]!;
-    const next = String(Number(digits) + index);
-    return m[1]! + next.padStart(digits.length, "0") + m[3]!;
 }

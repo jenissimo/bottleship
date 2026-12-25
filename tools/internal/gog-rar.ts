@@ -1,9 +1,10 @@
-/** Old GOG distributions wrap independent numbered RAR payloads in an Inno helper EXE.
+/** Old GOG distributions put the payload into numbered RAR files beside an Inno helper EXE:
+ * independent archives, or the volumes of one.
  * Only the documented game/ + support/app/ installation layout is mapped; no scripts run. */
-import { readdirSync, statSync, readFileSync, mkdirSync, existsSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
+import { readdirSync, statSync, readFileSync, mkdirSync, existsSync, linkSync, unlinkSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { findRar4, parseRar4, assertRar4Extractable, extractRar4ToSink, type Rar4Archive } from '@bottleship/formats/rar';
+import { findRar4, parseRar4, rar4Files, extractRar4ToSink, type Rar4Archive, type Rar4File } from '@bottleship/formats/rar';
 import type { InnoParseResult } from '@bottleship/formats/inno';
 import type { UnpackDecoder } from '@bottleship/formats/unpack';
 import { isGogJunk, SKIP_DIRS, detectExeFromPaths } from '@bottleship/repack/gog-filter';
@@ -11,14 +12,15 @@ import { synthesizeInstallerManifest, installerGuestPath } from '@bottleship/rep
 import { parseGogGameInfo, type SynthOptions } from '@bottleship/repack/manifest-synth';
 import { loadOverrides, getOverride, type GogOverridesDb } from '@bottleship/repack/overrides';
 import { FileSource } from './file-source';
+import { fileSink } from './file-sink';
 import { resolveArchiveExtractPath } from './archive-extract-path';
 import { ZipStoreWriter } from './zip-store-writer';
 
-export const GOG_RAR_MAX_OUTPUT = 1024 * 1024 * 1024;
-export interface GogRarPart { path: string; source: FileSource; archive: Rar4Archive; }
+/** One archive with all its volumes. */
+export type GogRarPart = Rar4File[];
 
 /** Null means the standard Inno path. Recognized RAR siblings must form a complete,
- * unambiguous numeric sequence; true RAR split volumes are refused by the format validator. */
+ * unambiguous numeric sequence. */
 export function discoverGogRarParts(installer: string): GogRarPart[] | null {
     const parent = dirname(installer), stem = basename(installer, extname(installer));
     const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -30,13 +32,18 @@ export function discoverGogRarParts(installer: string): GogRarPart[] | null {
     const sources = candidates.map(c => ({ ...c, source: new FileSource(c.path) }));
     if (!sources.some(c => findRar4(c.source.readRangeSync(0, 7)) === 0)) return null;
     sources.sort((a, b) => a.number - b.number);
-    return sources.map((c, index) => {
+    const parts: GogRarPart[] = [];
+    let volumes: Rar4Archive[] = [];
+    sources.forEach((c, index) => {
         if (c.number !== index + 1) throw new Error('GOG RAR: missing or duplicate numbered payload; expected consecutive -1.bin, -2.bin, ...');
         if (findRar4(c.source.readRangeSync(0, 7)) !== 0) throw new Error('GOG RAR: mixed or unsupported sibling payload formats');
-        const archive = parseRar4(c.source);
-        assertRar4Extractable(archive, { maxOutputBytes: GOG_RAR_MAX_OUTPUT });
-        return { path: c.path, source: c.source, archive };
+        const volume = parseRar4(c.source);
+        volumes.push(volume);
+        if (volume.moreVolumes && index < sources.length - 1) return;
+        parts.push(rar4Files(volumes));
+        volumes = [];
     });
+    return parts;
 }
 
 export interface GogRarLayout {
@@ -51,7 +58,7 @@ export function planGogRarLayout(parts: GogRarPart[]): GogRarLayout {
     const winners = new Map<string, { part: number; name: string; path: string; overlay: boolean; directory: boolean }>();
     let gameFiles = 0;
     parts.forEach((part, index) => {
-        for (const entry of part.archive.entries) {
+        for (const entry of part) {
             const name = entry.name.replace(/\\/g, '/').replace(/\/$/, '');
             const overlay = /^support\/app\//i.test(name);
             const prefix = /^game\//i.test(name) ? 'game/' : overlay ? 'support/app/' : undefined;
@@ -113,25 +120,16 @@ export function collectGamePaths(dir: string, prefix: string, paths: string[], f
     }
 }
 
-export async function installGogRar(parts: GogRarPart[], layout: GogRarLayout, extractDir: string, codec: UnpackDecoder): Promise<string> {
+export function installGogRar(parts: GogRarPart[], layout: GogRarLayout, extractDir: string, codec: UnpackDecoder): string {
     if (existsSync(extractDir)) throw new Error('GOG RAR: extraction destination already exists; inspect it before continuing');
     const app = join(extractDir, 'app');
     mkdirSync(app, { recursive: true });
     for (const directory of layout.directories) mkdirSync(resolveArchiveExtractPath(app, directory), { recursive: true });
     for (let index = 0; index < parts.length; index++) {
-        const part = parts[index]!, selected = layout.destinations[index]!;
-        await extractRar4ToSink(part.source, 0, {
-            maxOutputBytes: GOG_RAR_MAX_OUTPUT,
-            createPpmSession: input => codec.createRarPpmSession(input),
-            wantFile: entry => selected.has(entry.name.toLowerCase()),
-        }, (name, bytes, entry) => {
-            const destination = selected.get(entry.name.toLowerCase());
-            if (!destination) throw new Error('GOG RAR: unexpected publication outside planned layout');
-            const target = resolveArchiveExtractPath(app, destination);
-            if (entry.isDirectory) { mkdirSync(target, { recursive: true }); return; }
-            mkdirSync(dirname(target), { recursive: true });
-            writeFileSync(target, bytes, { flag: 'wx' });
-        });
+        extractRar4ToSink(parts[index]!, file => {
+            const destination = layout.destinations[index]!.get(file.name.toLowerCase());
+            return destination === undefined ? null : fileSink(resolveArchiveExtractPath(app, destination));
+        }, () => codec.createRarPpmSession());
     }
     return app;
 }
