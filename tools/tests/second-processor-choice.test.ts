@@ -43,6 +43,13 @@ describe("the thread for the second processor", () => {
         expect(play(new SecondProcessorChoice(), { [GAME]: 1 }, alone, 5, 0, GAME)).toEqual([0, 0, 0, 0, 0]);
     });
 
+    test("a thread that is bound to the processor of another one never gets it", () => {
+        const bound = both.map(load => ({ ...load, bound: load.id === RENDERER }));
+        expect(new Set(play(new SecondProcessorChoice(), { [GAME]: 9, [RENDERER]: 3 }, bound, 12))).toEqual(new Set([GAME]));
+        const all = both.map(load => ({ ...load, bound: true }));
+        expect(play(new SecondProcessorChoice(), { [GAME]: 9, [RENDERER]: 3 }, all, 3, 0, GAME)).toEqual([0, 0, 0]);
+    });
+
     test("a pair of other threads replaces one that has gone quiet", () => {
         const choice = new SecondProcessorChoice();
         play(choice, { [GAME]: 9, [RENDERER]: 3 }, both, 6);

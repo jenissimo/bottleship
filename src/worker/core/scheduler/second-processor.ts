@@ -43,6 +43,8 @@ export interface ThreadLoad {
     id: number;
     /** How long it ran in the window. */
     ms: number;
+    /** It may not run at the same time as another thread. */
+    bound?: boolean;
 }
 
 /** A thread that runs less than this share of the time does not need a processor of its own. */
@@ -67,15 +69,16 @@ export class SecondProcessorChoice {
         const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms).slice(0, 2);
         const mine = busy.find(load => load.id === current);
         if (mine) this.trials.set(current, { rate: calls / mine.ms, at: now });
+        const movable = busy.filter(load => !load.bound);
         // Alone it would only be served from farther away.
-        if (busy.length < 2) return 0;
+        if (busy.length < 2 || movable.length === 0) return 0;
         const rate = (id: number) => {
             const trial = this.trials.get(id);
             return trial && now - trial.at < TRIAL_VALID_MS ? trial.rate : undefined;
         };
-        const untried = busy.find(load => rate(load.id) === undefined);
+        const untried = movable.find(load => rate(load.id) === undefined);
         if (untried) return untried.id;
-        const [first, second] = busy.map(load => ({ id: load.id, rate: rate(load.id)! }));
+        const [first, second = first] = movable.map(load => ({ id: load.id, rate: rate(load.id)! }));
         const better = first.rate <= second.rate ? first : second, other = better === first ? second : first;
         return other.id === current && other.rate <= better.rate * CLEARLY_MORE ? current : better.id;
     }

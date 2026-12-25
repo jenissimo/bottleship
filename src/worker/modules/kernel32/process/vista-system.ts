@@ -339,13 +339,16 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
         const sched = System.getInstance().scheduler;
         const next = args[1] >>> 0;
         const previous = args[2] >>> 0;
-        if (threadIdOf(args[0] >>> 0) === null) {
+        const thread = args[0] >>> 0;
+        if (threadIdOf(thread) === null) {
             sched.setLastError(ERROR_INVALID_HANDLE);
             return { value: 0, stackCleanup: 12 };
         }
+        // Null for a thread of a virtual child, which never runs.
+        const own = sched.getThreadIdByHandle(thread);
         if (previous) {
             const prev = new Uint8Array(12);
-            new DataView(prev.buffer).setUint32(0, guestProcessorMask(), true);
+            new DataView(prev.buffer).setUint32(0, own === null ? guestProcessorMask() : sched.getThreadAffinity(own), true);
             if (Mem.writeBytes(previous, prev) !== prev.length) {
                 sched.setLastError(ERROR_NOACCESS);
                 return { value: 0, stackCleanup: 12 };
@@ -359,7 +362,8 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
         const v = new DataView(req.buffer, req.byteOffset, req.byteLength);
         const mask = v.getUint32(0, true);
         const reserved = v.getUint16(6, true) | v.getUint16(8, true) | v.getUint16(10, true);
-        if (v.getUint16(4, true) !== 0 || reserved !== 0 || mask === 0 || (mask & ~guestProcessorMask()) !== 0) {
+        if (v.getUint16(4, true) !== 0 || reserved !== 0 || mask === 0 || (mask & ~guestProcessorMask()) !== 0
+            || (own !== null && !sched.setThreadAffinity(own, mask))) {
             sched.setLastError(ERROR_INVALID_PARAMETER);
             return { value: 0, stackCleanup: 12 };
         }

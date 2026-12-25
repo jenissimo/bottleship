@@ -1,6 +1,7 @@
 import { GuestProcessor } from "./guest-processor";
 import type { ProcessorMessage } from "./protocol";
 
+// @transient(set once in a worker that lives as long as its CPU)
 let processor: GuestProcessor | undefined;
 
 self.onmessage = ({ data }: MessageEvent<ProcessorMessage>) => {

@@ -47,6 +47,7 @@ import { CallbackCoordinator } from './callback-coord';
 import { postHostTask } from '../host-task';
 import { SecondProcessorChoice, type SecondProcessor, type ThreadLoad } from './second-processor';
 import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
+import { guestProcessorMask } from '../guest-cpu-identity';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
 import { TARGET_INSN_PER_MS } from './timing';
 import { setFsBase } from './fs-base';
@@ -189,7 +190,7 @@ export interface SavedThread {
     context: CpuContext | null; lastFpuState: Uint8Array | null; lastSimdState: Uint8Array | null;
     stackBase: number; stackSize: number; stackTop: number; startAddress: number; parameter: number;
     waitInfo: WaitInfo | null; exitCode: number | null; tlsValues: number[][]; lastError: number;
-    suspendCount: number; priority: number; backgroundMode: boolean; tebAddress: number; kernelPinCount: number;
+    suspendCount: number; priority: number; backgroundMode: boolean; affinity?: number; tebAddress: number; kernelPinCount: number;
     apcQueue: Array<{ routine: number; arg0: number; arg1: number; arg2: number; arg3: number | null; kind: ApcKind }>;
     quitPosted: boolean; quitExitCode: number; asyncParkGeneration: number;
     /** DllNotifyPhase plus DLL_NOTIFY_WAITING; absent in savestates that predate it (= NONE). */
@@ -200,7 +201,7 @@ export const THREAD_FIELDS = {
     kernelObject: 'save', id: 'save', handle: 'save', state: 'save', context: 'save',
     lastFpuState: 'save', lastSimdState: 'save', stackBase: 'save', stackSize: 'save', stackTop: 'save',
     startAddress: 'save', parameter: 'save', waitInfo: 'save', exitCode: 'save', tlsValues: 'save',
-    lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save',
+    lastError: 'save', suspendCount: 'save', priority: 'save', backgroundMode: 'save', affinity: 'save',
     lastSwitchTime: 'host', lastSwitchInsn: 'derive', tebAddress: 'save', kernelPinCount: 'save',
     readySinceMs: 'transient', starvationBoostInsns: 'transient', dynPriority: 'transient',
     quantumUsedInsns: 'transient', quantumUsedMs: 'transient',
@@ -242,6 +243,8 @@ export interface SchedulerState {
     /** DLL thread-notification bookkeeping; absent in savestates that predate it. */
     dllNotify?: DllThreadNotifyState;
     threadStartStubAddr?: number;
+    /** Absent in savestates that predate it (= all processors). */
+    processAffinity?: number;
 }
 
 export class Scheduler {
@@ -917,7 +920,7 @@ export class Scheduler {
                 startAddress: t.startAddress, parameter: t.parameter,
                 waitInfo: t.waitInfo ? { ...t.waitInfo } : null,
                 exitCode: t.exitCode, tlsValues: [...t.tlsValues], lastError: t.lastError,
-                suspendCount: t.suspendCount, priority: t.priority, backgroundMode: t.backgroundMode ?? false,
+                suspendCount: t.suspendCount, priority: t.priority, backgroundMode: t.backgroundMode ?? false, affinity: t.affinity ?? 0,
                 tebAddress: t.tebAddress, kernelPinCount: t.kernelPinCount,
                 apcQueue: t.apcQueue.map(a => ({ routine: a.routine, arg0: a.arg0, arg1: a.arg1, arg2: a.arg2, arg3: a.arg3 ?? null, kind: a.kind })),
                 quitPosted: t.quitPosted, quitExitCode: t.quitExitCode, asyncParkGeneration: t.asyncParkGeneration,
@@ -951,6 +954,7 @@ export class Scheduler {
             sync: this.syncObjects.captureState(),
             dllNotify: this.dllNotify.captureState(),
             threadStartStubAddr: this.threadStartStubAddr,
+            processAffinity: this.processAffinity,
         };
     }
 
@@ -970,7 +974,7 @@ export class Scheduler {
                 waitInfo: saved.waitInfo ? { ...saved.waitInfo } : null,
                 exitCode: saved.exitCode, tlsValues: new Map(saved.tlsValues.map(([k, v]) => [k, v])),
                 lastError: saved.lastError, suspendCount: saved.suspendCount, priority: saved.priority,
-                backgroundMode: saved.backgroundMode || undefined,
+                backgroundMode: saved.backgroundMode || undefined, affinity: saved.affinity || undefined,
                 lastSwitchTime: performance.now(), lastSwitchInsn: insn,
                 tebAddress: saved.tebAddress, kernelPinCount: saved.kernelPinCount,
                 apcQueue: saved.apcQueue.map(a => ({ routine: a.routine, arg0: a.arg0, arg1: a.arg1, arg2: a.arg2, arg3: a.arg3 ?? undefined, kind: a.kind })),
@@ -1010,6 +1014,7 @@ export class Scheduler {
         this.syncObjects.restoreState(state.sync);
         this.dllNotify.restoreState(state.dllNotify);
         this.threadStartStubAddr = state.threadStartStubAddr ?? 0;
+        this.processAffinity = state.processAffinity ?? 0;
         this.loaderWaiters = 0;
         for (const t of this.threads.values()) if ((t.dllNotify ?? 0) & DLL_NOTIFY_WAITING) this.loaderWaiters++;
         this.fpuLiveOwnerThreadId = null;
@@ -1035,6 +1040,7 @@ export class Scheduler {
     reset(): void {
         this.recallAwayThread();
         this.assignedThreadId = 0;
+        this.processAffinity = 0;
         this.lastLoads.clear();
         this.secondChoice = new SecondProcessorChoice();
         this.releaseWwtPark?.();
@@ -2660,13 +2666,71 @@ export class Scheduler {
             const ms = this.threadCpuMs.get(t.id) ?? 0, last = lastLoads.get(t.id);
             this.lastLoads.set(t.id, ms);
             if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
-            loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0) });
+            loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0), bound: this.sharesItsProcessor(t) });
         }
         const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away.calls);
         if (chosen === this.assignedThreadId) return;
         this.recallAwayThread();
         this.assignedThreadId = chosen;
         Logger.log(LogCategory.THREAD, `Second processor: T${chosen}`);
+    }
+
+    /** What SetProcessAffinityMask allowed, 0 for all processors. */
+    private processAffinity = 0;
+
+    getProcessAffinity(): number { return this.processAffinity || guestProcessorMask(); }
+
+    private affinityOf(thread: Thread): number { return thread.affinity ?? this.getProcessAffinity(); }
+
+    /** Applies to every thread, whatever was set for it before. Returns false for a mask that names no processor or an unknown one. */
+    setProcessAffinity(mask: number): boolean {
+        if (mask === 0 || (mask & ~guestProcessorMask()) !== 0) return false;
+        this.processAffinity = mask;
+        for (const thread of this.threads.values()) {
+            thread.affinity = undefined;
+            this.forgetPriorityMirror(thread);
+        }
+        this.obeyAffinity();
+        return true;
+    }
+
+    /** Returns the previous mask, 0 if the process may not use one of the processors. */
+    setThreadAffinity(threadId: number, mask: number): number {
+        const thread = this.threads.get(threadId);
+        if (!thread || mask === 0 || (mask & ~this.getProcessAffinity()) !== 0) return 0;
+        const previous = this.affinityOf(thread);
+        thread.affinity = mask;
+        this.forgetPriorityMirror(thread);
+        this.obeyAffinity();
+        return previous;
+    }
+
+    getThreadAffinity(threadId: number): number {
+        const thread = this.threads.get(threadId);
+        return thread ? this.affinityOf(thread) : 0;
+    }
+
+    /** The one that the current thread runs on. */
+    getProcessorNumber(): number {
+        const thread = this.getCurrentThread(), mask = thread ? this.affinityOf(thread) : 1;
+        return (mask & (mask - 1)) === 0 ? 31 - Math.clz32(mask) : Number(this.serving);
+    }
+
+    /** Bound to one processor together with another thread, which it then never runs at the same time as. */
+    private sharesItsProcessor(thread: Thread): boolean {
+        const mask = this.affinityOf(thread);
+        if ((mask & (mask - 1)) !== 0) return false;
+        for (const other of this.threads.values()) {
+            if (other !== thread && other.state !== ThreadState.TERMINATED && this.affinityOf(other) === mask) return true;
+        }
+        return false;
+    }
+
+    private obeyAffinity(): void {
+        const assigned = this.threads.get(this.assignedThreadId);
+        if (!assigned || !this.sharesItsProcessor(assigned)) return;
+        this.recallAwayThread();
+        this.assignedThreadId = 0;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -4528,20 +4592,20 @@ export class Scheduler {
     }
 
     /** Native query snapshot; aliases resolve by kernel-object identity, closed handles fail. */
-    getThreadBasicInformation(handle: number): { id: number; tebAddress: number; exitStatus: number; relativePriority: number; currentPriority?: number } | null {
+    getThreadBasicInformation(handle: number): { id: number; tebAddress: number; exitStatus: number; relativePriority: number; currentPriority?: number; affinity?: number } | null {
         const h = handle >>> 0;
         if (h === 0xfffffffe) {
             const thread = this.getCurrentThread();
             return thread ? { id: thread.id, tebAddress: thread.tebAddress,
                 exitStatus: thread.exitCode ?? 259, relativePriority: thread.priority,
-                currentPriority: this.effectivePriority(thread) } : null;
+                currentPriority: this.effectivePriority(thread), affinity: this.affinityOf(thread) } : null;
         }
         const object = this.resourceProvider.getKernelObject(h) as KernelThreadObject | null;
         if (!object || object.kind !== 'thread') return null;
         const thread = this.threads.get(object.threadId);
         if (thread) return { id: thread.id, tebAddress: thread.tebAddress,
             exitStatus: thread.exitCode ?? 259, relativePriority: thread.priority,
-            currentPriority: this.effectivePriority(thread) };
+            currentPriority: this.effectivePriority(thread), affinity: this.affinityOf(thread) };
         if (object.terminated && object.basicInformation && object.exitCode !== undefined) {
             return { id: object.threadId, ...object.basicInformation, exitStatus: object.exitCode };
         }

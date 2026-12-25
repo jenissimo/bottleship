@@ -219,8 +219,8 @@ function start(ids: number[]): void {
     }
 }
 
-/** What the worker's tick does, until every thread has finished. */
-async function runUntilFinished(count: number): Promise<void> {
+/** What the worker's tick does. */
+async function runUntil(done: () => boolean, what: string): Promise<void> {
     await untilProgress(() => {
         scheduler.preemptAtTickBoundary(cpu);
         if (scheduler.getCurrentThread()?.state === ThreadState.RUNNING) {
@@ -230,9 +230,10 @@ async function runUntilFinished(count: number): Promise<void> {
             scheduler.serveWhileIdle(cpu);
         }
         watchRetired();
-        return finished.size === count;
-    }, `${count} threads finish`, progress("rounds", () => view.getUint32(LOCKED, true)), { pollMs: 0 });
+        return done();
+    }, what, progress("rounds", () => view.getUint32(LOCKED, true)), { pollMs: 0 });
 }
+const runUntilFinished = (count: number) => runUntil(() => finished.size === count, `${count} threads finish`);
 const totals = () => [LOCKED, GUARDED, CALLED].map(at => view.getUint32(at, true));
 const result = (id: number) => [view.getUint32(RESULTS + id * 8, true), view.getUint32(RESULTS + id * 8 + 4, true)];
 
@@ -258,6 +259,30 @@ describe("two processors", () => {
         expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
         expect(view.getUint32(CS + 12, true)).toBe(0);
         expect(retiredSteppedBack).toBe(false);
+    }, 60_000);
+
+    test("threads that get bound to one processor take turns from then on", async () => {
+        writeProgram(200_000);
+        const started = spyStarts();
+        start([MAIN, SECOND]);
+        await runUntil(() => scheduler.away !== null && cpu.second!.busy, "the second processor has its thread");
+        expect(scheduler.setProcessAffinity(1)).toBe(true);
+        expect([scheduler.away, cpu.second!.busy, finished.size]).toEqual([null, false, 0]);
+        const before = started();
+        await runUntilFinished(2);
+        expect(started()).toBe(before);
+        expect(totals()).toEqual([400_000, 400_000, 2 * Math.floor(200_000 / 16)]);
+        expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
+    }, 60_000);
+
+    test("threads bound to different processors still run at once", async () => {
+        writeProgram(20_000);
+        const started = spyStarts();
+        start([MAIN, SECOND]);
+        expect([scheduler.setThreadAffinity(MAIN, 1), scheduler.setThreadAffinity(SECOND, 2)]).toEqual([3, 3]);
+        await runUntilFinished(2);
+        expect(started()).toBeGreaterThan(0);
+        expect([result(MAIN), result(SECOND)]).toEqual([[20_000, 20_000], [20_000, 20_000]]);
     }, 60_000);
 });
 

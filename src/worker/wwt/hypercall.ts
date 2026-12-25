@@ -10,6 +10,7 @@ const CLOCK_REPUBLISH_MS = 0.05;
  * Handlers whose data the guest's own stubs change too: Interlocked*, the uncontended critical
  * section, the heap slab. Between two processors only those stubs and the host's functions keep the order.
  */
+// @transient(constant set)
 const ONE_PROCESSOR_HANDLERS = new Set([7, 8, 9, 10, 11, 12, 70, 71]);
 /** In place of the offset of a retired count the CPU does not keep (hypercall.rs). */
 const NO_RETIRED = 0xffff_ffff;

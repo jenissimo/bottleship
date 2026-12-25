@@ -22,6 +22,7 @@ const REQUEST_SPINS = 2000;
  * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory,
  * or the clock. The others share state with the scheduler or change it, and stay with the main worker.
  */
+// @transient(constant set)
 const LOCAL_HANDLERS = new Set([
     1, 3, 4, 5, 6,                                              // clock, last error
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,             // memory and strings
