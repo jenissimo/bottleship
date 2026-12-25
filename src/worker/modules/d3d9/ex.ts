@@ -40,7 +40,7 @@ import {
 import { notifyDeviceSubmission } from './query';
 import { registerD3D9ExInheritedFastPaths } from './fast-path';
 import { releaseBindingRef } from './com-refs';
-import { bindAutoDepthStencil } from './device';
+import { bindAutoDepthStencil } from './auto-depth-stencil';
 import { isDxDisplayFormat } from '../../backends/webgpu/shared/dx-format-support';
 import { parsePresentationParameters9, validatePresentationParameters9 } from '../../backends/webgpu/d3d9/presentation';
 import {
