@@ -818,6 +818,9 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     restoreResourceContract(state.contract);
     restoreBaseTextureState(state.textureBase);
     restoreVolumeBaseState(state.volumeBase);
+    for (const [ptr, lod] of [...state.textureBase, ...state.volumeBase]) {
+        if (lod > 0) resourceToDevice.get(ptr)?.setTextureLod(ptr, lod);
+    }
     restoreRecordingDevices(state.recordingDevices);
     restoreOpenWindows(state.openWindows);
     restoreExState(state.ex);
@@ -877,7 +880,7 @@ function withoutDepthContents(saved: SaveValue): SaveValue {
 
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 11, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 12, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
         migrations: {
@@ -897,6 +900,8 @@ export function registerD3D9Participant(): () => void {
             8: { schemaHash: "6439ff8a3e14ed28", migrate: withoutDepthContents },
             9: { schemaHash: "739cb597ecc952eb", migrate: withoutDepthContents },
             10: { schemaHash: "36436ef963f14a5d", migrate: withoutQueryResults },
+            // v12 classified the texture LODs of the store, derived from textureBase and volumeBase.
+            11: { schemaHash: "319fdfe1136914bf", migrate: (saved) => saved },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),

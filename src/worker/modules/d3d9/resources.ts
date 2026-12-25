@@ -1573,7 +1573,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     // SetLOD/GetLOD return a DWORD, never an HRESULT: an error code handed back as the
     // previous LOD makes `old = SetLOD(n); SetLOD(old)` clamp to the last mip. SetLOD is
     // also ignored outside D3DPOOL_MANAGED (both return 0 there) — the LOD only selects
-    // which mips the managed-pool loader keeps resident.
+    // which mips the managed-pool loader keeps resident, and only those can be sampled.
     const setTextureLod = (_ctx: unknown, _mem: Uint8Array, args: number[]): number => {
         const ptr = args[0] >>> 0;
         const meta = textureMeta.get(ptr);
@@ -1581,6 +1581,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const state = ensureBaseTextureState(ptr, meta.levels, meta.usage);
         const previous = state.lod >>> 0;
         state.lod = Math.min(args[1] >>> 0, Math.max(0, meta.levels - 1));
+        if (state.lod !== previous) (resourceToDevice.get(ptr) as D3D9Device | undefined)?.setTextureLod?.(ptr, state.lod);
         return previous;
     };
     const getTextureLod = (_ctx: unknown, _mem: Uint8Array, args: number[]): number => {

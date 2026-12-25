@@ -69,7 +69,7 @@ import {
     hasUnsupportedStencilState, D3DRS_STENCILREF, D3DRS_DEPTHBIAS, d3dColorToGpu,
 } from "./d3d9-blend";
 import { clipSpaceDepthBias, D3D_DEPTH_BIAS_WGSL, topologyTakesDepthBias } from "./depth-bias";
-import { d3dTextureMipUploadPlan, effectiveCubeMipLevels, effectiveMipLevels } from "../shared/mip-utils";
+import { d3dTextureMipUploadPlan, effectiveCubeMipLevels, effectiveMipLevels, mipExtent } from "../shared/mip-utils";
 import {
     blockCompressedCopyDim,
     canUploadNativeBC,
@@ -881,6 +881,8 @@ export class D3D9Device {
     private volumeByPointer = new Map<number, number>();
     private volumeByIndex = new Map<number, {
         pointer: number; texture: GPUTexture | null; view: GPUTextureView | null; dirty: boolean;
+        /** See TextureStore.getLod. */
+        lod: number;
         shadow: (VolumeTextureDescriptor & { data: Uint8Array[] }) | null;
     }>();
     private nextVolumeIndex = -1;
@@ -1297,8 +1299,8 @@ export class D3D9Device {
         }
         if (isBlockCompressedFormat(format) && canUploadNativeBC(
             format,
-            this.textures.getWidth(index),
-            this.textures.getHeight(index),
+            mipExtent(this.textures.getWidth(index), this.textures.getLod(index)),
+            mipExtent(this.textures.getHeight(index), this.textures.getLod(index)),
             this.backend.supportsBC(),
         )) {
             return getNativeBCTextureFormat(format);
@@ -4662,7 +4664,7 @@ export class D3D9Device {
             if (!this.mipLevelLocks.delete(key)) return 0;
             if (readOnly || !bytes) return 0;
             this.mipLevelData.set(key, bytes);
-            if (!noDirtyUpdate) this.textures.setDirty(index, true);
+            if (!noDirtyUpdate) this.textures.noteLevelWritten(index, level);
             this.arenaSamplerBankGeneration++;
             return 0;
         }
@@ -5022,7 +5024,7 @@ export class D3D9Device {
         const shadow = descriptor
             ? { ...descriptor, data: descriptor.levelData.map(mip => new Uint8Array(mip.bytes)) }
             : null;
-        this.volumeByIndex.set(index, { pointer: ptr, texture: null, view: null, dirty: true, shadow });
+        this.volumeByIndex.set(index, { pointer: ptr, texture: null, view: null, dirty: true, lod: 0, shadow });
         // isVolumeIndex now answers differently for this index, which is what the bound-bank
         // memos are keyed on. The release path bumps for the same reason.
         this.arenaSamplerBankGeneration++;
@@ -5038,6 +5040,7 @@ export class D3D9Device {
         }
         data.set(bytes, offset);
         entry!.dirty = true;
+        this.arenaSamplerBankGeneration++;
     }
 
     releaseVolumeTexture(texturePtr: number): void {
@@ -5063,6 +5066,7 @@ export class D3D9Device {
         if (index === undefined) return;
         const entry = this.volumeByIndex.get(index);
         if (entry) entry.dirty = true;
+        this.arenaSamplerBankGeneration++;
     }
 
     private ensureVolumeTexture(index: number): void {
@@ -5072,15 +5076,20 @@ export class D3D9Device {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         if (!resource || !device || !queue) return;
+        const base = entry.lod;
         if (!entry.texture) {
             entry.texture = device.createTexture({
                 // Without this, depthOrArrayLayers makes a 2-D ARRAY, not a volume, and the
                 // 3-D view below is a validation error — which invalidates the bind group
                 // and drops every draw that samples a volume texture.
                 dimension: "3d",
-                size: { width: resource.width, height: resource.height, depthOrArrayLayers: resource.depth },
+                size: {
+                    width: mipExtent(resource.width, base),
+                    height: mipExtent(resource.height, base),
+                    depthOrArrayLayers: mipExtent(resource.depth, base),
+                },
                 format: "rgba8unorm",
-                mipLevelCount: resource.levels,
+                mipLevelCount: resource.levels - base,
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
             });
             entry.view = entry.texture.createView({ dimension: "3d" });
@@ -5093,7 +5102,7 @@ export class D3D9Device {
         if (!entry.dirty || !entry.texture) return;
         // The render worker owns byte snapshots; it must never borrow the guest's RAM.
         const memory = entry.shadow ? null : this.memory;
-        for (let level = 0; level < resource.levels; level++) {
+        for (let level = base; level < resource.levels; level++) {
             const mip = resource.levelData[level];
             if (!mip) continue;
             const ptr = (mip as VolumeLevel).ptr;
@@ -5121,7 +5130,7 @@ export class D3D9Device {
                         return padded;
                     })();
                 queue.writeTexture(
-                    { texture: entry.texture, mipLevel: level, origin: { x: 0, y: 0, z } },
+                    { texture: entry.texture, mipLevel: level - base, origin: { x: 0, y: 0, z } },
                     upload as any,
                     { bytesPerRow, rowsPerImage: mip.height },
                     { width: mip.width, height: mip.height, depthOrArrayLayers: 1 },
@@ -5321,7 +5330,7 @@ export class D3D9Device {
         this.cubeFaceLocks.delete(key);
         if (lock.readOnly || !bytes) return true;
         this.cubeFaceData.set(key, bytes);
-        if (!lock.noDirtyUpdate) this.textures.setDirty(index, true);
+        if (!lock.noDirtyUpdate) this.textures.noteLevelWritten(index, level);
         this.arenaSamplerBankGeneration++;
         return true;
     }
@@ -5346,7 +5355,7 @@ export class D3D9Device {
         this.cubeFaceData.set(key, saved);
         this.guestFree(lock.guestPtr);
         this.cubeFaceLocks.delete(key);
-        if (!lock.noDirtyUpdate) this.textures.setDirty(index, true);
+        if (!lock.noDirtyUpdate) this.textures.noteLevelWritten(index, level);
         this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         return true;
     }
@@ -5394,7 +5403,7 @@ export class D3D9Device {
             out.set(src.subarray(row * srcPitch, row * srcPitch + layout.pitch), row * layout.pitch);
         }
         this.cubeFaceData.set(`${cubePtr}:${face}:${level}`, out);
-        this.textures.setDirty(index, true);
+        this.textures.noteLevelWritten(index, level);
         this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         return true;
     }
@@ -5725,6 +5734,46 @@ export class D3D9Device {
         this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
     }
 
+    /** IDirect3DBaseTexture9::SetLOD on a managed texture: its image in video memory starts at
+     *  this level. A game that streams textures relies on it to hide levels it has not filled. */
+    setTextureLod(texPtr: number, lod: number): void {
+        const volume = this.volumeIndexForPointer(texPtr);
+        if (volume === null) {
+            const index = this.textures.getIndex(texPtr);
+            if (index === null || !this.textures.setLod(index, lod)) return;
+        } else {
+            const entry = this.volumeEntry(volume)!;
+            if (entry.lod === lod) return;
+            entry.lod = lod;
+            if (entry.texture) this.retireGpuTexture(entry.texture);
+            entry.texture = null;
+            entry.view = null;
+            entry.dirty = true;
+        }
+        this.arenaSamplerBankGeneration++;
+    }
+
+    private boundTextureLod(stage: number): number {
+        const index = this.stateTracker.getTexture(stage);
+        if (index === null) return 0;
+        return this.isVolumeIndex(index) ? this.volumeEntry(index)!.lod : this.textures.getLod(index);
+    }
+
+    /** Recorded draws may still reference a view of this texture, so it lives until the open
+     *  frame is released. An open frame that has recorded nothing cannot reference it. */
+    private retireGpuTexture(texture: GPUTexture): void {
+        if (this.commandRecorder.hasWork()) this.commandRecorder.registerTemporaryTexture(texture);
+        else texture.destroy();
+    }
+
+    /** Give a sampled texture a new GPU image, whose mip 0 holds the D3D level `baseLevel`. */
+    private replaceSampledImage(index: number, texture: GPUTexture, view: GPUTextureView, baseLevel: number): void {
+        const old = this.textures.getGpuTexture(index);
+        this.textures.setGpuTexture(index, texture, view, baseLevel);
+        this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
+        if (old) this.retireGpuTexture(old);
+    }
+
     /** Level-0 texture lock whose staging bytes contain `addr` (see TextureStore). */
     findLockedTextureByPointer(addr: number): { pitch: number; width: number; height: number } | null {
         return this.textures.findLockedByPointer(addr);
@@ -5875,7 +5924,7 @@ export class D3D9Device {
                 }
             }
             if (borrowed && Mem.writeBytes(borrowed.ptr, data) !== bytes) return false;
-            this.textures.setDirty(index, true);
+            this.textures.noteLevelWritten(index, level);
             this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
             return true;
         }
@@ -5892,7 +5941,7 @@ export class D3D9Device {
             }
         }
         this.mipLevelData.set(`${texPtr}:${level}`, out);
-        this.textures.setDirty(index, true);
+        this.textures.noteLevelWritten(index, level);
         this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         return true;
     }
@@ -5946,7 +5995,7 @@ export class D3D9Device {
                 this.guestFree(lock.guestPtr);
                 this.mipLevelLocks.delete(key);
                 // Mark dirty so ensureTexture re-uploads (and re-sizes the chain) with the new mip.
-                if (!noDirtyUpdate) this.textures.setDirty(index, true);
+                if (!noDirtyUpdate) this.textures.noteLevelWritten(index, level);
                 this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
             }
             return 0;
@@ -6102,12 +6151,9 @@ export class D3D9Device {
             this.guestFree(tex.guestPtr);
         }
         if (tex.gpuTexture) {
-            // Recorded draws may still reference this view after COM Release, so it lives
-            // until the open frame is released. An open frame that has recorded nothing
-            // cannot reference it: destroy now, so a level unload does not hold the old
-            // textures next to the new ones until the next Present.
-            if (this.commandRecorder.hasWork()) this.commandRecorder.registerTemporaryTexture(tex.gpuTexture);
-            else tex.gpuTexture.destroy();
+            // Now rather than at the next Present where possible, so a level unload does not
+            // hold the old textures next to the new ones.
+            this.retireGpuTexture(tex.gpuTexture);
         }
     }
 
@@ -10299,7 +10345,8 @@ export class D3D9Device {
         const device = this.backend.getDevice();
         const queue = this.backend.getQueue();
         if (!gpuTex || !device || !queue) return { err: "texture has no GPU copy yet" };
-        if (!Number.isInteger(level) || level < 0 || level >= gpuTex.mipLevelCount) {
+        const gpuLevel = level - this.textures.getGpuBaseLevel(index);
+        if (!Number.isInteger(gpuLevel) || gpuLevel < 0 || gpuLevel >= gpuTex.mipLevelCount) {
             return { err: `mip level ${level} is outside the GPU texture` };
         }
         const w = Math.max(1, this.textures.getWidth(index) >>> level);
@@ -10310,7 +10357,7 @@ export class D3D9Device {
         device.pushErrorScope("validation");
         try {
             d3d9NoteFence("rtRgbaReadback");
-            const rgba = await readGpuTextureRgba(device, queue, gpuTex, w, h, level);
+            const rgba = await readGpuTextureRgba(device, queue, gpuTex, w, h, gpuLevel);
             const error = await device.popErrorScope();
             if (error) return { err: `GPU readback was dropped: ${error.message}` };
             return { rgba, w, h, format: this.textures.getFormat(index) };
@@ -12731,14 +12778,16 @@ export class D3D9Device {
         const bit = slot >= 0 ? (1 << slot) : 0;
         if (!comparison && bit !== 0 && (this.stageSamplersValid & bit) !== 0) return this.stageSamplers[slot]!;
 
+        // D3DSAMP_MAXMIPLEVEL counts from the full-size level, the GPU image from its LOD: the
+        // sampler then depends on the bound texture and is not the stage's to keep.
+        let spec = this.samplerSpecForStage(stage);
+        const ownLimit = (spec.maxMipLevel ?? 0) > 0;
+        if (ownLimit) spec = { ...spec, maxMipLevel: Math.max(0, spec.maxMipLevel! - this.boundTextureLod(stage)) };
         // Keep unsupported D3D9 modes explicit all the way to the draw boundary.  Pipeline
         // resolution normally rejects them first; tryAcquire is the defensive second fence for
         // direct/cached binding paths and returns null instead of silently changing semantics.
-        const sampler = this.samplerCache.tryAcquire(
-            this.samplerSpecForStage(stage),
-            comparison,
-        );
-        if (!comparison && bit !== 0) {
+        const sampler = this.samplerCache.tryAcquire(spec, comparison);
+        if (!comparison && bit !== 0 && !ownLimit) {
             this.stageSamplers[slot] = sampler;
             this.stageSamplersValid |= bit;
         }
@@ -13271,6 +13320,10 @@ export class D3D9Device {
         if (this.textures.isCubeMap(index)) { this.ensureCubeTexture(index, device); return; }
         const data = this.textures.getData(index);
         if (!data) return;
+        // The GPU image starts at the texture's LOD, as the managed pool keeps it in video memory.
+        const base = this.textures.getLod(index);
+        const baseWidth = mipExtent(width, base);
+        const baseHeight = mipExtent(height, base);
 
         const texFormat = this.textures.getFormat(index);
         // Preserve HDR float values and normalized low bits before texture filtering.
@@ -13282,18 +13335,18 @@ export class D3D9Device {
             const handle = this.textures.getHandle(index);
             const levelCount = effectiveMipLevels(
                 this.textures.getLevels(index), width, height,
-                (lvl) => this.mipLevelData.has(`${handle}:${lvl}`),
+                (lvl) => this.mipLevelData.has(`${handle}:${lvl}`), base,
             );
             let gpuTexture = this.textures.getGpuTexture(index);
-            if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount || gpuTexture.format !== policy.gpuFormat) {
+            if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount || gpuTexture.format !== policy.gpuFormat
+                || this.textures.getGpuBaseLevel(index) !== base) {
                 gpuTexture = device.createTexture({
-                    size: { width, height, depthOrArrayLayers: 1 },
+                    size: { width: baseWidth, height: baseHeight, depthOrArrayLayers: 1 },
                     format: policy.gpuFormat!,
                     mipLevelCount: levelCount,
                     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
                 });
-                this.textures.setGpuTexture(index, gpuTexture, gpuTexture.createView());
-                this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
+                this.replaceSampledImage(index, gpuTexture, gpuTexture.createView(), base);
                 this.textures.setDirty(index, true);
                 this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
             }
@@ -13305,7 +13358,7 @@ export class D3D9Device {
                     : makeD3D9FloatUpload(pixels, w, h, pitch, texelBytes);
                 if (!packed) return 0;
                 queue.writeTexture(
-                    { texture: gpuTexture!, mipLevel: level },
+                    { texture: gpuTexture!, mipLevel: level - base },
                     packed.data as any,
                     { bytesPerRow: packed.bytesPerRow, rowsPerImage: h },
                     { width: w, height: h, depthOrArrayLayers: 1 },
@@ -13313,8 +13366,8 @@ export class D3D9Device {
                 d3d9NoteStagedBytes("texture", packed.data.byteLength);
                 return w * h * texelBytes;
             };
-            let uploadedBytes = uploadLevel(data, width, height, this.textures.getPitch(index), 0);
-            for (let lvl = 1; lvl < levelCount; lvl++) {
+            let uploadedBytes = base === 0 ? uploadLevel(data, width, height, this.textures.getPitch(index), 0) : 0;
+            for (let lvl = Math.max(1, base); lvl < base + levelCount; lvl++) {
                 const px = this.getTextureLevelPixels(handle, lvl);
                 if (px) uploadedBytes += uploadLevel(px.data, px.width, px.height, px.pitch, lvl);
             }
@@ -13332,35 +13385,33 @@ export class D3D9Device {
 
         const handle = this.textures.getHandle(index);
 
-        // How many mip levels we can actually back with authored data (level 0 + contiguous mips the
-        // guest LockRect'd). Conservative: never create empty slots that would sample as black.
+        // How many mip levels we can actually back with authored data (the base level + contiguous mips
+        // the guest LockRect'd). Conservative: never create empty slots that would sample as black.
         const levelCount = effectiveMipLevels(
             this.textures.getLevels(index), width, height,
-            (lvl) => this.mipLevelData.has(`${handle}:${lvl}`),
+            (lvl) => this.mipLevelData.has(`${handle}:${lvl}`), base,
         );
 
         let gpuTexture = this.textures.getGpuTexture(index);
-        // (Re)create when missing, or when the authored level count changed (mips uploaded after the
-        // texture was first bound). We replace the reference rather than destroy() the old texture so
-        // any bind group still holding the previous view stays valid until it naturally expires.
-        if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount) {
+        // (Re)create when missing, when the authored level count changed (mips uploaded after the
+        // texture was first bound), or when the LOD moved.
+        if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount || this.textures.getGpuBaseLevel(index) !== base) {
             gpuTexture = device.createTexture({
-                size: { width, height, depthOrArrayLayers: 1 },
+                size: { width: baseWidth, height: baseHeight, depthOrArrayLayers: 1 },
                 format: "rgba8unorm",
                 viewFormats: dxSrgbViewFormats("rgba8unorm"),
                 mipLevelCount: levelCount,
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
             });
             // Default view covers all mip levels → the sampler's mip filter has a chain to walk.
-            this.textures.setGpuTexture(index, gpuTexture, gpuTexture.createView());
-            this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
+            this.replaceSampledImage(index, gpuTexture, gpuTexture.createView(), base);
             this.textures.setDirty(index, true);
             this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         }
 
         if (this.textures.isDirty(index)) {
-            const size = width * height * 4;
-            // Reuse conversion buffer to avoid GC pressure (sized for level 0, the largest).
+            const size = baseWidth * baseHeight * 4;
+            // Reuse conversion buffer to avoid GC pressure (sized for the base level, the largest).
             if (!this.textureConversionBuffer || this.textureConversionBuffer.length < size) {
                 this.textureConversionBuffer = new Uint8Array(size);
             }
@@ -13377,26 +13428,17 @@ export class D3D9Device {
                 decodeD3DTextureToRgba8(src, 0, w, h, texFormat, { pitch, out });
             };
 
-            // Level 0 (from the texture's HEAP store).
-            const rgba0 = this.textureConversionBuffer.subarray(0, size);
-            decode(data, width, height, this.textures.getPitch(index), rgba0);
-            queue.writeTexture(
-                { texture: gpuTexture, mipLevel: 0 },
-                rgba0 as any,
-                { bytesPerRow: width * 4 },
-                { width, height, depthOrArrayLayers: 1 },
-            );
-            uploadedBytes += size;
-
-            // Authored mip levels 1..N-1 (from the per-level side buffer), each to its own GPU slot.
-            for (let lvl = 1; lvl < levelCount; lvl++) {
-                const px = this.getTextureLevelPixels(handle, lvl);
+            // Level 0 comes from the texture's own store, the mips from the per-level side buffer.
+            for (let lvl = base; lvl < base + levelCount; lvl++) {
+                const px = lvl === 0
+                    ? { data, width, height, pitch: this.textures.getPitch(index) }
+                    : this.getTextureLevelPixels(handle, lvl);
                 if (!px) continue;
                 const lvlSize = px.width * px.height * 4;
-                const lvlRgba = new Uint8Array(lvlSize); // small + rare; not worth pooling
+                const lvlRgba = this.textureConversionBuffer.subarray(0, lvlSize);
                 decode(px.data, px.width, px.height, px.pitch, lvlRgba);
                 queue.writeTexture(
-                    { texture: gpuTexture, mipLevel: lvl },
+                    { texture: gpuTexture, mipLevel: lvl - base },
                     lvlRgba as any,
                     { bytesPerRow: px.width * 4 },
                     { width: px.width, height: px.height, depthOrArrayLayers: 1 },
@@ -13431,29 +13473,30 @@ export class D3D9Device {
             && !(globalThis as { __noD3D9TexMemo?: boolean }).__noD3D9TexMemo) return;
         const width = this.textures.getWidth(index);
         const height = this.textures.getHeight(index);
+        const base = this.textures.getLod(index);
+        const baseWidth = mipExtent(width, base);
+        const baseHeight = mipExtent(height, base);
         const handle = this.textures.getHandle(index);
         // Keep native-compressed and CPU-decoded uploads on the same authored-only
         // mip policy as ordinary textures.  The old path created a one-level BC image
         // even after LockRect(level > 0), so valid authored mips were silently ignored.
         const uploadPlan = d3dTextureMipUploadPlan(
             width, height, this.textures.getLevels(index),
-            (level) => this.mipLevelData.has(`${handle}:${level}`),
+            (level) => this.mipLevelData.has(`${handle}:${level}`), base,
         );
         const levelCount = uploadPlan.length;
-        const useBc = canUploadNativeBC(format, width, height, this.backend.supportsBC());
+        const useBc = canUploadNativeBC(format, baseWidth, baseHeight, this.backend.supportsBC());
 
         let gpuTexture = this.textures.getGpuTexture(index);
-        if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount) {
+        if (!gpuTexture || gpuTexture.mipLevelCount !== levelCount || this.textures.getGpuBaseLevel(index) !== base) {
             gpuTexture = device.createTexture({
-                size: { width, height, depthOrArrayLayers: 1 },
+                size: { width: baseWidth, height: baseHeight, depthOrArrayLayers: 1 },
                 mipLevelCount: levelCount,
                 format: useBc ? getNativeBCTextureFormat(format)! : "rgba8unorm",
                 viewFormats: dxSrgbViewFormats(useBc ? getNativeBCTextureFormat(format)! : "rgba8unorm"),
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
             });
-            const view = gpuTexture.createView();
-            this.textures.setGpuTexture(index, gpuTexture, view);
-            this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
+            this.replaceSampledImage(index, gpuTexture, gpuTexture.createView(), base);
             this.textures.setDirty(index, true);
             this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         }
@@ -13478,7 +13521,7 @@ export class D3D9Device {
                 // backs it. Passing the logical size there invalidates the copy, the command
                 // buffer, and every draw in the frame.
                 queue.writeTexture(
-                    { texture: gpuTexture, mipLevel: level },
+                    { texture: gpuTexture, mipLevel: level - base },
                     pixels.data as any,
                     { bytesPerRow: pixels.pitch },
                     {
@@ -13498,7 +13541,7 @@ export class D3D9Device {
                     out: rgba,
                 });
                 queue.writeTexture(
-                    { texture: gpuTexture, mipLevel: level },
+                    { texture: gpuTexture, mipLevel: level - base },
                     rgba as any,
                     { bytesPerRow: levelWidth * 4 },
                     { width: levelWidth, height: levelHeight, depthOrArrayLayers: 1 },
@@ -13534,9 +13577,10 @@ export class D3D9Device {
         // into transparent zeroes and differs from D3D's authored-subresource contract.  The
         // chain grows deterministically as the remaining faces arrive; old views stay alive
         // for already-recorded bind groups while the new view becomes the current one.
+        const base = this.textures.getLod(index);
         const authoredLevels = effectiveCubeMipLevels(
             this.textures.getLevels(index), this.textures.getWidth(index), this.textures.getHeight(index),
-            (face, lvl) => this.cubeFaceData.has(`${handle}:${face}:${lvl}`),
+            (face, lvl) => this.cubeFaceData.has(`${handle}:${face}:${lvl}`), base,
         );
         const isRenderTarget = this.textures.isRenderTarget(index);
         const gpuFormat = this.sampledCubeGpuFormat(format);
@@ -13544,11 +13588,12 @@ export class D3D9Device {
             ?? (gpuFormat === "rgba8unorm" ? null : resolveD3D9FloatTexturePolicy(format));
         if (isRenderTarget && !gpuTexture) return; // ensureTexture's RT branch owns attachments
         const levels = isRenderTarget ? gpuTexture!.mipLevelCount : authoredLevels;
-        if (!gpuTexture || (!isRenderTarget && (gpuTexture.mipLevelCount !== levels || gpuTexture.format !== gpuFormat))) {
+        if (!gpuTexture || (!isRenderTarget && (gpuTexture.mipLevelCount !== levels || gpuTexture.format !== gpuFormat
+            || this.textures.getGpuBaseLevel(index) !== base))) {
             const replacement = device.createTexture({
                 size: {
-                    width: this.textures.getWidth(index),
-                    height: this.textures.getHeight(index),
+                    width: mipExtent(this.textures.getWidth(index), base),
+                    height: mipExtent(this.textures.getHeight(index), base),
                     depthOrArrayLayers: 6,
                 },
                 format: gpuFormat,
@@ -13556,9 +13601,8 @@ export class D3D9Device {
                 mipLevelCount: levels,
                 usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
             });
-            this.textures.setGpuTexture(index, replacement,
-                replacement.createView({ dimension: "cube", arrayLayerCount: 6 }));
-            this.gpuResourceGeneration++; // a new GPU object invalidates the redundant-RT fast path
+            this.replaceSampledImage(index, replacement,
+                replacement.createView({ dimension: "cube", arrayLayerCount: 6 }), base);
             gpuTexture = replacement;
         }
         const queue = this.backend.getQueue()!;
@@ -13566,7 +13610,7 @@ export class D3D9Device {
         let uploadedBytes = 0;
 
         for (let face = 0; face < 6; face++) {
-            for (let lvl = 0; lvl < levels; lvl++) {
+            for (let lvl = base; lvl < base + levels; lvl++) {
                 const px = this.cubeFaceData.get(`${handle}:${face}:${lvl}`);
                 if (!px) continue;
                 const dim = Math.max(1, this.textures.getWidth(index) >>> lvl);
@@ -13580,7 +13624,7 @@ export class D3D9Device {
                         : makeD3D9FloatUpload(px, dim, dim, pitch, floatPolicy.bytesPerTexel);
                     if (!packed) continue;
                     queue.writeTexture(
-                        { texture: gpuTexture, mipLevel: lvl, origin: { x: 0, y: 0, z: face } },
+                        { texture: gpuTexture, mipLevel: lvl - base, origin: { x: 0, y: 0, z: face } },
                         packed.data as any,
                         { bytesPerRow: packed.bytesPerRow, rowsPerImage: dim },
                         { width: dim, height: dim, depthOrArrayLayers: 1 },
@@ -13592,7 +13636,7 @@ export class D3D9Device {
                 const rgba = new Uint8Array(rgbaSize);
                 decodeD3DTextureToRgba8(px, 0, dim, dim, format, { pitch, out: rgba });
                 queue.writeTexture(
-                    { texture: gpuTexture, mipLevel: lvl, origin: { x: 0, y: 0, z: face } },
+                    { texture: gpuTexture, mipLevel: lvl - base, origin: { x: 0, y: 0, z: face } },
                     rgba as any,
                     { bytesPerRow: dim * 4 },
                     { width: dim, height: dim, depthOrArrayLayers: 1 },

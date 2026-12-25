@@ -750,6 +750,10 @@ export class TextureStore {
     private data: (Uint8Array | undefined)[];
     private gpuTextures: (GPUTexture | null)[];
     private views: (GPUTextureView | null)[];
+    /** SetLOD: the most detailed level kept in video memory. Levels above it are not uploaded. */
+    private lods: Uint8Array;
+    /** The D3D level that mip 0 of the current GPU texture holds. */
+    private gpuBaseLevels: Uint8Array;
     private lockedPtrs: Int32Array;
     private guestPtrs: Int32Array;
     private pitches: Uint32Array;
@@ -775,6 +779,8 @@ export class TextureStore {
         this.data = new Array(initialCapacity);
         this.gpuTextures = new Array(initialCapacity).fill(null);
         this.views = new Array(initialCapacity).fill(null);
+        this.lods = new Uint8Array(initialCapacity);
+        this.gpuBaseLevels = new Uint8Array(initialCapacity);
         this.lockedPtrs = new Int32Array(initialCapacity).fill(-1);
         this.guestPtrs = new Int32Array(initialCapacity).fill(-1);
         this.pitches = new Uint32Array(initialCapacity);
@@ -811,6 +817,8 @@ export class TextureStore {
         this.data[index] = new Uint8Array(layout.bytes);
         this.gpuTextures[index] = null;
         this.views[index] = null;
+        this.lods[index] = 0;
+        this.gpuBaseLevels[index] = 0;
         this.lockedPtrs[index] = -1;
         this.guestPtrs[index] = guestPtr;
         this.pitches[index] = layout.pitch;
@@ -920,9 +928,19 @@ export class TextureStore {
         return null;
     }
 
-    setGpuTexture(index: number, texture: GPUTexture, view: GPUTextureView): void {
+    setGpuTexture(index: number, texture: GPUTexture, view: GPUTextureView, baseLevel = 0): void {
         this.gpuTextures[index] = texture;
         this.views[index] = view;
+        this.gpuBaseLevels[index] = baseLevel;
+    }
+    getLod(index: number): number { return this.lods[index]; }
+    getGpuBaseLevel(index: number): number { return this.gpuBaseLevels[index]; }
+    /** Raises the upload flag only: the CPU copy is unchanged, so a guest copy stays in agreement. */
+    setLod(index: number, lod: number): boolean {
+        if (this.lods[index] === lod) return false;
+        this.lods[index] = lod;
+        this.dirtyFlags[index] = 1;
+        return true;
     }
     /**
      * `dirty` means "the CPU copy changed and the GPU must be re-uploaded from it", which is
@@ -933,6 +951,13 @@ export class TextureStore {
     setDirty(index: number, dirty: boolean): void {
         this.dirtyFlags[index] = dirty ? 1 : 0;
         if (dirty) this.noteDataWritten(index);
+    }
+
+    /** The CPU copy of one level changed. A level above the LOD is not in video memory, so it
+     *  waits for the SetLOD that brings it in. */
+    noteLevelWritten(index: number, level: number): void {
+        if (level >= this.lods[index]) this.dirtyFlags[index] = 1;
+        this.noteDataWritten(index);
     }
 
     /**
@@ -1073,7 +1098,7 @@ export class TextureStore {
         const data = this.data[index];
         if (data) data.set(src.subarray(0, Math.min(src.length, data.length)));
         if (opts.noDirtyUpdate) this.noteDataWritten(index);
-        else this.setDirty(index, true);
+        else this.noteLevelWritten(index, 0);
         // The guest buffer IS what `data` was just set from, so it is in sync by construction.
         this.guestSerials[index] = this.dataSerials[index];
     }
@@ -1112,6 +1137,14 @@ export class TextureStore {
         const newViews = new Array(newCapacity).fill(null);
         for (let i = 0; i < this.views.length; i++) newViews[i] = this.views[i];
         this.views = newViews;
+
+        const newLods = new Uint8Array(newCapacity);
+        newLods.set(this.lods);
+        this.lods = newLods;
+
+        const newGpuBaseLevels = new Uint8Array(newCapacity);
+        newGpuBaseLevels.set(this.gpuBaseLevels);
+        this.gpuBaseLevels = newGpuBaseLevels;
 
         const newLockedPtrs = new Int32Array(newCapacity).fill(-1);
         newLockedPtrs.set(this.lockedPtrs);
