@@ -26,6 +26,7 @@ const ENCODING_CALLS: ReadonlySet<string> = new Set<keyof D3D9Device>([
     "clearTargetRects", "colorFillSurface", "stretchRect", "twinQuery", "recordQueryBegin", "recordQueryEnd",
     "readBackbufferIntoGuestTexture", "readTextureIntoGuestTexture", "textureReadbackForLock",
     "releaseStandaloneDepthSurface", "resetFromParams", "seedRenderTargetContents", "seedBackbufferImage",
+    "seedDepthContents",
 ]);
 
 type Twins = ReadonlyMap<number, D3D9Device>;

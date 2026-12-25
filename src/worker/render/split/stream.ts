@@ -152,6 +152,13 @@ class SplitStream {
                     return twin.readSavestateBackbuffer!();
                 };
             }
+            if (twin.readSavestateDepth) {
+                front.splitReadSavestateDepth = async () => {
+                    this.flush();
+                    await this.replayer.settled();
+                    return twin.readSavestateDepth!();
+                };
+            }
         } else if (this.remote) {
             const remote = this.remote;
             const screen = remote.createTwin(slot, profile, front);
@@ -166,6 +173,10 @@ class SplitStream {
             front.splitReadSavestateBackbuffer = () => {
                 this.flush();
                 return screen.readSavestateBackbuffer();
+            };
+            front.splitReadSavestateDepth = () => {
+                this.flush();
+                return screen.readSavestateDepth();
             };
             profile.attachRemote?.(front, {
                 screen,

@@ -23,7 +23,7 @@ import {
     type BlobSource, type Io, type SavedBuffer, type SavedDeviceState, type SavedTexture,
 } from "../../backends/webgpu/d3d9/d3d9-savestate";
 import { getD3DTextureLayout } from "../../backends/webgpu/shared/texture-formats";
-import { isDxDepthStencilFormat } from "../../backends/webgpu/shared/dx-format-support";
+import type { SplitDepthImage } from "../../render/split/types";
 import { Logger, LogCategory } from "../../core/logger";
 import { d3dShaderTokenCount } from "../../backends/webgpu/d3d9/shader/bytecode-extent";
 import {
@@ -128,6 +128,11 @@ export interface SavedStateBlock {
     entries: StateBlockEntry[];
 }
 
+export interface SavedDepthImage extends Omit<SplitDepthImage, "depth" | "stencil"> {
+    depth: string;
+    stencil: string | null;
+}
+
 export interface SavedDevice {
     ptr: number;
     d3d9Ptr: number;
@@ -141,6 +146,7 @@ export interface SavedDevice {
     standaloneDepth: { ptr: number; width: number; height: number; format: number; multiSampleType: number } | null;
     state: SavedDeviceState;
     backbuffer: { width: number; height: number; pixels: string } | null;
+    depthContents: SavedDepthImage[];
 }
 
 export interface D3D9SavedState {
@@ -175,7 +181,6 @@ export interface D3D9SavedState {
 export interface DroppedGpuContent {
     ptr: number;
     devicePtr: number;
-    kind: "depth-stencil" | "multisample";
 }
 
 const TEXTURE_META_FIELDS = {
@@ -232,7 +237,11 @@ export const D3D9_SCHEMA = {
         device: stateKeys<SavedDevice>({
             ptr: true, d3d9Ptr: true, creation: true, backBufferInfo: true, clipStatus: true, boundDepthStencil: true,
             boundRenderTargets: true, slotRefs: true, backBufferSurfaces: true, standaloneDepth: true, state: true,
-            backbuffer: true,
+            backbuffer: true, depthContents: true,
+        }),
+        depthImage: stateKeys<SavedDepthImage>({
+            kind: true, ptr: true, width: true, height: true, format: true, imageWidth: true, imageHeight: true,
+            depth: true, stencil: true,
         }),
         deviceState: stateKeys<SavedDeviceState>({
             isExtended: true, softwareVertexProcessing: true, npatchMode: true, dialogBoxMode: true, windowHwnd: true,
@@ -280,6 +289,7 @@ export const D3D9_SCHEMA = {
 let readbackResult: {
     problems: Array<{ devicePtr: number; what: string; why: string }>;
     backbuffers: Map<number, { rgba: Uint8Array; width: number; height: number }>;
+    depth: Map<number, SplitDepthImage[]>;
 } | null = null;
 
 const deviceEntries = (): Array<[number, D3D9Device]> =>
@@ -308,12 +318,13 @@ function name32(ptr: number): string {
 export async function prepareD3D9(): Promise<void> {
     readbackResult = null;
     d3d9SplitFlush();
-    const result = { problems: [] as Array<{ devicePtr: number; what: string; why: string }>, backbuffers: new Map<number, { rgba: Uint8Array; width: number; height: number }>() };
+    const result = { problems: [] as Array<{ devicePtr: number; what: string; why: string }>, backbuffers: new Map<number, { rgba: Uint8Array; width: number; height: number }>(), depth: new Map<number, SplitDepthImage[]>() };
     for (const [devicePtr, device] of deviceEntries()) {
         try {
             const read = await readBackDevice(device);
             for (const p of read.problems) result.problems.push({ devicePtr, ...p });
             if (read.backbuffer) result.backbuffers.set(devicePtr, read.backbuffer);
+            result.depth.set(devicePtr, read.depth);
         } catch (e) {
             result.problems.push({ devicePtr, what: "the GPU contents", why: e instanceof Error ? e.message : String(e) });
         }
@@ -379,6 +390,13 @@ export function captureD3D9(io: Io): D3D9SavedState {
                 : null,
             state,
             backbuffer: back ? { width: back.width, height: back.height, pixels: io.blob(back.rgba.slice()) } : null,
+            depthContents: (read?.depth.get(devicePtr) ?? [])
+                .filter(({ kind, ptr }) => kind === "scratch" || (kind === "surface" ? surfaceMeta : textureMeta).has(ptr))
+                .map(({ depth, stencil, ...image }) => ({
+                    ...image,
+                    depth: io.blob(new Uint8Array(depth.buffer, depth.byteOffset, depth.byteLength)),
+                    stencil: stencil && io.blob(stencil),
+                })),
         });
     }
 
@@ -483,7 +501,7 @@ export function captureD3D9(io: Io): D3D9SavedState {
     const active = System.getInstance().services.render.getActive();
     let renderActive = 0;
     for (const [ptr, device] of devices.entries()) if ((device as unknown) === active) renderActive = ptr;
-    const unrestorable = droppedContents(savedDevices, surfaces, textures, swapChains);
+    const unrestorable = droppedContents(savedDevices, surfaces, swapChains);
     if (unrestorable.length > 0) throw new CaptureRefusal(`d3d9: ${describeUnrestorable(unrestorable)}`);
     const hasDevices = savedDevices.length > 0;
     const cursors = hasDevices ? captureDeviceCursors() : null;
@@ -522,38 +540,26 @@ export function captureD3D9(io: Io): D3D9SavedState {
 const MULTISAMPLE_NONE = 0;
 
 function droppedContents(
-    savedDevices: SavedDevice[], surfaces: SavedSurface[], textures: SavedTextureObject[], swapChains: SavedSwapChains,
+    savedDevices: SavedDevice[], surfaces: SavedSurface[], swapChains: SavedSwapChains,
 ): DroppedGpuContent[] {
-    const out: DroppedGpuContent[] = [];
-    for (const chain of swapChains.chains) {
-        if (chain.params.enableAutoDepthStencil) out.push({ ptr: chain.ptr, devicePtr: chain.devicePtr, kind: "depth-stencil" });
-        if ((chain.params.multiSampleType >>> 0) !== MULTISAMPLE_NONE) out.push({ ptr: chain.ptr, devicePtr: chain.devicePtr, kind: "multisample" });
-    }
-    for (const s of surfaces) {
-        if (s.kind === "depth") out.push({ ptr: s.ptr, devicePtr: s.devicePtr, kind: "depth-stencil" });
-        else if ((s.meta.multiSampleType >>> 0) !== MULTISAMPLE_NONE) out.push({ ptr: s.ptr, devicePtr: s.devicePtr, kind: "multisample" });
-    }
-    for (const t of textures) {
-        if (isDxDepthStencilFormat(t.store.format, 9)) out.push({ ptr: t.ptr, devicePtr: t.devicePtr, kind: "depth-stencil" });
-    }
+    const out = new Map<number, DroppedGpuContent>();
+    const drop = (ptr: number, devicePtr: number, multiSampleType: number): void => {
+        if ((multiSampleType >>> 0) !== MULTISAMPLE_NONE) out.set(ptr, { ptr, devicePtr });
+    };
+    for (const chain of swapChains.chains) drop(chain.ptr, chain.devicePtr, chain.params.multiSampleType);
+    for (const s of surfaces) drop(s.ptr, s.devicePtr, s.meta.multiSampleType);
     for (const d of savedDevices) {
-        d.state.renderTargets.forEach(rt => {
-            if (rt && (rt.sampleType >>> 0) !== MULTISAMPLE_NONE && !out.some(o => o.ptr === rt.ptr && o.kind === "multisample")) {
-                out.push({ ptr: rt.ptr, devicePtr: d.ptr, kind: "multisample" });
-            }
-        });
+        for (const rt of d.state.renderTargets) if (rt) drop(rt.ptr, d.ptr, rt.sampleType);
     }
-    out.sort((a, b) => a.devicePtr - b.devicePtr || a.ptr - b.ptr || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
-    return out;
+    return [...out.values()].sort((a, b) => a.devicePtr - b.devicePtr || a.ptr - b.ptr);
 }
 
 export function describeUnrestorable(list: DroppedGpuContent[]): string {
-    const depth = list.filter(d => d.kind === "depth-stencil").map(d => name32(d.ptr));
-    const msaa = list.filter(d => d.kind === "multisample").map(d => name32(d.ptr));
-    const parts: string[] = [];
-    if (depth.length > 0) parts.push(`the contents of depth-stencil surface(s) ${depth.join(", ")} cannot be restored`);
-    if (msaa.length > 0) parts.push(`the per-sample contents of multisampled target(s) ${msaa.join(", ")} cannot be restored`);
-    return parts.join("; ");
+    return `the per-sample contents of multisampled target(s) ${list.map(d => name32(d.ptr)).join(", ")} cannot be restored`;
+}
+
+function describeDepthImage(image: SavedDepthImage): string {
+    return image.kind === "scratch" ? `${image.width}x${image.height} scratch depth` : `depth ${image.kind} ${name32(image.ptr)}`;
 }
 
 export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes: number | null, what: string) => void): void {
@@ -581,6 +587,11 @@ export function eachSavedBlob(state: D3D9SavedState, visit: (hash: string, bytes
         if (d.state.vsFloatExtended !== null) visit(d.state.vsFloatExtended, null, `${describeDevice(d.ptr)} software vertex constants`);
         if (d.state.vsIntExtended !== null) visit(d.state.vsIntExtended, null, `${describeDevice(d.ptr)} software vertex integer constants`);
         if (d.backbuffer) visit(d.backbuffer.pixels, d.backbuffer.width * d.backbuffer.height * 4, `${describeDevice(d.ptr)} back buffer`);
+        for (const image of d.depthContents) {
+            const texels = image.imageWidth * image.imageHeight;
+            visit(image.depth, texels * 4, describeDepthImage(image));
+            if (image.stencil !== null) visit(image.stencil, texels, `${describeDepthImage(image)} stencil`);
+        }
     }
 }
 
@@ -780,6 +791,14 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
         if (d.backbuffer && !seedBackbuffer(device, blob(d.backbuffer.pixels).slice(), d.backbuffer.width, d.backbuffer.height)) {
             throw new Error(`d3d9: the back buffer image of ${describeDevice(d.ptr)} could not be written back`);
         }
+        for (const image of d.depthContents) {
+            const written = device.seedDepthContents({
+                ...image,
+                depth: new Float32Array(blob(image.depth).slice().buffer),
+                stencil: image.stencil === null ? null : blob(image.stencil).slice(),
+            });
+            if (!written) throw new Error(`d3d9: the contents of ${describeDepthImage(image)} could not be written back`);
+        }
     }
 
     for (const sb of state.stateBlocks) {
@@ -837,26 +856,33 @@ function splitEncodeErrors(): number {
     return n;
 }
 
+/** Before v10 a device with depth-stencil contents was refused, so no older section has any. */
+function withoutDepthContents(saved: SaveValue): SaveValue {
+    const state = saved as Record<string, SaveValue>;
+    return { ...state, devices: (state.devices as Array<Record<string, SaveValue>>).map(d => ({ ...d, depthContents: [] })) };
+}
+
 export function registerD3D9Participant(): () => void {
     return savestateParticipants.add({
-        id: 'd3d9', version: 9, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
+        id: 'd3d9', version: 10, order: 58, covers: ['d3d9'], schema: D3D9_SCHEMA as unknown as SaveValue,
         // v2 classified device fields that are never saved (split present gate, readback ledger,
         // present counters): a v1 section carries exactly the same data.
         migrations: {
-            1: { schemaHash: "94431a8e8fb7ec7a", migrate: (saved) => saved },
+            1: { schemaHash: "94431a8e8fb7ec7a", migrate: withoutDepthContents },
             2: {
                 schemaHash: "251e64ca71ddcf7e",
-                migrate: s => ({ textureLockPromises: [], ...(s as Record<string, SaveValue>) }),
+                migrate: s => withoutDepthContents({ textureLockPromises: [], ...(s as Record<string, SaveValue>) }),
             },
             // v5 classified guestPointer, which is derived.
-            4: { schemaHash: "d28d229fd449e2d3", migrate: (saved) => saved },
-            5: { schemaHash: "9239c2255856b123", migrate: (saved) => saved },
+            4: { schemaHash: "d28d229fd449e2d3", migrate: withoutDepthContents },
+            5: { schemaHash: "9239c2255856b123", migrate: withoutDepthContents },
             // v7 classified firstUnlockDone, which is derived.
-            6: { schemaHash: "485847d3a0058bc7", migrate: (saved) => saved },
+            6: { schemaHash: "485847d3a0058bc7", migrate: withoutDepthContents },
             // v8 classified the occlusion run (transient) and lastCaptureDepthBias (derived).
-            7: { schemaHash: "050fd717f1b9600f", migrate: (saved) => saved },
+            7: { schemaHash: "050fd717f1b9600f", migrate: withoutDepthContents },
             // v9 classified the pipeline variants and the per-slot sampler values, all derived.
-            8: { schemaHash: "6439ff8a3e14ed28", migrate: (saved) => saved },
+            8: { schemaHash: "6439ff8a3e14ed28", migrate: withoutDepthContents },
+            9: { schemaHash: "739cb597ecc952eb", migrate: withoutDepthContents },
         },
         prepare: () => prepareD3D9(),
         verify: (saved, blob) => verifyD3D9(saved as unknown as D3D9SavedState, blob),

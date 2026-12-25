@@ -340,6 +340,12 @@ async function answer(msg: RenderRequest): Promise<void> {
                 value = { backbuffer: await twin.readSavestateBackbuffer() };
                 break;
             }
+            case "savestateDepth": {
+                const twin = replayer?.twins.get(msg.slot ?? 0);
+                if (!twin?.readSavestateDepth) throw new Error("the render twin is unavailable");
+                value = { depth: await twin.readSavestateDepth() };
+                break;
+            }
             case "presentedRgba": {
                 const twin = replayer?.twins.get(msg.slot ?? 0);
                 value = twin?.readPresentedRgba ? await twin.readPresentedRgba() : null;
