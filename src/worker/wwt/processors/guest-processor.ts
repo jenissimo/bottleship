@@ -3,7 +3,7 @@ import { locateTrap } from "../traps";
 import { publishWwtWallTick } from "../wall-clock-tick";
 import { x87Math } from "../x87-math";
 import * as P from "./protocol";
-import { lockWaiter, StubLock } from "./stub-lock";
+import { lockWaiter, processorWaker, StubLock } from "./stub-lock";
 
 type WasmFn = (...args: number[]) => number;
 
@@ -48,7 +48,9 @@ export class GuestProcessor {
         this.table.set(0, this.missEntry);
         this.table.set(1, kernel.resume as WasmFn);
         const hypercall = new WebAssembly.Instance(start.hypercall, { env: {
-            memory, refresh_clock: () => this.refreshClock(), wait_for_lock: lockWaiter(memory),
+            memory, refresh_clock: () => this.refreshClock(), wait_for_lock: lockWaiter(memory), wake_processors: processorWaker(memory),
+            wake_waiters: (slot: number) => this.wakeWaiters(slot),
+            sleep_processor: (changes: number, seen: number, ms: number) => Number(this.sleep(changes >>> 2, seen, ms)),
         } }).exports;
         (hypercall.__stack_pointer as WebAssembly.Global).value = start.hypercallStackTop;
         this.dispatchInteger = hypercall.dispatch_integer_native as WasmFn;
@@ -146,9 +148,34 @@ export class GuestProcessor {
         ints[control + P.ARG_C] = c;
         this.times[P.CALLED_AT] = this.now();
         Atomics.store(ints, control + P.STATE, P.POSTED);
+        this.ring();
+    }
+
+    private ring(): void {
+        const { ints, control } = this;
         Atomics.add(ints, control + P.DOORBELL, 1);
         Atomics.store(ints, this.start.mainPreemptAt >>> 2, P.DUE);
         if (Atomics.load(ints, control + P.LISTENING)) Atomics.notify(ints, control + P.DOORBELL);
+    }
+
+    /** The thread need not wait until the main worker has done it. */
+    private wakeWaiters(slot: number): void {
+        const { ints, control } = this;
+        Atomics.or(ints, control + P.SIGNALS + (slot >>> 5), 1 << (slot & 31));
+        if (Atomics.exchange(ints, control + P.SIGNALLED, 1) === 0) this.ring();
+    }
+
+    /** Until the word changes, for at most that long. Returns whether the thread may stay. */
+    private sleep(word: number, seen: number, ms: number): boolean {
+        const { ints, times } = this, preemptAt = (this.start.cpu + this.start.cpuFields.PREEMPT_AT) >>> 2;
+        // The main worker changes both to stop the processor, this one first.
+        if (Atomics.load(ints, preemptAt) !== P.DUE) {
+            const since = times[P.ASLEEP_SINCE] = this.now();
+            Atomics.wait(ints, word, seen, ms);
+            times[P.SLEPT] += this.now() - since;
+            times[P.ASLEEP_SINCE] = 0;
+        }
+        return Atomics.load(ints, preemptAt) !== P.DUE;
     }
 
     /** Hands a request to the main worker and waits for where to go on. */

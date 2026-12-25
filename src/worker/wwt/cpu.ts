@@ -350,7 +350,7 @@ export class WwtCpu {
         const { PREEMPT_AT } = this.machine.abi.cpu;
         Atomics.store(this.words, (this.cpu + PREEMPT_AT) >>> 2, this.wallDeadline);
         // It writes the same word, after its request.
-        if (this.second?.calling) this.setCpuWord(this.cpu, PREEMPT_AT, DUE);
+        if (this.second?.calling || this.second?.signalled) this.setCpuWord(this.cpu, PREEMPT_AT, DUE);
     }
 
     addProcessor(machine: BottleShipMachine): void {
@@ -913,7 +913,7 @@ export class WwtCpu {
             if (this.second) {
                 // The stub that holds the lock ends by itself in a moment.
                 if (this.second.lock.held) return false;
-                if (this.second.calling) {
+                if (this.second.calling || this.second.signalled) {
                     this.publishGuestState(cpu, eip);
                     if (!this.attend()) return true;
                 }

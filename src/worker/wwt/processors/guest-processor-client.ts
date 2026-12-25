@@ -1,5 +1,6 @@
 import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
+import { eventSlotForKernelHandle, KERNEL_EVENT_HANDLE_BASE } from "../../core/cpu/hypercall-event-mirror";
 import { setGuestStubLock } from "../../core/guest-stub-lock";
 import type { SecondProcessor } from "../../core/scheduler/second-processor";
 import { TEB_OFFSETS } from "../../core/teb-manager";
@@ -7,7 +8,7 @@ import { TimeService } from "../../runtime/time";
 import type { WwtHypercall } from "../hypercall";
 import type { BottleShipMachine, LinkedCode } from "../machine";
 import * as P from "./protocol";
-import { StubLock } from "./stub-lock";
+import { processorWaker, StubLock } from "./stub-lock";
 
 const MAIN = 1, SECOND = 2;
 const PAGE = 4096;
@@ -19,8 +20,9 @@ const STOP_TIMEOUT_MS = 5000;
 const REQUEST_SPINS = 2000;
 
 /**
- * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory,
- * the clock, or the heap slab under the lock. The others share state with the scheduler or change it, and stay with the main worker.
+ * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory, the
+ * clock, or, under the lock, the heap slab and the mirrors of the kernel objects. The others share state
+ * with the scheduler or change it, and stay with the main worker.
  */
 // @transient(constant set)
 const LOCAL_HANDLERS = new Set([
@@ -29,12 +31,14 @@ const LOCAL_HANDLERS = new Set([
     63,                                                         // Sleep(0)
     64, 86,                                                     // TLS
     70, 71,                                                     // HeapAlloc, HeapFree
+    72, 80, 81,                                                 // SetEvent, ReleaseMutex, WaitForSingleObject
     66, 67, 68, 73, 74, 75, 76, 77, 78, 79, 84, 85, 87, 88, 89, 90, 91, 92, 93, 94,
 ]);
 /** The hypercall page (hypercall-data.ts): its dispatch tables as start and length, and fields by their offsets. */
 const DISPATCH_TABLES = [[0x100, 0x1000], [0x4000, 0xf000]];
 const ENABLED = 0x08, LAST_ERROR = 0x24, TEB_BASE = 0x28, MIPS_ESTIMATE = 0x30, CURRENT_THREAD_ID = 0x34, HAS_RUNNABLE_PEERS = 0x9c,
-    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64, STUB_LOCK = 0x1c58, STUB_LOCK_OWNER = 0x1c5c;
+    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64, EVENT_STARVATION_LIMIT = 0x1c4c, STUB_LOCK = 0x1c58, STUB_LOCK_OWNER = 0x1c5c,
+    OBJECTS_PAGE = 0x1c60, OBJECT_CHANGES = 0x1c68, WAITS_FOR = 0x1c6c;
 
 interface SharedCode extends Omit<LinkedCode, "wasm"> {
     /** Until the other worker has them. */
@@ -78,6 +82,7 @@ export class GuestProcessorClient implements SecondProcessor {
     private readonly hostState: number;
     private readonly savedRegisters: Uint8Array;
     private readonly worker: Worker;
+    private readonly wakeProcessors: (changes: number) => void;
     private readonly code: SharedCode[] = [];
     private readonly lockedRanges: Range[] = [];
     private readonly homeRanges: Range[] = [];
@@ -94,6 +99,9 @@ export class GuestProcessorClient implements SecondProcessor {
     private threadId = 0;
     private teb = 0;
     private threadLoad = { ms: 0, calls: 0 };
+    /** Up to when, on the guest's clock, the load has the thread's time, and how long the processor had slept then. */
+    private countedUntil = 0;
+    private sleptUntil = 0;
     private dispatchVersion = -1;
 
     /** `cpu`: its registers. `mainPreemptAt`: the word that makes the main CPU look for requests. */
@@ -102,6 +110,7 @@ export class GuestProcessorClient implements SecondProcessor {
         const { memory } = machine, { GPR } = machine.abi.cpu;
         this.ints = new Int32Array(memory.buffer);
         this.bytes = new Uint8Array(memory.buffer);
+        this.wakeProcessors = processorWaker(memory);
         const control = machine.nativeAlloc(P.CONTROL_BYTES, 128);
         this.control = control >>> 2;
         this.times = new Float64Array(memory.buffer, control, P.CONTROL_BYTES / 8);
@@ -136,6 +145,7 @@ export class GuestProcessorClient implements SecondProcessor {
 
     get idle(): boolean { return this.ready && !this.occupied; }
     get calling(): boolean { return this.occupied && Atomics.load(this.ints, this.control + P.STATE) !== P.RUNNING; }
+    get signalled(): boolean { return Atomics.load(this.ints, this.control + P.SIGNALLED) !== 0; }
     /** Whether a guest thread is there, so that the guest's clock has to go on without the main CPU. */
     get busy(): boolean { return this.occupied; }
 
@@ -182,7 +192,33 @@ export class GuestProcessorClient implements SecondProcessor {
         this.ints[counter] = retired;
     }
 
+    takeSignals(): number[] {
+        const { ints, control } = this, handles: number[] = [];
+        Atomics.store(ints, control + P.SIGNALLED, 0);
+        for (let word = 0; word < P.SIGNAL_WORDS; word++) {
+            if (ints[control + P.SIGNALS + word] === 0) continue;
+            for (let bits = Atomics.exchange(ints, control + P.SIGNALS + word, 0) >>> 0; bits; bits &= bits - 1) {
+                handles.push(KERNEL_EVENT_HANDLE_BASE + 4 * (32 * word + 31 - Math.clz32(bits & -bits)));
+            }
+        }
+        return handles;
+    }
+
+    waitsFor(handle: number): boolean {
+        const slot = eventSlotForKernelHandle(handle);
+        return this.occupied && slot !== null && this.ints[(this.page + WAITS_FOR) >>> 2] === slot + 1;
+    }
+
+    /** Adds what the thread did until then. */
+    private count(until: number): void {
+        const { times } = this, since = times[P.ASLEEP_SINCE], slept = times[P.SLEPT] + (since ? Math.max(0, until - since) : 0);
+        this.threadLoad.ms += Math.max(0, until - this.countedUntil - (slept - this.sleptUntil));
+        this.countedUntil = until;
+        this.sleptUntil = slept;
+    }
+
     takeLoad(): { ms: number; calls: number } {
+        if (this.occupied && !this.calling) this.count(TimeService.getInstance().nowMs());
         const load = this.threadLoad;
         this.threadLoad = { ms: 0, calls: 0 };
         return load;
@@ -207,7 +243,7 @@ export class GuestProcessorClient implements SecondProcessor {
     serve(): number {
         const { ints, control, machine, cpu } = this;
         const a = ints[control + P.ARG_A] >>> 0, b = ints[control + P.ARG_B] >>> 0;
-        this.threadLoad.ms += Math.max(0, this.times[P.CALLED_AT] - this.times[P.ANSWERED_AT]);
+        this.count(this.times[P.CALLED_AT]);
         this.threadLoad.calls++;
         this.unwind = false;
         this.slot = 0;
@@ -272,11 +308,11 @@ export class GuestProcessorClient implements SecondProcessor {
         const { ints, control } = this;
         if (this.failure) throw this.failure;
         const seen = Atomics.load(ints, control + P.DOORBELL);
-        for (let i = 0; i < REQUEST_SPINS; i++) if (this.calling) return true;
+        for (let i = 0; i < REQUEST_SPINS; i++) if (this.calling || this.signalled) return true;
         Atomics.store(ints, control + P.LISTENING, 1);
-        if (!this.calling) Atomics.wait(ints, control + P.DOORBELL, seen, ms);
+        if (!this.calling && !this.signalled) Atomics.wait(ints, control + P.DOORBELL, seen, ms);
         Atomics.store(ints, control + P.LISTENING, 0);
-        return this.calling;
+        return this.calling || this.signalled;
     }
 
     private waitForStop(): void {
@@ -285,7 +321,9 @@ export class GuestProcessorClient implements SecondProcessor {
         const locked = this.lock.held;
         this.lock.release();
         Atomics.store(this.ints, (this.cpu + this.machine.abi.cpu.PREEMPT_AT) >>> 2, P.DUE);
-        while (!this.wait(1)) {
+        this.wakeProcessors(this.hypercall.pageAddress + OBJECT_CHANGES);
+        while (!this.calling) {
+            this.wait(1);
             if (performance.now() > deadline) throw new Error("The second guest processor does not stop");
         }
         if (locked) this.lock.acquire();
@@ -323,7 +361,8 @@ export class GuestProcessorClient implements SecondProcessor {
         this.stale = false;
         ints[control + P.CLOCK_SETTING] = time.settings;
         this.times[P.TICK_ORIGIN] = time.fromPerformanceNow(this.machine.wallClock!.origin);
-        this.times[P.ANSWERED_AT] = time.nowMs();
+        this.times[P.ANSWERED_AT] = this.countedUntil = time.nowMs();
+        this.sleptUntil = this.times[P.SLEPT];
         Atomics.store(ints, (this.cpu + this.machine.abi.cpu.PREEMPT_AT) >>> 2, P.NEVER);
         if (Atomics.exchange(ints, control + P.STATE, P.RUNNING) === P.ASLEEP) Atomics.notify(ints, control + P.STATE);
     }
@@ -384,6 +423,9 @@ export class GuestProcessorClient implements SecondProcessor {
             this.dispatchVersion = hypercallDataManager.dispatchVersion;
             bytes.copyWithin(page, main, main + this.hypercall.pageBytes);
             ints[(page + STUB_LOCK_OWNER) >>> 2] = SECOND;
+            ints[(page + OBJECTS_PAGE) >>> 2] = main;
+            // The scheduler hears of no SetEvent there anyway.
+            ints[(page + EVENT_STARVATION_LIMIT) >>> 2] = 0;
             for (const [from, length] of DISPATCH_TABLES) {
                 for (let at = page + from; at < page + from + length; at++) if (!LOCAL_HANDLERS.has(bytes[at])) bytes[at] = 0;
             }
