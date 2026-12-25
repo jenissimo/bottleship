@@ -13,6 +13,7 @@ import { EmulatorConfig } from '../../core/emulator-config-manager';
 import { gammaService } from '../../core/gamma-service';
 import { applyD3dCreateDeviceFpuMode } from '../../core/fpu-helper';
 import { D3D9Device } from '../../backends/webgpu/d3d9/d3d9-device';
+import { D3DRS_ZENABLE } from '../../backends/webgpu/d3d9/d3d9-blend';
 import {
     PP_BACKBUFFER_WIDTH, PP_BACKBUFFER_HEIGHT, PP_BACKBUFFER_FORMAT,
     PP_MULTISAMPLE_TYPE, PP_MULTISAMPLE_QUALITY,
@@ -230,6 +231,10 @@ function bindAutoDepthStencil(device: D3D9Device, devicePtr: number, mem: Uint8A
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const enableAutoDS = view.getUint32(pPresentationParameters + PP_ENABLE_AUTO_DEPTHSTENCIL, true);
     releaseSurfaceSlot(devicePtr, 'ds');
+    // D3DRS_ZENABLE is the one render state whose default the present parameters decide:
+    // D3DZB_TRUE with an automatic depth-stencil buffer, D3DZB_FALSE without. Through the
+    // setter, so the render twin and the guest-side setter shadow follow.
+    device.setRenderState(D3DRS_ZENABLE, enableAutoDS ? 1 : 0);
     if (!enableAutoDS) {
         // No implicit DS — clear any stale binding so Get returns NULL faithfully.
         deviceBoundDepthStencil.delete(devicePtr);
