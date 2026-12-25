@@ -4,6 +4,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { offerDesktopMode } from "./core/desktop-mode";
+import { guestProcessorCount } from "./core/guest-cpu-identity";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -2780,6 +2781,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       system.initialize(process);
       if (v86 instanceof WwtEmulator) {
         const { cpu } = v86;
+        if (guestProcessorCount() > 1) cpu.processorNumber = second => system.scheduler.processorNumberOn(second);
         if (cpu.second) {
           system.scheduler.attachSecondProcessor(cpu.second);
           cpu.attendSecondProcessor = () => system.scheduler.attendSecondProcessor();

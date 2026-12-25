@@ -17,6 +17,7 @@ import { cpuViews } from '../../../core/cpu/cpu-views';
 import { getCPU } from '../../../core/thunking/thunk-utils';
 import { getVirtualProcessManager, VIRTUAL_CURRENT_PROCESS_ID } from './virtual-process-manager';
 import { shutdownProcess } from './process';
+import { processorRelations, RELATION_NUMA_NODE, writeCacheDescriptor } from './processor-topology';
 import { exports as memoryExports } from '../memory';
 import { resolveDosDeviceTarget } from '../file-io-volume';
 
@@ -164,10 +165,6 @@ export function restoreVistaSystemState(state: VistaSystemState): void {
 
 // ─── SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX (x86 layout) ──────────────────────
 
-const RELATION_PROCESSOR_CORE = 0;
-const RELATION_NUMA_NODE = 1;
-const RELATION_CACHE = 2;
-const RELATION_PROCESSOR_PACKAGE = 3;
 const RELATION_GROUP = 4;
 const RELATION_NUMA_NODE_EX = 6;
 const RELATION_ALL = 0xFFFF;
@@ -178,6 +175,8 @@ const SLPI_HEADER = 8;
 const PROCESSOR_RELATIONSHIP_SIZE = 36;
 /** NUMA_NODE_RELATIONSHIP: NodeNumber, Reserved[18], GroupCount, GROUP_AFFINITY. */
 const NUMA_NODE_RELATIONSHIP_SIZE = 36;
+/** CACHE_RELATIONSHIP: a CACHE_DESCRIPTOR, Reserved[18], GroupCount, GROUP_AFFINITY. */
+const CACHE_RELATIONSHIP_SIZE = 44;
 /** GROUP_RELATIONSHIP: MaximumGroupCount, ActiveGroupCount, Reserved[20], PROCESSOR_GROUP_INFO[1]. */
 const GROUP_RELATIONSHIP_SIZE = 68;
 
@@ -191,25 +190,25 @@ function buildProcessorRecords(relationship: number): Uint8Array {
         fill(v, SLPI_HEADER);
         records.push(rec);
     };
-    const groupAffinity = (v: DataView, at: number) => {
-        v.setUint32(at, guestProcessorMask(), true); // Mask
-        v.setUint16(at + 4, 0, true);                 // Group
+    /** GroupCount and the only GROUP_AFFINITY, which ends in its group 0. */
+    const oneGroup = (v: DataView, at: number, mask: number) => {
+        v.setUint16(at, 1, true);
+        v.setUint32(at + 2, mask, true);
     };
     const wants = (rel: number) => relationship === RELATION_ALL || relationship === rel;
 
-    for (const rel of [RELATION_PROCESSOR_CORE, RELATION_PROCESSOR_PACKAGE]) {
-        if (!wants(rel)) continue;
-        add(rel, PROCESSOR_RELATIONSHIP_SIZE, (v, at) => {
-            v.setUint16(at + 22, 1, true);            // GroupCount
-            groupAffinity(v, at + 24);
-        });
-    }
-    if (wants(RELATION_NUMA_NODE) || relationship === RELATION_NUMA_NODE_EX) {
-        add(RELATION_NUMA_NODE, NUMA_NODE_RELATIONSHIP_SIZE, (v, at) => {
-            v.setUint32(at, 0, true);                 // NodeNumber
-            v.setUint16(at + 22, 1, true);            // GroupCount
-            groupAffinity(v, at + 24);
-        });
+    for (const { kind, mask, cache } of processorRelations()) {
+        if (!wants(kind) && !(kind === RELATION_NUMA_NODE && relationship === RELATION_NUMA_NODE_EX)) continue;
+        if (cache) {
+            add(kind, CACHE_RELATIONSHIP_SIZE, (v, at) => {
+                writeCacheDescriptor(v, at, cache);
+                oneGroup(v, at + 30, mask);
+            });
+        } else {
+            // The node number and the flags are zero.
+            add(kind, kind === RELATION_NUMA_NODE ? NUMA_NODE_RELATIONSHIP_SIZE : PROCESSOR_RELATIONSHIP_SIZE,
+                (v, at) => oneGroup(v, at + 22, mask));
+        }
     }
     if (wants(RELATION_GROUP)) {
         add(RELATION_GROUP, GROUP_RELATIONSHIP_SIZE, (v, at) => {
@@ -390,7 +389,7 @@ function initVistaSystem(): Record<string, ThunkImplementation> {
             sched.setLastError(ERROR_INVALID_PARAMETER);
             return { value: 0, stackCleanup: 12 };
         }
-        const records = relationship === RELATION_CACHE ? new Uint8Array(0) : buildProcessorRecords(relationship);
+        const records = buildProcessorRecords(relationship);
         Mem.writeUint32(lengthPtr, records.length);
         if (capacity < records.length || (records.length > 0 && !buffer)) {
             sched.setLastError(ERROR_INSUFFICIENT_BUFFER);

@@ -81,6 +81,28 @@ describe("with two processors", () => {
         expect(call("GetCurrentProcessorNumber")).toBe(1);
     });
 
+    test("each processor is a core with first-level caches of its own", () => {
+        const LENGTH = 0x2000, BUFFER = 0x2100, CORE = 0, NUMA = 1, CACHE = 2, PACKAGE = 3;
+        view.setUint32(LENGTH, 0x1000, true);
+        expect(call("GetLogicalProcessorInformation", BUFFER, LENGTH)).toBe(1);
+        const entries = Array.from({ length: view.getUint32(LENGTH, true) / 24 }, (_, i) => BUFFER + 24 * i)
+            .map(at => [view.getUint32(at + 4, true), view.getUint32(at, true), view.getUint32(at + 12, true)]);
+        const expected = [
+            [CORE, 1, 0], [CACHE, 1, 32768], [CACHE, 1, 32768], [CORE, 2, 0], [CACHE, 2, 32768], [CACHE, 2, 32768],
+            [CACHE, 3, 4 << 20], [PACKAGE, 3, 0], [NUMA, 3, 0],
+        ];
+        expect(entries).toEqual(expected);
+
+        view.setUint32(LENGTH, 0x1000, true);
+        expect(call("GetLogicalProcessorInformationEx", 0xffff, BUFFER, LENGTH)).toBe(1);
+        const records: number[][] = [];
+        for (let at = BUFFER; at < BUFFER + view.getUint32(LENGTH, true); at += view.getUint32(at + 4, true)) {
+            const kind = view.getUint32(at, true), cache = kind === CACHE;
+            if (kind <= PACKAGE) records.push([kind, view.getUint32(at + (cache ? 40 : 32), true), cache ? view.getUint32(at + 12, true) : 0]);
+        }
+        expect(records).toEqual(expected);
+    });
+
     test("SetThreadGroupAffinity is about the same mask", () => {
         mem.fill(0, GROUP, GROUP + 0x40);
         view.setUint32(GROUP, 2, true);
