@@ -377,6 +377,14 @@ export class VirtualFileSystem {
         return this.overlay?.pendingWriteCount() ?? 0;
     }
 
+    overlayWriteProgress(): number {
+        return this.overlay?.writeProgress ?? 0;
+    }
+
+    unsavedOverlayFiles(): string[] {
+        return this.overlay?.unsavedFiles() ?? [];
+    }
+
     /**
      * Open the writable overlay for a game's container (bottleship/games/<containerDir>/overlay/).
      * On a game switch (different gameId) the previous overlay is closed and re-rooted, so game B
@@ -2590,6 +2598,8 @@ class OpfsOverlay {
      * write→close→read ordering holds despite the async commit.
      */
     private pendingFlushes = new Map<string, Promise<void>>();
+    writeProgress = 0;
+    private failedCommits = new Map<string, string>();
     /**
      * Paths whose pendingFlushes commit is currently ON THE STACK. That commit awaits the
      * entry's flushInFlight, which reaches ensureWriter — whose lock-conflict recovery
@@ -2636,6 +2646,11 @@ class OpfsOverlay {
     /** Overlay paths with writes buffered or still being committed to OPFS. */
     pendingWriteCount(): number {
         return new Set([...this.writerCache.keys(), ...this.pendingFlushes.keys()]).size;
+    }
+
+    unsavedFiles(): string[] {
+        return [...new Set([...this.writerCache.keys(), ...this.pendingFlushes.keys(), ...this.failedCommits.keys()])]
+            .map(key => this.entries.get(key)?.path ?? this.failedCommits.get(key) ?? key);
     }
 
     setPolicy(policy: PathPolicy): void { this.policy = policy; }
@@ -3569,6 +3584,7 @@ class OpfsOverlay {
             };
             entry.queue = entry.queue.then(doFlush, doFlush);
             await entry.queue;
+            this.writeProgress++;
         })();
 
         entry.flushInFlight = run;
@@ -3616,6 +3632,7 @@ class OpfsOverlay {
             if (this.writerCache.get(key) !== cacheEntry) return; // superseded by a newer writer
 
             this.committingPaths.add(key);
+            let failed = false;
             try {
                 if (cacheEntry.flushTimer !== null) {
                     clearTimeout(cacheEntry.flushTimer);
@@ -3635,6 +3652,7 @@ class OpfsOverlay {
                     try {
                         await cacheEntry.flushInFlight;
                     } catch (e) {
+                        failed = true;
                         Logger.warn(LogCategory.SYSTEM, `OPFS: flushFile("${path}") in-flight buffer flush failed: ${e}`);
                     }
                 }
@@ -3678,9 +3696,13 @@ class OpfsOverlay {
                         }
                     }
                 } catch (e) {
+                    failed = true;
                     Logger.warn(LogCategory.SYSTEM, `OPFS: flushFile("${path}") commit failed: ${e}`);
                 }
             } finally {
+                if (failed) this.failedCommits.set(key, path);
+                else this.failedCommits.delete(key);
+                this.writeProgress++;
                 this.committingPaths.delete(key);
             }
         })();
@@ -3799,6 +3821,7 @@ class OpfsOverlay {
         const existing = this.entries.get(key);
         if (!existing || existing.kind !== "file") return false;
         await this.settleWritesBeforeDelete(path);
+        this.failedCommits.delete(key);
         this.closeSyncHandle(path);
         try {
             await this.removePhysicalEntry(path, "file");

@@ -3,6 +3,7 @@ import { comApartments } from "./com/apartment";
 
 import { Process } from "./process";
 import { stopChildProcesses, hasChildSession } from "./child-process";
+import { settleWhileMoving, settleWithin } from "./child-vfs";
 import { finishProcessNetworkLifetime } from "./process-network";
 import { finishProcessIpcLifetime } from "./process-ipc";
 import { WindowManager } from "../runtime/windowing/window-manager";
@@ -566,9 +567,8 @@ export class System {
         return fault;
     }
 
-    /** Ceiling on the exit-time durability barrier — a stuck OPFS writer must not
-     *  strand the host's exit dialog behind a promise that never settles. */
-    private static readonly EXIT_FLUSH_BUDGET_MS = 3000;
+    /** The network goodbye is a courtesy and is given up on; the guest's writes are not. */
+    private static readonly EXIT_NETWORK_BUDGET_MS = 3000;
     private exitNotified = false;
     public onProcessExit: ((payload: Record<string, unknown>) => void) | null = null;
 
@@ -642,23 +642,32 @@ export class System {
         // page reload that serves it is exactly the teardown that drops buffered
         // writes, so the barrier still runs; only the host dialog is suppressed.
         const notifyHost = !this.isReExecPending;
-        let posted = false;
-        const post = (): void => {
-            if (posted || !notifyHost || !currentLifetime()) return;
-            posted = true;
+        const post = (loss: { unsavedFiles?: string[]; flushStalled?: boolean }): void => {
+            if (!notifyHost || !currentLifetime()) return;
             try {
                 (self as unknown as { postMessage: (m: unknown) => void })
-                    .postMessage({ type: "process_exit", ...payload });
+                    .postMessage({ type: "process_exit", ...payload, ...loss });
             } catch { /* not in a worker context (tests) — ignore */ }
         };
-        const budget = setTimeout(() => {
-            Logger.warn(LogCategory.SYSTEM,
-                `process exit: flushAll did not drain within ${System.EXIT_FLUSH_BUDGET_MS}ms — notifying host anyway`);
-            post();
-        }, System.EXIT_FLUSH_BUDGET_MS) as unknown as number;
-        Promise.all([childrenStopped.then(() => this.cleanupProcessFilesQuietly()).then(() => this.drainDurableState()), networkFinished])
-            .catch((e) => Logger.warn(LogCategory.SYSTEM, `process exit: flushAll failed: ${e}`))
-            .then(() => { clearTimeout(budget); post(); });
+        void Promise.all([
+            this.settleDurableState('process exit', childrenStopped.then(() => this.cleanupProcessFilesQuietly())),
+            settleWithin(networkFinished, System.EXIT_NETWORK_BUDGET_MS),
+        ]).then(([loss]) => post(loss));
+    }
+
+    async settleDurableState(what: string, before: Promise<unknown>): Promise<{ unsavedFiles?: string[]; flushStalled?: boolean }> {
+        const fs = this.fileSystem;
+        const progress = () => fs.overlayWriteProgress();
+        if (await settleWhileMoving(before, progress))
+            Logger.warn(LogCategory.SYSTEM, `${what}: process cleanup stopped making progress — saving what is here`);
+        const drained = this.drainDurableState()
+            .catch(e => Logger.warn(LogCategory.SYSTEM, `${what}: flushAll failed: ${e}`));
+        const flushStalled = await settleWhileMoving(drained, progress);
+        const unsavedFiles = fs.unsavedOverlayFiles();
+        if (!flushStalled && !unsavedFiles.length) return {};
+        Logger.error(LogCategory.SYSTEM, `${what}: ${flushStalled ? 'flushAll stopped making progress' : 'OPFS refused writes'} — ` +
+            `${unsavedFiles.length} file(s) not saved: ${unsavedFiles.slice(0, 20).join(', ')}`);
+        return { unsavedFiles, ...(flushStalled ? { flushStalled } : {}) };
     }
 
     /** Everything the guest wrote that is still only in memory: the overlay's debounced

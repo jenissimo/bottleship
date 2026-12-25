@@ -528,8 +528,6 @@ let pendingReExecImage: string | null = null;
 let pendingReExecPatches: GuestImagePatch[] | null = null;
 /** Named kernel objects the launcher held open when it started the game — see adoptNamedObjects. */
 let pendingInheritedObjects: NamedObjectSpec[] | null = null;
-/** How long a re-exec waits for the VFS to become durable before restarting regardless. */
-const REEXEC_FLUSH_BUDGET_MS = 3000;
 /** Restart requests seen in THIS worker session, newest last — see requestSelfReExec. */
 const reExecRequests: Array<{ n: number; image: string; commandLine: string; patches: number; caller: string[] }> = [];
 let reExecRequestCount = 0;
@@ -2585,21 +2583,12 @@ const requestSelfReExec = (commandLine: string, imagePath?: string, imagePatches
     // path's durability barrier never runs for it. A launcher's whole job is often to write
     // something the game then reads (a detected-hardware profile, a settings file); handing
     // the game a half-written file is worse than not writing it, because a short read looks
-    // like valid-but-empty data. Bounded: a stuck flush must not strand the restart.
+    // like valid-but-empty data. Only a flush that stands still is given up on.
     const post = (): void => self.postMessage({
       type: "reexec", args: commandLine, url: payload.url, image: pendingReExecImage,
       patches: pendingReExecPatches, inherited: pendingInheritedObjects,
     });
-    let posted = false;
-    const once = (): void => { if (!posted) { posted = true; post(); } };
-    const budget = setTimeout(() => {
-      Logger.warn(LogCategory.SYSTEM,
-        `[ReExec] flushAll did not drain within ${REEXEC_FLUSH_BUDGET_MS}ms — restarting anyway`);
-      once();
-    }, REEXEC_FLUSH_BUDGET_MS);
-    stopChildProcesses().then(() => System.getInstance().drainDurableState())
-      .catch((e) => Logger.warn(LogCategory.SYSTEM, `[ReExec] flushAll failed: ${e}`))
-      .then(() => { clearTimeout(budget); once(); });
+    void System.getInstance().settleDurableState('[ReExec]', stopChildProcesses()).then(post);
     return true;
   }
 
