@@ -35,7 +35,7 @@
  *   --width  <n>          Screen width  (default: 640)
  *   --height <n>          Screen height (default: 480)
  *   --bpp    <n>          Bits per pixel (default: 16)
- *   --ram    <n>          RAM in MB (default: 64)
+ *   --ram    <n>          RAM in MB (default: 64; the guest gets 1536 at least)
  *   --os     win95|win98|winnt|win2k|winxp  OS version preset (default: win98)
  *   --reg-hive  HKLM|HKCU      Registry hive for InstallPath key (default: HKLM)
  *   --reg-path  <str>     Registry key path, backslash-separated (default: none)

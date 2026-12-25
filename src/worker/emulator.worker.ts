@@ -2272,11 +2272,11 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
       ddraw.updateDisplayFromConfig();
     }
 
-    // Warn if RAM override is specified but v86 is already initialized
-    if (bundle.manifest.emulator?.memory?.ram !== undefined && system.process) {
+    // Only a new CPU can have more memory.
+    if (system.process && EmulatorConfig.getInstance().memory.ram > system.process.getCurrentMemory().length) {
       Logger.warn(
         LogCategory.SYSTEM,
-        `EmulatorConfig: RAM override specified in manifest (${(bundle.manifest.emulator.memory.ram / 1024 / 1024).toFixed(0)} MB) but v86 is already initialized. RAM can only be set at v86 initialization time.`
+        `EmulatorConfig: the running CPU has less than the ${EmulatorConfig.getInstance().memory.ram / 1024 / 1024} MB of RAM from the manifest`
       );
     }
 
