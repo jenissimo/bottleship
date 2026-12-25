@@ -239,10 +239,10 @@ describe('D3D8 Present with rectangles', () => {
     test('the composite is one of the surfaces the device owns, and comes back after a device loss', async () => {
         const r = await presentWith([sub]);
         const inner = r.adapter as unknown as {
-            presentComposite: RenderSurface; rtOverride: null; texSurfaces: Map<number, RenderSurface>;
+            presentComposite: RenderSurface; rtOverride: null; texSurfaces: Map<number, RenderSurface>; surfaces: Map<number, RenderSurface>;
             ownedSurfaces(): Iterable<{ state: RenderSurface }>;
         };
-        inner.rtOverride = null; inner.texSurfaces = new Map();
+        inner.rtOverride = null; inner.texSurfaces = new Map(); inner.surfaces = new Map();
         const owned = [...inner.ownedSurfaces()].map(o => o.state);
         expect(owned).toContain(inner.presentComposite);
         // What the device-loss walk does to every owned surface.

@@ -67,7 +67,7 @@ describe("stage sampler identity for the bind-group fast paths", () => {
         const src = readFileSync(
             "src/worker/backends/webgpu/ddraw/ddraw-backend-executor.ts", "utf8");
         expect(src).toContain("sp.mipLodBiasBits = stages.mipLodBiasBits[s];");
-        expect(src).toContain("sp.maxMipLevel = stages.maxMipLevel[s];");
+        expect(src).toContain("sp.maxMipLevel = Math.max(stages.maxMipLevel[s],");
         expect(src).toContain("sp.borderColor = stages.borderColor[s];");
     });
 });

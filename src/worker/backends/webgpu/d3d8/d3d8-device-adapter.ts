@@ -40,7 +40,9 @@ import { frameProfiler } from '../../../core/frame-profiler';
 import { profiler } from '../../../core/profiler';
 import { statsOverlay } from '../../../core/stats-overlay';
 import { WebGPUBackend } from '../webgpu-backend';
-import { alignUploadRange, noteBufferUpload, noteGuestBufferWrite } from '../buffer-upload';
+import { alignUploadRange, noteBufferUpload, noteGuestBufferWrite, noteUploadReason } from '../buffer-upload';
+import { PassBufferReads, SpareBuffers } from '../pass-buffer-reads';
+import { D3DLOCK_DISCARD, D3DLOCK_NOOVERWRITE } from '../../../modules/d3d-common/lock-flags';
 import { EmulatorConfig } from '../../../core/emulator-config-manager';
 import { getOverlayCompositePlan } from '../../../modules/user32/dialog-overlay';
 import { getVideoPlanePlan, notifyVideoPlaneComposited } from '../../../video/video-plane-policy';
@@ -177,6 +179,10 @@ import { D3D8TwinArena } from './d3d8-twin-arena';
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
 const D3DPT_TRIANGLEFAN = 6;
+const D3DUSAGE_DYNAMIC = 0x200;
+
+/** Replaced buffer copies one batch may hold; a Lock that finds more submits the batch first. */
+const REPLACED_BYTES_MAX = 32 * 1024 * 1024;
 
 // D3D transform types
 const D3DTS_VIEW       = 2;
@@ -457,8 +463,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private programmable: D3D8ProgrammableRenderer | null = null;
     /** The device has the programmable link (a WebGPU backend to run it on). */
     readonly programmableLinkAvailable: boolean;
-    private vbGpuBuffers = new Map<number, GPUBuffer>();
-    private ibGpuBuffers = new Map<number, GPUBuffer>();
+    private vbGpuBuffers = new Map<number, RetainedBuffer>();
+    private ibGpuBuffers = new Map<number, RetainedBuffer>();
+    /** What the recorded programmable draws read, and the buffers they alone still use: an
+     *  upload reaches the queue at once, the draws only when their batch is submitted. */
+    private passReads = new PassBufferReads();
+    private spareBuffers = new SpareBuffers(REPLACED_BYTES_MAX);
     /**
      * Byte range of each retained buffer the guest has rewritten since its last upload.
      * D3D8 hands the guest a pointer to its own memory. A writable Lock marks the upload range.
@@ -552,6 +562,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     readonly vbData = new Map<number, D3D8VertexBufferRecord>();
     readonly ibData = new Map<number, D3D8IndexBufferRecord>();
     readonly texSurfaces = new Map<number, DirectDrawSurfaceState>();
+    /** The level a texture with a LOD above 0 is sampled from. */
+    private readonly lodSurfaces = new Map<number, DirectDrawSurfaceState>();
     
     // Lighting state
     private material: D3DMaterial7Data = createDefaultMaterial();
@@ -601,6 +613,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     private dropDeviceDerivedState(): void {
         this.vbGpuBuffers.clear();
         this.ibGpuBuffers.clear();
+        this.passReads = new PassBufferReads();
+        this.spareBuffers.drop();
         this.programmable?.onDeviceLost();
     }
 
@@ -695,6 +709,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (this.presentComposite) yield { state: this.presentComposite };
         if (this.frontBufferCopy) yield { state: this.frontBufferCopy };
         for (const surf of this.texSurfaces.values()) yield { state: surf };
+        // Mip levels a LOD brought in and targets not set at the moment have textures too.
+        for (const surf of this.surfaces.values()) if (typeof surf !== "number") yield { state: surf };
     }
 
     /** Surface all draws/clears target right now (SetRenderTarget override or back buffer). */
@@ -878,7 +894,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     }
 
     submitProgrammablePending(): void {
-        if (!this.programmable || !this.programmable.hasPendingWork()) return;
+        if (!this.programmable) return;
+        if (!this.programmable.hasPendingWork()) {
+            this.closeBufferPass();
+            return;
+        }
         // GUEST-ORDER SUBMIT: FFP draws accumulate in the ddraw executor's currentEncoder
         // (submitted LATE at flush()/present), while the programmable batch runs through
         // D3D9BackendExecutor.execute() which creates its OWN encoder and submits it
@@ -896,6 +916,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             this.renderer.flush();
         }
         this.programmable.flush(this);
+        this.closeBufferPass();
+    }
+
+    /** No recorded draw waits any more: an upload from here on is ordered after all of them. */
+    private closeBufferPass(): void {
+        this.passReads.nextPass();
+        this.spareBuffers.passClosed(destroyBuffer);
     }
 
     private getGpuDevice(): GPUDevice | null {
@@ -906,8 +933,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         return null;
     }
 
-    /** Mark a retained buffer's rewritten range; `size` 0 means "to the end" (D3D8 Lock). */
-    markBufferDirty(kind: "vb" | "ib", ptr: number, offset: number, size: number, totalSize: number): void {
+    /** Mark a retained buffer's rewritten range; `size` 0 means "to the end" (D3D8 Lock).
+     *  `flags` are the Lock's D3DLOCK_* flags. */
+    markBufferDirty(kind: "vb" | "ib", ptr: number, offset: number, size: number, totalSize: number, flags = 0): void {
         let end = size > 0 ? Math.min(offset + size, totalSize) : totalSize;
         if (end <= offset) return;
         if (kind === "vb") d3d8Census.vbLockWriteBytes += end - offset;
@@ -936,6 +964,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
         this.invalidateGeometryVersion(kind, ptr);
+        const retained = (kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers).get(ptr);
+        if (retained) {
+            // DISCARD and NOOVERWRITE mean something on a dynamic buffer only.
+            this.noteRewrite(retained, offset, end, totalSize, (resource?.usage ?? 0) & D3DUSAGE_DYNAMIC ? flags : 0);
+        }
         const map = kind === "vb" ? this.vbDirty : this.ibDirty;
         const cur = map.get(ptr);
         if (cur && cur.end > cur.start) {
@@ -946,9 +979,21 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         }
     }
 
+    /** Decide whether the upload after a writable Lock may write over the GPU copy. A draw reads
+     *  the bytes that were there when it was called, so it may not when a recorded draw reads
+     *  them. NOOVERWRITE promises to leave those alone. */
+    private noteRewrite(retained: RetainedBuffer, start: number, end: number, size: number, flags: number): void {
+        if ((flags & D3DLOCK_NOOVERWRITE) !== 0) return;
+        if (this.spareBuffers.retiredBytes >= REPLACED_BYTES_MAX) this.submitProgrammablePending();
+        if ((flags & D3DLOCK_DISCARD) !== 0) retained.rewrite = "discard";
+        else if (retained.rewrite === "none" && this.passReads.overlaps(retained.row, start, end, size)) retained.rewrite = "plain";
+    }
+
     /** Buffer created or re-created: nothing on the GPU corresponds to it yet. */
     markBufferAllDirty(kind: "vb" | "ib", ptr: number, totalSize: number): void {
         this.invalidateGeometryVersion(kind, ptr);
+        const retained = (kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers).get(ptr);
+        if (retained) retained.rewrite = "plain";
         (kind === "vb" ? this.vbDirty : this.ibDirty).set(ptr, { start: 0, end: totalSize });
     }
 
@@ -1133,8 +1178,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.submitProgrammablePending();
 
         const gpuBuffers = kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers;
-        gpuBuffers.get(ptr)?.destroy();
-        gpuBuffers.delete(ptr);
+        const retained = gpuBuffers.get(ptr);
+        if (retained) {
+            retained.gpu.destroy();
+            this.passReads.release(retained.row);
+            gpuBuffers.delete(ptr);
+        }
         this.invalidateGeometryVersion(kind, ptr);
         const resource = (kind === "vb" ? this.vbData : this.ibData).get(ptr);
         if (resource) {
@@ -1153,57 +1202,73 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         }
     }
 
-    private ensureVbGpuBuffer(vbPtr: number, size: number): GPUBuffer | null {
-        const device = this.getGpuDevice();
-        if (!device) return null;
-        let buf = this.vbGpuBuffers.get(vbPtr);
-        if (!buf || size > ((buf as GPUBuffer & { __size?: number }).__size ?? 0)) {
-            buf?.destroy();
-            buf = device.createBuffer({
-                size: Math.max(16, (size + 3) & ~3),
-                usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-            });
-            (buf as GPUBuffer & { __size?: number }).__size = size;
-            this.vbGpuBuffers.set(vbPtr, buf);
-            this.markBufferAllDirty("vb", vbPtr, size);
+    private ensureGpuBuffer(kind: "vb" | "ib", ptr: number, size: number, device: GPUDevice): RetainedBuffer {
+        const buffers = kind === "vb" ? this.vbGpuBuffers : this.ibGpuBuffers;
+        const gpuSize = Math.max(16, (size + 3) & ~3);
+        let retained = buffers.get(ptr);
+        if (retained && retained.gpu.size >= gpuSize) return retained;
+        if (retained) {
+            this.replaceGpuBuffer(retained, gpuSize, device);
+        } else {
+            const usage = (kind === "vb" ? GPUBufferUsage.VERTEX : GPUBufferUsage.INDEX) | GPUBufferUsage.COPY_DST;
+            retained = { gpu: this.spareBuffers.take(device, gpuSize, usage), row: this.passReads.claim(), rewrite: "none" };
+            buffers.set(ptr, retained);
         }
-        return buf;
+        this.markBufferAllDirty(kind, ptr, size);
+        return retained;
     }
 
-    private ensureIbGpuBuffer(ibPtr: number, size: number): GPUBuffer | null {
-        const device = this.getGpuDevice();
-        if (!device) return null;
-        let buf = this.ibGpuBuffers.get(ibPtr);
-        if (!buf || size > ((buf as GPUBuffer & { __size?: number }).__size ?? 0)) {
-            buf?.destroy();
-            buf = device.createBuffer({
-                size: Math.max(16, (size + 3) & ~3),
-                usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-            });
-            (buf as GPUBuffer & { __size?: number }).__size = size;
-            this.ibGpuBuffers.set(ibPtr, buf);
-            this.markBufferAllDirty("ib", ibPtr, size);
-        }
-        return buf;
+    /** Leave the GPU buffer to the draws recorded so far and take another one. */
+    private replaceGpuBuffer(retained: RetainedBuffer, gpuSize: number, device: GPUDevice): void {
+        const old = retained.gpu;
+        this.spareBuffers.retire(old);
+        retained.gpu = this.spareBuffers.take(device, gpuSize, old.usage);
+        this.passReads.forget(retained.row);
     }
 
     /**
-     * Copy the rewritten range of a retained buffer out of guest memory. Callers invoke this
-     * once per draw per bound buffer, so an unchanged buffer must cost nothing: the range is
-     * consumed here and only a fresh Lock refills it.
+     * The GPU buffer a draw binds, with the guest's bytes in it, for a draw that reads
+     * `readStart`..`readEnd`. Callers invoke this once per draw per bound buffer, so an
+     * unchanged buffer must cost nothing: the rewritten range is consumed here and only a
+     * fresh Lock refills it. Null when there is no GPU device.
      */
     private uploadRetained(
-        kind: "vb" | "ib", buf: GPUBuffer, ptr: number, guestPtr: number, size: number, mem: Uint8Array,
-    ): void {
+        kind: "vb" | "ib", ptr: number, record: D3D8VertexBufferRecord | D3D8IndexBufferRecord,
+        readStart: number, readEnd: number, mem: Uint8Array,
+    ): GPUBuffer | null {
         const device = this.getGpuDevice();
-        if (!device) return;
-        const map = kind === "vb" ? this.vbDirty : this.ibDirty;
-        const dirty = map.get(ptr);
-        if (!dirty || dirty.end <= dirty.start) return;
-        const { offset, length } = alignUploadRange(dirty.start, Math.min(dirty.end, size), buf.size);
-        dirty.start = 0;
-        dirty.end = 0;
-        if (length === 0) return;
+        if (!device) return null;
+        const retained = this.ensureGpuBuffer(kind, ptr, record.size, device);
+        const dirty = (kind === "vb" ? this.vbDirty : this.ibDirty).get(ptr);
+        if (dirty && dirty.end > dirty.start) {
+            const written = dirty.end - dirty.start;
+            let whole = false;
+            if (retained.rewrite !== "none" && this.passReads.any(retained.row)) {
+                this.replaceGpuBuffer(retained, retained.gpu.size, device);
+                // DISCARD leaves undefined what the guest did not write; a plain Lock keeps it.
+                whole = retained.rewrite === "plain";
+                if (whole) {
+                    dirty.start = 0;
+                    dirty.end = record.size;
+                }
+            }
+            const bytes = this.writeRetained(retained.gpu, dirty.start, dirty.end, record, mem, device);
+            noteUploadReason("d3d8", bytes, whole ? "wholeRenamed" : "dirtySpan", written);
+            retained.rewrite = "none";
+            dirty.start = 0;
+            dirty.end = 0;
+        }
+        this.passReads.note(retained.row, readStart, readEnd, record.size);
+        return retained.gpu;
+    }
+
+    /** Copy `start`..`end` of a buffer out of guest memory; the bytes written. */
+    private writeRetained(
+        buf: GPUBuffer, start: number, end: number, { guestPtr, size }: { guestPtr: number; size: number },
+        mem: Uint8Array, device: GPUDevice,
+    ): number {
+        const { offset, length } = alignUploadRange(start, Math.min(end, size), buf.size);
+        if (length === 0) return 0;
         // Rounding the range up to a 4-byte boundary can reach past the guest allocation by
         // up to 3 bytes; those are padding the GPU buffer has room for but guest memory may
         // not, so copy what exists and zero the rest rather than reading out of bounds.
@@ -1216,20 +1281,15 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             device.queue.writeBuffer(buf, offset, padded);
         }
         noteBufferUpload("d3d8", length, offset === 0 && length >= size);
+        return length;
     }
 
-    private uploadVb(vbPtr: number, guestPtr: number, size: number, mem: Uint8Array): GPUBuffer | null {
-        const buf = this.ensureVbGpuBuffer(vbPtr, size);
-        if (!buf) return null;
-        this.uploadRetained("vb", buf, vbPtr, guestPtr, size, mem);
-        return buf;
+    private uploadVb(vbPtr: number, vb: D3D8VertexBufferRecord, readStart: number, readEnd: number, mem: Uint8Array): GPUBuffer | null {
+        return this.uploadRetained("vb", vbPtr, vb, readStart, readEnd, mem);
     }
 
-    private uploadIb(ibPtr: number, guestPtr: number, size: number, mem: Uint8Array): GPUBuffer | null {
-        const buf = this.ensureIbGpuBuffer(ibPtr, size);
-        if (!buf) return null;
-        this.uploadRetained("ib", buf, ibPtr, guestPtr, size, mem);
-        return buf;
+    private uploadIb(ibPtr: number, ib: D3D8IndexBufferRecord, readStart: number, readEnd: number, mem: Uint8Array): GPUBuffer | null {
+        return this.uploadRetained("ib", ibPtr, ib, readStart, readEnd, mem);
     }
 
     /** Transient index buffer for CPU-expanded D3DPT_TRIANGLEFAN draws (see resolveD3D8Topology /
@@ -1399,8 +1459,22 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const ptr = texComPtr >>> 0;
         if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: ptr }); return; }
         if (stage >= 0 && stage < 8) {
-            this.textures[stage] = ptr === 0 ? null : (this.texSurfaces.get(ptr) ?? null);
+            this.textures[stage] = ptr === 0 ? null : (this.lodSurfaces.get(ptr) ?? this.texSurfaces.get(ptr) ?? null);
             this.textureHandles[stage] = ptr;
+        }
+    }
+
+    /** IDirect3DBaseTexture8::SetLOD on a managed texture: `levelSurfaceId` is the most detailed
+     *  level a draw may sample. The smaller levels are surfaces of their own, not mips of the
+     *  full-size one, so a draw binds that level. */
+    setTextureLod(texPtr: number, levelSurfaceId: number): void {
+        const ptr = texPtr >>> 0;
+        const level = this.surfaceById(levelSurfaceId);
+        if (!level || !this.texSurfaces.has(ptr)) return;
+        if (level === this.texSurfaces.get(ptr)) this.lodSurfaces.delete(ptr);
+        else this.lodSurfaces.set(ptr, level);
+        for (let stage = 0; stage < 8; stage++) {
+            if ((this.textureHandles[stage]! >>> 0) === ptr) this.textures[stage] = level;
         }
     }
 
@@ -1431,6 +1505,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
         this.texSurfaces.delete(ptr);
+        this.lodSurfaces.delete(ptr);
         this.invalidateTextureComPtr(ptr);
     }
 
@@ -2726,10 +2801,12 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     /** GPU bindings for the streams ≥ 1 validateExtraStreams resolved. Offsets follow stream
      *  0's convention: firstVertex × per-stream stride, and the size runs from that offset — the
      *  origin the executor's vertex-range guard compares against, which owns the rule for a
-     *  stream too SHORT for the draw. Null when an upload found no GPU device. */
+     *  stream too SHORT for the draw. `vertexCount` is what the draw reads from there. Null when
+     *  an upload found no GPU device. */
     private collectExtraStreamBindings(
         vsObj: D3D8VsObject,
         firstVertex: number,
+        vertexCount: number,
         mem: Uint8Array,
     ): StreamVertexBinding[] | null {
         const extraVb = this.drawPlan.extraVb;
@@ -2739,7 +2816,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             const src = this.streamSources[s];
             const stride = src.stride > 0 ? src.stride : (vsObj.streamStrides[s] ?? 0);
             if (stride <= 0) return null;
-            const gpu = this.uploadVb(src.vb, vb.guestPtr, vb.size, mem);
+            const gpu = this.uploadVb(src.vb, vb, firstVertex * stride, (firstVertex + vertexCount) * stride, mem);
             if (!gpu) return null;
             return { buffer: gpu, offset: 0, size: vb.size, stride };
         }, firstVertex);
@@ -3146,10 +3223,11 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
-            const gpuBuffer = this.uploadVb(this.streamSources[0].vb, vb.guestPtr, vb.size, mem);
+            const gpuBuffer = this.uploadVb(this.streamSources[0].vb, vb,
+                vertexByteOffset, vertexByteOffset + vertexCount * sourceStride, mem);
             if (!gpuBuffer) return;
             const extraStreams = this.collectExtraStreamBindings(
-                this.shaders.getActiveVs()!, startVertex, mem,
+                this.shaders.getActiveVs()!, startVertex, vertexCount, mem,
             );
             if (extraStreams === null) return;
             const { topology, needsFanExpansion, isLineOrPoint } = resolveD3D8Topology(primitiveType);
@@ -3295,7 +3373,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             });
             device.queue.writeBuffer(gpuBuffer, 0, mem.buffer, mem.byteOffset + dataPtr, byteSize);
             const extraStreams = this.collectExtraStreamBindings(
-                this.shaders.getActiveVs()!, 0, mem,
+                this.shaders.getActiveVs()!, 0, vertexCount, mem,
             );
             if (extraStreams === null) { gpuBuffer.destroy(); return; }
             const { topology, needsFanExpansion } = resolveD3D8Topology(primitiveType);
@@ -3479,11 +3557,13 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
-            const vbGpu = this.uploadVb(this.streamSources[0].vb, vb.guestPtr, vb.size, mem);
-            const ibGpu = this.uploadIb(this.indexIB, ib.guestPtr, ib.size, mem);
+            const vbGpu = this.uploadVb(this.streamSources[0].vb, vb,
+                baseVertexByteOffset + (minIndex >>> 0) * sourceStride, baseVertexByteOffset + vertexRangeCount * sourceStride, mem);
+            const ibGpu = this.uploadIb(this.indexIB, ib,
+                indexByteOffset, indexByteOffset + indexCount * (indexIsUint32 ? 4 : 2), mem);
             if (!vbGpu || !ibGpu) return;
             const extraStreams = this.collectExtraStreamBindings(
-                this.shaders.getActiveVs()!, this.baseVertexIndex, mem,
+                this.shaders.getActiveVs()!, this.baseVertexIndex, vertexRangeCount, mem,
             );
             if (extraStreams === null) return;
             const { topology, needsFanExpansion, isLineOrPoint } = resolveD3D8Topology(primitiveType);
@@ -3695,7 +3775,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             });
             device.queue.writeBuffer(ibGpu, 0, mem.buffer, mem.byteOffset + indexPtr, indexBytes);
             const extraStreams = this.collectExtraStreamBindings(
-                this.shaders.getActiveVs()!, 0, mem,
+                this.shaders.getActiveVs()!, 0, vertexRangeCount, mem,
             );
             if (extraStreams === null) { vbGpu.destroy(); ibGpu.destroy(); return; }
             const { topology, needsFanExpansion } = resolveD3D8Topology(primitiveType);
@@ -4324,6 +4404,18 @@ export function buildFanIndices(
 
 export interface D3D8VertexBufferRecord { guestPtr: number; size: number; fvf: number; usage: number; pool: number; internalRefs?: number; everWriteLocked?: boolean }
 export interface D3D8IndexBufferRecord { guestPtr: number; size: number; format: number; usage: number; pool: number; internalRefs?: number; everWriteLocked?: boolean }
+
+/** The GPU copy of a vertex or index buffer, which programmable draws bind in place. */
+interface RetainedBuffer {
+    gpu: GPUBuffer;
+    /** Its row in passReads. */
+    readonly row: number;
+    /** What the Locks since the last upload mean for the draws recorded before them: "plain"
+     *  rewrote bytes one of them reads, "discard" gave up the whole contents. */
+    rewrite: "none" | "plain" | "discard";
+}
+
+const destroyBuffer = (buffer: GPUBuffer): void => buffer.destroy();
 
 /** What validation resolved for the draw in flight; the GPU tail draws from it. */
 export class D3D8DrawPlan {

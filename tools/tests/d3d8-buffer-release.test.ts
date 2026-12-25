@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
+import { PassBufferReads, SpareBuffers } from "../../src/worker/backends/webgpu/pass-buffer-reads";
 import { createResourcesExports } from "../../src/worker/modules/d3d8/resources";
 import { registerFastPathD3D8Functions } from "../../src/worker/modules/d3d8/fast-path";
 import { KeyedStateBlockRecorder } from "../../src/worker/backends/webgpu/shared/state-block-recorder";
@@ -25,6 +26,7 @@ beforeEach(() => {
     } as never;
     adapter = Object.assign(Object.create(D3D8DeviceAdapter.prototype), {
         vbData: new Map(), ibData: new Map(), vbGpuBuffers: new Map(), ibGpuBuffers: new Map(),
+        passReads: new PassBufferReads(), spareBuffers: new SpareBuffers(),
         vbDirty: new Map(), ibDirty: new Map(), streamSources: [{ vb: 0, stride: 16 }, { vb: 0, stride: 32 }],
         stateBlockRecorder: new KeyedStateBlockRecorder<D3D8StateBlockEntry>(d3d8EntryKey),
         stateBlocks: new Map(), nextStateBlockToken: 1,
@@ -40,7 +42,9 @@ function buffer(kind: "vb" | "ib"): number {
     const p = createComObject(0x10000); created.push(p);
     resourceToDevice.set(p, adapter);
     adapter[kind + "Data"].set(p, { guestPtr: 0x18000, size: 64 });
-    adapter[kind + "GpuBuffers"].set(p, { destroy: () => events.push("GPU destroy") });
+    adapter[kind + "GpuBuffers"].set(p, {
+        gpu: { destroy: () => events.push("GPU destroy") }, row: adapter.passReads.claim(), rewrite: "none",
+    });
     adapter[kind + "Dirty"].set(p, { start: 0, end: 64 });
     return p;
 }

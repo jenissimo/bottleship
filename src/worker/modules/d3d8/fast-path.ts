@@ -274,7 +274,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             // The upload path keys on this mark, so a fast path that skipped it would leave
             // the buffer's new vertices on the CPU side and draw the previous frame's.
             if ((flags & D3DLOCK_READONLY) === 0) {
-                device.markBufferDirty("vb", pVB, offset, vbLock, vb.size);
+                device.markBufferDirty("vb", pVB, offset, vbLock, vb.size, flags);
             }
             return D3D_OK;
         }, { trivial: true });
@@ -298,7 +298,7 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
             const flags = view.getUint32(esp + 20, true);
             noteD3D8BufferLock(true, flags);
             if ((flags & D3DLOCK_READONLY) === 0) {
-                device.markBufferDirty("ib", pIB, offset, ibLock, ib.size);
+                device.markBufferDirty("ib", pIB, offset, ibLock, ib.size, flags);
             }
             return D3D_OK;
         }, { trivial: true });
@@ -436,8 +436,9 @@ export function registerFastPathD3D8Functions(dispatcher: HleDispatcher): void {
                     const offset = m32[(ptr + 4) >> 2]!;
                     const size = validateLockRange(buf.size, offset, m32[(ptr + 8) >> 2]!);
                     if (size === null) return;
-                    noteD3D8BufferLock(kind === 'ib', m32[(ptr + 16) >> 2]!);
-                    d.markBufferDirty(kind, pBuf, offset, size, buf.size);
+                    const flags = m32[(ptr + 16) >> 2]!;
+                    noteD3D8BufferLock(kind === 'ib', flags);
+                    d.markBufferDirty(kind, pBuf, offset, size, buf.size, flags);
                 }, GUEST_BUFFER_LOCK);
 
             // Unlock(this)

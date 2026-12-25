@@ -241,4 +241,24 @@ describe("PassBufferReads", () => {
         reads.nextPass();
         expect(reads.any(70)).toBe(false);
     });
+
+    test("bytes right behind the last read are free, bytes between two reads of one block are not", () => {
+        const reads = new PassBufferReads();
+        reads.note(0, 100, 148, 65536);
+        expect(reads.overlaps(0, 148, 196, 65536)).toBe(false);
+        expect(reads.overlaps(0, 52, 100, 65536)).toBe(false);
+        reads.note(0, 300, 348, 65536);
+        expect(reads.overlaps(0, 200, 248, 65536)).toBe(true);
+        expect(reads.overlaps(0, 348, 396, 65536)).toBe(false);
+    });
+
+    test("a released row comes back empty", () => {
+        const reads = new PassBufferReads();
+        const first = reads.claim(), second = reads.claim();
+        expect(second).not.toBe(first);
+        reads.note(first, 0, 100, 100);
+        reads.release(first);
+        expect(reads.claim()).toBe(first);
+        expect(reads.any(first)).toBe(false);
+    });
 });

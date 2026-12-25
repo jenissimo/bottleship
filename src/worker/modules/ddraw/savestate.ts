@@ -250,11 +250,13 @@ export function registerDDrawCodecs(): void {
 export function registerDDrawParticipant(host: DDrawHost): void {
     registerDDrawCodecs();
     savestateParticipants.add({
-        id: 'ddraw', version: 2, order: 60, migrations: {
+        id: 'ddraw', version: 3, order: 60, migrations: {
             1: {
                 schemaHash: '844462508bc4ae1e',
                 migrate: (v) => ({ ...(v as object), textureHandles: [], matrices: [] }),
             },
+            // v3 added the LOD of a managed texture; a surface saved without one starts at level 0.
+            2: { schemaHash: '9673b904cc729afe', migrate: (v) => v },
         }, covers: ['ddraw'], schema: DDRAW_SCHEMA as unknown as SaveValue,
         prepare: async () => { await readBackGpuLatest(host); },
         capture: () => refusing(() => captureDDrawState(host)) as unknown as SaveValue,
