@@ -14,6 +14,10 @@ import { System } from "../core/system";
 import { fpuPush } from "../core/fpu-helper";
 import { Logger, LogCategory } from "../core/logger";
 import { encodeAnsi } from "./crt-format";
+import { STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW } from "../core/cpu/divide-error";
+import { cpuViews } from "../core/cpu/cpu-views";
+import { raiseGuestException } from "../core/thunking/guest-fault";
+import { getCPU } from "../core/thunking/thunk-utils";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import type { Process } from "../core/process";
 
@@ -23,6 +27,7 @@ export interface CrtConvHost {
     readWString(ptr: number, maxChars: number): string;
     writeCString(ptr: number, value: string): void;
     writeUint16(addr: number, value: number): void;
+    hasCLocale(): boolean;
     /** Live guest address of the tolower LUT (0 until allocated) — see Msvcrt.buildCaseTables. */
     caseLowerTableAddr(): number;
     /** Live guest address of the toupper LUT (0 until allocated). */
@@ -176,6 +181,24 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
         return v < 0 ? -v : v;
     }
 
+    /** div and ldiv: div_t comes back in registers, the quotient in EAX and the remainder in EDX. */
+    const divide: ThunkImplementation = (ctx, mem, args) => {
+        const numerator = (args[0] ?? 0) | 0, denominator = (args[1] ?? 0) | 0;
+        if (denominator === 0) return raiseGuestException(ctx, mem, STATUS_INTEGER_DIVIDE_BY_ZERO, 0);
+        if (numerator === -0x80000000 && denominator === -1) return raiseGuestException(ctx, mem, STATUS_INTEGER_OVERFLOW, 0);
+        const cpu = getCPU(host.process.v86);
+        if (cpu) cpuViews(cpu).reg32[2] = numerator % denominator;
+        return (numerator / denominator) | 0;
+    };
+
+    function mbtowc(dest: number, src: number, count: number): number {
+        if (!src || !count) return 0;
+        const byte = Mem.readUint8(src) ?? 0;
+        // The "C" locale does not convert: a byte becomes the wide character with the same number.
+        if (dest) host.writeUint16(dest, host.hasCLocale() ? byte : host.readCString(src, 1).charCodeAt(0) || 0);
+        return byte ? 1 : 0;
+    }
+
     function mbstowcs(dest: number, src: number, count: number): number {
         if (!src) return 0;
         const maxChars = count >>> 0;
@@ -252,6 +275,8 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
     exports["abs"] = (ctx, mem, args) => abs(args[0] ?? 0);
     exports["labs"] = (ctx, mem, args) => abs(args[0] ?? 0);
     exports["_itoa"] = (ctx, mem, args) => ltoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
+    exports["div"] = exports["ldiv"] = divide;
+    exports["mbtowc"] = (ctx, mem, args) => mbtowc((args[0] ?? 0) >>> 0, (args[1] ?? 0) >>> 0, (args[2] ?? 0) >>> 0);
     exports["mbstowcs"] = (ctx, mem, args) => mbstowcs(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
     exports["wcstombs"] = (ctx, mem, args) => wcstombs(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
     exports["wctomb"] = (ctx, mem, args) => wctomb(args[0] ?? 0, args[1] ?? 0);

@@ -40,7 +40,7 @@ let warnedNoCtab = false;
  * the readable extent rather than abandoned — a shader near a region boundary is
  * the normal case, not a malformed pointer.
  */
-function readShaderTokens(ptr: number): Uint32Array {
+export function readShaderTokens(ptr: number): Uint32Array {
     let widest: Uint32Array | null = null;
     let count = 64;
     while (count <= MAX_SHADER_DWORDS) {

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Logger } from "../../src/worker/core/logger";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { msvcrtModule } from "../../src/worker/api/msvcrt.api";
-import { registerCrtWideIntegerExports } from "../../src/worker/modules/crt-wide-integer";
+import { registerCrtIntegerTextExports } from "../../src/worker/modules/crt-integer-text";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
@@ -33,7 +33,7 @@ beforeEach(() => {
     Mem.bind(() => mem);
     errno = 123;
     exports = {};
-    registerCrtWideIntegerExports(exports, { setErrno: e => { errno = e; } });
+    registerCrtIntegerTextExports(exports, { setErrno: e => { errno = e; } });
 });
 for (const name of ["_ltow", "_ltow_s"]) {
     test(name + " declares cdecl with 32-bit long parameters", () => {

@@ -84,6 +84,13 @@ export const advapi32Module: ModuleDescriptor = {
         makeFunc("AddAccessDeniedAce", 4),
         makeFunc("OpenProcessToken", 3),
         makeFunc("OpenThreadToken", 4),
+        makeFunc("DuplicateToken", 3),
+        makeFunc("ImpersonateSelf", 1),
+        makeFunc("RevertToSelf", 0),
+        makeFunc("AccessCheck", 8),
+        makeFunc("MapGenericMask", 2),
+        makeFunc("GetNamedSecurityInfoA", 8, { onUnimplemented: "win32Status" }),
+        makeFunc("GetNamedSecurityInfoW", 8, { onUnimplemented: "win32Status" }),
         makeFunc("GetTokenInformation", 5),
         makeFunc("RegEnumKeyA", 4),
         makeFunc("RegQueryValueA", 4),
@@ -132,7 +139,5 @@ export const advapi32Module: ModuleDescriptor = {
         makeFunc("RegisterApplicationRestart", 2, { onUnimplemented: "hresult" }),
         makeFunc("RegisterEventSourceA", 2, { onUnimplemented: "zero" }),
         makeFunc("RegisterEventSourceW", 2),
-        makeFunc("RegisterWaitForSingleObject", 6),
-        makeFunc("RegisterWaitForSingleObjectEx", 5),
     ]
 };

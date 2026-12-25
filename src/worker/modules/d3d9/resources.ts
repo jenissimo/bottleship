@@ -495,6 +495,29 @@ export const registerStandaloneSurfaceFinalizer = (ptr: number, devicePtr: numbe
     });
 };
 
+/** A render-target texture that stands in for the implicit back buffer, which is not in the texture table. */
+export const createBackBufferShadow = (device: D3D9Device, meta: { format: number; width: number; height: number }): number => {
+    const devicePtr = resolveDevicePtr(device);
+    const texVt = getVTables()['IDirect3DTexture9']?.address;
+    if (!devicePtr || !texVt) return 0;
+    const texPtr = createComObject(texVt);
+    if (device.createTexture(texPtr, meta.width, meta.height, 1, meta.format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT) === 0) {
+        releaseComRef(texPtr);
+        return 0;
+    }
+    resourceToDevice.set(texPtr, device);
+    textureMeta.set(texPtr, {
+        width: meta.width, height: meta.height, levels: 1,
+        usage: D3DUSAGE_RENDERTARGET, pool: D3DPOOL_DEFAULT, format: meta.format,
+    });
+    ensureBaseTextureState(texPtr, 1, D3DUSAGE_RENDERTARGET);
+    registerTextureFinalizer(texPtr, devicePtr);
+    return texPtr;
+};
+
+export const shadowEndpoint = (texPtr: number, meta: { width: number; height: number }) => ({
+    texturePtr: texPtr, face: -1, width: meta.width, height: meta.height, multiSampleType: 0, offscreenPlain: false,
+});
 
 export function createResourcesExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -1939,29 +1962,6 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const chain = getSwapChainForSurface(pSurface);
         return !!chain && (chain.params.flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) !== 0;
     };
-
-    const createBackBufferShadow = (device: D3D9Device, meta: { format: number; width: number; height: number }): number => {
-        const devicePtr = resolveDevicePtr(device);
-        const texVt = getVTables()['IDirect3DTexture9']?.address;
-        if (!devicePtr || !texVt) return 0;
-        const texPtr = createComObject(texVt);
-        if (device.createTexture(texPtr, meta.width, meta.height, 1, meta.format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT) === 0) {
-            releaseComRef(texPtr);
-            return 0;
-        }
-        resourceToDevice.set(texPtr, device);
-        textureMeta.set(texPtr, {
-            width: meta.width, height: meta.height, levels: 1,
-            usage: D3DUSAGE_RENDERTARGET, pool: D3DPOOL_DEFAULT, format: meta.format,
-        });
-        ensureBaseTextureState(texPtr, 1, D3DUSAGE_RENDERTARGET);
-        registerTextureFinalizer(texPtr, devicePtr);
-        return texPtr;
-    };
-
-    const shadowEndpoint = (texPtr: number, meta: { width: number; height: number }) => ({
-        texturePtr: texPtr, face: -1, width: meta.width, height: meta.height, multiSampleType: 0, offscreenPlain: false,
-    });
 
     const lockBackBuffer = (device: D3D9Device, pSurface: number, meta: { format: number; width: number; height: number },
         pLockedRect: number, pRect: number, flags: number, mem: Uint8Array): number | Promise<number> => {

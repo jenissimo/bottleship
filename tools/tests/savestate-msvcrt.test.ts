@@ -108,7 +108,7 @@ describe("msvcrt participant", () => {
         const base = played().captureSavestate();
         const values: Record<keyof MsvcrtState, unknown> = {
             randSeed: 99, envpVectorAddr: 0x7000, tmpnamBuf: 0x7100, appType: 1, userMathErrHandler: 0x408000, newHandlerPtr: 0x409000,
-            newMode: 0, strerrorBuf: 0x7200, lockTable: 0x7280, crtDbgFlag: 1, controlFpDnBits: 0, tempnamCounter: 44, exitHandlers: [0x40a000],
+            newMode: 0, strerrorBuf: 0x7200, lockTable: 0x7280, sbhThreshold: 16, signals: { handlers: [[11, 0x40b000]], purecallHandler: 0x40c000 }, crtDbgFlag: 1, controlFpDnBits: 0, tempnamCounter: 44, exitHandlers: [0x40a000],
             fdNext: 12, crtAllocations: new Uint32Array([0x600000, 8]), localeAddr: 0x7300, currentLocale: "C", lconvAddr: 0x7400,
             nextFilePtr: 0x70000020, useRealFileStructs: true,
             environment: { entries: [["A", "1"]], narrow: { ptr: 0x7500, values: [["A", 0x7506]] }, wide: { ptr: 0x7600, values: [["A", 0x760c]] } },
@@ -192,7 +192,10 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         try {
             const second = savestateParticipants.migrationFor("msvcrt", { version: 2, schemaHash: "50c26570761fd01a" });
-            expect(second!.migrate({ files: [1] })).toEqual({ files: [1], lockTable: 0 });
+            const added = { sbhThreshold: 0, signals: { handlers: [], purecallHandler: 0 } };
+            expect(second!.migrate({ files: [1] })).toEqual({ files: [1], lockTable: 0, ...added });
+            const third = savestateParticipants.migrationFor("msvcrt", { version: 3, schemaHash: "38e054dda3e267b5" });
+            expect(third!.migrate({ lockTable: 5 })).toEqual({ lockTable: 5, ...added });
             const migration = savestateParticipants.migrationFor("msvcrt", { version: 1, schemaHash: "1f2216ea6607ed22" });
             expect(migration).toBeDefined();
             const migrated = migration!.migrate({ rand: 1 } as unknown as SaveValue) as unknown as MsvcrtState;
@@ -320,7 +323,7 @@ describe("msvcrt participant", () => {
         const undo = new Msvcrt().registerSavestate();
         const schema = savestateParticipants.schemas().msvcrt;
         undo();
-        expect(schema).toEqual({ version: 3, schemaHash: "38e054dda3e267b5" });
+        expect(schema).toEqual({ version: 4, schemaHash: "b1242f7b447a004f" });
     });
 
     test("coverage names every C runtime flavour as msvcrt; the loaded-module list keeps the import names", () => {

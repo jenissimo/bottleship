@@ -24,7 +24,7 @@ function read(ptr: number, max = 32768): string {
 }
 const str = (value: string): number => { const ptr = next; next += value.length * 2 + 16; return put(ptr, value); };
 const call = (name: string, ...args: number[]): number => exports[name]!(null as never, mem, args) as number;
-import { registerCrtWideFormatExports } from "../../src/worker/modules/crt-wide-format";
+import { registerCrtBoundedFormatExports } from "../../src/worker/modules/crt-bounded-format";
 import { ArrayVaListReader, formatCLazy } from "../../src/worker/modules/crt-format";
 let quietLog: ReturnType<typeof spyOn>, quietError: ReturnType<typeof spyOn>;
 afterEach(() => { quietLog.mockRestore(); quietError.mockRestore(); });
@@ -35,7 +35,7 @@ beforeEach(() => {
     quietError = spyOn(Logger, "error").mockImplementation(() => {});
     mem = new Uint8Array(0x10000).fill(0x55); Mem.bind(() => mem);
     errno = 123; next = 0x2000; exports = {};
-    registerCrtWideFormatExports(exports, {
+    registerCrtBoundedFormatExports(exports, {
         setErrno: e => { errno = e; },
     });
 });

@@ -6,8 +6,14 @@
 import { ThunkImplementation } from '../core/thunking/thunk-dispatcher';
 import { Mem } from '../core/memory/mem-accessor';
 import { findString } from './crt-string-scan';
+import { raiseGuestAccessViolation } from '../core/thunking/guest-fault';
+import { crtFaultAddress } from './crt-guest-access';
+import { clearCrtText, NARROW, WIDE, type CrtText } from './crt-text';
+
+const EINVAL = 22;
 
 export interface CrtStringHost {
+    setErrno(code: number): void;
     readCString(ptr: number, maxLen: number): string;
     compareCString(aPtr: number, bPtr: number, ignoreCase: boolean, max: number): number;
 }
@@ -42,6 +48,36 @@ export function registerCrtStringExports(exports: Record<string, ThunkImplementa
     exports["strncmp"] = (_c, _m, a) =>
         ((a[2] ?? 0) >>> 0) === 0 ? 0 // compare zero chars → equal (compareCString treats 0 as unbounded)
             : host.compareCString(a[0] ?? 0, a[1] ?? 0, false, (a[2] ?? 0) >>> 0);
+
+    /** ASCII letters only, as in the "C" locale. */
+    const checkedCase = (form: CrtText, firstLetter: number, shift: number): ThunkImplementation => (ctx, mem, a) => {
+        const ptr = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
+        if (!ptr || !size) { host.setErrno(EINVAL); return EINVAL; }
+        const units: number[] = [];
+        while (units.length < size) {
+            const address = ptr + units.length * form.bytes, unit = form.readUnit(address);
+            if (unit === null) return raiseGuestAccessViolation(ctx, mem, crtFaultAddress(address, form.bytes, "r"), "r", 0);
+            if (unit === 0) break;
+            units.push(unit);
+        }
+        if (units.length === size) {
+            const fault = clearCrtText(ctx, mem, form, ptr);
+            if (fault) return fault;
+            host.setErrno(EINVAL);
+            return EINVAL;
+        }
+        for (const [i, unit] of units.entries()) {
+            const address = ptr + i * form.bytes;
+            if (unit >= firstLetter && unit < firstLetter + 26 && !form.writeUnit(address, unit + shift)) {
+                return raiseGuestAccessViolation(ctx, mem, crtFaultAddress(address, form.bytes, "w"), "w", 0);
+            }
+        }
+        return 0;
+    };
+    exports["_strlwr_s"] = checkedCase(NARROW, 0x41, 0x20);
+    exports["_strupr_s"] = checkedCase(NARROW, 0x61, -0x20);
+    exports["_wcslwr_s"] = checkedCase(WIDE, 0x41, 0x20);
+    exports["_wcsupr_s"] = checkedCase(WIDE, 0x61, -0x20);
 
     exports["_strupr"] = (_c, _m, a) => {
         const ptr = a[0] ?? 0;

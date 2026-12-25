@@ -42,6 +42,8 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("WaitForSingleObjectEx", 3),
         makeFunc("WaitForMultipleObjects", 4),
         makeFunc("WaitForMultipleObjectsEx", 5),
+        makeFunc("RegisterWaitForSingleObject", 6),
+        makeFunc("RegisterWaitForSingleObjectEx", 5),
         makeFunc("UnregisterWait", 1),
         makeFunc("UnregisterWaitEx", 2),
         makeFunc("SignalObjectAndWait", 4),

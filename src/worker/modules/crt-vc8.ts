@@ -25,12 +25,9 @@ export interface CrtVc8Host {
     readCString(ptr: number, maxLen: number): string;
     writeCString(ptr: number, value: string): void;
     readWString(ptr: number, maxChars: number): string;
-    writeWString(ptr: number, value: string, maxChars?: number): void;
     malloc(size: number): number;
     free(ptr: number): number;
     setErrno(code: number): void;
-    /** vsnprintf into a caller buffer: at most `count` bytes, -1 when it did not fit. */
-    vsnprintf(dest: number, count: number, format: number, vaList: number): number;
 }
 
 const EINVAL = 22;
@@ -50,10 +47,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
         return Number(value & 0xffffffffn) >>> 0;
     };
 
-    const join64 = (lo: number, hi: number, signed: boolean): bigint => {
-        const raw = (BigInt((hi ?? 0) >>> 0) << 32n) | BigInt((lo ?? 0) >>> 0);
-        return signed && raw >= 0x8000000000000000n ? raw - 0x10000000000000000n : raw;
-    };
 
     // ---- string / character ----
 
@@ -77,43 +70,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
     exports["towlower"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toLowerCase().charCodeAt(0) & 0xffff;
     exports["towupper"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toUpperCase().charCodeAt(0) & 0xffff;
 
-    exports["_itow"] = (_c, _m, a) => {
-        const value = (a[0] ?? 0) | 0;
-        const buf = (a[1] ?? 0) >>> 0;
-        const radix = (a[2] ?? 10) >>> 0;
-        if (!buf || radix < 2 || radix > 36) return 0;
-        // Only base 10 is signed — every other radix prints the unsigned bit pattern.
-        const text = radix === 10 ? String(value) : (value >>> 0).toString(radix);
-        host.writeWString(buf, text);
-        return buf;
-    };
-
-    const i64toa = (value: bigint, buf: number, radix: number): number => {
-        if (!buf || radix < 2 || radix > 36) return 0;
-        let v = value;
-        let out = "";
-        const negative = radix === 10 && v < 0n;
-        if (negative) v = -v;
-        if (v === 0n) out = "0";
-        while (v > 0n) {
-            out = digits[Number(v % BigInt(radix))] + out;
-            v /= BigInt(radix);
-        }
-        host.writeCString(buf, negative ? `-${out}` : out);
-        return buf;
-    };
-
-    exports["_i64toa"] = (_c, _m, a) => i64toa(join64(a[0] ?? 0, a[1] ?? 0, true), (a[2] ?? 0) >>> 0, (a[3] ?? 10) >>> 0);
-    exports["_ui64toa"] = (_c, _m, a) => i64toa(join64(a[0] ?? 0, a[1] ?? 0, false), (a[2] ?? 0) >>> 0, (a[3] ?? 10) >>> 0);
-
-    exports["_i64tow"] = (_c, _m, a) => {
-        const buf = (a[2] ?? 0) >>> 0;
-        const radix = (a[3] ?? 10) >>> 0;
-        if (!buf || radix < 2 || radix > 36) return 0;
-        const v = join64(a[0] ?? 0, a[1] ?? 0, true);
-        host.writeWString(buf, radix === 10 ? v.toString() : (v < 0n ? -v : v).toString(radix));
-        return buf;
-    };
 
     /**
      * strtoui64 over the C rules: optional sign, optional 0x/0 prefix when base is 0 or 16,
@@ -214,18 +170,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
         return tokenStart >>> 0;
     };
 
-    exports["vsprintf_s"] = (_c, _m, a) => {
-        const dst = (a[0] ?? 0) >>> 0;
-        const size = (a[1] ?? 0) >>> 0;
-        const fmt = (a[2] ?? 0) >>> 0;
-        const va = (a[3] ?? 0) >>> 0;
-        if (!dst || !fmt || size === 0) return -1;
-        // Bounded BEFORE the write, not checked after it: formatting into the buffer first
-        // and then reporting ERANGE has already overrun whatever followed it.
-        const written = host.vsnprintf(dst, size, fmt, va);
-        if (written < 0) { Mem.writeUint8(dst, 0); host.setErrno(ERANGE); return -1; }
-        return written;
-    };
 
     // ---- aligned allocation ----
 

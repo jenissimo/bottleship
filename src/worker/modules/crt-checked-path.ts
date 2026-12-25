@@ -1,23 +1,19 @@
-import {writeCrtUint16, crtFaultAddress} from "./crt-guest-access";
+/** Path functions that know the size of their buffers: _makepath_s, _splitpath_s and _wfullpath. */
 import { System } from "../core/system";
-import { raiseGuestAccessViolation } from "../core/thunking/guest-fault";
 import type { ThunkResult, ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 
-import {readCrtWString, withCrtReadFault} from "./crt-checked-strings";
+import {withCrtReadFault} from "./crt-checked-strings";
+import {clearCrtText, NARROW, WIDE, writeCrtText, type CrtText} from "./crt-text";
 
-interface WidePathHost {
+interface CheckedPathHost {
     malloc(bytes: number): number;
     setErrno(code: number): void;
 }
 
-function writePath(ctx: {esp: number}, mem: Uint8Array, dst: number, text: string): ThunkResult | undefined {
-    for (let i = 0; i <= text.length; i++) {
-        const address = dst + i * 2;
-        if (!writeCrtUint16(address, i === text.length ? 0 : text.charCodeAt(i))) {
-            return raiseGuestAccessViolation(ctx, mem, crtFaultAddress(address, 2, "w"), "w", 0);
-        }
-    }
-}
+const EINVAL = 22;
+const ERANGE = 34;
+const ENOMEM = 12;
+const MAX_PATH_CHARS = 32768;
 
 function fullPath(path: string, cwd: string): string {
     let value = path.replace(/\//g, "\\");
@@ -62,77 +58,60 @@ function fullPath(path: string, cwd: string): string {
     return result;
 }
 
-export function registerCrtWidePathExports(exports: Record<string, ThunkImplementation>, host: WidePathHost): void {
-    const read = (ptr: number): string => ptr ? readCrtWString(ptr, 32768) : "";
+export function registerCrtCheckedPathExports(exports: Record<string, ThunkImplementation>, host: CheckedPathHost): void {
     const error = (code: number): number => { host.setErrno(code); return code; };
     exports["_wfullpath"] = withCrtReadFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, size = (a[2] ?? 0) >>> 0;
-        if (dst && size === 0) { error(22); return 0; }
-        const result = fullPath(read((a[1] ?? 0) >>> 0), System.getInstance().fileSystem.currentDir || "C:\\");
+        if (dst && size === 0) { error(EINVAL); return 0; }
+        const result = fullPath(WIDE.read((a[1] ?? 0) >>> 0, MAX_PATH_CHARS), System.getInstance().fileSystem.currentDir || "C:\\");
         if (dst && result.length >= size) {
-            const fault = writePath(ctx, mem, dst, "");
+            const fault = clearCrtText(ctx, mem, WIDE, dst);
             if (fault) return fault;
-            error(34); return 0;
+            error(ERANGE); return 0;
         }
         const out = dst || host.malloc((result.length + 1) * 2);
-        if (!out) { error(12); return 0; }
-        const fault = writePath(ctx, mem, out, result);
-        if (fault) return fault;
-        return out >>> 0;
+        if (!out) { error(ENOMEM); return 0; }
+        return writeCrtText(ctx, mem, WIDE, out, WIDE.units(result)) ?? out >>> 0;
     });
-    exports["_wmakepath_s"] = withCrtReadFault((ctx, mem, a) => {
+
+    const makePath = (form: CrtText) => withCrtReadFault((ctx, mem, a) => {
         const dst = (a[0] ?? 0) >>> 0, size = (a[1] ?? 0) >>> 0;
-        if (!dst || !size) return error(22);
-        const drive = read((a[2] ?? 0) >>> 0), dir = read((a[3] ?? 0) >>> 0);
-        const name = read((a[4] ?? 0) >>> 0), ext = read((a[5] ?? 0) >>> 0);
-        const result = (drive ? drive[0] + ":" : "") + dir +
-            (dir && !/[\\/]$/.test(dir) ? "\\" : "") + name + (ext && ext[0] !== "." ? "." : "") + ext;
-        if (result.length >= size) {
-            const fault = writePath(ctx, mem, dst, "");
-            if (fault) return fault;
-            return error(34);
-        }
-        const fault = writePath(ctx, mem, dst, result);
-        if (fault) return fault;
-        return 0;
+        if (!dst || !size) return error(EINVAL);
+        const [drive = "", dir = "", name = "", ext = ""] = a.slice(2, 6).map((ptr) => form.read(ptr >>> 0, MAX_PATH_CHARS));
+        const result = form.units((drive ? drive[0] + ":" : "") + dir +
+            (dir && !/[\\/]$/.test(dir) ? "\\" : "") + name + (ext && ext[0] !== "." ? "." : "") + ext);
+        if (result.length >= size) return clearCrtText(ctx, mem, form, dst) ?? error(ERANGE);
+        return writeCrtText(ctx, mem, form, dst, result) ?? 0;
     });
-    exports["_wsplitpath_s"] = withCrtReadFault((ctx, mem, a) => {
-        const clear = (): ThunkResult | undefined => {
-            for (let i = 1; i < 9; i += 2) if (a[i] && a[i + 1]) {
-                const fault = writePath(ctx, mem, a[i]! >>> 0, "");
+
+    // (path, drive, size, dir, size, name, size, extension, size); a part that is not wanted is NULL and 0.
+    const splitPath = (form: CrtText) => withCrtReadFault((ctx, mem, a) => {
+        const buffers = [1, 3, 5, 7].map((i) => ({ dst: (a[i] ?? 0) >>> 0, size: (a[i + 1] ?? 0) >>> 0 }));
+        const refuse = (code: number): number | ThunkResult => {
+            for (const { dst, size } of buffers) {
+                const fault = dst && size ? clearCrtText(ctx, mem, form, dst) : undefined;
                 if (fault) return fault;
             }
+            return error(code);
         };
-        for (let i = 1; i < 9; i += 2) {
-            if (!(a[i] ?? 0) !== !(a[i + 1] ?? 0)) {
-                const fault = clear();
-                if (fault) return fault;
-                return error(22);
-            }
-        }
-        if (!a[0]) {
-            const fault = clear();
-            if (fault) return fault;
-            return error(22);
-        }
-        let path = read(a[0] >>> 0);
+        if (!a[0] || buffers.some(({ dst, size }) => !dst !== !size)) return refuse(EINVAL);
+        let path = form.read(a[0] >>> 0, MAX_PATH_CHARS);
         const drive = path.length >= 2 && path[1] === ":" ? path.slice(0, 2) : "";
         path = path.slice(drive.length);
         const slash = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
         const dir = path.slice(0, slash + 1), file = path.slice(slash + 1);
         const dot = file.lastIndexOf(".");
-        const parts = [drive, dir, dot < 0 ? file : file.slice(0, dot), dot < 0 ? "" : file.slice(dot)];
-        for (let i = 0; i < 4; i++) {
-            if (a[1 + i * 2] && parts[i]!.length >= (a[2 + i * 2]! >>> 0)) {
-                const fault = clear();
-                if (fault) return fault;
-                return error(34);
-            }
-        }
-        for (let i = 0; i < 4; i++) if (a[1 + i * 2]) {
-            const fault = writePath(ctx, mem, a[1 + i * 2]! >>> 0, parts[i]!);
+        const parts = [drive, dir, dot < 0 ? file : file.slice(0, dot), dot < 0 ? "" : file.slice(dot)].map(form.units);
+        if (buffers.some(({ dst, size }, i) => dst && parts[i]!.length >= size)) return refuse(ERANGE);
+        for (const [i, { dst }] of buffers.entries()) {
+            const fault = dst ? writeCrtText(ctx, mem, form, dst, parts[i]!) : undefined;
             if (fault) return fault;
         }
         return 0;
     });
+
+    exports["_makepath_s"] = makePath(NARROW);
+    exports["_wmakepath_s"] = makePath(WIDE);
+    exports["_splitpath_s"] = splitPath(NARROW);
+    exports["_wsplitpath_s"] = splitPath(WIDE);
 }

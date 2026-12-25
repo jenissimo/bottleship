@@ -2,7 +2,7 @@ import { IModule } from "../core/module";
 import { Process } from "../core/process";
 import { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
-import { encodeAnsi, getCodePageDecoder } from "./codepage-utils";
+import { encodeAnsi, getCodePageDecoder, readAnsiFromGuest, readWideFromGuest } from "./codepage-utils";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { System } from "../core/system";
 import { exports as resourceExports } from "./kernel32/resource";
@@ -12,6 +12,17 @@ import { collectDefaultSearchDirectories } from "./kernel32/file-io-path";
 const MAX_PATH = 260;
 const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 
+/** Lower case, one unit for one unit, so that an index means the same place in both strings. */
+function foldCase(text: string): string {
+    if (/^[\0-\x7f]*$/.test(text)) return text.toLowerCase();
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+        const lower = text[i]!.toLowerCase();
+        out += lower.length === 1 ? lower : text[i];
+    }
+    return out;
+}
+
 export class Shlwapi implements IModule {
     name = "shlwapi";
     exports: Record<string, ThunkImplementation> = {};
@@ -20,11 +31,15 @@ export class Shlwapi implements IModule {
         // SHLWAPI ordinal 66 forwards to KERNEL32.FindResourceW on Windows.
         this.exports["ord_66"] = resourceExports["FindResourceW"];
         this.exports["ord_52"] = fileExports["CreateFileW"];
-        const bindA = (name: string, fn: (args: number[]) => number, stackCleanup: number) => {
-            this.exports[name] = (_ctx, _mem, args) => ({ value: fn(args), stackCleanup });
-        };
+        const bind = (fn: (args: number[], mem: Uint8Array) => number, stackCleanup: number): ThunkImplementation =>
+            (_ctx, mem, args) => ({ value: fn(args, mem), stackCleanup });
 
-        bindA("StrCmpNW", (args) => {
+        this.exports["StrStrA"] = bind((args, mem) => this.strStr(mem, args[0] >>> 0, args[1] >>> 0, false, true), 8);
+        this.exports["StrStrW"] = bind((args, mem) => this.strStr(mem, args[0] >>> 0, args[1] >>> 0, true, true), 8);
+        this.exports["StrStrIA"] = bind((args, mem) => this.strStr(mem, args[0] >>> 0, args[1] >>> 0, false, false), 8);
+        this.exports["StrStrIW"] = bind((args, mem) => this.strStr(mem, args[0] >>> 0, args[1] >>> 0, true, false), 8);
+
+        this.exports["StrCmpNW"] = bind((args) => {
             const count = args[2] | 0;
             for (let i = 0; i < count; i++) {
                 const a = Mem.readUint16(args[0] + i * 2) ?? 0;
@@ -34,53 +49,51 @@ export class Shlwapi implements IModule {
             }
             return 0;
         }, 12);
-        bindA("PathCreateFromUrlA", (args) => this.pathCreateFromUrl(args, false), 16);
-        bindA("PathCreateFromUrlW", (args) => this.pathCreateFromUrl(args, true), 16);
-        bindA("UrlCreateFromPathA", (args) => this.urlCreateFromPath(args, false), 16);
-        bindA("UrlCreateFromPathW", (args) => this.urlCreateFromPath(args, true), 16);
-        bindA("UrlIsA", (args) => this.urlIs(this.readAnsi(args[0]), args[1]), 8);
-        bindA("UrlIsW", (args) => this.urlIs(this.readWide(args[0]), args[1]), 8);
-        bindA("PathIsURLA", (args) => /^[a-z][a-z0-9+.-]+:/i.test(this.readAnsi(args[0] >>> 0)) ? 1 : 0, 4);
-        bindA("PathIsURLW", (args) => /^[a-z][a-z0-9+.-]+:/i.test(this.readWide(args[0] >>> 0)) ? 1 : 0, 4);
-        bindA("PathSearchAndQualifyA", (args) => this.searchAndQualify(args, false), 12);
-        bindA("PathSearchAndQualifyW", (args) => this.searchAndQualify(args, true), 12);
+        this.exports["PathCreateFromUrlA"] = bind((args) => this.pathCreateFromUrl(args, false), 16);
+        this.exports["PathCreateFromUrlW"] = bind((args) => this.pathCreateFromUrl(args, true), 16);
+        this.exports["UrlCreateFromPathA"] = bind((args) => this.urlCreateFromPath(args, false), 16);
+        this.exports["UrlCreateFromPathW"] = bind((args) => this.urlCreateFromPath(args, true), 16);
+        this.exports["UrlIsA"] = bind((args) => this.urlIs(this.readAnsi(args[0]), args[1]), 8);
+        this.exports["UrlIsW"] = bind((args) => this.urlIs(this.readWide(args[0]), args[1]), 8);
+        this.exports["PathIsURLA"] = bind((args) => /^[a-z][a-z0-9+.-]+:/i.test(this.readAnsi(args[0] >>> 0)) ? 1 : 0, 4);
+        this.exports["PathIsURLW"] = bind((args) => /^[a-z][a-z0-9+.-]+:/i.test(this.readWide(args[0] >>> 0)) ? 1 : 0, 4);
+        this.exports["PathSearchAndQualifyA"] = bind((args) => this.searchAndQualify(args, false), 12);
+        this.exports["PathSearchAndQualifyW"] = bind((args) => this.searchAndQualify(args, true), 12);
 
-        bindA("PathFindFileNameA", (args) => this.findFileNameAnsi(args[0] >>> 0), 4);
-        bindA("PathFindFileNameW", (args) => this.findFileNameWide(args[0] >>> 0), 4);
-        bindA("PathStripPathA", (args) => (this.stripPath(args[0] >>> 0, false), 0), 4);
-        bindA("PathStripPathW", (args) => (this.stripPath(args[0] >>> 0, true), 0), 4);
-        bindA("PathFindExtensionA", (args) => this.findExtensionAnsi(args[0] >>> 0), 4);
-        bindA("PathFindExtensionW", (args) => this.findExtensionWide(args[0] >>> 0), 4);
+        this.exports["PathFindFileNameA"] = bind((args) => this.findFileNameAnsi(args[0] >>> 0), 4);
+        this.exports["PathFindFileNameW"] = bind((args) => this.findFileNameWide(args[0] >>> 0), 4);
+        this.exports["PathStripPathA"] = bind((args) => (this.stripPath(args[0] >>> 0, false), 0), 4);
+        this.exports["PathStripPathW"] = bind((args) => (this.stripPath(args[0] >>> 0, true), 0), 4);
+        this.exports["PathFindExtensionA"] = bind((args) => this.findExtensionAnsi(args[0] >>> 0), 4);
+        this.exports["PathFindExtensionW"] = bind((args) => this.findExtensionWide(args[0] >>> 0), 4);
 
-        bindA("PathAppendA", (args) => this.pathAppendA(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
-        bindA("PathAppendW", (args) => this.pathAppendW(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
+        this.exports["PathAppendA"] = bind((args) => this.pathAppendA(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
+        this.exports["PathAppendW"] = bind((args) => this.pathAppendW(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
 
-        bindA("PathCombineA", (args) => this.pathCombineA(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0), 12);
-        bindA("PathCombineW", (args) => this.pathCombineW(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0), 12);
+        this.exports["PathCombineA"] = bind((args) => this.pathCombineA(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0), 12);
+        this.exports["PathCombineW"] = bind((args) => this.pathCombineW(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0), 12);
 
-        bindA("PathCanonicalizeA", (args) => this.pathCanonicalizeA(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
-        bindA("PathCanonicalizeW", (args) => this.pathCanonicalizeW(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
+        this.exports["PathCanonicalizeA"] = bind((args) => this.pathCanonicalizeA(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
+        this.exports["PathCanonicalizeW"] = bind((args) => this.pathCanonicalizeW(args[0] >>> 0, args[1] >>> 0) ? 1 : 0, 8);
 
-        bindA("PathAddBackslashA", (args) => this.pathAddBackslashA(args[0] >>> 0), 4);
-        bindA("PathAddBackslashW", (args) => this.pathAddBackslashW(args[0] >>> 0), 4);
+        this.exports["PathAddBackslashA"] = bind((args) => this.pathAddBackslashA(args[0] >>> 0), 4);
+        this.exports["PathAddBackslashW"] = bind((args) => this.pathAddBackslashW(args[0] >>> 0), 4);
 
-        bindA("PathRemoveFileSpecA", (args) => this.pathRemoveFileSpecA(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathRemoveFileSpecW", (args) => this.pathRemoveFileSpecW(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathStripToRootA", (args) => this.pathStripToRootA(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathStripToRootW", (args) => this.pathStripToRootW(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathIsUNCA", (args) => this.isUncPath(this.readAnsi(args[0] >>> 0)) ? 1 : 0, 4);
-        bindA("PathIsUNCW", (args) => this.isUncPath(this.readWide(args[0] >>> 0)) ? 1 : 0, 4);
-        bindA("PathIsDirectoryA", (args) => this.pathIsDirectoryA(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathIsDirectoryW", (args) => this.pathIsDirectoryW(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathFileExistsA", (args) => this.pathFileExistsA(args[0] >>> 0) ? 1 : 0, 4);
-        bindA("PathFileExistsW", (args) => this.pathFileExistsW(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathRemoveFileSpecA"] = bind((args) => this.removeFileSpec(args[0] >>> 0, false), 4);
+        this.exports["PathRemoveFileSpecW"] = bind((args) => this.removeFileSpec(args[0] >>> 0, true), 4);
+        this.exports["PathStripToRootA"] = bind((args) => this.pathStripToRootA(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathStripToRootW"] = bind((args) => this.pathStripToRootW(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathIsUNCA"] = bind((args) => this.isUncPath(this.readAnsi(args[0] >>> 0)) ? 1 : 0, 4);
+        this.exports["PathIsUNCW"] = bind((args) => this.isUncPath(this.readWide(args[0] >>> 0)) ? 1 : 0, 4);
+        this.exports["PathIsDirectoryA"] = bind((args) => this.pathIsDirectoryA(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathIsDirectoryW"] = bind((args) => this.pathIsDirectoryW(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathFileExistsA"] = bind((args) => this.pathFileExistsA(args[0] >>> 0) ? 1 : 0, 4);
+        this.exports["PathFileExistsW"] = bind((args) => this.pathFileExistsW(args[0] >>> 0) ? 1 : 0, 4);
 
-        bindA("PathSkipRootA", (args) => this.pathSkipRootA(args[0] >>> 0), 4);
-        bindA("PathSkipRootW", (args) => this.pathSkipRootW(args[0] >>> 0), 4);
+        this.exports["PathSkipRootA"] = bind((args) => this.pathSkipRootA(args[0] >>> 0), 4);
+        this.exports["PathSkipRootW"] = bind((args) => this.pathSkipRootW(args[0] >>> 0), 4);
 
-        bindA(
-            "PathRelativePathToA",
-            (args) =>
+        this.exports["PathRelativePathToA"] = bind((args) =>
                 this.pathRelativePathToA(
                     args[0] >>> 0,
                     args[1] >>> 0,
@@ -92,9 +105,7 @@ export class Shlwapi implements IModule {
                     : 0,
             20
         );
-        bindA(
-            "PathRelativePathToW",
-            (args) =>
+        this.exports["PathRelativePathToW"] = bind((args) =>
                 this.pathRelativePathToW(
                     args[0] >>> 0,
                     args[1] >>> 0,
@@ -107,18 +118,18 @@ export class Shlwapi implements IModule {
             20
         );
 
-        bindA("PathRemoveExtensionA", (args) => { this.pathRemoveExtensionA(args[0] >>> 0); return 0; }, 4);
-        bindA("PathRemoveExtensionW", (args) => { this.pathRemoveExtensionW(args[0] >>> 0); return 0; }, 4);
+        this.exports["PathRemoveExtensionA"] = bind((args) => { this.pathRemoveExtensionA(args[0] >>> 0); return 0; }, 4);
+        this.exports["PathRemoveExtensionW"] = bind((args) => { this.pathRemoveExtensionW(args[0] >>> 0); return 0; }, 4);
 
-        bindA("UrlUnescapeA", (args) => this.urlUnescapeA(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0), 16);
-        bindA("UrlUnescapeW", (args) => this.urlUnescapeW(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0), 16);
+        this.exports["UrlUnescapeA"] = bind((args) => this.urlUnescapeA(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0), 16);
+        this.exports["UrlUnescapeW"] = bind((args) => this.urlUnescapeW(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0), 16);
 
-        bindA("PathMatchSpecA", (args) => this.pathMatchSpec(this.readAnsi(args[0] >>> 0), this.readAnsi(args[1] >>> 0)) ? 1 : 0, 8);
-        bindA("PathMatchSpecW", (args) => this.pathMatchSpec(this.readWide(args[0] >>> 0), this.readWide(args[1] >>> 0)) ? 1 : 0, 8);
+        this.exports["PathMatchSpecA"] = bind((args) => this.pathMatchSpec(this.readAnsi(args[0] >>> 0), this.readAnsi(args[1] >>> 0)) ? 1 : 0, 8);
+        this.exports["PathMatchSpecW"] = bind((args) => this.pathMatchSpec(this.readWide(args[0] >>> 0), this.readWide(args[1] >>> 0)) ? 1 : 0, 8);
 
         // HLS<->RGB use the Win32 convention: H/L/S each 0..240 (HLSMAX=240), R/G/B 0..255.
-        bindA("ColorHLSToRGB", (args) => this.colorHlsToRgb(args[0] & 0xffff, args[1] & 0xffff, args[2] & 0xffff), 12);
-        bindA("ColorRGBToHLS", (args) => { this.colorRgbToHls(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0); return 0; }, 16);
+        this.exports["ColorHLSToRGB"] = bind((args) => this.colorHlsToRgb(args[0] & 0xffff, args[1] & 0xffff, args[2] & 0xffff), 12);
+        this.exports["ColorRGBToHLS"] = bind((args) => { this.colorRgbToHls(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0); return 0; }, 16);
     }
 
     reset(): void {}
@@ -550,32 +561,38 @@ export class Shlwapi implements IModule {
         return (pathPtr + path.length * 2) >>> 0;
     }
 
-    private pathRemoveFileSpecA(pathPtr: number): boolean {
-        if (!pathPtr) return false;
-        const path = this.normalizeSlashes(this.readAnsi(pathPtr));
-        const slash = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
-        if (slash < 0) {
-            this.writeAnsi(pathPtr, "");
-            return false;
-        }
-        const result = path.substring(0, slash);
-        const finalPath = result.length === 2 && result[1] === ":" ? `${result}\\` : result;
-        this.writeAnsi(pathPtr, finalPath);
-        return true;
+    /** The first place of `search` in `text`, or NULL; an empty `search` is found nowhere. */
+    private strStr(mem: Uint8Array, text: number, search: number, wide: boolean, matchCase: boolean): number {
+        if (!text || !search) return 0;
+        const read = wide ? readWideFromGuest : readAnsiFromGuest;
+        const haystack = read(mem, text), needle = read(mem, search);
+        if (!needle) return 0;
+        const at = matchCase ? haystack.indexOf(needle) : foldCase(haystack).indexOf(foldCase(needle));
+        if (at < 0) return 0;
+        return (text + (wide ? at * 2 : encodeAnsi(haystack.slice(0, at)).length)) >>> 0;
     }
 
-    private pathRemoveFileSpecW(pathPtr: number): boolean {
-        if (!pathPtr) return false;
-        const path = this.normalizeSlashes(this.readWide(pathPtr));
-        const slash = path.lastIndexOf("\\");
-        if (slash < 0) {
-            this.writeWide(pathPtr, "");
-            return false;
+    /**
+     * PathRemoveFileSpec ends the string at the last backslash, or after a root it must keep.
+     * Only a backslash separates here, and TRUE means that something was cut off.
+     */
+    private removeFileSpec(pathPtr: number, wide: boolean): number {
+        if (!pathPtr) return 0;
+        const path = wide ? this.readWide(pathPtr) : this.readAnsi(pathPtr);
+        let at = 0, cut = 0;
+        if (path[at] === "\\") cut = ++at;
+        if (path[at] === "\\") cut = ++at;
+        for (; at < path.length; at++) {
+            if (path[at] === "\\") cut = at;
+            else if (path[at] === ":") {
+                cut = ++at;
+                if (path[at] === "\\") cut++;
+            }
         }
-        const result = path.substring(0, slash);
-        const finalPath = result.length === 2 && result[1] === ":" ? `${result}\\` : result;
-        this.writeWide(pathPtr, finalPath);
-        return true;
+        if (cut >= path.length) return 0;
+        if (wide) Mem.writeUint16(pathPtr + cut * 2, 0);
+        else Mem.writeUint8(pathPtr + encodeAnsi(path.slice(0, cut)).length, 0);
+        return 1;
     }
 
     private pathStripToRootA(pathPtr: number): boolean {
