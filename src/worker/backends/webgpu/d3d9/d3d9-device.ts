@@ -5868,6 +5868,8 @@ export class D3D9Device {
             }
         }
         this.mipLevelData.set(`${texPtr}:${level}`, out);
+        this.textures.setDirty(index, true);
+        this.arenaSamplerBankGeneration++; // content change: the resolved stage window must re-run ensureTexture
         return true;
     }
 

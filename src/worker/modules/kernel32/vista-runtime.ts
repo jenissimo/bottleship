@@ -1,6 +1,6 @@
 /**
- * Vista+ kernel32 exports commonly resolved via GetProcAddress (CRT / modern runtimes):
- * one-time initialization and the thread pool.
+ * One-time initialization and the thread pool: the Vista exports modern runtimes resolve via
+ * GetProcAddress, and the registered waits older programs import.
  */
 
 import { ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
@@ -16,8 +16,12 @@ import { freeLibraryWithoutDetach } from './module/module';
 import { setTimerHandler, TIMER_PHASE_DUE, TIMER_PHASE_EVERY } from '../../core/scheduler/timer-wheel';
 import { setWaitCompletionHandler } from '../../core/scheduler/wait-completion';
 
+const ERROR_INVALID_HANDLE = 6;
 const ERROR_INVALID_PARAMETER = 87;
+const ERROR_IO_PENDING = 997;
 const ERROR_GEN_FAILURE = 31;
+const INVALID_HANDLE_VALUE = 0xFFFFFFFF;
+const WT_EXECUTEONLYONCE = 0x8;
 const ERROR_NOT_ENOUGH_MEMORY = 8;
 
 // INIT_ONCE is one pointer. Its low two bits are the state and, once done, the upper
@@ -90,6 +94,8 @@ const onceWaitEvents = new Map<number, number>();
 const callerRegs = (ctx: X86Context) =>
     ({ ecx: ctx.ecx, edx: ctx.edx, ebx: ctx.ebx, ebp: ctx.ebp, esi: ctx.esi, edi: ctx.edi, eflags: ctx.eflags });
 
+setWaitCompletionHandler(WaitCompletionKind.POOL_IDLE, ({ a: value }) => ({ value }));
+
 setWaitCompletionHandler(WaitCompletionKind.RERUN_FROM_STUB, ({ a: esp, b: returnAddr }) => {
     Mem.writeUint32(esp, returnAddr);
     return { value: 0 };
@@ -154,6 +160,17 @@ interface TpWait extends TpTracked {
 
 type TpWork = TpTracked;
 
+/** A RegisterWaitForSingleObject wait. */
+interface RegisteredWait extends TpTracked {
+    pollId: number | null;
+    object: number;
+    timeoutMs: number;
+    deadline: number;
+    once: boolean;
+    /** UnregisterWaitEx's event, set when the last callback has returned. */
+    completionEvent: number;
+}
+
 // @refuse(thread-pool objects are not part of a v1 savestate)
 const tpTimers = new Map<number, TpTimer>();
 // @refuse(thread-pool objects are not part of a v1 savestate)
@@ -162,6 +179,8 @@ const tpWaits = new Map<number, TpWait>();
 const tpWork = new Map<number, TpWork>();
 // @refuse(thread-pool objects are not part of a v1 savestate)
 const tpInstances = new Map<number, TpInstance>();
+// @refuse(thread-pool objects are not part of a v1 savestate)
+const registeredWaits = new Map<number, RegisteredWait>();
 // @participant(kernel32)
 let nextTpHandle = 0x00080000;
 // @participant(kernel32)
@@ -238,10 +257,12 @@ function cancelPendingCallbacks(obj: TpTracked, handle: number): void {
 function waitForPoolCallbacks(
     ctx: X86Context, obj: TpTracked | undefined, handle: number, cancelPending: boolean,
 ): ThunkResult {
-    const done: ThunkResult = { value: 0, stackCleanup: 8 };
-    if (!obj) return done;
-    if (cancelPending) cancelPendingCallbacks(obj, handle);
-    if (obj.outstanding === 0) return done;
+    if (obj && cancelPending) cancelPendingCallbacks(obj, handle);
+    return waitUntilIdle(ctx, obj, { value: 0, stackCleanup: 8 });
+}
+
+function waitUntilIdle(ctx: X86Context, obj: TpTracked | undefined, done: ThunkResult): ThunkResult {
+    if (!obj || obj.outstanding === 0) return done;
 
     const sched = System.getInstance().scheduler;
     const tid = sched.getCurrentThreadId();
@@ -250,7 +271,8 @@ function waitForPoolCallbacks(
 
     const returnAddr = Mem.readUint32(ctx.esp) ?? 0;
     const result = sched.waitForObjectsWithContext(
-        [obj.idleEvent], false, INFINITE, returnAddr, ctx.esp + 12, callerRegs(ctx));
+        [obj.idleEvent], false, INFINITE, returnAddr, ctx.esp + 12, callerRegs(ctx), false,
+        { kind: WaitCompletionKind.POOL_IDLE, a: done.value ?? 0, b: 0, c: 0 });
     return result === WAIT_BLOCKED_NO_SWITCH ? { value: 0, blockedNoSwitch: true, stackCleanup: 8 } : done;
 }
 
@@ -300,11 +322,85 @@ function checkPoolWait(handle: number, entry: TpWait): boolean {
     return false;
 }
 
-function stopWaitPoll(entry: TpWait): void {
+function stopWaitPoll(entry: { pollId: number | null }): void {
     if (entry.pollId !== null) {
         System.getInstance().scheduler.timerWheel.cancel(entry.pollId);
         entry.pollId = null;
     }
+}
+
+setTimerHandler(TimerKind.REGISTERED_WAIT, (handle, _arg, wheelId) => {
+    const entry = registeredWaits.get(handle);
+    if (entry && entry.pollId === wheelId) checkRegisteredWait(entry);
+});
+
+/** One look at the object of a registered wait; queues the callback when it is signalled or late. */
+function checkRegisteredWait(entry: RegisteredWait): void {
+    // One callback at a time: a manual-reset event stays signalled, and a look every
+    // millisecond would queue callbacks faster than the pool runs them.
+    if (entry.outstanding > 0) return;
+    const sched = System.getInstance().scheduler;
+    const winmm = System.getInstance().process?.getModule('winmm') as { timerThreadId?: number } | undefined;
+    const signalled = sched.tryConsumeWait(entry.object, winmm?.timerThreadId ?? 0);
+    if (signalled === null) return stopWaitPoll(entry);
+    const now = TimeService.getInstance().nowMs();
+    if (!signalled && now < entry.deadline) return;
+    entry.deadline = now + entry.timeoutMs;
+    if (entry.once) stopWaitPoll(entry);
+    trackStart(entry);
+    // WAITORTIMERCALLBACK(PVOID Parameter, BOOLEAN TimerOrWaitFired): TRUE means the time ran out.
+    const posted = sched.postTimerCallback(entry.callback, [entry.context, signalled ? 0 : 1], () => endRegisteredCallback(entry));
+    if (!posted) endRegisteredCallback(entry);
+}
+
+function endRegisteredCallback(entry: RegisteredWait): void {
+    trackEnd(entry);
+    if (entry.outstanding === 0 && entry.completionEvent) {
+        System.getInstance().scheduler.setEvent(entry.completionEvent);
+        entry.completionEvent = 0;
+    }
+}
+
+/** Returns the wait handle, or 0 with the last error set. */
+function registerWait(object: number, callback: number, context: number, timeoutMs: number, flags: number): number {
+    const sched = System.getInstance().scheduler;
+    if (!callback) {
+        sched.setLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!sched.isWaitable(object)) {
+        sched.setLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    sched.ensureTimerPumpThread();
+    const now = TimeService.getInstance().nowMs();
+    const timeout = timeoutMs === INFINITE ? Infinity : timeoutMs;
+    const handle = nextTpHandle++;
+    registeredWaits.set(handle, {
+        ...newTracked(callback, context), object, timeoutMs: timeout, deadline: now + timeout,
+        once: (flags & WT_EXECUTEONLYONCE) !== 0, completionEvent: 0,
+        pollId: sched.timerWheel.add(TP_WAIT_POLL_MS, true, TimerKind.REGISTERED_WAIT, handle, now),
+    });
+    return handle;
+}
+
+/** Stops a registered wait; undefined (with the last error set) when the handle names none. */
+function unregisterWait(handle: number): RegisteredWait | undefined {
+    const entry = registeredWaits.get(handle);
+    if (!entry) {
+        System.getInstance().scheduler.setLastError(ERROR_INVALID_HANDLE);
+        return undefined;
+    }
+    stopWaitPoll(entry);
+    registeredWaits.delete(handle);
+    return entry;
+}
+
+/** The answer when callbacks may still be running: they are allowed to finish. */
+function unregisteredAnswer(entry: RegisteredWait): number {
+    if (entry.outstanding === 0) return 1;
+    System.getInstance().scheduler.setLastError(ERROR_IO_PENDING);
+    return 0;
 }
 
 export function resetVistaRuntimeState(): void {
@@ -313,10 +409,11 @@ export function resetVistaRuntimeState(): void {
     tpWaits.clear();
     tpWork.clear();
     tpInstances.clear();
+    registeredWaits.clear();
 }
 
 export function captureVistaRuntimeState(): { onceWaits: Array<[number, number]>; nextTpHandle: number; nextTpInstance: number } {
-    if (tpTimers.size + tpWaits.size + tpWork.size + tpInstances.size > 0) {
+    if (tpTimers.size + tpWaits.size + tpWork.size + tpInstances.size + registeredWaits.size > 0) {
         throw new Error('kernel32: thread-pool objects are not part of a v1 savestate');
     }
     return { onceWaits: [...onceWaitEvents], nextTpHandle, nextTpInstance };
@@ -565,6 +662,40 @@ function initVistaRuntime(): Record<string, ThunkImplementation> {
         if (entry) stopWaitPoll(entry);
         tpWaits.delete(args[0] >>> 0);
         return 0;
+    };
+
+    // BOOL RegisterWaitForSingleObject(PHANDLE phNewWaitObject, HANDLE hObject,
+    //   WAITORTIMERCALLBACK Callback, PVOID Context, ULONG dwMilliseconds, ULONG dwFlags)
+    exports['RegisterWaitForSingleObject'] = (_ctx, _mem, args) => {
+        const phNewWaitObject = args[0] >>> 0;
+        if (!phNewWaitObject || !Mem.writeUint32(phNewWaitObject, 0)) {
+            System.getInstance().scheduler.setLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        const handle = registerWait(args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0, args[5] >>> 0);
+        Mem.writeUint32(phNewWaitObject, handle);
+        return handle ? 1 : 0;
+    };
+
+    // HANDLE RegisterWaitForSingleObjectEx(HANDLE, WAITORTIMERCALLBACK, PVOID, ULONG, ULONG)
+    exports['RegisterWaitForSingleObjectEx'] = (_ctx, _mem, args) =>
+        registerWait(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0);
+
+    exports['UnregisterWait'] = (_ctx, _mem, args) => {
+        const entry = unregisterWait(args[0] >>> 0);
+        return entry ? unregisteredAnswer(entry) : 0;
+    };
+
+    // BOOL UnregisterWaitEx(HANDLE WaitHandle, HANDLE CompletionEvent): INVALID_HANDLE_VALUE
+    // waits for the callbacks to return, an event is set once they have.
+    exports['UnregisterWaitEx'] = (ctx, _mem, args) => {
+        const completionEvent = args[1] >>> 0;
+        const entry = unregisterWait(args[0] >>> 0);
+        if (!entry) return { value: 0, stackCleanup: 8 };
+        if (completionEvent === INVALID_HANDLE_VALUE) return waitUntilIdle(ctx, entry, { value: 1, stackCleanup: 8 });
+        if (entry.outstanding > 0) entry.completionEvent = completionEvent;
+        else if (completionEvent) System.getInstance().scheduler.setEvent(completionEvent);
+        return { value: unregisteredAnswer(entry), stackCleanup: 8 };
     };
 
     exports['CreateThreadpoolWork'] = (_ctx, _mem, args) => {

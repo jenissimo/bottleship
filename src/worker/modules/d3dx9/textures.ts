@@ -12,7 +12,8 @@ import {
     D3DERR_INVALIDCALL,
     D3DFMT_A8R8G8B8,
 } from '../d3d9/resource-registry';
-import { d3dxFilterTexture, uploadDdsCubeFaces, uploadDdsLevels, uploadRgbaToTexture } from '../d3d9/d3dx-bridge';
+import { uploadDdsCubeFaces, uploadDdsLevels, uploadRgbaToTexture } from '../d3d9/d3dx-bridge';
+import { filterTexture } from './filter-texture';
 import { createGuestVolumeTexture } from '../d3d9/volume';
 import { createGuestCubeTexture } from '../d3d9/resources';
 import { getVolumeLevel } from '../d3d9/volume-resources';
@@ -149,7 +150,7 @@ async function createTextureFromDecoded(
         return D3DERR_INVALIDCALL;
     }
 
-    const filterHr = d3dxFilterTexture(texPtr, 0, 0);
+    const filterHr = await filterTexture(texPtr, 0, D3DX_DEFAULT);
     if (filterHr !== D3D_OK) {
         Logger.warn(LogCategory.D3D9, `d3dx9: mip filter after load returned 0x${filterHr.toString(16)}`);
     }
@@ -241,7 +242,7 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
     exports['D3DXFilterTexture'] = (_ctx, _mem, args) => {
-        return d3dxFilterTexture(args[0] >>> 0, args[2] >>> 0, args[3] >>> 0);
+        return filterTexture(args[0] >>> 0, args[2] >>> 0, args[3] >>> 0);
     };
 
     /**

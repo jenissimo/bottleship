@@ -17,6 +17,7 @@ export const BOOT_LOG_VC9_SYMBOLS = [
     "_decode_pointer",
     "_lock",
     "_encode_pointer",
+    "_encoded_null",
     "_unlock",
     "sprintf_s",
     "_time64",
@@ -133,12 +134,7 @@ describe("msvcr90 ABI closure", () => {
             exitProcess: () => ({ value: 0 }),
             terminateProcess: () => ({ value: 0, terminated: true }),
             getcwd: () => 0,
-            snprintf: () => 0,
-            vsnprintf: () => 0,
-            strncpy: () => 0,
-            strncat: () => 0,
             memmove: () => 0,
-            sprintf: () => 0,
             computeCtypeFlags: () => 0,
             ischartype: () => 0,
             lockTable: () => 0x100,
@@ -148,6 +144,8 @@ describe("msvcr90 ABI closure", () => {
         expect(typeof exports["_encode_pointer"]).toBe("function");
         expect(typeof exports["_lock"]).toBe("function");
         expect(exports["_encode_pointer"](null as any, new Uint8Array(0), [0x12345])).toBe(0x12345);
+        // The DLL runtime compares the slots of its exit table with this value.
+        expect(exports["_encoded_null"]!(null as any, new Uint8Array(0), [])).toBe(exports["_encode_pointer"](null as any, new Uint8Array(0), [0]));
         const mem = new Uint8Array(0x1000);
         Mem.bind(() => mem);
         expect(exports["_lock"](null as any, mem, [0])).toBe(0);

@@ -17,6 +17,22 @@ export function readCrtUint16(address: number): number | null {
     return admitted(address, 2, "r") ? Mem.readUint16(address) : null;
 }
 
+export function writeCrtUint8(address: number, value: number): boolean {
+    if (!admitted(address, 1, "w") || !Mem.writeUint8(address, value)) return false;
+    if (System.getInstance().process?.addressSpace?.getRegion(address)?.perms.includes("x")) invalidateGuestCode(address, 1);
+    return true;
+}
+
+/** One store for the usual case. False without a write when the range is not plain writable data. */
+export function writeCrtBytes(address: number, data: Uint8Array): boolean {
+    if (!admitted(address, data.length, "w")) return false;
+    const space = System.getInstance().process?.addressSpace;
+    for (const at of [address, address + data.length - 1]) {
+        if (space?.getRegion(at)?.perms.includes("x")) return false;
+    }
+    return Mem.writeBytes(address, data) === data.length;
+}
+
 export function writeCrtUint16(address: number, value: number): boolean {
     if (!admitted(address, 2, "w") || !Mem.writeUint16(address, value)) return false;
     const space = System.getInstance().process?.addressSpace;

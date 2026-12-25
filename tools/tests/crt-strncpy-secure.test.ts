@@ -22,7 +22,6 @@ beforeEach(() => {
     const exports: Record<string, ThunkImplementation> = {};
     registerVc9AbiExports(exports, {
         setErrno: (code: number) => { errno = code; return true; },
-        strncpy: () => { throw new Error("the non-secure contract must not be reused"); },
     } as unknown as Vc9CrtHost);
     copy = exports.strncpy_s!;
 });
