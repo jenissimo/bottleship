@@ -9,6 +9,7 @@ import { VFS_FILE_TIME_UNIX_SECONDS, unixTimeOf } from "../runtime/filesystem/fi
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { getCPU } from "../core/thunking/thunk-utils";
 import { formatAsctime } from "./crt-time";
+import { int64Argument, returnInt64 } from "./crt-int64";
 import { readCrtWString, withCrtReadFault } from "./crt-checked-strings";
 
 export interface Vc9IoHost {
@@ -18,6 +19,7 @@ export interface Vc9IoHost {
     statImpl(pathPtr: number, structPtr: number, wide: boolean): number;
     fseek(filePtr: number, offset: number, origin: number): number;
     ftell(filePtr: number): number;
+    tell(fd: number): number;
     filelength(fd: number): number;
     malloc(size: number): number;
     writeCString(ptr: number, value: string): void;
@@ -461,29 +463,12 @@ export function registerVc9IoExports(exports: Record<string, ThunkImplementation
         return 0;
     };
 
-    exports["_filelengthi64"] = (_ctx, _mem, args) => {
-        const fd = args[0] ?? 0;
-        const len = host.filelength(fd);
-        if (len < 0) return -1;
-        const cpu = getCPU(host.process.v86);
-        if (cpu?.reg32) cpu.reg32[2] = 0;
-        return len >>> 0;
-    };
-
-    exports["_ftelli64"] = (_ctx, _mem, args) => {
-        const pos = host.ftell(args[0] ?? 0);
-        if (pos < 0) return -1;
-        const cpu = getCPU(host.process.v86);
-        if (cpu?.reg32) cpu.reg32[2] = 0;
-        return pos >>> 0;
-    };
-
-    exports["_fseeki64"] = (_ctx, _mem, args) => {
-        const filePtr = args[0] ?? 0;
-        const offsetLo = args[1] ?? 0;
-        const origin = args[2] ?? 0;
-        return host.fseek(filePtr, offsetLo | 0, origin);
-    };
+    const int64 = (value: number) => returnInt64(host.process.v86, value);
+    exports["_filelengthi64"] = (_ctx, _mem, args) => int64(host.filelength(args[0] ?? 0));
+    exports["_telli64"] = (_ctx, _mem, args) => int64(host.tell(args[0] ?? 0));
+    exports["_ftelli64"] = (_ctx, _mem, args) => int64(host.ftell(args[0] ?? 0));
+    exports["_fseeki64"] = (_ctx, _mem, args) =>
+        host.fseek(args[0] ?? 0, int64Argument(args[1] ?? 0, args[2] ?? 0), args[3] ?? 0);
 
     exports["_time64"] = (_ctx, _mem, args) => {
         const timerPtr = args[0] ?? 0;
