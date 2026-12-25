@@ -120,6 +120,7 @@ import { instantToWallClock } from '@bottleship/formats/zip';
 import { join, basename, extname, resolve } from 'path';
 import { orderFilesByProfile, parseIoProfile } from "@bottleship/formats/wgb/io-profile";
 import { ZipStoreWriter } from './internal/zip-store-writer';
+import { printProcessorAdvice } from './internal/processor-advice';
 import { isValidGameId, deriveGameId, KNOWN_GAME_ID_SCHEMES } from '@bottleship/formats/wgb/container-id';
 import { parseRegFile, mergeRegSeeds, type RegSeed } from '@bottleship/formats/reg';
 import { parseSdb, validateRedirects, virtualRegistryRedirects, type ExeRegistryRedirect } from '@bottleship/formats/sdb';
@@ -620,6 +621,8 @@ if (regPath) {
     console.log(`  registry:   ${regHive}\\${regPath}`);
     for (const v of extraRegValues) console.log(`              ${v.name} = ${v.data}`);
 }
+
+await printProcessorAdvice(output);
 
 // Ready-to-open dev URL: the dev server (serveWgbFromDisk) streams this file straight
 // off disk via Range — no symlink, no copy into public/. `?game=dev&load=` auto-loads it.

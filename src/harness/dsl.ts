@@ -83,6 +83,8 @@ export class HarnessChain {
         if (reload) this.push("reload", []);
         return this.push("openWgb", [idOrUrl, { ...opts, reload: false }]);
     }
+    /** Set a worker flag for this tab, also over a reload; null removes it. */
+    setWorkerFlag(key: string, value: unknown): this { return this.push("setWorkerFlag", [key, value]); }
     loadPe(url: string): this { return this.push("loadPe", [url]); }
     audioGesture(): this { return this.push("audioGesture", []); }
 
@@ -116,7 +118,8 @@ export class HarnessChain {
     /** Answer the MessageBox already on screen (onModal only pre-arms). */
     dismissModal(button: number | string = "ok", required = true): this { return this.push("dismissModal", [button, required]); }
     /** The network permission prompt: "state" reads it; "create" / "join" (room, server)
-     *  connect and answer it; "offline" is "Not now". `?lanConsent=auto` answers it unattended. */
+     *  connect and answer it; "offline" is "Not now", also before the game asks (after a reload).
+     *  `?lanConsent=auto` answers it unattended. */
     networkConsent(choice: "state" | "create" | "join" | "offline" = "state", room?: string, serverUrl?: string): this { return this.push("networkConsent", [choice, room, serverUrl]); }
     // These can run >60s; give the RPC envelope a deadline derived from the verb's
     // own (so the default 60s timeout doesn't spuriously abort long bring-up waits).
@@ -293,6 +296,8 @@ export class HarnessChain {
     apiCoverage(limit?: number): this { return this.push("apiCoverage", [limit]); }
     /** One-shot incident report: cpu + backtrace + last thunks + stubs + faults + threads. The go-to for ANY anomaly (freeze/crash/exit/black frame). */
     report(esp?: number): this { return this.push("report", [esp]); }
+    /** How many processors the guest has, and the thread that the second one runs (0: none). */
+    guestProcessors(): this { return this.push("guestProcessors", []); }
     /** Guest-code invalidation COVERAGE (the gate only checks ownership): pages of
      *  executable memory whose bytes changed without a covering invalidateGuestCode since
      *  the previous sweep. First call arms + baselines; call it between tickFrames batches
@@ -463,6 +468,10 @@ export class HarnessChain {
      *  Flow: frameReport({reset:true, budgetMs:33.34}) -> play -> frameReport(). */
     frameReport(opts?: { budgetMs?: number; refreshMs?: number; top?: number; reset?: boolean; maxBuckets?: number }): this {
         return this.push("frameReport", [opts]);
+    }
+    /** A frameReport window with a look at the scene before and after it: usable is false if the scene changed. */
+    measureWindow(opts?: { ms?: number; budgetMs?: number }): this {
+        return this.pushTimed("measureWindow", [opts], (opts?.ms ?? 15_000) + 60_000);
     }
     /** WHICH GUEST CODE is hot, by two independent channels: sampled EIPs (time-weighted,
      *  resolved to module+rva) and trace2 block census (count-weighted, exec x instructions).

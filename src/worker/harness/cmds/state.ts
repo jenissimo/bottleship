@@ -21,6 +21,7 @@ import { stubRegistry } from "../../core/diagnostics/stub-registry";
 import { getProcAddressRegistry } from "../../core/diagnostics/get-proc-address-registry";
 import { apiCensus } from "../../core/diagnostics/api-census";
 import { childProcessHistory, runChildProcess } from "../../core/child-process";
+import { guestProcessorCount } from "../../core/guest-cpu-identity";
 
 /** The outcome of a clean exit; null for a crash, or an exit that never reached the
  *  exit notification (only crash paths set isExiting without it). */
@@ -198,6 +199,9 @@ export function registerStateCommands(svc: HarnessService): void {
         const esp = typeof args[0] === "number" ? (args[0] as number) >>> 0 : undefined;
         return buildHarnessReport(esp);
     });
+
+    /** guestProcessors() — how many processors the guest has, and the thread that the second one runs (0: none). */
+    svc.register("guestProcessors", () => ({ count: guestProcessorCount(), secondRuns: sys().scheduler.secondProcessorThread }));
 
     svc.register("asyncParkReport", () => {
         const dispatcher = sys().process?.dispatcher;

@@ -166,4 +166,5 @@ and keeps the calling thread waiting until the page replies
 `network_state` is `connected`. Without `set_network_consent` (mode `off`) the network
 follows `set_network` alone, as before. The BottleShip page answers the prompt
 unattended with `?lanConsent=auto` (the URL's or saved room, else a new one); the
-harness verb `networkConsent("create" | "join" | "offline")` answers an open one.
+harness verb `networkConsent("create" | "join" | "offline")` answers an open one, and
+`"offline"` also one that comes later.

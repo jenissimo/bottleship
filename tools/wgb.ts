@@ -14,6 +14,7 @@
  *   bun tools/wgb.ts export-aot <archive.wgb> <layer.zip>         — export a signed AOT layer
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
+ *   bun tools/wgb.ts processors <archive.wgb>                      — is a second guest processor worth a try?
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
  *
@@ -30,6 +31,7 @@ import { openSync, readSync, writeSync, closeSync, fstatSync, statSync, renameSy
 import { join, dirname } from "path";
 import { inflateRawSync } from "zlib";
 import { tryResolveArchiveExtractPath } from "./internal/archive-extract-path";
+import { printProcessorAdvice } from "./internal/processor-advice";
 import {
     crc32, crc32Update, crc32Final, lfhFor, cdhFor, type OutEntry,
     LFH_SIG, CDH_SIG, EOCD_SIG, EOCD64_SIG, EOCD64_LOC_SIG, U32_MAX, U16_MAX, COPY_CHUNK,
@@ -535,7 +537,8 @@ Usage:
   bun tools/wgb.ts bake-aot      <archive.wgb> <layer.zip> <out.wgb>
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
-  bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>`;
+  bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
+  bun tools/wgb.ts processors    <archive.wgb>                    — is a second guest processor worth a try?`;
 
 const cmd = process.argv[2];
 const args = process.argv.slice(3);
@@ -590,6 +593,10 @@ switch (cmd) {
     case "manifest":
         if (!args[0]) { console.error("Usage: wgb.ts manifest <archive>"); process.exit(1); }
         cmdManifest(args[0]);
+        break;
+    case "processors":
+        if (!args[0]) { console.error("Usage: wgb.ts processors <archive>"); process.exit(1); }
+        await printProcessorAdvice(args[0]);
         break;
     case "set-manifest":
         if (!args[0] || !args[1]) { console.error("Usage: wgb.ts set-manifest <archive> <manifest.json>"); process.exit(1); }

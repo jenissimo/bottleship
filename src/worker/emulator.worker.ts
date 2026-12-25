@@ -203,7 +203,7 @@ import { aotCache } from "./core/cpu/aot-cache";
 import { pipelineLibrary } from "./backends/webgpu/shared/pipeline-library";
 import { PathPolicy } from "./runtime/filesystem/path-policy";
 import { readChangedImage } from "./runtime/filesystem/boot-image";
-import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
+import { buildStagedBundle, inspectBundle, finalizeBundle, readStagedEntry, stagedProcessorAdvice, type BuildSource, type FinalizeDestination } from "./runtime/filesystem/wgb-build";
 import { TimeService } from "./runtime/time";
 import { resolveMessageBox } from "./runtime/dialog-bridge";
 import { Logger, LogLevel, LogCategory } from "./core/logger";
@@ -4219,6 +4219,14 @@ const handleWorkerMessage = (event: MessageEvent): void => {
         Logger.error(LogCategory.SYSTEM, `wgb_read_entry failed: ${err}`);
         self.postMessage({ type: "wgb_read_entry_error", name, message: String((err as Error)?.message ?? err) });
       });
+    return;
+  }
+
+  if (message?.type === "wgb_processor_advice") {
+    const stagedPath = String(message.stagedPath ?? "");
+    stagedProcessorAdvice(stagedPath)
+      .then((text) => self.postMessage({ type: "wgb_processor_advice_done", stagedPath, text }))
+      .catch((err) => Logger.warn(LogCategory.SYSTEM, `wgb_processor_advice failed: ${err}`));
     return;
   }
 

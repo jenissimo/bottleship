@@ -1,5 +1,6 @@
 import { ZipArchive, BlobSource } from "@bottleship/formats/zip";
 import { MAX_WGB_MANIFEST_BYTES, WGB_ZIP_OPTIONS } from "@bottleship/formats/wgb/limits";
+import { bundleProcessorAdvice } from "@bottleship/repack/processor-advice";
 import { asBlobPart } from "./dom-buffer";
 
 /** A bring-your-own bundle the user has added — lives in OPFS bottleship/wgb-cache/. */
@@ -123,6 +124,19 @@ export async function getEffectiveManifest(key: string): Promise<Record<string, 
   const base = (file && (await readManifest(file))) ?? {};
   const ov = (await loadOverrides())[key];
   return ov ? deepMerge(base, ov as Record<string, any>) : base;
+}
+
+/** Whether a second guest processor is worth a try, null if the bundle cannot be read now. */
+export async function getProcessorAdvice(key: string): Promise<string | null> {
+  const file = await cachedFile(key);
+  if (!file) return null;
+  try {
+    const archive = new ZipArchive(new BlobSource(file), WGB_ZIP_OPTIONS);
+    await archive.init();
+    return (await bundleProcessorAdvice(archive)).text;
+  } catch {
+    return null;
+  }
 }
 
 function deepMerge(a: Record<string, any>, b: Record<string, any>): Record<string, any> {

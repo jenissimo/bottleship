@@ -16,6 +16,7 @@
  *   bun tools/harness.ts heapsnap [top]     worker JS heap residents by constructor (GC pause size)
  *   bun tools/harness.ts stack 3 --after 45  attach while healthy, sample after a delayed stall
  *   bun tools/harness.ts audiocapture [sec] [out.wav]  record the final audio mix to a WAV
+ *   bun tools/harness.ts processors <bundle>  is the game faster with two guest processors?
  *
  * Scripts import the fluent builder from here:
  *     import { harness } from "../tools/harness";
@@ -70,6 +71,7 @@ import { HarnessChain } from "../src/harness/dsl";
 import type { HarnessStep, HarnessRunResult, HarnessStepResult } from "../src/harness/types";
 import { runResultToJournal } from "../src/harness/journal";
 import { sessionArtifactPath } from "../src/harness/session";
+import { compareProcessors } from "./internal/harness-processors";
 
 let _session: CdpSession | null = null;
 let _sessionOpening: Promise<CdpSession> | null = null;
@@ -1037,12 +1039,13 @@ async function main(): Promise<void> {
         case "gridShot": case "gridshot": await cmdGridShot(rest[0], rest[1]); break;
         case "trace": await cmdTrace(rest[0], rest[1], ...rest.slice(2)); break;
         case "workers": await cmdWorkers(rest); break;
+        case "processors": await compareProcessors(rest, harness); break;
         case "crashes": await cmdCrashes(rest); break;
         case "reload": await cmdReload(); break;
         case "console": await cmdConsole(rest); break;
         case "regress": await cmdRegress(rest); break;
         case undefined:
-            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
+            console.log("usage: bun tools/harness.ts <up|run <script>|repl|health|eval <expr>|worker-eval <expr>|fixture <save|restore> <name> [--container <id>]|shot [out.png] [--mirror] [--verify]|gridShot [out.png] [step]|trace <sec> [out.json.gz]|workers <sec> [--heap]|processors <bundle> [--args <command line>] [--play <script>]|crashes [minutes]|console [sec] [--all] [--raw]|reload|regress [--only <glob>]|device <profile>|tap <x> <y>|<any-harness-command> [args...] [--parent]>");
             process.exit(0);
             break;
         // Any other token is dispatched as a harness RPC command (report, stubs, backtrace,

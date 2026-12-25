@@ -169,14 +169,37 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
 
 An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
 
-A game whose threads work at the same time, such as one with a render thread, can get a second processor:
+### Two processors
+
+A game whose threads work at the same time, such as one with a render thread, can get a second
+processor. It then finds two of them, and one of its busy threads runs in a worker of its own.
+This works in the fast CPU mode only.
+
+Leave `emulator.processors` out unless you measured a gain: without it the emulator decides, today
+for one processor. The packers never write it. They print what the game's files say, and so does
+
+```sh
+bun tools/wgb.ts processors game.wgb
+```
+
+"Keep the default" means that no file of the game places its threads on processors. "Two may be
+faster" is a reason to measure, not to set it:
+
+```sh
+bun tools/harness.ts processors game.wgb --args "+map d2_coast_03" --warmup 150
+```
+
+The command runs the game with one and with two processors in turns, in the same scene, and says
+whether two are worth it. If they are, play for a while with two and look for crashes and hangs,
+then set it:
 
 ```sh
 bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
 ```
 
-The game then finds two processors, and one of its busy threads runs in a worker of its own. Windows calls of both threads are still handled one after the other. The setting works in the fast CPU mode only. Leave it out for a game made for one processor: its threads may rely on never running at once. A game with one busy thread gains nothing from it.
-
+[Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
+if the game breaks. In the browser the same setting is **Processors** in the import wizard and in
+the settings of a library game.
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by

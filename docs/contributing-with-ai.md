@@ -58,6 +58,10 @@ module-labelled guest call stack, and the recent WinAPI ring. File a **Bring-up 
 issue. A named stub with a call stack is a ready-to-implement work item — the scarcest
 artifact in any bug tracker.
 
+A game that runs but is slow is worth a diagnosis too: `bun tools/harness.ts processors game.wgb`
+says whether it is faster with [two processors](performance.md#a-second-guest-processor), and a
+bundle setting may be all it needs.
+
 ### Tier 2 — the fix
 
 Implement the missing/incorrect behavior and open a PR. The bar (enforced by the PR
