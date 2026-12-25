@@ -3,7 +3,6 @@ import { publishWwtWallTick } from "./wall-clock-tick";
 interface ClockControl {
     buffer: SharedArrayBuffer;
     address: number;
-    origin: number;
 }
 
 // @transient(this dedicated ticker worker owns one CPU clock until disposal)
@@ -14,15 +13,17 @@ let origin = 0;
 let interval: ReturnType<typeof setInterval> | undefined;
 
 function update(): void {
-    publishWwtWallTick(cell, performance.now() - origin);
+    const elapsed = performance.now() - origin;
+    const published = Atomics.load(cell, 0);
+    if (published > elapsed) origin -= published - elapsed;
+    else publishWwtWallTick(cell, elapsed);
 }
 
-self.onmessage = ({ data }: MessageEvent<ClockControl | { origin: number } | "resume" | "pause">) => {
-    if (typeof data !== "string") {
-        if ("buffer" in data) cell = new Uint32Array(data.buffer, data.address, 1);
-        origin = data.origin - performance.timeOrigin;
+self.onmessage = ({ data }: MessageEvent<ClockControl | "reset" | "resume" | "pause">) => {
+    if (typeof data !== "string" || data === "reset") {
+        if (data !== "reset") cell = new Uint32Array(data.buffer, data.address, 1);
+        origin = performance.now();
         Atomics.store(cell, 0, 0);
-        update();
         self.postMessage("ready");
     } else if (data === "resume") {
         update();

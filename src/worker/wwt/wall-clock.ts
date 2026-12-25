@@ -29,6 +29,7 @@ export class WwtWallClock {
                     if (data !== "ready") return;
                     clearTimeout(timeout);
                     this.resetting = false;
+                    this.publish(performance.now());
                     resolve();
                 };
                 worker.onerror = event => {
@@ -37,8 +38,7 @@ export class WwtWallClock {
                     reject(this.error);
                 };
                 this.origin = performance.now();
-                worker.postMessage({ buffer: this.cell.buffer, address: this.address,
-                    origin: performance.timeOrigin + this.origin });
+                worker.postMessage({ buffer: this.cell.buffer, address: this.address });
             });
         } catch (error) {
             this.dispose();
@@ -77,7 +77,7 @@ export class WwtWallClock {
         }
         this.resetting = true;
         this.origin = performance.now();
-        this.worker.postMessage({ origin: performance.timeOrigin + this.origin });
+        this.worker.postMessage("reset");
     }
 
     dispose(): void {
