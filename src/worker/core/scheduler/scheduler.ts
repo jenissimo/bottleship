@@ -3473,8 +3473,8 @@ export class Scheduler {
         // NtWaitForMultipleObjects(WaitAll) refuses one object twice: STATUS_INVALID_PARAMETER_MIX.
         if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
 
-        const decision = this.syncObjects.checkWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-        if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+        const decision = this.syncObjects.tryWait(resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
+        if (decision.ready) return decision.result;
 
         if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
         if (timeoutMs === 0) {
@@ -3559,9 +3559,9 @@ export class Scheduler {
             resolved = this.resolveHandles(handles, thread);
             if (!this.syncObjects.validateHandles(resolved)) { this.setLastError(6); return WAIT_FAILED; }
             if (waitAll && this.syncObjects.hasDuplicateObjects(resolved)) { this.setLastError(87); return WAIT_FAILED; }
-            const decision = this.syncObjects.checkWait(
+            const decision = this.syncObjects.tryWait(
                 resolved, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
-            if (decision.ready) { this.syncObjects.consumeWait(decision, thread.id); return decision.result; }
+            if (decision.ready) return decision.result;
         }
 
         if (alertable && thread.apcQueue.length > 0) return WAIT_IO_COMPLETION;
@@ -3637,12 +3637,11 @@ export class Scheduler {
 
         // Check if event is already signaled (race: setEvent fired while T was not WAITING).
         // If so, consume the signal (auto-reset) and don't block — stay runnable.
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [wakeEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null
         );
         if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
             this.traceTimerThread(`blockTimer T${thread.id}: wake event pre-signaled, staying runnable`);
             return;
         }
@@ -3888,13 +3887,12 @@ export class Scheduler {
 
         // In our cooperative model, no other thread runs between JS statements.
         // Check if event is already signaled before blocking (avoids RUNNING→WAITING→READY→RUNNING dance).
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [lockSemHandle], false, thread.id,
             (tid) => this.threads.get(tid) ?? null
         );
         if (decision.ready) {
             // Event already signaled — acquire CS directly, no state transitions needed
-            this.syncObjects.consumeWait(decision, thread.id);
             this.takeCriticalSection(lpCriticalSection, thread.id);
             return true;
         }
@@ -3969,12 +3967,8 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return false;
 
-        const decision = this.syncObjects.checkWait(
-            [waitEvent], false, thread.id,
-            (tid) => this.threads.get(tid) ?? null
-        );
         // A signal nobody took would only wake this thread for another look at the lock.
-        if (decision.ready) this.syncObjects.consumeWait(decision, thread.id);
+        this.syncObjects.tryWait([waitEvent], false, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (acquireSrwLockOrQueue(lockPtr, wantExclusive)) return true;
 
         if (!isValidGuestEip(returnAddr)) {
@@ -4035,13 +4029,12 @@ export class Scheduler {
         const thread = this.getCurrentThread();
         if (!thread) return 0;
 
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             [cvEvent], false, thread.id,
             (tid) => this.threads.get(tid) ?? null,
         );
         let result: number | undefined;
         if (decision.ready) {
-            this.syncObjects.consumeWait(decision, thread.id);
             result = 1;
         } else if (timeoutMs === 0) {
             this.setThreadLastError(thread, ERROR_TIMEOUT);
@@ -4106,10 +4099,9 @@ export class Scheduler {
         if (owner !== 0 && this.isThreadAlive(owner)) {
             // A release that found only suspended waiters keeps the old owner in the section and
             // leaves the event signalled: that section is free to whoever consumes the signal.
-            const handover = this.syncObjects.checkWait(
+            const handover = this.syncObjects.tryWait(
                 [this.ensureCsLockSemaphore(lockPtr)], false, threadId, (tid) => this.threads.get(tid) ?? null);
-            if (handover.ready) this.syncObjects.consumeWait(handover, threadId);
-            else if (owner !== threadId) return false;
+            if (!handover.ready && owner !== threadId) return false;
         }
         this.takeCriticalSection(lockPtr, threadId);
         return true;
@@ -4285,11 +4277,7 @@ export class Scheduler {
      */
     tryConsumeWait(handle: number, threadId: number): boolean | null {
         if (!this.syncObjects.validateHandles([handle >>> 0])) return null;
-        const decision = this.syncObjects.checkWait(
-            [handle >>> 0], false, threadId, (tid) => this.threads.get(tid) ?? null);
-        if (!decision.ready) return false;
-        this.syncObjects.consumeWait(decision, threadId);
-        return true;
+        return this.syncObjects.tryWait([handle >>> 0], false, threadId, (tid) => this.threads.get(tid) ?? null).ready;
     }
 
     /** Check if any threads are currently waiting on the given handle. */
@@ -4378,11 +4366,10 @@ export class Scheduler {
         if (info.reason === WaitReason.SLEEP || info.reason === WaitReason.MESSAGE) return;
 
         this.suspendWaitStats.reevalOnResume++;
-        const decision = this.syncObjects.checkWait(
+        const decision = this.syncObjects.tryWait(
             info.handles, info.waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
         if (!decision.ready) return;
         this.suspendWaitStats.reevalSatisfied++;
-        this.syncObjects.consumeWait(decision, thread.id);
         this.wakeThread(thread, decision.result);
     }
 
@@ -6072,10 +6059,9 @@ export class Scheduler {
         // semantics are identical. SLEEP/MESSAGE waits carry no handles → skipped.
         if (handles.length > 0 &&
             reason !== WaitReason.SLEEP && reason !== WaitReason.MESSAGE) {
-            const recheck = this.syncObjects.checkWait(
+            const recheck = this.syncObjects.tryWait(
                 handles, waitAll, thread.id, (tid) => this.threads.get(tid) ?? null);
             if (recheck.ready) {
-                this.syncObjects.consumeWait(recheck, thread.id);
                 this.wakeThread(thread, recheck.result);
             }
         }
@@ -6205,13 +6191,12 @@ export class Scheduler {
             // waiter that can use it; the last ResumeThread re-evaluates instead.
             if (thread.suspendCount > 0) { this.suspendWaitStats.skippedSuspendedWaiter++; continue; }
 
-            const decision = this.syncObjects.checkWait(
+            const decision = this.syncObjects.tryWait(
                 thread.waitInfo.handles, thread.waitInfo.waitAll, thread.id,
                 (tid) => this.threads.get(tid) ?? null
             );
 
             if (decision.ready) {
-                this.syncObjects.consumeWait(decision, thread.id);
                 this.wakeThread(thread, decision.result);
                 if (decision.consumeAutoReset.length > 0) break;
             }

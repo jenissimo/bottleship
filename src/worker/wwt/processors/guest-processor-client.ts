@@ -19,8 +19,9 @@ const STOP_TIMEOUT_MS = 5000;
 const REQUEST_SPINS = 2000;
 
 /**
- * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory,
- * the clock, or the heap slab under the lock. The others share state with the scheduler or change it, and stay with the main worker.
+ * Native handlers (hypercall.rs) that need only the thread's registers, its TEB and guest memory, the
+ * clock, or, under the lock, the heap slab and the mirrors of the kernel objects. The others share state
+ * with the scheduler or change it, and stay with the main worker.
  */
 // @transient(constant set)
 const LOCAL_HANDLERS = new Set([
@@ -29,12 +30,13 @@ const LOCAL_HANDLERS = new Set([
     63,                                                         // Sleep(0)
     64, 86,                                                     // TLS
     70, 71,                                                     // HeapAlloc, HeapFree
+    72, 80, 81,                                                 // SetEvent, ReleaseMutex, WaitForSingleObject
     66, 67, 68, 73, 74, 75, 76, 77, 78, 79, 84, 85, 87, 88, 89, 90, 91, 92, 93, 94,
 ]);
 /** The hypercall page (hypercall-data.ts): its dispatch tables as start and length, and fields by their offsets. */
 const DISPATCH_TABLES = [[0x100, 0x1000], [0x4000, 0xf000]];
 const ENABLED = 0x08, LAST_ERROR = 0x24, TEB_BASE = 0x28, MIPS_ESTIMATE = 0x30, CURRENT_THREAD_ID = 0x34, HAS_RUNNABLE_PEERS = 0x9c,
-    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64, STUB_LOCK = 0x1c58, STUB_LOCK_OWNER = 0x1c5c;
+    TLS_ALLOCATED = 0xb8, TLS_SLOTS = 64, EVENT_STARVATION_LIMIT = 0x1c4c, STUB_LOCK = 0x1c58, STUB_LOCK_OWNER = 0x1c5c, OBJECTS_PAGE = 0x1c60;
 
 interface SharedCode extends Omit<LinkedCode, "wasm"> {
     /** Until the other worker has them. */
@@ -384,6 +386,9 @@ export class GuestProcessorClient implements SecondProcessor {
             this.dispatchVersion = hypercallDataManager.dispatchVersion;
             bytes.copyWithin(page, main, main + this.hypercall.pageBytes);
             ints[(page + STUB_LOCK_OWNER) >>> 2] = SECOND;
+            ints[(page + OBJECTS_PAGE) >>> 2] = main;
+            // The scheduler hears of no SetEvent there anyway.
+            ints[(page + EVENT_STARVATION_LIMIT) >>> 2] = 0;
             for (const [from, length] of DISPATCH_TABLES) {
                 for (let at = page + from; at < page + from + length; at++) if (!LOCAL_HANDLERS.has(bytes[at])) bytes[at] = 0;
             }

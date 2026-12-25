@@ -16,6 +16,7 @@ import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/
 import { exports as sync } from "../../src/worker/modules/kernel32/sync";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
+import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { readRetiredInsns } from "../../src/worker/core/cpu/cpu-views";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { Scheduler } from "../../src/worker/core/scheduler/scheduler";
@@ -28,11 +29,13 @@ const asset = (path: string) => Bun.file(new URL(`../../public/${path}`, import.
 const RAM = 64 << 20;
 /** Guest code starts at 1 MiB for the scheduler. */
 const CODE = 0x200000, STUBS = 0x210000, SPIN = 0x220000, DATA = 0x300000, TEBS = 0x310000, STACKS = 0x400000;
-const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, SHARED = DATA + 12, CS = DATA + 0x40, SRW = DATA + 0x80, RESULTS = DATA + 0x100;
+const LOCKED = DATA, GUARDED = DATA + 4, CALLED = DATA + 8, SHARED = DATA + 12, CS = DATA + 0x40, SRW = DATA + 0x80, RESULTS = DATA + 0x100, EVENTS = DATA + 0x180;
 /** The heap slab: its control block (hypercall-data.ts), the bin of each size, the arena. */
 const SLAB = DATA + 0x200, BINS = DATA + 0x2000, ARENA = 0x1000000, ARENA_END = 0x1800000;
 /** Two larger blocks that were given back (recent-blocks.ts), so each thread always gets one. */
 const RECENT = SLAB + 0x100, LARGE = 0x1900000, LARGE_SIZE = 8192;
+/** The mutex mirror (hypercall-data.ts). */
+const MUTEXES = 0x1a00000;
 const ALLOCATED = SLAB + 0x10, FREED = SLAB + 0x14;
 const TRAPS = {
     enter: 101, tryEnter: 102, leave: 103, acquireExclusive: 104, tryAcquireExclusive: 105, releaseExclusive: 106,
@@ -41,8 +44,11 @@ const TRAPS = {
 const HANDLERS: Record<number, string> = {
     101: "EnterCriticalSection", 102: "TryEnterCriticalSection", 103: "LeaveCriticalSection",
     104: "AcquireSRWLockExclusive", 106: "ReleaseSRWLockExclusive",
+    204: "SetEvent", 205: "ReleaseMutex", 206: "WaitForSingleObject",
 };
-const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203;
+const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206;
+/** Those that hypercall.rs has a handler for. */
+const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81]] as const;
 const MAIN = 1, SECOND = 2;
 
 let machine: BottleShipMachine, cpu: WwtCpu, mem: Uint8Array, view: DataView, stubs: SyncInlineStubs, heap: ReturnType<typeof writeHeapSlabStubs>;
@@ -76,7 +82,8 @@ function assemble(at: number, parts: Array<number[] | string | { to: string; op:
 const u32 = (v: number) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
 const trap = (id: number, pop: number) => [0xb8, ...u32(id), 0xba, ...u32(0xb077), 0xef, 0xc2, pop, 0];
 
-const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060;
+const HOST_STUB = STUBS + 0x1000, FINISHED_STUB = STUBS + 0x1020, ALLOC_STUB = STUBS + 0x1040, FREE_STUB = STUBS + 0x1060,
+    SET_STUB = STUBS + 0x1080, RELEASE_STUB = STUBS + 0x10a0, WAIT_STUB = STUBS + 0x10c0;
 
 /**
  * ebx = rounds. Each round counts once with `lock`, once inside the critical section, once inside the
@@ -123,6 +130,37 @@ function writeProgram(rounds: number): void {
     ]);
 }
 
+/**
+ * ebx = rounds. A thread waits for its own event, counts, sets the other thread's and counts once more
+ * inside the mutex. So each event has to arrive for the next round, and the mutex is wanted by both.
+ */
+function writeTurns(rounds: number, mutex: number, events: Array<[thread: number, own: number, other: number]>): void {
+    for (const [thread, own, other] of events) {
+        view.setUint32(EVENTS + thread * 8, own, true);
+        view.setUint32(EVENTS + thread * 8 + 4, other, true);
+    }
+    assemble(CODE, [
+        [0x64, 0xa1, ...u32(TEB_OFFSETS.clientIdThread)],        // mov eax, fs:[thread id]
+        [0x8b, 0x34, 0xc5, ...u32(EVENTS)],                      // mov esi, [eax*8+EVENTS]
+        [0x8b, 0x3c, 0xc5, ...u32(EVENTS + 4)],                  // mov edi, [eax*8+EVENTS+4]
+        [0xbb, ...u32(rounds)],                                  // mov ebx, rounds
+        "round",
+        [0x6a, 0xff, 0x56], { call: WAIT_STUB },                 // push -1 ; push esi ; call
+        [0x85, 0xc0], { op: [0x0f, 0x85], to: "bad" },           // test eax, eax ; jnz bad
+        [0xff, 0x05, ...u32(LOCKED)],                            // inc [LOCKED]
+        [0x57], { call: SET_STUB },                              // push edi ; call
+        [0x85, 0xc0], { op: [0x0f, 0x84], to: "bad" },           // test eax, eax ; jz bad
+        [0x6a, 0xff, 0x68, ...u32(mutex)], { call: WAIT_STUB },
+        [0x85, 0xc0], { op: [0x0f, 0x85], to: "bad" },
+        [0xff, 0x05, ...u32(GUARDED)],                           // inc [GUARDED]
+        [0x68, ...u32(mutex)], { call: RELEASE_STUB },
+        [0x85, 0xc0], { op: [0x0f, 0x84], to: "bad" },
+        [0x4b], { op: [0x0f, 0x85], to: "round" },               // dec ebx ; jnz round
+        [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        "bad", [0x50, 0x6a, 0xff], { call: FINISHED_STUB }, [0xeb, 0xfe],
+    ]);
+}
+
 function addThread(id: number): Thread {
     const stackTop = STACKS + id * 0x10000, teb = TEBS + id * 0x1000;
     view.setUint32(teb + TEB_OFFSETS.clientIdThread, id, true);
@@ -164,13 +202,16 @@ beforeAll(async () => {
     mem.set(trap(FINISHED, 8), FINISHED_STUB);
     mem.set(trap(HEAP_ALLOC, 12), ALLOC_STUB);
     mem.set(trap(HEAP_FREE, 12), FREE_STUB);
+    mem.set(trap(SET_EVENT, 4), SET_STUB);
+    mem.set(trap(RELEASE_MUTEX, 4), RELEASE_STUB);
+    mem.set(trap(WAIT, 8), WAIT_STUB);
     heap = writeHeapSlabStubs({ alloc: (n: number) => { const a = bump; bump += (n + 15) & ~15; return a; } }, () => mem,
         SLAB, BINS, ALLOC_STUB, FREE_STUB);
     for (let i = 0; i < 256; i++) mem[BINS + i] = Math.max(0, 32 - Math.clz32(i));
-    // Dispatch table, enabled, slab control block (hypercall-data.ts).
+    hypercallDataManager.initialize(cpu, hypercall.pageAddress);
+    for (const [call, handler] of NATIVE) hypercallDataManager.setDispatchEntry(call, handler);
+    // Enabled, slab control block (hypercall-data.ts).
     const page = new DataView(machine.memory.buffer, hypercall.pageAddress);
-    page.setUint8(0x100 + HEAP_ALLOC, 70);
-    page.setUint8(0x100 + HEAP_FREE, 71);
     page.setUint32(0x08, 1, true);
     page.setUint32(0x1444, SLAB, true);
     mem.set([0xeb, 0xfe], SPIN);
@@ -210,10 +251,11 @@ function hostCall(id: number): void {
         const name = HANDLERS[id];
         if (!name) throw new Error(`The native handler left call ${id} to the host`);
         const ctx = { eax: id, esp, ecx: cpu.reg32[1], edx: cpu.reg32[2], ebx: cpu.reg32[3], ebp: cpu.reg32[5], esi: cpu.reg32[6], edi: cpu.reg32[7], eflags: 0x202 };
-        const result = sync[name]!(ctx as never, mem, [argument] as never) as { value: number; blockedNoSwitch?: boolean };
+        const answer = sync[name]!(ctx as never, mem, [argument, view.getUint32(esp + 8, true)] as never) as number | { value: number; blockedNoSwitch?: boolean };
+        const result = typeof answer === "number" ? { value: answer } : answer;
         cpu.reg32[0] = result.value;
         if (!result.blockedNoSwitch) {
-            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
+            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, id === WAIT ? 8 : 4);
             return;
         }
     }
@@ -233,7 +275,7 @@ beforeEach(() => {
     view.setUint32(SLAB + 0x70, RECENT, true);
     [LARGE, LARGE_SIZE | 1, LARGE + LARGE_SIZE, LARGE_SIZE | 1].forEach((v, i) => view.setUint32(RECENT + 4 * i, v, true));
     resetAllSrwLocks();
-    system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu } };
+    system.process = { getCurrentMemory: () => mem, getModule: () => undefined, v86: { cpu }, memory: { alloc: () => MUTEXES } };
     scheduler = system.scheduler = new Scheduler();
     scheduler.process = system.process;
     scheduler.spinLoopBase = SPIN;
@@ -315,6 +357,20 @@ describe("two processors", () => {
         expect(retiredSteppedBack).toBe(false);
     }, 60_000);
 
+    test("two threads that take turns through events and a mutex miss no signal", async () => {
+        const event = (signaled: boolean) => scheduler.createEvent(false, signaled), [first, second] = [event(true), event(false)];
+        const mutex = scheduler.createMutex(false);
+        writeTurns(1000, mutex, [[MAIN, first, second], [SECOND, second, first]]);
+        const started = spyStarts(), served = spyServed();
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        expect(started()).toBeGreaterThan(0);
+        expect([LOCKED, GUARDED].map(at => view.getUint32(at, true))).toEqual([2000, 2000]);
+        expect([result(MAIN), result(SECOND)]).toEqual([[1, 0], [1, 0]]);
+        // It answers most of its three or four calls a round by itself.
+        expect(served()).toBeLessThan(2000);
+    }, 60_000);
+
     test("threads that get bound to one processor take turns from then on", async () => {
         writeProgram(200_000);
         const started = spyStarts();
@@ -347,9 +403,10 @@ test("a process that starts anew may have other code where the last one had its 
     expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([true, false]);
 });
 
-function spyStarts(): () => number {
-    const second = cpu.second as any, original = second.start;
-    let starts = 0;
-    second.start = (...args: unknown[]) => { starts++; return original.apply(second, args); };
-    return () => { second.start = original; return starts; };
+function spy(method: string): () => number {
+    const second = cpu.second as any, original = second[method];
+    let calls = 0;
+    second[method] = (...args: unknown[]) => { calls++; return original.apply(second, args); };
+    return () => { second[method] = original; return calls; };
 }
+const spyStarts = () => spy("start"), spyServed = () => spy("serve");

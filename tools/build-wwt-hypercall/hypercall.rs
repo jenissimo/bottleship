@@ -7,6 +7,7 @@ use hypercall_layout::*;
 
 use core::panic::PanicInfo;
 use core::ptr::{copy, read_unaligned, write_bytes, write_unaligned};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
@@ -313,6 +314,8 @@ fn ascii_lower(ch: u32) -> u32 {
 mod heap_slab;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
+mod stub_lock;
+use stub_lock::StubLock;
 
 unsafe fn string_copy(guest: Guest, width: u32, append: bool) -> Option<u32> {
     let dst = guest.arg(0)?;
@@ -533,12 +536,51 @@ const MUTEX_OWNER: u32 = 0xffff;
 const MUTEX_RECURSION: u32 = 0xff_0000;
 const WAIT_TIMEOUT: u32 = 0x102;
 
-unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32> {
+/// To block a thread costs the main CPU far more than this long a look at the object.
+const WAIT_SPINS: u32 = 20_000;
+
+/// SetEvent (72), ReleaseMutex (80), WaitForSingleObject (81).
+unsafe fn synchronization(guest: Guest, page: u32, id: u8) -> Option<u32> {
     let slot = guest.arg(0)?.checked_sub(0x30000)? >> 2;
     if slot >= 2048 {
         return None;
     }
-    let event_address = (page + OFF_HC_EVENT_TABLE + slot) as *mut u8;
+    let main_page = u32_at(page + OFF_HC_OBJECTS_PAGE);
+    if main_page == 0 {
+        let _lock = StubLock::take(page);
+        return synchronization_mirror(guest, page, page, slot, id);
+    }
+    let answer = {
+        let _lock = StubLock::take(page);
+        synchronization_mirror(guest, page, main_page, slot, id)
+    };
+    if answer.is_some() || id != 81 {
+        return answer;
+    }
+    // Another processor may be about to signal the event.
+    let event = &*((main_page + OFF_HC_EVENT_TABLE + slot) as *const AtomicU8);
+    for _ in 0..WAIT_SPINS {
+        let flags = event.load(Ordering::Relaxed);
+        if flags & (EVENT_VALID | EVENT_MANUAL) != EVENT_VALID {
+            return None;
+        }
+        if flags & EVENT_SIGNALED != 0 {
+            let _lock = StubLock::take(page);
+            return synchronization_mirror(guest, page, main_page, slot, id);
+        }
+    }
+    None
+}
+
+/// `objects`: the page of the main CPU, which has the events and mutexes of all processors.
+unsafe fn synchronization_mirror(
+    guest: Guest,
+    page: u32,
+    objects: u32,
+    slot: u32,
+    id: u8,
+) -> Option<u32> {
+    let event_address = (objects + OFF_HC_EVENT_TABLE + slot) as *mut u8;
     let flags = *event_address;
     if id == 72 {
         if flags & EVENT_VALID == 0 || flags & EVENT_HAS_WAITERS != 0 {
@@ -575,7 +617,7 @@ unsafe fn synchronization_mirror(guest: Guest, page: u32, id: u8) -> Option<u32>
         }
         return (timeout == 0).then_some(WAIT_TIMEOUT);
     }
-    let mirror = u32_at(page + OFF_HC_MUTEX_MIRROR_PTR);
+    let mirror = u32_at(objects + OFF_HC_MUTEX_MIRROR_PTR);
     if mirror == 0 {
         return None;
     }
@@ -907,7 +949,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         76 => atoi(guest),
         68 | 92 => counted_copy(guest, if id == 68 { 2 } else { 1 }),
         70 | 71 => heap_slab::dispatch(guest, page, id == 70),
-        72 | 80 | 81 => synchronization_mirror(guest, page, id),
+        72 | 80 | 81 => synchronization(guest, page, id),
         73 => {
             let tid = u32_at(page + OFF_HC_CURRENT_THREAD_ID);
             (tid != 0).then_some(tid)

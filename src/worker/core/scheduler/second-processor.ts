@@ -53,29 +53,32 @@ const BUSY_SHARE = 0.1;
 const CALL_COST_MS = 0.05;
 /** Moving a thread costs its translated frames, so it has to gain at least this share of the time. */
 const CLEARLY_MORE = 0.05;
-/** After this the game may do something else, and the other thread gets another try. */
+/** After this the game may do something else, and the other threads get another try. */
 const TRIAL_VALID_MS = 30_000;
+/** So does a thread that has this many times the work it had then. */
+const MORE_WORK = 2;
 
 /**
- * Chooses the thread for the second processor: of the two busiest the one that takes more off the
- * main CPU than serving it costs there, or neither. What a thread needs only shows there: on the main
- * CPU, native handlers answer most calls and nobody counts them. So each of the two is tried for a window.
+ * Chooses the thread for the second processor: of the busy ones the one that takes the most off the
+ * main CPU beside what serving it costs there, or none. What a thread needs only shows there: on the main
+ * CPU, native handlers answer most calls and nobody counts them. So each of them is tried for a window.
  */
 export class SecondProcessorChoice {
-    /** The share of the main CPU's time that a thread freed from its place there, and when that was measured. */
-    private readonly trials = new Map<number, { gain: number; at: number }>();
+    /** The share of the main CPU's time that a thread freed from its place there, when that was measured, and how long the thread ran then. */
+    private readonly trials = new Map<number, { gain: number; at: number; ms: number }>();
 
     /** `away`: how long the thread `current` (0: none) ran on the second processor in this window, and how often it was served. */
     choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: number, away: { ms: number; calls: number }): number {
-        const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms).slice(0, 2);
-        if (busy.some(load => load.id === current)) this.trials.set(current, { gain: (away.ms - away.calls * CALL_COST_MS) / windowMs, at: now });
+        const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms);
+        const tried = busy.find(load => load.id === current);
+        if (tried) this.trials.set(current, { gain: (away.ms - away.calls * CALL_COST_MS) / windowMs, at: now, ms: tried.ms });
         // Alone it would only be served from farther away.
         if (busy.length < 2) return 0;
         const gains = new Map([[0, 0]]);
-        for (const { id, bound } of busy) {
+        for (const { id, ms, bound } of busy) {
             if (bound) continue;
             const trial = this.trials.get(id);
-            if (!trial || now - trial.at >= TRIAL_VALID_MS) return id;
+            if (!trial || now - trial.at >= TRIAL_VALID_MS || ms > trial.ms * MORE_WORK) return id;
             gains.set(id, trial.gain);
         }
         const [best, gain] = [...gains].reduce((a, b) => b[1] > a[1] ? b : a);

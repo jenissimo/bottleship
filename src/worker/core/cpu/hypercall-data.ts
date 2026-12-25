@@ -1047,8 +1047,10 @@ export class HypercallDataManager {
     unregisterMutexMirror(handle: number): void {
         const slot = this.eventSlotForHandle(handle);
         if (slot === null) return;
+        const locked = lockGuestStubs();
         this.mutexMirrorShadow[slot] = 0;
         this.writeMutexMirrorSlot(slot);
+        unlockGuestStubs(locked);
     }
 
     writeMutexMirror(
@@ -1066,6 +1068,7 @@ export class HypercallDataManager {
             return;
         }
         this.ensureMutexMirrorAlloc();
+        const locked = lockGuestStubs();
         const prev = unpackMutexMirrorWord(this.liveMutexWord(slot));
         const word = packMutexMirrorWord(
             ownerThreadId ?? 0,
@@ -1076,17 +1079,20 @@ export class HypercallDataManager {
         );
         this.mutexMirrorShadow[slot] = word;
         this.writeMutexMirrorSlot(slot);
+        unlockGuestStubs(locked);
     }
 
     setMutexMirrorHasWaiters(handle: number, hasWaiters: boolean): void {
         if (this.mutexMirrorDisabled()) return;
         const slot = this.eventSlotForHandle(handle);
         if (slot === null) return;
+        const locked = lockGuestStubs();
         const prev = unpackMutexMirrorWord(this.liveMutexWord(slot));
-        if (!prev.valid) return;
-        const word = packMutexMirrorWord(prev.owner ?? 0, prev.recursion, true, hasWaiters, prev.abandoned);
-        this.mutexMirrorShadow[slot] = word;
-        this.writeMutexMirrorSlot(slot);
+        if (prev.valid) {
+            this.mutexMirrorShadow[slot] = packMutexMirrorWord(prev.owner ?? 0, prev.recursion, true, hasWaiters, prev.abandoned);
+            this.writeMutexMirrorSlot(slot);
+        }
+        unlockGuestStubs(locked);
     }
 
     readMutexMirrorState(handle: number): {
@@ -1113,21 +1119,15 @@ export class HypercallDataManager {
             flags |= EVT_SIGNALED;
             if (manualReset) flags |= EVT_PENDING_WAKE;
         }
-        this.eventMirrorShadow[slot] = flags;
-
-        this.refreshViews();
-        if (!this.view || this.hpBase === 0) return;
-        this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, flags);
+        this.putEventMirror(slot, flags);
     }
 
     unregisterEventMirror(handle: number): void {
         const slot = this.eventSlotForHandle(handle);
         if (slot === null) return;
-
-        this.eventMirrorShadow[slot] = 0;
-        this.refreshViews();
-        if (!this.view || this.hpBase === 0) return;
-        this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, 0);
+        const locked = lockGuestStubs();
+        this.putEventMirror(slot, 0);
+        unlockGuestStubs(locked);
     }
 
     /** Live mirror flags for a slot. The WASM SetEvent fast-path (handle_set_event) writes
@@ -1144,51 +1144,32 @@ export class HypercallDataManager {
     }
 
     writeEventMirrorSignaled(handle: number, signaled: boolean, manualReset: boolean): void {
-        const slot = this.eventSlotForHandle(handle);
-        if (slot === null) return;
-
-        let flags = this.liveEventFlags(slot);
-        if ((flags & EVT_VALID) === 0) return;
-
-        if (signaled) {
-            flags |= EVT_SIGNALED;
-            if (manualReset) flags |= EVT_PENDING_WAKE;
-        } else {
-            flags &= ~(EVT_SIGNALED | EVT_PENDING_WAKE);
-        }
-        this.eventMirrorShadow[slot] = flags;
-
-        this.refreshViews();
-        if (!this.view || this.hpBase === 0) return;
-        this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, flags);
+        const signal = EVT_SIGNALED | EVT_PENDING_WAKE;
+        if (!signaled) this.changeEventMirror(handle, 0, signal);
+        else this.changeEventMirror(handle, manualReset ? signal : EVT_SIGNALED, 0);
     }
 
     clearEventMirrorPendingWake(handle: number): void {
-        const slot = this.eventSlotForHandle(handle);
-        if (slot === null) return;
-
-        let flags = this.liveEventFlags(slot);
-        if ((flags & EVT_VALID) === 0) return;
-
-        flags &= ~EVT_PENDING_WAKE;
-        this.eventMirrorShadow[slot] = flags;
-
-        this.refreshViews();
-        if (!this.view || this.hpBase === 0) return;
-        this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, flags);
+        this.changeEventMirror(handle, 0, EVT_PENDING_WAKE);
     }
 
     setEventMirrorHasWaiters(handle: number, hasWaiters: boolean): void {
+        if (hasWaiters) this.changeEventMirror(handle, EVT_HAS_WAITERS, 0);
+        else this.changeEventMirror(handle, 0, EVT_HAS_WAITERS);
+    }
+
+    /** Under the lock: another processor's native handlers change the flags too. */
+    private changeEventMirror(handle: number, set: number, clear: number): void {
         const slot = this.eventSlotForHandle(handle);
         if (slot === null) return;
+        const locked = lockGuestStubs();
+        const live = this.liveEventFlags(slot);
+        if ((live & EVT_VALID) !== 0) this.putEventMirror(slot, (live & ~clear) | set);
+        unlockGuestStubs(locked);
+    }
 
-        let flags = this.liveEventFlags(slot);
-        if ((flags & EVT_VALID) === 0) return;
-
-        if (hasWaiters) flags |= EVT_HAS_WAITERS;
-        else flags &= ~EVT_HAS_WAITERS;
+    private putEventMirror(slot: number, flags: number): void {
         this.eventMirrorShadow[slot] = flags;
-
         this.refreshViews();
         if (!this.view || this.hpBase === 0) return;
         this.view.setUint8(this.hpBase + OFF_HC_EVENT_TABLE + slot, flags);
