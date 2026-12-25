@@ -105,6 +105,20 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
+    exports['D3DXMatrixRotationX'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const angle = u32AsFloat(args[1]);
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const m = new Float32Array([
+            1, 0, 0, 0,
+            0, c, s, 0,
+            0, -s, c, 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
     exports['D3DXMatrixRotationY'] = (_ctx, _mem, args) => {
         const pOut = args[0] >>> 0;
         const angle = u32AsFloat(args[1]);
@@ -116,6 +130,30 @@ export function createMathExports(): Record<string, ThunkImplementation> {
             s, 0, c, 0,
             0, 0, 0, 1,
         ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixRotationZ'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const angle = u32AsFloat(args[1]);
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const m = new Float32Array([
+            c, s, 0, 0,
+            -s, c, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        ]);
+        return writeMatrix(pOut, m) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixScaling'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const m = new Float32Array(16);
+        m[0] = u32AsFloat(args[1]);
+        m[5] = u32AsFloat(args[2]);
+        m[10] = u32AsFloat(args[3]);
+        m[15] = 1;
         return writeMatrix(pOut, m) ? pOut : 0;
     };
 
@@ -222,6 +260,21 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const w = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
         if (w === 0) return 0;
         return writeVec3(pOut, x / w, y / w, z / w) ? pOut : 0;
+    };
+
+    exports['D3DXPlaneNormalize'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const pPlane = args[1] >>> 0;
+        const normal = readVec3(pPlane);
+        if (!pOut || !normal) return 0;
+        const d = Mem.readFloat32(pPlane + 12);
+        if (d === null) return 0;
+
+        const [a, b, c] = normal;
+        const length = Math.hypot(a, b, c);
+        const [x, y, z, w] = length === 0 ? [0, 0, 0, 0] : [a / length, b / length, c / length, d / length];
+        const written = writeVec3(pOut, x, y, z) && Mem.writeFloat32(pOut + 12, w);
+        return written ? pOut : 0;
     };
 
     exports['D3DXPlaneIntersectLine'] = (_ctx, _mem, args) => {
