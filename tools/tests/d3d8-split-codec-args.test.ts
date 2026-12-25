@@ -74,6 +74,7 @@ function recordedSamples(): Record<string, unknown[]> {
         dropBufferInternalRef: ["vb", VB],
         destroyBuffer: ["vb", VB],
         registerTexture: [TEX, surfaceDesc, 0x6000],
+        setTextureLod: [TEX, SURF],
         releaseTexture: [TEX],
         registerSurface: [SURF, surfaceDesc, 0x7000],
         registerSurfaceAlias: [SURF + 4, D3D8DeviceAdapter.BACK_BUFFER_ID],

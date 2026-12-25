@@ -562,6 +562,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     readonly vbData = new Map<number, D3D8VertexBufferRecord>();
     readonly ibData = new Map<number, D3D8IndexBufferRecord>();
     readonly texSurfaces = new Map<number, DirectDrawSurfaceState>();
+    /** The level a texture with a LOD above 0 is sampled from. */
+    private readonly lodSurfaces = new Map<number, DirectDrawSurfaceState>();
     
     // Lighting state
     private material: D3DMaterial7Data = createDefaultMaterial();
@@ -707,6 +709,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (this.presentComposite) yield { state: this.presentComposite };
         if (this.frontBufferCopy) yield { state: this.frontBufferCopy };
         for (const surf of this.texSurfaces.values()) yield { state: surf };
+        // Mip levels a LOD brought in and targets not set at the moment have textures too.
+        for (const surf of this.surfaces.values()) if (typeof surf !== "number") yield { state: surf };
     }
 
     /** Surface all draws/clears target right now (SetRenderTarget override or back buffer). */
@@ -1455,8 +1459,22 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const ptr = texComPtr >>> 0;
         if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: ptr }); return; }
         if (stage >= 0 && stage < 8) {
-            this.textures[stage] = ptr === 0 ? null : (this.texSurfaces.get(ptr) ?? null);
+            this.textures[stage] = ptr === 0 ? null : (this.lodSurfaces.get(ptr) ?? this.texSurfaces.get(ptr) ?? null);
             this.textureHandles[stage] = ptr;
+        }
+    }
+
+    /** IDirect3DBaseTexture8::SetLOD on a managed texture: `levelSurfaceId` is the most detailed
+     *  level a draw may sample. The smaller levels are surfaces of their own, not mips of the
+     *  full-size one, so a draw binds that level. */
+    setTextureLod(texPtr: number, levelSurfaceId: number): void {
+        const ptr = texPtr >>> 0;
+        const level = this.surfaceById(levelSurfaceId);
+        if (!level || !this.texSurfaces.has(ptr)) return;
+        if (level === this.texSurfaces.get(ptr)) this.lodSurfaces.delete(ptr);
+        else this.lodSurfaces.set(ptr, level);
+        for (let stage = 0; stage < 8; stage++) {
+            if ((this.textureHandles[stage]! >>> 0) === ptr) this.textures[stage] = level;
         }
     }
 
@@ -1487,6 +1505,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
         this.texSurfaces.delete(ptr);
+        this.lodSurfaces.delete(ptr);
         this.invalidateTextureComPtr(ptr);
     }
 

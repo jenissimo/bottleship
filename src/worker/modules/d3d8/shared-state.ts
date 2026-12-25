@@ -61,6 +61,8 @@ export interface D3D8TextureMeta {
     usage: number;
     pool: number;
     format: number;
+    /** SetLOD: the most detailed level a draw samples; only a managed texture has one. */
+    lod: number;
 }
 
 /** How a D3D8 surface COM object maps to backing storage. */

@@ -4476,6 +4476,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             if (!this.uploadAuthoredMips(tex)) this.regenerateMipsIfNeeded(tex);
             drawCostProfiler.add(DC.p_sync, _tSync);
         }
+        const mipsOnly = tex.mipsNeedUpload === true && !syncDecision.needed;
+        if (mipsOnly) this.uploadAuthoredMips(tex);
+        if (tex.mipsNeedUpload) tex.mipsNeedUpload = false;
         // Record which command buffer will hold the draw about to be encoded, and the content
         // it samples. Marking at PREPARE time (not when flushBatch records the draw) is
         // deliberately conservative: a prepared draw sits in currentBatch, and the early-submit
@@ -4484,7 +4487,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         tex.sampledEncoderEpoch = this.encoderEpoch;
         tex.sampledContentVersion = surfaceContentVersion(tex);
         this.noteRecordedTexture(tex.gpuTexture);
-        return syncDecision.needed;
+        return syncDecision.needed || mipsOnly;
     }
 
     preparePacketTexture(state: DirectDrawSurfaceState): { refreshed: boolean; cpuHash?: number } | null {
@@ -5452,7 +5455,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             // left at the default reads them as 0, which is exactly "no bias, full mip chain,
             // transparent border".
             sp.mipLodBiasBits = stages.mipLodBiasBits[s];
-            sp.maxMipLevel = stages.maxMipLevel[s];
+            // Both name the most detailed level the draw may sample: the stage's and the texture's.
+            sp.maxMipLevel = Math.max(stages.maxMipLevel[s], (s === 0 ? texture : stageTextures?.[s])?.lod ?? 0);
             sp.borderColor = stages.borderColor[s];
         }
         // Force point filtering on stage 0 when color key is enabled (must match the

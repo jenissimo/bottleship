@@ -219,6 +219,10 @@ export interface BaseSurfaceState {
      *  Lets the backend upload the game's AUTHORED mip pixels into the base texture's GPU mip slots
      *  (the executor has no attached-surface resolver). Set by CreateSurface's mip loop. */
     mipSublevels?: DirectDrawSurfaceState[];
+    /** IDirectDrawSurface7::SetLOD: the most detailed level a draw samples. */
+    lod?: number;
+    /** The authored sublevels go up again before the next draw, whether or not level 0 changed. */
+    mipsNeedUpload?: boolean;
     textureStage?: number;     // Texture stage index (for multi-texture rendering)
     alphaBitDepth?: number;    // Alpha bit depth (usually redundant with pixel format)
     paletteHandle?: number;    // Handle of attached IDirectDrawPalette
@@ -407,7 +411,7 @@ export const SURFACE_FIELDS = {
     gpuTextureRGB565: 'host', gpuTextureRGB565View: 'host', rgbaPaddedScratch: 'transient',
     surfacePtrAllocated: 'save', vidMemSize: 'save',
     activeLeaseId: 'transient', activeLeaseSnapshot: 'transient', activeLeaseSnapshotBase: 'transient', activeLeaseSnapshotSize: 'transient',
-    srcColorKey: 'save', destColorKey: 'save', mipMapCount: 'save', mipSublevels: 'save', textureStage: 'save',
+    srcColorKey: 'save', destColorKey: 'save', mipMapCount: 'save', mipSublevels: 'save', lod: 'save', mipsNeedUpload: 'derive', textureStage: 'save',
     alphaBitDepth: 'save', paletteHandle: 'save', clipperHandle: 'save', lastPaletteVersion: 'derive',
     needsColorClear: 'save', clearColor: 'save', boundByDevices: 'derive', surfaceEverWritten: 'save',
     lastLoadFingerprint: 'derive', lastLoadSrcDimensions: 'derive', writeGeneration: 'save',

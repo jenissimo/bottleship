@@ -61,6 +61,7 @@ const D3DRTYPE_TEXTURE = 3;
 const D3DRTYPE_VERTEXBUFFER = 6;
 const D3DRTYPE_INDEXBUFFER = 7;
 const D3DPOOL_DEFAULT = 0;
+const D3DPOOL_MANAGED = 1;
 const D3DPOOL_SYSTEMMEM = 2;
 const D3DMULTISAMPLE_NONE = 0;
 // MultiSample types our WebGPU backend can resolve. WebGPU's portable set is 1× and 4×;
@@ -479,6 +480,7 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
             usage: Usage >>> 0,
             pool: Pool,
             format: Format,
+            lod: 0,
         });
 
         // Wine: pre-create stable surface COM wrappers for every mip level.
@@ -764,6 +766,25 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
     // keeps pixels in guest memory and uploads lazily on draw, so there is nothing to
     // stage — a faithful no-op. (Same for the VB/IB variants below.)
     exports['IDirect3DTexture8_PreLoad'] = () => D3D_OK;
+
+    // Both return a LOD, never an HRESULT. The LOD selects what the managed pool keeps in video
+    // memory, so on a texture of another pool SetLOD is ignored and both return 0.
+    exports['IDirect3DTexture8_SetLOD'] = (_ctx, _mem, args) => {
+        const pTex = args[0]!;
+        const meta = textureMeta.get(pTex);
+        const device = resourceToDevice.get(pTex);
+        const parent = device?.texSurfaces.get(pTex);
+        if (!meta || !device || !parent || meta.pool !== D3DPOOL_MANAGED) return 0;
+        const previous = meta.lod;
+        const lod = Math.min(args[1]! >>> 0, meta.levels - 1);
+        if (lod === previous) return previous;
+        const level = ensureTextureLevelSurface(pTex, lod, device, parent);
+        if (!level) return previous;
+        meta.lod = lod;
+        device.setTextureLod(pTex, level);
+        return previous;
+    };
+    exports['IDirect3DTexture8_GetLOD'] = (_ctx, _mem, args) => textureMeta.get(args[0]!)?.lod ?? 0;
 
     exports['IDirect3DTexture8_GetLevelCount'] = (_ctx, _mem, args) => {
         const pTex = args[0];

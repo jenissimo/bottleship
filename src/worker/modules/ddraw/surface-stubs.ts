@@ -4,7 +4,7 @@
  */
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
-import { DD_OK, DDSCAPS_TEXTURE, DDGAMMARAMP_SIZE, DDERR_NOPALETTEATTACHED } from "./constants";
+import { DD_OK, DDGAMMARAMP_SIZE, DDERR_NOPALETTEATTACHED } from "./constants";
 import { DirectDrawSurfaceObject } from "./com-objects";
 import { isValidAddress } from "../../core/memory/address-guard";
 import { gammaService } from "../../core/gamma-service";
@@ -30,26 +30,12 @@ export function createSurfaceStubsExports(context: DDrawContext): Record<string,
         "ChangeUniquenessValue",
         "SetPriority",
         "GetPriority",
-        "SetLOD",
-        "GetLOD",
     ];
 
     for (const method of stubMethods) {
         if (method === "BltBatch") {
             exports[`IDirectDrawSurface7_${method}`] = (ctx, mem, args) => {
                 Logger.log(LogCategory.SYSTEM, `IDirectDrawSurface7_BltBatch: this=0x${args[0].toString(16)}`);
-                return DD_OK;
-            };
-        } else if (method === "SetLOD" || method === "GetLOD") {
-            exports[`IDirectDrawSurface7_${method}`] = (ctx, mem, args) => {
-                const thisPtr = args[0];
-                const obj = context.resourceProvider.getComObjectByAddress(thisPtr) as DirectDrawSurfaceObject | null;
-                const isTexture = obj ? (obj.getState().caps & DDSCAPS_TEXTURE) !== 0 : false;
-                const msg = `IDirectDrawSurface7_${method}: this=0x${thisPtr.toString(16)}${isTexture ? " [TEXTURE]" : ""}`;
-                Logger.log(LogCategory.SYSTEM, msg);
-                if (isTexture) {
-                    Logger.log(LogCategory.DDRAW, msg);
-                }
                 return DD_OK;
             };
         } else {

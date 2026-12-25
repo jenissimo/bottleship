@@ -11,6 +11,7 @@ import { resolvePalette } from "./gpu-texture-utils";
 import type { DDrawContext } from "./context";
 import type { Rect } from "./helpers";
 import { surfaceSyncManager } from "./surface-sync";
+import { D3DTSS_MAXMIPLEVEL } from "./d3d/sampler-constants";
 import { D3DCLEAR_STENCIL, D3DCLEAR_TARGET, D3DCLEAR_ZBUFFER, D3DRENDERSTATE_STENCILENABLE,
     D3DRENDERSTATE_ZENABLE, DDSCAPS_TEXTURE } from "./constants";
 import type { DDrawBackingRef, DDrawPacket } from "./render-packets";
@@ -495,6 +496,10 @@ export class DDrawWorkerCapture implements DDrawPacketObserver {
         }
         const stages: Draw["stages"] = [];
         for (const texture of textures) {
+            if (texture?.lod) {
+                const at = stages.length * 32 + D3DTSS_MAXMIPLEVEL;
+                draw.textureStates[at] = Math.max(draw.textureStates[at]!, texture.lod);
+            }
             const ref = texture ? this.texture(texture, mem) : null;
             if (ref === undefined) {
                 if (this.commands.length >= 256) this.flush();

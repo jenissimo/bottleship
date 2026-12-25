@@ -79,6 +79,7 @@ import { lockTracker } from "../../core/lock-tracker";
 import { getLastGetDIBitsBuffer } from "../gdi32/painting";
 import { buildFullRect, clipRect } from "./surface-helpers";
 import { createSurfaceStubsExports } from "./surface-stubs";
+import { createSurfaceLodExports } from "./surface-lod";
 import { createSurfacePrivateDataExports } from "./surface-private-data";
 import { createSurfaceBltFlipExports } from "./surface-blt-flip";
 import { ddrawWorkerCaptures } from "./worker-capture";
@@ -2939,6 +2940,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
 
     assignStubsOnce(exports, createSurfaceStubsExports(context), "ddraw surface stubs");
     Object.assign(exports, createSurfacePrivateDataExports(context));
+    Object.assign(exports, createSurfaceLodExports(context));
 
     // IDirectDrawSurface (v1) stub methods - delegate to v7 where possible
     // Note: QueryInterface, AddRef, Release, Lock, GetSurfaceDesc are already implemented
