@@ -12,9 +12,10 @@ import {
     PP_ENABLE_AUTO_DEPTHSTENCIL, PP_AUTO_DEPTHSTENCIL_FORMAT,
 } from './presentation-params';
 import { createComObject, getVTables, registerComFinalizer, resourceToDevice } from './shared-state';
-import { adoptBindingRef, releaseBindingRef } from './com-refs';
+import { addBindingRef, adoptBindingRef, releaseBindingRef } from './com-refs';
 import {
-    deviceBoundDepthStencil, releaseSurfaceMetadata, setDeviceSlotRef, surfaceMeta, takeDeviceSlotRef,
+    AUTO_DEPTH_STENCIL_SLOT, deviceBoundDepthStencil, releaseSurfaceMetadata, setDeviceSlotRef, surfaceMeta,
+    takeDeviceSlotRef,
 } from './resource-registry';
 
 const D3DRTYPE_SURFACE = 1;
@@ -39,8 +40,10 @@ export function bindAutoDepthStencil(
     if (!pPresentationParameters) return;
     const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
     const enableAutoDS = view.getUint32(pPresentationParameters + PP_ENABLE_AUTO_DEPTHSTENCIL, true);
-    const held = takeDeviceSlotRef(devicePtr, 'ds');
-    if (held) releaseBindingRef(held);
+    for (const slot of ['ds', AUTO_DEPTH_STENCIL_SLOT]) {
+        const held = takeDeviceSlotRef(devicePtr, slot);
+        if (held) releaseBindingRef(held);
+    }
     // D3DRS_ZENABLE is the one render state whose default the present parameters decide:
     // D3DZB_TRUE with an automatic depth-stencil buffer, D3DZB_FALSE without. Through the
     // setter, so the render twin and the guest-side setter shadow follow.
@@ -75,11 +78,20 @@ export function bindAutoDepthStencil(
         height: h,
         standalone: true,
     });
-    registerComFinalizer(surfacePtr, () => releaseSurfaceMetadata(surfacePtr));
+    registerAutoDepthStencilFinalizer(surfacePtr);
     device.setDepthStencilSurface(surfacePtr, w, h, format, multiSampleType);
     deviceBoundDepthStencil.set(devicePtr, surfacePtr);
-    // The implicit DS is device-owned: its creation reference IS the binding's.
+    // The implicit DS is device-owned: its creation reference IS the device's.
     adoptBindingRef(surfacePtr);
+    setDeviceSlotRef(devicePtr, AUTO_DEPTH_STENCIL_SLOT, surfacePtr);
+    addBindingRef(surfacePtr);
     setDeviceSlotRef(devicePtr, 'ds', surfacePtr);
     Logger.log(LogCategory.D3D9, `auto depth-stencil ${w}x${h} fmt=${format} -> 0x${surfacePtr.toString(16)} (bound)`);
+}
+
+export function registerAutoDepthStencilFinalizer(surfacePtr: number): void {
+    registerComFinalizer(surfacePtr, () => {
+        resourceToDevice.get(surfacePtr)?.releaseStandaloneDepthSurface?.(surfacePtr);
+        releaseSurfaceMetadata(surfacePtr);
+    });
 }

@@ -30,9 +30,10 @@ import {
     adoptComObject, captureVTables, deviceBackBufferInfo, deviceClipStatus, deviceCreationParams, deviceToD3D9, devices,
     dropD3D9RegistriesForRestore, resourceToDevice, restoreVTables, stateBlocks,
 } from "./shared-state";
+import { registerAutoDepthStencilFinalizer } from "./auto-depth-stencil";
 import { captureComRefs, liveComObjects, restoreComRefs, type ComRefsState } from "./com-refs";
 import {
-    captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
+    AUTO_DEPTH_STENCIL_SLOT, captureDeviceBackBufferSurfaces, captureDeviceSlotRefs, cubeFaceSurfaces, deviceBoundDepthStencil, deviceBoundRenderTarget,
     indexBufferMeta, setDeviceBackBufferSurface, setDeviceRenderTarget, setDeviceSlotRef, surfaceMeta, textureLevelSurfaces,
     textureMeta, vertexBufferMeta, releaseSurfaceMetadata, dropDeviceBackBufferSurface,
     type BufferMeta, type SurfaceMeta, type TextureMeta,
@@ -693,12 +694,15 @@ export async function restoreD3D9(state: D3D9SavedState, blob: BlobSource): Prom
     }
     restoreSwapChains(state.swapChains, restorePresentation);
 
+    const automaticDepth = new Set(state.devices.flatMap(d => d.slotRefs
+        .filter(([slot]) => slot === AUTO_DEPTH_STENCIL_SLOT).map(([, ptr]) => ptr)));
     for (const s of state.surfaces) {
         const device = deviceFor(s.devicePtr, `surface ${name32(s.ptr)}`);
         adoptComObject(s.ptr);
         resourceToDevice.set(s.ptr, device);
         surfaceMeta.set(s.ptr, { ...s.meta });
-        if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
+        if (automaticDepth.has(s.ptr)) registerAutoDepthStencilFinalizer(s.ptr);
+        else if (s.kind === "depth") registerStandaloneSurfaceFinalizer(s.ptr, s.devicePtr);
         else if (s.kind === "implicit") {
             registerComFinalizer(s.ptr, () => {
                 dropDeviceBackBufferSurface(s.devicePtr, s.ptr);

@@ -30,7 +30,8 @@ import {
     type D3D9StateBlockData,
 } from "../../src/worker/backends/webgpu/d3d9/d3d9-state-block";
 import { createStateExports } from "../../src/worker/modules/d3d9/state";
-import { createDeviceExports } from "../../src/worker/modules/d3d9/device";
+import { createDeviceExports, registerDeviceFinalizer } from "../../src/worker/modules/d3d9/device";
+import { bindAutoDepthStencil } from "../../src/worker/modules/d3d9/auto-depth-stencil";
 import {
     addComRef,
     createComObject,
@@ -41,8 +42,9 @@ import {
     releaseComRef,
     resetD3D9SharedState,
     resourceToDevice,
+    restoreVTables,
 } from "../../src/worker/modules/d3d9/shared-state";
-import { surfaceMeta } from "../../src/worker/modules/d3d9/resource-registry";
+import { summarizeDefaultPoolResources, surfaceMeta } from "../../src/worker/modules/d3d9/resource-registry";
 import {
     D3D9_COM_REFCOUNT_OFFSET,
     adoptBindingRef,
@@ -401,6 +403,51 @@ for (const mode of MODES) {
 
             expect(dev.IDirect3DDevice9_SetDepthStencilSurface!(ctx, mem, [s.devicePtr, 0] as any)).toBe(D3D_OK);
             expect(s.destroyed).toEqual(["ds"]);
+        });
+
+        test("the automatic depth-stencil survives detachment until device teardown", () => {
+            const s = buildScene();
+            const dev = createDeviceExports();
+            restoreVTables([["IDirect3DSurface9", 0x300, 17]]);
+            const pp = 0x3200;
+            Mem.writeUint32(pp, 64);
+            Mem.writeUint32(pp + 4, 64);
+            Mem.writeUint32(pp + 36, 1);
+            Mem.writeUint32(pp + 40, 75);
+            bindAutoDepthStencil(s.device, s.devicePtr, mem, pp, true);
+
+            expect(dev.IDirect3DDevice9_GetDepthStencilSurface!(ctx, mem, [s.devicePtr, OUT] as any)).toBe(D3D_OK);
+            const surface = Mem.readUint32(OUT)!;
+            releaseComRef(surface);
+            expect(dev.IDirect3DDevice9_SetDepthStencilSurface!(ctx, mem, [s.devicePtr, 0] as any)).toBe(D3D_OK);
+            expect(surfaceMeta.has(surface)).toBe(true);
+            expect(resourceToDevice.get(surface)).toBe(s.device);
+            expect(summarizeDefaultPoolResources(s.device).surfaces).toBe(0);
+            expect(dev.IDirect3DDevice9_SetDepthStencilSurface!(ctx, mem, [s.devicePtr, surface] as any)).toBe(D3D_OK);
+            expect(dev.IDirect3DDevice9_GetDepthStencilSurface!(ctx, mem, [s.devicePtr, OUT] as any)).toBe(D3D_OK);
+            expect(Mem.readUint32(OUT)).toBe(surface);
+            releaseComRef(surface);
+            registerDeviceFinalizer(s.devicePtr, s.device, 0, 0);
+            for (const kind of KINDS) release(s, kind);
+            expect(releaseComRef(s.devicePtr)).toBe(0);
+            expect(surfaceMeta.has(surface)).toBe(false);
+        });
+
+        test("replacing the automatic depth-stencil frees the detached one", () => {
+            const s = buildScene();
+            const dev = createDeviceExports();
+            restoreVTables([["IDirect3DSurface9", 0x300, 17]]);
+            const pp = 0x3200;
+            Mem.writeUint32(pp, 64);
+            Mem.writeUint32(pp + 4, 64);
+            Mem.writeUint32(pp + 36, 1);
+            Mem.writeUint32(pp + 40, 75);
+            bindAutoDepthStencil(s.device, s.devicePtr, mem, pp, true);
+            expect(dev.IDirect3DDevice9_SetDepthStencilSurface!(ctx, mem, [s.devicePtr, 0] as any)).toBe(D3D_OK);
+            const held = surfaceMeta.size;
+
+            bindAutoDepthStencil(s.device, s.devicePtr, mem, pp, true);
+            expect(surfaceMeta.size).toBe(held);
         });
 
         test("an implicit object adopted by its slot starts at public zero", () => {
