@@ -1446,11 +1446,7 @@ export class D3D9Device {
         if (newTarget !== null) this.rtNonBackThisFrame++;
         if (newTarget === this.renderTargetIndices[index] && newFace === this.renderTargetFaces[index]
             && (this.renderTargetSampleTypes[index] ?? 0) === (multiSampleType >>> 0)) {
-            // D3D9 resets the viewport even when the caller rebinds the current target.
-            if (index === 0) {
-                const { w, h } = this.getCurrentTargetSize();
-                this.viewport = fullTargetViewport(w, h);
-            }
+            if (index === 0) this.resetViewportAndScissor();
             return 0;
         }
         // Flush everything drawn for the current target/face before switching.
@@ -1461,14 +1457,16 @@ export class D3D9Device {
         this.currentRtIndex = this.renderTargetIndices[0] ?? null;
         this.currentRtFace = this.renderTargetFaces[0] ?? -1;
         this.invalidateLastResolve();
-        // Per D3D9 SetRenderTarget, the new target starts with a full-target viewport.
-        // In particular, returning from a 512x512 bloom RT must not leave a 512x480
-        // viewport on a 1024x768 swap-chain backbuffer.
-        if (index === 0) {
-            const { w, h } = this.getCurrentTargetSize();
-            this.viewport = fullTargetViewport(w, h);
-        }
+        if (index === 0) this.resetViewportAndScissor();
         return 0;
+    }
+
+    /** SetRenderTarget(0) covers the whole target with both, also when it rebinds the current
+     *  one, and past any state block being recorded. */
+    private resetViewportAndScissor(): void {
+        const { w, h } = this.getCurrentTargetSize();
+        this.viewport = fullTargetViewport(w, h);
+        this.scissorRectSet = false;
     }
 
     /** Bind a texture-backed depth surface. Standalone/implicit surfaces pass zero and
@@ -2307,14 +2305,10 @@ export class D3D9Device {
 
     getGpuResourceGeneration(): number { return this.gpuResourceGeneration; }
 
-    /** D3D9 resets the viewport even when the caller rebinds the target that is already
-     *  bound — that, and the diagnostic counter, is all a redundant bind owes. */
+    /** All that rebinding the target already bound owes. */
     noteRedundantRenderTarget(index: number): void {
         this.rtSetsThisFrame++;
-        if (index === 0) {
-            const { w, h } = this.getCurrentTargetSize();
-            this.viewport = fullTargetViewport(w, h);
-        }
+        if (index === 0) this.resetViewportAndScissor();
     }
 
     private onDeviceLost(): void {
@@ -4191,6 +4185,10 @@ export class D3D9Device {
             Logger.error(LogCategory.D3D9, `createVertexBuffer: HEAP alloc failed size=${size}: ${e}`);
             return 0;
         }
+    }
+
+    hasBuffer(ptr: number): boolean {
+        return this.vertexBuffers.getIndex(ptr) !== null || this.indexBuffers.getIndex(ptr) !== null;
     }
 
     // ── D3DLOCK_DISCARD buffer renaming ────────────────────────────────────────────────
@@ -8255,6 +8253,12 @@ export class D3D9Device {
             this.noteLastDraw(D3DPT_TRIANGLELIST, tessellation.vertexCount);
         }
         return result;
+    }
+
+    /** A split front's share of `count` draws: they go into the call ledger. */
+    noteFrontDraws(indexed: boolean, count: number): void {
+        if (!this.gpuGone) d3d9PerfAdd(indexed ? "drawIndexedPrimitive" : "drawPrimitive", count);
+        else if (!indexed) for (let i = 0; i < count; i++) d3d9DropDraw("drawPrimitive:deviceLost");
     }
 
     drawPrimitive(primitiveType: number, startVertex: number, primitiveCount: number): number {

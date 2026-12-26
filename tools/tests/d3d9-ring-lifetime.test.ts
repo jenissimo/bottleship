@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { ThunkDispatcher } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { bindHeldSetters } from "../../src/worker/core/thunking/ring-drain";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import {
     addBindingRef, D3D9_COM_REFCOUNT_OFFSET, dropComRefsForRestore, getComRefCount, pinGuestRefcountStore,
@@ -12,7 +13,7 @@ import {
 } from "../../src/worker/modules/d3d9/com-refs";
 
 const RING_CTRL = 0x3000, RING_DATA = 0x3010, RING_CAP = 0x4000, OBJECTS = 0x10000;
-const BIND = 21, SLOTS = 2;
+const BIND = 21, TARGET = 22, SLOTS = 2;
 
 function guest() {
     const mem = new Uint8Array(1 << 20);
@@ -55,6 +56,17 @@ function guest() {
     let next = OBJECTS;
     return {
         destroyed, held, refused: () => refused,
+        /** From here on a split front's drain: `Bind` is held back, the trap `Target` passes it. */
+        splitFront(): void {
+            d.namesTable[BIND] = "d3d9:Bind";
+            d.namesTable[TARGET] = "d3d9:Target";
+            d.registerSplitFrontPolicy("d3d9", "Bind", "held");
+            d.registerSplitFrontPolicy("d3d9", "Target", "independent");
+            d.setWbufSplitClient({
+                armed: () => true, drainBegin() {}, drainEnd() {}, replayBegin() {}, replayEnd() {}, ship: () => true,
+            });
+        },
+        target: () => d.drainSplitRing(TARGET),
         drain: () => d.drainWriteBuffer(),
         create(): number {
             const ptr = next;
@@ -80,6 +92,7 @@ const warn = console.warn;
 beforeEach(() => { console.warn = () => {}; });
 afterEach(() => {
     console.warn = warn;
+    bindHeldSetters(null);
     dropComRefsForRestore();
     unpinGuestRefcountStoreForTests();
 });
@@ -101,6 +114,30 @@ test("an object unbound and bound again in one drain survives the app's Release"
     g.drain();
     expect(g.destroyed).toEqual([a]);
 });
+
+for (const pinned of [true, false]) {
+    test(`an object only a held setter is about to bind survives the binding that goes (guest counts: ${pinned})`, () => {
+        const g = guest();
+        g.splitFront();
+        if (pinned) pinGuestRefcountStore();
+        const a = g.create();
+        // A texture that lives only as the render target, bound for sampling and then replaced.
+        addBindingRef(a);
+        releaseComRef(a);
+        g.bind(0, a);
+        g.target();
+        expect(g.held[0]).toBe(0);
+        releaseBindingRef(a);
+        expect([g.destroyed, g.held[0], g.refused(), getComRefCount(a)]).toEqual([[], a, 0, 1]);
+
+        g.bind(0, 0);
+        g.target();
+        expect(g.destroyed).toEqual([]);
+        const other = g.create();
+        releaseComRef(other);
+        expect(g.destroyed).toEqual([a, other]);
+    });
+}
 
 test("objects die exactly when neither the app nor a slot holds them", () => {
     const g = guest();

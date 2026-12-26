@@ -195,4 +195,26 @@ describe("the D3D9 scissor rect defaults to the whole render target", () => {
         proto.setScissorRect.call(r, 4, 8, 4, 8);
         expect(proto.getScissorRect.call(r)).toEqual({ left: 4, top: 8, right: 4, bottom: 8 });
     });
+
+    test("SetRenderTarget(0) resets it with the viewport, a rebind of the same target too; another index does not", () => {
+        const targets = D3D9Device.prototype as unknown as {
+            setRenderTarget: (this: unknown, index: number, texture: number) => number;
+            noteRedundantRenderTarget: (this: unknown, index: number) => void;
+        };
+        const bound = (): any => Object.assign(Object.defineProperties(receiver(), {
+            supportsD3D9MultisampleType: { value: () => true }, invalidateLastResolve: { value: () => {} },
+        }), { role: "front", renderTargetIndices: [5, 6], renderTargetFaces: [-1, -1], renderTargetSampleTypes: [0, 0] });
+        const small = { left: 4, top: 8, right: 40, bottom: 80 }, full = { left: 0, top: 0, right: 1024, bottom: 768 };
+        const after = (act: (r: any) => void) => {
+            const r = bound();
+            proto.setScissorRect.call(r, 4, 8, 40, 80);
+            act(r);
+            return { ...proto.getScissorRect.call(r) };
+        };
+        expect(after((r) => targets.setRenderTarget.call(r, 0, 0))).toEqual(full);
+        expect(after((r) => { r.renderTargetIndices[0] = null; targets.setRenderTarget.call(r, 0, 0); })).toEqual(full);
+        expect(after((r) => targets.noteRedundantRenderTarget.call(r, 0))).toEqual(full);
+        expect(after((r) => targets.setRenderTarget.call(r, 1, 0))).toEqual(small);
+        expect(after((r) => targets.noteRedundantRenderTarget.call(r, 1))).toEqual(small);
+    });
 });

@@ -4,11 +4,11 @@
  * a buffer that is not guest memory, with `ptr` an offset into it. A handler that read guest
  * memory, a neighbouring entry or anything past its own words would drive the render twin
  * with the wrong values while the front looked right. The exception is an entry registered as a
- * guest reader (buffer Lock/Unlock): the front records it and its ring bytes are never copied.
+ * guest reader (buffer Unlock): the front records it and its ring bytes are never copied.
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { registerFastPathD3D8Functions } from "../../src/worker/modules/d3d8/fast-path";
-import { beginD3D8SplitReplay, devices, endD3D8SplitReplay } from "../../src/worker/modules/d3d8/shared-state";
+import { beginD3D8SplitReplay, devices, endD3D8SplitReplay, resourceToDevice } from "../../src/worker/modules/d3d8/shared-state";
 import { System } from "../../src/worker/core/system";
 
 type RingHandler = (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => void;
@@ -26,7 +26,7 @@ function ringHandlers(): Ring[] {
                     rings.push({ name, argc, payloadWords: 0, readsGuest: opts?.readsGuest, handler });
             }
             if (prop === "registerMappedLockWriteBufferFunction") {
-                return (_dll: string, name: string, handler: RingHandler) => rings.push({ name, argc: 5, payloadWords: 0, readsGuest: true, handler });
+                return (_dll: string, name: string, handler: RingHandler) => rings.push({ name, argc: 5, payloadWords: 0, handler });
             }
             if (prop === "registerStructCaptureWriteBufferFunction") {
                 return (_dll: string, name: string, argc: number, _ptrArg: number, words: number, handler: RingHandler) =>
@@ -41,7 +41,8 @@ function ringHandlers(): Ring[] {
 
 /** A device that records what each handler asked of it. */
 function recorder(log: unknown[][]) {
-    return new Proxy({ recordingStateBlock: false } as Record<string, unknown>, {
+    const buffers = new Map([[DEVICE, { size: 0x1000 }]]);
+    return new Proxy({ recordingStateBlock: false, vbData: buffers, ibData: buffers } as Record<string, unknown>, {
         get: (t, prop) => prop in t ? t[prop as string] : (...args: unknown[]) => {
             log.push([String(prop), ...args.map((a) => ArrayBuffer.isView(a) ? Array.from(a as Float32Array) : a)]);
             return 0;
@@ -64,12 +65,11 @@ beforeEach(() => {
         process: { getCurrentMemory: () => { throw new Error("a ring handler read guest memory"); } },
     } as unknown as System);
 });
-afterEach(() => { devices.delete(DEVICE); systemSpy?.mockRestore(); });
+afterEach(() => { devices.delete(DEVICE); resourceToDevice.delete(DEVICE); systemSpy?.mockRestore(); });
 
-test("only the buffer Lock/Unlock entries are registered as guest readers", () => {
+test("only the buffer Unlock entries are registered as guest readers", () => {
     expect(ringHandlers().filter((r) => r.readsGuest).map((r) => r.name).sort()).toEqual([
-        "IDirect3DIndexBuffer8_Lock", "IDirect3DIndexBuffer8_Unlock",
-        "IDirect3DVertexBuffer8_Lock", "IDirect3DVertexBuffer8_Unlock",
+        "IDirect3DIndexBuffer8_Unlock", "IDirect3DVertexBuffer8_Unlock",
     ]);
 });
 
@@ -80,11 +80,13 @@ test("every other d3d8 ring handler reads its own entry from the copy it is hand
         "IDirect3DDevice8_SetClipPlane", "IDirect3DDevice8_SetIndices", "IDirect3DDevice8_SetLight",
         "IDirect3DDevice8_SetMaterial", "IDirect3DDevice8_SetRenderState", "IDirect3DDevice8_SetStreamSource",
         "IDirect3DDevice8_SetTexture", "IDirect3DDevice8_SetTextureStageState", "IDirect3DDevice8_SetTransform",
+        "IDirect3DIndexBuffer8_Lock", "IDirect3DVertexBuffer8_Lock",
     ]);
     for (const ring of rings) {
         const runs = [0xdeadbeef, 0x01234567].map((poison) => {
             const log: unknown[][] = [];
             devices.set(DEVICE, recorder(log) as never);
+            resourceToDevice.set(DEVICE, recorder(log) as never);
             const { u8, u32 } = copyWith(ring, poison);
             ring.handler(u8, u32, AT);
             return log;
@@ -92,7 +94,10 @@ test("every other d3d8 ring handler reads its own entry from the copy it is hand
         expect(runs[0]!.length).toBe(1);
         expect(runs[1]).toEqual(runs[0]!);
         const first = runs[0]![0]![1];
-        if (ring.argc === 2 && ring.payloadWords > 0) {
+        if (ring.name.endsWith("_Lock")) {
+            // Words 1, 2 and 4 of the entry; word 3 is the guest's out-pointer.
+            expect(runs[0]![0]).toEqual(["markBufferDirty", ring.name.includes("Vertex") ? "vb" : "ib", DEVICE, 0x101, 0x102, 0x1000, 0x104]);
+        } else if (ring.argc === 2 && ring.payloadWords > 0) {
             // The struct pointer is the only argument: what crosses is the payload, never the
             // pointer word (0x101), and the payload's first float is 0x3f800000 = 1.0.
             expect((first as { diffuse: { r: number } }).diffuse.r).toBe(1);

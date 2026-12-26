@@ -27,6 +27,8 @@ const FN = {
     Unlock: { id: 28, args: 1, mask: 0, policy: "independent" },
     Capture: { id: 29, args: 1, mask: 0, policy: null },
     Poll: { id: 30, args: 1, mask: 0, policy: "independent" },
+    Rect: { id: 32, args: 2, mask: 0, policy: "held" },
+    Target: { id: 33, args: 1, mask: 0, policy: "independent" },
     Get: { id: 31, args: 1, mask: 0, policy: null },
 } as const;
 type Name = keyof typeof FN;
@@ -37,16 +39,18 @@ type Op = { fn: Name; args: number[] };
 class Device {
     readonly states = new Map<string, number>();
     slot = "none";
+    rect = "full";
+    draws = 0;
     readonly constants = new Uint32Array(64);
     show(): string {
-        return JSON.stringify([[...this.states].sort(), this.slot, [...this.constants]]);
+        return JSON.stringify([[...this.states].sort(), this.slot, this.rect, [...this.constants]]);
     }
 }
 
 type PolicyOf = (name: Name) => "held" | "independent" | null;
 const registered: PolicyOf = (n) => FN[n].policy;
 
-function session(eager: boolean, policyOf = registered, refusals = true) {
+function session(eager: boolean, policyOf = registered, refusals = true, resets = true) {
     flags.__splitEagerFront = eager;
     const mem = new Uint8Array(0x10000);
     const words = new Uint32Array(mem.buffer);
@@ -80,7 +84,8 @@ function session(eager: boolean, policyOf = registered, refusals = true) {
         Layout: (w) => { if (words[w + 1]) devices.get(words[w]!)!.slot = `layout ${words[w + 1]}`; },     // refuses 0
         Matrix: (w) => devices.get(words[w]!)!.states.set(`m${words[w + 1]}`, words[w + 2]! * 100 + words[w + 4]!),
         Constants: (w) => devices.get(words[w]!)!.constants.set(words.subarray(w + 3, w + 3 + words[w + 2]! * 4), words[w + 1]! * 4),
-        Draw: () => {},
+        Draw: (w) => { devices.get(words[w]!)!.draws++; },
+        Rect: (w) => { devices.get(words[w]!)!.rect = `rect ${words[w + 1]}`; },
         Unlock: (w) => {
             const bytes = new Uint8Array([words[w]!, 0xaa, 0xbb]);
             expect(d.enqueuePayloadById(payload, 7, 0, 0, 0, bytes, 0, 3)).toBe(true);
@@ -88,6 +93,7 @@ function session(eager: boolean, policyOf = registered, refusals = true) {
         Capture: (w) => { seen.push(`capture ${devices.get(words[w]!)!.show()}`); },
         Poll: () => { throw new Error("a trap has no ring entry"); },
         Get: () => { throw new Error("a trap has no ring entry"); },
+        Target: () => { throw new Error("a trap has no ring entry"); },
     };
     for (const n of NAMES) {
         const f = FN[n];
@@ -95,9 +101,15 @@ function session(eager: boolean, policyOf = registered, refusals = true) {
         const policy = policyOf(n);
         if (policy) d.registerSplitFrontPolicy("d3d9", n, policy, {
             noteOverwritten: (count: number) => { overwritten[n] += count; },
+            resettable: n === "Rect" && resets,
+            resets: n === "Target",
+            tally: n === "Draw" ? (object: number, count: number) => {
+                runs.Draw += count;
+                devices.get(object)!.draws += count;
+            } : undefined,
             takesEffect: n === "Layout" && refusals ? (m32: Uint32Array, ptr: number) => m32[(ptr >> 2) + 1] !== 0 : undefined,
         });
-        if (n === "Poll" || n === "Get") continue;
+        if (n === "Poll" || n === "Get" || n === "Target") continue;
         d.writeBufHandlerTable[f.id] = (_m8: Uint8Array, _m32: Uint32Array, ptr: number) => { runs[n]++; handlers[n](ptr >> 2); };
         d.writeBufArgCountTable[f.id] = f.args;
         d.writeBufCoalesceMaskTable[f.id] = f.mask;
@@ -122,6 +134,11 @@ function session(eager: boolean, policyOf = registered, refusals = true) {
         head: () => words[RING_CTRL >> 2]!,
         call({ fn, args }: Op): void {
             if (fn === "Poll") return trap(fn);
+            if (fn === "Target") {
+                trap(fn);
+                devices.get(args[0]!)!.rect = "full";
+                return;
+            }
             if (fn === "Get") {
                 trap(fn);
                 seen.push(`get ${devices.get(args[0]!)!.show()}`);
@@ -136,7 +153,7 @@ function session(eager: boolean, policyOf = registered, refusals = true) {
         },
         finish(): void {
             trap("Get");
-            for (const [ptr, device] of devices) seen.push(`end ${ptr} ${device.show()}`);
+            for (const [ptr, device] of devices) seen.push(`end ${ptr} ${device.show()} ${device.draws} draws`);
             d.executeWbufQueue();
         },
     };
@@ -157,7 +174,9 @@ function program(seed: number, length: number): Op[] {
             const count = 1 + pick(4);
             return { fn: "Constants", args: [device, pick(12), count, ...Array.from({ length: count * 4 }, () => pick(1000))] };
         }
-        if (op < 86) return { fn: "Draw", args: [device, value] };
+        if (op < 80) return { fn: "Draw", args: [device, value] };
+        if (op < 83) return { fn: "Rect", args: [device, value] };
+        if (op < 86) return { fn: "Target", args: [device] };
         if (op < 89) return { fn: "Unlock", args: [pick(200)] };
         if (op < 91) return { fn: "Capture", args: [device] };
         if (op < 98) return { fn: "Poll", args: [device] };
@@ -165,8 +184,8 @@ function program(seed: number, length: number): Op[] {
     });
 }
 
-function run(ops: Op[], eager: boolean, policyOf?: PolicyOf, refusals?: boolean) {
-    const s = session(eager, policyOf, refusals);
+function run(ops: Op[], eager: boolean, policyOf?: PolicyOf, refusals?: boolean, resets?: boolean) {
+    const s = session(eager, policyOf, refusals, resets);
     for (const op of ops) s.call(op);
     s.finish();
     return s;
@@ -215,6 +234,20 @@ test("the comparison notices a wrong declaration", () => {
     expect(readerNotNamed.seen.join() === right).toBe(false);
     const refusalNotNamed = run(ops, false, registered, false);
     expect(refusalNotNamed.seen.join() === right).toBe(false);
+    const resetNotNamed = run(ops, false, registered, true, false);
+    expect(resetNotNamed.seen.join() === right).toBe(false);
+});
+
+test("a trap that resets some held state runs those setters and leaves the rest waiting", () => {
+    const s = session(false);
+    s.call({ fn: "State", args: [1, 1, 10] });
+    s.call({ fn: "Rect", args: [1, 5] });
+    s.call({ fn: "Rect", args: [2, 6] });
+    s.call({ fn: "Target", args: [1] });
+    expect([s.runs.State, s.runs.Rect, s.devices.get(1)!.rect, s.devices.get(2)!.rect]).toEqual([0, 2, "full", "rect 6"]);
+    s.call({ fn: "Rect", args: [1, 7] });
+    s.call({ fn: "Get", args: [1] });
+    expect([s.runs.State, s.runs.Rect, s.devices.get(1)!.rect]).toEqual([1, 3, "rect 7"]);
 });
 
 test("a call nobody classified is a reader, and an unregistered setter runs in its place", () => {

@@ -147,6 +147,7 @@ class BufferDevice {
     locked = new Map<number, { offset: number; size: number }>();
     own = new Uint8Array(STORE_SIZE * 2);
     constructor(readonly guest: Uint8Array | null) {}
+    hasBuffer(ptr: number) { return ptr === VB || ptr === IB; }
     private slot(ptr: number) { return ptr === VB ? 0 : STORE_SIZE; }
     private lock(kind: string, ptr: number, offset: number, size: number, flags: number): number {
         this.log.push(`lock ${kind} +${offset} ${size} ${flags.toString(16)}`);
@@ -334,15 +335,26 @@ describe("locks that ride the ring", () => {
             expect(s.twin.own).toEqual(s.front.own);
         }
         expect(ringed.front.log).toEqual(trapped.front.log);
-        for (const st of [trappedStats, ringedStats]) {
-            expect(st.recorded).toBe(16);
-            expect(st.replayed).toBe(16);
+        // A lock the guest answered crosses as its ring entry, without a record of its own.
+        for (const [st, records] of [[trappedStats, 16], [ringedStats, 12]] as const) {
+            expect(st.recorded).toBe(records);
+            expect(st.replayed).toBe(records);
             expect(st.divergences).toEqual({});
             expect(st.replayErrors).toEqual({});
             expect(st.encodeErrors).toEqual({});
         }
         expect(trapped.traps()).toBe(16);
         expect(ringed.traps()).toBe(4);
+    });
+
+    test("reaches the twin's buffer after the front has released its own", () => {
+        const s = session("ring");
+        s.lock(VB, 16, 16, NOOVERWRITE, 2); s.unlock(VB);
+        s.draw(16, 1);
+        s.d.drainWriteBuffer();
+        resourceToDevice.delete(VB);
+        splitFlush();
+        expect(s.twin.log).toEqual(["lock vb +16 16 1000", "unlock vb 2,2,2,2", "draw vb[2] ib[0] x1"]);
     });
 
     test("without a split the ring applies them in the same order", () => {

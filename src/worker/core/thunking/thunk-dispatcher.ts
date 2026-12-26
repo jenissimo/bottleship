@@ -1,7 +1,7 @@
 import { ThunkGenerator, ThunkStub } from './thunk-generator';
 import { restartableCheck } from './restartable';
 import { CallbackManager } from './callback-manager';
-import { ringDrainBegin, ringDrainEnd } from './ring-drain';
+import { bindHeldSetters, ringDrainBegin, ringDrainEnd } from './ring-drain';
 import { Logger, LogCategory } from '../logger';
 import { System } from '../system';
 import { profiler } from '../profiler';
@@ -176,7 +176,7 @@ const locksTrap = (): boolean => (globalThis as { __noLockWbuf?: boolean }).__no
 
 /** Modules whose traps neither read nor change graphics back-end state, so deferred execution
  *  (`__wbufDefer`) lets the queue stay pending across them. Anything not listed is a fence. */
-const WBUF_NO_FENCE_MODULES = new Set(['kernel32', 'kernelbase', 'ntdll', 'dsound', 'winmm', 'dinput', 'dinput8', 'advapi32']);
+const WBUF_NO_FENCE_MODULES = new Set(['kernel32', 'kernelbase', 'ntdll', 'msvcrt', 'dsound', 'winmm', 'dinput', 'dinput8', 'advapi32']);
 /** A queue past this size runs at the next boundary rather than waiting for a fence. */
 const WBUF_DEFER_QUEUE_LIMIT = 8 * 1024 * 1024;
 
@@ -198,6 +198,13 @@ export interface SplitFrontHooks {
     /** Told how many calls were never run because a later one overwrote them, for a call ledger
      *  that has to match the eager path's. */
     noteOverwritten?: (count: number) => void;
+    /** Of a held setter: a call registered with `resets` writes this state too, so it may not
+     *  overtake the setter. Of an independent call: it is such a call. */
+    resettable?: boolean;
+    resets?: boolean;
+    /** Of an independent ring call: all the front does with it is count it. Told the object and
+     *  how many calls of it went by, instead of running the handler for each. */
+    tally?: (object: number, count: number) => void;
 }
 
 /** How a ring function moves shadow slots: its direction and the object field naming its list. */
@@ -1669,6 +1676,7 @@ export class ThunkDispatcher {
     setWbufSplitClient(client: WbufSplitClient | null): void {
         this.syncSplitFront();
         this.wbufSplitClient = client;
+        bindHeldSetters(client && { waiting: () => this.heldCount !== 0, apply: () => this.syncSplitFront() });
     }
 
     private wbufSplitting(): boolean {
@@ -1834,6 +1842,15 @@ export class ThunkDispatcher {
     private heldSerial = 1;
     private readonly heldOverwritten = new Uint32Array(MAX_THUNK_ID);
     private readonly heldNotes = new Map<number, (count: number) => void>();
+    /** List indices of the held setters some trap `resets`, and which ids those are. */
+    private readonly heldResettable: number[] = [];
+    private readonly frontResettable = new Uint8Array(MAX_THUNK_ID);
+    private readonly frontResets = new Uint8Array(MAX_THUNK_ID);
+    private readonly frontTally: Array<((object: number, count: number) => void) | null> = new Array(MAX_THUNK_ID).fill(null);
+    /** The run of tallied calls the walk is in. */
+    private tallyId = 0;
+    private tallyObject = 0;
+    private tallyCount = 0;
     private readonly heldTakesEffect: Array<((mem32: Uint32Array, ptr: number) => boolean) | null> = new Array(MAX_THUNK_ID).fill(null);
     private readonly frontPolicy = new Uint8Array(MAX_THUNK_ID);
     private readonly frontPolicyByName = new Map<string, { policy: number; hooks: SplitFrontHooks }>();
@@ -1860,6 +1877,10 @@ export class ThunkDispatcher {
             if (policy === FRONT_HELD) {
                 if (registered.hooks.noteOverwritten) this.heldNotes.set(id, registered.hooks.noteOverwritten);
                 this.heldTakesEffect[id] = registered.hooks.takesEffect ?? null;
+                this.frontResettable[id] = registered.hooks.resettable ? 1 : 0;
+            } else if (policy === FRONT_INDEPENDENT) {
+                this.frontResets[id] = registered.hooks.resets ? 1 : 0;
+                this.frontTally[id] = registered.hooks.tally ?? null;
             }
         } else if (WBUF_NO_FENCE_MODULES.has(name.slice(0, Math.max(0, name.indexOf(":"))).toLowerCase())) {
             policy = FRONT_INDEPENDENT;
@@ -1893,12 +1914,15 @@ export class ThunkDispatcher {
         // Past half the ring the held entries go too: a full ring turns every setter into a trap.
         const hold = head <= this.writeBufCapacity >> 1 && this.heldNext === 0
             && this.frontPolicyOf(functionId) === FRONT_INDEPENDENT;
-        if (head !== from || (this.heldCount !== 0 && !hold)) this.walkSplitRing(this.wbufSplitClient!, mem32, from, head, !hold);
+        const resets = hold && this.frontResets[functionId] !== 0;
+        if (head !== from || (this.heldCount !== 0 && !hold) || (resets && this.heldResettable.length !== 0)) {
+            this.walkSplitRing(this.wbufSplitClient!, mem32, from, head, !hold, resets);
+        }
         if (this.heldCount !== 0) this.frontStats.frontTrapsPassed++;
         this.tryResetWbufHead(mem32, headWordIdx, mem32[headWordIdx]!);
     }
 
-    private walkSplitRing(split: WbufSplitClient, mem32: Uint32Array, from: number, head: number, apply: boolean): void {
+    private walkSplitRing(split: WbufSplitClient, mem32: Uint32Array, from: number, head: number, apply: boolean, resets = false): void {
         const mem8 = this.cachedMem8!;
         const base = this.writeBufDataBase;
         if (this.wbufCallCounts) this.censusWriteBufRange(mem32, base, from, head);
@@ -1913,6 +1937,7 @@ export class ThunkDispatcher {
         try {
             offset = this.holdRingEntries(split, mem8, mem32, base, from, head);
             if (apply || this.frontRanInOrder) this.applyHeld(mem8, mem32, base);
+            else if (resets) this.applyResettable(mem8, mem32, base);
         } finally {
             ringDrainEnd();
             this.drainSplit = null;
@@ -1935,7 +1960,8 @@ export class ThunkDispatcher {
             const stride = argCount > 0 ? wbufEntryStride(mem32, base, offset, argCount) : -1;
             if (!handler || stride <= 0) {
                 Logger.warn(LogCategory.THUNK, `[WBUF] split front: unparsable ring entry id=${id} at +${offset}; the rest of the ring is skipped`);
-                return head;
+                offset = head;
+                break;
             }
             const policy = this.frontPolicy[id] || this.classifyFront(id);
             if (policy === FRONT_HELD) {
@@ -1949,12 +1975,30 @@ export class ThunkDispatcher {
                 const safety = this.wbufTransportSafe[id];
                 if (safety === WBUF_NOT_TRANSPORT_SAFE) this.drainUnsafeSeen++;
                 if (safety === WBUF_READS_GUEST) this.runDrainedRecorded(split, handler, mem8, mem32, base, offset, stride);
+                else if (this.frontTally[id] !== null) this.tally(id, mem32[(base + offset + 4) >> 2]!);
                 else handler(mem8, mem32, base + offset + 4);
             }
             this.wbufHitsTotal++;
             offset += stride;
         }
+        this.reportTally();
         return offset;
+    }
+
+    private tally(id: number, object: number): void {
+        if (id !== this.tallyId || object !== this.tallyObject) {
+            this.reportTally();
+            this.tallyId = id;
+            this.tallyObject = object;
+        }
+        this.tallyCount++;
+    }
+
+    private reportTally(): void {
+        const count = this.tallyCount;
+        if (count === 0) return;
+        this.tallyCount = 0;
+        this.frontTally[this.tallyId]!(this.tallyObject, count);
     }
 
     private holdEntry(mem32: Uint32Array, base: number, offset: number, id: number, argCount: number): void {
@@ -1965,6 +2009,7 @@ export class ThunkDispatcher {
             this.heldOffsets = grown;
         }
         this.heldOffsets[at] = offset;
+        if (this.frontResettable[id] !== 0) this.heldResettable.push(at);
         // A shader-constant entry is (this, start, count, data); one of the same range overwrites
         // it. A coalesce mask names the key of the other setters.
         const mask = argCount === WBUF_ARG_SHADER_CONSTANT ? 0x7 : this.writeBufCoalesceMaskTable[id]!;
@@ -1978,6 +2023,7 @@ export class ThunkDispatcher {
         this.heldLatest[key] = this.heldSerial + at;
         if (prev < this.heldNext) return;
         const prevOffset = this.heldOffsets[prev]!;
+        if (prevOffset < 0) return;
         const p = (base + prevOffset) >> 2;
         if (mem32[p] !== id
             || ((mask & 1) !== 0 && mem32[p + 1] !== mem32[w + 1])
@@ -2013,7 +2059,18 @@ export class ThunkDispatcher {
         }
     }
 
+    /** Run only the held setters whose state the trap in progress resets. */
+    private applyResettable(mem8: Uint8Array, mem32: Uint32Array, base: number): void {
+        for (const i of this.heldResettable.splice(0)) {
+            const offset = this.heldOffsets[i]!;
+            if (offset < 0) continue;
+            this.heldOffsets[i] = -1;
+            this.writeBufHandlerTable[mem32[(base + offset) >> 2]!]!(mem8, mem32, base + offset + 4);
+        }
+    }
+
     private dropHeld(): void {
+        this.heldResettable.length = 0;
         this.heldSerial += this.heldCount;
         this.heldCount = 0;
         this.heldNext = 0;
@@ -5833,7 +5890,8 @@ export class ThunkDispatcher {
     /**
      * A stdcall Lock(this, Offset, Size, ppData, Flags) the guest answers itself where it may
      * (writeMappedLockTrampoline) and leaves in the ring for `handler`; every other lock keeps
-     * trapping, so the FastPath handler must stay registered. The module owes `spec`'s object
+     * trapping, so the FastPath handler must stay registered. `handler` reads only its entry: a
+     * split front ships the lock to its twin as it lies in the ring. The module owes `spec`'s object
      * fields: published once the storage exists, size cleared before it goes away.
      * Kill switch `globalThis.__noLockWbuf`, read at every (re-)registration; it covers the
      * `readsGuest` registrations (Unlock) as well, so the disabled path traps for both.
@@ -5859,7 +5917,7 @@ export class ThunkDispatcher {
             return;
         }
         this.writeBufHandlerTable[id] = handler;
-        this.noteWriteBufTransportSafety(id, dllName, true);
+        this.noteWriteBufTransportSafety(id, dllName);
         this.writeBufArgCountTable[id] = MAPPED_LOCK_ARGS;
         this.writeBufCoalesceMaskTable[id] = 0;
         // A draw after the lock may read what the holder writes: setters must not merge across it.
@@ -9634,6 +9692,9 @@ export class ThunkDispatcher {
         this.frontPolicy.fill(FRONT_UNCLASSIFIED);
         this.heldNotes.clear();
         this.heldTakesEffect.fill(null);
+        this.frontTally.fill(null);
+        this.frontResets.fill(0);
+        this.frontResettable.fill(0);
         this.heldOverwritten.fill(0);
         this.dropHeld();
         this.wbufQueueOnly.fill(0);
