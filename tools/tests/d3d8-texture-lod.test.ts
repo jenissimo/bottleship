@@ -81,7 +81,7 @@ function setup(pool = POOL_MANAGED, split = false) {
             },
             executeWbufQueue: () => {
                 client.replayBegin();
-                try { for (const rec of queue.splice(0)) handler(rec, new Uint32Array(rec.buffer), 0); } finally { client.replayEnd(); }
+                try { for (const rec of queue.splice(0)) { handler(rec, new Uint32Array(rec.buffer), 0); rec.fill(0xee); } } finally { client.replayEnd(); }
             },
         };
         attachD3D8Split(device, drawing, dispatcher as never);

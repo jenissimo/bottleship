@@ -230,7 +230,7 @@ export function fakeSplitDispatcher(): { packets: Uint8Array[]; dispatcher: obje
         executeWbufQueue: () => {
             client!.replayBegin();
             try {
-                for (const packet of packets.splice(0)) handler!(packet, new Uint32Array(packet.buffer), 0);
+                for (const packet of packets.splice(0)) { handler!(packet, new Uint32Array(packet.buffer), 0); packet.fill(0xee); }
             } finally {
                 client!.replayEnd();
             }

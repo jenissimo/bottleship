@@ -40,6 +40,9 @@ export interface SplitDevice {
     renderTwin: SplitDevice | null;
     /** On a twin, while it replays a call: the answer the front gave to it. */
     splitFrontResult: unknown;
+    /** Methods that are done with their byte arguments when they return. Replay hands those a
+     *  view of the record, which the next records overwrite; every other method gets a copy. */
+    readonly splitBorrowedBytes?: ReadonlySet<string>;
     /** On a front whose frames come from the render worker: the canvas edge arrives with them. */
     splitFramesRemote: boolean;
     /** Awaited by the front's Present: resolves once few enough frames are in flight. */
