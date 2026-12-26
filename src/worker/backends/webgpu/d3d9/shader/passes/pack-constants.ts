@@ -1,11 +1,11 @@
 /**
- * The float constants a vertex shader reads, packed into the block a draw uploads.
+ * The float constants a shader reads, packed into the block a draw uploads.
  *
  * Engines give a constant the same register in every shader, so a shader that reads c0-c3 and
  * c70 spans 71 registers and uses five. Capturing and uploading the span costs the most per
  * draw of anything the constants do.
  *
- * A shader with relative addressing (c[a0.x + n]) can read any register. What it reads by
+ * A vertex shader with relative addressing (c[a0.x + n]) can read any register. What it reads by
  * number is packed too; the rest it finds through a table of the bank's pages, of which a
  * frame carries one copy per change (RenderFrame.captureBankPages).
  */
@@ -66,6 +66,14 @@ export function packConstants(prog: SmProgram, defined: ReadonlyMap<number, unkn
     let id = layoutIds.get(layout);
     if (id === undefined) layoutIds.set(layout, id = layoutIds.size + 1);
     return { count: registers.length, slots, runs: Uint16Array.from(runs), blocks: Uint16Array.from(blocks), paged, id };
+}
+
+/** Place of c`register` in a packed block. */
+export function packedSlot(slots: ReadonlyMap<number, number>, register: number): number {
+    const slot = slots.get(register);
+    // The block carries nothing for it, so any index would read another constant.
+    if (slot === undefined) throw new Error(`packed constants lack c${register}`);
+    return slot;
 }
 
 /** Copies the packed registers of `bank` to the start of `out`. */

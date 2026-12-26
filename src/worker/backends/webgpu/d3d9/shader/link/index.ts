@@ -228,6 +228,8 @@ export interface LinkOptions {
     vsConstantMode?: VsConstantMode;
     /** `vs.analysis.packedConstants` when the draws of this link capture the packed block. */
     packedConstants?: ConstantPacking | null;
+    /** The same for `ps.analysis.packedConstants`. */
+    packedPixelConstants?: ConstantPacking | null;
     /** `vs` is SYNTHESIZED fixed-function vertex processing (a D3D8 declaration-only vertex
      *  shader paired with a pixel shader). Its position is not the bytecode's oPos but the
      *  fixed-function transform itself — d3dTransformPosition over c[matrixSlot..+3] (D3D
@@ -631,7 +633,8 @@ export function linkProgram(opts: LinkOptions): LinkResult {
     const packed = opts.packedConstants ?? null;
     const vsConstantCount = Math.max(packed?.count ?? vsA.constantCount, opts.fixedFunctionLighting
         ? opts.fixedFunctionLighting.constantSlot + FFP_VERTEX_LIGHTING_REGISTERS : 0);
-    const psConstantCount = psA?.constantCount ?? 0;
+    const packedPixel = opts.packedPixelConstants ?? null;
+    const psConstantCount = packedPixel?.count ?? psA?.constantCount ?? 0;
 
     // ── Assemble module ────────────────────────────────────────────────────
     const emitter = new Emitter();
@@ -747,7 +750,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
                 clipW: "(in.pos).w",
                 specularAlpha: "in.fog",
             } : null,
-            psCensus, comparisonSamplers, volumeMask, opts.samplerStates, clipPlanes, opts.boundColorTargets));
+            psCensus, comparisonSamplers, volumeMask, opts.samplerStates, clipPlanes, opts.boundColorTargets, packedPixel?.slots));
     } else {
         emitter.line(emitHybridFixedFunctionFragment(
             interpColors[0], interpColors[1], interpTexcoords, hybridStageCount, alphaTest,
