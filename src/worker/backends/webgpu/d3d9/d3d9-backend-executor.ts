@@ -235,7 +235,6 @@ const PS_BIND_SIZE = PS_PROGRAMMABLE_BIND_BYTES;
 // (progCacheLen), so small sets scan short regardless of the cap; an undersized cap
 // round-robin-thrashes and pays createBindGroup + GC on every evicted re-reference.
 const PROG_CACHE_N = 1024;
-const PROG_CONST_CACHE_N = 64;    // frame-local per-draw constant dynamic-offset cache slots
 
 // FFP per-draw binding, dynamic-offset shape (boot flag __ffpDynOffset).
 // The FFP uniform block is a fixed-layout struct (ffp-lighting.ts owns it), so the
@@ -257,6 +256,33 @@ const ARENA_SEEN_PIPELINE_KEYS_MAX = 4096;
 /** Bind-group census: distinct programmable keys remembered, so "this material came back"
  *  is answerable without an unbounded set. */
 const CENSUS_SEEN_HASH_MAX = 65536;
+
+/** Where the constant blocks of this frame lie in their arena, by content key. Direct-mapped:
+ *  two keys of one slot cost another copy of a block, never a wrong offset. */
+export class ConstantOffsets {
+    private readonly keys = new Float64Array(2048);
+    /** Floats of the block plus one; 0 marks an empty slot. */
+    private readonly lengths = new Int32Array(2048);
+    private readonly offsets = new Int32Array(2048);
+
+    clear(): void { this.lengths.fill(0); }
+
+    /** -1 if the block is not known. */
+    find(key: number, floatLen: number): number {
+        const slot = ConstantOffsets.slotOf(key);
+        return this.lengths[slot] === floatLen + 1 && this.keys[slot] === key ? this.offsets[slot]! : -1;
+    }
+
+    remember(key: number, floatLen: number, offset: number): void {
+        const slot = ConstantOffsets.slotOf(key);
+        this.keys[slot] = key;
+        this.lengths[slot] = floatLen + 1;
+        this.offsets[slot] = offset;
+    }
+
+    /** The top bits of a product: the low bits of a key are the poor ones, constants end in zeros. */
+    private static slotOf(key: number): number { return Math.imul(key | 0, 0x9e3779b1) >>> 21; }
+}
 
 /** A growable per-frame uniform ring written at 256-aligned offsets. */
 class UniformArenaCapacityError extends Error {
@@ -1544,16 +1570,8 @@ export class D3D9BackendExecutor {
     private progCachePsBuffer: GPUBuffer | null = null;
     /** Reused [vsOffset, psOffset] dynamic-offset scratch (avoids a per-draw array alloc). */
     private dynOffsets: number[] = [0, 0];
-    private progVsConstVersion: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progVsConstLen: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progVsConstOffset: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progVsConstCount = 0;
-    private progVsConstCursor = 0;
-    private progPsConstVersion: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progPsConstLen: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progPsConstOffset: number[] = new Array(PROG_CONST_CACHE_N).fill(0);
-    private progPsConstCount = 0;
-    private progPsConstCursor = 0;
+    private readonly vsConstOffsets = new ConstantOffsets();
+    private readonly psConstOffsets = new ConstantOffsets();
     private lastBoundBindGroup: GPUBindGroup | null = null;
     private lastBindOffset0 = -1;
     private lastBindOffset1 = -1;
@@ -6077,44 +6095,8 @@ struct VsOut { @builtin(position) position: vec4<f32> };
     }
 
     private resetProgConstOffsetCache(): void {
-        this.progVsConstCount = 0;
-        this.progVsConstCursor = 0;
-        this.progPsConstCount = 0;
-        this.progPsConstCursor = 0;
-    }
-
-    private findProgConstOffset(version: number, floatLen: number, vertex: boolean): number {
-        const versions = vertex ? this.progVsConstVersion : this.progPsConstVersion;
-        const lens = vertex ? this.progVsConstLen : this.progPsConstLen;
-        const offsets = vertex ? this.progVsConstOffset : this.progPsConstOffset;
-        const count = vertex ? this.progVsConstCount : this.progPsConstCount;
-        for (let i = 0; i < count; i++) {
-            if (versions[i] === version && lens[i] === floatLen) {
-                return offsets[i]!;
-            }
-        }
-        return -1;
-    }
-
-    private rememberProgConstOffset(version: number, floatLen: number, offset: number, vertex: boolean): void {
-        const versions = vertex ? this.progVsConstVersion : this.progPsConstVersion;
-        const lens = vertex ? this.progVsConstLen : this.progPsConstLen;
-        const offsets = vertex ? this.progVsConstOffset : this.progPsConstOffset;
-
-        let slot: number;
-        if (vertex) {
-            slot = this.progVsConstCount < PROG_CONST_CACHE_N
-                ? this.progVsConstCount++
-                : (this.progVsConstCursor = (this.progVsConstCursor + 1) % PROG_CONST_CACHE_N);
-        } else {
-            slot = this.progPsConstCount < PROG_CONST_CACHE_N
-                ? this.progPsConstCount++
-                : (this.progPsConstCursor = (this.progPsConstCursor + 1) % PROG_CONST_CACHE_N);
-        }
-
-        versions[slot] = version;
-        lens[slot] = floatLen;
-        offsets[slot] = offset;
+        this.vsConstOffsets.clear();
+        this.psConstOffsets.clear();
     }
 
     private writeProgrammableConstants(
@@ -6125,8 +6107,9 @@ struct VsOut { @builtin(position) position: vec4<f32> };
         vertex: boolean,
         tolerateFull = false,
     ): number {
+        const known = vertex ? this.vsConstOffsets : this.psConstOffsets;
         if (version !== undefined) {
-            const cached = this.findProgConstOffset(version, floatLen, vertex);
+            const cached = known.find(version, floatLen);
             if (cached >= 0) {
                 this.metrics.progConstReuseHits++;
                 return cached;
@@ -6137,7 +6120,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
         if (offset < 0) return -1;
         this.metrics.progConstWrites++;
         if (version !== undefined) {
-            this.rememberProgConstOffset(version, floatLen, offset, vertex);
+            known.remember(version, floatLen, offset);
         }
         return offset;
     }

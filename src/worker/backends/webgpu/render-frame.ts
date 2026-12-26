@@ -4,7 +4,8 @@ import type { OcclusionPlan } from "./d3d9/occlusion-plan";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */
 const FFP_STAGE_SLOTS = FFP_MAX_STAGES;
-/** What a draw-state slot holds before its first capture. */
+/** What a draw-state slot holds before its first capture.
+ *  @transient(constant) */
 const NO_CONSTANTS = new Float32Array(0), NO_CONSTANT_BITS = new Uint32Array(NO_CONSTANTS.buffer);
 /** Size limits of the chunk that queued uploads are copied to; a larger upload gets its own array. */
 const UPLOAD_CHUNK_MIN = 64 << 10, UPLOAD_CHUNK_MAX = 4 << 20;
