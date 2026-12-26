@@ -305,6 +305,9 @@ const BACKEND_KEYS = [
     // in which typically one stage changed. Hits/misses size that loop independently of the
     // constant copy the capture memo also covers.
     "stageWindowHits",
+    // Draws that got the PS block, or all the stages, of the draw before them.
+    "capturePixelBlockShared",
+    "captureStagesShared",
     "stageWindowMisses",
     // Inside a stage-window miss: stages reused from their own cached inputs vs re-resolved.
     "stageReuse",
@@ -483,6 +486,8 @@ const backend: Record<BackendKey, number> = {
     captureConstOnlyChecked: 0,
     captureConstOnlyMismatch: 0,
     stageWindowHits: 0,
+    capturePixelBlockShared: 0,
+    captureStagesShared: 0,
     stageWindowMisses: 0,
     stageReuse: 0,
     stageResolve: 0,

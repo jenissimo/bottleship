@@ -12322,12 +12322,15 @@ export class D3D9Device {
             : 72 + FFP_STAGE_CONSTANT_FLOATS;
 
         // Zero-alloc capture: snapshot constants + bound views into a pooled, reused
-        // draw-state slot (see RenderFrame.nextDrawState) instead of fresh Float32Arrays /
-        // a fresh textures array / a fresh object on every draw. The frame index is the
+        // draw-state slot (see RenderFrame.nextDrawState). The PS block and the stages are the
+        // previous draw's own when nothing in them changed. The frame index is the
         // slot count read before nextDrawState bumps it.
         const frame = this.commandRecorder.getCurrentFrame();
         const index = frame.drawStateCount;
-        const state = frame.nextDrawState(vsLen, psLen);
+        const state = frame.nextDrawState(vsLen);
+        const previous = !forceFull && this.lastCaptureIndex >= 0
+            && !(globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo
+            ? frame.drawStates[this.lastCaptureIndex]! : null;
 
         const renderScale = this.activeRenderScale();
         const dx = pixelCenterClipDx(this.viewport.width, renderScale);
@@ -12362,7 +12365,13 @@ export class D3D9Device {
                 vsIntegers, this.vsBooleanMask, this.vsConstantBits, vsConstantLen)
             : 0;
         state.vsVersion = vs ? withPixelCenterVersion(constantsVersion, dx, dy) : 0;
-        if (ps) {
+        const fogAt = psLen - psFogLen - biasLen;
+        if (ps && previous !== null && this.lastCapturePs === ps && this.lastCapturePsVersion === this.psConstantsVersion
+            && previous.psLen === psLen && biasLen === 0 && !ps.analysis.usesLegacyBumpEnv && this.pixelFogIs(ps, previous, fogAt)) {
+            frame.sharePixelBlock(state, previous);
+            d3d9PerfBackendInc("capturePixelBlockShared");
+        } else if (ps) {
+            frame.takePixelBlock(state, psLen);
             const bankKey = this.copyProgrammableBankWithKey(
                 state.psBits, this.psConstantBits, psCVecs * 4, psIntegers, this.psBooleanMask);
             state.psConst.fill(0, psBankLen, psLen);
@@ -12382,7 +12391,6 @@ export class D3D9Device {
             // Programmable PS fixed-function fog tail: color followed by
             // (start, end, density, effective mode). It is appended after any bump records,
             // matching PsUniforms, and included in the content hash below.
-            const fogAt = psLen - psFogLen - biasLen;
             for (let slots = biasSlots; slots !== 0; slots &= slots - 1) {
                 const stage = 31 - Math.clz32(slots & -slots);
                 state.psConst[psLen - biasLen + stage] = this.samplerSpecCache[stage]!.mipLodBias!;
@@ -12395,12 +12403,7 @@ export class D3D9Device {
             state.psConst[fogAt + 4] = this.rsFloat(this.stateTracker.getRenderState(D3DRS_FOGSTART));
             state.psConst[fogAt + 5] = this.rsFloat(this.stateTracker.getRenderState(D3DRS_FOGEND));
             state.psConst[fogAt + 6] = this.rsFloat(this.stateTracker.getRenderState(D3DRS_FOGDENSITY));
-            state.psConst[fogAt + 7] = ps.prog.major < 3
-                ? resolveProgrammablePixelFogMode(
-                    this.stateTracker.getRenderState(D3DRS_FOGENABLE),
-                    this.stateTracker.getRenderState(D3DRS_FOGTABLEMODE),
-                )
-                : 0;
+            state.psConst[fogAt + 7] = this.pixelFogMode(ps);
             state.psVersion = extendContentKey(bankKey, state.psBits, psBankLen, psLen);
         } else {
             const targetSize = this.getCurrentTargetSize();
@@ -12415,6 +12418,7 @@ export class D3D9Device {
                     ffp[ffpStageOffset(stage) + 4 + 2] = 1;
                 }
             }
+            frame.takePixelBlock(state, psLen);
             state.psConst.fill(0, 0, psLen);
             state.psConst[0] = this.hybridDebugOutput;
             // c[0] occupies [0..3]; tfactor follows at [4..7]. Preserve the FFP
@@ -12466,6 +12470,14 @@ export class D3D9Device {
             && this.stageWindowStages === stages && this.stageWindowVertexStages === vertexStages
             && !(globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo;
         d3d9PerfBackendInc(stageMemoValid ? "stageWindowHits" : "stageWindowMisses");
+        if (stageMemoValid && previous !== null && previous.stageEpoch === this.stageWindowEpoch) {
+            frame.shareStages(state, previous);
+            state.sampler = previous.sampler;
+            state.stageEpoch = previous.stageEpoch;
+            d3d9PerfBackendInc("captureStagesShared");
+            return this.finishCaptureDrawState(state, index, frame, vs, ps);
+        }
+        frame.takeStages(state);
         if (stageMemoValid) {
             for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
                 const sampled = ((stages >> stage) & 1) !== 0;
@@ -12556,6 +12568,24 @@ export class D3D9Device {
         return this.finishCaptureDrawState(state, index, frame, vs, ps);
     }
 
+    private pixelFogMode(ps: CompiledPs): number {
+        return ps.prog.major < 3
+            ? resolveProgrammablePixelFogMode(
+                this.stateTracker.getRenderState(D3DRS_FOGENABLE), this.stateTracker.getRenderState(D3DRS_FOGTABLEMODE))
+            : 0;
+    }
+
+    /** Does the PS block of `state` end with the fog that is set now? */
+    private pixelFogIs(ps: CompiledPs, state: ProgrammableDrawState, at: number): boolean {
+        const { psConst, psBits } = state, tracker = this.stateTracker;
+        const color = unpackD3dColor(tracker.getRenderState(D3DRS_FOGCOLOR) >>> 0, this.ffpFogColor);
+        return psConst[at] === Math.fround(color.r) && psConst[at + 1] === Math.fround(color.g) && psConst[at + 2] === Math.fround(color.b)
+            && psBits[at + 4] === tracker.getRenderState(D3DRS_FOGSTART) >>> 0
+            && psBits[at + 5] === tracker.getRenderState(D3DRS_FOGEND) >>> 0
+            && psBits[at + 6] === tracker.getRenderState(D3DRS_FOGDENSITY) >>> 0
+            && psConst[at + 7] === this.pixelFogMode(ps);
+    }
+
     /** The material inputs matched the previous snapshot. Keep its hidden uniform tails
      * and resource objects, and rebuild only banks whose API generation changed. Never
      * mutate the previous slot: the recorder may already reference it from an earlier draw. */
@@ -12563,7 +12593,9 @@ export class D3D9Device {
         const previousIndex = this.lastCaptureIndex;
         const previous = frame.drawStates[previousIndex]!;
         const index = frame.drawStateCount;
-        const state = frame.nextDrawState(previous.vsLen, previous.psLen);
+        const state = frame.nextDrawState(previous.vsLen);
+        frame.takePixelBlock(state, previous.psLen);
+        frame.shareStages(state, previous);
         state.vsBits.set(previous.vsBits.subarray(0, previous.vsLen));
         state.psBits.set(previous.psBits.subarray(0, previous.psLen));
         state.vsVersion = previous.vsVersion;
@@ -12594,14 +12626,6 @@ export class D3D9Device {
         state.comparisonMask = previous.comparisonMask;
         state.sampler = previous.sampler;
         state.stageEpoch = previous.stageEpoch;
-        for (let i = 0; i < PROG_BIND.MAX_TEX; i++) {
-            state.textures[i] = previous.textures[i] ?? null;
-            state.samplers[i] = previous.samplers[i] ?? null;
-        }
-        for (let i = 0; i < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; i++) {
-            state.vertexTextures[i] = previous.vertexTextures[i] ?? null;
-            state.vertexSamplers[i] = previous.vertexSamplers[i] ?? null;
-        }
         d3d9PerfBackendInc("captureConstOnlyHits");
         if ((globalThis as { __d3d9VerifyConstOnlyCapture?: boolean }).__d3d9VerifyConstOnlyCapture) {
             const count = frame.drawStateCount;
@@ -12690,16 +12714,18 @@ export class D3D9Device {
                 && prev.comparisonMask === state.comparisonMask
                 && prev.sampler === state.sampler) {
                 let texEqual = true;
-                for (let i = 0; i < PROG_BIND.MAX_TEX; i++) {
+                const shared = prev.textures === state.textures;
+                for (let i = 0; !shared && i < PROG_BIND.MAX_TEX; i++) {
                     if (prev.textures[i] !== state.textures[i] || prev.samplers[i] !== state.samplers[i]) { texEqual = false; break; }
                 }
-                if (texEqual) {
+                if (texEqual && !shared) {
                     for (let i = 0; i < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; i++) {
                         if (prev.vertexTextures[i] !== state.vertexTextures[i]
                             || prev.vertexSamplers[i] !== state.vertexSamplers[i]) { texEqual = false; break; }
                     }
                 }
                 if (texEqual) {
+                    prev.stageEpoch = state.stageEpoch; // the same stages, under their latest name
                     frame.rollbackDrawState();
                     d3d9PerfBackendInc("bindStateElided");
                     // The slot the previous draw filled is what this state produces, so record

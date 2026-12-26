@@ -4,6 +4,8 @@ import type { OcclusionPlan } from "./d3d9/occlusion-plan";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */
 const FFP_STAGE_SLOTS = FFP_MAX_STAGES;
+/** What a draw-state slot holds before its first capture. */
+const NO_CONSTANTS = new Float32Array(0), NO_CONSTANT_BITS = new Uint32Array(NO_CONSTANTS.buffer);
 /** Size limits of the chunk that queued uploads are copied to; a larger upload gets its own array. */
 const UPLOAD_CHUNK_MIN = 64 << 10, UPLOAD_CHUNK_MAX = 4 << 20;
 
@@ -108,14 +110,16 @@ export interface ProgrammableDrawState {
     vsLen: number;
     /** Frame-local content key for the valid prefix. Undefined means "not cacheable". */
     vsVersion?: number;
-    /** Reused PS constant scratch (grows on demand); only the first `psLen` floats are valid. */
+    /** PS constant block; only the first `psLen` floats are valid. Draws of a frame with the same
+     *  block share it, so it is written only by the capture that took it (takePixelBlock). */
     psConst: Float32Array;
     /** Uint32 view over psConst for bit-exact copy/hash without per-draw view allocation. */
     psBits: Uint32Array;
     psLen: number;
     /** Frame-local content key for the valid prefix. Undefined means "not cacheable". */
     psVersion?: number;
-    /** Bound texture views per stage (length PROG_BIND.MAX_TEX; null → fallback). Reused in place. */
+    /** Bound texture views per stage (length PROG_BIND.MAX_TEX; null → fallback). This array and the
+     *  three below belong together and are shared like the PS block (takeStages). */
     textures: (GPUTextureView | null)[];
     /** Resolved GPU sampler for the shared programmable sampler binding.
      *  null → executor falls back to its default. */
@@ -184,6 +188,10 @@ export class RenderFrame {
      *  so steady-state capture allocates nothing (see nextDrawState). */
     drawStates: ProgrammableDrawState[] = [];
     drawStateCount = 0;
+    private pixelBlocks: Pick<ProgrammableDrawState, "psConst" | "psBits">[] = [];
+    private pixelBlockCount = 0;
+    private stageSets: Pick<ProgrammableDrawState, "textures" | "samplers" | "vertexTextures" | "vertexSamplers">[] = [];
+    private stageSetCount = 0;
     /** Pooled per-draw FFP state slots (same lifetime discipline as drawStates). */
     ffpStates: FfpDrawState[] = [];
     ffpStateCount = 0;
@@ -213,10 +221,12 @@ export class RenderFrame {
         this.uploadOffsets.length = 0;
         this.temporaryBuffers.length = 0;
         this.pooledBuffers.length = 0;
-        // Rewind the draw-state pool without dropping the slots (keeps their
+        // Rewind the draw-state pools without dropping the slots (keeps their
         // constant scratch + texture arrays for reuse). Stale texture refs in
-        // slots beyond drawStateCount are overwritten on reuse by nextDrawState's filler.
+        // slots beyond the counts are overwritten on reuse by whoever takes them.
         this.drawStateCount = 0;
+        this.pixelBlockCount = 0;
+        this.stageSetCount = 0;
         this.ffpStateCount = 0;
         this.arenaDrawBindings.length = 0;
         this.arenaIndexedRuns.length = 0;
@@ -328,32 +338,32 @@ export class RenderFrame {
     }
 
     /**
-     * Acquire a pooled programmable draw-state slot, sized for `vsLen`/`psLen`
-     * floats of constants. Slots persist across frames (reset() only rewinds the
-     * count), so steady-state capture does zero per-draw allocation: the constant
-     * scratch buffers grow on demand and the texture array is reused in place.
-     * The caller fills the returned slot; its frame-local index is `drawStateCount`
-     * read BEFORE this call (or drawStateCount-1 after).
+     * Acquire a pooled programmable draw-state slot, sized for `vsLen` floats of VS
+     * constants. Slots persist across frames (reset() only rewinds the count), so
+     * steady-state capture does zero per-draw allocation: the constant scratch grows on
+     * demand. The caller fills the returned slot, and gives it a PS block and stages:
+     * its own (takePixelBlock, takeStages) or those of an earlier draw of this frame
+     * (sharePixelBlock, shareStages). Its frame-local index is `drawStateCount` read
+     * BEFORE this call (or drawStateCount-1 after).
      */
-    nextDrawState(vsLen: number, psLen: number): ProgrammableDrawState {
+    nextDrawState(vsLen: number): ProgrammableDrawState {
         let s = this.drawStates[this.drawStateCount];
         if (!s) {
             const vsConst = new Float32Array(Math.max(4, vsLen));
-            const psConst = new Float32Array(Math.max(4, psLen));
             s = {
                 vsConst,
                 vsBits: new Uint32Array(vsConst.buffer),
                 vsLen: 0,
                 vsVersion: undefined,
-                psConst,
-                psBits: new Uint32Array(psConst.buffer),
+                psConst: NO_CONSTANTS,
+                psBits: NO_CONSTANT_BITS,
                 psLen: 0,
                 psVersion: undefined,
-                textures: new Array(PROG_BIND.MAX_TEX).fill(null),
+                textures: [],
                 sampler: null,
-                samplers: new Array(PROG_BIND.MAX_TEX).fill(null),
-                vertexTextures: new Array(4).fill(null),
-                vertexSamplers: new Array(4).fill(null),
+                samplers: [],
+                vertexTextures: [],
+                vertexSamplers: [],
                 cubeMask: 0,
                 volumeMask: 0,
                 vertexVolumeMask: 0,
@@ -366,21 +376,56 @@ export class RenderFrame {
             s.vsConst = new Float32Array(vsLen);
             s.vsBits = new Uint32Array(s.vsConst.buffer);
         }
-        if (s.psConst.length < psLen) {
-            s.psConst = new Float32Array(psLen);
-            s.psBits = new Uint32Array(s.psConst.buffer);
-        }
         s.vsLen = vsLen;
-        s.psLen = psLen;
         s.vsVersion = undefined;
-        s.psVersion = undefined;
         this.drawStateCount++;
         return s;
     }
 
+    /** Give `state` a PS block of its own, sized for `psLen` floats; the caller fills it. */
+    takePixelBlock(state: ProgrammableDrawState, psLen: number): void {
+        let block = this.pixelBlocks[this.pixelBlockCount];
+        if (!block || block.psConst.length < psLen) {
+            const psConst = new Float32Array(Math.max(4, psLen));
+            block = this.pixelBlocks[this.pixelBlockCount] = { psConst, psBits: new Uint32Array(psConst.buffer) };
+        }
+        this.pixelBlockCount++;
+        state.psConst = block.psConst;
+        state.psBits = block.psBits;
+        state.psLen = psLen;
+        state.psVersion = undefined;
+    }
+
+    sharePixelBlock(state: ProgrammableDrawState, from: ProgrammableDrawState): void {
+        state.psConst = from.psConst;
+        state.psBits = from.psBits;
+        state.psLen = from.psLen;
+        state.psVersion = from.psVersion;
+    }
+
+    /** Give `state` texture stages of its own; the caller fills every slot. */
+    takeStages(state: ProgrammableDrawState): void {
+        const set = this.stageSets[this.stageSetCount] ??= {
+            textures: new Array(PROG_BIND.MAX_TEX).fill(null),
+            samplers: new Array(PROG_BIND.MAX_TEX).fill(null),
+            vertexTextures: new Array(4).fill(null),
+            vertexSamplers: new Array(4).fill(null),
+        };
+        this.stageSetCount++;
+        this.shareStages(state, set);
+    }
+
+    shareStages(state: ProgrammableDrawState, from: Pick<ProgrammableDrawState, "textures" | "samplers" | "vertexTextures" | "vertexSamplers">): void {
+        state.textures = from.textures;
+        state.samplers = from.samplers;
+        state.vertexTextures = from.vertexTextures;
+        state.vertexSamplers = from.vertexSamplers;
+    }
+
     /** Undo the most recent nextDrawState() (identical-consecutive-state elision,
      *  wasm-resident-d3d-command-path Phase C). The slot stays pooled and is handed
-     *  out again on the next capture — the earlier, still-referenced slots are untouched. */
+     *  out again on the next capture — the earlier, still-referenced slots are untouched.
+     *  A PS block or stages it took are not handed out again in this frame. */
     rollbackDrawState(): void {
         if (this.drawStateCount > 0) this.drawStateCount--;
     }

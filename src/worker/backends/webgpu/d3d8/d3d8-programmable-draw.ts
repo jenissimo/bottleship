@@ -571,7 +571,9 @@ export class D3D8ProgrammableRenderer {
 
         const frame = this.commandRecorder.getCurrentFrame();
         const index = frame.drawStateCount;
-        const state = frame.nextDrawState(vsLen, psLen);
+        const state = frame.nextDrawState(vsLen);
+        frame.takePixelBlock(state, psLen);
+        frame.takeStages(state);
 
         const dx = pixelCenterClipDx(adapter.viewport.width);
         const dy = pixelCenterClipDy(adapter.viewport.height);
