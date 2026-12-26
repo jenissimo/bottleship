@@ -29,7 +29,7 @@ describe("worker LAN transport", () => {
             await expect(connection.ready).rejects.toThrow("This server doesn't accept connections from this site (https://other.example). Set your own server.");
         } finally { net.attach(null); await server.close(); }
         const down = machine(10), unreachable = link("http://127.0.0.1:" + port, "origin", down, { transports: ["polling"], timeoutMs: 4000, origin: "https://other.example" });
-        try { await expect(unreachable.ready).rejects.not.toThrow("doesn't accept"); }
+        try { await expect(unreachable.ready).rejects.toThrow("Could not reach the server"); }
         finally { down.attach(null); }
     });
     test("private room invitation reaches server auth through RelayLink", async () => {

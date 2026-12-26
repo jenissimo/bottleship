@@ -109,6 +109,15 @@
   align-items: center;
 }
 
+.row > .hint {
+  flex: 1;
+}
+
+.row > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .input {
   flex: 1;
   min-width: 0;

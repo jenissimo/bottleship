@@ -5,9 +5,10 @@ import s from "./NetworkPanel.module.css";
 import { ActionButton } from "../ui/ActionButton";
 import RoomCommsPanel from "./RoomCommsPanel";
 import type { RoomCommsClient } from "./room-comms-client";
+import { networkReasonText, type NetworkReason } from "./network-reason-text";
 import {
   buildFriendLink, generateRoomName, normalizeNetworkConfig, parseRoomInput,
-  type NetworkConfig, type NetworkStatus, type NetworkSuggestion, type ShareableGame,
+  type NetworkConfig, type NetworkStatus, type NetworkSuggestion, type RememberedConsent, type ShareableGame,
 } from "../network-config";
 
 export const RUN_YOUR_OWN_SERVER_URL = "https://github.com/jenissimo/bottleship/blob/main/docs/multiplayer.md#run-your-own-server";
@@ -15,6 +16,8 @@ export const RUN_YOUR_OWN_SERVER_URL = "https://github.com/jenissimo/bottleship/
 export interface NetworkPanelProps {
   /** "request": the game is waiting for an answer. "panel": opened from the toolbar. */
   mode: "request" | "panel";
+  /** Why the game asks ("request" only). */
+  reason?: NetworkReason;
   suggestion: NetworkSuggestion;
   /** The room this tab is in (or trying to join), if any. */
   network: NetworkConfig | null;
@@ -23,6 +26,9 @@ export interface NetworkPanelProps {
   game: ShareableGame;
   /** Remember is per game; without a game key there is nothing to remember it for. */
   canRemember: boolean;
+  /** What this browser keeps for this game now. */
+  remembered: RememberedConsent | null;
+  onForget(): void;
   onConnect(config: NetworkConfig, remember: boolean): void;
   onNotNow(remember: boolean): void;
   onDisconnect(): void;
@@ -50,7 +56,11 @@ export default function NetworkPanel(props: NetworkPanelProps): React.ReactEleme
   const [joinText, setJoinText] = React.useState(suggestion.fromLink ? suggestion.room : "");
   const [serverUrl, setServerUrl] = React.useState(suggestion.serverUrl);
   const [advancedOpen, setAdvancedOpen] = React.useState(!suggestion.serverUrl);
-  const [remember, setRemember] = React.useState(false);
+  const [remembered, setRemembered] = React.useState(props.remembered);
+  // A request opens unchecked even with a remembered room: that room has just failed, and "Not now" must not
+  // turn it into a lasting refusal.
+  const [remember, setRemember] = React.useState(mode === "panel" && remembered?.choice === "connect");
+  const forget = () => { props.onForget(); setRemembered(null); };
   const [notice, setNotice] = React.useState("");
   const [inputError, setInputError] = React.useState("");
 
@@ -102,7 +112,13 @@ export default function NetworkPanel(props: NetworkPanelProps): React.ReactEleme
             </>
           ) : (
             <>
-              {mode === "request" && <p className={s.lead}>This game wants to play over the network. BottleShip connects to a relay server only after you choose a room.</p>}
+              {mode === "request" && <p className={s.lead}>{networkReasonText(props.reason ?? {})} BottleShip connects to a relay server only after you choose a room.</p>}
+              {mode === "panel" && remembered?.choice === "offline" && (
+                <div className={s.row}>
+                  <p className={s.hint}>This game stays offline without asking, as you chose.</p>
+                  <ActionButton type="button" onClick={() => { forget(); setNotice("BottleShip will ask again the next time you start this game."); }}>Ask again</ActionButton>
+                </div>
+              )}
               <div className={s.choices} role="radiogroup" aria-label="Room">
                 <button type="button" role="radio" aria-checked={choice === "create"} className={`${s.choice} ${choice === "create" ? s.selected : ""}`} onClick={() => setChoice("create")}>
                   <span className={s["choice-title"]}>Create room</span>
@@ -145,7 +161,10 @@ export default function NetworkPanel(props: NetworkPanelProps): React.ReactEleme
               </details>
               {canRemember && (
                 <label className={s.check}>
-                  <input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />
+                  <input type="checkbox" checked={remember} onChange={e => {
+                    setRemember(e.target.checked);
+                    if (!e.target.checked && mode === "panel" && remembered?.choice === "connect") forget();
+                  }} />
                   Remember for this game
                 </label>
               )}

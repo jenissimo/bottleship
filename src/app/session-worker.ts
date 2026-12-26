@@ -27,6 +27,8 @@ export class SessionWorker extends EventTarget implements Worker {
         const roomUpdate = data?.type === "room_comms_update";
         // The root owns relay admission, even when a child holds the display.
         if (roomUpdate && source !== null) return;
+        // A guest behind the one on screen may ask for the network too; dropped, it would wait forever.
+        const consent = data?.type === "network_consent_request" || data?.type === "network_consent_notice";
         if (data?.type === 'process_exit' && (source === null || data.broker)) this.rootExited = true;
         if (source === null) {
             if (data?.type === 'audio_register') this.rootPresentation.set(`audio:${data.payload.id}`, data);
@@ -40,14 +42,14 @@ export class SessionWorker extends EventTarget implements Worker {
         const reply = event.data?.type === 'harness_reply' && this.requests.has(event.data.id)
             && this.requests.get(event.data.id) === source;
         if (reply) this.requests.delete(event.data.id);
-        if (source !== this.foreground && source !== null && !reply) return;
+        if (source !== this.foreground && source !== null && !reply && !consent) return;
         if (event.data?.type === 'child_session') {
             const port = event.data.port as MessagePort;
             this.foreground = port;
             this.ports.add(port);
             port.onmessage = next => this.receive(next, port);
             for (const setting of this.settings.values()) port.postMessage(setting);
-        } else if (source !== this.foreground && !reply && !roomUpdate) return;
+        } else if (source !== this.foreground && !reply && !roomUpdate && !consent) return;
         // A broker exit belongs to the parent. Its live child still owns the display.
         if (data?.type === 'process_exit' && data.broker) return;
         const childExit = data?.type === 'process_exit' && source !== null;

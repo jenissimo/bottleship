@@ -1,6 +1,8 @@
 /**
- * Network permission: the guest's first operation that needs the relay asks the host, and
- * nothing reaches the relay server before the user agreed.
+ * Network permission: the guest's first operation that only a room can serve asks the host,
+ * and nothing reaches the relay server before the user agreed. What works without anybody
+ * else on the LAN (a broadcast, a listening socket) does not stop the game: it runs inside
+ * this session, and the host is told once that the game can use a room.
  *
  * The decision is made by the HOST page (it owns the dialog and the relay settings). The
  * worker parks the calling thread on a restartable Promise and, once answered, re-issues
@@ -17,7 +19,17 @@ import type { ThunkImplementation, ThunkResult } from "../core/thunking/thunk-di
 export type NetworkConsentMode = "off" | "ask";
 export type NetworkConsentDecision = "undecided" | "granted" | "denied";
 export type NetworkConsentApi = "winsock" | "directplay" | "directplay8";
-export interface NetworkConsentReason { api: NetworkConsentApi; operation: string; target?: string }
+/**
+ * What a call needs from the network:
+ *   player   another player; the call waits for the user's answer.
+ *   anyone   whoever is there: a broadcast, a multicast, a listening socket.
+ *   outside  an address that no room holds; without a network it has no route.
+ */
+export type NetworkNeed = "player" | "anyone" | "outside";
+/** What the host already knows before the game asks: that the user wants the network (an
+ * invite link, a remembered room), so every need asks, or that the user does not want it. */
+export type NetworkConsentStance = "expect" | "refuse" | null;
+export interface NetworkConsentReason { api: NetworkConsentApi; operation: string; target?: string; need?: NetworkNeed }
 export interface NetworkConsentRequest extends NetworkConsentReason { id: number }
 /** What a gate tells its caller: run the real call, refuse it, or wait for the host. */
 export type NetworkConsentVerdict = "allow" | "deny" | Promise<ThunkResult>;
@@ -27,16 +39,20 @@ interface Pending { id: number; reason: NetworkConsentReason; resolve: () => voi
 export class NetworkConsent {
     private mode: NetworkConsentMode = "off";
     private decision: NetworkConsentDecision = "undecided";
+    private stance: NetworkConsentStance = null;
+    private noticed = false;
     private pending: Pending | null = null;
     private nextId = 1;
     private readonly listeners = new Set<(waiting: boolean) => void>();
     /** Host channel; the app installs it with mode "ask". */
     post: (request: NetworkConsentRequest) => void = () => {};
+    /** Tells the host, once per game, that the game can use a room; nothing waits for it. */
+    notice: (reason: NetworkConsentReason) => void = () => {};
     /** Runs before parked callers are released (e.g. wait for the relay to be ready). */
     beforeRelease: () => Promise<void> = () => Promise.resolve();
 
-    configure(mode: NetworkConsentMode): void {
-        this.mode = mode;
+    configure(mode: NetworkConsentMode, stance: NetworkConsentStance = null): void {
+        this.mode = mode; this.stance = stance;
         if (mode === "off") this.release();
     }
     get state(): { mode: NetworkConsentMode; decision: NetworkConsentDecision; waiting: NetworkConsentRequest | null } {
@@ -47,6 +63,12 @@ export class NetworkConsent {
     decide(decision: Exclude<NetworkConsentDecision, "undecided">): void {
         this.decision = decision;
         this.release();
+    }
+    /** An answer holds for one game; a game that starts inside a room keeps the room. An open
+     *  request belongs to the game that is going away: its threads never run again. */
+    newGame(inRoom: boolean): void {
+        this.decision = inRoom ? "granted" : "undecided"; this.noticed = false;
+        this.pending = null;
     }
     /** The host's answer to one request; a stale id is ignored. */
     answer(id: number, granted: boolean): void {
@@ -60,8 +82,15 @@ export class NetworkConsent {
     }
     check(reason: NetworkConsentReason): NetworkConsentVerdict {
         if (this.mode === "off" || this.decision === "granted") return "allow";
-        if (this.decision === "denied") return "deny";
+        if (this.decision === "denied" || this.stance === "refuse") return "deny";
         if (this.pending && !this.pending.settled) return this.park(this.pending);
+        if (this.stance !== "expect") {
+            if (reason.need === "outside") return "deny";
+            if (reason.need === "anyone") {
+                if (!this.noticed) { this.noticed = true; this.notice({ ...reason }); }
+                return "allow";
+            }
+        }
         let resolve!: () => void;
         const released = new Promise<void>(done => { resolve = done; });
         const entry: Pending = { id: this.nextId++, reason: { ...reason }, resolve, released, settled: false };
@@ -90,7 +119,7 @@ export class NetworkConsent {
     /** Tests and worker reset. */
     reset(): void {
         this.release();
-        this.mode = "off"; this.decision = "undecided"; this.pending = null; this.nextId = 1;
+        this.mode = "off"; this.decision = "undecided"; this.stance = null; this.noticed = false; this.pending = null; this.nextId = 1;
     }
 }
 

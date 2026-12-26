@@ -103,11 +103,12 @@ export function publicLoadUrl(load: string | null, origin: string): string | und
     return url.origin === origin ? url.pathname + url.search : url.toString();
 }
 
-export type RememberedConsent = { choice: "offline" } | { choice: "connect"; serverUrl: string; room: string };
+/** "quiet" keeps the question for another player and drops only the hint (NetworkHint.tsx). */
+export type RememberedConsent = { choice: "offline" } | { choice: "quiet" } | { choice: "connect"; serverUrl: string; room: string };
 export function loadRememberedConsent(game: string, storage: Pick<Storage, "getItem"> | null = typeof localStorage === "undefined" ? null : localStorage): RememberedConsent | null {
     try {
         const entry = JSON.parse(storage?.getItem(NETWORK_CONSENT_KEY) ?? "{}")?.[game];
-        if (entry?.choice === "offline") return { choice: "offline" };
+        if (entry?.choice === "offline" || entry?.choice === "quiet") return { choice: entry.choice };
         if (entry?.choice === "connect") {
             const config = normalizeNetworkConfig({ serverUrl: entry.serverUrl, room: entry.room });
             if (config) return { choice: "connect", serverUrl: config.serverUrl, room: config.room };
@@ -122,6 +123,29 @@ export function saveRememberedConsent(game: string, value: RememberedConsent | n
         if (value) all[game] = value; else delete all[game];
         storage?.setItem(NETWORK_CONSENT_KEY, JSON.stringify(all));
     } catch { /* Storage may be unavailable. */ }
+}
+
+/** A fresh invitation outranks what this browser remembers: the friend means this room, now. */
+export function rememberedConsentApplies(remembered: RememberedConsent | null, link: NetworkSuggestion): boolean {
+    return !!remembered && (!link.fromLink || !link.room || (remembered.choice === "connect" && remembered.room === link.room));
+}
+
+/**
+ * What the page tells the worker before the game asks (network-consent.ts): "expect" makes
+ * every network use ask, because the answer is already known or an invitation is waiting for
+ * it; "refuse" keeps the game offline without a question.
+ */
+export function networkConsentStance(known: {
+    refused: boolean; unattended: boolean; link: NetworkSuggestion; remembered: RememberedConsent | null; saved: NetworkConfig | null;
+}): "expect" | "refuse" | null {
+    if (known.refused) return "refuse";
+    if (known.unattended) return "expect";
+    if (rememberedConsentApplies(known.remembered, known.link)) {
+        if (known.remembered!.choice === "offline") return "refuse";
+        if (known.remembered!.choice === "connect") return "expect";
+    }
+    // A native listener opens on the relay's host at listen(): it cannot be added to a socket later.
+    return known.link.fromLink || known.saved?.winsock ? "expect" : null;
 }
 
 export function normalizeNetworkConfig(value: unknown): NetworkConfig | null {

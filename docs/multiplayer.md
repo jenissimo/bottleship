@@ -11,10 +11,12 @@ How the networking stack works inside is described in
 ## Play together
 
 1. Open BottleShip (for example https://bottleship.happydog.games) and load the game.
-2. In the game, open its LAN or TCP/IP multiplayer menu. The first time the game
-   reaches for the network (it searches for games, hosts one or connects to an
-   address), BottleShip pauses it and asks: **Create room**, **Join room** or
-   **Not now**. Nothing is sent to the relay server before you choose.
+2. Choose a room: **Create room** or **Join room**. When the game looks for other
+   players or waits for them, BottleShip shows a hint with **Choose a room**; the
+   network button in the top bar opens the same panel. When the game calls for one
+   particular player or starts a DirectPlay session, BottleShip pauses it and asks,
+   with **Not now** as the third answer. Nothing is sent to the relay server before
+   you choose. Then open the game's LAN or TCP/IP multiplayer menu.
 3. Whoever creates the room sends the others **Copy link for a friend**. For a game
    from the library the link opens the same game and the same room; for a game you
    loaded yourself it carries only the room, and your friend needs their own copy.
@@ -24,12 +26,20 @@ How the networking stack works inside is described in
 
 Rooms are public: anyone who knows the room name can join it. **Not now** leaves the
 game as on a computer without a network (it finds no games, and connecting to
-another address fails); BottleShip does not ask again until the page is reloaded.
-**Remember for this game** keeps the answer for that game in this browser. Traffic
-that stays inside the game itself (a launcher talking to its game, a single-player
-game talking to its own local server) never asks. The network indicator in the top
-bar shows the room and opens the same panel (copy the link, disconnect).
-**Settings → Network** can also connect ahead of time; that counts as the answer.
+another address fails); BottleShip does not ask again until the game is started anew.
+**Remember for this game** keeps the answer for that game in this browser; the panel
+behind the network button takes it back. A remembered room connects by itself, and if
+its server does not answer, the dialog opens with the error. A friend's link outranks
+the remembered answer.
+
+Many single-player games look for other players or open a port too. They run on as on
+a local network with nobody else on it, and an address that no room can reach (a
+master server on the internet, for example) fails at once. Traffic that stays inside
+the game itself (a launcher talking to its game, a single-player game talking to its
+own local server) needs no network at all. A game that already waits for players when
+you create the room stays open to them. The network indicator in the top bar shows the
+room and opens the panel (copy the link, disconnect). **Settings → Network** can also
+connect ahead of time; that counts as the answer.
 
 The server is the deployment's default; **Advanced** in the dialog changes it.
 
@@ -159,12 +169,19 @@ letters, digits, `_` or `-`. The worker reports progress with `network_state` me
 `?lanServer=<url-encoded server>&room=<room>`.
 
 An embedder that wants the same ask-first behaviour sends
-`{ type: "set_network_consent", mode: "ask" }`. The worker then answers the game's first
-network operation with `{ type: "network_consent_request", id, api, operation, target? }`
+`{ type: "set_network_consent", mode: "ask", stance? }`. When the game calls for another
+player, the worker posts `{ type: "network_consent_request", id, api, operation, target?, need? }`
 and keeps the calling thread waiting until the page replies
 `{ type: "network_consent_result", id, granted }` — after `set_network`, once
-`network_state` is `connected`. Without `set_network_consent` (mode `off`) the network
-follows `set_network` alone, as before. The BottleShip page answers the prompt
-unattended with `?lanConsent=auto` (the URL's or saved room, else a new one); the
-harness verb `networkConsent("create" | "join" | "offline")` answers an open one, and
-`"offline"` also one that comes later.
+`network_state` is `connected`. A broadcast, a multicast or a listening socket
+(`need: "anyone"`) runs without a network and posts
+`{ type: "network_consent_notice", api, operation, target?, need }` once per game; an
+address that no room holds (`need: "outside"`) fails. `stance: "expect"` makes all of them
+ask (the page knows that the user wants the network), `"refuse"` refuses them without
+asking. Send the message again whenever the stance changes. Without `set_network_consent`
+(mode `off`) the network follows `set_network` alone, as before.
+
+The BottleShip page answers the prompt unattended with `?lanConsent=auto` (the URL's or
+saved room, else a new one). The harness verb `networkConsent("create" | "join")` connects,
+whether a prompt is open or not; `networkConsent("offline")` refuses, also every later
+prompt in that tab.

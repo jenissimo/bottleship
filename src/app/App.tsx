@@ -45,10 +45,13 @@ import GameSelectScreen, { type GameEntry } from "../library/GameSelectScreen";
 import SettingsDrawer from "../settings/SettingsDrawer";
 import {
   loadNetworkConfig, networkInviteUrl, networkConfigForStorage, NETWORK_SETTINGS_KEY, DEFAULT_LAN_SERVER, networkSuggestion, networkFromLink,
-  networkConsentAutoFromLocation, loadRememberedConsent, saveRememberedConsent, normalizeNetworkConfig, generateRoomName, publicLoadUrl,
+  networkConsentAutoFromLocation, networkConsentStance, rememberedConsentApplies, loadRememberedConsent, saveRememberedConsent,
+  normalizeNetworkConfig, generateRoomName, publicLoadUrl,
   type NetworkConfig, type NetworkStatus, type RememberedConsent,
 } from "../network-config";
 import NetworkPanel, { NetworkIndicator } from "./NetworkPanel";
+import { NetworkHint } from "./NetworkHint";
+import type { NetworkReason } from "./network-reason-text";
 import { RoomCommsClient } from "./room-comms-client";
 import { useHostModal } from "../harness/use-host-modal";
 import SavesPanel from "./SavesPanel";
@@ -420,18 +423,48 @@ export default function App() {
     try { localStorage.setItem(NETWORK_SETTINGS_KEY, JSON.stringify(networkConfigForStorage(config))); } catch { /* Storage may be unavailable. */ }
     globalWorker?.postMessage({ type: "set_network", network: config });
   }, []);
-  // Network permission (worker/net/network-consent.ts). Nothing connects until the game
-  // first needs the relay and the user picked a room; the answer holds for this session.
+  // Network permission (worker/net/network-consent.ts). Nothing connects until the user
+  // picked a room; the answer holds for the running game.
   const networkStatusRef = useRef(networkStatus);
-  const [consentRequest, setConsentRequest] = useState<{ id: number; worker: Worker | MessagePort } | null>(null);
+  const [consentRequest, setConsentRequest] = useState<{ reason: NetworkReason } | null>(null);
+  const consentRequestOpenRef = useRef(false);
+  /** The guests that wait (the game, its launcher, or both): one answer releases them all. */
+  const consentWaitersRef = useRef<{ id: number; worker: Worker | MessagePort }[]>([]);
   const [networkPanelOpen, setNetworkPanelOpen] = useState(false);
   const [networkTouched, setNetworkTouched] = useState(() => networkFromLink(window.location.search, window.location.hash));
+  const [networkHint, setNetworkHint] = useState(false);
+  const networkHintShownRef = useRef(false);
+  const dismissNetworkHint = useCallback(() => setNetworkHint(false), []);
   const consentDecisionRef = useRef<"granted" | "denied" | null>(null);
-  /** A granted request is answered once the relay is actually up. */
-  const consentAnswerRef = useRef<{ id: number; worker: Worker | MessagePort; remember: RememberedConsent | null; auto: boolean } | null>(null);
+  /** The harness answered "offline" for this tab, whatever game it loads. */
+  const consentPresetOfflineRef = useRef(false);
+  /** The connection attempt that becomes the answer once the relay is actually up. */
+  const consentAnswerRef = useRef<{ source: "user" | "remembered" | "unattended"; reason: NetworkReason; remember: RememberedConsent | null } | null>(null);
   const consentGameKeyRef = useRef<string | null>(null);
-  const answerConsent = useCallback((target: { id: number; worker: Worker | MessagePort }, granted: boolean) => {
-    target.worker.postMessage({ type: "network_consent_result", id: target.id, granted });
+  const syncConsentStance = useCallback(() => {
+    const { search, hash } = window.location, key = consentGameKeyRef.current;
+    globalWorker?.postMessage({ type: "set_network_consent", mode: "ask", stance: networkConsentStance({
+      refused: consentPresetOfflineRef.current || consentDecisionRef.current === "denied",
+      unattended: networkConsentAutoFromLocation(search),
+      link: networkSuggestion(search, hash, null),
+      remembered: key ? loadRememberedConsent(key) : null,
+      saved: networkRef.current,
+    }) });
+  }, []);
+  const settleConsent = useCallback((granted: boolean) => {
+    consentDecisionRef.current = granted ? "granted" : "denied";
+    consentAnswerRef.current = null;
+    consentRequestOpenRef.current = false;
+    for (const waiter of consentWaitersRef.current.splice(0))
+      waiter.worker.postMessage({ type: "network_consent_result", id: waiter.id, granted });
+    setConsentRequest(null);
+    setNetworkHint(false);
+    syncConsentStance();
+  }, [syncConsentStance]);
+  const openConsentRequest = useCallback((reason: NetworkReason) => {
+    consentRequestOpenRef.current = true;
+    setNetworkPanelOpen(false);
+    setConsentRequest({ reason });
   }, []);
   /** Leave the relay without forgetting the saved server and room. */
   const dropNetwork = useCallback(() => {
@@ -439,69 +472,94 @@ export default function App() {
     globalWorker?.postMessage({ type: "set_network", network: null });
     setNetworkStatus({ state: "offline" });
   }, [roomComms]);
-  const handleConsentConnect = useCallback((config: NetworkConfig, remember: boolean) => {
-    const request = consentRequest;
-    const memory: RememberedConsent | null = remember ? { choice: "connect", serverUrl: config.serverUrl, room: config.room } : null;
-    if (request) consentAnswerRef.current = { ...request, remember: memory, auto: false };
-    else consentDecisionRef.current = "granted";
-    handleNetworkChange(config);
-  }, [consentRequest, handleNetworkChange]);
-  const handleConsentNotNow = useCallback((remember: boolean) => {
-    const request = consentRequest;
+  const handleSettingsNetworkChange = useCallback((config: NetworkConfig | null) => {
     consentAnswerRef.current = null;
-    consentDecisionRef.current = "denied";
-    if (remember && consentGameKeyRef.current) saveRememberedConsent(consentGameKeyRef.current, { choice: "offline" });
+    if (!config && consentDecisionRef.current === "granted") consentDecisionRef.current = "denied";
+    handleNetworkChange(config);
+    syncConsentStance();
+  }, [handleNetworkChange, syncConsentStance]);
+  const handleConsentConnect = useCallback((config: NetworkConfig, remember: boolean) => {
+    consentPresetOfflineRef.current = false;
+    consentAnswerRef.current = { source: "user", reason: {},
+      remember: remember ? { choice: "connect", serverUrl: config.serverUrl, room: config.room } : null };
+    if (!consentWaitersRef.current.length) consentDecisionRef.current = "granted";
+    setNetworkHint(false);
+    handleNetworkChange(config);
+    syncConsentStance();
+  }, [handleNetworkChange, syncConsentStance]);
+  const handleConsentNotNow = useCallback((remember: boolean) => {
+    if (remember && consentGameKeyRef.current) {
+      saveRememberedConsent(consentGameKeyRef.current, { choice: "offline" });
+      // A room left in the address bar would outrank that answer after a reload.
+      window.history.replaceState(null, "", networkInviteUrl(window.location.href, null));
+    }
     if (networkStatusRef.current.state !== "offline") dropNetwork();
-    if (request) answerConsent(request, false);
-    setConsentRequest(null);
-  }, [consentRequest, answerConsent, dropNetwork]);
-  const handleConsentRequest = useCallback((id: number, target: Worker | MessagePort) => {
+    settleConsent(false);
+  }, [dropNetwork, settleConsent]);
+  const handleConsentRequest = useCallback((id: number, reason: NetworkReason, target: Worker | MessagePort) => {
     setNetworkTouched(true);
-    const request = { id, worker: target };
-    if (consentDecisionRef.current === "denied") { answerConsent(request, false); return; }
-    if (consentDecisionRef.current === "granted" && networkStatusRef.current.state === "connected") { answerConsent(request, true); return; }
-    const auto = networkConsentAutoFromLocation(window.location.search);
-    const remembered = !auto && consentGameKeyRef.current ? loadRememberedConsent(consentGameKeyRef.current) : null;
-    if (remembered?.choice === "offline") { consentDecisionRef.current = "denied"; answerConsent(request, false); return; }
+    consentWaitersRef.current.push({ id, worker: target });
+    if (consentPresetOfflineRef.current || consentDecisionRef.current === "denied") { settleConsent(false); return; }
+    if (consentDecisionRef.current === "granted" && networkStatusRef.current.state === "connected") { settleConsent(true); return; }
+    // The open dialog, or the connection already on its way, answers this guest too.
+    if (consentRequestOpenRef.current || consentAnswerRef.current) return;
+    const { search, hash } = window.location, key = consentGameKeyRef.current;
+    const unattended = networkConsentAutoFromLocation(search);
+    const link = networkSuggestion(search, hash, networkRef.current);
+    const entry = !unattended && key ? loadRememberedConsent(key) : null;
+    const remembered = rememberedConsentApplies(entry, link) ? entry : null;
+    if (remembered?.choice === "offline") { settleConsent(false); return; }
     let config: NetworkConfig | null = null;
     try {
-      if (remembered?.choice === "connect") config = normalizeNetworkConfig({ serverUrl: remembered.serverUrl, room: remembered.room });
-      else if (auto) {
-        const hint = networkSuggestion(window.location.search, window.location.hash, networkRef.current);
-        config = networkRef.current ?? normalizeNetworkConfig({ serverUrl: hint.serverUrl, room: hint.room || generateRoomName(), ...(hint.invite ? { invite: hint.invite } : {}) });
-      }
+      const invite = link.invite ? { invite: link.invite } : {};
+      if (remembered?.choice === "connect") config = normalizeNetworkConfig({ serverUrl: remembered.serverUrl, room: remembered.room, ...(link.room === remembered.room ? invite : {}) });
+      else if (unattended) config = networkRef.current ?? normalizeNetworkConfig({ serverUrl: link.serverUrl, room: link.room || generateRoomName(), ...invite });
     } catch { config = null; }
     if (config) {
-      consentAnswerRef.current = { ...request, remember: null, auto: true };
+      consentAnswerRef.current = { source: unattended ? "unattended" : "remembered", reason, remember: null };
       handleNetworkChange(config);
       return;
     }
-    if (auto) { consentDecisionRef.current = "denied"; answerConsent(request, false); return; }
-    setConsentRequest(request);
-  }, [answerConsent, handleNetworkChange]);
+    if (unattended) { settleConsent(false); return; }
+    openConsentRequest(reason);
+  }, [settleConsent, openConsentRequest, handleNetworkChange]);
+  const handleConsentNotice = useCallback(() => {
+    setNetworkTouched(true);
+    const key = consentGameKeyRef.current;
+    if (networkHintShownRef.current || consentDecisionRef.current || (key && loadRememberedConsent(key))) return;
+    networkHintShownRef.current = true;
+    setNetworkHint(true);
+  }, []);
+  const handleFreshLaunch = useCallback(() => {
+    consentWaitersRef.current = [];
+    consentAnswerRef.current = null;
+    consentRequestOpenRef.current = false;
+    networkHintShownRef.current = false;
+    // A room the player is in stays; an answer to the previous game does not.
+    consentDecisionRef.current = networkStatusRef.current.state === "offline" ? null : "granted";
+    setConsentRequest(null);
+    setNetworkHint(false);
+    syncConsentStance();
+  }, [syncConsentStance]);
   const handleNetworkState = useCallback((status: NetworkStatus) => {
     networkStatusRef.current = status;
     setNetworkStatus(status);
     if (status.state !== "offline") setNetworkTouched(true);
-    const pending = consentAnswerRef.current;
-    // Connected from Settings counts as the answer, as it does in the worker.
-    if (!pending) { if (status.state === "connected") consentDecisionRef.current = "granted"; return; }
+    const attempt = consentAnswerRef.current;
     if (status.state === "connected") {
+      if (attempt?.remember && consentGameKeyRef.current) saveRememberedConsent(consentGameKeyRef.current, attempt.remember);
+      settleConsent(true);
+    } else if (status.state === "error" || status.state === "disconnected") {
       consentAnswerRef.current = null;
-      consentDecisionRef.current = "granted";
-      if (pending.remember && consentGameKeyRef.current) saveRememberedConsent(consentGameKeyRef.current, pending.remember);
-      answerConsent(pending, true);
-      setConsentRequest(null);
-    } else if (status.state === "error" && pending.auto) {
+      if (!consentWaitersRef.current.length || consentRequestOpenRef.current) return;
       // Unattended: no one can fix the server, so the guest sees no network instead of a hang.
-      consentAnswerRef.current = null;
-      consentDecisionRef.current = "denied";
-      dropNetwork();
-      answerConsent(pending, false);
+      if (attempt?.source === "unattended") { dropNetwork(); settleConsent(false); }
+      // The remembered room did not answer: the player decides, with the error in the dialog.
+      else openConsentRequest(attempt?.reason ?? {});
     }
-  }, [answerConsent, dropNetwork]);
-  const consentHandlersRef = useRef({ handleConsentRequest, handleNetworkState });
-  consentHandlersRef.current = { handleConsentRequest, handleNetworkState };
+  }, [settleConsent, openConsentRequest, dropNetwork]);
+  const consentHandlersRef = useRef({ handleConsentRequest, handleConsentNotice, handleFreshLaunch, handleNetworkState, syncConsentStance });
+  consentHandlersRef.current = { handleConsentRequest, handleConsentNotice, handleFreshLaunch, handleNetworkState, syncConsentStance };
   const [quality, setQuality] = useState<QualityConfig>(() => loadQuality());
   const qualityRef = useRef<QualityConfig>(quality);
   // Quality keys the ACTIVE graphics backend told us (via the set_quality ack) it does
@@ -663,7 +721,12 @@ export default function App() {
   const gameDisplayName = bundleDisplayName ?? displayGame?.name ?? "Game";
   // "Remember for this game" key and what a friend's link can carry (network-config.ts).
   const consentGameKey = gameId ?? (displayGame && displayGame.id !== "dev" ? displayGame.id : null) ?? bundleDisplayName ?? null;
-  useEffect(() => { consentGameKeyRef.current = consentGameKey; }, [consentGameKey]);
+  useEffect(() => {
+    consentGameKeyRef.current = consentGameKey;
+    // The game may never ask again: the network button is where the kept answer is taken back.
+    if (consentGameKey && loadRememberedConsent(consentGameKey)) setNetworkTouched(true);
+    syncConsentStance();
+  }, [consentGameKey, syncConsentStance]);
   const shareableGame = useMemo(() => ({
     catalogId: selectedGame && selectedGame.id !== "dev" && !hasImportedBundle ? selectedGame.id : undefined,
     publicLoadUrl: selectedGame?.id === "dev" && !hasImportedBundle
@@ -676,11 +739,15 @@ export default function App() {
   networkConsentApiRef.current = { handleConsentConnect, handleConsentNotNow, consentRequest };
   useEffect(() => {
     (window as any).__bsNetworkConsent = {
-      state: () => ({ waiting: !!networkConsentApiRef.current.consentRequest, decision: consentDecisionRef.current, status: networkStatusRef.current }),
+      state: () => ({ waiting: !!networkConsentApiRef.current.consentRequest, reason: networkConsentApiRef.current.consentRequest?.reason ?? null,
+        hint: networkHintShownRef.current, decision: consentPresetOfflineRef.current ? "denied" : consentDecisionRef.current, status: networkStatusRef.current }),
       answer: (choice: string, room?: string, serverUrl?: string) => {
         const api = networkConsentApiRef.current;
-        if (choice === "offline") { api.handleConsentNotNow(false); return { answered: "offline" }; }
-        if (!api.consentRequest) throw new Error("no network permission prompt is open");
+        if (choice === "offline") {
+          if (!api.consentRequest) consentPresetOfflineRef.current = true;
+          api.handleConsentNotNow(false);
+          return { answered: "offline" };
+        }
         const hint = networkSuggestion(window.location.search, window.location.hash, networkRef.current);
         const config = normalizeNetworkConfig({ serverUrl: serverUrl ?? hint.serverUrl, room: room ?? (choice === "join" ? hint.room : generateRoomName()) });
         if (!config) throw new Error("no room");
@@ -1047,9 +1114,9 @@ export default function App() {
   }, []);
   const handleResetSettings = useCallback(() => {
     setUiSettings({ ...DEFAULT_UI_SETTINGS });
-    handleNetworkChange(null);
+    handleSettingsNetworkChange(null);
     setQuality({ ...DEFAULT_QUALITY });
-  }, [handleNetworkChange]);
+  }, [handleSettingsNetworkChange]);
 
   // Persist the full quality object + keep the ref current (for the load-"done" re-send) and
   // push it to the worker whenever it changes or the worker becomes ready.
@@ -1236,7 +1303,7 @@ export default function App() {
       globalWorker.postMessage({ type: "set_session", session: sessionFromLocation(window.location.search) });
       // The network stays down until the game needs it and the user agrees: no relay
       // sees this page's address before that (see network-consent.ts).
-      globalWorker.postMessage({ type: "set_network_consent", mode: "ask" });
+      consentHandlersRef.current.syncConsentStance();
       const jitPolicy = resolveHostJitPolicy({
         userAgent: navigator.userAgent,
         maxTouchPoints: navigator.maxTouchPoints,
@@ -1530,7 +1597,11 @@ export default function App() {
       }
       if (event.data?.type === "network_consent_request") {
         const target = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
-        consentHandlersRef.current.handleConsentRequest(Number(event.data.id) || 0, target);
+        consentHandlersRef.current.handleConsentRequest(Number(event.data.id) || 0, event.data as NetworkReason, target);
+        return;
+      }
+      if (event.data?.type === "network_consent_notice") {
+        consentHandlersRef.current.handleConsentNotice();
         return;
       }
       if (event.data?.type === 'child_session') {
@@ -1543,7 +1614,10 @@ export default function App() {
       }
       if (event.data?.type === 'child_session_reset') {
         childSurface.clear();
-        if (event.data.freshLaunch) setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
+        if (event.data.freshLaunch) {
+          consentHandlersRef.current.handleFreshLaunch();
+          setLoadingProgress(prev => prev?.peAot ? { ...prev, peAot: undefined } : prev);
+        }
         if (event.data.resumeParent) {
           audioEngine?.stopAll();
           setExitInfo(null); exitInfoRef.current = null;
@@ -3259,7 +3333,7 @@ export default function App() {
       onUiChange={handleUiChange}
       network={network}
       networkStatus={networkStatus}
-      onNetworkChange={handleNetworkChange}
+      onNetworkChange={handleSettingsNetworkChange}
       statsOverlay={statsOverlayEnabled}
       onToggleStatsOverlay={handleToggleStatsOverlay}
       logStreaming={loggingEnabled}
@@ -3612,6 +3686,14 @@ export default function App() {
             onDismiss={dismissPerfHint}
           />
         )}
+        {workerStatus === "ready" && networkHint && !perfHint && !loadingProgress && !networkDialogOpen && !exitInfo && (
+          <NetworkHint
+            canSilence={!!consentGameKey}
+            onChooseRoom={() => { dismissNetworkHint(); setNetworkPanelOpen(true); }}
+            onSilence={() => { if (consentGameKey) saveRememberedConsent(consentGameKey, { choice: "quiet" }); dismissNetworkHint(); }}
+            onDismiss={dismissNetworkHint}
+          />
+        )}
         {workerStatus === "ready" && (
           <TouchFirstRunHint
             active={showTouchControls}
@@ -3671,17 +3753,24 @@ export default function App() {
 
       {networkDialogOpen && (
         <NetworkPanel
-          key={consentRequest ? `request-${consentRequest.id}` : "panel"}
+          key={consentRequest ? "request" : "panel"}
           mode={consentRequest ? "request" : "panel"}
+          reason={consentRequest?.reason}
           suggestion={networkSuggestion(window.location.search, window.location.hash, network, DEFAULT_LAN_SERVER)}
           network={network}
           status={networkStatus}
           game={shareableGame}
-          canRemember={!!consentRequest && !!consentGameKey}
+          canRemember={!!consentGameKey}
+          remembered={consentGameKey ? loadRememberedConsent(consentGameKey) : null}
+          onForget={() => { if (consentGameKey) saveRememberedConsent(consentGameKey, null); syncConsentStance(); }}
           roomComms={roomComms}
           onConnect={handleConsentConnect}
           onNotNow={handleConsentNotNow}
-          onDisconnect={() => { consentDecisionRef.current = "denied"; dropNetwork(); }}
+          onDisconnect={() => {
+            // Kept in the address bar, the room would read as an invitation at the next start.
+            window.history.replaceState(null, "", networkInviteUrl(window.location.href, null));
+            dropNetwork(); settleConsent(false);
+          }}
           onClose={() => setNetworkPanelOpen(false)}
         />
       )}
