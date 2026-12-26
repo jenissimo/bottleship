@@ -83,6 +83,16 @@ describe('unimplemented exports never answer "success"', () => {
         expect(succeeded(callUnimplemented('shfolder', 'SHGetFolderPathW'))).toBe(false);
     });
 
+    it('URLMON hyperlinks have an ABI and return E_NOTIMPL when the native DLL is absent', () => {
+        expect(registry.hasModule('urlmon')).toBe(false);
+        for (const [name, argCount] of [['HlinkNavigateString', 2], ['HlinkSimpleNavigateToString', 8]] as const) {
+            expect(registry.getArgCount('urlmon', name)).toBe(argCount);
+            expect(registry.getStackCleanupBytes('urlmon', name)).toBe(argCount * 4);
+            expect(registry.getCallingConvention('urlmon', name)).toBe('stdcall');
+            expect(callUnimplemented('urlmon', name)).toBe(0x80004001);
+        }
+    });
+
     it('a COM vtable slot with no descriptor still answers E_NOTIMPL, not S_OK', () => {
         // Interfaces implemented in JS have no api-table entry; the IFoo_Method naming is
         // what makes them recognizable as HRESULT returns.
