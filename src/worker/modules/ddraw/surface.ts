@@ -83,6 +83,7 @@ import { createSurfaceLodExports } from "./surface-lod";
 import { createSurfacePrivateDataExports } from "./surface-private-data";
 import { createSurfaceBltFlipExports } from "./surface-blt-flip";
 import { ddrawWorkerCaptures } from "./worker-capture";
+import { enumeratedAttachments } from "./flip-chain";
 
 // Performance: Texture diagnostics are expensive (scan 1000+ pixels per Unlock).
 // Enable only when debugging texture corruption issues.
@@ -2073,22 +2074,7 @@ export const createSurfaceExports = (context: DDrawContext): Record<string, Thun
         const obj = surfaceAt(context.resourceProvider, thisPtr);
         const state = obj?.getState();
 
-        // Collect attached surface addresses
-        const attached: number[] = [];
-        for (const a of state?.attachedSurfaceAddrs ?? []) {
-            if (a && !attached.includes(a)) attached.push(a);
-        }
-        if (state?.attachedSurfaceAddr && !attached.includes(state.attachedSurfaceAddr)) {
-            attached.push(state.attachedSurfaceAddr);
-        }
-        if (state && (state.caps & DDSCAPS_PRIMARYSURFACE) && context.surfaces.backBuffer &&
-                !attached.includes(context.surfaces.backBuffer)) {
-            attached.push(context.surfaces.backBuffer);
-        }
-        if (state && (state.caps & DDSCAPS_BACKBUFFER) && context.surfaces.primary &&
-                !attached.includes(context.surfaces.primary)) {
-            attached.push(context.surfaces.primary);
-        }
+        const attached = state ? enumeratedAttachments(state, context.surfaces) : [];
 
         Logger.log(LogCategory.DDRAW,
             `[DDRAW] EnumAttachedSurfaces: this=0x${thisPtr.toString(16)} found ${attached.length} attached surfaces, cb=0x${lpCallback?.toString(16)}`);

@@ -19,7 +19,7 @@ import type { DirectDrawSurfaceState } from "./com-objects";
 import { isRenderSurface, moveRestoredTextureDebt, restoredTextureDebt } from "./com-objects";
 import type { DirectDrawSurfaceObject } from "./com-objects";
 import type { Rect } from "./helpers";
-import { DDSCAPS_FLIP, DDSCAPS_ZBUFFER } from "./constants";
+import { DDSCAPS_BACKBUFFER, DDSCAPS_FLIP, DDSCAPS_PRIMARYSURFACE, DDSCAPS_ZBUFFER } from "./constants";
 import { leaseRegistry } from "../../core/memory/lease-registry";
 import { ddrawGpuWrites } from "./ddraw-gpu-writes";
 
@@ -140,6 +140,21 @@ export function collectFlipChain(
         addr = state.attachedSurfaceAddr >>> 0;
     }
     return null;
+}
+
+export function enumeratedAttachments(
+    state: Pick<DirectDrawSurfaceState, "caps" | "attachedSurfaceAddr" | "attachedSurfaceAddrs">,
+    roles: { primary: number; backBuffer: number },
+): number[] {
+    const attached = new Set<number>();
+    for (const addr of state.attachedSurfaceAddrs ?? []) if (addr) attached.add(addr);
+    if (state.attachedSurfaceAddr) {
+        attached.add(state.attachedSurfaceAddr);
+        return [...attached];
+    }
+    if ((state.caps & DDSCAPS_PRIMARYSURFACE) !== 0 && roles.backBuffer) attached.add(roles.backBuffer);
+    if ((state.caps & DDSCAPS_BACKBUFFER) !== 0 && roles.primary) attached.add(roles.primary);
+    return [...attached];
 }
 
 /**

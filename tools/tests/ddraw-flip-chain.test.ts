@@ -19,6 +19,7 @@
 import { describe, expect, test } from "bun:test";
 import {
     collectFlipChain,
+    enumeratedAttachments,
     findFlipBlockingLease,
     flipStorageCompatible,
     rotateFlipChain,
@@ -314,5 +315,35 @@ describe("ddraw flip chain", () => {
         }
         expect(made).toEqual([0xa000, 0xb000, 0xc000]);
         expect(chain.map(awaitsTextureAfterRestore)).toEqual([false, false, false]);
+    });
+});
+
+describe("EnumAttachedSurfaces on a flip chain", () => {
+    const PRIMARY = 0x200;
+    const BACKBUFFER = 0x4;
+    const roles = { primary: 1, backBuffer: 2 };
+    const ring = (count: number) => Array.from({ length: count }, (_, i) =>
+        surface(0xa000 + i, i === count - 1 ? 1 : i + 2, DDSCAPS_FLIP | (i === 0 ? PRIMARY : BACKBUFFER)));
+
+    test("every member reports only its successor", () => {
+        for (const count of [2, 3, 8]) {
+            const chain = ring(count);
+            chain.forEach((state, i) =>
+                expect(enumeratedAttachments(state, roles)).toEqual([i === count - 1 ? 1 : i + 2]));
+        }
+    });
+
+    test("walking the chain fills a page table without repeating a surface", () => {
+        const chain = ring(8);
+        const pages = [1];
+        while (pages.length < 8) pages.push(...enumeratedAttachments(chain[pages[pages.length - 1] - 1], roles));
+        expect(pages).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    });
+
+    test("other attachments stay listed and unlinked buffers still find their partner", () => {
+        const front = { ...surface(0xa000, 2, PRIMARY), attachedSurfaceAddrs: [9, 2] };
+        expect(enumeratedAttachments(front, roles)).toEqual([9, 2]);
+        expect(enumeratedAttachments(surface(0xa000, 0, PRIMARY), roles)).toEqual([2]);
+        expect(enumeratedAttachments(surface(0xb000, 0, BACKBUFFER), roles)).toEqual([1]);
     });
 });
