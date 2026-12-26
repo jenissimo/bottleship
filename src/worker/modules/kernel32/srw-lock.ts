@@ -64,7 +64,10 @@ export function acquireSrwLockOrQueue(lockPtr: number, exclusive: boolean): bool
     return old !== null && canTake(old, exclusive);
 }
 
-/** Frees one hold. A free lock goes to the queue: to an exclusive waiter, or to all shared ones up to the next exclusive. */
+/**
+ * Frees one hold. A free lock goes to the queue: to an exclusive waiter, or to all shared ones up to the
+ * next exclusive. With a second processor they only wake, and try again (enterSrwLockWithContext).
+ */
 export function releaseSrwLock(lockPtr: number, exclusive: boolean, sched: SrwEvents): void {
     const last = (word: number) => word < 2 * SRW_SHARE;
     const old = Mem.updateUint32(lockPtr, word =>
@@ -72,7 +75,10 @@ export function releaseSrwLock(lockPtr: number, exclusive: boolean, sched: SrwEv
     if (old === null || !heldAs(old, exclusive) || !last(old) || (old & SRW_QUEUED) === 0) return;
     const event = waitEvents.get(lockPtr);
     const awaited = () => event !== undefined && sched.hasWaitersForHandle(event);
-    if (awaited()) sched.setEvent(event!);
-    while (heldAs(Mem.readUint32(lockPtr) ?? 0, false) && awaited() && sched.nextSrwWaiterShares(event!)) sched.setEvent(event!);
+    if (awaited()) {
+        const shares = sched.nextSrwWaiterShares(event!);
+        sched.setEvent(event!);
+        while (shares && !heldAs(Mem.readUint32(lockPtr) ?? 0, true) && awaited() && sched.nextSrwWaiterShares(event!)) sched.setEvent(event!);
+    }
     if (!awaited()) Mem.updateUint32(lockPtr, word => word & ~SRW_QUEUED);
 }

@@ -15,6 +15,7 @@ export type SyncStubName =
     | 'incrementStub' | 'decrementStub' | 'exchangeStub' | 'compareExchangeStub' | 'exchangeAddStub'
     | 'acquireExclusiveStub' | 'tryAcquireExclusiveStub' | 'releaseExclusiveStub'
     | 'acquireSharedStub' | 'tryAcquireSharedStub' | 'releaseSharedStub'
+    | 'reacquireExclusiveStub' | 'reacquireSharedStub'
     | 'currentThreadStub' | 'currentProcessStub';
 
 /** [regionBase, atomicEnd) holds the read-modify-write sequences a thread switch must not split. */
@@ -22,10 +23,13 @@ export type SyncInlineStubs = Record<SyncStubName, number> & { regionBase: numbe
 
 /**
  * The OUT of an EnterCriticalSection that found another owner, where to try again from there, and
- * where a thread that was blocked tries again, with the return address on top of its stack.
+ * where a thread that was blocked on a section or an SRW lock tries again, with the return address on
+ * top of its stack.
  */
-export const contendedEnter = (stubs: SyncInlineStubs) =>
-    ({ trap: stubs.atomicEnd + 10, retry: stubs.enterStub, blockedRetry: stubs.reenterStub });
+export const contendedEnter = (stubs: SyncInlineStubs) => ({
+    trap: stubs.atomicEnd + 10, retry: stubs.enterStub, blockedRetry: stubs.reenterStub,
+    srwRetry: { exclusive: stubs.reacquireExclusiveStub, shared: stubs.reacquireSharedStub },
+});
 
 /** Export (lower-case) -> stub. */
 export const SYNC_STUB_EXPORTS: Readonly<Record<string, SyncStubName>> = {
@@ -60,7 +64,7 @@ export interface SyncStubTraps {
     releaseShared: number;
 }
 
-const REGION_SIZE = 800;
+const REGION_SIZE = 816;
 const LOCK_COUNT = 4, RECURSION = 8, OWNER = 12, LOCK_SEMAPHORE = 16;
 
 /**
@@ -160,9 +164,13 @@ export function writeSyncStubs(
     trap(leaveTraps, traps.leave);
 
     // A blocked thread parks through the return address's slot, so that comes from the stack's top again.
-    const reenterStub = off;
-    w(0x8F, 0x04, 0x24);                                    // pop dword [esp], the slot above
-    w(0xE9); u32(enterStub - (off + 4));                    // jmp enterStub
+    const again = (stub: number): number => {
+        const at = off;
+        w(0x8F, 0x04, 0x24);                                // pop dword [esp], the slot above
+        w(0xE9); u32(stub - (off + 4));                     // jmp stub
+        return at;
+    };
+    const reenterStub = again(enterStub);
 
     const cmpxchg = () => w(0xF0, 0x0F, 0xB1, 0x11);        // lock cmpxchg [ecx], edx
     const answer = (value: number) => { w(0xB8); u32(value); retN(4); };
@@ -188,7 +196,7 @@ export function writeSyncStubs(
         const at = off;
         loadArg(ECX, 0);
         w(0x8B, 0x01);                                      // mov eax, [ecx]
-        const again = off;
+        const look = off;
         w(0x83, 0xF8, SRW_HELD);                            // cmp eax, held exclusively
         const exclusive = jcc(JZ);
         w(0xA8, SRW_QUEUED);
@@ -196,7 +204,7 @@ export function writeSyncStubs(
         w(0x8D, 0x50, SRW_SHARE);                           // lea edx, [eax+SHARE]
         w(0x83, 0xCA, SRW_HELD);                            // or edx, HELD
         cmpxchg();
-        jumpBack(JNZ, again);
+        jumpBack(JNZ, look);
         answer(1);
         if (tries) { bind(exclusive); answer(0); }
         trap(tries ? [queued] : [exclusive, queued], id);
@@ -206,6 +214,7 @@ export function writeSyncStubs(
     const tryAcquireExclusiveStub = acquireExclusive(traps.tryAcquireExclusive, true);
     const acquireSharedStub = acquireShared(traps.acquireShared, false);
     const tryAcquireSharedStub = acquireShared(traps.tryAcquireShared, true);
+    const reacquireExclusiveStub = again(acquireExclusiveStub), reacquireSharedStub = again(acquireSharedStub);
 
     const releaseExclusiveStub = off;
     loadArg(ECX, 0);
@@ -269,7 +278,7 @@ export function writeSyncStubs(
         enterStub, tryEnterStub, leaveStub, reenterStub,
         incrementStub, decrementStub, exchangeStub, compareExchangeStub, exchangeAddStub,
         acquireExclusiveStub, tryAcquireExclusiveStub, releaseExclusiveStub,
-        acquireSharedStub, tryAcquireSharedStub, releaseSharedStub,
+        acquireSharedStub, tryAcquireSharedStub, releaseSharedStub, reacquireExclusiveStub, reacquireSharedStub,
         currentThreadStub, currentProcessStub,
         regionBase: base, atomicEnd, regionEnd: base + regionSize,
     };
