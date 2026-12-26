@@ -251,7 +251,8 @@ export class GuestProcessorClient implements SecondProcessor {
         this.host.started();
         this.slot = 0;
         this.unchanged = false;
-        if (this.inGuest) this.goOn(eip, false);
+        // Frames that asked whether to go on keep their registers in locals, and those are not this thread's.
+        if (this.inGuest) this.goOn(eip, ints[this.control + P.KIND] === P.CALL_PREEMPT);
         else this.post(eip);
     }
 
