@@ -118,7 +118,7 @@ export const advapi32Module: ModuleDescriptor = {
         makeFunc("SetNamedSecurityInfoW", 7, { onUnimplemented: "win32Status" }),
         makeFunc("OpenSCManagerW", 3),
         makeFunc("OpenServiceW", 3),
-        makeFunc("CryptAcquireContextW", 5, { onUnimplemented: "zero" }),
+        makeFunc("CryptAcquireContextW", 5),
         makeFunc("CryptVerifySignatureW", 6),
         makeFunc("LookupAccountSidA", 7),
         makeFunc("LookupAccountSidW", 7),

@@ -1999,8 +1999,7 @@ export class Advapi32 implements IModule {
             return { value: 1, stackCleanup: 8 };
         };
 
-        // BOOL CryptAcquireContextA(PHCRYPTPROV, LPCSTR, LPCSTR, DWORD, DWORD)
-        this.exports["CryptAcquireContextA"] = (ctx, mem, args) => {
+        const cryptAcquireContext = (apiName: string, readText: (mem: Uint8Array, address: number) => string): ThunkImplementation => (ctx, mem, args) => {
             const phProv = args[0] >>> 0;
             const pszContainer = args[1] >>> 0;
             const pszProvider = args[2] >>> 0;
@@ -2012,8 +2011,8 @@ export class Advapi32 implements IModule {
                 return { value: 0, stackCleanup: 20 };
             }
 
-            const container = pszContainer ? Marshaler.readString(mem, pszContainer) : "";
-            const provider = pszProvider ? Marshaler.readString(mem, pszProvider) : "";
+            const container = pszContainer ? readText(mem, pszContainer) : "";
+            const provider = pszProvider ? readText(mem, pszProvider) : "";
             const handle = process.resourceProvider.registerKernelObject({
                 kind: "crypt_prov",
                 container,
@@ -2034,11 +2033,13 @@ export class Advapi32 implements IModule {
 
             Logger.verbose(
                 LogCategory.SYSTEM,
-                `CryptAcquireContextA(container="${container}", provider="${provider}", type=${dwProvType}, flags=0x${dwFlags.toString(16)}) -> 0x${handle.toString(16)}`
+                `${apiName}(container="${container}", provider="${provider}", type=${dwProvType}, flags=0x${dwFlags.toString(16)}) -> 0x${handle.toString(16)}`
             );
             system.scheduler.setLastError(0);
             return { value: 1, stackCleanup: 20 };
         };
+        this.exports["CryptAcquireContextA"] = cryptAcquireContext("CryptAcquireContextA", (mem, address) => Marshaler.readString(mem, address));
+        this.exports["CryptAcquireContextW"] = cryptAcquireContext("CryptAcquireContextW", (mem, address) => Marshaler.readWideString(mem, address));
 
         // BOOL CryptReleaseContext(HCRYPTPROV, DWORD)
         this.exports["CryptReleaseContext"] = (ctx, mem, args) => {
