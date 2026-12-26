@@ -721,7 +721,12 @@ export default function App() {
   const gameDisplayName = bundleDisplayName ?? displayGame?.name ?? "Game";
   // "Remember for this game" key and what a friend's link can carry (network-config.ts).
   const consentGameKey = gameId ?? (displayGame && displayGame.id !== "dev" ? displayGame.id : null) ?? bundleDisplayName ?? null;
-  useEffect(() => { consentGameKeyRef.current = consentGameKey; syncConsentStance(); }, [consentGameKey, syncConsentStance]);
+  useEffect(() => {
+    consentGameKeyRef.current = consentGameKey;
+    // The game may never ask again: the network button is where the kept answer is taken back.
+    if (consentGameKey && loadRememberedConsent(consentGameKey)) setNetworkTouched(true);
+    syncConsentStance();
+  }, [consentGameKey, syncConsentStance]);
   const shareableGame = useMemo(() => ({
     catalogId: selectedGame && selectedGame.id !== "dev" && !hasImportedBundle ? selectedGame.id : undefined,
     publicLoadUrl: selectedGame?.id === "dev" && !hasImportedBundle
