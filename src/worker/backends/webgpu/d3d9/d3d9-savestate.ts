@@ -114,6 +114,7 @@ export const D3D9_DEVICE_FIELDS: Readonly<Record<string, D3D9FieldPolicy>> = {
     stageWindowBankGen: "derive", stageWindowSamplerGen: "derive", stageWindowCube: "derive",
     stageWindowVolume: "derive", stageWindowComparison: "derive", stageWindowVertexVolume: "derive",
     stageWindowHasPs: "derive", stageWindowRtGuard: "derive", stageWindowSampler0: "derive",
+    stageWindowStages: "derive", stageWindowVertexStages: "derive", stageWindowResolved: "derive",
     stageWindowTextures: "derive", stageWindowSrcTex: "derive", stageWindowSrcView: "derive",
     stageWindowSamplers: "derive", stageWindowVertexTextures: "derive", stageWindowVertexSamplers: "derive",
     lastCaptureVs: "derive", lastCapturePs: "derive", lastCaptureVsVersion: "derive", lastCapturePsVersion: "derive",
