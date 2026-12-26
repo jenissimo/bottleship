@@ -16,6 +16,7 @@ import { FFP_VERTEX_LIGHTING_REGISTERS, FFP_VERTEX_LIGHTING_WGSL, emitFixedFunct
     type FixedFunctionVertexLighting } from "./ffp-vertex-lighting";
 import { parseShader, SmProgram } from "../sm-parser";
 import { analyzeVs, emitVsMain, VsAnalysis } from "../emit/vs";
+import type { ConstantPacking } from "../passes/pack-constants";
 import { analyzePs, emitPsMain, PsAnalysis, type PsInputBinding } from "../emit/ps";
 import { colField, texField, AlphaTest, alphaTestSnippet } from "../emit/expr";
 import { RegType, TexType, Usage } from "../sm-enums";
@@ -223,6 +224,8 @@ export interface LinkOptions {
     boundColorTargets?: number;
     /** Instance-indexed VS constant transport used by the exact MegaBatch variant. */
     vsConstantMode?: VsConstantMode;
+    /** `vs.analysis.packedConstants` when the draws of this link capture the packed block. */
+    packedConstants?: ConstantPacking | null;
     /** `vs` is SYNTHESIZED fixed-function vertex processing (a D3D8 declaration-only vertex
      *  shader paired with a pixel shader). Its position is not the bytecode's oPos but the
      *  fixed-function transform itself — d3dTransformPosition over c[matrixSlot..+3] (D3D
@@ -623,7 +626,8 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         }
     }
 
-    const vsConstantCount = Math.max(vsA.constantCount, opts.fixedFunctionLighting
+    const packed = opts.packedConstants ?? null;
+    const vsConstantCount = Math.max(packed?.count ?? vsA.constantCount, opts.fixedFunctionLighting
         ? opts.fixedFunctionLighting.constantSlot + FFP_VERTEX_LIGHTING_REGISTERS : 0);
     const psConstantCount = psA?.constantCount ?? 0;
 
@@ -711,6 +715,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
             interpFog: needsProgrammableFog,
             inputExprs,
             constantCount: vsConstantCount,
+            constantSlots: packed?.slots,
             pixelCentreSlot: vsConstantCount,
             pointSizeSlot: vsConstantCount + 1,
             depthBias: opts.depthBias,

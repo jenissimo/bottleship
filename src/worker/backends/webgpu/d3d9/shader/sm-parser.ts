@@ -282,7 +282,7 @@ function validateRegister(programIsPixel: boolean, major: number, reg: SmRegiste
 }
 
 /** Output rows (= consecutive const regs read) for matrix-multiply macro ops. */
-const MATRIX_ROWS: Record<number, number> = {
+export const MATRIX_ROWS: Record<number, number> = {
     [Op.M4x4]: 4, [Op.M4x3]: 3, [Op.M3x4]: 4, [Op.M3x3]: 3, [Op.M3x2]: 2,
 };
 
