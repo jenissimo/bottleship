@@ -38,7 +38,7 @@ const RECORDED = [
     "createVertexShader", "createPixelShader", "deleteVertexShader", "deletePixelShader",
     "setVertexShaderConstant", "setPixelShaderConstant",
     "allocateResourceStorage", "registerVertexBuffer", "registerIndexBuffer", "destroyBuffer",
-    "registerTexture", "setTextureLod", "releaseTexture", "registerSurface", "registerSurfaceAlias", "releaseSurface",
+    "registerTexture", "attachTextureLevel", "setTextureLod", "releaseTexture", "registerSurface", "registerSurfaceAlias", "releaseSurface",
     "ensureSurfaceGuestStorage", "markBufferDirty", "unlockGeometryBuffer",
     "noteTextureCpuWrite", "noteRenderSurfaceCpuWrite", "markSurfaceWritten", "noteReadLockCandidate",
     "drawPrimitive", "drawPrimitiveUP", "drawIndexedPrimitive", "drawIndexedPrimitiveUP",

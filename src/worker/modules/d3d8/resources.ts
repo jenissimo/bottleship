@@ -398,6 +398,7 @@ function ensureTextureLevelSurface(
         if (!guestPtr) return null;
         surfPtr = createComObject(vtableAddr);
         levelSurface = device.registerSurface(surfPtr, { width: dims.width, height: dims.height, format: d3dFmt, renderTarget: false }, guestPtr);
+        device.attachTextureLevel(pTex, level, surfPtr);
     }
 
     resourceToDevice.set(surfPtr, device);
@@ -773,15 +774,12 @@ export function createResourcesExports(): Record<string, ThunkImplementation> {
         const pTex = args[0]!;
         const meta = textureMeta.get(pTex);
         const device = resourceToDevice.get(pTex);
-        const parent = device?.texSurfaces.get(pTex);
-        if (!meta || !device || !parent || meta.pool !== D3DPOOL_MANAGED) return 0;
+        if (!meta || !device || meta.pool !== D3DPOOL_MANAGED) return 0;
         const previous = meta.lod;
         const lod = Math.min(args[1]! >>> 0, meta.levels - 1);
         if (lod === previous) return previous;
-        const level = ensureTextureLevelSurface(pTex, lod, device, parent);
-        if (!level) return previous;
         meta.lod = lod;
-        device.setTextureLod(pTex, level);
+        device.setTextureLod(pTex, lod);
         return previous;
     };
     exports['IDirect3DTexture8_GetLOD'] = (_ctx, _mem, args) => textureMeta.get(args[0]!)?.lod ?? 0;
