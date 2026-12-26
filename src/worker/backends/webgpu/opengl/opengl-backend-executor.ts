@@ -10,7 +10,7 @@
 
 import { OpenGLFrameInput } from "./opengl-types";
 import type { GLWorkExecutorAudit } from "../../../modules/opengl32/work-digest";
-import { OpenGLPipelineConfig, pipelineConfigKey } from "./opengl-pipeline-factory";
+import { OpenGLPipelineConfig, pipelineConfigKey, polygonOffsetDepthBias } from "./opengl-pipeline-factory";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { resolveInternalScaleFactor } from "../shared/internal-resolution";
@@ -486,8 +486,7 @@ export class OpenGLBackendExecutor {
                     const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
                     const units = F[f + CF_POLYGON_OFFSET_UNITS];
                     const slope = Math.fround(F[f + CF_POLYGON_OFFSET_FACTOR] * scale);
-                    const depthBias = offsetFill && Number.isFinite(units)
-                        ? Math.min(2147483647, Math.max(-2147483648, Math.round(units))) : 0;
+                    const depthBias = offsetFill ? polygonOffsetDepthBias(units) : 0;
                     const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
                     const pipelineCfg: OpenGLPipelineConfig = {
                         topology: prepared.topology,
