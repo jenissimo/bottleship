@@ -129,6 +129,9 @@ import { publishPresentedClient } from "../../../runtime/windowing/fullscreen-wi
 import { getPresentRect } from "../shared/present-geometry";
 import { Op, opName } from "./shader/sm-enums";
 import { VS_FLOAT_REGISTER_COUNT } from "./shader/vs-codegen";
+import {
+    ALL_BANK_PAGES, BANK_PAGE_COUNT, BANK_PAGE_WORDS, CONSTANT_BLOCK_WORDS, copyPackedConstants, type ConstantPacking,
+} from "./shader/passes/pack-constants";
 import { SHADER_BOOLEAN_BANK_BYTES, SHADER_INTEGER_BOOLEAN_WORDS } from "./shader/link/uniforms";
 import {
     FFP_UNIFORM_STRUCT_WGSL,
@@ -671,18 +674,20 @@ const CAPTURE_INDICES = 12;
 /** Words per cached hash block. 16 = four vec4 registers: small enough that a typical
  *  SetVertexShaderConstantF (one to four registers) dirties a single block, large enough that a
  *  173-word bank combines ~11 block hashes instead of walking 173 words. */
-const SHADER_BANK_BLOCK_WORDS = 16;
+const SHADER_BANK_BLOCK_WORDS = CONSTANT_BLOCK_WORDS;
 
 interface ShaderBankHashCache {
     h1: Uint32Array;
     h2: Uint32Array;
     /** 0 = the block's cached hash is stale and must be recomputed before use. */
     valid: Uint8Array;
+    /** Bit n: page n of the bank was written since a draw last captured it (captureBankPages). */
+    changedPages: number;
 }
 
 function makeShaderBankHashCache(words: number): ShaderBankHashCache {
     const blocks = Math.ceil(words / SHADER_BANK_BLOCK_WORDS);
-    return { h1: new Uint32Array(blocks), h2: new Uint32Array(blocks), valid: new Uint8Array(blocks) };
+    return { h1: new Uint32Array(blocks), h2: new Uint32Array(blocks), valid: new Uint8Array(blocks), changedPages: ALL_BANK_PAGES };
 }
 
 /** Values Reset consumes from D3DPRESENT_PARAMETERS (read at the call). */
@@ -3195,6 +3200,8 @@ export class D3D9Device {
          *  prefix can be block-cached; the tail is walked. */
         prefixBank?: Uint32Array,
         prefixWords = 0,
+        /** The prefix is this packing of `prefixBank`, not its first registers. */
+        packing: ConstantPacking | null = null,
     ): number {
         const boolWords = SHADER_BOOLEAN_BANK_BYTES / 4;
         const intWords = SHADER_INTEGER_REGISTER_COUNT * 4;
@@ -3212,10 +3219,13 @@ export class D3D9Device {
         const cache = this.bankHashCacheFor(cacheSource);
         let h1 = CONTENT_LANE_1;
         let h2 = CONTENT_LANE_2 ^ (iBits ? cLen + intWords + boolWords : cLen);
+        // The same registers at other places in the block are other content.
+        if (packing) h1 = mixContentLane1(h1, packing.id);
         let walked = 0;
         if (cache) {
-            const full = (cachedWords / SHADER_BANK_BLOCK_WORDS) | 0;
-            for (let b = 0; b < full; b++) {
+            const full = packing ? packing.blocks.length : (cachedWords / SHADER_BANK_BLOCK_WORDS) | 0;
+            for (let n = 0; n < full; n++) {
+                const b = packing ? packing.blocks[n]! : n;
                 if (!cache.valid[b]) {
                     let b1 = CONTENT_LANE_1, b2 = CONTENT_LANE_2;
                     const base = b * SHADER_BANK_BLOCK_WORDS;
@@ -3232,7 +3242,7 @@ export class D3D9Device {
                 h1 = mixContentLane1(h1, cache.h1[b]!);
                 h2 = mixContentLane2(h2, cache.h2[b]!);
             }
-            for (let i = full * SHADER_BANK_BLOCK_WORDS; i < cLen; i++) {
+            for (let i = packing ? cachedWords : full * SHADER_BANK_BLOCK_WORDS; i < cLen; i++) {
                 const bits = cBits[i]!;
                 h1 = mixContentLane1(h1, bits);
                 h2 = mixContentLane2(h2, bits);
@@ -3294,7 +3304,7 @@ export class D3D9Device {
             let fresh: number;
             try {
                 fresh = this.copyProgrammableBankWithKey(
-                    dstBits, cBits, cLen, iBits, boolMask, prefixBank, prefixWords);
+                    dstBits, cBits, cLen, iBits, boolMask, prefixBank, prefixWords, packing);
             } finally {
                 this.verifyingBankHash = false;
             }
@@ -3342,8 +3352,13 @@ export class D3D9Device {
     /** The single invalidation point. Every float-bank write goes through
      *  copyShaderConstantBitsFromMem32, so marking here cannot be bypassed by a new caller. */
     private invalidateBankBlocks(bank: Uint32Array, baseIdx: number, count: number): void {
+        if (count <= 0) return;
+        if (bank.buffer === this.vsConstants.buffer) {
+            const first = (baseIdx / BANK_PAGE_WORDS) | 0, last = ((baseIdx + count - 1) / BANK_PAGE_WORDS) | 0;
+            this.vsBankHash.changedPages |= (2 << last) - (1 << first);
+        }
         const cache = this.bankHashCacheFor(bank);
-        if (!cache || count <= 0) return;
+        if (!cache) return;
         const first = (baseIdx / SHADER_BANK_BLOCK_WORDS) | 0;
         const last = ((baseIdx + count - 1) / SHADER_BANK_BLOCK_WORDS) | 0;
         for (let b = first; b <= last && b < cache.valid.length; b++) cache.valid[b] = 0;
@@ -11676,7 +11691,7 @@ export class D3D9Device {
         try {
             const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets });
+            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, packedConstants: this.packedConstantsOf(vs) });
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -12285,19 +12300,18 @@ export class D3D9Device {
             }
         }
         d3d9PerfBackendInc("captureMemoMisses");
-        const vsConstantLen = Math.min(vs ? vs.analysis.constantCount : 0, VS_FLOAT_REGISTER_COUNT) * 4;
+        const packing = vs ? this.packedConstantsOf(vs) : null;
+        const vsConstantVecs = packing ? packing.count : Math.min(vs ? vs.analysis.constantCount : 0, VS_FLOAT_REGISTER_COUNT);
+        const vsConstantLen = vsConstantVecs * 4;
         // Hidden c[] tail: pixel-centre correction, point size/min/max + depth bias, and
         // six programmable user clip-plane equations when enabled. All remain in c[] so the
         // shader's dynamic-offset snapshot and content hash cover state changes atomically.
         const programmableClipPlanes = !!vs
             && this.getRS(D3DRS_CLIPPLANEENABLE) !== 0
             && !this.activeDeclIsPreTransformed();
-        const vsCVecs = vs
-            ? Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT)
-                + 2 + (programmableClipPlanes ? 6 : 0)
-            : 0;
+        const vsCVecs = vs ? vsConstantVecs + 2 + (programmableClipPlanes ? 6 : 0) : 0;
         const vsIntegers = vs?.analysis.readsIntegerBooleanBank ? this.vsIntegerBits : null;
-        const vsLen = vsCVecs * 4 + (vsIntegers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
+        const vsLen = vsCVecs * 4 + (vsIntegers ? SHADER_INTEGER_BOOLEAN_WORDS : 0) + (packing?.paged ? BANK_PAGE_COUNT : 0);
         // ps_3_0 exposes two distinct banks: c0-c223 and b0-b15.  The WGSL
         // recompiler packs b# immediately after the float bank, so a shader that
         // references b# needs that tail included in every per-draw snapshot.
@@ -12339,7 +12353,8 @@ export class D3D9Device {
         // the bank copy, and this slot is reused for every draw in the frame — clearing the
         // whole block first meant writing the constant bank twice on every draw.
         state.vsConst.fill(0, vsConstantLen, vsLen);
-        if (vs) state.vsBits.set(prefixView(this.vsConstantBits, vsConstantLen), 0);
+        if (packing) copyPackedConstants(state.vsBits, this.vsConstantBits, packing);
+        else if (vs) state.vsBits.set(prefixView(this.vsConstantBits, vsConstantLen), 0);
         state.vsConst[vsConstantLen + 0] = dx;
         state.vsConst[vsConstantLen + 1] = dy;
         // The hidden c[] tail is also the point-expansion sidecar: programmable point-list
@@ -12360,10 +12375,11 @@ export class D3D9Device {
                 if (plane) state.vsConst.set(plane.subarray(0, 4), clipBase + i * 4);
             }
         }
-        const constantsVersion = vs
+        let constantsVersion = vs
             ? this.copyProgrammableBankWithKey(state.vsBits, state.vsBits, vsCVecs * 4,
-                vsIntegers, this.vsBooleanMask, this.vsConstantBits, vsConstantLen)
+                vsIntegers, this.vsBooleanMask, this.vsConstantBits, vsConstantLen, packing)
             : 0;
+        if (packing?.paged) constantsVersion = this.captureBankPages(frame, state, constantsVersion);
         state.vsVersion = vs ? withPixelCenterVersion(constantsVersion, dx, dy) : 0;
         const fogAt = psLen - psFogLen - biasLen;
         if (ps && previous !== null && this.lastCapturePs === ps && this.lastCapturePsVersion === this.psConstantsVersion
@@ -12586,6 +12602,21 @@ export class D3D9Device {
             && psConst[at + 7] === this.pixelFogMode(ps);
     }
 
+    /** What draws with `vs` capture instead of its whole register span. The render twin only:
+     *  arena runs, which a device without a twin replays, write registers into captured blocks. */
+    private packedConstantsOf(vs: CompiledVs): ConstantPacking | null {
+        const packing = this.role === "render" ? vs.analysis.packedConstants ?? null : null;
+        return packing?.paged && !this.backendExecutor.bindsBankPages() ? null : packing;
+    }
+
+    /** Ends the VS block of a draw with the page table of the float bank, and `key` with it. */
+    private captureBankPages(frame: RenderFrame, state: ProgrammableDrawState, key: number): number {
+        const at = state.vsLen - BANK_PAGE_COUNT;
+        frame.captureBankPages(this.vsConstantBits, this.vsBankHash.changedPages, state.vsBits, at);
+        this.vsBankHash.changedPages = 0;
+        return extendContentKey(key, state.vsBits, at, state.vsLen);
+    }
+
     /** The material inputs matched the previous snapshot. Keep its hidden uniform tails
      * and resource objects, and rebuild only banks whose API generation changed. Never
      * mutate the previous slot: the recorder may already reference it from an earlier draw. */
@@ -12601,12 +12632,15 @@ export class D3D9Device {
         state.vsVersion = previous.vsVersion;
         state.psVersion = previous.psVersion;
         if (this.lastCaptureVsVersion !== this.vsConstantsVersion) {
-            const prefix = Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT) * 4;
-            state.vsBits.set(this.vsConstantBits.subarray(0, prefix));
+            const packing = this.packedConstantsOf(vs);
+            const prefix = (packing ? packing.count : Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT)) * 4;
+            if (packing) copyPackedConstants(state.vsBits, this.vsConstantBits, packing);
+            else state.vsBits.set(this.vsConstantBits.subarray(0, prefix));
             const integers = vs.analysis.readsIntegerBooleanBank ? this.vsIntegerBits : null;
-            const cLen = previous.vsLen - (integers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
-            const key = this.copyProgrammableBankWithKey(state.vsBits, state.vsBits, cLen,
-                integers, this.vsBooleanMask, this.vsConstantBits, prefix);
+            const cLen = previous.vsLen - (integers ? SHADER_INTEGER_BOOLEAN_WORDS : 0) - (packing?.paged ? BANK_PAGE_COUNT : 0);
+            let key = this.copyProgrammableBankWithKey(state.vsBits, state.vsBits, cLen,
+                integers, this.vsBooleanMask, this.vsConstantBits, prefix, packing);
+            if (packing?.paged) key = this.captureBankPages(frame, state, key);
             const renderScale = this.activeRenderScale();
             state.vsVersion = withPixelCenterVersion(key,
                 pixelCenterClipDx(this.viewport.width, renderScale),

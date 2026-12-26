@@ -18,6 +18,7 @@ import { emitPredicateStore, emitStore } from "./store";
 import { genericInterpolantSlot } from "./semantics";
 import { Emitter } from "../emitter";
 import { analyzeRegisterUsage } from "../passes/analyze";
+import { packConstants, type ConstantPacking } from "../passes/pack-constants";
 import { structureProgram } from "../passes/structure";
 import { planUniformity } from "../passes/uniformity";
 import { Census } from "../census";
@@ -49,6 +50,8 @@ export interface VsAnalysis {
     /** dcl write masks keyed by the declared input register. */
     inputMasks?: ReadonlyMap<number, number>;
     constantCount: number;
+    /** The registers read, packed, or null when that saves nothing (LinkOptions.packedConstants). */
+    packedConstants?: ConstantPacking | null;
     writesColor: [boolean, boolean];
     writesTexcoord: Set<number>;
     writesFog: boolean;
@@ -172,6 +175,7 @@ export function analyzeVs(prog: SmProgram): VsAnalysis {
         inputDcls,
         inputMasks,
         constantCount,
+        packedConstants: packConstants(prog, defConsts),
         writesColor,
         writesTexcoord,
         writesFog,
@@ -196,6 +200,10 @@ export interface VsEmitOptions {
     /** vec4<f32> read expression per input register (referencing `in.vN`). */
     inputExprs: Map<number, string>;
     constantCount: number;
+    /** Place of each float register in c[]; absent when c[] is the register file. */
+    constantSlots?: ReadonlyMap<number, number>;
+    /** Relative reads go through vsBank() (UniformEmitOptions.vsBankPagesBinding). */
+    pagedConstants?: boolean;
     /** Hidden c[] slot carrying runtime pixel-centre dx/dy. */
     pixelCentreSlot?: number;
     /** Replaces oPos + pixel-centre correction as the clip position (LinkOptions
@@ -250,9 +258,16 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
 
     const defLiteral = (values: Float32Array): string =>
         `vec4<f32>(${fmt(values[0])}, ${fmt(values[1])}, ${fmt(values[2])}, ${fmt(values[3])})`;
+    const constantSlot = (register: number): number => {
+        if (!opts.constantSlots) return Math.min(Math.max(0, register), maxConstIdx);
+        const slot = opts.constantSlots.get(register);
+        // The block carries nothing for it, so any index would read another constant.
+        if (slot === undefined) throw new Error(`packed vertex constants lack c${register}`);
+        return slot;
+    };
     const relativeConstExpr = (index: string): string => {
-        const bounded = `clamp(${index}, 0, ${maxConstIdx})`;
-        let result = `${vsc}.c[${bounded}]`;
+        const bounded = `clamp(${index}, 0, ${opts.pagedConstants ? VS_FLOAT_REGISTER_COUNT - 1 : maxConstIdx})`;
+        let result = opts.pagedConstants ? `vsBank(${bounded})` : `${vsc}.c[${bounded}]`;
         // Relative reads must see shader-local def c# values even though their
         // index is dynamic.  Keep the runtime uniform bank as the fallback.
         for (const [num, values] of [...a.defConsts].reverse()) {
@@ -298,8 +313,9 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
                         return relativeConstExpr(`${index} + ${reg.num}`);
                     }
                     if (!prog.usesRelativeConst && a.defConsts.has(reg.num)) return `dc${reg.num}`;
-                    if (prog.usesRelativeConst) return relativeConstExpr(`${reg.num}`);
-                    return `${vsc}.c[${Math.min(Math.max(0, reg.num), maxConstIdx)}]`;
+                    if (opts.pagedConstants && a.defConsts.has(reg.num)) return defLiteral(a.defConsts.get(reg.num)!);
+                    if (prog.usesRelativeConst && !opts.pagedConstants) return relativeConstExpr(`${reg.num}`);
+                    return `${vsc}.c[${constantSlot(reg.num)}]`;
                 case RegType.CONSTINT: {
                     const def = a.defInts.get(reg.num);
                     if (def) return `vec4<f32>(${def[0]}, ${def[1]}, ${def[2]}, ${def[3]})`;

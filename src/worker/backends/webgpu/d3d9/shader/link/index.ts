@@ -16,6 +16,7 @@ import { FFP_VERTEX_LIGHTING_REGISTERS, FFP_VERTEX_LIGHTING_WGSL, emitFixedFunct
     type FixedFunctionVertexLighting } from "./ffp-vertex-lighting";
 import { parseShader, SmProgram } from "../sm-parser";
 import { analyzeVs, emitVsMain, VsAnalysis } from "../emit/vs";
+import type { ConstantPacking } from "../passes/pack-constants";
 import { analyzePs, emitPsMain, PsAnalysis, type PsInputBinding } from "../emit/ps";
 import { colField, texField, AlphaTest, alphaTestSnippet } from "../emit/expr";
 import { RegType, TexType, Usage } from "../sm-enums";
@@ -50,6 +51,8 @@ export const PROG_BIND = {
     HYBRID_SAMPLER_BASE: 19,
     /** Stable name used by the shared executor for the same sampler window. */
     FRAGMENT_SAMPLER_BASE: 19,
+    /** Pages of the VS float bank for relative reads, after the vertex-texture window (34-41). */
+    VS_BANK_PAGES: 42,
 } as const;
 
 const FFP_MAX_STAGES = 8;
@@ -223,6 +226,8 @@ export interface LinkOptions {
     boundColorTargets?: number;
     /** Instance-indexed VS constant transport used by the exact MegaBatch variant. */
     vsConstantMode?: VsConstantMode;
+    /** `vs.analysis.packedConstants` when the draws of this link capture the packed block. */
+    packedConstants?: ConstantPacking | null;
     /** `vs` is SYNTHESIZED fixed-function vertex processing (a D3D8 declaration-only vertex
      *  shader paired with a pixel shader). Its position is not the bytecode's oPos but the
      *  fixed-function transform itself — d3dTransformPosition over c[matrixSlot..+3] (D3D
@@ -623,7 +628,8 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         }
     }
 
-    const vsConstantCount = Math.max(vsA.constantCount, opts.fixedFunctionLighting
+    const packed = opts.packedConstants ?? null;
+    const vsConstantCount = Math.max(packed?.count ?? vsA.constantCount, opts.fixedFunctionLighting
         ? opts.fixedFunctionLighting.constantSlot + FFP_VERTEX_LIGHTING_REGISTERS : 0);
     const psConstantCount = psA?.constantCount ?? 0;
 
@@ -646,6 +652,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         uniformLodBias: opts.samplerStates && Array.from(opts.samplerStates.values()).some(s => s.uniformLodBias),
         ffpStages: FFP_MAX_STAGES,
         vsConstantMode: opts.vsConstantMode,
+        vsBankPagesBinding: packed?.paged ? PROG_BIND.VS_BANK_PAGES : undefined,
     });
     // Per-stage cube-sampler mask: a cube sampler declares texture_cube<f32> + samples with a
     // 3-component direction (ps-codegen). The bind-group layout's viewDimension must match. The
@@ -711,6 +718,8 @@ export function linkProgram(opts: LinkOptions): LinkResult {
             interpFog: needsProgrammableFog,
             inputExprs,
             constantCount: vsConstantCount,
+            constantSlots: packed?.slots,
+            pagedConstants: packed?.paged,
             pixelCentreSlot: vsConstantCount,
             pointSizeSlot: vsConstantCount + 1,
             depthBias: opts.depthBias,
