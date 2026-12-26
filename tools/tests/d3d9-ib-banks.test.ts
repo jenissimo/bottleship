@@ -26,6 +26,8 @@ describe("D3D9 SM3 integer/boolean banks", () => {
             psBinding: 1,
             vsConstantCount: 257,
             psConstantCount: 2,
+            vsIntegerBooleanBank: true,
+            psIntegerBooleanBank: true,
             hasPixelShader: true,
             usesLegacyBumpEnv: false,
             ffpStages: 8,
@@ -37,6 +39,8 @@ describe("D3D9 SM3 integer/boolean banks", () => {
             psBinding: 1,
             vsConstantCount: 257,
             psConstantCount: 0,
+            vsIntegerBooleanBank: true,
+            psIntegerBooleanBank: false,
             hasPixelShader: false,
             usesLegacyBumpEnv: false,
             ffpStages: 8,
@@ -48,16 +52,34 @@ describe("D3D9 SM3 integer/boolean banks", () => {
             psBinding: 1,
             vsConstantCount: 257,
             psConstantCount: 224,
+            vsIntegerBooleanBank: true,
+            psIntegerBooleanBank: true,
             hasPixelShader: true,
             usesLegacyBumpEnv: true,
             ffpStages: 8,
         });
         const legacy = legacyEmitter.toString();
 
-        expect(linked).toContain("i: array<vec4<i32>, 16>");
-        expect(linked).toContain("b: vec4<u32>");
+        expect(linked.match(/i: array<vec4<i32>, 16>, b: vec4<u32>/g)?.length).toBe(2);
         expect(linked).toContain("fn vsBool(n: u32)");
         expect(linked).toContain("fn psBool(n: u32)");
+        // A stage that reads neither bank does not carry them, whatever the other one does.
+        const psOnlyEmitter = new Emitter();
+        emitUniformDeclarations(psOnlyEmitter, {
+            vsBinding: 0,
+            psBinding: 1,
+            vsConstantCount: 6,
+            psConstantCount: 2,
+            vsIntegerBooleanBank: false,
+            psIntegerBooleanBank: true,
+            hasPixelShader: true,
+            usesLegacyBumpEnv: false,
+            ffpStages: 8,
+        });
+        const psOnly = psOnlyEmitter.toString();
+        expect(psOnly).toContain("struct VsUniforms { c: array<vec4<f32>, 6>, }");
+        expect(psOnly).not.toContain("vsBool");
+        expect(psOnly).toContain("struct PsUniforms { c: array<vec4<f32>, 2>, i: array<vec4<i32>, 16>, b: vec4<u32>,");
         expect(linked).not.toContain("psc.c[224");
         expect(hybrid).toContain("struct FfpStage");
         expect(hybrid).toContain("stageConstants: array<vec4<f32>, 8>");

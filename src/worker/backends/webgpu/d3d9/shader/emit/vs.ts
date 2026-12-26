@@ -24,6 +24,7 @@ import { Census } from "../census";
 import { emitFlow, type FlowInstructionContext } from "./flow";
 import { emitTextureSample } from "./tex";
 import type { SamplerSpec } from "../../../shared/dx-sampler";
+import { readsIntegerBooleanBank } from "../link/uniforms";
 
 /** Float constant registers a vs_3_0 device exposes (c0-c255) — the file
  *  SetVertexShaderConstantF writes into and the bound a relative read must span. */
@@ -61,6 +62,8 @@ export interface VsAnalysis {
     defInts: Map<number, Int32Array>;
     /** def b# values keyed by register number; definitions are inlined. */
     defBools: Map<number, boolean>;
+    /** The block of this stage carries the i# and b# banks. */
+    readsIntegerBooleanBank: boolean;
     /** VS3 generic o# register → declared output semantic. */
     outputBindings: Map<number, VsOutputBinding>;
     /** dcl write masks keyed by the declared output register. */
@@ -178,6 +181,7 @@ export function analyzeVs(prog: SmProgram): VsAnalysis {
         defConsts,
         defInts,
         defBools,
+        readsIntegerBooleanBank: readsIntegerBooleanBank(prog, defInts, defBools),
         outputBindings,
         outputMasks,
         samplerTexType,

@@ -106,22 +106,20 @@ describe.skipIf(!d3dxOracleAvailable())("instance-storage VS link eligibility", 
         expect(link.wgsl).not.toMatch(/vscSlots\[_bsInstance\]\.i\[/);
     });
 
-    for (const [name, source] of [
-        ["a boolean constant read", `
+    for (const [name, definition, source] of [
+        ["a boolean constant read", "defb b0, true", `
             vs_3_0
             dcl_position v0
             dcl_position o0
-            defb b0, true
             if b0
                 mov r0, c0
             endif
             mov o0, r0
         `],
-        ["an integer constant loop", `
+        ["an integer constant loop", "defi i0, 4, 0, 1, 0", `
             vs_3_0
             dcl_position v0
             dcl_position o0
-            defi i0, 4, 0, 1, 0
             mov r0, c0
             loop aL, i0
                 add r0, r0, c[aL + 1]
@@ -145,6 +143,14 @@ describe.skipIf(!d3dxOracleAvailable())("instance-storage VS link eligibility", 
             const uniform = linkProgram({ vs, ps: null, declElements: POSITION_DECL, streamStride: 12 });
             expect(uniform.refused).toBeNull();
             expect(uniform.wgsl).toContain("fn vsBool(n: u32)");
+
+            // A constant the program defines itself is inlined, so it needs no bank.
+            const defined = linkProgram({
+                vs: await compiledVs(source.replace("vs_3_0", `vs_3_0\n            ${definition}`)), ps: null,
+                declElements: POSITION_DECL, streamStride: 12, vsConstantMode: "instance-storage",
+            });
+            expect(defined.refused).toBeNull();
+            expect(defined.wgsl).not.toMatch(/vsBool\(|\]\.i\[/);
         });
     }
 });

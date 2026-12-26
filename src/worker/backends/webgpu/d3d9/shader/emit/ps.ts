@@ -25,6 +25,7 @@ import { Census } from "../census";
 import { emitFlow, type FlowInstructionContext } from "./flow";
 import { FFP_FOG_WGSL } from "../../ffp-fog";
 import type { SamplerSpec } from "../../../shared/dx-sampler";
+import { readsIntegerBooleanBank } from "../link/uniforms";
 
 export interface PsAnalysis {
     constantCount: number;
@@ -43,6 +44,8 @@ export interface PsAnalysis {
     defConsts: Map<number, Float32Array>;
     defInts: Map<number, Int32Array>;
     defBools: Map<number, boolean>;
+    /** The block of this stage carries the i# and b# banks. */
+    readsIntegerBooleanBank: boolean;
     maxTemp: number;
     isPs14: boolean;
     /** True if the fragment samples a texture (needs the shared sampler). */
@@ -280,6 +283,7 @@ export function analyzePs(prog: SmProgram): PsAnalysis {
         defConsts,
         defInts,
         defBools,
+        readsIntegerBooleanBank: readsIntegerBooleanBank(prog, defInts, defBools),
         maxTemp: usage.maxTemp,
         isPs14,
         samplesTexture: samplers.size > 0,
