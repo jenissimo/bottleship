@@ -53,7 +53,6 @@ import {
     type CompiledVs,
 } from "../d3d9/shader";
 import { PS_FLOAT_REGISTER_COUNT } from "../d3d9/shader/emit/ps";
-import { SHADER_BOOLEAN_BANK_BYTES, SHADER_INTEGER_REGISTER_COUNT } from "../d3d9/shader/link/uniforms";
 import { resolveProgrammablePixelFogMode } from "../d3d9/ffp-fog";
 import type { DrawViewport } from "../d3d9/d3d9-command-recorder";
 import type { AlphaTest } from "../d3d9/shader/sm-wgsl";
@@ -561,10 +560,10 @@ export class D3D8ProgrammableRenderer {
         // hybridStages) — same PS-uniform-binding repurposing as d3d9-device.ts's hybrid path:
         // c[0] (debug selector) + tfactor + FFP_MAX_STAGES stage records + their constants.
         const hybridStages = ps ? 0 : this.ffpStageCount(adapter);
-        // A pixel shader's block is PsUniforms (link/uniforms.ts): c#, the integer and boolean
-        // banks, the TEXBEM stage records when the shader uses them, then the fog tail.
+        // A pixel shader's block is PsUniforms (link/uniforms.ts): c#, the TEXBEM stage records
+        // when the shader uses them, then the fog tail. ps_1_x has no integer or boolean bank.
         const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
-        const psBankLen = psCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4;
+        const psBankLen = psCVecs * 4;
         const psBumpLen = ps?.analysis.usesLegacyBumpEnv ? FFP_MAX_STAGES * 8 : 0;
         const psLen = ps
             ? psBankLen + psBumpLen + 8
@@ -644,8 +643,7 @@ export class D3D8ProgrammableRenderer {
     }
 
     /**
-     * The PsUniforms block for a guest pixel shader. ps_1_x reads only c#; the integer and
-     * boolean banks stay zero. Fog follows the pixel shader as fixed-function work (ps < 3.0):
+     * The PsUniforms block for a guest pixel shader. Fog follows the pixel shader as fixed-function work (ps < 3.0):
      * table fog from depth, otherwise the interpolated oFog.
      */
     private packPixelShaderBlock(

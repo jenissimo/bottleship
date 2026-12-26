@@ -129,7 +129,7 @@ import { publishPresentedClient } from "../../../runtime/windowing/fullscreen-wi
 import { getPresentRect } from "../shared/present-geometry";
 import { Op, opName } from "./shader/sm-enums";
 import { VS_FLOAT_REGISTER_COUNT } from "./shader/vs-codegen";
-import { SHADER_BOOLEAN_BANK_BYTES } from "./shader/link/uniforms";
+import { SHADER_BOOLEAN_BANK_BYTES, SHADER_INTEGER_BOOLEAN_WORDS } from "./shader/link/uniforms";
 import {
     FFP_UNIFORM_STRUCT_WGSL,
     FFP_SELECT_COLOR_WGSL,
@@ -398,12 +398,6 @@ function opcodeHistogram(program: { instructions: Array<{ opcode: number }> }): 
 }
 
 /** The current WASM arena mirrors only c#; I/B draws must use the JS snapshot path. */
-function shaderUsesIntegerBoolean(program: { instructions: Array<{ dst: { reg: { type: number } } | null; src: Array<{ reg: { type: number } }> }>; definitions: Array<{ reg: { type: number } }> }): boolean {
-    const isBank = (type: number): boolean => type === 7 /* CONSTINT */ || type === 14 /* CONSTBOOL */;
-    return program.instructions.some(ins =>
-        (ins.dst !== null && isBank(ins.dst.reg.type)) || ins.src.some(src => isBank(src.reg.type)))
-        || program.definitions.some(def => isBank(def.reg.type));
-}
 const D3DFMT_INDEX16 = 101;
 const SHADER_INTEGER_REGISTER_COUNT = 16;
 const SHADER_BOOLEAN_REGISTER_COUNT = 16;
@@ -3180,6 +3174,7 @@ export class D3D9Device {
     }
 
     /** Pack one programmable uniform block as c[] + i[] + b, preserving raw signed I lane bits.
+     *  Without `iBits` the shader reads neither bank and the block is c[] alone.
      *
      *  The content hash is a cache key for the uniform arena (74% of uniform writes are avoided
      *  by it in a race), so it must stay a pure function of the bytes — but recomputing it word
@@ -3193,7 +3188,7 @@ export class D3D9Device {
         dstBits: Uint32Array,
         cBits: Uint32Array,
         cLen: number,
-        iBits: Uint32Array,
+        iBits: Uint32Array | null,
         boolMask: number,
         /** Device bank backing `cBits[0..prefixWords)`. The VS slot is the device bank followed
          *  by a per-draw tail (pixel centre, viewport, point size, clip planes), so only the
@@ -3206,15 +3201,17 @@ export class D3D9Device {
         // Bulk copies: the destination is a fresh pooled slot, and a typed-array set is what
         // the old per-word loop was doing by hand while also hashing.
         if (dstBits !== cBits) dstBits.set(prefixView(cBits, cLen), 0);
-        dstBits.set(prefixView(iBits, intWords), cLen);
-        dstBits[cLen + intWords] = boolMask >>> 0;
-        for (let i = 1; i < boolWords; i++) dstBits[cLen + intWords + i] = 0;
+        if (iBits) {
+            dstBits.set(prefixView(iBits, intWords), cLen);
+            dstBits[cLen + intWords] = boolMask >>> 0;
+            for (let i = 1; i < boolWords; i++) dstBits[cLen + intWords + i] = 0;
+        }
 
         const cacheSource = prefixBank ?? cBits;
         const cachedWords = prefixBank ? Math.min(prefixWords, cLen) : cLen;
         const cache = this.bankHashCacheFor(cacheSource);
         let h1 = CONTENT_LANE_1;
-        let h2 = CONTENT_LANE_2 ^ (cLen + intWords + boolWords);
+        let h2 = CONTENT_LANE_2 ^ (iBits ? cLen + intWords + boolWords : cLen);
         let walked = 0;
         if (cache) {
             const full = (cachedWords / SHADER_BANK_BLOCK_WORDS) | 0;
@@ -3255,7 +3252,7 @@ export class D3D9Device {
         // The integer bank is 64 words hashed on EVERY draw while i# registers change almost
         // never: 2069 draws/frame made it 132k words/frame on its own, 42% of all hashed words.
         // Cache its pair and invalidate from the integer setters.
-        const iCache = this.integerHashCacheFor(iBits);
+        const iCache = iBits && this.integerHashCacheFor(iBits);
         if (iCache) {
             if (!iCache.valid) {
                 let i1 = CONTENT_LANE_1, i2 = CONTENT_LANE_2;
@@ -3272,7 +3269,7 @@ export class D3D9Device {
             h1 = mixContentLane1(h1, iCache.h1);
             h2 = mixContentLane2(h2, iCache.h2);
         }
-        else {
+        else if (iBits) {
             for (let i = 0; i < intWords; i++) {
                 const bits = iBits[i]!;
                 h1 = mixContentLane1(h1, bits);
@@ -3280,9 +3277,12 @@ export class D3D9Device {
             }
             walked += intWords;
         }
-        h1 = mixContentLane1(h1, boolMask);
-        h2 = mixContentLane2(h2, boolMask);
-        d3d9PerfBackendAdd("captureHashedWords", walked + boolWords);
+        if (iBits) {
+            h1 = mixContentLane1(h1, boolMask);
+            h2 = mixContentLane2(h2, boolMask);
+            walked += boolWords;
+        }
+        d3d9PerfBackendAdd("captureHashedWords", walked);
         const key = contentKeyFromLanes(h1, h2);
         // A missed invalidation serves a STALE key for changed constants, and the frame that
         // results is wrong in a way no counter notices. Under the flag the same key is derived
@@ -9470,7 +9470,7 @@ export class D3D9Device {
             || !this.arenaCanRepresentCurrentSamplerBank()) return false;
         const vs = this.getActiveVsShader();
         const ps = this.getActivePsShader();
-        if (!vs || !ps || shaderUsesIntegerBoolean(vs.prog) || shaderUsesIntegerBoolean(ps.prog)) return false;
+        if (!vs || !ps || vs.analysis.readsIntegerBooleanBank || ps.analysis.readsIntegerBooleanBank) return false;
         const instancing = planInstancing(this.streams.freq, 1);
         if (instancing.refuse || instancing.instanced || instancing.instanceCount !== 1) return false;
 
@@ -11742,7 +11742,7 @@ export class D3D9Device {
             // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
             const hasInstanceRateStream = buffers.some(buffer => buffer?.stepMode === "instance");
             if (!diagnostic && !preTransformed && !pointExpansion && !hasInstanceRateStream
-                && !shaderUsesIntegerBoolean(vs.prog)) {
+                && !vs.analysis.readsIntegerBooleanBank) {
                 const megaOptions: Parameters<typeof linkProgram>[0] = {
                     vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
                     cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
@@ -12296,7 +12296,8 @@ export class D3D9Device {
             ? Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT)
                 + 2 + (programmableClipPlanes ? 6 : 0)
             : 0;
-        const vsLen = vs ? vsCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
+        const vsIntegers = vs?.analysis.readsIntegerBooleanBank ? this.vsIntegerBits : null;
+        const vsLen = vsCVecs * 4 + (vsIntegers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
         // ps_3_0 exposes two distinct banks: c0-c223 and b0-b15.  The WGSL
         // recompiler packs b# immediately after the float bank, so a shader that
         // references b# needs that tail included in every per-draw snapshot.
@@ -12306,7 +12307,8 @@ export class D3D9Device {
         // Hybrid VS + NULL-PS draws repurpose the PS uniform binding for one unused c-register,
         // TEXTUREFACTOR, and eight FfpStage {a,b} records: 4 + 4 + 8*8 floats.
         const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
-        const psBankLen = ps ? psCVecs * 4 + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4 : 0;
+        const psIntegers = ps?.analysis.readsIntegerBooleanBank ? this.psIntegerBits : null;
+        const psBankLen = psCVecs * 4 + (psIntegers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
         const biasSlots = ps ? this.uniformBiasSlots(ps) : 0;
         const psFogLen = ps ? 8 : 0;
         const biasLen = biasSlots !== 0 ? 16 : 0;
@@ -12357,12 +12359,12 @@ export class D3D9Device {
         }
         const constantsVersion = vs
             ? this.copyProgrammableBankWithKey(state.vsBits, state.vsBits, vsCVecs * 4,
-                this.vsIntegerBits, this.vsBooleanMask, this.vsConstantBits, vsConstantLen)
+                vsIntegers, this.vsBooleanMask, this.vsConstantBits, vsConstantLen)
             : 0;
         state.vsVersion = vs ? withPixelCenterVersion(constantsVersion, dx, dy) : 0;
         if (ps) {
             const bankKey = this.copyProgrammableBankWithKey(
-                state.psBits, this.psConstantBits, psCVecs * 4, this.psIntegerBits, this.psBooleanMask);
+                state.psBits, this.psConstantBits, psCVecs * 4, psIntegers, this.psBooleanMask);
             state.psConst.fill(0, psBankLen, psLen);
             if (ps.analysis.usesLegacyBumpEnv) {
                 // LegacyBumpStage { mat: vec4(M00,M01,M10,M11), lum: vec4(scale,offset,0,0) }
@@ -12569,9 +12571,10 @@ export class D3D9Device {
         if (this.lastCaptureVsVersion !== this.vsConstantsVersion) {
             const prefix = Math.min(vs.analysis.constantCount, VS_FLOAT_REGISTER_COUNT) * 4;
             state.vsBits.set(this.vsConstantBits.subarray(0, prefix));
-            const cLen = previous.vsLen - SHADER_INTEGER_REGISTER_COUNT * 4 - SHADER_BOOLEAN_BANK_BYTES / 4;
+            const integers = vs.analysis.readsIntegerBooleanBank ? this.vsIntegerBits : null;
+            const cLen = previous.vsLen - (integers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
             const key = this.copyProgrammableBankWithKey(state.vsBits, state.vsBits, cLen,
-                this.vsIntegerBits, this.vsBooleanMask, this.vsConstantBits, prefix);
+                integers, this.vsBooleanMask, this.vsConstantBits, prefix);
             const renderScale = this.activeRenderScale();
             state.vsVersion = withPixelCenterVersion(key,
                 pixelCenterClipDx(this.viewport.width, renderScale),
@@ -12579,10 +12582,11 @@ export class D3D9Device {
         }
         if (this.lastCapturePsVersion !== this.psConstantsVersion) {
             const cLen = Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) * 4;
+            const integers = ps.analysis.readsIntegerBooleanBank ? this.psIntegerBits : null;
             const bankKey = this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, cLen,
-                this.psIntegerBits, this.psBooleanMask);
+                integers, this.psBooleanMask);
             state.psVersion = extendContentKey(bankKey, state.psBits,
-                cLen + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4, state.psLen);
+                cLen + (integers ? SHADER_INTEGER_BOOLEAN_WORDS : 0), state.psLen);
         }
         state.cubeMask = previous.cubeMask;
         state.volumeMask = previous.volumeMask;
@@ -12626,7 +12630,7 @@ export class D3D9Device {
         // Relative c[a0] accesses can address the whole bank, and clip-plane equations live
         // in the hidden tail. Leave both on the universal capture path.
         const fullyOverwritten = !!vs && !!ps && !vs.prog.usesRelativeConst
-            && !shaderUsesIntegerBoolean(vs.prog) && !shaderUsesIntegerBoolean(ps.prog)
+            && !vs.analysis.readsIntegerBooleanBank && !ps.analysis.readsIntegerBooleanBank
             && startFloat === 0 && floatCount >= neededVsFloats
             && this.getRS(D3DRS_CLIPPLANEENABLE) === 0;
         if (!fullyOverwritten || (globalThis as { __d3d9CompactCaptureCache?: boolean })

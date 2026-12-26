@@ -518,17 +518,6 @@ function emitPreTransformedVsMain(
     return emitter.toString();
 }
 
-/** A program's own use of the D3D9 integer (i#) and boolean (b#) constant files. */
-function usesIntegerOrBooleanConstants(prog: SmProgram): boolean {
-    const isIntBool = (type: number): boolean =>
-        type === RegType.CONSTINT || type === RegType.CONSTBOOL;
-    for (const def of prog.definitions) if (isIntBool(def.reg.type)) return true;
-    for (const ins of prog.instructions) {
-        if (ins.dst && isIntBool(ins.dst.reg.type)) return true;
-        for (const source of ins.src) if (isIntBool(source.reg.type)) return true;
-    }
-    return false;
-}
 
 /** The result shape for a variant that cannot be generated: inert, and loud if built anyway. */
 function refuseLink(refused: LinkRefusal): LinkResult {
@@ -559,7 +548,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
     // did not declare; the device's own MegaBatch eligibility test is then a second line
     // rather than the only one. `vsStorageSlotBytes: 0` also declines the variant for a
     // caller that only reads that field.
-    if (opts.vsConstantMode === "instance-storage" && usesIntegerOrBooleanConstants(vs.prog)) {
+    if (opts.vsConstantMode === "instance-storage" && vs.analysis.readsIntegerBooleanBank) {
         return refuseLink({
             reason: "vs-integer-boolean-in-instance-storage",
             detail: "the vertex shader reads i#/b# constants, which the instance-storage bank omits",
@@ -650,6 +639,8 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         // itself is unchanged.
         vsConstantCount: vsConstantCount + 2 + (clipPlanes ? 6 : 0),
         psConstantCount,
+        vsIntegerBooleanBank: vsA.readsIntegerBooleanBank,
+        psIntegerBooleanBank: psA?.readsIntegerBooleanBank ?? false,
         hasPixelShader: ps !== null,
         usesLegacyBumpEnv: psA?.usesLegacyBumpEnv ?? false,
         uniformLodBias: opts.samplerStates && Array.from(opts.samplerStates.values()).some(s => s.uniformLodBias),

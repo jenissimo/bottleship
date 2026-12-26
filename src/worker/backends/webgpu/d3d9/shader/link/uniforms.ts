@@ -1,4 +1,6 @@
 import { Emitter } from "../emitter";
+import type { SmProgram } from "../sm-parser";
+import { RegType } from "../sm-enums";
 
 /** D3D9's fixed-size integer and boolean constant files. */
 export const SHADER_INTEGER_REGISTER_COUNT = 16;
@@ -7,6 +9,17 @@ export const SHADER_BOOLEAN_REGISTER_COUNT = 16;
 /** Bytes occupied by the non-float banks in one programmable stage block. */
 export const SHADER_INTEGER_BANK_BYTES = SHADER_INTEGER_REGISTER_COUNT * 16;
 export const SHADER_BOOLEAN_BANK_BYTES = 16; // vec4<u32>, with bits 0..15 in .x
+/** What both banks add to a stage block, in words. Only a shader that reads them has them. */
+export const SHADER_INTEGER_BOOLEAN_WORDS = (SHADER_INTEGER_BANK_BYTES + SHADER_BOOLEAN_BANK_BYTES) / 4;
+
+/** True if the program reads an i# or b# that it does not define itself; a defined one is inlined. */
+export function readsIntegerBooleanBank(
+    prog: SmProgram, defInts: ReadonlyMap<number, unknown>, defBools: ReadonlyMap<number, unknown>,
+): boolean {
+    return prog.instructions.some(ins => ins.src.some(({ reg }) =>
+        (reg.type === RegType.CONSTINT && !defInts.has(reg.num))
+        || (reg.type === RegType.CONSTBOOL && !defBools.has(reg.num))));
+}
 
 /** Hidden VS vec4s appended after the guest c# bank: pixel-centre correction, the
  * point-size/default/min/max sidecar, and six D3D9 programmable clip-plane equations. */
@@ -26,6 +39,8 @@ export interface UniformEmitOptions {
     psBinding: number;
     vsConstantCount: number;
     psConstantCount: number;
+    vsIntegerBooleanBank: boolean;
+    psIntegerBooleanBank: boolean;
     hasPixelShader: boolean;
     usesLegacyBumpEnv: boolean;
     uniformLodBias?: boolean;
@@ -33,12 +48,14 @@ export interface UniformEmitOptions {
     vsConstantMode?: VsConstantMode;
 }
 
-function emitConstantBanks(stage: "vs" | "ps", constantCount: number, tail = ""): string {
+function emitConstantBanks(stage: "vs" | "ps", constantCount: number, integerBoolean: boolean, tail = ""): string {
     const prefix = stage === "vs" ? "Vs" : "Ps";
     const boolFn = stage === "vs" ? "vsBool" : "psBool";
     const uniform = stage === "vs" ? "vsc" : "psc";
+    const floats = `c: array<vec4<f32>, ${Math.max(1, constantCount)}>,`;
+    if (!integerBoolean) return `struct ${prefix}Uniforms { ${floats}${tail} }`;
     return [
-        `struct ${prefix}Uniforms { c: array<vec4<f32>, ${Math.max(1, constantCount)}>, i: array<vec4<i32>, ${SHADER_INTEGER_REGISTER_COUNT}>, b: vec4<u32>,${tail} }`,
+        `struct ${prefix}Uniforms { ${floats} i: array<vec4<i32>, ${SHADER_INTEGER_REGISTER_COUNT}>, b: vec4<u32>,${tail} }`,
         `fn ${boolFn}(n: u32) -> bool { return (${uniform}.b.x & (1u << n)) != 0u; }`,
     ].join("\n");
 }
@@ -52,16 +69,16 @@ export function emitUniformDeclarations(emitter: Emitter, opts: UniformEmitOptio
         emitter.line(`struct VsUniforms { c: array<vec4<f32>, ${Math.max(1, opts.vsConstantCount)}>, }`);
         emitter.line(`@group(0) @binding(${opts.vsBinding}) var<storage, read> vscSlots: array<VsUniforms>;`);
     } else {
-        emitter.line(emitConstantBanks("vs", opts.vsConstantCount));
+        emitter.line(emitConstantBanks("vs", opts.vsConstantCount, opts.vsIntegerBooleanBank));
         emitter.line(`@group(0) @binding(${opts.vsBinding}) var<uniform> vsc: VsUniforms;`);
     }
     if (opts.hasPixelShader) {
         if (opts.usesLegacyBumpEnv) {
             emitter.line("struct LegacyBumpStage { mat: vec4<f32>, lum: vec4<f32>, }");
-            emitter.line(`struct PsUniforms { c: array<vec4<f32>, ${Math.max(1, opts.psConstantCount)}>, i: array<vec4<i32>, ${SHADER_INTEGER_REGISTER_COUNT}>, b: vec4<u32>, bump: array<LegacyBumpStage, ${opts.ffpStages}>, fogColor: vec4<f32>, fogParams: vec4<f32>, }`);
-            emitter.line("fn psBool(n: u32) -> bool { return (psc.b.x & (1u << n)) != 0u; }");
+            emitter.line(emitConstantBanks("ps", opts.psConstantCount, opts.psIntegerBooleanBank,
+                ` bump: array<LegacyBumpStage, ${opts.ffpStages}>, fogColor: vec4<f32>, fogParams: vec4<f32>,`));
         } else {
-            emitter.line(emitConstantBanks("ps", opts.psConstantCount,
+            emitter.line(emitConstantBanks("ps", opts.psConstantCount, opts.psIntegerBooleanBank,
                 " fogColor: vec4<f32>, fogParams: vec4<f32>," +
                 (opts.uniformLodBias ? " lodBias: array<vec4<f32>, 4>," : "")));
         }

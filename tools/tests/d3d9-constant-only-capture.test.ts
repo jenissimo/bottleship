@@ -14,10 +14,10 @@ afterEach(() => { delete flags.__d3d9ConstOnlyCapture; delete flags.__d3d9Verify
 // Exercise the real full gather and candidate on CPU-side GPU-object identities.
 // Only the external resource resolver and backing device are replaced; bank packing,
 // snapshots, hashes, elision, frame pool and candidate guards are production code.
-function fixture(bump = false, relative = false) {
+function fixture(bump = false, relative = false, banks = false) {
     const frame = new RenderFrame();
-    const vs = { analysis: { constantCount: relative ? 256 : 4 }, prog: { usesRelativeConst: relative, samplersUsed: new Set<number>() } };
-    const ps = { analysis: { constantCount: 4, usesLegacyBumpEnv: bump, samplers: new Set([0, 1]) }, prog: { major: 2 } };
+    const vs = { analysis: { constantCount: relative ? 256 : 4, readsIntegerBooleanBank: banks }, prog: { usesRelativeConst: relative, samplersUsed: new Set<number>() } };
+    const ps = { analysis: { constantCount: 4, usesLegacyBumpEnv: bump, readsIntegerBooleanBank: banks, samplers: new Set([0, 1]) }, prog: { major: 2 } };
     const views = [{}, {}], samplers = Array.from({ length: 20 }, () => ({}));
     const rs = new Map<number, number>([[34, 0xff123456], [36, 0x3f800000], [37, 0x41200000], [38, 0x3f000000]]);
     const stages = new Map<number, number>();
@@ -59,9 +59,9 @@ function fixture(bump = false, relative = false) {
 
 describe('constant-only snapshot', () => {
     test('matches the full path for float/int/bool updates, fog, bump and clip tails; preserves previous draws', () => {
-        for (const bump of [false, true]) for (const relative of [false, true]) {
+        for (const banks of [false, true]) for (const bump of [false, true]) for (const relative of [false, true]) {
             resetD3D9Perf(); flags.__d3d9ConstOnlyCapture = true; flags.__d3d9VerifyConstOnlyCapture = true;
-            const { d, frame, rs, stages } = fixture(bump, relative);
+            const { d, frame, rs, stages } = fixture(bump, relative, banks);
             rs.set(152, 1); stages.set(7, 0x3f400000);
             const first = d.captureDrawState();
             const initialVs = frame.drawStates[first]!.vsBits.slice();
