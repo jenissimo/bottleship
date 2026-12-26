@@ -1,6 +1,6 @@
 export type XBinaryToken =
     | { kind: 'punct'; code: number }
-    | { kind: 'name' | 'string'; value: string }
+    | { kind: 'name' | 'string'; value: string; bytes?: Uint8Array }
     | { kind: 'integer'; value: number }
     | { kind: 'guid'; value: Uint8Array }
     | { kind: 'integers' | 'floats'; value: number[] };
@@ -28,9 +28,10 @@ export function readXBinary(bytes: Uint8Array): XBinaryToken[] {
         if (code === 1 || code === 2) {
             const length = u32();
             requireBytes(length);
-            const value = new TextDecoder('windows-1252').decode(Uint8Array.from(bytes.subarray(at, at + length)));
+            const raw = Uint8Array.from(bytes.subarray(at, at + length));
+            const value = new TextDecoder('windows-1252').decode(raw);
             at += length;
-            out.push({ kind: code === 1 ? 'name' : 'string', value });
+            out.push({ kind: code === 1 ? 'name' : 'string', value, ...(code === 2 ? { bytes: raw } : {}) });
             if (code === 2 && bytes.length - at >= 4 && (view.getUint16(at, true) === 19 || view.getUint16(at, true) === 20) && view.getUint16(at + 2, true) === 0) {
                 out.push({ kind: 'punct', code: view.getUint16(at, true) });
                 at += 4;

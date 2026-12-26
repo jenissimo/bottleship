@@ -1,15 +1,8 @@
 import { XBinaryFormatError } from './x-binary';
-import type { XTemplate, XMember } from './x-templates';
+import type { XTemplate } from './x-templates';
+import { packXMembers, type XDataObject } from './x-data';
 
-export interface XDataObject {
-    type: string;
-    name: string | null;
-    data: Uint8Array;
-    id: Uint8Array | null;
-    strings: { offset: number; value: string; bytes?: Uint8Array }[];
-    members: { name: string; offset: number; size: number }[];
-    children: (XDataObject | { reference: string; id?: Uint8Array })[];
-}
+export type { XDataObject } from './x-data';
 
 export function xGuidKey(id: Uint8Array): string {
     return Array.from(id, b => b.toString(16).padStart(2, '0')).join('');
@@ -61,6 +54,19 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
     const separators = () => { while (tokens[pos]?.value === ',' || tokens[pos]?.value === ';') pos++; };
     const word = () => { const t=tokens[pos++]; return t?.kind === 'word' ? t.value : fail(); };
     const objects: XDataObject[] = [];
+    const reader = {
+        number: (type: string) => {
+            separators();
+            const t=tokens[pos++]; if (!t || t.kind !== 'number') fail();
+            const value=Number(t.value); if (!Number.isFinite(value)) fail();
+            if (type !== 'FLOAT' && type !== 'DOUBLE' && !Number.isInteger(value)) fail();
+            return value;
+        },
+        string: () => {
+            separators();
+            const t=tokens[pos++]; return t?.kind === 'string' ? {value:t.value,bytes:t.bytes} : fail();
+        },
+    };
     const object = (depth: number): XDataObject => {
         if (depth > 256) fail();
         const type = word();
@@ -70,50 +76,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
         take('{');
         let id: Uint8Array | null = null;
         if (tokens[pos]?.kind === 'guid') id = guidBytes(tokens[pos++].value);
-        const values: number[] = [];
-        const strings: {offset:number;value:string;bytes?:Uint8Array}[] = [];
-        const memberRanges: XDataObject['members'] = [];
-        const write = (value: number, size: number, float = false) => {
-            const b = new Uint8Array(size); const v = new DataView(b.buffer);
-            if (float) { if (size === 4) v.setFloat32(0,value,true); else v.setFloat64(0,value,true); }
-            else if (size === 1) v.setUint8(0,value); else if (size === 2) v.setUint16(0,value,true); else v.setUint32(0,value,true);
-            values.push(...b);
-        };
-        const fields = (members: XMember[], level: number) => {
-            if (level > 64) fail();
-            const scope = new Map<string,number>();
-            for (const member of members) {
-                const start = values.length;
-                let count = 1;
-                for (const d of member.dimensions) {
-                    const size = typeof d === 'number' ? d : scope.get(d.toLowerCase());
-                    if (size === undefined || !Number.isSafeInteger(size) || size < 0 || size > 1_000_000) throw new XBinaryFormatError('invalid array size');
-                    count *= size;
-                    if (count > 1_000_000) fail();
-                }
-                for (let i=0;i<count;i++) {
-                    separators();
-                    const type = member.type.toUpperCase();
-                    if (type === 'LPSTR' || type === 'CSTRING') {
-                        const t=tokens[pos++]; if (!t || t.kind !== 'string') fail();
-                        strings.push({offset:values.length,value:t.value,bytes:t.bytes}); write(0,4);
-                    } else if (['WORD','DWORD','SWORD','SDWORD','CHAR','UCHAR','FLOAT','DOUBLE'].includes(type)) {
-                        const t=tokens[pos++]; if (!t || t.kind !== 'number') fail();
-                        const value=Number(t.value); if (!Number.isFinite(value)) fail();
-                        if (type !== 'FLOAT' && type !== 'DOUBLE' && !Number.isInteger(value)) fail();
-                        const size = type === 'DOUBLE' ? 8 : type === 'WORD' || type === 'SWORD' ? 2 : type === 'CHAR' || type === 'UCHAR' ? 1 : 4;
-                        write(value,size,type === 'FLOAT' || type === 'DOUBLE');
-                        if (i===0 && member.dimensions.length===0) scope.set(member.name.toLowerCase(),value);
-                    } else {
-                        const nested = templates.get(member.type.toLowerCase());
-                        if (!nested) throw new XBinaryFormatError('unknown nested template');
-                        fields(nested.members,level+1);
-                    }
-                }
-                if (level === 0) memberRanges.push({name:member.name,offset:start,size:values.length-start});
-            }
-        };
-        fields(schema.members,0);
+        const packed = packXMembers(schema, templates, reader);
         separators();
         const children: XDataObject['children'] = [];
         while (tokens[pos]?.value !== '}') {
@@ -129,7 +92,7 @@ export function readXText(bytes: Uint8Array, templates: Map<string, XTemplate>):
             separators();
         }
         take('}');
-        return {type,name,id,data:Uint8Array.from(values),strings,members:memberRanges,children};
+        return {type,name,id,...packed,children};
     };
     while (pos < tokens.length) { separators(); if (pos < tokens.length) objects.push(object(0)); }
     return objects;
