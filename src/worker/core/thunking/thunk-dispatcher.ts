@@ -366,6 +366,7 @@ interface SehFaultSignature {
 /** Per-dispatch context for nested SEH/C++ exception dispatch. */
 interface SehDispatchContext {
     generation: number;
+    ownerThreadId: number;
     startEsp: number;
     scratchAddr: number;
     lastFaultSignature: SehFaultSignature | null;
@@ -6726,17 +6727,44 @@ export class ThunkDispatcher {
         }
     }
 
-    private _leaveSehCriticalRuntime(reason: string, generation: number): void {
+    private _sehCurrentThreadId(): number {
+        return this.ensureScheduler().getCurrentThreadId() >>> 0;
+    }
+
+    private _sehTopFor(threadId: number): SehDispatchContext | undefined {
+        for (let i = this.sehDispatchStack.length - 1; i >= 0; i--)
+            if (this.sehDispatchStack[i].ownerThreadId === threadId) return this.sehDispatchStack[i];
+        return undefined;
+    }
+
+    private _sehDepthFor(threadId: number): number {
+        let depth = 0;
+        for (const ctx of this.sehDispatchStack) if (ctx.ownerThreadId === threadId) depth++;
+        return depth;
+    }
+
+    private _removeSehContext(ctx: SehDispatchContext, reason: string): void {
+        const at = this.sehDispatchStack.lastIndexOf(ctx);
+        if (at < 0) return;
+        this.sehDispatchStack.splice(at, 1);
+        this._leaveSehCriticalRuntime(reason, ctx.generation, ctx.ownerThreadId);
+    }
+
+    discardSehContextsFor(threadId: number): void {
+        for (let ctx = this._sehTopFor(threadId >>> 0); ctx; ctx = this._sehTopFor(threadId >>> 0))
+            this._removeSehContext(ctx, 'thread_terminated');
+    }
+
+    private _leaveSehCriticalRuntime(reason: string, generation: number, ownerThreadId: number): void {
         const sched = this.ensureScheduler();
-        const ownerThreadId = sched.getCurrentThreadId();
-        sched.exitCriticalRuntime('seh_dispatch', ownerThreadId >>> 0, generation >>> 0, reason);
+        sched.exitCriticalRuntime('seh_dispatch', ownerThreadId, generation >>> 0, reason);
 
         // If there's still an outer dispatch context on the stack, re-enter critical runtime
         // with its generation. The scheduler's activeCriticalRuntime is a single slot, so
         // exiting the inner context clears it — we must restore the outer context's protection.
         if (this.sehDispatchStack.length > 0) {
             const outer = this.sehDispatchStack[this.sehDispatchStack.length - 1];
-            sched.enterCriticalRuntime('seh_dispatch', ownerThreadId >>> 0, outer.generation >>> 0);
+            sched.enterCriticalRuntime('seh_dispatch', outer.ownerThreadId, outer.generation >>> 0);
             // Keep transient ranges and pin active
         } else {
             this._clearSehTransientRanges();
@@ -6761,15 +6789,14 @@ export class ThunkDispatcher {
         const cpu = this.cachedCpu;
         if (!cpu) return;
         const espNow = cpu.reg32[4] >>> 0;
-        while (this.sehDispatchStack.length > 0) {
-            const top = this.sehDispatchStack[this.sehDispatchStack.length - 1];
+        const threadId = this._sehCurrentThreadId();
+        for (let top = this._sehTopFor(threadId); top; top = this._sehTopFor(threadId)) {
             if (top.startEsp !== 0 && espNow > top.startEsp) {
                 Logger.warn(LogCategory.SYSTEM,
                     `SEH dispatch abort: non-local transition detected ` +
                     `(func=0x${functionId.toString(16)} esp=0x${espNow.toString(16)} ` +
                     `dispatchStartEsp=0x${top.startEsp.toString(16)} gen=${top.generation} depth=${this.sehDispatchStack.length})`);
-                this.sehDispatchStack.pop();
-                this._leaveSehCriticalRuntime('non_local_jump', top.generation);
+                this._removeSehContext(top, 'non_local_jump');
             } else {
                 break;
             }
@@ -6781,7 +6808,7 @@ export class ThunkDispatcher {
         // Pop all contexts
         while (this.sehDispatchStack.length > 0) {
             const ctx = this.sehDispatchStack.pop()!;
-            this._leaveSehCriticalRuntime(reason, ctx.generation);
+            this._leaveSehCriticalRuntime(reason, ctx.generation, ctx.ownerThreadId);
         }
         Logger.log(LogCategory.SYSTEM,
             `SEH dispatch state: all contexts cleared (${reason}, gen=${this.sehDispatchGeneration})`);
@@ -7296,11 +7323,9 @@ export class ThunkDispatcher {
     }
 
     private _handleSehDispatchResult(cpu: any): void {
-        const ctx = this.sehDispatchStack[this.sehDispatchStack.length - 1];
+        const ctx = this._sehTopFor(this._sehCurrentThreadId());
         const finishDispatch = () => {
-            if (!ctx || this.sehDispatchStack[this.sehDispatchStack.length - 1] !== ctx) return;
-            this.sehDispatchStack.pop();
-            this._leaveSehCriticalRuntime('dispatch_result', ctx.generation);
+            if (ctx) this._removeSehContext(ctx, 'dispatch_result');
         };
         const view = this.cachedDataView;
         const scratchAddr = ctx?.scratchAddr ?? this.sehScratchAddr;
@@ -7542,26 +7567,26 @@ export class ThunkDispatcher {
         faultAddr: number,
         view: DataView | null,
     ): boolean {
+        const threadId = this.sehDispatchStack.length > 0 ? this._sehCurrentThreadId() : 0;
         if (this.sehDispatchStack.length > 0) {
             // preFaultEsp = esp + 24 (undo PUSH EDX + PUSH EAX + error code + EIP + CS + EFLAGS).
             // A dispatch context whose ESP is below it was already caught via longjmp — stale.
             const preFaultEsp = (esp + 24) >>> 0;
-            while (this.sehDispatchStack.length > 0) {
-                const staleTop = this.sehDispatchStack[this.sehDispatchStack.length - 1];
+            for (let staleTop = this._sehTopFor(threadId); staleTop; staleTop = this._sehTopFor(threadId)) {
                 if (staleTop.startEsp !== 0 && preFaultEsp > staleTop.startEsp) {
                     Logger.warn(LogCategory.SYSTEM,
                         `SEH dispatch stale: fault at ESP=0x${preFaultEsp.toString(16)} above dispatch ESP=0x${staleTop.startEsp.toString(16)} ` +
                         `(gen=${staleTop.generation}) — handler caught, popping context`);
-                    this.sehDispatchStack.pop();
-                    this._leaveSehCriticalRuntime('stale_context_at_fault', staleTop.generation);
+                    this._removeSehContext(staleTop, 'stale_context_at_fault');
                 } else {
                     break;
                 }
             }
         }
 
-        if (this.sehDispatchStack.length > 0) {
-            const top = this.sehDispatchStack[this.sehDispatchStack.length - 1];
+        const top = this._sehTopFor(threadId);
+        if (top) {
+            const depth = this._sehDepthFor(threadId);
             const currentSig: SehFaultSignature = {
                 faultEip: faultingEip >>> 0,
                 faultAddr: faultAddr >>> 0,
@@ -7575,9 +7600,9 @@ export class ThunkDispatcher {
             top.lastFaultSignature = currentSig;
 
             // Fault-inside-fault at depth >= 2 is pathological — halt
-            if (this.sehDispatchStack.length >= 2) {
+            if (depth >= 2) {
                 Logger.error(LogCategory.SYSTEM,
-                    `Fault inside active SEH dispatch (depth=${this.sehDispatchStack.length}, gen=${top.generation}) ` +
+                    `Fault inside active SEH dispatch (depth=${depth}, gen=${top.generation}) ` +
                     `faultEIP=0x${faultingEip.toString(16)} faultAddr=0x${faultAddr.toString(16)} ` +
                     `${isRepeat ? '[repeat signature]' : '[nested signature]'} - halting (max depth)`);
                 this._logSehCorruptionProtocol(
@@ -7608,7 +7633,7 @@ export class ThunkDispatcher {
 
             // Single nesting (depth 0→1): allow — this is the AV→CxxThrow pattern.
             Logger.warn(LogCategory.SYSTEM,
-                `Fault inside active SEH dispatch (gen=${top.generation}, depth=${this.sehDispatchStack.length}) ` +
+                `Fault inside active SEH dispatch (gen=${top.generation}, depth=${depth}) ` +
                 `faultEIP=0x${faultingEip.toString(16)} faultAddr=0x${faultAddr.toString(16)} ` +
                 `- allowing nested dispatch`);
         }
@@ -8308,7 +8333,7 @@ export class ThunkDispatcher {
             return false;
         }
         // AV dispatch: allow depth 0→1 (for AV during CxxThrow handler), block depth >= 2
-        if (this.sehDispatchStack.length >= 2) {
+        if (this._sehDepthFor(this._sehCurrentThreadId()) >= 2) {
             Logger.error(LogCategory.SYSTEM,
                 `SEH dispatch re-entry blocked (depth=${this.sehDispatchStack.length}, gen=${this.sehDispatchGeneration})`);
             this._logSehCorruptionProtocol('seh_dispatch_reentry', faultingEip, faultAddr);
@@ -8422,6 +8447,7 @@ export class ThunkDispatcher {
         this.sehDispatchGeneration = (this.sehDispatchGeneration + 1) >>> 0;
         const dispatchCtx: SehDispatchContext = {
             generation: this.sehDispatchGeneration,
+            ownerThreadId: this._sehCurrentThreadId(),
             startEsp: dispatchEsp,
             scratchAddr,
             lastFaultSignature: {
@@ -8500,7 +8526,7 @@ export class ThunkDispatcher {
         // Allow nested CxxException dispatch (e.g., AV handler throws C++ exception).
         // Block at depth >= 4 to prevent infinite recursion.
         const isNested = this.sehDispatchStack.length > 0;
-        if (this.sehDispatchStack.length >= 4) {
+        if (this._sehDepthFor(this._sehCurrentThreadId()) >= 4) {
             Logger.error(LogCategory.SYSTEM,
                 `CxxException x86 dispatch: max nesting depth reached (depth=${this.sehDispatchStack.length})`);
             return null;
@@ -8631,6 +8657,7 @@ export class ThunkDispatcher {
         this.sehDispatchGeneration = (this.sehDispatchGeneration + 1) >>> 0;
         const dispatchCtx: SehDispatchContext = {
             generation: this.sehDispatchGeneration,
+            ownerThreadId: this._sehCurrentThreadId(),
             startEsp: dispatchEsp,
             scratchAddr,
             lastFaultSignature: null,
@@ -9709,8 +9736,7 @@ export class ThunkDispatcher {
         try {
             while (this.sehDispatchStack.length > 0) {
                 const ctx = this.sehDispatchStack.pop()!;
-                const tid = this.ensureScheduler().getCurrentThreadId();
-                this.ensureScheduler().exitCriticalRuntime('seh_dispatch', tid >>> 0, ctx.generation >>> 0, 'dispatcher_reset');
+                this.ensureScheduler().exitCriticalRuntime('seh_dispatch', ctx.ownerThreadId, ctx.generation >>> 0, 'dispatcher_reset');
             }
         } catch { }
         this.sehDispatchStack = [];

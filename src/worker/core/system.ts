@@ -513,6 +513,7 @@ export class System {
             return dispatcher.hasPendingAsyncRestores();
         };
         this.scheduler.onThreadTerminated = tid => {
+            dispatcher.discardSehContextsFor(tid);
             disconnectApartment(this.process, tid);
             comApartments.leaveThread(tid);
         };

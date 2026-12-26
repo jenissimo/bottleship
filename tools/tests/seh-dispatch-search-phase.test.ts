@@ -103,7 +103,7 @@ test("an unwind that returns to the SEH result stub retains its active CONTEXT",
     dv.setUint32(context + 0xc4, resumeEsp, true);
     const completed: number[] = [];
     const dispatcher = Object.assign(Object.create(ThunkDispatcher.prototype), {
-        sehDispatchStack: [{ generation: 3, scratchAddr, startEsp: 0x28000 }],
+        sehDispatchStack: [{ generation: 3, ownerThreadId: System.getInstance().scheduler.getCurrentThreadId(), scratchAddr, startEsp: 0x28000 }],
         sehScratchAddr: 0x30000,
         cachedDataView: dv,
         memLength: mem.length,
