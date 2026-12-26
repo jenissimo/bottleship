@@ -150,3 +150,77 @@ test('fgetpos rejects an inexact VFS position without changing output', () => {
     expect(crt.fgetpos(fp, POS)).toBe(-1); expect(errno).toBe(22);
     expect(mem.slice(POS, POS + 8)).toEqual(new Uint8Array(8).fill(0xcd));
 });
+
+/** A stream over `text`, opened with `mode`. */
+const open = (text: string, mode: string) => {
+    const h = vfs.openSync(`C:\\text-${seq}-${mode}-${text.length}.txt`, 0xc0000000, 2)!;
+    vfs.writeSync(h, Uint8Array.from(text, c => c.charCodeAt(0)));
+    vfs.setPosition(h, 0, 0);
+    return crt.createFileStream(9, h, mode) as number;
+};
+const BUF = 0x4000;
+const bytesAt = (n: number) => String.fromCharCode(...mem.subarray(BUF, BUF + n));
+const read = (f: number, size: number, count: number) => crt.fread({}, mem, BUF, size, count, f);
+const isAtEnd = (f: number) => {
+    // feof is a macro over FILE._flag in a program built with MSVC.
+    const flag = Mem.readUint32(f + Msvcrt.MSVC_FILE_FLAG_OFF)! & Msvcrt.MSVC_IOEOF ? 1 : 0;
+    expect(crt.feof_fn(f)).toBe(flag);
+    return flag;
+};
+
+test("only a read that wanted more than there is reports the end of the file", () => {
+    const f = open("abcdef", "rb");
+    expect([read(f, 1, 6), isAtEnd(f)]).toEqual([6, 0]);
+    expect([read(f, 1, 1), isAtEnd(f)]).toEqual([0, 1]);
+    expect([crt.fseek(f, 0, 0), isAtEnd(f)]).toEqual([0, 0]);
+    expect([read(f, 4, 2), isAtEnd(f), bytesAt(6)]).toEqual([1, 1, "abcdef"]);
+    crt.fseek(f, -1, 2);
+    expect([crt.fgetc(f), isAtEnd(f), crt.fgetc(f), isAtEnd(f)]).toEqual([0x66, 0, -1, 1]);
+});
+
+test("fread and fscanf start with the character that ungetc put back", () => {
+    const f = open("12 34", "rb");
+    expect([crt.fgetc(f), crt.ungetc(0x39, f), read(f, 1, 3), bytesAt(3)]).toEqual([0x31, 0x39, 3, "92 "]);
+    expect([crt.fgetc(f), crt.ungetc(0x37, f)]).toEqual([0x33, 0x37]);
+    crt.readCString = (p: number) => { let s = ""; while (mem[p]) s += String.fromCharCode(mem[p++]!); return s; };
+    mem.set([0x25, 0x64, 0], 0x5000);
+    expect([crt.fscanf({ cpu: null }, [f, 0x5000, BUF]), Mem.readUint32(BUF), isAtEnd(f)]).toEqual([1, 74, 1]);
+});
+
+test("a text stream reads the same characters through every call", () => {
+    const text = "one\r\n\r\ntwo\rthree\r\r\nfour\r";
+    const expected = "one\n\ntwo\rthree\r\nfour\r";
+    const all = (take: (f: number) => string) => { const f = open(text, "r"); let s = ""; for (;;) { const got = take(f); if (!got) { expect(isAtEnd(f)).toBe(1); return s; } s += got; } };
+    expect(all(f => { const c = crt.fgetc(f); return c < 0 ? "" : String.fromCharCode(c); })).toBe(expected);
+    expect(all(f => { mem.fill(0, BUF, BUF + 64); return crt.fgets(BUF, 32, f) ? bytesAt(mem.indexOf(0, BUF) - BUF) : ""; })).toBe(expected);
+    for (let n = 1; n <= 24; n++) expect(all(f => bytesAt(read(f, 1, n)))).toBe(expected);
+    expect(open(text, "rb") && read(open(text, "rb"), 1, 64)).toBe(text.length);
+});
+
+test("Ctrl-Z ends a text stream for good, a binary one reads it", () => {
+    const text = "ab\x1acd";
+    const f = open(text, "rt");
+    expect([read(f, 1, 9), bytesAt(2), isAtEnd(f), read(f, 1, 9), crt.fgetc(f), crt.fgets(BUF, 9, f)]).toEqual([2, "ab", 1, 0, -1, 0]);
+    expect(read(open(text, "rb"), 1, 9)).toBe(5);
+});
+
+test("fscanf in text mode does not see the CR of a line end", () => {
+    const f = open("first line\r\nsecond\r\n", "r");
+    crt.readCString = (p: number) => { let s = ""; while (mem[p]) s += String.fromCharCode(mem[p++]!); return s; };
+    mem.set(Array.from("%[^\n]%c\0", c => c.charCodeAt(0)), 0x5000);
+    const line = () => { mem.fill(0, BUF, BUF + 64); const n = crt.fscanf({ cpu: null }, [f, 0x5000, BUF, 0x5100]); return [n, bytesAt(mem.indexOf(0, BUF) - BUF), mem[0x5100]]; };
+    expect(line()).toEqual([2, "first line", 10]);
+    expect(crt.ftell(f)).toBe(12);
+    expect(line()).toEqual([2, "second", 10]);
+    expect(isAtEnd(f)).toBe(0);
+    expect(line()[0]).toBe(-1);
+    expect(isAtEnd(f)).toBe(1);
+});
+
+test("without a letter in the mode _fmode decides", () => {
+    crt.fmodeAddr = 0x5200;
+    Mem.writeUint32(0x5200, 0x8000);
+    expect([read(open("a\r\n", "r"), 1, 9), read(open("a\r\n", "rt"), 1, 9)]).toEqual([3, 2]);
+    Mem.writeUint32(0x5200, 0x4000);
+    expect(read(open("a\r\n", "r"), 1, 9)).toBe(2);
+});

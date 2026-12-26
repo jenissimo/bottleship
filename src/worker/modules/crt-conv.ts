@@ -1,9 +1,8 @@
 /**
- * CRT conversion functions (atoi/atol/atof, strtol/strtoul/strtod, _ltoa/_ultoa/
- * _itoa, toupper/tolower, abs/labs, mbstowcs/wcstombs/wctomb, _wtoi/wcstoul, _ecvt/_fcvt).
+ * CRT conversion functions (_ltoa/_ultoa/_itoa, toupper/tolower, abs/labs,
+ * mbstowcs/wcstombs/wctomb, _ecvt/_fcvt); text to number is in crt-number-text.
  *
- * Host supplies codepage-aware string readers/writers, FPU push for
- * double-returning functions (atof/strtod), and locale-aware case-fold LUT
+ * Host supplies codepage-aware string readers/writers and locale-aware case-fold LUT
  * addresses (toupper/tolower index the same guest tables the trap-free inline
  * stubs use — see Msvcrt.buildCaseTables). The only state is _ecvt/_fcvt's
  * per-thread _cvtbuf, forgotten with the process via resetCrtConvStatics.
@@ -11,8 +10,6 @@
 
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
-import { fpuPush } from "../core/fpu-helper";
-import { Logger, LogCategory } from "../core/logger";
 import { fltout, fptostr } from "./crt-float-digits";
 import { encodeAnsi } from "./crt-format";
 import { STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_INTEGER_OVERFLOW } from "../core/cpu/divide-error";
@@ -25,7 +22,6 @@ import type { Process } from "../core/process";
 export interface CrtConvHost {
     process: Process;
     readCString(ptr: number, maxLen: number): string;
-    readWString(ptr: number, maxChars: number): string;
     writeCString(ptr: number, value: string): void;
     writeUint16(addr: number, value: number): void;
     hasCLocale(): boolean;
@@ -36,16 +32,6 @@ export interface CrtConvHost {
 }
 
 export function registerCrtConvExports(exports: Record<string, ThunkImplementation>, host: CrtConvHost): void {
-
-    function atoi(ptr: number): number {
-        const value = host.readCString(ptr, 256).trim();
-        const parsed = parseInt(value, 10);
-        return Number.isFinite(parsed) ? (parsed | 0) : 0;
-    }
-
-    function atol(ptr: number): number {
-        return atoi(ptr);
-    }
 
     function ltoa(value: number, buffer: number, radix: number): number {
         if (!buffer) return 0;
@@ -62,99 +48,6 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
         const base = radix > 1 ? radix : 10;
         host.writeCString(buffer, (value >>> 0).toString(base));
         return buffer >>> 0;
-    }
-
-    function atof(ptr: number): number {
-        const str = host.readCString(ptr, 256).trim();
-        const value = parseFloat(str);
-        const result = Number.isFinite(value) ? value : 0;
-        fpuPush(host.process.v86, result);
-        return 0;
-    }
-
-    function strtol(strPtr: number, endPtr: number, base: number): number {
-        const str = host.readCString(strPtr, 256);
-        let radix = base | 0;
-
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-
-        let negative = false;
-        if (str[start] === '-') { negative = true; start++; }
-        else if (str[start] === '+') { start++; }
-
-        // Auto-detect base
-        if (radix === 0) {
-            if (str[start] === '0' && (str[start + 1] === 'x' || str[start + 1] === 'X')) { radix = 16; start += 2; }
-            else if (str[start] === '0') { radix = 8; start++; }
-            else { radix = 10; }
-        } else if (radix === 16 && str[start] === '0' && (str[start + 1] === 'x' || str[start + 1] === 'X')) {
-            start += 2;
-        }
-
-        let end = start;
-        while (end < str.length) {
-            const c = str[end].toLowerCase();
-            const digit = c >= '0' && c <= '9' ? c.charCodeAt(0) - 48 :
-                          c >= 'a' && c <= 'z' ? c.charCodeAt(0) - 87 : -1;
-            if (digit < 0 || digit >= radix) break;
-            end++;
-        }
-
-        const numStr = str.slice(start, end);
-        let value = numStr.length > 0 ? parseInt(numStr, radix) | 0 : 0;
-        if (negative) value = -value;
-
-        if (endPtr) Mem.writeUint32(endPtr, strPtr + end);
-        return value;
-    }
-
-    function strtoul(strPtr: number, endPtr: number, base: number): number {
-        const str = host.readCString(strPtr, 256);
-        let radix = base | 0;
-
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-        if (str[start] === '+') start++;
-
-        if (radix === 0) {
-            if (str[start] === '0' && (str[start + 1] === 'x' || str[start + 1] === 'X')) { radix = 16; start += 2; }
-            else if (str[start] === '0') { radix = 8; start++; }
-            else { radix = 10; }
-        } else if (radix === 16 && str[start] === '0' && (str[start + 1] === 'x' || str[start + 1] === 'X')) {
-            start += 2;
-        }
-
-        let end = start;
-        while (end < str.length) {
-            const c = str[end].toLowerCase();
-            const digit = c >= '0' && c <= '9' ? c.charCodeAt(0) - 48 :
-                          c >= 'a' && c <= 'z' ? c.charCodeAt(0) - 87 : -1;
-            if (digit < 0 || digit >= radix) break;
-            end++;
-        }
-
-        const numStr = str.slice(start, end);
-        const value = numStr.length > 0 ? parseInt(numStr, radix) >>> 0 : 0;
-
-        if (endPtr) Mem.writeUint32(endPtr, strPtr + end);
-        return value;
-    }
-
-    function strtod(strPtr: number, endPtr: number): number {
-        const str = host.readCString(strPtr, 256);
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-        const value = parseFloat(str.slice(start));
-        const result = Number.isFinite(value) ? value : 0;
-        fpuPush(host.process.v86, result);
-        if (endPtr) {
-            // Find where parsing ended
-            const match = str.slice(start).match(/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/);
-            const consumed = match ? start + match[0].length : start;
-            Mem.writeUint32(endPtr, strPtr + consumed);
-        }
-        return 0;
     }
 
     function toupper(ch: number): number {
@@ -241,36 +134,9 @@ export function registerCrtConvExports(exports: Record<string, ThunkImplementati
         return 1;
     }
 
-    function wtoi(ptr: number): number {
-        const str = host.readWString(ptr, 256).trim();
-        const parsed = parseInt(str, 10);
-        const result = Number.isFinite(parsed) ? (parsed | 0) : 0;
-        const preview = str.replace(/\r/g, "\\r").replace(/\n/g, "\\n").slice(0, 120);
-        Logger.log(LogCategory.THUNK, `_wtoi: ptr=0x${(ptr >>> 0).toString(16)} text="${preview}" -> ${result}`);
-        return result;
-    }
-
-    function wcstoul(ptr: number, endPtr: number, base: number): number {
-        const str = host.readWString(ptr, 256).trim();
-        const radix = (base >>> 0) || 10;
-        const parsed = parseInt(str, radix);
-        if (endPtr) Mem.writeUint32(endPtr, 0);
-        return Number.isFinite(parsed) ? (parsed >>> 0) : 0;
-    }
-
-    exports["_wtoi"] = (ctx, mem, args) => wtoi(args[0] ?? 0);
-    exports["wcstoul"] = (ctx, mem, args) => wcstoul(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
-
-    exports["atoi"] = (ctx, mem, args) => atoi(args[0] ?? 0);
-    exports["atol"] = (ctx, mem, args) => atol(args[0] ?? 0);
     exports["_ltoa"] = (ctx, mem, args) => ltoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
     exports["_ultoa"] = (ctx, mem, args) => ultoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
 
-    exports["atof"] = (ctx, mem, args) => atof(args[0] ?? 0);
-
-    exports["strtol"] = (ctx, mem, args) => strtol(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
-    exports["strtoul"] = (ctx, mem, args) => strtoul(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
-    exports["strtod"] = (ctx, mem, args) => strtod(args[0] ?? 0, args[1] ?? 0);
     exports["toupper"] = (ctx, mem, args) => toupper(args[0] ?? 0);
     exports["tolower"] = (ctx, mem, args) => tolower(args[0] ?? 0);
     exports["abs"] = (ctx, mem, args) => abs(args[0] ?? 0);

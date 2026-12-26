@@ -20,6 +20,7 @@ const CRTDLL_CI_EXPORTS: ReadonlySet<string> = new Set(["_CItan", "_CIatan2", "_
 
 import { VaListReader, ArrayVaListReader, encodeAnsi, formatCLazy as formatCLazyShared, variadicArgs } from "./crt-format";
 import { countScanfConversions, scanfCore, scanfText } from "./crt-scanf";
+import { decimalFromText, integerFromText } from "./crt-number-text";
 import { getCodePageDecoder, getAnsiCodePage } from "./codepage-utils";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { asBufferSource } from "../../dom-buffer";
@@ -116,10 +117,10 @@ export class Crtdll implements IModule {
         exports["sscanf"] = (ctx, mem, args) => this.sscanf(args[0] ?? 0, args[1] ?? 0, variadicArgs(ctx, args, 2));
 
         // Conversion functions
-        exports["atoi"] = (ctx, mem, args) => this.atoi(args[0] ?? 0);
-        exports["atol"] = (ctx, mem, args) => this.atol(args[0] ?? 0);
-        exports["strtol"] = (ctx, mem, args) => this.strtol(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
-        exports["strtoul"] = (ctx, mem, args) => this.strtoul(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
+        const numbers = { process: this.process, setErrno: (code: number) => { Mem.writeUint32(this.errnoAddr, code); } };
+        exports["atoi"] = exports["atol"] = decimalFromText();
+        exports["strtol"] = integerFromText(numbers);
+        exports["strtoul"] = integerFromText(numbers, { unsigned: true });
         exports["_ltoa"] = (ctx, mem, args) => this.ltoa(args[0] ?? 0, args[1] ?? 0, args[2] ?? 10);
         exports["toupper"] = (ctx, mem, args) => this.toupper(args[0] ?? 0);
         exports["tolower"] = (ctx, mem, args) => this.tolower(args[0] ?? 0);
@@ -573,83 +574,6 @@ export class Crtdll implements IModule {
     }
 
     // ==================== Conversion ====================
-
-    private atoi(ptr: number): number {
-        const value = this.readCString(ptr, 256).trim();
-        const parsed = parseInt(value, 10);
-        return Number.isFinite(parsed) ? (parsed | 0) : 0;
-    }
-
-    private atol(ptr: number): number {
-        return this.atoi(ptr);
-    }
-
-    private strtol(strPtr: number, endPtr: number, base: number): number {
-        const str = this.readCString(strPtr, 256);
-        const radix = base === 0 ? 10 : (base | 0);
-
-        // Skip whitespace
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-
-        // Handle sign
-        let negative = false;
-        if (str[start] === '-') {
-            negative = true;
-            start++;
-        } else if (str[start] === '+') {
-            start++;
-        }
-
-        // Parse number
-        let end = start;
-        while (end < str.length) {
-            const c = str[end].toLowerCase();
-            const digit = c >= '0' && c <= '9' ? c.charCodeAt(0) - 48 :
-                          c >= 'a' && c <= 'z' ? c.charCodeAt(0) - 87 : -1;
-            if (digit < 0 || digit >= radix) break;
-            end++;
-        }
-
-        const numStr = str.slice(start, end);
-        let value = parseInt(numStr, radix) | 0;
-        if (negative) value = -value;
-
-        // Set end pointer if provided
-        if (endPtr) {
-            Mem.writeUint32(endPtr, strPtr + end);
-        }
-
-        return value;
-    }
-
-    private strtoul(strPtr: number, endPtr: number, base: number): number {
-        const str = this.readCString(strPtr, 256);
-        const radix = base === 0 ? 10 : (base | 0);
-
-        let start = 0;
-        while (start < str.length && /\s/.test(str[start])) start++;
-
-        if (str[start] === '+') start++;
-
-        let end = start;
-        while (end < str.length) {
-            const c = str[end].toLowerCase();
-            const digit = c >= '0' && c <= '9' ? c.charCodeAt(0) - 48 :
-                          c >= 'a' && c <= 'z' ? c.charCodeAt(0) - 87 : -1;
-            if (digit < 0 || digit >= radix) break;
-            end++;
-        }
-
-        const numStr = str.slice(start, end);
-        const value = parseInt(numStr, radix) >>> 0;
-
-        if (endPtr) {
-            Mem.writeUint32(endPtr, strPtr + end);
-        }
-
-        return value;
-    }
 
     private ltoa(value: number, buffer: number, radix: number): number {
         if (!buffer) return 0;
