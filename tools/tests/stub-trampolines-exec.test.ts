@@ -68,8 +68,8 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
             { argCount: 3, ptrArgIndices: [0, 2], payloadDwords: 2 }).trampAddr;
         stubs.upDraw = writeUpDrawCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY).trampAddr;
         const wbuf = (ThunkMemoryManager.prototype as unknown as {
-            writeWriteBufTrampolines(m: Uint8Array, base: number, ctrl: number, data: number, cap: number): number[];
-        }).writeWriteBufTrampolines.call({}, mem, allocator.alloc(0x1000), CTRL, RING, CAPACITY);
+            writeWriteBufTrampolines(m: Uint8Array, base: number, ctrl: number, data: number, cap: number): { addrs: number[] };
+        }).writeWriteBufTrampolines.call({}, mem, allocator.alloc(0x1000), CTRL, RING, CAPACITY).addrs;
         stubs.wbuf3 = wbuf[(3 - 1) * 2];     // 3 args, stdcall
         stubs.ptr3f = wbuf[16];               // PtrDeref3F, stdcall
         stubs.shaderConst = wbuf[20];
