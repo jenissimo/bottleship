@@ -53,6 +53,8 @@ export interface ScanfResult {
     consumed: number;
     /** True when parsing hit end-of-input before completing any conversion (→ caller returns EOF). */
     eof: boolean;
+    /** The scan looked for a character behind the last one: a stream is at its end then. */
+    ended: boolean;
 }
 
 const isSpace = (c: string): boolean =>
@@ -137,11 +139,12 @@ export function scanfCore(
     const has = (at: number): boolean => {
         while (at >= input.length) {
             const longer = more?.() ?? "";
-            if (longer.length <= input.length) return false;
+            if (longer.length <= input.length) { ended = true; return false; }
             input = longer;
         }
         return true;
     };
+    let ended = false;
     let ip = 0;
     let assigned = 0;
     let argIndex = argStart;
@@ -254,7 +257,7 @@ export function scanfCore(
             // BigInt only past what a number holds exactly.
             let value: number | bigint = 0;
             let ndigits = 0;
-            while (has(ip) && count < max) {
+            while (count < max && has(ip)) {
                 const d = digitValue(input[ip]);
                 if (d < 0 || d >= radix) break;
                 value = typeof value === "number" && value < EXACT_LIMIT ? value * radix + d : BigInt(value) * BigInt(radix) + BigInt(d);
@@ -274,30 +277,29 @@ export function scanfCore(
         if (spec === "f" || spec === "e" || spec === "g" || spec === "E" || spec === "G" || spec === "a" || spec === "A") {
             const start = ip;
             let count = 0;
-            const take = (): boolean => {
-                if (!has(ip) || count >= max) return false;
-                ip++; count++; return true;
+            const room = (): boolean => count < max && has(ip);
+            const take = (): void => { ip++; count++; };
+            const takeDigits = (): number => {
+                const from = ip;
+                while (room() && input[ip] >= "0" && input[ip] <= "9") take();
+                return ip - from;
             };
             // optional sign
-            if (has(ip) && (input[ip] === "+" || input[ip] === "-")) take();
-            let intDigits = 0, fracDigits = 0;
-            while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) intDigits++;
-            if (has(ip) && input[ip] === "." && take()) {
-                while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) fracDigits++;
-            }
+            if (room() && (input[ip] === "+" || input[ip] === "-")) take();
+            const intDigits = takeDigits();
+            let fracDigits = 0;
+            if (room() && input[ip] === ".") { take(); fracDigits = takeDigits(); }
             if (intDigits === 0 && fracDigits === 0) {
                 ip = start;
                 eof = assigned === 0 && !has(start);
                 break;
             }
             // optional exponent
-            if (has(ip) && (input[ip] === "e" || input[ip] === "E")) {
+            if (room() && (input[ip] === "e" || input[ip] === "E")) {
                 const expStart = ip; const expCount = count;
                 take(); // consume e/E
-                if (has(ip) && (input[ip] === "+" || input[ip] === "-")) take();
-                let expDigits = 0;
-                while (has(ip) && input[ip] >= "0" && input[ip] <= "9" && take()) expDigits++;
-                if (expDigits === 0) { ip = expStart; count = expCount; } // dangling 'e' — back it out
+                if (room() && (input[ip] === "+" || input[ip] === "-")) take();
+                if (takeDigits() === 0) { ip = expStart; count = expCount; } // dangling 'e' — back it out
             }
             const val = parseFloat(input.slice(start, ip));
             if (Number.isNaN(val)) { ip = start; break; }
@@ -310,7 +312,7 @@ export function scanfCore(
         // ---- String ----
         if (spec === "s") {
             let s = ""; let n = 0;
-            while (has(ip) && !isSpace(input[ip]) && n < max) { s += input[ip++]; n++; }
+            while (n < max && has(ip) && !isSpace(input[ip])) { s += input[ip++]; n++; }
             if (s.length === 0) { eof = assigned === 0 && !has(ip); break; }
             if (s.length + 1 > bufChars) { if (outPtr) writeNarrowOrWide(outPtr, "", wide); break; }
             if (wide) writeWideString(outPtr, s); else writeNarrowString(outPtr, s);
@@ -354,7 +356,7 @@ export function scanfCore(
             }
             if (fi < format.length) fi++; // consume closing ']'
             let s = ""; let n = 0;
-            while (has(ip) && n < max) {
+            while (n < max && has(ip)) {
                 const inSet = set.has(input[ip]);
                 if (negate ? inSet : !inSet) break;
                 s += input[ip++]; n++;
@@ -374,7 +376,7 @@ export function scanfCore(
         break;
     }
 
-    return { assigned, consumed: ip, eof };
+    return { assigned, consumed: ip, eof, ended };
 }
 
 /**

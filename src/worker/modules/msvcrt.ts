@@ -59,6 +59,7 @@ import { registerCrtCheckedPathExports } from "./crt-checked-path";
 import { registerCrtPathExports } from "./crt-path";
 import { registerCrtSeh3Exports } from "./crt-seh3";
 import { registerCrtCheckedCopyExports } from "./crt-checked-copy";
+import { registerCrtNumberTextExports } from "./crt-number-text";
 import { registerCrtVc8Exports } from "./crt-vc8";
 import { CTYPE_MASK } from "./crt-char-stubs";
 import { readAnsi } from "../core/memory/ansi-text";
@@ -613,7 +614,6 @@ export class Msvcrt implements IModule {
         exports["_adjust_fdiv"] = () => 0;
         exports["_initterm"] = (ctx, mem, args) => this.initterm(args[0] ?? 0, args[1] ?? 0);
         exports["_ftol"] = () => this.ftol();
-        exports["_atoi64"] = (ctx, mem, args) => this.atoi64(args[0] ?? 0);
         exports["ceil"] = (ctx, mem, args) => this.ceil(args[0] ?? 0, args[1] ?? 0);
         exports["floor"] = (ctx, mem, args) => this.floor(args[0] ?? 0, args[1] ?? 0);
         exports["_isnan"] = (ctx, mem, args) => this.isnan(args[0] ?? 0, args[1] ?? 0);
@@ -695,10 +695,10 @@ export class Msvcrt implements IModule {
 
         // --- Conversion functions — see crt-conv.ts ---
         registerCrtIntegerTextExports(exports, { setErrno: e => { this.setErrno(e); } });
+        registerCrtNumberTextExports(exports, { process: this.process, setErrno: e => this.setErrno(e) });
         registerCrtConvExports(exports, {
             process: this.process,
             readCString: (p, max) => this.readCString(p, max),
-            readWString: (p, max) => this.readWString(p, max),
             writeCString: (p, v) => this.writeCString(p, v),
             writeUint16: (addr, value) => this.writeUint16(addr, value),
             hasCLocale: () => this.currentLocale === "C",
@@ -2110,12 +2110,19 @@ export class Msvcrt implements IModule {
         const startPos = stream.handle.position;
         // Peek a chunk from the current position, parse, then rewind to exactly what was consumed.
         const CHUNK = 8192;
-        const apply = (bytes: Uint8Array | null): number => {
-            if (!bytes || bytes.length === 0) return -1; // EOF / nothing to read
-            let input = "";
-            for (let i = 0; i < bytes.length; i++) input += String.fromCharCode(bytes[i]);
-            const { assigned, consumed, eof } = scanfCore(input, format, targets, 2);
-            stream.handle.position = startPos + consumed; // leave unconsumed bytes for next read
+        const pushed = stream.ungetChar;
+        const apply = (bytes: Uint8Array): number => {
+            let input = pushed >= 0 ? String.fromCharCode(pushed) : "";
+            // Text mode drops the CR of a CRLF and ends at Ctrl-Z.
+            const dropped = (i: number): boolean => stream.text && bytes[i] === 0x0d && bytes[i + 1] === 0x0a;
+            const end = stream.text ? bytes.indexOf(0x1a) : -1, length = end < 0 ? bytes.length : end;
+            for (let i = 0; i < length; i++) if (!dropped(i)) input += String.fromCharCode(bytes[i]!);
+            const { assigned, consumed, eof, ended } = scanfCore(input, format, targets, 2);
+            if (consumed > 0) stream.ungetChar = -1;
+            let read = 0;
+            for (let left = consumed - (pushed >= 0 ? 1 : 0); left > 0; read++) if (!dropped(read)) left--;
+            stream.handle.position = startPos + read; // leave unconsumed bytes for next read
+            if (ended && (end >= 0 || bytes.length < CHUNK)) stream.eof = true;
             if (LARGE_IO_TRACE_ENABLED) Logger.verbose(LogCategory.KERNEL32, `fscanf("${stream.handle.path}") fmt=${JSON.stringify(format)} assigned=${assigned} consumed=${consumed}`);
             return eof && assigned === 0 ? -1 : assigned;
         };
@@ -2942,25 +2949,6 @@ export class Msvcrt implements IModule {
     }
 
     /**
-     * _atoi64: parse a decimal string to a signed __int64, returned in EDX:EAX (like _ftol).
-     * BigInt keeps full 64-bit precision; two's-complement masking gives correct sign-extended halves.
-     */
-    private atoi64(strPtr: number): number {
-        try {
-            const s = this.readCString(strPtr >>> 0, 256).trim();
-            const m = s.match(/^[+-]?\d+/);
-            let v = 0n;
-            if (m) { try { v = BigInt(m[0]); } catch { v = 0n; } }
-            const reg = (this.process as any)?.dispatcher?.cachedReg32;
-            if (reg) reg[2] = Number((v >> 32n) & 0xffffffffn) | 0;  // EDX = high 32
-            return Number(v & 0xffffffffn) | 0;                      // EAX = low 32
-        } catch (e) {
-            Logger.log(LogCategory.SYSTEM, `msvcrt._atoi64 failed: ${e}`);
-            return 0;
-        }
-    }
-
-    /**
      * ceil(x): args are a double passed as two u32 (lo, hi)
      * Returns double via FPU ST(0) — but MSVC cdecl ceil returns in ST(0),
      * and the thunk system puts EAX as return. We return the integer part in EAX
@@ -3301,7 +3289,9 @@ export class Msvcrt implements IModule {
         // files are CRLF; without this, fgets returns "...install.cfg\r\n" and the parsed
         // directive value keeps a trailing \r → fopen("install.cfg\r") fails → resources
         // never load. Binary mode ("b") reads bytes verbatim.
-        const text = !mode.includes("b");
+        // Without a letter `_fmode` decides: a program linked with binmode.obj sets it to binary.
+        const binaryByDefault = this.fmodeAddr ? ((Mem.readUint32(this.fmodeAddr) ?? 0) & 0x8000) !== 0 : false;
+        const text = !mode.includes("b") && (mode.includes("t") || !binaryByDefault);
         const flagBase = borland
             ? undefined
             : mode.includes("+") ? Msvcrt.MSVC_IORW
@@ -3423,23 +3413,7 @@ export class Msvcrt implements IModule {
         }
         if (stream.eof) return failure;
         const codePage = this.currentLocale === 'C' ? 0 : EmulatorConfig.getInstance().ansiCodePage;
-        const byte = function* (): Generator<number, number, Uint8Array> {
-            if (stream.ungetChar >= 0) { const b = stream.ungetChar; stream.ungetChar = -1; return b; }
-            const data = yield 1;
-            if (!data.length) { stream.eof = true; return -1; }
-            return data[0];
-        };
-        const textByte = function* (): Generator<number, number, Uint8Array> {
-            const b = yield* byte();
-            if (!stream.text || b < 0) return b;
-            if (b === 0x1a) { stream.eof = true; return -1; }
-            if (b === 0x0d) {
-                const next = yield* byte();
-                if (next === 0x0a) return next;
-                if (next >= 0) stream.ungetChar = next;
-            }
-            return b;
-        };
+        const textByte = () => this.nextByte(stream);
         const readValue = function* (self: Msvcrt): Generator<number, number, Uint8Array> {
             const first = yield* textByte();
             if (first < 0) return failure;
@@ -3460,19 +3434,51 @@ export class Msvcrt implements IModule {
             stream.wideRead = true;
             return ch;
         };
+        return this.runRead(stream, readValue(this), failure);
+    }
+
+    /**
+     * The next byte of a stream, -1 at its end. In text mode CRLF is one LF and Ctrl-Z ends the file.
+     * A coroutine: it yields how many bytes it needs and is resumed with them, with none at the end of the file.
+     */
+    private *nextByte(stream: MsvcrtFileStream): Generator<number, number, Uint8Array> {
+        const raw = function* (): Generator<number, number, Uint8Array> {
+            if (stream.ungetChar >= 0) { const b = stream.ungetChar; stream.ungetChar = -1; return b; }
+            const data = yield 1;
+            if (!data.length) { stream.eof = true; return -1; }
+            return data[0]!;
+        };
+        if (stream.text && stream.eof) return -1;
+        const b = yield* raw();
+        if (!stream.text || b < 0) return b;
+        if (b === 0x1a) { stream.eof = true; return -1; }
+        if (b === 0x0d) {
+            const next = yield* raw();
+            if (next === 0x0a) return next;
+            if (next >= 0) stream.ungetChar = next;
+        }
+        return b;
+    }
+
+    /**
+     * Runs such a coroutine on the bytes of the stream's file. What is not resident is awaited, so it never
+     * has to pass for the end of the file.
+     */
+    private runRead(stream: MsvcrtFileStream, loop: Generator<number, number, Uint8Array>, failure: number): number | Promise<ThunkResult> {
         const vfs = System.getInstance().fileSystem;
-        const loop = readValue(this);
-        let step = loop.next(EMPTY_BYTES);
         const fail = (): number => { stream.err = true; this.setErrno(5); return failure; };
         try {
+            let step = loop.next(EMPTY_BYTES);
             while (!step.done) {
-                const data = vfs.readSync(stream.handle, step.value);
+                const data = vfs.readSync(stream.handle, step.value, "park-preferred");
                 if (data === null) {
+                    const wanted = step.value;
                     return (async (): Promise<ThunkResult> => {
                         try {
-                            while (!step.done) step = loop.next(await vfs.read(stream.handle, step.value));
-                            return { value: step.value, stackCleanup: 0 };
-                        } catch { return { value: fail(), stackCleanup: 0 }; }
+                            let next = loop.next(await vfs.read(stream.handle, wanted));
+                            while (!next.done) next = loop.next(await vfs.read(stream.handle, next.value));
+                            return { value: next.value >>> 0, stackCleanup: 0 };
+                        } catch { return { value: fail() >>> 0, stackCleanup: 0 }; }
                     })();
                 }
                 step = loop.next(data);
@@ -3480,7 +3486,6 @@ export class Msvcrt implements IModule {
             return step.value;
         } catch { return fail(); }
     }
-
     /**
      * fgetws: fgetwc until L'\n' (kept), count-1 characters, or WEOF. NULL on read error or EOF before any character; a successful line is NUL-terminated.
      */
@@ -3580,27 +3585,72 @@ export class Msvcrt implements IModule {
         const numElems = count >>> 0;
         const totalBytes = elemSize * numElems;
         if (totalBytes === 0) return 0;
+        if ((stream.handle.access & 0x80000000) === 0) { stream.err = true; this.setErrno(9); return 0; }
+        if (stream.text) return this.runRead(stream, this.readText(stream, bufPtr, totalBytes, elemSize), 0);
+        const pushed = stream.ungetChar >= 0 ? 1 : 0;
+        if (pushed) { Mem.writeUint8(bufPtr, stream.ungetChar); stream.ungetChar = -1; }
+        const wanted = totalBytes - pushed;
         const vfs = System.getInstance().fileSystem;
         const startPos = stream.handle.position;
-        const synced = vfs.readIntoSync(stream.handle, mem, bufPtr, totalBytes, "park-preferred");
-        if (synced !== null) {
-            if (LARGE_IO_TRACE_ENABLED) traceLargeRead('fread', stream.handle.path, stream.fd, startPos, totalBytes, synced);
-            return Math.floor(synced / elemSize);
-        }
+        const finish = (got: number): number => {
+            // The end of the file shows only in a read that wanted more.
+            if (got < wanted) stream.eof = true;
+            if (LARGE_IO_TRACE_ENABLED) traceLargeRead('fread', stream.handle.path, stream.fd, startPos, wanted, got);
+            return Math.floor((pushed + got) / elemSize);
+        };
+        const synced = wanted ? vfs.readIntoSync(stream.handle, mem, bufPtr + pushed, wanted, "park-preferred") : 0;
+        if (synced !== null) return finish(synced);
 
         return (async (): Promise<ThunkResult> => {
             const freshMem = Mem.getView();
             if (!freshMem) return { value: 0 };
             try {
-                const bytesRead = await vfs.readInto(stream.handle, () => Mem.getView()!, bufPtr, totalBytes);
-                if (LARGE_IO_TRACE_ENABLED) traceLargeRead('fread', stream.handle.path, stream.fd, startPos, totalBytes, bytesRead);
-                return { value: Math.floor(bytesRead / elemSize) };
+                return { value: finish(await vfs.readInto(stream.handle, () => Mem.getView()!, bufPtr + pushed, wanted)) };
             } catch {
+                stream.err = true;
                 return { value: 0 };
             }
         })();
     }
 
+    /** fread of a text stream (see nextByte for its rules), block by block; answers whole elements. */
+    private *readText(stream: MsvcrtFileStream, bufPtr: number, total: number, elemSize: number): Generator<number, number, Uint8Array> {
+        let have = 0;
+        // A CR is held back until the byte after it is known.
+        let cr = false;
+        const take = (data: Uint8Array): void => {
+            const out = new Uint8Array(data.length + 1);
+            let n = 0;
+            for (const b of data) {
+                if (cr) {
+                    cr = false;
+                    if (b === 0x0a) { out[n++] = b; continue; }
+                    out[n++] = 0x0d;
+                    if (have + n === total) { stream.ungetChar = b; break; }
+                }
+                if (b === 0x0d) cr = true;
+                else if (b === 0x1a) { stream.eof = true; break; }
+                else out[n++] = b;
+            }
+            Mem.writeBytes(bufPtr + have, out.subarray(0, n));
+            have += n;
+        };
+        if (stream.ungetChar >= 0) {
+            const pushed = stream.ungetChar;
+            stream.ungetChar = -1;
+            take(Uint8Array.of(pushed));
+        }
+        while (have < total && !stream.eof) {
+            const wanted = Math.max(1, total - have - (cr ? 1 : 0));
+            const data = yield wanted;
+            take(data);
+            if (data.length < wanted && have < total) {
+                if (cr) Mem.writeUint8(bufPtr + have++, 0x0d);
+                stream.eof = true;
+            }
+        }
+        return Math.floor(have / elemSize);
+    }
     private fwrite(bufPtr: number, size: number, count: number, filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return 0;
@@ -3632,36 +3682,12 @@ export class Msvcrt implements IModule {
         })();
     }
 
-    /**
-     * fgets' byte loop as a resumable coroutine: it YIELDS to ask for the next byte and
-     * is resumed with what was read (empty = genuine EOF). Two drivers pump the one loop —
-     * a synchronous one, and an async continuation taken over the moment a byte is not
-     * resident — so "not available synchronously" never has to masquerade as EOF, and
-     * neither does the loop have to exist twice.
-     */
-    private *fgetsLoop(
-        stream: MsvcrtFileStream,
-        bufPtr: number,
-        max: number,
-        start: number,
-    ): Generator<void, number, Uint8Array> {
-        let i = start;
+    private *readLine(stream: MsvcrtFileStream, bufPtr: number, max: number): Generator<number, number, Uint8Array> {
+        let i = 0;
         while (i < max) {
-            const data = yield;
-            if (data.length === 0) { stream.eof = true; break; }
-            let b = data[0];
-            // Text mode: Ctrl-Z (0x1A) is the end-of-file marker.
-            if (stream.text && b === 0x1a) { stream.eof = true; break; }
-            // Text mode: collapse CRLF→LF (and drop a lone trailing \r before EOF).
-            if (stream.text && b === 0x0d) {
-                const peek = yield;
-                if (peek.length === 1) {
-                    if (peek[0] === 0x0a) { b = 0x0a; } // CRLF → emit LF only
-                    else { stream.ungetChar = peek[0]; } // lone \r: keep \r, push back peeked byte
-                } else { stream.eof = true; } // \r at EOF: emit the lone \r verbatim
-            }
-            Mem.writeUint8(bufPtr + i, b);
-            i++;
+            const b = yield* this.nextByte(stream);
+            if (b < 0) break;
+            Mem.writeUint8(bufPtr + i++, b);
             if (b === 0x0a) break; // include newline, stop
         }
         if (i === 0) return 0; // EOF/nothing read → NULL
@@ -3675,42 +3701,8 @@ export class Msvcrt implements IModule {
         const n = maxChars | 0;
         if (n <= 0) return 0;
         if (n === 1) { Mem.writeUint8(bufPtr, 0); return bufPtr >>> 0; } // empty string, success
-        const max = n - 1;
-        const vfs = System.getInstance().fileSystem;
-        let i = 0;
-        // honor a pushed-back char (ungetc) first
-        if (stream.ungetChar >= 0) {
-            const c = stream.ungetChar & 0xff;
-            stream.ungetChar = -1;
-            Mem.writeUint8(bufPtr + i, c);
-            i++;
-            if (c === 0x0a) { Mem.writeUint8(bufPtr + i, 0); return bufPtr >>> 0; }
-        }
-
-        const loop = this.fgetsLoop(stream, bufPtr, max, i);
-        // Explicit type: the `while (!step.done)` narrowing must not leak into the
-        // closure below, which resumes the loop to completion.
-        let step: IteratorResult<void, number> = loop.next(EMPTY_BYTES);
-        while (!step.done) {
-            const data = vfs.readSync(stream.handle, 1, "park-preferred");
-            if (data === null) {
-                // Not resident — finish the SAME loop on the async thunk path.
-                return (async (): Promise<ThunkResult> => {
-                    let s: IteratorResult<void, number> = step;
-                    try {
-                        while (!s.done) s = loop.next(await vfs.read(stream.handle, 1));
-                    } catch {
-                        stream.err = true;
-                        return { value: 0 };
-                    }
-                    return { value: s.value >>> 0 };
-                })();
-            }
-            step = loop.next(data);
-        }
-        return step.value;
+        return this.runRead(stream, this.readLine(stream, bufPtr, n - 1), 0);
     }
-
     private ungetc(ch: number, filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;            // EOF
@@ -3769,6 +3761,7 @@ export class Msvcrt implements IModule {
         this.flushGetcBuffer(filePtr, stream.handle);
         if (this.seekHandle(stream.handle, offset, origin, this.logicalPosition(stream)) < 0) return -1;
         stream.ungetChar = -1;
+        stream.eof = false;
         this.discardWidePushback(stream);
         return 0;
     }
@@ -3797,15 +3790,9 @@ export class Msvcrt implements IModule {
     private feof_fn(filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return 1;
-        this.flushGetcBuffer(filePtr, stream.handle);
-        // Match MSVC: EOF flag is sticky once a read hits end-of-file (including text-mode
-        // Ctrl-Z in fgets). Position alone is not sufficient — a file can be fully consumed
-        // while eof is still clear until the next read attempt fails.
-        if (stream.eof) return 1;
-        // A character pushed back by ungetc/ungetwc is still unread.
-        if (stream.ungetChar >= 0 || stream.ungetWide !== undefined) return 0;
-        const size = System.getInstance().fileSystem.getFileSize(stream.handle.path);
-        return stream.handle.position >= size ? 1 : 0;
+        // Only a read that wanted more sets it: a file read to its last byte is not at its end yet,
+        // and a loop that asks here before it uses that byte must not lose it.
+        return stream.eof ? 1 : 0;
     }
 
     private ferror_fn(filePtr: number): number {
@@ -3920,6 +3907,7 @@ export class Msvcrt implements IModule {
         this.flushGetcBuffer(filePtr, stream.handle);
         System.getInstance().fileSystem.setPosition(stream.handle, Number(position), 0);
         stream.ungetChar = -1;
+        stream.eof = false;
         this.discardWidePushback(stream);
         return 0;
     }
@@ -3945,12 +3933,6 @@ export class Msvcrt implements IModule {
     private fgetc(filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1; // EOF
-        if (stream.ungetChar >= 0) {
-            const ch = stream.ungetChar;
-            stream.ungetChar = -1;
-            return ch;
-        }
-        const vfs = System.getInstance().fileSystem;
 
         // Buffered fast path for CRTs that inline getc (Borland/Watcom). The guest's
         // getc macro reads FILE->level(+0)/curp(+20) directly; we refill a CHUNK into a
@@ -3958,7 +3940,8 @@ export class Msvcrt implements IModule {
         // straight from memory with no trap until the chunk drains. One trap per chunk
         // instead of per byte — the difference between a multi-minute and a sub-second
         // decompression. Works over a sync (BufferSource) or async (BlobSource) VFS.
-        if (Msvcrt.BUFFERED_GETC && this.useRealFileStructs && stream.structPtr !== undefined) {
+        if (Msvcrt.BUFFERED_GETC && this.useRealFileStructs && stream.structPtr !== undefined && stream.ungetChar < 0) {
+            const vfs = System.getInstance().fileSystem;
             const levelOff = Msvcrt.BORLAND_FILE_LEVEL_OFF;
             const curpOff = Msvcrt.BORLAND_FILE_CURP_OFF;
             // Guest called us with bytes still buffered (rare) — serve one inline.
@@ -3976,7 +3959,7 @@ export class Msvcrt implements IModule {
             const bufPtr = stream.bufPtr;
             if (bufPtr) {
                 const fillFromChunk = (n: number): number => {
-                    if (n <= 0) return -1; // EOF
+                    if (n <= 0) { stream.eof = true; return -1; }
                     Mem.writeUint32(filePtr + curpOff, bufPtr + 1); // curp → second byte
                     Mem.writeUint32(filePtr + levelOff, (n - 1) | 0);      // level → remaining
                     return Mem.readUint8(bufPtr) ?? -1;             // return first byte
@@ -3996,25 +3979,8 @@ export class Msvcrt implements IModule {
             // malloc failed — fall through to single-byte read below.
         }
 
-        const data = vfs.readSync(stream.handle, 1, "park-preferred");
-        // null is "not resident — await it", NOT end of file. Collapsing the two reports
-        // EOF on the first cold block of a streamed bundle.
-        if (data === null) {
-            return (async (): Promise<ThunkResult> => {
-                try {
-                    const d = await vfs.read(stream.handle, 1);
-                    if (d.length === 0) { stream.eof = true; return { value: 0xffffffff }; }
-                    return { value: d[0] };
-                } catch {
-                    stream.eof = true;
-                    return { value: 0xffffffff };
-                }
-            })();
-        }
-        if (data.length === 0) { stream.eof = true; return -1; } // EOF
-        return data[0];
+        return this.runRead(stream, this.nextByte(stream), -1);
     }
-
     private fputc(ch: number, filePtr: number): number {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;

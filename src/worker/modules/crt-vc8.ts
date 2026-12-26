@@ -1,6 +1,6 @@
 /**
  * The CRT entry points VC8 (Visual Studio 2005, msvcr80) added and earlier runtimes do not
- * export: the `*_s` "secure" string family, the 64-bit integer conversions, aligned
+ * export: the `*_s` "secure" string family, aligned
  * allocation, and the FPU-state accessors. A 2005-era title links these by NAME, so a
  * missing one is not a missing feature — the import cannot be bound at all and the whole
  * image fails to load.
@@ -12,7 +12,6 @@
  * held data.
  */
 import { Mem } from "../core/memory/mem-accessor";
-import { returnInt64 } from "./crt-int64";
 import {
     setFpuControlWord, setFpuStatusWord, getFpuStatusWord, msvcStatusWordFromX87,
 } from "../core/fpu-helper";
@@ -37,11 +36,6 @@ const MAX_STR = 0x100000;
 const ALIGN_HEADER = 8;
 
 export function registerCrtVc8Exports(exports: Record<string, ThunkImplementation>, host: CrtVc8Host): void {
-    const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-
-    const return64 = (value: bigint): number => returnInt64(host.process.v86, value);
-
-
     // ---- string / character ----
 
     exports["wcsrchr"] = (_c, _m, a) => {
@@ -64,49 +58,6 @@ export function registerCrtVc8Exports(exports: Record<string, ThunkImplementatio
     exports["towlower"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toLowerCase().charCodeAt(0) & 0xffff;
     exports["towupper"] = (_c, _m, a) => String.fromCharCode((a[0] ?? 0) & 0xffff).toUpperCase().charCodeAt(0) & 0xffff;
 
-
-    /**
-     * strtoui64 over the C rules: optional sign, optional 0x/0 prefix when base is 0 or 16,
-     * and `endptr` left AT the first unconsumed character (the caller's loop depends on it
-     * moving; parking it at the start is how a tokenizer spins forever).
-     */
-    const strtou64 = (text: string, base: number): { value: bigint; consumed: number } => {
-        let i = 0;
-        while (i < text.length && /\s/.test(text[i]!)) i++;
-        let negative = false;
-        if (text[i] === "+" || text[i] === "-") { negative = text[i] === "-"; i++; }
-        let radix = base;
-        if ((radix === 0 || radix === 16) && text[i] === "0" && (text[i + 1] === "x" || text[i + 1] === "X")) {
-            radix = 16; i += 2;
-        } else if (radix === 0) {
-            radix = text[i] === "0" ? 8 : 10;
-        }
-        const start = i;
-        let value = 0n;
-        while (i < text.length) {
-            const d = digits.indexOf(text[i]!.toLowerCase());
-            if (d < 0 || d >= radix) break;
-            value = value * BigInt(radix) + BigInt(d);
-            i++;
-        }
-        if (i === start) return { value: 0n, consumed: 0 };   // no conversion
-        if (negative) value = (0x10000000000000000n - value) & 0xffffffffffffffffn;
-        return { value: value & 0xffffffffffffffffn, consumed: i };
-    };
-
-    const strto64Export = (signed: boolean): ThunkImplementation => (_c, _m, a) => {
-        const strPtr = (a[0] ?? 0) >>> 0;
-        const endPtr = (a[1] ?? 0) >>> 0;
-        const base = (a[2] ?? 0) >>> 0;
-        if (!strPtr) return return64(0n);
-        const text = host.readCString(strPtr, MAX_STR);
-        const { value, consumed } = strtou64(text, base);
-        if (endPtr) Mem.writeUint32(endPtr, (strPtr + consumed) >>> 0);
-        void signed;    // the bit pattern is identical; only the caller's reading differs
-        return return64(value);
-    };
-    exports["_strtoui64"] = strto64Export(false);
-    exports["_strtoi64"] = strto64Export(true);
 
     /**
      * Copies the text at `src` to `at` inside the buffer dst[0, size). On overflow the secure forms
