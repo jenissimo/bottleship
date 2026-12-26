@@ -115,7 +115,7 @@ export default function NetworkPanel(props: NetworkPanelProps): React.ReactEleme
               {mode === "request" && <p className={s.lead}>{networkReasonText(props.reason ?? {})} BottleShip connects to a relay server only after you choose a room.</p>}
               {mode === "panel" && remembered?.choice === "offline" && (
                 <div className={s.row}>
-                  <p className={s.hint}>You chose to keep this game offline without being asked.</p>
+                  <p className={s.hint}>This game stays offline without asking, as you chose.</p>
                   <ActionButton type="button" onClick={() => { forget(); setNotice("BottleShip will ask again the next time you start this game."); }}>Ask again</ActionButton>
                 </div>
               )}
