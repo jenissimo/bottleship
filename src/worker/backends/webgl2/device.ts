@@ -30,6 +30,8 @@ function provideConstants() {
     }
 }
 
+const RESTORE_TIMEOUT_MS = 3000;
+
 export async function createWebGL2Device(display: OffscreenCanvas, handoff = false) {
     const canvas = handoff ? new OffscreenCanvas(1, 1) : display;
     const contextGL = canvas.getContext("webgl2", {
@@ -43,14 +45,41 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
     const gl = contextGL;
     provideConstants();
     const compile = await shaderCompiler();
-    const indexed = gl.getExtension("OES_draw_buffers_indexed");
-    gl.getExtension("EXT_color_buffer_float");
-    gl.getExtension("OES_texture_float_linear");
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
-    gl.disable(gl.DITHER);
     let screen: Texture | undefined;
     let dirty = false;
+    let indexed!: OES_draw_buffers_indexed | null;
+    let scratch!: WebGLFramebuffer | null;
+    let loser!: WEBGL_lose_context | null;
+    function prepare() {
+        indexed = gl.getExtension("OES_draw_buffers_indexed");
+        loser = gl.getExtension("WEBGL_lose_context");
+        gl.getExtension("EXT_color_buffer_float");
+        gl.getExtension("OES_texture_float_linear");
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+        gl.disable(gl.DITHER);
+        scratch = gl.createFramebuffer();
+    }
+    prepare();
+    let lose: ((info: GPUDeviceLostInfo) => void) | undefined;
+    let restored = Promise.resolve();
+    let markRestored: (() => void) | undefined;
+    let destroyed = false;
+    canvas.addEventListener("webglcontextlost", (event) => {
+        event.preventDefault();
+        if (!markRestored) restored = new Promise((resolve) => (markRestored = resolve));
+        screen = undefined;
+        dirty = false;
+        lose?.({
+            reason: destroyed ? "destroyed" : "unknown",
+            message: "WebGL2 context lost",
+        } as GPUDeviceLostInfo);
+        lose = undefined;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+        markRestored?.();
+        markRestored = undefined;
+    });
     let output: ImageBitmapRenderingContext | undefined;
     const context = {
         canvas,
@@ -84,7 +113,6 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         },
     };
 
-    const scratch = gl.createFramebuffer();
     function read(src: Region) {
         const [x, y, z] = xyz(src.origin);
         gl.bindFramebuffer(gl.FRAMEBUFFER, scratch);
@@ -169,8 +197,13 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
 
     const queue = {
         submit(batches: Commands[]) {
-            if (gl.isContextLost()) throw new Error("WebGL2 context lost");
-            for (const commands of batches) for (const command of commands) command();
+            if (gl.isContextLost()) return;
+            try {
+                for (const commands of batches) for (const command of commands) command();
+            } catch (error) {
+                if (gl.isContextLost()) return;
+                throw error;
+            }
             if (dirty && screen) {
                 read({ texture: screen });
                 gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
@@ -264,9 +297,14 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
         } as Pipeline;
     }
     const scopes: GPUErrorFilter[] = [];
-    const device = {
+    const createDevice = () => ({
+        lost: new Promise<GPUDeviceLostInfo>((resolve) => (lose = resolve)),
+        destroy() {
+            destroyed = true;
+            loser?.loseContext();
+        },
         webglFrameContext: handoff ? context : undefined,
-        queue,
+        queue: { ...queue },
         limits: {
             maxTextureDimension2D: gl.getParameter(gl.MAX_TEXTURE_SIZE),
             maxTextureDimension3D: gl.getParameter(gl.MAX_3D_TEXTURE_SIZE),
@@ -310,7 +348,26 @@ export async function createWebGL2Device(display: OffscreenCanvas, handoff = fal
             const code = gl.getError();
             return code === gl.NO_ERROR ? null : new Error(`WebGL2 error 0x${code.toString(16)}`);
         },
-    };
+    });
+    const device = createDevice();
+    async function renew(): Promise<GPUDevice> {
+        if (destroyed) {
+            destroyed = false;
+            loser?.restoreContext();
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("WebGL2 context was not restored")), RESTORE_TIMEOUT_MS);
+        });
+        try {
+            await Promise.race([restored, timeout]);
+        } finally {
+            clearTimeout(timer);
+        }
+        if (gl.isContextLost()) throw new Error("WebGL2 context lost again");
+        prepare();
+        return createDevice() as unknown as GPUDevice;
+    }
     const surface = handoff ? { ...context, canvas: display } : context;
-    return { device: device as unknown as GPUDevice, context: surface as unknown as GPUCanvasContext };
+    return { device: device as unknown as GPUDevice, context: surface as unknown as GPUCanvasContext, renew };
 }

@@ -35,19 +35,26 @@ export class WebGPUBackend implements RenderBackend {
     }
 
     private webgl2 = false;
+    private renewWebGL2: (() => Promise<GPUDevice>) | null = null;
     get kind(): "webgpu" | "webgl2" { return this.webgl2 ? "webgl2" : "webgpu"; }
 
     async initializeWebGL2(canvas: OffscreenCanvas, handoff = false): Promise<void> {
         const { createWebGL2Device } = await import("../webgl2/device");
-        const { context, device } = await createWebGL2Device(canvas, handoff);
+        const { context, device, renew } = await createWebGL2Device(canvas, handoff);
+        this.renewWebGL2 = renew;
         this.webgl2 = true;
         this.context = context;
         this.format = "rgba8unorm";
+        this.useWebGL2Device(device);
+    }
+
+    private useWebGL2Device(device: GPUDevice): void {
         this.device = device;
         this.queue = device.queue;
         this.bcSupported = false;
         this.configureContext();
         this.createDeviceResources();
+        void device.lost.then((info) => this.handleDeviceLost(device, info));
     }
 
     private device: GPUDevice | null = null;
@@ -299,12 +306,18 @@ export class WebGPUBackend implements RenderBackend {
                 const wait = RECREATE_BACKOFF_MS[attempt]!;
                 if (wait > 0) await new Promise((r) => setTimeout(r, wait));
                 try {
-                    const device = await this.requestDevice();
-                    await this.adoptDevice(device);
-                    // The canvas configuration belongs to the OLD device; a swap chain is not
-                    // transferable, so it has to be configured again before getCurrentTexture.
-                    this.configureContext();
-                    this.createDeviceResources();
+                    let device: GPUDevice;
+                    if (this.renewWebGL2) {
+                        device = await this.renewWebGL2();
+                        this.useWebGL2Device(device);
+                    } else {
+                        device = await this.requestDevice();
+                        await this.adoptDevice(device);
+                        // The canvas configuration belongs to the OLD device; a swap chain is not
+                        // transferable, so it has to be configured again before getCurrentTexture.
+                        this.configureContext();
+                        this.createDeviceResources();
+                    }
                     gpuDeviceLifecycle.notifyRecreated(device);
                     return true;
                 } catch (err) {
