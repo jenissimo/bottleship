@@ -169,6 +169,7 @@ export class GuestProcessor {
     /** Until the word changes, for at most that long. Returns whether the thread may stay. */
     private sleep(word: number, seen: number, ms: number): boolean {
         const { ints, times } = this, preemptAt = (this.start.cpu + this.start.cpuFields.PREEMPT_AT) >>> 2;
+        if (Atomics.load(ints, this.control + P.SHARED)) return false;
         // The main worker changes both to stop the processor, this one first.
         if (Atomics.load(ints, preemptAt) !== P.DUE) {
             const since = times[P.ASLEEP_SINCE] = this.now();

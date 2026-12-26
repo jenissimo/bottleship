@@ -308,7 +308,7 @@ beforeEach(() => {
     scheduler.setContendedEnter(contendedEnter(stubs));
     // The loads are the policy's test. Here the thread is given.
     scheduler.assignSecondProcessor = () => {};
-    scheduler.assignedThreadId = SECOND;
+    scheduler.assignThreads([SECOND]);
     cpu.attendSecondProcessor = () => scheduler.attendSecondProcessor();
     cpu.processorNumber = second => scheduler.processorNumberOn(second);
 });
@@ -433,6 +433,42 @@ describe("two processors", () => {
         expect([result(MAIN), result(SECOND)]).toEqual([[1, 0], [1, 0]]);
     }, 60_000);
 
+    test("threads that share the second processor take turns there, and one that waits leaves it", async () => {
+        const [first, second, third] = [true, false, false].map(signaled => scheduler.createEvent(false, signaled));
+        writeTurns(1000, scheduler.createMutex(false), [[MAIN, first, second], [SECOND, second, third], [THIRD, third, first]]);
+        scheduler.assignThreads([SECOND, THIRD]);
+        const there = spyThreads();
+        start([MAIN, SECOND, THIRD]);
+        await runUntilFinished(3);
+        expect(there()).toEqual(new Set([SECOND, THIRD]));
+        expect([LOCKED, GUARDED].map(at => view.getUint32(at, true))).toEqual([3000, 3000]);
+        expect([MAIN, SECOND, THIRD].map(result)).toEqual([[1, 0], [1, 0], [1, 0]]);
+    }, 60_000);
+
+    test("two threads that both may run there compute as before, whoever has it", async () => {
+        writeProgram(50_000);
+        scheduler.assignThreads([SECOND, THIRD]);
+        const there = spyThreads();
+        start([SECOND, THIRD]);
+        await runUntilFinished(2);
+        expect(there().size).toBeGreaterThan(0);
+        expect(totals()).toEqual([100_000, 2 * Math.floor(50_000 / 16)]);
+        expect([SECOND, THIRD].map(result)).toEqual([[50_000, 50_000], [50_000, 50_000]]);
+        expect(retiredSteppedBack).toBe(false);
+    }, 60_000);
+
+    test("a thread asleep on its own processor comes back when others are to share it", async () => {
+        const event = scheduler.createEvent(false, false);
+        writeCalls(event, [{ stub: WAIT_STUB, args: [event, 60_000] }]);
+        start([SECOND]);
+        await runUntil(() => cpu.second!.waitsFor(event), "it waits there");
+        scheduler.assignThreads([SECOND, THIRD]);
+        expect([scheduler.away, cpu.second!.busy]).toEqual([null, false]);
+        scheduler.setEvent(event);
+        await runUntilFinished(1);
+        expect(result(SECOND)).toEqual([2, 0]);
+    });
+
     test("a signal that nobody has taken when its thread is called back still releases the waiting thread", async () => {
         const event = scheduler.createEvent(false, false);
         writeCalls(event, [{ stub: SET_STUB, args: [event] }]);
@@ -512,3 +548,9 @@ function spy(method: string): () => number {
     return () => { second[method] = original; return calls; };
 }
 const spyStarts = () => spy("start"), spyServed = () => spy("serve");
+/** Which threads the second processor ran. */
+function spyThreads(): () => Set<number> {
+    const second = cpu.second!, start = second.start.bind(second), ran = new Set<number>();
+    second.start = (eip, threadId) => { ran.add(threadId); start(eip, threadId); };
+    return () => { second.start = start; return ran; };
+}

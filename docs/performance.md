@@ -55,13 +55,15 @@ with the usual load, not a menu.
 
 ```ts
 await harness().setWorkerFlag("__guestProcessors", 2).openWgb("game.wgb").run();
-await harness().guestProcessors().run(); // { count: 2, secondRuns: <thread id> }
+await harness().guestProcessors().run(); // { count: 2, secondRuns: [<thread ids>] }
 ```
 
-`count: 1` means that the bundle does not run in the fast CPU mode. `secondRuns: 0` means that the
-scheduler found no second busy thread, or that moving one cost more than it gained: Windows calls
-of both threads are still handled one after the other by the main worker, so a thread that mostly
-calls Windows is better off there. `state(["threads"])` shows how the threads share the time.
+`count: 1` means that the bundle does not run in the fast CPU mode. `secondRuns` has one thread if
+several are busy, and all worthwhile small ones, which then take turns, if one thread has most of the
+work. An empty list means that the scheduler found nothing to move, or that moving it cost more than it
+gained: Windows calls of both processors are still handled one after the other by the main worker, so a
+thread that mostly calls Windows is better off there. `state(["threads"])` shows how the threads share
+the time.
 
 **If it breaks**, run the same scene with one processor first.
 

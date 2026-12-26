@@ -33,6 +33,8 @@ export const ENTER_RETRY = 18;
 export const CLOCK_SETTING = 19;
 /** Whether the thread signalled events that threads of the main worker wait for: a bit for each, by its slot in the event table. */
 export const SIGNALLED = 22;
+/** Threads take turns on the processor, so none may sleep there. */
+export const SHARED = 23;
 export const SIGNALS = 32;
 export const SIGNAL_WORDS = 64;
 /**

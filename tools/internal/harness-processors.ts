@@ -45,12 +45,12 @@ export async function compareProcessors(argv: string[], harness: () => HarnessCh
             const chain = play(harness().setWorkerFlag("__guestProcessors", processors).reload().networkConsent("offline")
                 .openWgb(options.bundle, { args: options.args, reload: false }));
             const result = await chain.sleep(options.warmup).guestProcessors().measureWindow({ ms: options.window }).shot().report().run();
-            const guest = result.named.guestProcessors as { count: number; secondRuns: number } | undefined;
+            const guest = result.named.guestProcessors as { count: number; secondRuns: number[] } | undefined;
             const measured = result.named.measureWindow as Measured | undefined;
             const crash = (result.named.report as { crash?: { reason: string } | null } | undefined)?.crash;
             const failed = crash?.reason ?? result.error?.message ?? (result.guestExited && `it ended with code ${result.guestExited.exitCode}`);
             const run: ProcessorRun = { processors, frameMs: measured?.report.tail?.meanMs ?? null, failed: failed || undefined };
-            if (processors === 2 && guest) run.second = guest.count < 2 ? "off" : guest.secondRuns ? "used" : "unused";
+            if (processors === 2 && guest) run.second = guest.count < 2 ? "off" : guest.secondRuns.length ? "used" : "unused";
             runs.push(run);
             if (measured?.sceneAfter) scenes.push(measured.sceneAfter);
             if (measured && !measured.usable) { sceneHeld = false; console.log(`  ${measured.reason}`); }

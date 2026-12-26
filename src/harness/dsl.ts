@@ -296,7 +296,7 @@ export class HarnessChain {
     apiCoverage(limit?: number): this { return this.push("apiCoverage", [limit]); }
     /** One-shot incident report: cpu + backtrace + last thunks + stubs + faults + threads. The go-to for ANY anomaly (freeze/crash/exit/black frame). */
     report(esp?: number): this { return this.push("report", [esp]); }
-    /** How many processors the guest has, and the thread that the second one runs (0: none). */
+    /** How many processors the guest has, and the threads that take turns on the second one. */
     guestProcessors(): this { return this.push("guestProcessors", []); }
     /** Guest-code invalidation COVERAGE (the gate only checks ownership): pages of
      *  executable memory whose bytes changed without a covering invalidateGuestCode since
