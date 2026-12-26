@@ -16,14 +16,15 @@ afterEach(() => { delete flags.__d3d9ConstOnlyCapture; delete flags.__d3d9Verify
 // snapshots, hashes, elision, frame pool and candidate guards are production code.
 function fixture(bump = false, relative = false) {
     const frame = new RenderFrame();
-    const vs = { analysis: { constantCount: relative ? 256 : 4 }, prog: { usesRelativeConst: relative } };
-    const ps = { analysis: { constantCount: 4, usesLegacyBumpEnv: bump }, prog: { major: 2 } };
+    const vs = { analysis: { constantCount: relative ? 256 : 4 }, prog: { usesRelativeConst: relative, samplersUsed: new Set<number>() } };
+    const ps = { analysis: { constantCount: 4, usesLegacyBumpEnv: bump, samplers: new Set([0, 1]) }, prog: { major: 2 } };
     const views = [{}, {}], samplers = Array.from({ length: 20 }, () => ({}));
     const rs = new Map<number, number>([[34, 0xff123456], [36, 0x3f800000], [37, 0x41200000], [38, 0x3f000000]]);
     const stages = new Map<number, number>();
     const d: any = Object.create(D3D9Device.prototype);
     Object.assign(d, {
         lastCaptureIndex: -1, stageWindowEpoch: 0, stageWindowBankGen: -1,
+        vsSamplerSlots: new Map(), psSamplerSlots: new Map(), activeVertexShader: 1, activePixelShader: 1,
         pipelineStateGeneration: 1, samplerStateGeneration: 1, arenaSamplerBankGeneration: 1,
         attachmentGeneration: 1, gpuResourceGeneration: 1, activeVertexDecl: 1,
         vsConstantsVersion: 1, psConstantsVersion: 1,
@@ -221,4 +222,52 @@ test('SM3 pixel sampler bias shares a pipeline and retains its exact per-draw va
     const zero = frame.drawStates[d.captureDrawState()]!;
     expect(zero.psLen).toBe(first.psLen - 16);
     expect(d.samplerShaderStatesResolved(vs, ps, 0).key).not.toBe(key);
+});
+
+describe('textures that the shader does not sample', () => {
+    function stagesFixture() {
+        const made = fixture(), { d, ps } = made;
+        const bound: (number | null)[] = Array(20).fill(null), views = Array.from({ length: 8 }, () => ({})), resolved: number[] = [];
+        const shaders: Record<number, number[]> = { 1: [0, 1], 2: [0], 3: [0, 3] };
+        delete d.fragmentStageInputsUnchanged;
+        Object.assign(d, {
+            stateTracker: { ...d.stateTracker, getTexture: (stage: number) => bound[stage < 16 ? stage : stage - 241] ?? null },
+            textures: { getView: (i: number) => views[i], isDirty: () => false },
+            getActivePsShader: () => ({ ...ps, analysis: { ...ps.analysis, samplers: new Set(shaders[d.activePixelShader]) } }),
+            resolveFragmentStageView: (stage: number) => { resolved.push(stage); return bound[stage] === null ? null : views[bound[stage]!]; },
+        });
+        const bind = (stage: number, texture: number | null) => { bound[stage] = texture; d.arenaSamplerBankGeneration++; };
+        const draw = (shader = 1) => {
+            resolved.length = 0; d.activePixelShader = shader;
+            const state = made.frame.drawStates[d.captureDrawState()]!;
+            return { textures: state.textures.map((view: any) => view === null ? null : views.indexOf(view)), samplers: state.samplers.map(Boolean), resolved: [...resolved] };
+        };
+        return { ...made, bind, draw, views };
+    }
+    const only = (...at: [number, number][]) => { const list = Array(16).fill(null); for (const [stage, view] of at) list[stage] = view; return list; };
+
+    test('stay out of the draw, with their samplers, and are not looked up', () => {
+        const { bind, draw } = stagesFixture();
+        bind(0, 0); bind(1, 1); bind(5, 5);
+        expect(draw()).toEqual({ textures: only([0, 0], [1, 1]), samplers: only([0, 1], [1, 1]).map(Boolean), resolved: [0, 1] });
+    });
+
+    test('one new texture looks up one stage', () => {
+        const { bind, draw } = stagesFixture();
+        bind(0, 0); bind(1, 1); draw();
+        bind(1, 2);
+        expect(draw()).toMatchObject({ textures: only([0, 0], [1, 2]), resolved: [1] });
+        bind(5, 5);
+        expect(draw()).toMatchObject({ textures: only([0, 0], [1, 2]), resolved: [] });
+    });
+
+    test('another shader takes its own stages, and one that comes back finds a stage as it is now', () => {
+        const { bind, draw } = stagesFixture();
+        bind(0, 0); bind(1, 1); bind(3, 3); draw(1);
+        expect(draw(2)).toMatchObject({ textures: only([0, 0]), resolved: [] });
+        expect(draw(3)).toMatchObject({ textures: only([0, 0], [3, 3]), resolved: [3] });
+        expect(draw(1)).toMatchObject({ textures: only([0, 0], [1, 1]), resolved: [] });
+        draw(2); bind(1, 4); draw(2);
+        expect(draw(1)).toMatchObject({ textures: only([0, 0], [1, 4]), resolved: [1] });
+    });
 });

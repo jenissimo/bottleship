@@ -162,7 +162,7 @@ import { resolveFfpVertexBlend } from "./ffp-vertex-blend";
 import { pixelCenterClipDx, pixelCenterClipDy, pixelCenterOffsetPx, withPixelCenterVersion } from "../pixel-center";
 import { alignUploadRange, noteUploadReason } from "../buffer-upload";
 import { PassBufferReads, SpareBuffers } from "../pass-buffer-reads";
-import { CONTENT_LANE_1, CONTENT_LANE_2, contentKeyFromLanes, mixContentLane1, mixContentLane2 } from "../shared/content-key";
+import { CONTENT_LANE_1, CONTENT_LANE_2, contentKeyFromLanes, extendContentKey, mixContentLane1, mixContentLane2 } from "../shared/content-key";
 import { FFP_IMPLEMENTED_OPS, emitFfpCombinerWgsl } from "./ffp-combiner";
 import {
     D3D9StateBlockRecorder,
@@ -223,6 +223,7 @@ import {
 /** Shared, never-mutated answer for the common "no shadow samplers bound" case: the
  *  bound-bank memo hands this out instead of allocating an empty Map for every draw. */
 const EMPTY_COMPARISON_SAMPLERS: Map<number, { clampDref?: boolean }> = new Map();
+const ALL_PIXEL_STAGES = (1 << PROG_BIND.MAX_TEX) - 1;
 // @transient(sampled views are derived from the live GPU textures that weakly key the cache)
 const depthSampleViews = new WeakMap<GPUTexture, GPUTextureView>();
 
@@ -12191,6 +12192,10 @@ export class D3D9Device {
     private stageWindowVertexVolume = -1;
     private stageWindowHasPs = false;
     private stageWindowRtGuard = -1;
+    /** The stages that the window was last handed out for, and those whose view below still belongs to its inputs. */
+    private stageWindowStages = 0;
+    private stageWindowVertexStages = 0;
+    private stageWindowResolved = 0;
     private stageWindowSampler0: GPUSampler | null = null;
     private stageWindowTextures: (GPUTextureView | null)[] = new Array(PROG_BIND.MAX_TEX).fill(null);
     /** Per fragment stage, the inputs the cached view was resolved FROM: the bound texture
@@ -12362,9 +12367,10 @@ export class D3D9Device {
             : 0;
         state.vsVersion = vs ? withPixelCenterVersion(constantsVersion, dx, dy) : 0;
         if (ps) {
+            const bankKey = this.copyProgrammableBankWithKey(
+                state.psBits, this.psConstantBits, psCVecs * 4, this.psIntegerBits, this.psBooleanMask);
+            state.psConst.fill(0, psBankLen, psLen);
             if (ps.analysis.usesLegacyBumpEnv) {
-                state.psConst.fill(0, 0, psLen);
-                this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, psCVecs * 4, this.psIntegerBits, this.psBooleanMask);
                 // LegacyBumpStage { mat: vec4(M00,M01,M10,M11), lum: vec4(scale,offset,0,0) }
                 // follows c#. See TEXBEM/TEXBEML's D3D9 formula and ps-codegen.ts.
                 for (let stage = 0; stage < FFP_MAX_STAGES; stage++) {
@@ -12376,9 +12382,6 @@ export class D3D9Device {
                     state.psConst[at + 4] = dwordAsFloat(this.getTextureStageState(stage, D3DTSS_BUMPENVLSCALE));
                     state.psConst[at + 5] = dwordAsFloat(this.getTextureStageState(stage, D3DTSS_BUMPENVLOFFSET));
                 }
-            } else {
-                state.psConst.fill(0, 0, psLen);
-                this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, psCVecs * 4, this.psIntegerBits, this.psBooleanMask);
             }
             // Programmable PS fixed-function fog tail: color followed by
             // (start, end, density, effective mode). It is appended after any bump records,
@@ -12402,7 +12405,7 @@ export class D3D9Device {
                     this.stateTracker.getRenderState(D3DRS_FOGTABLEMODE),
                 )
                 : 0;
-            state.psVersion = this.copyConstantPrefixWithKey(state.psBits, state.psBits, psLen);
+            state.psVersion = extendContentKey(bankKey, state.psBits, psBankLen, psLen);
         } else {
             const targetSize = this.getCurrentTargetSize();
             const rhwFull = this.preTransformedViewportClips(targetSize.w, targetSize.h);
@@ -12446,6 +12449,10 @@ export class D3D9Device {
         // EVERY draw, which is why decodeD3d9Sampler and resolveTextureView stay hot even
         // when every draw binds the same material. Resolve once per (bank, sampler, mask)
         // combination and copy the references out.
+        // A stage that the shaders do not sample stays null, for the executor's fallback. Games leave
+        // old textures bound there: those must not cost an upload, a copy of the target or a bind group.
+        const stages = ps ? this.pixelSamplerSlots(ps) : ALL_PIXEL_STAGES;
+        const vertexStages = vs ? this.vertexSamplerSlots(vs) >>> D3D9_PIXEL_TEXTURE_STAGE_COUNT : 0;
         // CEILING ABLATION (diagnostic only, renders the wrong textures): force the stage
         // window to hit, so the 16 view + 16 sampler resolutions are skipped while everything
         // else in the capture still runs. This isolates the stage loop from the constant copy
@@ -12460,12 +12467,14 @@ export class D3D9Device {
             && this.stageWindowVertexVolume === vertexVolumeMask
             && this.stageWindowHasPs === (ps !== null)
             && this.stageWindowRtGuard === this.attachmentGeneration
+            && this.stageWindowStages === stages && this.stageWindowVertexStages === vertexStages
             && !(globalThis as { __noD3D9KeyMemo?: boolean }).__noD3D9KeyMemo;
         d3d9PerfBackendInc(stageMemoValid ? "stageWindowHits" : "stageWindowMisses");
         if (stageMemoValid) {
             for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
-                state.textures[stage] = this.stageWindowTextures[stage] ?? null;
-                state.samplers[stage] = this.stageWindowSamplers[stage] ?? null;
+                const sampled = ((stages >> stage) & 1) !== 0;
+                state.textures[stage] = sampled ? this.stageWindowTextures[stage] ?? null : null;
+                state.samplers[stage] = sampled ? this.stageWindowSamplers[stage] ?? null : null;
             }
             for (let n = 0; n < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; n++) {
                 state.vertexTextures[n] = this.stageWindowVertexTextures[n] ?? null;
@@ -12489,69 +12498,54 @@ export class D3D9Device {
             && this.stageWindowHasPs === (ps !== null)
             && this.stageWindowRtGuard === this.attachmentGeneration
             && !(globalThis as { __noD3D9StagePartial?: boolean }).__noD3D9StagePartial;
+        const known = stagePartialValid ? this.stageWindowResolved : 0;
+        const verify = !!(globalThis as { __d3d9VerifyStagePartial?: boolean }).__d3d9VerifyStagePartial;
+        const samplerStages = ps ? PROG_BIND.MAX_TEX : this.activeStageCount();
+        let reused = 0, resolved = 0;
         for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
+            if (((stages >> stage) & 1) === 0) {
+                state.textures[stage] = null;
+                state.samplers[stage] = null;
+                continue;
+            }
             const ti = this.stateTracker.getTexture(stage);
-            if (stagePartialValid && this.fragmentStageInputsUnchanged(stage, ti)) {
-                const reused = this.stageWindowTextures[stage] ?? null;
+            if (((known >> stage) & 1) !== 0 && this.fragmentStageInputsUnchanged(stage, ti)) {
+                const view = this.stageWindowTextures[stage] ?? null;
                 // Differential: resolve the stage the long way and compare. A reuse that answers
                 // with a different view is a silent wrong texture, which nothing downstream can
                 // see — the frame still submits and still looks like a frame.
-                if ((globalThis as { __d3d9VerifyStagePartial?: boolean }).__d3d9VerifyStagePartial
-                    && this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask) !== reused) {
+                if (verify && this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask) !== view) {
                     d3d9PerfBackendInc("stageReuseMismatch");
                 }
-                state.textures[stage] = reused;
-                d3d9PerfBackendInc("stageReuse");
-                continue;
+                state.textures[stage] = view;
+                reused++;
+            } else {
+                state.textures[stage] = this.stageWindowTextures[stage] = this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask);
+                this.stageWindowSrcTex[stage] = ti ?? -1;
+                this.stageWindowSrcView[stage] = ti !== null && !this.isVolumeIndex(ti)
+                    ? this.textures.getView(ti) ?? null
+                    : null;
+                resolved++;
             }
-            d3d9PerfBackendInc("stageResolve");
-            state.textures[stage] = this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask);
-            this.stageWindowSrcTex[stage] = ti ?? -1;
-            this.stageWindowSrcView[stage] = ti !== null && !this.isVolumeIndex(ti)
-                ? this.textures.getView(ti) ?? null
-                : null;
-        }
-
-        // Binding 2 remains stage 0; later PS stages use the sampler window. Resolve each from
-        // the game's D3DSAMP_* state via the shared DxSamplerCache (not a hardcoded linear).
-        state.sampler = this.resolveStageSampler(0, (comparisonMask & 1) !== 0);
-        // Programmable PS samples address each declared stage independently. Keep the full
-        // stage snapshot here; the executor already binds the array into the sampler window.
-        const samplerStages = ps ? PROG_BIND.MAX_TEX : this.activeStageCount();
-        for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
-            state.samplers[stage] = stage < samplerStages
+            // From the game's D3DSAMP_* state, through the shared DxSamplerCache.
+            state.samplers[stage] = this.stageWindowSamplers[stage] = stage < samplerStages
                 ? this.resolveStageSampler(stage, ((comparisonMask >> stage) & 1) !== 0)
                 : null;
         }
-        for (let n = 0; n < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; n++) {
-            const stage = D3D9_VERTEX_TEXTURE_SAMPLER_BASE + n;
-            const ti = this.stateTracker.getTexture(stage);
-            state.vertexSamplers[n] = this.resolveStageSampler(stage);
-            const stageIsVolume = ((vertexVolumeMask >> n) & 1) !== 0;
-            if (ti === null || this.isTextureConflictingWithActiveRt(ti)) {
-                state.vertexTextures[n] = null;
-                continue;
-            }
-            if (stageIsVolume) {
-                state.vertexTextures[n] = this.isVolumeIndex(ti) ? this.resolveVolumeTextureView(ti) : null;
-                continue;
-            }
-            if (this.isVolumeIndex(ti) || this.textures.isCubeMap(ti)) {
-                state.vertexTextures[n] = null;
-                continue;
-            }
-            this.ensureTexture(ti);
-            state.vertexTextures[n] = this.resolveTextureView(stage, ti, false);
-        }
+        d3d9PerfBackendAdd("stageReuse", reused);
+        d3d9PerfBackendAdd("stageResolve", resolved);
 
-        for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
-            this.stageWindowTextures[stage] = state.textures[stage] ?? null;
-            this.stageWindowSamplers[stage] = state.samplers[stage] ?? null;
-        }
+        // Binding 2 remains stage 0; later PS stages use the sampler window.
+        state.sampler = this.resolveStageSampler(0, (comparisonMask & 1) !== 0);
         for (let n = 0; n < D3D9_VERTEX_TEXTURE_SAMPLER_COUNT; n++) {
-            this.stageWindowVertexTextures[n] = state.vertexTextures[n] ?? null;
-            this.stageWindowVertexSamplers[n] = state.vertexSamplers[n] ?? null;
+            const sampled = ((vertexStages >> n) & 1) !== 0;
+            state.vertexTextures[n] = this.stageWindowVertexTextures[n] = sampled ? this.resolveVertexStageView(n, vertexVolumeMask) : null;
+            state.vertexSamplers[n] = this.stageWindowVertexSamplers[n] = sampled
+                ? this.resolveStageSampler(D3D9_VERTEX_TEXTURE_SAMPLER_BASE + n) : null;
         }
+        this.stageWindowStages = stages;
+        this.stageWindowVertexStages = vertexStages;
+        this.stageWindowResolved = known | stages;
         this.stageWindowSampler0 = state.sampler ?? null;
         this.stageWindowBankGen = this.arenaSamplerBankGeneration;
         this.stageWindowSamplerGen = this.samplerStateGeneration;
@@ -12591,9 +12585,10 @@ export class D3D9Device {
         }
         if (this.lastCapturePsVersion !== this.psConstantsVersion) {
             const cLen = Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) * 4;
-            this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, cLen,
+            const bankKey = this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, cLen,
                 this.psIntegerBits, this.psBooleanMask);
-            state.psVersion = this.copyConstantPrefixWithKey(state.psBits, state.psBits, state.psLen);
+            state.psVersion = extendContentKey(bankKey, state.psBits,
+                cLen + SHADER_INTEGER_REGISTER_COUNT * 4 + SHADER_BOOLEAN_BANK_BYTES / 4, state.psLen);
         }
         state.cubeMask = previous.cubeMask;
         state.volumeMask = previous.volumeMask;
@@ -12805,6 +12800,16 @@ export class D3D9Device {
         return (stageIsCube === this.textures.isCubeMap(ti))
             ? this.resolveTextureView(stage, ti, stageIsCube)
             : null;
+    }
+
+    private resolveVertexStageView(n: number, vertexVolumeMask: number): GPUTextureView | null {
+        const stage = D3D9_VERTEX_TEXTURE_SAMPLER_BASE + n;
+        const ti = this.stateTracker.getTexture(stage);
+        if (ti === null || this.isTextureConflictingWithActiveRt(ti)) return null;
+        if (((vertexVolumeMask >> n) & 1) !== 0) return this.isVolumeIndex(ti) ? this.resolveVolumeTextureView(ti) : null;
+        if (this.isVolumeIndex(ti) || this.textures.isCubeMap(ti)) return null;
+        this.ensureTexture(ti);
+        return this.resolveTextureView(stage, ti, false);
     }
 
     private resolveStageSampler(stage: number, comparison = false): GPUSampler | null {

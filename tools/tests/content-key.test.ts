@@ -2,7 +2,7 @@
  *  the words, so two blocks with one key draw with each other's constants. */
 
 import { expect, test } from "bun:test";
-import { contentKeyOfWords } from "../../src/worker/backends/webgpu/shared/content-key";
+import { contentKeyOfWords, extendContentKey } from "../../src/worker/backends/webgpu/shared/content-key";
 import { withPixelCenterVersion } from "../../src/worker/backends/webgpu/pixel-center";
 
 const ROUND = [0, 1, -1, 2, 0.5, 0.25, 0.75, 0.125, 0.625, 0.0625, 128, 1024];
@@ -34,4 +34,15 @@ test("viewports of round sizes keep their versions apart", () => {
     const sizes = [32, 64, 128, 256, 512, 1024, 2048, 4096], keys = new Set<number>();
     for (const w of sizes) for (const h of sizes) keys.add(withPixelCenterVersion(12345, 1 / w, -1 / h));
     expect(keys.size).toBe(sizes.length ** 2);
+});
+
+test("a key that is extended tells apart both what it had and what is added", () => {
+    const keys = new Set<number>(), bases = [contentKeyOfWords(words.fill(0), 4), contentKeyOfWords(words.fill(1), 4)];
+    for (const base of bases) for (const a of ROUND) for (const b of ROUND) for (const c of ROUND) {
+        floats.set([a, b, c], 4);
+        keys.add(extendContentKey(base, words, 4, 7));
+    }
+    expect(keys.size).toBe(2 * ROUND.length ** 3);
+    for (const key of keys) expect(Number.isSafeInteger(key) && key >= 0).toBe(true);
+    expect(extendContentKey(bases[0]!, words, 4, 6)).not.toBe(extendContentKey(bases[0]!, words, 4, 7));
 });

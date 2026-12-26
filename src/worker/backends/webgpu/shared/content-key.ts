@@ -35,3 +35,14 @@ export function contentKeyOfWords(words: Uint32Array, count: number): number {
     }
     return contentKeyFromLanes(h1, h2);
 }
+
+/** The key of a run already keyed, followed by words[from..to): the first part is not walked again. */
+export function extendContentKey(key: number, words: Uint32Array, from: number, to: number): number {
+    let h1 = mixContentLane1(CONTENT_LANE_1, (key / 0x100000000) | 0), h2 = mixContentLane2(CONTENT_LANE_2 ^ (to - from), key | 0);
+    for (let i = from; i < to; i++) {
+        const word = words[i]!;
+        h1 = mixContentLane1(h1, word);
+        h2 = mixContentLane2(h2, word);
+    }
+    return contentKeyFromLanes(h1, h2);
+}
