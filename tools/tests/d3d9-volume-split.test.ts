@@ -26,11 +26,14 @@ function device(uploads: Upload[]): any {
         backend: {
             getDevice: () => ({ createTexture: () => ({ createView: () => ({}), destroy: () => {} }) }),
             getQueue: () => ({ writeTexture: (target: any, bytes: Uint8Array, layout: any, size: any) => {
-                const tight: number[] = [];
-                for (let row = 0; row < size.height; row++) {
-                    tight.push(...bytes.subarray(row * layout.bytesPerRow, row * layout.bytesPerRow + size.width * 4));
+                for (let z = 0; z < size.depthOrArrayLayers; z++) {
+                    const tight: number[] = [];
+                    for (let row = 0; row < size.height; row++) {
+                        const at = (z * layout.rowsPerImage + row) * layout.bytesPerRow;
+                        tight.push(...bytes.subarray(at, at + size.width * 4));
+                    }
+                    uploads.push({ level: target.mipLevel, z, bytes: tight });
                 }
-                uploads.push({ level: target.mipLevel, z: target.origin.z, bytes: tight });
             } }),
         },
     });
