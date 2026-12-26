@@ -30,7 +30,7 @@ let view: DataView;
 
 /** The shared DirectDraw executor, which a Direct3D 8 device without a twin draws through. */
 const executor = () => ({
-    setFfpFilterVocabulary() {}, setGuestRequestedMsaa() {}, setBytesSource() {}, flush() {}, invalidateSurfaceCache() {},
+    setFfpFilterVocabulary() {}, setWaitingDraws() {}, setGuestRequestedMsaa() {}, setBytesSource() {}, flush() {}, invalidateSurfaceCache() {},
 });
 
 beforeEach(() => {

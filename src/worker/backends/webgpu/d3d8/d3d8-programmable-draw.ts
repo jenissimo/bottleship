@@ -3,6 +3,7 @@
  */
 
 import type { DirectDrawSurfaceState } from "../../../modules/ddraw/com-objects";
+import type { QueueWriteGuard } from "../shared/queue-write-guard";
 import {
     D3DCULL_CCW,
     D3DCULL_CW,
@@ -137,7 +138,7 @@ function copyPrefix(dst: Float32Array, src: Float32Array, n: number): void {
     for (let i = 0; i < n; i++) dst[i] = src[i]!;
 }
 
-export class D3D8ProgrammableRenderer {
+export class D3D8ProgrammableRenderer implements QueueWriteGuard {
     private commandRecorder = new D3D9CommandRecorder(new RenderFramePool(2));
     private backendExecutor: D3D9BackendExecutor;
     private progPipelineCache = new Map<string, number>();
@@ -157,8 +158,34 @@ export class D3D8ProgrammableRenderer {
     private readonly viewportScratch: SanitizedViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
     private readonly drawViewportScratch: DrawViewport = { x: 0, y: 0, width: 0, height: 0, minZ: 0, maxZ: 1 };
 
-    constructor(private backend: WebGPUBackend) {
+    /** Which batch of draws last sampled a texture. */
+    private readonly sampledInBatch = new WeakMap<GPUTexture, number>();
+    private batch = 0;
+    /** The textures of the coming draw, up to date (see syncTextures). */
+    private readonly stageSurfaces: (DirectDrawSurfaceState | null)[] = new Array(PROG_BIND.MAX_TEX).fill(null);
+
+    /** `submitBatch` submits the waiting draws in their place among the other work of the device. */
+    constructor(private backend: WebGPUBackend, private readonly submitBatch: () => void) {
         this.backendExecutor = new D3D9BackendExecutor(backend);
+    }
+
+    /** An upload reaches the queue at once, so the waiting draws go first if they sample `texture`. */
+    beforeQueueWrite(texture: GPUTexture): void {
+        if (this.commandRecorder.hasWork() && this.sampledInBatch.get(texture) === this.batch) this.submitBatch();
+    }
+
+    /**
+     * Uploads what changed in the bound textures. It may submit the waiting draws, so it comes before
+     * anything of the next draw is recorded or its buffers are noted as read.
+     */
+    syncTextures(adapter: D3D8DeviceAdapter, renderer: DDrawWebGPUExecutor): void {
+        for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
+            // stageTexForDraw drops a texture that IS the active render target
+            // (WebGPU forbids sampling the pass's own color attachment).
+            const surface = adapter.stageTexForDraw(stage);
+            this.stageSurfaces[stage] = surface;
+            if (surface) renderer.syncSurfaceFromMemory(surface);
+        }
     }
 
     /** Device loss — driven by the adapter that owns this renderer, not registered separately,
@@ -328,15 +355,6 @@ export class D3D8ProgrammableRenderer {
                 out[ffpStageOffset(s) + 4 + 2] = 1;
             }
         }
-    }
-
-    private ensureTextureSurface(
-        renderer: DDrawWebGPUExecutor,
-        surface: DirectDrawSurfaceState | null,
-    ): GPUTextureView | null {
-        if (!surface) return null;
-        renderer.syncSurfaceFromMemory(surface);
-        return surface.gpuTextureView ?? null;
     }
 
     /** Shader-module validation is asynchronous in WebGPU. Do not leave a rejected build in
@@ -543,7 +561,6 @@ export class D3D8ProgrammableRenderer {
     captureDrawState(
         adapter: D3D8DeviceAdapter,
         shaders: D3D8ShaderRegistry,
-        renderer: DDrawWebGPUExecutor,
     ): number {
         const vsObj = shaders.getActiveVs();
         const psObj = shaders.getActivePs();
@@ -627,9 +644,9 @@ export class D3D8ProgrammableRenderer {
         if (device && !this.samplerCache) this.samplerCache = new DxSamplerCache(device);
 
         for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
-            // stageTexForDraw drops a texture that IS the active render target
-            // (WebGPU forbids sampling the pass's own color attachment).
-            state.textures[stage] = this.ensureTextureSurface(renderer, adapter.stageTexForDraw(stage));
+            const surface = this.stageSurfaces[stage];
+            state.textures[stage] = surface?.gpuTextureView ?? null;
+            if (surface?.gpuTexture) this.sampledInBatch.set(surface.gpuTexture, this.batch);
         }
         // Per-stage sampler decode, mirroring d3d9-device.ts's resolveStageSampler: state.sampler
         // is the PROG_BIND.SAMPLER fallback binding (stage 0), state.samplers[] is what the
@@ -706,6 +723,7 @@ export class D3D8ProgrammableRenderer {
         if (!this.commandRecorder.hasWork()) return;
 
         const frame = this.commandRecorder.finalize();
+        this.batch++;
         const rt = adapter.activeRenderTarget;
         const renderer = adapter.renderer;
 

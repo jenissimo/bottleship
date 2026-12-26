@@ -137,7 +137,7 @@ function fakeRenderer(results: number[][]) {
         hasPendingWork: () => draws.length > 0,
         pipeline: 0,
         resolveProgrammablePipeline() { return this.pipeline; },
-        captureDrawState: () => 0, drawViewport: () => undefined,
+        syncTextures() {}, captureDrawState: () => 0, drawViewport: () => undefined,
         getCommandRecorder: () => recorder,
         flush() {
             for (const run of draws) { fetched = []; run(); results.push(fetched); }

@@ -4355,10 +4355,19 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         if (!this.currentEncoder) this.currentEncoder = this.device.createCommandEncoder();
     }
 
+    /** Draws of the same device that wait outside this executor: the shader batch of Direct3D 8. */
+    private waitingDraws: QueueWriteGuard | null = null;
+
+    setWaitingDraws(draws: QueueWriteGuard): void {
+        this.waitingDraws = draws;
+    }
+
     /** QueueWriteGuard: a queue-level write to `texture` must not run ahead of recorded work that uses it. */
     beforeQueueWrite(texture: GPUTexture): void {
         // The bisecting switch turns off every early submit, this one included.
-        if (this.debugFlags.disableTextureOverwriteSubmit || !this.hasRecordedWork()) return;
+        if (this.debugFlags.disableTextureOverwriteSubmit) return;
+        this.waitingDraws?.beforeQueueWrite(texture);
+        if (!this.hasRecordedWork()) return;
         if (this.textureEpochs.get(texture) !== this.encoderEpoch) return;
         this.renderStats.queueWriteSubmits++;
         if (this.opLogArmed > 0) this.opLog(`SUBMIT-BEFORE-WRITE epoch=${this.encoderEpoch}`);

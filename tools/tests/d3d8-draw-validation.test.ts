@@ -57,6 +57,7 @@ function withProgrammableLink(a: D3D8DeviceAdapter): D3D8DeviceAdapter {
         programmable: {
             hasPendingWork: () => false, flush() {},
             resolveProgrammablePipeline: () => pipelineId,
+            syncTextures() {},
             captureDrawState: () => 0,
             drawViewport: () => ({ x: 0, y: 0, width: 64, height: 64, minZ: 0, maxZ: 1 }),
             getCommandRecorder: () => ({ recordDraw() { progDraws++; }, recordDrawIndexed() { progDraws++; }, registerPooledBuffer() {} }),
