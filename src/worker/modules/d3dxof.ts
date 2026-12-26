@@ -7,6 +7,7 @@ import { readGuidFromMem } from '../core/com/typelib/typelib-types';
 import { System } from '../core/system';
 import { readXBinary } from './d3dxof/x-binary';
 import { readXTemplates, type XTemplate } from './d3dxof/x-templates';
+import { isXText, readXTemplateText } from './d3dxof/x-template-text';
 import { readXText, xGuidKey, type XDataObject } from './d3dxof/x-text';
 import { savestateParticipants, savestatesEnabled } from '../savestate/participant';
 import type { SaveValue } from '../savestate/value-codec';
@@ -119,7 +120,7 @@ export class D3dxof implements IModule {
         }
         if(kind==='file'&&method==='RegisterTemplates'){
             const ptr=a(1),size=a(2);if(!this.valid(ptr,size))return BADVALUE;
-            try{const parsed=readXTemplates(readXBinary(this.process.getCurrentMemory().slice(ptr,ptr+size)));for(const [k,v] of parsed)state.templates!.set(k,v);return 0;}
+            try{const raw=this.process.getCurrentMemory().slice(ptr,ptr+size);const parsed=readXTemplates(isXText(raw)?readXTemplateText(raw):readXBinary(raw));for(const [k,v] of parsed)state.templates!.set(k,v);return 0;}
             catch{return PARSEERROR;}
         }
         if(kind==='file'&&method==='CreateEnumObject')return this.createEnum(state,a(1),a(2),a(3)).catch(() => PARSEERROR);
