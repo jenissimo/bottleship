@@ -210,6 +210,16 @@ describe("SRW lock stubs", () => {
     }
 });
 
+test("a thread that was blocked tries again from its stub, with the slot above its return address in use meanwhile", () => {
+    for (const [stub, before, after] of [
+        [stubs.reacquireExclusiveStub, 0, 1], [stubs.reacquireSharedStub, 0, 0x11], [stubs.reacquireSharedStub, 0x11, 0x21],
+    ] as const) {
+        view.setUint32(WORD, before, true);
+        expect(run(stub, [0xbad, WORD]).trapped).toEqual([]);
+        expect(view.getUint32(WORD, true)).toBe(after);
+    }
+});
+
 describe("Interlocked and pseudo-handle stubs", () => {
     const VALUES = [0, 1, 0x7fffffff, 0x80000000, 0xffffffff];
     test("each operation leaves the word and the answer the handler does", () => {

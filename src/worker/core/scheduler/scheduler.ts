@@ -2445,6 +2445,8 @@ export class Scheduler {
     private second: SecondProcessor | null = null;
     /** Where a thread that was blocked on a critical section tries again, 0 if the section is handed over to it. */
     private sectionRetry = 0;
+    /** The same for an SRW lock. */
+    private srwRetry = { exclusive: 0, shared: 0 };
     /** The threads that may run there, one at a time. */
     private assigned: readonly number[] = [];
     /** The one that the processor has: READY for everybody else, and in no run queue. */
@@ -2482,10 +2484,13 @@ export class Scheduler {
         else this.second?.addHomeRange(base, end);
     }
 
-    setContendedEnter({ trap, retry, blockedRetry }: { trap: number; retry: number; blockedRetry: number }): void {
+    setContendedEnter({ trap, retry, blockedRetry, srwRetry }: {
+        trap: number; retry: number; blockedRetry: number; srwRetry: { exclusive: number; shared: number };
+    }): void {
         if (!this.second) return;
         this.second.setContendedEnter(trap, retry);
         this.sectionRetry = blockedRetry;
+        this.srwRetry = srwRetry;
     }
 
     /** The main CPU is between two guest instructions, with the current thread in its registers. */
@@ -4009,7 +4014,10 @@ export class Scheduler {
         return true;
     }
 
-    /** For a lock found taken. True: it is this thread's now. False: the thread is parked until it is. */
+    /**
+     * For a lock found taken. True: it is this thread's now. False: the thread is parked until it is, or,
+     * with a second processor, until it tries again: see waitForCriticalSection.
+     */
     enterSrwLockWithContext(
         lockPtr: number,
         wantExclusive: boolean,
@@ -4031,8 +4039,16 @@ export class Scheduler {
         }
 
         const context = createPostReturnContext(returnAddr, postReturnEsp, callerCtx, 0);
+        const retry = wantExclusive ? this.srwRetry.exclusive : this.srwRetry.shared;
+        if (retry) {
+            // Below the call's own return address, whose slot the thread parks through.
+            context.eip = retry;
+            context.esp = (postReturnEsp - 12) >>> 0;
+            guardStackWrite(context.esp, 4, 'sched:srwRetry', returnAddr);
+            Mem.writeUint32(context.esp, returnAddr);
+        }
         this.blockThread(
-            thread, WaitReason.SRW_LOCK, [waitEvent], false, null, false, lockPtr, context, wantExclusive,
+            thread, WaitReason.SRW_LOCK, [waitEvent], false, null, false, retry ? 0 : lockPtr, context, wantExclusive,
         );
 
         if (!this.hasOtherRunnableThreads(thread.id)) {
