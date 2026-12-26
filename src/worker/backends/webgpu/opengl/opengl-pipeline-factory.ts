@@ -29,6 +29,12 @@ export interface OpenGLPipelineConfig {
     stencilZPass: number;
 }
 
+export function polygonOffsetDepthBias(units: number): number {
+    if (!Number.isFinite(units)) return 0;
+    const rounded = Math.round(Math.abs(units));
+    return units < 0 ? Math.max(-2147483648, 0 - rounded) : Math.min(2147483647, rounded);
+}
+
 export function pipelineConfigKey(cfg: OpenGLPipelineConfig): string {
     return `${cfg.topology}|${+cfg.blendEnabled}|${cfg.blendSrc}|${cfg.blendDst}|${+cfg.depthTest}|${+cfg.depthWrite}|${cfg.depthFunc}|${cfg.depthBias ?? 0}|${cfg.depthBiasSlopeScale ?? 0}|${+cfg.cullEnabled}|${cfg.cullFace}|${cfg.frontFace}|${+cfg.colorMaskR}|${+cfg.colorMaskG}|${+cfg.colorMaskB}|${+cfg.colorMaskA}|${+cfg.stencilTest}|${cfg.stencilFunc}|${cfg.stencilMask}|${cfg.stencilWriteMask}|${cfg.stencilFail}|${cfg.stencilZFail}|${cfg.stencilZPass}`;
 }
