@@ -50,7 +50,7 @@ function dispatcher() {
             if (client!.ship?.(new Uint8Array(bytes), bytes)) return;
             client!.replayBegin();
             try {
-                for (const rec of batch) handler!(rec, new Uint32Array(rec.buffer), 0);
+                for (const rec of batch) { handler!(rec, new Uint32Array(rec.buffer), 0); rec.fill(0xee); }
             } finally {
                 client!.replayEnd();
             }

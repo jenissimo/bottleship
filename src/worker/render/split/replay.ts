@@ -102,7 +102,8 @@ export class SplitReplayer {
             expected = dec.value();
             const argc = dec.value() as number;
             args = new Array(argc);
-            for (let i = 0; i < argc; i++) args[i] = dec.value();
+            const borrow = twin.splitBorrowedBytes?.has(name) === true;
+            for (let i = 0; i < argc; i++) args[i] = dec.value(borrow);
         } catch (e) {
             this.noteError(name, e, category);
             return;

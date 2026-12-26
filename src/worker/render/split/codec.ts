@@ -229,7 +229,9 @@ export class SplitDecoder {
 
     private u32(): number { const v = this.dv.getUint32(this.pos, true); this.pos += 4; return v; }
 
-    value(): unknown {
+    /** `borrowBytes`: a Uint8Array answers as a view of the record, not a copy (see
+     *  SplitDevice.splitBorrowedBytes). */
+    value(borrowBytes = false): unknown {
         const t = this.u8[this.pos++];
         switch (t) {
             case T_UNDEFINED: return undefined;
@@ -252,6 +254,11 @@ export class SplitDecoder {
             case T_TYPED: {
                 const Ctor: TypedCtor = TYPED_CTORS[this.u8[this.pos++]];
                 const n = this.u32();
+                if (borrowBytes && Ctor === Uint8Array) {
+                    const view = this.u8.subarray(this.pos, this.pos + n);
+                    this.pos += n;
+                    return view;
+                }
                 const copy = this.u8.slice(this.pos, this.pos + n);
                 this.pos += n;
                 return new Ctor(copy.buffer, 0, n / Ctor.BYTES_PER_ELEMENT);

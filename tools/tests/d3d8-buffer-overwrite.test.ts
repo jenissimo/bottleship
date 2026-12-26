@@ -100,7 +100,7 @@ function splitQueue() {
         executeWbufQueue: () => {
             const batch = queue.splice(0);
             client.replayBegin();
-            try { for (const rec of batch) handler(rec, new Uint32Array(rec.buffer), 0); } finally { client.replayEnd(); }
+            try { for (const rec of batch) { handler(rec, new Uint32Array(rec.buffer), 0); rec.fill(0xee); } } finally { client.replayEnd(); }
         },
     };
 }

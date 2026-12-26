@@ -54,7 +54,7 @@ function dispatcher() {
         executeWbufQueue: () => {
             const c = clients[clients.length - 1]!;
             c.replayBegin();
-            try { for (const b of queue.splice(0)) handler!(b, new Uint32Array(b.buffer), 0); } finally { c.replayEnd(); }
+            try { for (const b of queue.splice(0)) { handler!(b, new Uint32Array(b.buffer), 0); b.fill(0xee); } } finally { c.replayEnd(); }
         },
         setWbufSplitClient: (c: never) => { clients.push(c); },
     };

@@ -78,7 +78,7 @@ function stream(front: any, twin: any) {
             volumeTextureResources.delete(PTR);
             client.replayBegin();
             try {
-                for (const packet of packets.splice(0)) handler(packet, new Uint32Array(packet.buffer), 0);
+                for (const packet of packets.splice(0)) { handler(packet, new Uint32Array(packet.buffer), 0); packet.fill(0xee); }
             } finally {
                 client.replayEnd();
                 if (original) volumeTextureResources.set(PTR, original);

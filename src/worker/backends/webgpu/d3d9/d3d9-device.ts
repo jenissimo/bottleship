@@ -737,6 +737,12 @@ export function d3d9BufferAlignment(): number {
     return v === 8 || v === 32 ? v : 16;
 }
 
+/** See SplitDevice.splitBorrowedBytes. unlockCubeFaceBytes is not here: it keeps its bytes. */
+// @transient(constant table)
+const BORROWED_BYTES: ReadonlySet<string> = new Set([
+    "unlockVertexBufferBytes", "unlockIndexBufferBytes", "unlockTextureBytes", "setVolumeTextureLevelBytes",
+]);
+
 export class D3D9Device {
     /** Set when the parent interface is IDirect3D9Ex; Ex reset/pool rules follow the parent. */
     public isExtended = false;
@@ -4666,6 +4672,8 @@ export class D3D9Device {
         return this.memory.subarray(start, start + range.size);
     }
 
+    get splitBorrowedBytes(): ReadonlySet<string> { return BORROWED_BYTES; }
+
     unlockVertexBufferBytes(vbPtr: number, bytes: Uint8Array | null): number {
         const index = this.vertexBuffers.getIndex(vbPtr);
         if (index !== null && bytes) this.vertexBuffers.unlockFromBytes(index, bytes);
@@ -4704,7 +4712,7 @@ export class D3D9Device {
             const key = `${texPtr}:${level}`;
             if (!this.mipLevelLocks.delete(key)) return 0;
             if (readOnly || !bytes) return 0;
-            this.mipLevelData.set(key, bytes);
+            this.mipLevelData.set(key, bytes.slice());
             if (!noDirtyUpdate) this.textures.noteLevelWritten(index, level);
             this.arenaSamplerBankGeneration++;
             return 0;

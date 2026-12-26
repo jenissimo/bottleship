@@ -334,6 +334,12 @@ export function createD3D8DefaultTextureStates(): Int32Array {
 // @transient(constant table)
 const HANDOFF_FORMATS: ReadonlySet<GPUTextureFormat> = new Set<GPUTextureFormat>(["bgra8unorm", "rgba8unorm", "rgba16float"]);
 
+/** See SplitDevice.splitBorrowedBytes: all of these copy into the twin's storage. */
+// @transient(constant table)
+const BORROWED_BYTES: ReadonlySet<string> = new Set([
+    "unlockGeometryBufferBytes", "syncGeometryBufferBytes", "unlockTextureBytes", "renderSurfaceWriteBytes", "surfaceWrittenBytes",
+]);
+
 export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, SplitDevice {
     readonly suppressGdiOverlay = true;
 
@@ -1884,6 +1890,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             if (captured) visit(range.kind, range.ptr, captured.start, captured.bytes);
         }
     }
+
+    get splitBorrowedBytes(): ReadonlySet<string> { return BORROWED_BYTES; }
 
     /** Twin: a buffer's bytes as the front's Unlock published them, then that Unlock. */
     unlockGeometryBufferBytes(kind: "vb" | "ib", ptr: number, start: number, bytes: Uint8Array): void {
