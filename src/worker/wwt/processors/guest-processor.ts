@@ -195,6 +195,8 @@ export class GuestProcessor {
     private takeAnswer(): void {
         const missing = this.ints[this.control + P.TABLE_LENGTH] - this.table.length;
         if (missing > 0) this.table.grow(missing, this.missEntry);
+        const released = Atomics.load(this.ints, this.control + P.RELEASED);
+        if (released) this.release(released);
         const setting = this.ints[this.control + P.CLOCK_SETTING];
         if (setting !== this.clockSetting) {
             this.clockSetting = setting;
@@ -203,6 +205,18 @@ export class GuestProcessor {
         }
         // The main worker read its clock before it answered, so this one never runs ahead of it.
         this.clockOffset = Math.max(this.clockOffset, this.times[P.ANSWERED_AT] - performance.now());
+    }
+
+    /** Drops translations that are gone for good. No address leads to them any more. */
+    private release(count: number): void {
+        const { ints, control } = this;
+        for (let at = control + P.RELEASES, end = at + 2 * count; at < end; at += 2) {
+            const first = ints[at], slots = ints[at + 1];
+            const image = this.images.findIndex(image => image.firstSlot === first);
+            if (image >= 0) this.images.splice(image, 1);
+            for (let slot = first; slot < first + slots; slot++) this.table.set(slot, this.missEntry);
+        }
+        Atomics.store(ints, control + P.RELEASED, 0);
     }
 
     private now(): number {
