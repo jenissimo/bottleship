@@ -39,8 +39,13 @@ function fixture() {
         },
     };
     const queue = {
-        writeTexture: (to: any, data: Uint8Array) => {
-            writes.push({ image: to.texture, mip: to.mipLevel ?? 0, face: to.origin?.z ?? 0, first: data[0]! });
+        writeTexture: (to: any, data: Uint8Array, layout: any, size: any) => {
+            for (let z = 0; z < (size.depthOrArrayLayers ?? 1); z++) {
+                writes.push({
+                    image: to.texture, mip: to.mipLevel ?? 0, face: (to.origin?.z ?? 0) + z,
+                    first: data[z === 0 ? 0 : z * layout.bytesPerRow * layout.rowsPerImage]!,
+                });
+            }
         },
     };
     const dev: any = Object.assign(Object.create(D3D9Device.prototype), {

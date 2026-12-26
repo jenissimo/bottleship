@@ -5149,35 +5149,23 @@ export class D3D9Device {
             const ptr = (mip as VolumeLevel).ptr;
             if (memory && !isValidAddress(memory, ptr, mip.bytes, "r")) continue;
             const data = entry.shadow ? entry.shadow.data[level]! : memory!.subarray(ptr, ptr + mip.bytes);
-            const rgba = new Uint8Array(mip.width * mip.height * 4);
+            const sliceBytes = mip.width * mip.height * 4;
+            const rgba = new Uint8Array(sliceBytes * mip.depth);
             for (let z = 0; z < mip.depth; z++) {
                 const source = data.subarray(z * mip.slicePitch, (z + 1) * mip.slicePitch);
                 decodeD3DTextureToRgba8(source, 0, mip.width, mip.height, resource.format, {
                     pitch: mip.pitch,
-                    out: rgba,
+                    out: rgba.subarray(z * sliceBytes, (z + 1) * sliceBytes),
                 });
-                // Queue texture uploads follow the copy-layout alignment rule: rows beyond
-                // the first require bytesPerRow to be a multiple of 256. Keep the guest/CPU
-                // decoder tightly packed, then pad only the transient upload staging view.
-                const rowBytes = mip.width * 4;
-                const bytesPerRow = (rowBytes + 255) & ~255;
-                const upload = bytesPerRow === rowBytes
-                    ? rgba
-                    : (() => {
-                        const padded = new Uint8Array(bytesPerRow * mip.height);
-                        for (let row = 0; row < mip.height; row++) {
-                            padded.set(rgba.subarray(row * rowBytes, (row + 1) * rowBytes), row * bytesPerRow);
-                        }
-                        return padded;
-                    })();
-                queue.writeTexture(
-                    { texture: entry.texture, mipLevel: level - base, origin: { x: 0, y: 0, z } },
-                    upload as any,
-                    { bytesPerRow, rowsPerImage: mip.height },
-                    { width: mip.width, height: mip.height, depthOrArrayLayers: 1 },
-                );
-                d3d9NoteStagedBytes("texture", bytesPerRow * mip.height);
             }
+            // Rows are tight: only buffer copies need rows of a multiple of 256 bytes.
+            queue.writeTexture(
+                { texture: entry.texture, mipLevel: level - base },
+                rgba,
+                { bytesPerRow: mip.width * 4, rowsPerImage: mip.height },
+                { width: mip.width, height: mip.height, depthOrArrayLayers: mip.depth },
+            );
+            d3d9NoteStagedBytes("texture", rgba.byteLength);
         }
         entry.dirty = false;
     }
