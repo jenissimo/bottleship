@@ -6,9 +6,11 @@ export interface RangeTransportOptions {
     timeoutMs?: number;
     retries?: number;
     retryDelayMs?: number;
+    ignoredRangeRetries?: number;
 }
 
 class RetryableRangeError extends Error {}
+class IgnoredRangeError extends Error {}
 
 /** The deadline covers both headers and body; a stuck body must release its fetch slot. */
 export class HttpRangeSource implements ZipSource {
@@ -30,6 +32,7 @@ export class HttpRangeSource implements ZipSource {
             timeoutMs: options.timeoutMs ?? 8_000,
             retries: options.retries ?? 2,
             retryDelayMs: options.retryDelayMs ?? 200,
+            ignoredRangeRetries: options.ignoredRangeRetries ?? 4,
         };
         const probe = new HttpRangeSource(url, 0, null, opts);
         try {
@@ -49,6 +52,7 @@ export class HttpRangeSource implements ZipSource {
     }
 
     private async fetchBytes(init: RequestInit, body: boolean, validate?: (bytes: Uint8Array, headers: Headers) => void): Promise<{ status: number; headers: Headers; bytes: Uint8Array }> {
+        let ignored = 0;
         for (let attempt = 0; ; attempt++) {
             if (this.closed) throw new Error("HTTP range source closed");
             const controller = new AbortController();
@@ -67,6 +71,9 @@ export class HttpRangeSource implements ZipSource {
                 // A server ignoring If-Range may send gigabytes. Reject before consuming it.
                 if (body && response.status !== 206) {
                     await response.body?.cancel();
+                    if (response.status === 200 && (!this.etag || response.headers.get("etag") === this.etag)) {
+                        throw new IgnoredRangeError(`Range ignored (200) for ${this.url}`);
+                    }
                     if (response.status === 200 && this.etag) throw new BundleVersionError(`WGB version changed: If-Range returned 200 for ${this.url}`);
                     throw new Error(`Range request failed (${response.status}) for ${this.url}`);
                 }
@@ -78,7 +85,13 @@ export class HttpRangeSource implements ZipSource {
                 validate?.(bytes, response.headers);
                 return { status: response.status, headers: response.headers, bytes };
             } catch (error) {
-                retry = !this.closed && attempt < this.options.retries && (
+                if (error instanceof IgnoredRangeError) {
+                    if (this.closed || ignored >= this.options.ignoredRangeRetries) throw error;
+                    delay = this.options.retryDelayMs * 2 ** ignored / 4;
+                    ignored++;
+                    attempt--;
+                    retry = true;
+                } else retry = !this.closed && attempt < this.options.retries && (
                     error instanceof RetryableRangeError || error instanceof TypeError || controller.signal.aborted
                 );
                 if (!retry) throw error;
