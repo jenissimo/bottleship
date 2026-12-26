@@ -1768,6 +1768,27 @@ describe("scheduler/non-preemptible slab-stub region", () => {
         expect((s as any).getNonPreemptibleDeferCount()).toBe(1);
     });
 
+    // A switch there would leave a stale ring head in a register: the next ring entry of another
+    // thread is overwritten, and a head reset meanwhile loses this one.
+    test("a write-buffer trampoline keeps the CPU until its entry is in", () => {
+        const TRAMPOLINES = 0x21000400, END = 0x21000900;
+        const regions = { spinLoopAddress: 0x21000000, spinLoopSize: 0x1000, writeBufTrampolineBase: TRAMPOLINES, writeBufTrampolineEnd: END };
+        const at = (eip: number, peer = true) => {
+            const { s, cpu } = setup(eip) as { s: any; cpu: any };
+            const threads = new Map(s.threads), runQueue = [...s.runQueue], current = s.currentThreadId, { process } = s;
+            s.initialize({ ...process, dispatcher: { thunkMemoryManager: { getRegions: () => regions } } });
+            Object.assign(s, { process, threads, currentThreadId: current, runQueue: peer ? runQueue : [] });
+            const yields: string[] = [];
+            s.yieldToHost = (_cpu: unknown, _ms: number, source: string) => { yields.push(source); };
+            s.preemptAtTickBoundary(cpu);
+            return { current: s.currentThreadId, requested: s.switchRequested, yields };
+        };
+        for (const eip of [TRAMPOLINES, END - 1]) expect(at(eip)).toEqual({ current: 1, requested: true, yields: [] });
+        // Alone it goes on; only the exception stubs of that page give the host a turn.
+        expect(at(TRAMPOLINES + 8, false).yields).toEqual([]);
+        expect(at(TRAMPOLINES - 8, false).yields).toEqual(["spinLoopSEH"]);
+    });
+
     test("range is [base, end): base inclusive, end exclusive", () => {
         const s = new Scheduler();
         (s as any).registerNonPreemptibleRange(0x21000000, 0x21000200);

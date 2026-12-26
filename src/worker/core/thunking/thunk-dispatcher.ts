@@ -1039,13 +1039,6 @@ export class ThunkDispatcher {
             this.writeBufTrampolineAddrs = regions.writeBufTrampolineAddrs
                 ? [...regions.writeBufTrampolineAddrs]
                 : [];
-            if (this.writeBufTrampolineAddrs.length > 0) {
-                // Conservative trampoline code range for the drain race guard.
-                // Trampolines are written sequentially; shader-constant WBUF copies inline
-                // and is longer than the scalar/ptr-deref variants.
-                this.wbufTrampLo = Math.min(...this.writeBufTrampolineAddrs);
-                this.wbufTrampHi = Math.max(...this.writeBufTrampolineAddrs) + 256;
-            }
 
             Logger.verbose(LogCategory.THUNK,
                 `initializeCallbackManager: spinLoopAddress 0x${oldSpinLoop.toString(16)} > 0x${this.spinLoopAddress.toString(16)}`);
@@ -1309,7 +1302,6 @@ export class ThunkDispatcher {
      *  (mid-entry write with a stale head in EDX) — resetting under such a thread used
      *  to orphan its entry → lost SetTexture/SetRenderState → one-frame surface flicker. */
     private wbufTail = 0;
-    private wbufResetDeferredTotal = 0; // times the head reset was blocked by a mid-trampoline thread
     /** Transport copy of the pending ring entries (see drainWriteBuffer). Sized to the ring,
      *  entries kept at their ring offsets so the parser runs unchanged over either. */
     private wbufTransportU8: Uint8Array | null = null;
@@ -1360,8 +1352,6 @@ export class ThunkDispatcher {
         const key = frames.join(" <- ");
         sites.set(key, (sites.get(key) ?? 0) + 1);
     };
-    private wbufTrampLo = 0;
-    private wbufTrampHi = 0;
     private wbufCoalesceCap = 0;
     private wbufCoalesceUsed: Uint32Array = new Uint32Array(0);
     private wbufCoalesceKey0: Uint32Array = new Uint32Array(0);
@@ -2539,28 +2529,18 @@ export class ThunkDispatcher {
             this.wbufFrameEntries += (offset / 4) | 0; // approximate entry words
             if (++this.wbufFrameCounter % 60 === 0) {
                 Logger.log(LogCategory.THUNK,
-                    `[WBUF] stats: ${this.wbufFrameDrainCalls} drains, ~${this.wbufFrameEntries} words, ring peak ${head}/${this.writeBufCapacity} bytes (${((head / this.writeBufCapacity) * 100).toFixed(1)}%), resetDeferred=${this.wbufResetDeferredTotal}`);
+                    `[WBUF] stats: ${this.wbufFrameDrainCalls} drains, ~${this.wbufFrameEntries} words, ring peak ${head}/${this.writeBufCapacity} bytes (${((head / this.writeBufCapacity) * 100).toFixed(1)}%)`);
                 this.wbufFrameDrainCalls = 0;
                 this.wbufFrameEntries = 0;
             }
         }
     }
 
-    /** Reset the guest ring head to 0 — but ONLY when fully drained and no preempted
-     *  thread is parked inside a WBUF trampoline (it holds the pre-reset head in EDX;
-     *  resetting under it orphans its entry and desyncs head — the historical source
-     *  of randomly lost SetTexture/SetRenderState → one-frame surface flicker).
-     *  When deferred, the ring keeps appending monotonically; on exhaustion the
-     *  trampoline's overflow branch falls back to the OUT trap, so ordering holds. */
+    /** Reset the guest ring head to 0 once everything is drained. No thread can hold the old head:
+     *  every trampoline that writes the ring is closed to a thread switch until its entry is in
+     *  (Scheduler.isEipNonPreemptible). */
     private tryResetWbufHead(mem32: Uint32Array, headWordIdx: number, head: number): void {
         if (!head || this.wbufTail !== head || this.heldCount !== 0) return; // not fully drained yet
-        if (this.wbufTrampLo !== 0) {
-            const sched = System.getInstance().scheduler;
-            if (sched && (sched as any).hasParkedThreadInRange?.(this.wbufTrampLo, this.wbufTrampHi)) {
-                this.wbufResetDeferredTotal++;
-                return;
-            }
-        }
         mem32[headWordIdx] = 0;
         this.wbufTail = 0;
     }

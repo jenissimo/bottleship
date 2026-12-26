@@ -60,6 +60,7 @@ export interface ThunkMemoryRegions {
     writeBufDataBase: number;         // ring buffer data (writeBufControlAddr + 16)
     writeBufCapacity: number;         // bytes
     writeBufTrampolineBase: number;   // base of trampolines in spin loop page at +0x400
+    writeBufTrampolineEnd: number;
     /** Per-(argCount,convention) trampoline addresses: idx = (argCount-1)*2 + (isStdcall ? 0 : 1) */
     writeBufTrampolineAddrs: number[];
     /** 256-byte LUT in THUNK_DATA mapping (dwBytes-1)>>4 → heap slab bin index (0..8).
@@ -247,7 +248,8 @@ export class ThunkMemoryManager {
             writeBufDataBase,
             writeBufCapacity: WBUF_DATA_CAP,
             writeBufTrampolineBase,
-            writeBufTrampolineAddrs: [], // filled below after stubs are written
+            writeBufTrampolineEnd: writeBufTrampolineBase, // both filled below after stubs are written
+            writeBufTrampolineAddrs: [],
             heapBinLutAddr,
             slabControlAddr,
         };
@@ -298,8 +300,10 @@ export class ThunkMemoryManager {
         // 16 standard + 4 PtrDeref + 1 D3D9 shader-constant (variable float vector) + 1 zero-arg.
         // All addresses are hardcoded as imm32 in the x86 so trampolines are written
         // after the THUNK_DATA alloc above.
-        this.regions.writeBufTrampolineAddrs = this.writeWriteBufTrampolines(
+        const trampolines = this.writeWriteBufTrampolines(
             mem, writeBufTrampolineBase, writeBufControlAddr, writeBufDataBase, WBUF_DATA_CAP);
+        this.regions.writeBufTrampolineAddrs = trampolines.addrs;
+        this.regions.writeBufTrampolineEnd = trampolines.end;
 
         // Compute checksums if requested (usually skipped during construction, computed later)
         if (!options?.skipChecksums) {
@@ -670,7 +674,10 @@ export class ThunkMemoryManager {
      *
      * Two PUSH (EDX, EBX) shift args up by 8 bytes inside the trampoline body.
      *
-     * @returns Array of trampoline addresses indexed by (argCount-1)*2 + (isStdcall ? 0 : 1)
+     * A thread switch must not split a trampoline: the head it has read is then stale, and its entry
+     * lands on top of one that another thread wrote meanwhile (see Scheduler.isEipNonPreemptible).
+     *
+     * @returns Trampoline addresses indexed by (argCount-1)*2 + (isStdcall ? 0 : 1), and where the code ends
      */
     private writeWriteBufTrampolines(
         mem: Uint8Array,
@@ -678,7 +685,7 @@ export class ThunkMemoryManager {
         ctrlAddr: number,
         dataBase: number,
         capacity: number,
-    ): number[] {
+    ): { addrs: number[]; end: number } {
         const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const addrs: number[] = new Array(26);  // 16 standard + 4 PtrDeref + shader-constant + zero-arg + 4 PtrDeref
         let off = base;
@@ -1112,7 +1119,7 @@ export class ThunkMemoryManager {
         Logger.log(LogCategory.SYSTEM,
             `Write-buffer trampolines: 0x${base.toString(16)}..0x${off.toString(16)} ` +
             `(${off - base} bytes, ctrl=0x${ctrlAddr.toString(16)}, data=0x${dataBase.toString(16)}, cap=${capacity >> 10}KB)`);
-        return addrs;
+        return { addrs, end: off };
     }
 
     /**

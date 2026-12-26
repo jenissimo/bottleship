@@ -346,6 +346,9 @@ export class Scheduler {
     private thunkStubEnd = 0;
     private spinLoopBase = 0;
     private spinLoopEnd = 0;
+    /** The write-buffer trampolines, inside the spin-loop page. */
+    private ringStubBase = 0;
+    private ringStubEnd = 0;
     /** Count of times the async-park safety net fired. Non-zero → a thunk path missed markThreadAsyncParked. */
     private spinLoopMissedWaitCount = 0;
     /** Wall-clock of the last SAFETY_NET warn — throttles the log so a long idle-park (e.g. a modal
@@ -889,6 +892,8 @@ export class Scheduler {
                 this.thunkStubEnd = regions.thunkGeneratorBase + regions.thunkGeneratorSize;
                 this.spinLoopBase = regions.spinLoopAddress;
                 this.spinLoopEnd = regions.spinLoopAddress + regions.spinLoopSize;
+                this.ringStubBase = regions.writeBufTrampolineBase;
+                this.ringStubEnd = regions.writeBufTrampolineEnd;
                 this.parkEipArmed = false; // (re)arm lazily at the first tick boundary — wasm
                 // exports are not reliably wired yet at initialize() time (a silent miss here
                 // costs 2× FPS: the cycle loop keeps honestly executing JMP $ slice tails).
@@ -1672,7 +1677,7 @@ export class Scheduler {
                     this.yieldToHost(cpu, 1, "spinLoop");
                     return;
                 }
-                if (this.spinLoopBase > 0 && eip > this.spinLoopBase && eip < this.spinLoopEnd) {
+                if (this.spinLoopBase > 0 && eip > this.spinLoopBase && eip < this.spinLoopEnd && !this.isEipNonPreemptible(eip)) {
                     // Inside SEH stub range — yield only, never retro-transition.
                     this.yieldToHost(cpu, 1, "spinLoopSEH");
                     return;
@@ -5694,8 +5699,9 @@ export class Scheduler {
             `Registered non-preemptible range [0x${lo.toString(16)}, 0x${hi.toString(16)})`);
     }
 
-    /** True iff eip is inside a registered non-preemptible stub region. */
+    /** True iff eip is inside a registered non-preemptible stub region or a write-buffer trampoline. */
     private isEipNonPreemptible(eip: number): boolean {
+        if (eip >= this.ringStubBase && eip < this.ringStubEnd) return true;
         for (let i = 0; i < this.nonPreemptibleRanges.length; i++) {
             const r = this.nonPreemptibleRanges[i];
             if (eip >= r.base && eip < r.end) return true;
@@ -5872,29 +5878,6 @@ export class Scheduler {
     reportCallbackFrameFatal(callbackId: number, threadId: number): void {
         this.reportFatalGuard(0x3003, callbackId, threadId);
     }
-    /** True if any NON-RUNNING thread's saved EIP falls inside [lo, hi).
-     *  Used by the thunk dispatcher's WBUF drain: a thread preempted MID-TRAMPOLINE
-     *  (ring entry written, head not yet bumped) holds a stale head in a register —
-     *  resetting the guest head under it would orphan its entry (lost SetTexture/
-     *  SetRenderState → one-frame surface flicker) and desync the ring. The RUNNING
-     *  thread is excluded: it is at an OUT trap and its stored context may be stale. */
-    hasParkedThreadInRange(lo: number, hi: number): boolean {
-        // Asked on every drained WBUF ring: a Map iterator here was a per-drain allocation.
-        this.parkedProbeLo = lo;
-        this.parkedProbeHi = hi;
-        this.parkedProbeHit = false;
-        this.threads.forEach(this.parkedProbe);
-        return this.parkedProbeHit;
-    }
-    private parkedProbeLo = 0;
-    private parkedProbeHi = 0;
-    private parkedProbeHit = false;
-    private readonly parkedProbe = (t: Thread): void => {
-        if (this.parkedProbeHit || t.state === ThreadState.RUNNING || t.state === ThreadState.TERMINATED) return;
-        const eip = t.context ? (t.context.eip >>> 0) : 0;
-        if (eip >= this.parkedProbeLo && eip < this.parkedProbeHi) this.parkedProbeHit = true;
-    };
-
     /** Stack bounds [base, top) for a thread, or null if unknown. Used by the thunk
      *  dispatcher's ESP-sanity tripwire (cached per thread switch, not hot-path). */
     getThreadStackBounds(threadId: number): { base: number; top: number } | null {
