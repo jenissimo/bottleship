@@ -88,6 +88,16 @@ function multiplyMatrices(a: Float32Array, b: Float32Array): Float32Array {
     return out;
 }
 
+function transposeMatrix(matrix: Float32Array): Float32Array {
+    const out = new Float32Array(16);
+    for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 4; col++) {
+            out[row * 4 + col] = matrix[col * 4 + row];
+        }
+    }
+    return out;
+}
+
 export function createMathExports(): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
@@ -108,6 +118,21 @@ export function createMathExports(): Record<string, ThunkImplementation> {
         const m2 = readMatrix(args[2] >>> 0);
         if (!m1 || !m2) return 0;
         return writeMatrix(pOut, multiplyMatrices(m1, m2)) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixTranspose'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const matrix = readMatrix(args[1] >>> 0);
+        if (!matrix) return 0;
+        return writeMatrix(pOut, transposeMatrix(matrix)) ? pOut : 0;
+    };
+
+    exports['D3DXMatrixMultiplyTranspose'] = (_ctx, _mem, args) => {
+        const pOut = args[0] >>> 0;
+        const m1 = readMatrix(args[1] >>> 0);
+        const m2 = readMatrix(args[2] >>> 0);
+        if (!m1 || !m2) return 0;
+        return writeMatrix(pOut, transposeMatrix(multiplyMatrices(m1, m2))) ? pOut : 0;
     };
 
     exports['D3DXMatrixTranslation'] = (_ctx, _mem, args) => {
