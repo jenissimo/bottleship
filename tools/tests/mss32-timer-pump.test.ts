@@ -9,16 +9,20 @@ import { TimeService } from "../../src/worker/runtime/time";
 type Posted = { callbackAddr: number; args: number[]; onReturn?: () => void };
 const CB = 0x401000, USER = 0x1234;
 const system = System.getInstance();
+const clock = TimeService.getInstance();
 const saved = { scheduler: system.scheduler, process: system.process, isExiting: system.isExiting };
 afterEach(() => {
     Object.assign(system, saved);
     clearTimerHandler(TimerKind.MSS_TIMER);
+    clock.setMode("realtime");
 });
 
-/** A scheduler whose timer pump is a plain queue; `pump: false` = no pump thread. */
+/** A scheduler whose timer pump is a plain queue; `pump: false` = no pump thread. The clock moves
+ *  only with `tick`: a slow host must not start a timer later than the ticks it is polled with. */
 function rig(pump = true, timerWheel = new TimerWheel(), callback = CB) {
     let queue: Posted[] = [];
-    let now = TimeService.getInstance().nowMs();
+    let now = 1_000;
+    clock.setManualTime(now);
     const scheduler = {
         timerWheel,
         ensureTimerPumpThread: () => {},
@@ -31,7 +35,7 @@ function rig(pump = true, timerWheel = new TimerWheel(), callback = CB) {
     const ctx = { timers: new Map(), nextTimerId: 1, pendingTimerCallbacks: [] } as unknown as MSSContext;
     const api = createTimerExports(ctx);
     const call = (name: string, ...args: number[]) => api[name]!({} as never, new Uint8Array(0), args);
-    const tick = () => timerWheel.poll(now += 20);
+    const tick = () => { clock.setManualTime(now += 20); timerWheel.poll(now); };
     /** Run the pump: deliver every queued callback and report what ran. */
     const drain = () => { const ran = queue; queue = []; ran.forEach((cb) => cb.onReturn?.()); return ran; };
     const h = call("_AIL_register_timer@4", callback);
