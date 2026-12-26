@@ -591,7 +591,8 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         // title's MIPFILTER request survive the shared path.
         this.renderer.setFfpFilterVocabulary("d3d9");
         if (backend) {
-            this.programmable = new D3D8ProgrammableRenderer(backend);
+            this.programmable = new D3D8ProgrammableRenderer(backend, () => this.submitProgrammablePending());
+            this.renderer.setWaitingDraws(this.programmable);
         }
         this.unregisterGpuObserver = registerGpuDeviceObserver("d3d8-adapter", {
             onDeviceLost: () => this.dropDeviceDerivedState(),
@@ -3227,6 +3228,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
+            programmable.syncTextures(this, this.renderer);
             const gpuBuffer = this.uploadVb(this.streamSources[0].vb, vb,
                 vertexByteOffset, vertexByteOffset + vertexCount * sourceStride, mem);
             if (!gpuBuffer) return;
@@ -3239,7 +3241,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 this, this.shaders, topology, isLineOrPoint, sourceStride,
             );
             if (pipelineId < 0) return;
-            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders);
             if (needsFanExpansion) {
                 const fanIndices = buildFanIndices(
                     primitiveCount, undefined, this.fanIndexScratch16(primitiveCount * 3), undefined);
@@ -3368,6 +3370,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
+            programmable.syncTextures(this, this.renderer);
             const device = this.getGpuDevice();
             if (!device) return;
             const byteSize = vertexCount * effectiveStride;
@@ -3386,7 +3389,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 this, this.shaders, topology, true, effectiveStride,
             );
             if (pipelineId < 0) { gpuBuffer.destroy(); return; }
-            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders);
             programmable.getCommandRecorder().registerPooledBuffer(gpuBuffer);
             if (needsFanExpansion) {
                 const fanIndices = buildFanIndices(
@@ -3561,6 +3564,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
+            programmable.syncTextures(this, this.renderer);
             const vbGpu = this.uploadVb(this.streamSources[0].vb, vb,
                 baseVertexByteOffset + (minIndex >>> 0) * sourceStride, baseVertexByteOffset + vertexRangeCount * sourceStride, mem);
             const ibGpu = this.uploadIb(this.indexIB, ib,
@@ -3576,7 +3580,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 indexIsUint32 ? "uint32" : "uint16",
             );
             if (pipelineId < 0) return;
-            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders);
             if (needsFanExpansion) {
                 // TRIANGLEFAN over an existing index buffer: gather the real (already-indexed)
                 // vertex indices, not synthetic 0-based ones, then expand those into a
@@ -3764,6 +3768,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         if (plan.programmable) {
             const programmable = this.programmable;
             if (!programmable || this.renderer.scrubDraw()) return;
+            programmable.syncTextures(this, this.renderer);
             const device = this.getGpuDevice();
             if (!device) return;
             const vertexBytes = vertexRangeCount * effectiveStride;
@@ -3789,7 +3794,7 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
                 indexIsUint32 ? "uint32" : "uint16",
             );
             if (pipelineId < 0) { vbGpu.destroy(); ibGpu.destroy(); return; }
-            const bindStateIndex = programmable.captureDrawState(this, this.shaders, this.renderer);
+            const bindStateIndex = programmable.captureDrawState(this, this.shaders);
             programmable.getCommandRecorder().registerPooledBuffer(vbGpu);
             programmable.getCommandRecorder().registerPooledBuffer(ibGpu);
             if (needsFanExpansion) {

@@ -36,7 +36,7 @@ const D3DTSS_COLOROP = 1, D3DTSS_COLORARG1 = 2, D3DTSS_COLORARG2 = 3, D3DTSS_ALP
 /** No GPU device involved: captureDrawState only needs the CPU-side draw-state gather. */
 function makeRenderer(): D3D8ProgrammableRenderer {
     const backend = { getDevice: () => undefined } as unknown as WebGPUBackend;
-    return new D3D8ProgrammableRenderer(backend);
+    return new D3D8ProgrammableRenderer(backend, () => {});
 }
 
 /** A flat-array adapter stub matching the surface captureDrawState/packFfpHybridPixelState
@@ -83,7 +83,8 @@ const rendererStub = { syncSurfaceFromMemory: () => {} } as unknown as DDrawWebG
 function captureHybridPsConst(adapter: D3D8DeviceAdapter): Float32Array {
     const renderer = makeRenderer();
     const shaders = makeShaders();
-    const index = renderer.captureDrawState(adapter, shaders, rendererStub);
+    renderer.syncTextures(adapter, rendererStub);
+    const index = renderer.captureDrawState(adapter, shaders);
     const frame = renderer.getCommandRecorder().getCurrentFrame();
     const state = frame.drawStates[index]!;
     return state.psConst.slice(0, state.psLen);
@@ -151,12 +152,12 @@ describe("D3D8 hybrid VS + NULL-PS draws pack the FFP pixel cascade", () => {
         const renderer = makeRenderer();
         const shaders = makeShaders();
         const a1 = makeAdapter();
-        const i1 = renderer.captureDrawState(a1, shaders, rendererStub);
+        const i1 = renderer.captureDrawState(a1, shaders);
         const v1 = renderer.getCommandRecorder().getCurrentFrame().drawStates[i1]!.psVersion;
 
         const a2 = makeAdapter();
         a2.textureStates[1 * 32 + D3DTSS_COLORARG2] = D3DTA_DIFFUSE; // was CURRENT
-        const i2 = renderer.captureDrawState(a2, shaders, rendererStub);
+        const i2 = renderer.captureDrawState(a2, shaders);
         const v2 = renderer.getCommandRecorder().getCurrentFrame().drawStates[i2]!.psVersion;
 
         expect(v1).not.toBeUndefined();

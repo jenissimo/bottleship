@@ -8,7 +8,6 @@
 import { describe, expect, test } from "bun:test";
 import { createDefaultMaterial } from "../../src/worker/modules/ddraw/d3d/types";
 import type { WebGPUBackend } from "../../src/worker/backends/webgpu/webgpu-backend";
-import type { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor";
 import { Op, RegType } from "../../src/worker/backends/webgpu/d3d9/shader/sm-enums";
 import { compilePixelShader, compileVertexShader, linkProgram } from "../../src/worker/backends/webgpu/d3d9/shader";
 import type { RawVertexElement } from "../../src/worker/backends/webgpu/d3d9/shader";
@@ -404,6 +403,7 @@ function terrainAdapter(lighting: number) {
         ffpLastStage: null,
         ffpVertexStages: new Map(),
         resolveProgrammablePipeline: () => { calls.push("pipeline"); return 1; },
+        syncTextures() {},
         captureDrawState: () => 0,
         drawViewport: () => ({ x: 0, y: 0, width: 640, height: 480, minZ: 0, maxZ: 1 }),
         getCommandRecorder: () => ({
@@ -535,11 +535,10 @@ test("lit draw snapshots track material and light changes without SetVertexShade
         stageTexForDraw: () => null,
     });
     const backend = { getDevice: () => undefined } as unknown as WebGPUBackend;
-    const renderer = new D3D8ProgrammableRenderer(backend);
-    const executor = { syncSurfaceFromMemory: () => {} } as unknown as DDrawWebGPUExecutor;
+    const renderer = new D3D8ProgrammableRenderer(backend, () => {});
     const shaders = (adapter as any).shaders as D3D8ShaderRegistry;
     const capture = () => {
-        const index = renderer.captureDrawState(adapter, shaders, executor);
+        const index = renderer.captureDrawState(adapter, shaders);
         return renderer.getCommandRecorder().getCurrentFrame().drawStates[index]!;
     };
     const first = capture();
