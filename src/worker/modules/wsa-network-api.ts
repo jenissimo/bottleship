@@ -17,7 +17,7 @@ import { IPX_NETNUM, IPX_MAX_PAYLOAD, UDP_MAX_PAYLOAD, UDP6_MAX_PAYLOAD } from "
 import { hasIoCompletionAssociation } from "./kernel32/sync";
 import { reserveControlApc } from "./wsa-control-apc";
 import { gateNetworkThunk, type NetworkConsentReason } from "../net/network-consent";
-import { describeWsaAddress, wsaDestinationLeavesSession, wsaListenerLeavesSession, type LocalIdentity } from "./wsa-network-consent";
+import { describeWsaAddress, wsaDestinationNeed, wsaListenerLeavesSession, type LocalIdentity } from "./wsa-network-consent";
 
 export type WsaErrorSetter = ((code: number) => void) & { capture?: () => (code: number) => void };
 interface Counter { started: boolean; }
@@ -1198,14 +1198,16 @@ export function makeNetworkSocketExports(table: WsaSocketTable, setError: WsaErr
  * The network permission gate (net/network-consent.ts) in front of every Winsock call that
  * needs the relay. Refused, the call fails as on a PC whose only interface is loopback:
  * no route to the destination, WSAENETUNREACH (connect/sendto docs). A refused listen is
- * not an error there — it listens, and only this session can reach it.
+ * not an error there — it listens, and only this session can reach it. Before the user was
+ * asked, the machine is a PC on a LAN without anybody else: a broadcast goes out and finds
+ * no one, and a listener waits for players who come once there is a room.
  */
 function gateWinsockConsent(api: Record<string, ThunkImplementation>, table: WsaSocketTable, setError: WsaErrorSetter, counter: Counter): void {
     const self = (): LocalIdentity => ({ node: table.network.node, ipv4: table.network.ipv4, ipv6: table.network.ipv6 });
     const destination = (operation: string, socket: number, ptr: number, length: number): NetworkConsentReason | null => {
         if (!counter.started || !ptr || !table.isValid(socket)) return null;
-        const peer = address(ptr, length | 0);
-        return wsaDestinationLeavesSession(peer, self()) ? { api: "winsock", operation, target: describeWsaAddress(peer) } : null;
+        const peer = address(ptr, length | 0), need = wsaDestinationNeed(peer, self());
+        return need ? { api: "winsock", operation, need, target: describeWsaAddress(peer) } : null;
     };
     const unreachable = (failure: number) => (): number => { (setError.capture?.() ?? setError)(WSA.ENETUNREACH); return failure; };
     const gate = (name: string, classify: (a: number[]) => NetworkConsentReason | null, deny?: (a: number[]) => number) => {
@@ -1220,7 +1222,7 @@ function gateWinsockConsent(api: Record<string, ThunkImplementation>, table: Wsa
         if (!counter.started || !table.isValid(a[0])) return null;
         const socket = table.get(a[0]);
         return socket.type === 1 && wsaListenerLeavesSession(socket.local, socket.af)
-            ? { api: "winsock", operation: "listen", target: socket.local ? `port ${socket.local.port}` : undefined } : null;
+            ? { api: "winsock", operation: "listen", need: "anyone", target: socket.local ? `port ${socket.local.port}` : undefined } : null;
     });
 }
 

@@ -489,6 +489,7 @@ const applySessionNetwork = (value: unknown): void => {
 // host shows its dialog; the whole guest is paused meanwhile, as a modal OS prompt would
 // hold a fullscreen game, and resumes once the answer (and, if granted, the relay) is in.
 networkConsent.post = request => self.postMessage({ type: "network_consent_request", ...request });
+networkConsent.notice = reason => self.postMessage({ type: "network_consent_notice", ...reason });
 networkConsent.beforeRelease = async () => {
   if (networkConsent.state.decision !== "granted") return;
   try { await awaitSessionNetwork(); } catch { /* The guest then sees the network as down. */ }
@@ -506,6 +507,10 @@ networkConsent.onWaitingChange(waiting => {
     if (isPaused) resumeEmulator();
   }
 });
+const startNetworkPermission = (): void => {
+  consentPaused = false;
+  networkConsent.newGame(EmulatorConfig.getInstance().network !== null);
+};
 /** True once a PE has been booted in this worker session (loadApp / load_bundle without page reload). */
 let gameSessionActive = false;
 /** The payload that booted the current game — replayed verbatim by a self re-exec. */
@@ -3971,7 +3976,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   }
 
   if (message?.type === "set_network_consent") {
-    networkConsent.configure(message.mode === "ask" ? "ask" : "off");
+    networkConsent.configure(message.mode === "ask" ? "ask" : "off", message.stance === "expect" || message.stance === "refuse" ? message.stance : null);
     return;
   }
 
@@ -4114,6 +4119,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
 
   if (message?.type === "load_pe") {
     if (Object.hasOwn(message, "network")) applySessionNetwork(message.network);
+    startNetworkPermission();
     const peData = message.data as Uint8Array;
     loadPeData(peData, false, message.launchId ?? 0).catch(err => Logger.error(LogCategory.SYSTEM, `load_pe failed: ${err}`));
   }
@@ -4145,6 +4151,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
 
   if (message?.type === "load_bundle") {
     if (Object.hasOwn(message, "network")) applySessionNetwork(message.network);
+    startNetworkPermission();
     const cfg = EmulatorConfig.getInstance().hleLibs as {
       enable: boolean;
       logOnly: boolean;

@@ -14,7 +14,11 @@
   box-shadow: var(--sh-2, 0 12px 30px rgba(0, 0, 0, 0.5));
   color: var(--fg-1, #e9f4f4);
   font-family: var(--font-body);
-  animation: perf-hint-in 220ms ease-out;
+  animation: host-hint-in 220ms ease-out;
+}
+
+.hint[data-tone="info"] {
+  border-left-color: var(--cyan);
 }
 
 .hint__title {
@@ -37,7 +41,7 @@
   margin-top: 12px;
 }
 
-@keyframes perf-hint-in {
+@keyframes host-hint-in {
   from { opacity: 0; transform: translate(-50%, 8px); }
   to { opacity: 1; transform: translate(-50%, 0); }
 }

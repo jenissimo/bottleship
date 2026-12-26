@@ -69,3 +69,32 @@ test("room communications stay with the admitted root while a child holds the di
         channel.port2.close();
     }
 });
+
+test("a launcher behind its game still gets its network question to the page, and the answer back", () => {
+    const rootMessages: unknown[] = [];
+    const root = {
+        onmessage: null as Worker["onmessage"],
+        postMessage(message: unknown) { rootMessages.push(message); },
+        terminate() {},
+    };
+    const worker = new SessionWorker(root as unknown as Worker);
+    const channel = new MessageChannel();
+    const received: MessageEvent[] = [];
+    worker.onmessage = event => received.push(event);
+    function fromRoot(data: unknown) {
+        root.onmessage!.call(root as unknown as Worker, new MessageEvent("message", { data }));
+    }
+    try {
+        fromRoot({ type: "child_session", port: channel.port1 });
+        fromRoot({ type: "network_consent_notice", api: "winsock", operation: "listen" });
+        fromRoot({ type: "network_consent_request", id: 1, api: "directplay", operation: "EnumSessions" });
+        fromRoot({ type: "window_title", title: "Launcher" }); // the launcher's picture stays behind the game
+        expect(received.slice(1).map(event => event.data.type)).toEqual(["network_consent_notice", "network_consent_request"]);
+        const answer = { type: "network_consent_result", id: 1, granted: false };
+        worker.replyTarget(received.at(-1)!).postMessage(answer);
+        expect(rootMessages).toEqual([answer]);
+    } finally {
+        worker.terminate();
+        channel.port2.close();
+    }
+});

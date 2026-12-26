@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
     buildFriendLink, DEFAULT_LAN_SERVER, generateRoomName, loadNetworkConfig, loadRememberedConsent, networkConfigFromLocation,
-    networkConsentAutoFromLocation, networkFromLink, networkSuggestion, NETWORK_CONSENT_KEY, normalizeNetworkConfig,
+    networkConsentAutoFromLocation, networkConsentStance, rememberedConsentApplies, networkFromLink, networkSuggestion, NETWORK_CONSENT_KEY, normalizeNetworkConfig,
     parseRoomInput, publicLoadUrl, saveRememberedConsent,
 } from "../../src/network-config";
+import { networkReasonText } from "../../src/app/network-reason-text";
 
 const memoryStorage = () => { const data = new Map<string, string>(); return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => { data.set(k, v); }, data }; };
 const config = { serverUrl: "https://lan.example.org", room: "quiet-otter-4821" };
@@ -58,10 +59,48 @@ describe("network permission configuration", () => {
         saveRememberedConsent("worms", { choice: "offline" }, storage);
         expect(loadRememberedConsent("hommiii", storage)).toEqual({ choice: "connect", serverUrl: "https://lan.example.org", room: "r1" });
         expect(loadRememberedConsent("worms", storage)).toEqual({ choice: "offline" });
+        saveRememberedConsent("worms", { choice: "quiet" }, storage);
+        expect(loadRememberedConsent("worms", storage)).toEqual({ choice: "quiet" });
         saveRememberedConsent("worms", null, storage);
         expect(loadRememberedConsent("worms", storage)).toBeNull();
         storage.setItem(NETWORK_CONSENT_KEY, "{not json");
         expect(loadRememberedConsent("hommiii", storage)).toBeNull();
+    });
+});
+
+describe("what the page knows before the game asks", () => {
+    const noLink = networkSuggestion("?game=dev", "", null, "https://default.example"), link = networkSuggestion("?room=brave-yak-1000", "", null, "https://default.example");
+    const stance = (known: Partial<Parameters<typeof networkConsentStance>[0]>) =>
+        networkConsentStance({ refused: false, unattended: false, link: noLink, remembered: null, saved: null, ...known });
+    const room = (name: string) => ({ choice: "connect" as const, serverUrl: "https://lan.example.org", room: name });
+    test("nothing: a game that only looks around is not stopped", () => {
+        expect(stance({})).toBeNull();
+        expect(stance({ saved: config })).toBeNull();
+        expect(stance({ remembered: { choice: "quiet" } })).toBeNull();
+    });
+    test("an invite link, a remembered room, an unattended run or a native listener expect the network", () => {
+        expect(stance({ link })).toBe("expect");
+        expect(stance({ remembered: room("r1") })).toBe("expect");
+        expect(stance({ unattended: true, remembered: { choice: "offline" } })).toBe("expect");
+        expect(stance({ saved: { ...config, winsock: { provider: "native", hostListener: "tcp" } } })).toBe("expect");
+    });
+    test("a refusal holds; a remembered one gives way to a friend's invitation", () => {
+        expect(stance({ refused: true, link })).toBe("refuse");
+        expect(stance({ remembered: { choice: "offline" } })).toBe("refuse");
+        expect(stance({ remembered: { choice: "offline" }, link })).toBe("expect");
+    });
+    test("a remembered room answers only for the room the link names", () => {
+        expect(rememberedConsentApplies(room("r1"), noLink)).toBe(true);
+        expect(rememberedConsentApplies(room("r1"), link)).toBe(false);
+        expect(rememberedConsentApplies(room("brave-yak-1000"), link)).toBe(true);
+        expect(rememberedConsentApplies(null, noLink)).toBe(false);
+    });
+    test("the dialog says what the game did, no more", () => {
+        expect(networkReasonText({ api: "winsock", operation: "connect", target: "host:80", need: "player" })).toBe("This game wants to connect to host:80.");
+        expect(networkReasonText({ api: "winsock", operation: "sendto", target: "host:80", need: "anyone" })).toContain("looking for other players");
+        expect(networkReasonText({ api: "winsock", operation: "listen", target: "port 80", need: "anyone" })).toContain("waits for other players");
+        expect(networkReasonText({ api: "directplay8", operation: "Host" })).toContain("host a network game");
+        expect(networkReasonText({})).toBe("This game wants to play over the network.");
     });
 });
 

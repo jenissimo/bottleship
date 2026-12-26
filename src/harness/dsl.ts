@@ -117,8 +117,8 @@ export class HarnessChain {
     clearModals(): this { return this.push("clearModals", []); }
     /** Answer the MessageBox already on screen (onModal only pre-arms). */
     dismissModal(button: number | string = "ok", required = true): this { return this.push("dismissModal", [button, required]); }
-    /** The network permission prompt: "state" reads it; "create" / "join" (room, server)
-     *  connect and answer it; "offline" is "Not now", also before the game asks (after a reload).
+    /** The network permission: "state" reads it; "create" / "join" (room, server) connect, with
+     *  or without an open prompt; "offline" is "Not now" for every prompt of this tab.
      *  `?lanConsent=auto` answers it unattended. */
     networkConsent(choice: "state" | "create" | "join" | "offline" = "state", room?: string, serverUrl?: string): this { return this.push("networkConsent", [choice, room, serverUrl]); }
     // These can run >60s; give the RPC envelope a deadline derived from the verb's
