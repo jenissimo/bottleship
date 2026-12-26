@@ -78,7 +78,7 @@ function makeShaders(vsConstantCount = 4): D3D8ShaderRegistry {
     } as unknown as D3D8ShaderRegistry;
 }
 
-const rendererStub = { syncSurfaceFromMemory: () => {} } as unknown as DDrawWebGPUExecutor;
+const rendererStub = { prepareTexture() {}, sampleViewFor: () => null } as unknown as DDrawWebGPUExecutor;
 
 function captureHybridPsConst(adapter: D3D8DeviceAdapter): Float32Array {
     const renderer = makeRenderer();

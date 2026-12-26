@@ -27,8 +27,8 @@ export function createSurfaceLodExports(context: DDrawContext): Record<string, T
         const lod = Math.min(args[1]! >>> 0, state.mipSublevels?.length ?? 0);
         if (lod === (state.lod ?? 0)) return DD_OK;
         state.lod = lod;
-        // Only a write to the full-size level uploads the chain, and the game may have filled
-        // the level this LOD brings in since then.
+        // A game that keeps the pointer of a Lock may have filled the level this LOD brings in
+        // without a call that says so.
         state.mipsNeedUpload = true;
         return DD_OK;
     };

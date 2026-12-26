@@ -47,15 +47,16 @@ afterEach(() => {
     resetSplitStreamForTests();
 });
 
-/** An 8x8 texture of four levels, and what each draw sampled: the edge and the first byte. */
+/** An 8x8 texture of four levels, and the largest level each draw may sample: its edge and first byte. */
 function setup(pool = POOL_MANAGED, split = false) {
     const sampled: Array<{ edge: number; first: number } | null> = [];
     const executor = {
         renderStats: {}, setFfpFilterVocabulary() {}, setBytesSource() {}, flush() {}, scrubDraw: () => false,
         updateClipPlanes() {}, canUseDirectVertexInput: () => false,
         drawPrimitive(...args: Any[]) {
-            const texture = args[7];
-            sampled.push(texture ? { edge: texture.width, first: texture.rgbaScratch[0] } : null);
+            const texture = args[7], lod = texture?.lod ?? 0;
+            const level = lod ? texture.mipSublevels[lod - 1] : texture;
+            sampled.push(level ? { edge: level.width, first: level.rgbaScratch[0] } : null);
         },
     };
     const drawing = new D3D8DeviceAdapter(executor as never, 32, 32, undefined, split ? "render" : "both");
@@ -90,7 +91,10 @@ function setup(pool = POOL_MANAGED, split = false) {
     const describe = (level: number) => ({ width: 8 >> level, height: 8 >> level, format: A8R8G8B8, renderTarget: false });
     device.registerTexture(TEX, describe(0), storage[0]!);
     device.registerSurfaceAlias(LEVEL[0]!, TEX);
-    for (let level = 1; level < 4; level++) device.registerSurface(LEVEL[level]!, describe(level), storage[level]!);
+    for (let level = 1; level < 4; level++) {
+        device.registerSurface(LEVEL[level]!, describe(level), storage[level]!);
+        device.attachTextureLevel(TEX, level, LEVEL[level]!);
+    }
     resourceToDevice.set(TEX, device);
     textureMeta.set(TEX, { width: 8, height: 8, levels: 4, usage: 0, pool, format: A8R8G8B8, lod: 0 });
     textureLevelSurfaces.set(TEX, new Map(LEVEL.map((ptr, level) => [level, ptr])));

@@ -161,8 +161,9 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
     /** Which batch of draws last sampled a texture. */
     private readonly sampledInBatch = new WeakMap<GPUTexture, number>();
     private batch = 0;
-    /** The textures of the coming draw, up to date (see syncTextures). */
+    /** The textures of the coming draw, up to date, and what it samples of them (see syncTextures). */
     private readonly stageSurfaces: (DirectDrawSurfaceState | null)[] = new Array(PROG_BIND.MAX_TEX).fill(null);
+    private readonly stageViews: (GPUTextureView | null)[] = new Array(PROG_BIND.MAX_TEX).fill(null);
 
     /** `submitBatch` submits the waiting draws in their place among the other work of the device. */
     constructor(private backend: WebGPUBackend, private readonly submitBatch: () => void) {
@@ -184,7 +185,8 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
             // (WebGPU forbids sampling the pass's own color attachment).
             const surface = adapter.stageTexForDraw(stage);
             this.stageSurfaces[stage] = surface;
-            if (surface) renderer.syncSurfaceFromMemory(surface);
+            if (surface) renderer.prepareTexture(stage, surface);
+            this.stageViews[stage] = surface ? renderer.sampleViewFor(surface) : null;
         }
     }
 
@@ -645,16 +647,16 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
 
         for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
             const surface = this.stageSurfaces[stage];
-            state.textures[stage] = surface?.gpuTextureView ?? null;
+            state.textures[stage] = this.stageViews[stage];
             if (surface?.gpuTexture) this.sampledInBatch.set(surface.gpuTexture, this.batch);
         }
         // Per-stage sampler decode, mirroring d3d9-device.ts's resolveStageSampler: state.sampler
         // is the PROG_BIND.SAMPLER fallback binding (stage 0), state.samplers[] is what the
         // per-texture bind-group entries actually use (see acquireProgBindGroup).
         for (let stage = 0; stage < PROG_BIND.MAX_TEX; stage++) {
-            state.samplers[stage] = this.samplerCache?.tryAcquire(
-                decodeD3d8TssSampler(adapter.textureStates, stage),
-            ) ?? null;
+            const spec = decodeD3d8TssSampler(adapter.textureStates, stage);
+            spec.maxMipLevel = Math.max(spec.maxMipLevel ?? 0, this.stageSurfaces[stage]?.lod ?? 0);
+            state.samplers[stage] = this.samplerCache?.tryAcquire(spec) ?? null;
         }
         state.sampler = state.samplers[0];
         return index;

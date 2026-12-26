@@ -138,6 +138,7 @@ import {
     D3DFVF_XYZB5,
     D3DFVF_LASTBETA_UBYTE4,
     D3DVBF_0WEIGHTS,
+    DDSCAPS_MIPMAP,
 } from '../../../modules/ddraw/constants';
 import { resolveDxMsaaPolicy } from '../shared/msaa-policy';
 import { D3DERR_NOTAVAILABLE } from '../shared/dx-format-support';
@@ -562,8 +563,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
     readonly vbData = new Map<number, D3D8VertexBufferRecord>();
     readonly ibData = new Map<number, D3D8IndexBufferRecord>();
     readonly texSurfaces = new Map<number, DirectDrawSurfaceState>();
-    /** The level a texture with a LOD above 0 is sampled from. */
-    private readonly lodSurfaces = new Map<number, DirectDrawSurfaceState>();
     
     // Lighting state
     private material: D3DMaterial7Data = createDefaultMaterial();
@@ -1464,23 +1463,25 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         const ptr = texComPtr >>> 0;
         if (this.recordingStateBlock) { this.recordStateBlock({ op: 'texture', stage, texPtr: ptr }); return; }
         if (stage >= 0 && stage < 8) {
-            this.textures[stage] = ptr === 0 ? null : (this.lodSurfaces.get(ptr) ?? this.texSurfaces.get(ptr) ?? null);
+            this.textures[stage] = ptr === 0 ? null : (this.texSurfaces.get(ptr) ?? null);
             this.textureHandles[stage] = ptr;
         }
     }
 
-    /** IDirect3DBaseTexture8::SetLOD on a managed texture: `levelSurfaceId` is the most detailed
-     *  level a draw may sample. The smaller levels are surfaces of their own, not mips of the
-     *  full-size one, so a draw binds that level. */
-    setTextureLod(texPtr: number, levelSurfaceId: number): void {
-        const ptr = texPtr >>> 0;
-        const level = this.surfaceById(levelSurfaceId);
-        if (!level || !this.texSurfaces.has(ptr)) return;
-        if (level === this.texSurfaces.get(ptr)) this.lodSurfaces.delete(ptr);
-        else this.lodSurfaces.set(ptr, level);
-        for (let stage = 0; stage < 8; stage++) {
-            if ((this.textureHandles[stage]! >>> 0) === ptr) this.textures[stage] = level;
-        }
+    /** CreateTexture: the surface of a smaller level holds the pixels of that mip of the texture.
+     *  Levels come in order. A render target has only its full-size level on the GPU. */
+    attachTextureLevel(texPtr: number, level: number, levelSurfaceId: number): void {
+        const texture = this.texSurfaces.get(texPtr >>> 0);
+        const surface = this.surfaceById(levelSurfaceId);
+        if (texture?.surfaceType !== 'bitmap_texture' || surface?.surfaceType !== 'bitmap_texture') return;
+        (texture.mipSublevels ??= [])[level - 1] = surface;
+        texture.caps |= DDSCAPS_MIPMAP;
+    }
+
+    /** IDirect3DBaseTexture8::SetLOD on a managed texture: the most detailed level a draw samples. */
+    setTextureLod(texPtr: number, lod: number): void {
+        const texture = this.texSurfaces.get(texPtr >>> 0);
+        if (texture) texture.lod = lod;
     }
 
     getTextureComPtr(stage: number): number {
@@ -1510,7 +1511,6 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
             }
         }
         this.texSurfaces.delete(ptr);
-        this.lodSurfaces.delete(ptr);
         this.invalidateTextureComPtr(ptr);
     }
 
@@ -1572,8 +1572,14 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
 
         const pal = this.texturePalettes.getPalette(this.texturePalettes.getCurrentTexturePalette());
         if (bmp.palette === pal || !bmp.surfacePtr) return;
-        bmp.palette = pal;
+        this.bakePalette(bmp, fmt, pal);
+        for (const level of bmp.mipSublevels ?? []) {
+            if (level.surfaceType === 'bitmap_texture') this.bakePalette(level, fmt, pal);
+        }
+    }
 
+    private bakePalette(bmp: BitmapTextureSurface, fmt: number, pal: Uint32Array | undefined): void {
+        bmp.palette = pal;
         const mem = this.getMemoryView();
         const layout = getD3DTextureLayout(fmt, bmp.width, bmp.height);
         const pitch = bmp.pitch || layout.pitch;
@@ -2009,7 +2015,9 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
      *  in its own format: uploaded as they are, no decode. */
     markSurfaceWritten(surfaceId: number): void {
         const surface = this.surfaceById(surfaceId);
-        if (surface?.surfaceType === 'bitmap_texture') surface.gpuNeedsUpload = true;
+        if (surface?.surfaceType !== 'bitmap_texture') return;
+        surface.gpuNeedsUpload = true;
+        surface.contentVersion = (surface.contentVersion ?? 0) + 1;
     }
 
     /** The guest read-Locked this surface: keep it on the prefetch list. */

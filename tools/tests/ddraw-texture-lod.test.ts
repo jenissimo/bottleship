@@ -102,7 +102,7 @@ test("a level filled before SetLOD brings it in reaches the GPU, though level 0 
     let epochsClosed = 0;
     const executor = Object.assign(Object.create(DDrawWebGPUExecutor.prototype), {
         device: {}, queue: { writeTexture: (to: Any, data: Uint8Array) => { uploads.push([to.mipLevel, data[0]!]); } },
-        debugFlags: {}, renderStats: { texSyncs: 0 }, textureEpochs: new WeakMap(), encoderEpoch: 1,
+        debugFlags: {}, renderStats: { texSyncs: 0 }, textureEpochs: new WeakMap(), chainVersions: new WeakMap(), encoderEpoch: 1,
         ensureSurfaceGPUResources() {}, tryAdoptFreshAliasUpload() {}, shouldTraceLargeTexture: () => false,
         beforeQueueWrite() { epochsClosed++; },
     });
@@ -126,7 +126,15 @@ test("a level filled before SetLOD brings it in reaches the GPU, though level 0 
     expect(uploads).toEqual([]);
     calls(state).set(1);
     executor.prepareStageTexture(0, state);
-    expect(uploads[0]).toEqual([1, 0x11]);
+    expect(uploads.splice(0)[0]).toEqual([1, 0x11]);
+
+    // A level that the guest writes later needs neither a new LOD nor a write to level 0.
+    fill(2);
+    state.mipSublevels[1].version++;
+    expect(executor.prepareStageTexture(0, state)).toBe(true);
+    expect(uploads.splice(0)[1]).toEqual([2, 0x12]);
+    expect(executor.prepareStageTexture(0, state)).toBe(false);
+    expect(uploads).toEqual([]);
 });
 
 test("a draw recorded for the render worker carries the LOD in its stage states", () => {

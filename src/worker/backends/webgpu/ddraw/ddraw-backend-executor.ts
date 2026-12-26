@@ -212,6 +212,13 @@ function surfaceContentVersion(tex: DirectDrawSurfaceState): number {
     return isRenderSurface(tex) ? tex.version : (tex.contentVersion ?? 0);
 }
 
+/** A number that changes with every write of the guest into one of the smaller levels. */
+function mipChainVersion(levels: readonly DirectDrawSurfaceState[]): number {
+    let version = 0;
+    for (let i = 0; i < levels.length; i++) version += surfaceContentVersion(levels[i]!);
+    return version;
+}
+
 /** D3DTSS_TCI_* (d3d8types.h/d3d9types.h): the texgen mode occupies the high half of
  *  D3DTSS_TEXCOORDINDEX. SPHEREMAP (0x40000, D3D9-only) is deliberately absent — the
  *  shader generates only these three. */
@@ -4092,7 +4099,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         const mipEligible = (wantsAuthoredMips || EmulatorConfig.getInstance().quality.autoMipmap) &&
             isTextureSurface && !isRT &&
             (format === "rgba8unorm" || format === "bgra8unorm") &&
-            state.width >= 2 && state.height >= 2;
+            Math.max(state.width, state.height) >= 2;
         let mipLevels = mipEligible ? mipLevelCountFor(state.width, state.height) : 1;
         // When the game supplied an authored chain, allocate exactly its depth (root + sublevels) so
         // uploadAuthoredMips fills every slot — no empty levels that would sample as black.
@@ -4148,7 +4155,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      * (gpuMipLevels > 1), return the all-mips view (cached by live GPUTexture); otherwise the
      * plain level-0 view. Falls back gracefully so a stale gpuMipLevels can never error.
      */
-    private sampleViewFor(state: DirectDrawSurfaceState): GPUTextureView | null {
+    sampleViewFor(state: DirectDrawSurfaceState): GPUTextureView | null {
         if (state.gpuMipLevels && state.gpuMipLevels > 1 && state.gpuTexture) {
             let v = this.sampleViewCache.get(state.gpuTexture);
             if (!v) {
@@ -4190,9 +4197,14 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             if (!sub.surfacePtr) continue;
             const w = Math.max(1, sub.width);
             const h = Math.max(1, sub.height);
-            const layout = getSurfaceFormatLayout(sub.format, w, h);
-            const pitch = Math.max(sub.pitch, layout.pitch);
-            const rgba = decodeSurfaceFormatToRgba8(mem, sub.surfacePtr, w, h, pitch, sub.format, undefined, sub.srcColorKey);
+            let rgba: Uint8Array;
+            if (isBitmapTexture(sub)) {
+                rgba = sub.rgbaScratch;
+            } else {
+                const layout = getSurfaceFormatLayout(sub.format, w, h);
+                const pitch = Math.max(sub.pitch, layout.pitch);
+                rgba = decodeSurfaceFormatToRgba8(mem, sub.surfacePtr, w, h, pitch, sub.format, undefined, sub.srcColorKey);
+            }
             this.queue.writeTexture(
                 { texture: state.gpuTexture, mipLevel: i + 1 },
                 rgba as any,
@@ -4229,6 +4241,9 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
     /** Set while flush() runs: a write it causes itself (a texture synced while the batch is
      *  encoded) keeps today's order and must not re-enter it. */
     private flushing = false;
+
+    /** The version of the authored smaller levels that a texture holds (mipChainVersion). */
+    private readonly chainVersions = new WeakMap<GPUTexture, number>();
 
     /** Record that the current encoder (or the pending batch) reads or writes `texture`. */
     private noteRecordedTexture(texture: GPUTexture | undefined | null): void {
@@ -4487,9 +4502,15 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
             if (!this.uploadAuthoredMips(tex)) this.regenerateMipsIfNeeded(tex);
             drawCostProfiler.add(DC.p_sync, _tSync);
         }
-        const mipsOnly = tex.mipsNeedUpload === true && !syncDecision.needed;
-        if (mipsOnly) this.uploadAuthoredMips(tex);
-        if (tex.mipsNeedUpload) tex.mipsNeedUpload = false;
+        let mipsOnly = false;
+        if (tex.mipSublevels && tex.gpuTexture) {
+            const version = mipChainVersion(tex.mipSublevels);
+            const uploaded = this.chainVersions.get(tex.gpuTexture) === version && !tex.mipsNeedUpload;
+            mipsOnly = !uploaded && !syncDecision.needed;
+            if (mipsOnly) this.uploadAuthoredMips(tex);
+            if (!uploaded) this.chainVersions.set(tex.gpuTexture, version);
+            tex.mipsNeedUpload = false;
+        }
         // Record which command buffer will hold the draw about to be encoded, and the content
         // it samples. Marking at PREPARE time (not when flushBatch records the draw) is
         // deliberately conservative: a prepared draw sits in currentBatch, and the early-submit
@@ -4499,6 +4520,11 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
         tex.sampledContentVersion = surfaceContentVersion(tex);
         this.noteRecordedTexture(tex.gpuTexture);
         return syncDecision.needed || mipsOnly;
+    }
+
+    /** Bring a texture that a draw outside this executor samples up to date, all levels of it. */
+    prepareTexture(stage: number, state: DirectDrawSurfaceState): void {
+        if (!this.deviceLost) this.prepareStageTexture(stage, state);
     }
 
     preparePacketTexture(state: DirectDrawSurfaceState): { refreshed: boolean; cpuHash?: number } | null {

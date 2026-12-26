@@ -105,12 +105,12 @@ function setup() {
     const batches: number[][][] = [];
     const vertices: number[] = [];
     const executor = Object.create(DDrawWebGPUExecutor.prototype) as Any;
-    const realSync = DDrawWebGPUExecutor.prototype.syncSurfaceFromMemory as Any;
+    const realPrepare = DDrawWebGPUExecutor.prototype.prepareTexture as Any;
     for (const [k, value] of Object.entries({
         deviceLost: false, currentEncoder: null, currentRenderPass: null, currentBatch: null,
-        encoderEpoch: 1, textureEpochs: new WeakMap(), debugFlags: { disableTextureOverwriteSubmit: false },
+        encoderEpoch: 1, textureEpochs: new WeakMap(), debugFlags: { disableTextureOverwriteSubmit: false, disableCpuTextureHash: true },
         waitingDraws: null, device, queue,
-        backend: { kind: "webgpu" }, renderStats: {}, textureUploadDiagCount: 0,
+        backend: { kind: "webgpu" }, renderStats: { texSyncs: 0 }, textureUploadDiagCount: 0, textureDrawDiagCount: 0,
         resetBindFastPath() {}, shouldTraceLargeTexture: () => false,
         textureConverter: {
             convertToTexture(encoder: (() => void)[], bytes: Uint8Array, ptr: number, _w: number, _h: number, _pitch: number, _format: unknown, texture: FakeTexture) {
@@ -125,8 +125,9 @@ function setup() {
             executor.currentEncoder = null; executor.encoderEpoch++;
         },
         createDepthStencilForProgrammable: () => ({}),
-        syncSurfaceFromMemory(s: Any) {
-            if (s.surfaceType === "render_surface") { realSync.call(executor, s); return; }
+        tryAdoptFreshAliasUpload() {}, regenerateMipsIfNeeded() {},
+        prepareTexture(stage: number, s: Any) {
+            if (s.surfaceType === "render_surface") { realPrepare.call(executor, stage, s); return; }
             if (s.uploaded === s.guest) return;
             upload(s.gpuTexture, s.guest);
             s.uploaded = s.guest;
