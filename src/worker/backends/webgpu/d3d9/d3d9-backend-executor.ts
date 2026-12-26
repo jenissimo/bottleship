@@ -23,6 +23,7 @@ import {
     D3D9ScreenLayer, presentD3D9FrameToCanvas, type D3D9ScreenLayerStats, type D3D9ScreenOverlays,
 } from "./d3d9-screen-layer";
 import { PROG_BIND } from "./shader";
+import { BANK_PAGE_COUNT, BANK_PAGE_WORDS } from "./shader/passes/pack-constants";
 import { PS_PROGRAMMABLE_BIND_BYTES, VS_PROGRAMMABLE_BIND_BYTES, VS_HIDDEN_VEC4_COUNT } from "./shader/link/uniforms";
 import { padRegion, vertexRangeEndBytes, zeroStreamBuffer } from "../shared/vertex-streams";
 import { noteBufferUpload } from "../buffer-upload";
@@ -1209,6 +1210,7 @@ export class D3D9BackendExecutor {
         this.progCachePsBuffer = null;
         this.vsArena = null;
         this.psArena = null;
+        this.bankPagesBuffer = null;
         this.ffpArena = null;
         this.ffpLayouts.clear();
         this.ffpCacheSampler = [];
@@ -1526,6 +1528,11 @@ export class D3D9BackendExecutor {
     // viewDimension:"cube" vs "2d"); cached per mask (mask 0 = the common all-2D layout).
     private progLayouts: Map<string, { bindGroupLayout: GPUBindGroupLayout; pipelineLayout: GPUPipelineLayout }> = new Map();
     private vsArena: UniformArena | null = null;
+    /** The bank pages of the frame being executed (RenderFrame.bankPages). */
+    private bankPagesBuffer: GPUBuffer | null = null;
+    /** The answer of bindsBankPages(), and the device it is for. */
+    private bankPagesBound = false;
+    private bankPagesDevice: GPUDevice | null = null;
     private psArena: UniformArena | null = null;
     private ffpArena: UniformArena | null = null;
     /** Worst shortfall a declined arena run reported. The live buffer is already referenced by
@@ -1660,6 +1667,9 @@ export class D3D9BackendExecutor {
                 { binding: PROG_BIND.PS_UNIFORM, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true } },
                 { binding: PROG_BIND.SAMPLER, visibility: GPUShaderStage.FRAGMENT, sampler: { type: (comparisonMask & 1) !== 0 ? "comparison" : "filtering" } },
             ];
+            // In every uniform layout, used or not: draws then share groups whatever their shader reads.
+            if (!vsStorage && this.bindsBankPages()) entries.push(
+                { binding: PROG_BIND.VS_BANK_PAGES, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } });
             for (let n = 0; n < PROG_BIND.MAX_TEX; n++) {
                 entries.push({
                     binding: PROG_BIND.TEX_BASE + n,
@@ -3480,10 +3490,11 @@ export class D3D9BackendExecutor {
                 // range [offset, offset + *_BIND_SIZE) stays within the buffer.
                 this.vsArena.begin(vsNeeded + VS_BIND_SIZE + this.arenaVsGrowthReserve);
                 this.psArena.begin(psNeeded + PS_BIND_SIZE);
+                const pagesReplaced = this.uploadBankPages(device, queue, frame);
 
                 // Cached programmable bind groups bind the arena buffers; if begin()
                 // recreated either buffer, the cache is stale → drop it.
-                if (this.vsArena.buffer !== this.progCacheVsBuffer || this.psArena.buffer !== this.progCachePsBuffer) {
+                if (pagesReplaced || this.vsArena.buffer !== this.progCacheVsBuffer || this.psArena.buffer !== this.progCachePsBuffer) {
                     // Render bundles retain bind groups, which in turn retain these arena
                     // buffers. A grow/recreate is a hard generation boundary for the cache.
                     this.clearRenderBundleCache();
@@ -6099,6 +6110,38 @@ struct VsOut { @builtin(position) position: vec4<f32> };
         this.psConstOffsets.clear();
     }
 
+    /** Vertex shaders can find the float bank by page (LinkOptions.packedConstants, paged). A
+     *  device that has no storage buffers in the vertex stage gets the whole bank per draw. */
+    bindsBankPages(): boolean {
+        const device = this.backend.getDevice();
+        if (device !== this.bankPagesDevice) {
+            this.bankPagesDevice = device;
+            const limits = device?.limits as (GPUSupportedLimits & { maxStorageBuffersInVertexStage?: number }) | undefined;
+            this.bankPagesBound = (limits?.maxStorageBuffersInVertexStage ?? limits?.maxStorageBuffersPerShaderStage ?? 0) > 0;
+        }
+        return this.bankPagesBound;
+    }
+
+    /** Runs before the submit that reads the pages. True when bind groups need another buffer. */
+    private uploadBankPages(device: GPUDevice, queue: GPUQueue, frame: RenderFrame): boolean {
+        if (!this.bindsBankPages()) return false;
+        const bytes = frame.bankPageCount * BANK_PAGE_WORDS * 4;
+        const replaced = !this.bankPagesBuffer || this.bankPagesBuffer.size < bytes;
+        if (replaced) {
+            this.bankPagesBuffer?.destroy();
+            this.bankPagesBuffer = device.createBuffer({
+                label: "vs-bank-pages",
+                size: Math.max(bytes * 2, BANK_PAGE_COUNT * BANK_PAGE_WORDS * 4),
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+        }
+        if (bytes > 0) {
+            queue.writeBuffer(this.bankPagesBuffer!, 0, frame.bankPages, 0, bytes >>> 2);
+            d3d9NoteStagedBytes("constants", bytes);
+        }
+        return replaced;
+    }
+
     private writeProgrammableConstants(
         arena: UniformArena,
         data: Float32Array,
@@ -6271,6 +6314,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
             { binding: PROG_BIND.PS_UNIFORM, resource: { buffer: this.psArena!.buffer!, offset: 0, size: PS_BIND_SIZE } },
             { binding: PROG_BIND.SAMPLER, resource: sampler },
         ];
+        if (this.bankPagesBuffer) entries.push({ binding: PROG_BIND.VS_BANK_PAGES, resource: { buffer: this.bankPagesBuffer } });
         for (let n = 0; n < MAX; n++) {
             const fallback = ((volumeMask >> n) & 1) ? fallbackVolume
                 : ((comparisonMask >> n) & 1) ? fallbackDepth

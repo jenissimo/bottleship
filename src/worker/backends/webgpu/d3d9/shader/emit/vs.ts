@@ -202,6 +202,8 @@ export interface VsEmitOptions {
     constantCount: number;
     /** Place of each float register in c[]; absent when c[] is the register file. */
     constantSlots?: ReadonlyMap<number, number>;
+    /** Relative reads go through vsBank() (UniformEmitOptions.vsBankPagesBinding). */
+    pagedConstants?: boolean;
     /** Hidden c[] slot carrying runtime pixel-centre dx/dy. */
     pixelCentreSlot?: number;
     /** Replaces oPos + pixel-centre correction as the clip position (LinkOptions
@@ -264,8 +266,8 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
         return slot;
     };
     const relativeConstExpr = (index: string): string => {
-        const bounded = `clamp(${index}, 0, ${maxConstIdx})`;
-        let result = `${vsc}.c[${bounded}]`;
+        const bounded = `clamp(${index}, 0, ${opts.pagedConstants ? VS_FLOAT_REGISTER_COUNT - 1 : maxConstIdx})`;
+        let result = opts.pagedConstants ? `vsBank(${bounded})` : `${vsc}.c[${bounded}]`;
         // Relative reads must see shader-local def c# values even though their
         // index is dynamic.  Keep the runtime uniform bank as the fallback.
         for (const [num, values] of [...a.defConsts].reverse()) {
@@ -311,7 +313,8 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
                         return relativeConstExpr(`${index} + ${reg.num}`);
                     }
                     if (!prog.usesRelativeConst && a.defConsts.has(reg.num)) return `dc${reg.num}`;
-                    if (prog.usesRelativeConst) return relativeConstExpr(`${reg.num}`);
+                    if (opts.pagedConstants && a.defConsts.has(reg.num)) return defLiteral(a.defConsts.get(reg.num)!);
+                    if (prog.usesRelativeConst && !opts.pagedConstants) return relativeConstExpr(`${reg.num}`);
                     return `${vsc}.c[${constantSlot(reg.num)}]`;
                 case RegType.CONSTINT: {
                     const def = a.defInts.get(reg.num);

@@ -3,8 +3,11 @@
  *
  * Engines give a constant the same register in every shader, so a shader that reads c0-c3 and
  * c70 spans 71 registers and uses five. Capturing and uploading the span costs the most per
- * draw of anything the constants do. A shader with relative addressing (c[a0.x + n]) can read
- * any register and is never packed.
+ * draw of anything the constants do.
+ *
+ * A shader with relative addressing (c[a0.x + n]) can read any register. What it reads by
+ * number is packed too; the rest it finds through a table of the bank's pages, of which a
+ * frame carries one copy per change (RenderFrame.captureBankPages).
  */
 
 import { MATRIX_ROWS, type SmProgram } from "../sm-parser";
@@ -13,8 +16,13 @@ import { RegType } from "../sm-enums";
 /** Words that one entry of `ConstantPacking.blocks` covers in the register bank. */
 export const CONSTANT_BLOCK_WORDS = 16;
 
+/** Float registers c0-c255 in pages of 16. */
+export const BANK_PAGE_WORDS = 64;
+export const BANK_PAGE_COUNT = 16;
+export const ALL_BANK_PAGES = 0xFFFF;
+
 export interface ConstantPacking {
-    /** Registers read. */
+    /** Registers read by number. */
     readonly count: number;
     /** Place in the packed block, by register. */
     readonly slots: ReadonlyMap<number, number>;
@@ -22,6 +30,8 @@ export interface ConstantPacking {
     readonly runs: Uint16Array;
     /** The bank's blocks that hold any of them, ascending. */
     readonly blocks: Uint16Array;
+    /** The shader reads other registers by relative address: its block ends with the page table. */
+    readonly paged: boolean;
     /** Equal for equal layouts only: two shaders may share a block of equal content if so. */
     readonly id: number;
 }
@@ -29,21 +39,20 @@ export interface ConstantPacking {
 /** Ids by layout. @transient(content-addressed: the id only has to differ between layouts) */
 const layoutIds = new Map<string, number>();
 
-/** Null when packing saves nothing or the shader can read any register. */
+/** Null when packing saves nothing. */
 export function packConstants(prog: SmProgram, defined: ReadonlyMap<number, unknown>): ConstantPacking | null {
-    if (prog.usesRelativeConst) return null;
     const read = new Set<number>();
     for (const ins of prog.instructions) {
         for (let i = 0; i < ins.src.length; i++) {
             const { reg } = ins.src[i]!;
-            if (reg.type !== RegType.CONST) continue;
+            if (reg.type !== RegType.CONST || reg.relative) continue;
             // A matrix macro reads one register per row from the base in its second source.
             const rows = i === 1 ? MATRIX_ROWS[ins.opcode] ?? 1 : 1;
             for (let row = 0; row < rows; row++) if (!defined.has(reg.num + row)) read.add(reg.num + row);
         }
     }
-    const registers = [...read].sort((a, b) => a - b);
-    if (registers.length > prog.maxConst) return null;
+    const registers = [...read].sort((a, b) => a - b), paged = prog.usesRelativeConst;
+    if (registers.length > (paged ? 192 : prog.maxConst)) return null;
 
     const slots = new Map<number, number>(), runs: number[] = [], blocks: number[] = [];
     registers.forEach((register, slot) => {
@@ -53,10 +62,10 @@ export function packConstants(prog: SmProgram, defined: ReadonlyMap<number, unkn
         const block = Math.floor(register * 4 / CONSTANT_BLOCK_WORDS);
         if (blocks[blocks.length - 1] !== block) blocks.push(block);
     });
-    const layout = runs.join();
+    const layout = `${paged}:${runs.join()}`;
     let id = layoutIds.get(layout);
     if (id === undefined) layoutIds.set(layout, id = layoutIds.size + 1);
-    return { count: registers.length, slots, runs: Uint16Array.from(runs), blocks: Uint16Array.from(blocks), id };
+    return { count: registers.length, slots, runs: Uint16Array.from(runs), blocks: Uint16Array.from(blocks), paged, id };
 }
 
 /** Copies the packed registers of `bank` to the start of `out`. */

@@ -1,6 +1,7 @@
 import { PROG_BIND } from "./d3d9/shader";
 import { FFP_MAX_STAGES } from "./d3d9/ffp-lighting";
 import type { OcclusionPlan } from "./d3d9/occlusion-plan";
+import { ALL_BANK_PAGES, BANK_PAGE_COUNT, BANK_PAGE_WORDS } from "./d3d9/shader/passes/pack-constants";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */
 const FFP_STAGE_SLOTS = FFP_MAX_STAGES;
@@ -193,6 +194,12 @@ export class RenderFrame {
     private pixelBlockCount = 0;
     private stageSets: Pick<ProgrammableDrawState, "textures" | "samplers" | "vertexTextures" | "vertexSamplers">[] = [];
     private stageSetCount = 0;
+    /** Pages of the vertex float bank that draws of this frame read by relative address, one
+     *  copy per change; `[0, bankPageCount)` pages are live. */
+    bankPages = new Uint32Array(0);
+    bankPageCount = 0;
+    /** Where the current content of each page of the bank is in `bankPages`. */
+    private readonly bankPageTable = new Uint32Array(BANK_PAGE_COUNT);
     /** Pooled per-draw FFP state slots (same lifetime discipline as drawStates). */
     ffpStates: FfpDrawState[] = [];
     ffpStateCount = 0;
@@ -226,6 +233,7 @@ export class RenderFrame {
         // constant scratch + texture arrays for reuse). Stale texture refs in
         // slots beyond the counts are overwritten on reuse by whoever takes them.
         this.drawStateCount = 0;
+        this.bankPageCount = 0;
         this.pixelBlockCount = 0;
         this.stageSetCount = 0;
         this.ffpStateCount = 0;
@@ -381,6 +389,26 @@ export class RenderFrame {
         s.vsVersion = undefined;
         this.drawStateCount++;
         return s;
+    }
+
+    /** Write the page table of `bank` as it is now to `out[at..]`. `changed` has a bit for each
+     *  page written since the last call; the others are taken where an earlier draw left them. */
+    captureBankPages(bank: Uint32Array, changed: number, out: Uint32Array, at: number): void {
+        const table = this.bankPageTable;
+        if (this.bankPageCount === 0) changed = ALL_BANK_PAGES;
+        for (let page = 0; page < BANK_PAGE_COUNT; page++) {
+            if ((changed >>> page & 1) !== 0) {
+                const to = this.bankPageCount * BANK_PAGE_WORDS, from = page * BANK_PAGE_WORDS;
+                if (to === this.bankPages.length) {
+                    const grown = new Uint32Array(Math.max(to * 2, BANK_PAGE_COUNT * BANK_PAGE_WORDS));
+                    grown.set(this.bankPages);
+                    this.bankPages = grown;
+                }
+                for (let i = 0; i < BANK_PAGE_WORDS; i++) this.bankPages[to + i] = bank[from + i]!;
+                table[page] = this.bankPageCount++;
+            }
+            out[at + page] = table[page]!;
+        }
     }
 
     /** Give `state` a PS block of its own, sized for `psLen` floats; the caller fills it. */

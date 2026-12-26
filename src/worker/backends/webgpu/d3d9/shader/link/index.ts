@@ -51,6 +51,8 @@ export const PROG_BIND = {
     HYBRID_SAMPLER_BASE: 19,
     /** Stable name used by the shared executor for the same sampler window. */
     FRAGMENT_SAMPLER_BASE: 19,
+    /** Pages of the VS float bank for relative reads, after the vertex-texture window (34-41). */
+    VS_BANK_PAGES: 42,
 } as const;
 
 const FFP_MAX_STAGES = 8;
@@ -650,6 +652,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
         uniformLodBias: opts.samplerStates && Array.from(opts.samplerStates.values()).some(s => s.uniformLodBias),
         ffpStages: FFP_MAX_STAGES,
         vsConstantMode: opts.vsConstantMode,
+        vsBankPagesBinding: packed?.paged ? PROG_BIND.VS_BANK_PAGES : undefined,
     });
     // Per-stage cube-sampler mask: a cube sampler declares texture_cube<f32> + samples with a
     // 3-component direction (ps-codegen). The bind-group layout's viewDimension must match. The
@@ -716,6 +719,7 @@ export function linkProgram(opts: LinkOptions): LinkResult {
             inputExprs,
             constantCount: vsConstantCount,
             constantSlots: packed?.slots,
+            pagedConstants: packed?.paged,
             pixelCentreSlot: vsConstantCount,
             pointSizeSlot: vsConstantCount + 1,
             depthBias: opts.depthBias,

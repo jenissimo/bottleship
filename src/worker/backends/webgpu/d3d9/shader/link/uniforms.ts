@@ -46,7 +46,13 @@ export interface UniformEmitOptions {
     uniformLodBias?: boolean;
     ffpStages: number;
     vsConstantMode?: VsConstantMode;
+    /** Set when the VS block ends with the page table of the float bank: where the pages are bound. */
+    vsBankPagesBinding?: number;
 }
+
+/** vsBank(n) is register n of the whole float bank, 0 <= n < 256. */
+const VS_BANK_WGSL = "fn vsBank(n: i32) -> vec4<f32> { let r = u32(n); "
+    + "return vsBankPages[vsc.pages[r >> 6u][(r >> 4u) & 3u] * 16u + (r & 15u)]; }";
 
 function emitConstantBanks(stage: "vs" | "ps", constantCount: number, integerBoolean: boolean, tail = ""): string {
     const prefix = stage === "vs" ? "Vs" : "Ps";
@@ -69,8 +75,13 @@ export function emitUniformDeclarations(emitter: Emitter, opts: UniformEmitOptio
         emitter.line(`struct VsUniforms { c: array<vec4<f32>, ${Math.max(1, opts.vsConstantCount)}>, }`);
         emitter.line(`@group(0) @binding(${opts.vsBinding}) var<storage, read> vscSlots: array<VsUniforms>;`);
     } else {
-        emitter.line(emitConstantBanks("vs", opts.vsConstantCount, opts.vsIntegerBooleanBank));
+        const paged = opts.vsBankPagesBinding !== undefined;
+        emitter.line(emitConstantBanks("vs", opts.vsConstantCount, opts.vsIntegerBooleanBank, paged ? " pages: array<vec4<u32>, 4>," : ""));
         emitter.line(`@group(0) @binding(${opts.vsBinding}) var<uniform> vsc: VsUniforms;`);
+        if (paged) {
+            emitter.line(`@group(0) @binding(${opts.vsBankPagesBinding}) var<storage, read> vsBankPages: array<vec4<f32>>;`);
+            emitter.line(VS_BANK_WGSL);
+        }
     }
     if (opts.hasPixelShader) {
         if (opts.usesLegacyBumpEnv) {
