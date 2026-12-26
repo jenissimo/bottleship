@@ -43,6 +43,7 @@ import { resolveInternalScaleFactor } from "../shared/internal-resolution";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {DepthColorPadding, type PaddedColorSource} from './depth-color-padding';
 import { PipelineBuilds, type PipelineBuild } from "./pipeline-builds";
+import { withShader, type PipelineRecipe } from "../shared/shader-modules";
 
 export interface PipelineInfo {
     hasTexture: boolean;
@@ -565,7 +566,7 @@ export class D3D9BackendExecutor {
     retireCountedQuery(id: number): void {
         this.occlusionCounters?.retire(id);
     }
-    private countingRecipes = new Map<number, { descriptor: GPURenderPipelineDescriptor; source: string }>();
+    private countingRecipes = new Map<number, { recipe: PipelineRecipe; source: string }>();
     private countingPipelines = new Map<string, number>();
     private occlusionCounters: OcclusionCounters | null = null;
     /** The group layout inside each explicit pipeline layout, which WebGPU does not hand back. */
@@ -579,14 +580,14 @@ export class D3D9BackendExecutor {
         const key = id + ':' + location + ':' + targetCount;
         const existing = this.countingPipelines.get(key);
         if (existing !== undefined) return existing;
-        const recipe = this.countingRecipes.get(id);
-        if (!recipe) throw new Error('Missing query pipeline recipe');
-        const module = device.createShaderModule({code:countingFragment(recipe.source, location, targetCount)});
-        const descriptor = recipe.descriptor;
-        const targets = Array.from(descriptor.fragment!.targets);
+        const known = this.countingRecipes.get(id);
+        if (!known) throw new Error('Missing query pipeline recipe');
+        const module = device.createShaderModule({code:countingFragment(known.source, location, targetCount)});
+        const recipe = known.recipe;
+        const targets = Array.from(recipe.fragment.targets);
         while (targets.length < location) targets.push(null);
         if (targets.length !== location) throw new Error('Query attachment overlaps a color target');
-        let layout = descriptor.layout;
+        let layout = recipe.layout;
         if (typeof layout !== 'string') {
             let counting = this.countingLayouts.get(layout);
             if (!counting) {
@@ -600,9 +601,9 @@ export class D3D9BackendExecutor {
         const counter: GPUColorTargetState = {format:'r32float',writeMask:GPUColorWrite.RED,
             blend:{color:{srcFactor:'one',dstFactor:'one',operation:'add'},
                    alpha:{srcFactor:'one',dstFactor:'one',operation:'add'}}};
-        const pipeline = device.createRenderPipeline({...descriptor, layout,
-            fragment: {...descriptor.fragment!, module, targets:[...targets, ...new Array(targetCount).fill(counter)]},
-        });
+        const pipeline = device.createRenderPipeline(withShader({...recipe, layout,
+            fragment: {...recipe.fragment, targets:[...targets, ...new Array(targetCount).fill(counter)]},
+        }, module));
         const variantId = this.pipelines.length;
         if (layout === 'auto') this.implicitCountingPipelines.add(variantId);
         this.pipelines.push(pipeline);
@@ -1215,14 +1216,14 @@ export class D3D9BackendExecutor {
         attrEnds: number[] = [],
         arenaIdentity?: string,
         ffpCubeMask = 0,
-        source?: string,
+        counting?: { recipe: PipelineRecipe; source: string },
     ): number {
         const later = this.buildsPipelinesLater();
         const pipeline = later ? undefined : build.now();
         const id = this.pipelines.length;
         this.pipelines.push(pipeline);
         if (later) this.pipelineBuilds.note(id, build);
-        if (source !== undefined) this.countingRecipes.set(id, { descriptor: build.descriptor, source });
+        if (counting) this.countingRecipes.set(id, counting);
         this.pipelineInfo.push({ hasTexture, programmable, ffpStageCount, ffpCubeMask, strides, attrEnds });
         if (programmable && arenaIdentity !== undefined) {
             this.arenaPipelinesByIdentity.set(arenaIdentity, id);

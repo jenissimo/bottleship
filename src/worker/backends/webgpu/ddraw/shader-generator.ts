@@ -9,6 +9,7 @@
  */
 
 import { D3D_TRANSFORM_POSITION_WGSL } from "../shared/d3d-position";
+import { RecentModules } from "../shared/shader-modules";
 import {
     D3DTOP_DISABLE,
     D3DTOP_SELECTARG1,
@@ -1113,11 +1114,8 @@ export function generateColorKeyBlitShaderCode(): string {
 export class ShaderGenerator {
     private device: GPUDevice;
 
-    // Cache of shader modules by shader code hash
-    private shaderCache = new Map<string, GPUShaderModule>();
-
-    // Separate cache for MegaBatch shaders
-    private megaBatchShaderCache = new Map<string, GPUShaderModule>();
+    /** By their code. */
+    private readonly modules = new RecentModules<GPUShaderModule>();
 
     constructor(device: GPUDevice) {
         this.device = device;
@@ -1128,14 +1126,7 @@ export class ShaderGenerator {
      */
     getOrCreateShader(config: ShaderConfig): GPUShaderModule {
         const code = generateShaderCode(config);
-
-        // Use code as cache key (could use hash for better performance)
-        let shader = this.shaderCache.get(code);
-        if (shader) return shader;
-
-        shader = this.device.createShaderModule({ code });
-        this.shaderCache.set(code, shader);
-        return shader;
+        return this.modules.get(code, () => this.device.createShaderModule({ code }));
     }
 
     /**
@@ -1144,13 +1135,7 @@ export class ShaderGenerator {
      */
     getOrCreateMegaBatchShader(config: ShaderConfig): GPUShaderModule {
         const code = generateMegaBatchShaderCode(config);
-
-        let shader = this.megaBatchShaderCache.get(code);
-        if (shader) return shader;
-
-        shader = this.device.createShaderModule({ code });
-        this.megaBatchShaderCache.set(code, shader);
-        return shader;
+        return this.modules.get(code, () => this.device.createShaderModule({ code }));
     }
 
     /**
@@ -1165,7 +1150,6 @@ export class ShaderGenerator {
      * Clear the shader cache
      */
     clearCache(): void {
-        this.shaderCache.clear();
-        this.megaBatchShaderCache.clear();
+        this.modules.clear();
     }
 }

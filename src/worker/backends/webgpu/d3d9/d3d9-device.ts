@@ -6,6 +6,8 @@ import { LruCache } from "../../../core/collections/lru-cache";
 import { registerGpuDeviceObserver } from "../../../core/gpu/gpu-device-lifecycle";
 import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
+import { withShader, type PipelineRecipe } from "../shared/shader-modules";
+import type { PipelineBuild } from "./pipeline-builds";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
 // ddraw executor, but its render targets and the texture-handle registry are the same objects.
@@ -2783,6 +2785,14 @@ export class D3D9Device {
         }
         this.observePipelineValidation(device, pair, site);
         return pipeline;
+    }
+
+    /** A function of its own, because the closures of one block share its variables: the build is
+     *  dropped once it is done, while a variant's closure stays and must not keep the module. */
+    private pipelineBuild(
+        device: GPUDevice, descriptor: GPURenderPipelineDescriptor, pair: ShaderPairDiagnosticRecord | null, site: string,
+    ): PipelineBuild {
+        return { device, descriptor, now: () => this.createPipeline(device, descriptor, pair, site) };
     }
 
     private observePipelineValidation(
@@ -11150,20 +11160,12 @@ export class D3D9Device {
         // A throw here (an unsupported format, a layout the shader disagrees with) must cost
         // this draw alone — uncaught it unwinds through the recorder and the whole frame dies.
         try {
-            const descriptor: GPURenderPipelineDescriptor = {
+            const recipe: PipelineRecipe = {
                 // Shared explicit layout when the FFP dynamic-offset shape is on (one cached bind
                 // group serves every FFP draw); WebGPU's implicit per-pipeline layout otherwise.
                 layout: this.backendExecutor.getFfpPipelineLayout(cubeMask),
-                vertex: {
-                    module: shaderModule,
-                    entryPoint: "vs_main",
-                    buffers: vertexBuffers,
-                },
-                fragment: {
-                    module: shaderModule,
-                    entryPoint: "fs_main",
-                    targets: colorTargets,
-                },
+                vertex: { entryPoint: "vs_main", buffers: vertexBuffers },
+                fragment: { entryPoint: "fs_main", targets: colorTargets },
                 primitive: {
                     topology,
                     frontFace: "cw",
@@ -11182,9 +11184,10 @@ export class D3D9Device {
             // Strides AND per-slot attribute extents from the SAME layouts this pipeline was built
             // with — the executor sizes every non-indexed draw against both (planVertexRangePadding).
             const pipelineId = this.backendExecutor.registerPipeline(
-                { device: gpuDevice, descriptor, now: () => this.createPipeline(gpuDevice, descriptor, null, "ffp-pipeline") },
+                this.pipelineBuild(gpuDevice, withShader(recipe, shaderModule), null, "ffp-pipeline"),
                 hasTexture, false, ffpStageCount,
-                layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask, countingSource);
+                layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask,
+                { recipe, source: countingSource });
             d3d9NoteFfpSamplerDims(cubeMask);
             this.pipelineCache.set(cacheKey, pipelineId);
             return pipelineId;
@@ -11715,14 +11718,10 @@ export class D3D9Device {
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS, depthBias);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
-            const descriptor: GPURenderPipelineDescriptor = {
+            const recipe: PipelineRecipe = {
                 layout: pipelineLayout,
-                vertex: {
-                    module,
-                    entryPoint: "vs_main",
-                    buffers,
-                },
-                fragment: { module, entryPoint: "fs_main", targets: colorTargets },
+                vertex: { entryPoint: "vs_main", buffers },
+                fragment: { entryPoint: "fs_main", targets: colorTargets },
                 primitive: {
                     topology, frontFace: "cw", cullMode,
                     ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
@@ -11734,10 +11733,10 @@ export class D3D9Device {
                 depthStencil,
             };
             pair.build = "built";
-            const pipelineId = this.backendExecutor.registerPipeline({
-                device: gpuDevice, descriptor,
-                now: () => this.createPipeline(gpuDevice, descriptor, pair, `programmable-pipeline:${pair.handle}`),
-            }, link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0, link.wgsl);
+            const pipelineId = this.backendExecutor.registerPipeline(
+                this.pipelineBuild(gpuDevice, withShader(recipe, module), pair, `programmable-pipeline:${pair.handle}`),
+                link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
+                { recipe, source: link.wgsl });
             // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
             // milliseconds, so it is built for the first arena run that would draw with it; the
             // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
@@ -11766,12 +11765,7 @@ export class D3D9Device {
                             megaLink.cubeMask, megaLink.comparisonMask,
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
-                        const megaDescriptor: GPURenderPipelineDescriptor = {
-                            ...descriptor,
-                            layout: megaLayout.pipelineLayout,
-                            vertex: { ...descriptor.vertex, module },
-                            fragment: { ...descriptor.fragment!, module },
-                        };
+                        const megaDescriptor = withShader({ ...recipe, layout: megaLayout.pipelineLayout }, module);
                         const slotBytes = megaLink.vsStorageSlotBytes;
                         if (this.backendExecutor.buildsPipelinesLater()) {
                             gpuDevice.createRenderPipelineAsync(megaDescriptor)
