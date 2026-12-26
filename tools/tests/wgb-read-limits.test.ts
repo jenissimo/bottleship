@@ -4,7 +4,7 @@ import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { buildZip } from "@bottleship/formats/wgb/zip-build";
 import { SabIoSource } from "../../src/worker/runtime/filesystem/sab-io-source";
 import { WgbCache } from "../../src/worker/runtime/filesystem/wgb-cache";
-import { WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
+import { readEntrypointBytes, WgbLoader } from "../../src/worker/runtime/filesystem/wgb-loader";
 
 const encoder = new TextEncoder();
 
@@ -23,6 +23,18 @@ test("WGB loads the manifest, registry and entrypoint within their limits", asyn
 test("WGB rejects an oversized manifest before parsing it", async () => {
     const blob = new Blob([buildZip(new Map([["manifest.json", new Uint8Array(1024 * 1024 + 1)]]))]);
     await expect(WgbLoader.fromBlob(blob)).rejects.toThrow("manifest.json exceeds the");
+});
+
+test("a single-file game of 180 MB is within the entrypoint limit, one above 256 MB is not", async () => {
+    const archive = new ZipArchive(new BufferSource(buildZip(new Map([["rom/game.exe", new Uint8Array([0x4d, 0x5a])]]))));
+    await archive.init();
+    const entry = archive.getEntry("rom/game.exe")!;
+    const read = spyOn(archive, "readEntryRange").mockResolvedValue(new Uint8Array([0x4d, 0x5a]));
+    entry.uncompressedSize = entry.compressedSize = 188_000_000;
+    await expect(readEntrypointBytes(archive, "rom\\game.exe")).resolves.toEqual(new Uint8Array([0x4d, 0x5a]));
+    entry.uncompressedSize = entry.compressedSize = 256 * 1024 * 1024 + 1;
+    await expect(readEntrypointBytes(archive, "rom\\game.exe")).rejects.toThrow("rom/game.exe exceeds the");
+    read.mockRestore();
 });
 
 test("bounded ZIP reads stop when DEFLATE output exceeds its declared length", async () => {
