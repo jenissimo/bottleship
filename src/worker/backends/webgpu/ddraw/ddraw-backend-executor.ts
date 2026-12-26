@@ -1721,6 +1721,8 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
 
         // Skip GPU path if we have fresh RGBA data in rgbaScratch (use CPU path instead)
         if (this.backend?.kind !== "webgl2" && useTextureConverter && state.gpuTexture && !hasFreshRGBA && !dirtyIsPartial) {
+            // The encoder is submitted ahead of these draws, so a conversion in it is an early write for them.
+            this.waitingDraws?.beforeQueueWrite(state.gpuTexture);
             if (this.currentRenderPass) {
                 this.currentRenderPass.end();
                 this.currentRenderPass = null;

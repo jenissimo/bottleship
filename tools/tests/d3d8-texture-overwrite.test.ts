@@ -1,20 +1,24 @@
 /**
  * A Direct3D 8 shader draw samples its textures as they were when it was called.
  *
- * Such a draw waits in a batch, while a texture upload reaches the queue at once, so a batch that
- * samples the texture is submitted before the upload. The fake GPU here orders uploads and submits
- * the way the queue does and reports what each draw sampled.
+ * Such a draw waits in a batch. A texture upload reaches the queue at once, or as a conversion in
+ * the encoder that is submitted ahead of the batch, so a batch that samples the texture is submitted
+ * before either. The fake GPU here orders writes and submits the way the queue does and reports what
+ * each draw sampled.
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { guestMemoryBytes } from "../../src/worker/core/memory/guest-bytes";
 import { D3D8DeviceAdapter } from "../../src/worker/backends/webgpu/d3d8/d3d8-device-adapter";
 import { DDrawWebGPUExecutor } from "../../src/worker/backends/webgpu/ddraw/ddraw-backend-executor";
 import {
     registerQueueWriteGuard, unregisterQueueWriteGuard,
 } from "../../src/worker/backends/webgpu/shared/queue-write-guard";
 import { uploadToGPUTexture } from "../../src/worker/modules/ddraw/gpu-texture-utils";
+import { setAuthorityCpu } from "../../src/worker/modules/ddraw/surface-sync";
+import { DDSCAPS_TEXTURE } from "../../src/worker/modules/ddraw/constants";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
 
 useWebGpuFlags("GPUBufferUsage", "GPUTextureUsage");
@@ -42,6 +46,7 @@ const device = {
     createBuffer: ({ size }: { size: number }): FakeBuffer & { destroy(): void } =>
         ({ size, bytes: new Uint8Array(size), destroyed: false, destroy() { this.destroyed = true; } }),
     createSampler: () => ({}),
+    createCommandEncoder: (): (() => void)[] => [],
 };
 const backend = { kind: "webgpu", getDevice: () => device, getQueue: () => queue };
 
@@ -51,6 +56,7 @@ beforeEach(() => {
     Mem.bind(() => mem);
     systemSpy = spyOn(System, "getInstance").mockReturnValue({
         process: {
+            getModule: () => null,
             getCurrentMemory: () => mem,
             memory: { alloc: (n: number) => { const p = next; next += (n + 15) & ~15; return p; }, free() {} },
         },
@@ -74,23 +80,59 @@ function upload(texture: FakeTexture, texel: number): void {
     uploadToGPUTexture(queue as unknown as GPUQueue, texture as unknown as GPUTexture, new Uint8Array(4).fill(texel), 1, 1);
 }
 
+/** The same as a surface that the real executor uploads: 64x64 and larger are converted on the GPU. */
+function convertedSurface(size: number, texel: number): Any {
+    const ptr = next; next += size * size * 4;
+    const gpuTexture: FakeTexture = { format: "rgba8unorm", width: size, height: size, texel: 0 };
+    const s = {
+        surfaceType: "render_surface", width: size, height: size, pitch: size * 4, caps: DDSCAPS_TEXTURE, surfacePtr: ptr,
+        surfacePtrAllocated: true, attachedSurfaceAddr: 0,
+        format: { flags: 0x41, bpp: 32, rMask: 0xff0000, gMask: 0xff00, bMask: 0xff, aMask: 0xff000000 },
+        gpuTexture, gpuTextureView: { of: gpuTexture }, gpuTextureFormat: "rgba8unorm",
+        mode: "CPU_ONLY", version: 0, gpuDirty: false, everLocked: true, lastUploadVersion: -1, writeGeneration: 0,
+        write(value: number) {
+            mem.fill(value, ptr, ptr + size * size * 4);
+            s.version++;
+            setAuthorityCpu(s as Any);
+        },
+    };
+    s.write(texel);
+    return s;
+}
+
 function setup() {
     /** Per submitted batch, per draw: the texel each bound stage sampled, then the first vertex byte. */
     const batches: number[][][] = [];
     const vertices: number[] = [];
     const executor = Object.create(DDrawWebGPUExecutor.prototype) as Any;
+    const realSync = DDrawWebGPUExecutor.prototype.syncSurfaceFromMemory as Any;
     for (const [k, value] of Object.entries({
         deviceLost: false, currentEncoder: null, currentRenderPass: null, currentBatch: null,
         encoderEpoch: 1, textureEpochs: new WeakMap(), debugFlags: { disableTextureOverwriteSubmit: false },
         waitingDraws: null, device, queue,
-        setFfpFilterVocabulary() {}, scrubDraw: () => false, flush() {},
+        backend: { kind: "webgpu" }, renderStats: {}, textureUploadDiagCount: 0,
+        resetBindFastPath() {}, shouldTraceLargeTexture: () => false,
+        textureConverter: {
+            convertToTexture(encoder: (() => void)[], bytes: Uint8Array, ptr: number, _w: number, _h: number, _pitch: number, _format: unknown, texture: FakeTexture) {
+                const texel = bytes[ptr]!;
+                encoder.push(() => { texture.texel = texel; });
+            },
+            convertSync: (bytes: Uint8Array, ptr: number, w: number, h: number) => new Uint8Array(w * h * 4).fill(bytes[ptr]!),
+        },
+        setFfpFilterVocabulary() {}, scrubDraw: () => false,
+        flush() {
+            for (const run of executor.currentEncoder ?? []) run();
+            executor.currentEncoder = null; executor.encoderEpoch++;
+        },
         createDepthStencilForProgrammable: () => ({}),
         syncSurfaceFromMemory(s: Any) {
+            if (s.surfaceType === "render_surface") { realSync.call(executor, s); return; }
             if (s.uploaded === s.guest) return;
             upload(s.gpuTexture, s.guest);
             s.uploaded = s.guest;
         },
     })) Object.defineProperty(executor, k, { value, writable: true, configurable: true });
+    executor.setBytesSource(guestMemoryBytes);
     guard = executor;
     registerQueueWriteGuard(executor);
 
@@ -160,6 +202,18 @@ describe("a Direct3D 8 shader draw samples its textures as they were when it was
         DRAWS.DrawPrimitive!(s.d);
         expect(s.submit()).toEqual([[[5, 1]], [[5, 2]]]);
     });
+
+    for (const size of [16, 64]) {
+        test(`a ${size}x${size} texture through the executor's own upload`, () => {
+            const s = setup();
+            const tex = s.stages[0] = convertedSurface(size, 1);
+            DRAWS.DrawPrimitive!(s.d);
+            tex.write(2);
+            DRAWS.DrawPrimitive!(s.d);
+            DRAWS.DrawPrimitive!(s.d);
+            expect(s.submit()).toEqual([[[1]], [[2], [2]]]);
+        });
+    }
 
     test("a write that no later draw asked for: a copy into the texture", () => {
         const s = setup();

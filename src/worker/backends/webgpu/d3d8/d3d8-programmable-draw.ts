@@ -169,7 +169,7 @@ export class D3D8ProgrammableRenderer implements QueueWriteGuard {
         this.backendExecutor = new D3D9BackendExecutor(backend);
     }
 
-    /** An upload reaches the queue at once, so the waiting draws go first if they sample `texture`. */
+    /** An upload takes effect before the waiting draws do, so they go first if they sample `texture`. */
     beforeQueueWrite(texture: GPUTexture): void {
         if (this.commandRecorder.hasWork() && this.sampledInBatch.get(texture) === this.batch) this.submitBatch();
     }
