@@ -173,7 +173,8 @@ An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode
 
 A game whose threads work at the same time, such as one with a render thread, can get a second
 processor. It then finds two of them, and one of its busy threads runs in a worker of its own.
-This works in the fast CPU mode only.
+This works in the fast CPU mode only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
+one processor, whatever the bundle says.
 
 Leave `emulator.processors` out unless you measured a gain: without it the emulator decides, today
 for one processor. The packers never write it. They print what the game's files say, and so does

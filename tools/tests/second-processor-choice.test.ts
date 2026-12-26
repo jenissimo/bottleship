@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { SecondProcessorChoice, type AwayLoad, type ThreadLoad } from "../../src/worker/core/scheduler/second-processor";
-import { resolveWwtProcessors } from "../../src/worker/wwt/mode";
+import { hostKeepsX86Order, resolveWwtProcessors } from "../../src/worker/wwt/processors/processor-count";
 
 const WINDOW = 250;
 const GAME = 1, RENDERER = 10, LOADER = 7;
@@ -131,15 +131,25 @@ describe("the number of processors", () => {
     const flags = globalThis as { __guestProcessors?: unknown };
     afterEach(() => { delete flags.__guestProcessors; });
 
-    test("is one unless the bundle asks for two in the Fast mode", () => {
-        expect([undefined, 1, 2, 3, "2"].map(wanted => resolveWwtProcessors("fast", wanted))).toEqual([1, 1, 2, 1, 1]);
-        expect(resolveWwtProcessors("protected", 2)).toBe(1);
+    const ordered = async () => true, unordered = async () => false;
+
+    test("is one unless the bundle asks for two in the Fast mode", async () => {
+        expect(await Promise.all([undefined, 1, 2, 3, "2"].map(wanted => resolveWwtProcessors("fast", wanted, ordered)))).toEqual([1, 1, 2, 1, 1]);
+        expect(await resolveWwtProcessors("protected", 2, ordered)).toBe(1);
     });
 
-    test("the worker flag wins over the bundle", () => {
+    test("is one where the host does not keep the order of memory accesses", async () => {
+        expect(await resolveWwtProcessors("fast", 2, unordered)).toBe(1);
+        const told = (architecture?: string) => hostKeepsX86Order({ userAgentData: { getHighEntropyValues: async () => ({ architecture }) } });
+        expect(await Promise.all([told("x86"), told("arm"), told(""), told()])).toEqual([true, false, false, false]);
+        const refused = { userAgentData: { getHighEntropyValues: () => Promise.reject(new Error("NotAllowedError")) } };
+        expect(await Promise.all([undefined, {}, { userAgentData: {} }, refused].map(hostKeepsX86Order))).toEqual([false, false, false, false]);
+    });
+
+    test("the worker flag wins over the bundle and the host", async () => {
         flags.__guestProcessors = 1;
-        expect(resolveWwtProcessors("fast", 2)).toBe(1);
+        expect(await resolveWwtProcessors("fast", 2, ordered)).toBe(1);
         flags.__guestProcessors = 2;
-        expect(resolveWwtProcessors("fast", undefined)).toBe(2);
+        expect(await resolveWwtProcessors("fast", undefined, unordered)).toBe(2);
     });
 });

@@ -393,6 +393,15 @@ const syncModule = (() => {
         }
     };
 
+    const fastWithGuestStubsLocked = (impl: FastPathImplementation): FastPathImplementation => (esp, view, mem8, mem32, cpu) => {
+        const locked = lockGuestStubs();
+        try {
+            return impl(esp, view, mem8, mem32, cpu);
+        } finally {
+            unlockGuestStubs(locked);
+        }
+    };
+
     const registerCsOwner = (lpCriticalSection: number, ownerThreadId: number): void => {
         try {
             getScheduler().registerCriticalSectionOwner(lpCriticalSection, ownerThreadId);
@@ -1971,10 +1980,8 @@ const syncModule = (() => {
         const ownerThread = mem32[ptr32 + 3]; // offset 12: OwningThread
 
         // Use module-level cached reference to scheduler
-        const sched = cachedScheduler || getScheduler();
-        const currentThreadId = typeof (sched as any).getCurrentThreadId === 'function'
-            ? (((sched as any).getCurrentThreadId() as number) >>> 0)
-            : (((sched as any).currentThreadId ?? 0) >>> 0);
+        const sched = getScheduler();
+        const currentThreadId = sched.getCurrentThreadId() >>> 0;
         if (currentThreadId === 0) return null;
 
         if (ownerThread === 0) {
@@ -2018,10 +2025,8 @@ const syncModule = (() => {
 
         const rec = mem32[ptr32 + 2]; // offset 8: RecursionCount
         const ownerThread = mem32[ptr32 + 3] >>> 0; // offset 12: OwningThread
-        const sched = cachedScheduler || getScheduler();
-        const currentThreadId = typeof (sched as any).getCurrentThreadId === 'function'
-            ? (((sched as any).getCurrentThreadId() as number) >>> 0)
-            : (((sched as any).currentThreadId ?? 0) >>> 0);
+        const sched = getScheduler();
+        const currentThreadId = sched.getCurrentThreadId() >>> 0;
 
         // Non-owner release requires strict slow-path validation/fatal handling.
         if (ownerThread !== 0 && currentThreadId !== 0 && ownerThread !== currentThreadId) {
@@ -2083,8 +2088,8 @@ const syncModule = (() => {
         reset,
         registerFastPathSyncFunctions: (dispatcher: HleDispatcher) => {
             if (dispatcher && typeof dispatcher.registerFastPath === 'function') {
-                dispatcher.registerFastPath('kernel32', 'EnterCriticalSection', fastPathEnterCriticalSection);
-                dispatcher.registerFastPath('kernel32', 'LeaveCriticalSection', fastPathLeaveCriticalSection);
+                dispatcher.registerFastPath('kernel32', 'EnterCriticalSection', fastWithGuestStubsLocked(fastPathEnterCriticalSection));
+                dispatcher.registerFastPath('kernel32', 'LeaveCriticalSection', fastWithGuestStubsLocked(fastPathLeaveCriticalSection));
             }
         }
     };

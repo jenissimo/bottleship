@@ -13,7 +13,8 @@ import { installWwtHypercall } from "../../src/worker/wwt/hypercall";
 import { writeHeapSlabStubs } from "../../src/worker/modules/kernel32/heap-slab-stubs";
 import { resetAllSrwLocks } from "../../src/worker/modules/kernel32/srw-lock";
 import { contendedEnter, writeSyncStubs, type SyncInlineStubs } from "../../src/worker/modules/kernel32/sync-stubs";
-import { exports as sync } from "../../src/worker/modules/kernel32/sync";
+import { exports as sync, registerFastPathSyncFunctions } from "../../src/worker/modules/kernel32/sync";
+import type { FastPathImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { TEB_OFFSETS } from "../../src/worker/core/teb-manager";
 import { setGuestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
@@ -46,6 +47,9 @@ const HANDLERS: Record<number, string> = {
     104: "AcquireSRWLockExclusive", 106: "ReleaseSRWLockExclusive",
     204: "SetEvent", 205: "ReleaseMutex", 206: "WaitForSingleObject",
 };
+/** What the dispatcher asks before the handlers above. */
+const fastPaths: Record<string, FastPathImplementation> = {};
+registerFastPathSyncFunctions({ registerFastPath: (_dll: string, name: string, impl: FastPathImplementation) => { fastPaths[name] = impl; } } as never);
 const HOST_CALL = 200, FINISHED = 201, HEAP_ALLOC = 202, HEAP_FREE = 203, SET_EVENT = 204, RELEASE_MUTEX = 205, WAIT = 206, SLEEP = 207;
 /** Those that hypercall.rs has a handler for. */
 const NATIVE = [[HEAP_ALLOC, 70], [HEAP_FREE, 71], [SET_EVENT, 72], [RELEASE_MUTEX, 80], [WAIT, 81], [SLEEP, 63]] as const;
@@ -270,6 +274,12 @@ function hostCall(id: number): void {
     } else {
         const name = HANDLERS[id];
         if (!name) throw new Error(`The native handler left call ${id} to the host`);
+        const fast = fastPaths[name]?.(esp, view, mem, new Uint32Array(mem.buffer, mem.byteOffset, mem.length >>> 2), cpu) ?? null;
+        if (fast !== null) {
+            cpu.reg32[0] = fast;
+            scheduler.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, 4);
+            return;
+        }
         const ctx = { eax: id, esp, ecx: cpu.reg32[1], edx: cpu.reg32[2], ebx: cpu.reg32[3], ebp: cpu.reg32[5], esi: cpu.reg32[6], edi: cpu.reg32[7], eflags: 0x202 };
         const answer = sync[name]!(ctx as never, mem, [argument, view.getUint32(esp + 8, true)] as never) as number | { value: number; blockedNoSwitch?: boolean };
         const result = typeof answer === "number" ? { value: answer } : answer;
@@ -405,6 +415,28 @@ describe("two processors", () => {
         expect([result(MAIN), result(SECOND)]).toEqual([[200_000, 200_000], [200_000, 200_000]]);
         expect(view.getUint32(CS + 12, true)).toBe(0);
         expect(retiredSteppedBack).toBe(false);
+    }, 60_000);
+
+    test("a critical section that is held for long has one owner", async () => {
+        const rounds = 1000, guards = { count: 0 };
+        // Longer than the stub looks at a taken section, so EnterCriticalSection goes to the host.
+        assemble(CODE, [
+            [0xbb, ...u32(rounds)],                                 // mov ebx, rounds
+            "round",
+            [0x68, ...u32(CS)], { call: stubs.enterStub },
+            [0x8b, 0x35, ...u32(GUARDED)],                          // mov esi, [GUARDED]
+            [0x69, 0xcb, ...u32(0x9e3779b1), 0xc1, 0xe9, 14, 0x41], // imul ecx, ebx, ... ; shr ecx, 14 ; inc ecx
+            "hold", [0x49], { op: [0x0f, 0x85], to: "hold" },       // dec ecx ; jnz hold
+            [0x46, 0x89, 0x35, ...u32(GUARDED)],                    // inc esi ; mov [GUARDED], esi
+            [0x68, ...u32(CS)], { call: stubs.leaveStub },
+            [0xf0, 0xff, 0x05, ...u32(LOCKED)],                     // lock inc [LOCKED]
+            [0x4b], { op: [0x0f, 0x85], to: "round" },              // dec ebx ; jnz round
+            [0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe],
+        ]);
+        scheduler.reportFatalGuard = () => { guards.count++; };
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        expect([view.getUint32(GUARDED, true), guards.count]).toEqual([2 * rounds, 0]);
     }, 60_000);
 
     test("two threads that take turns through events and a mutex miss no signal", async () => {

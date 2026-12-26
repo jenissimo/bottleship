@@ -30,7 +30,8 @@ a game, try this first: Half-Life 2 went from 24 to about 14 ms per frame.
 
 **Is it worth a try?** `bun tools/wgb.ts processors game.wgb` looks for programs and libraries that
 place their threads on processors. Games without that sign rarely gain, and may rely on their
-threads never running at once.
+threads never running at once. A program with `IMAGE_FILE_UP_SYSTEM_ONLY` in its PE header stays on one
+processor, as on Windows.
 
 **Is it faster?** Compare both in the same scene:
 
@@ -58,7 +59,10 @@ await harness().setWorkerFlag("__guestProcessors", 2).openWgb("game.wgb").run();
 await harness().guestProcessors().run(); // { count: 2, secondRuns: [<thread ids>] }
 ```
 
-`count: 1` means that the bundle does not run in the fast CPU mode. `secondRuns` has one thread if
+`count: 1` means that the bundle does not run in the fast CPU mode. The flag also overrides the look at
+the host: `emulator.processors: 2` counts only in Chrome, Edge and other Chromium browsers on an x86 PC.
+An x86 program expects its threads to see each other's stores in order. ARM processors and Safari
+reorder the plain memory accesses that translated code makes. `secondRuns` has one thread if
 several are busy, and all worthwhile small ones, which then take turns, if one thread has most of the
 work. An empty list means that the scheduler found nothing to move, or that moving it cost more than it
 gained: Windows calls of both processors are still handled one after the other by the main worker, so a

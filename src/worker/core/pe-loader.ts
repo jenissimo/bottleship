@@ -663,6 +663,8 @@ export class PELoader {
 
         // Register the image range so AddressGuard accepts app reads/writes.
         const system = System.getInstance();
+        // IMAGE_FILE_UP_SYSTEM_ONLY: Windows binds such a process to one processor.
+        if ((peView.getUint16(e_lfanew + 22, true) & 0x4000) !== 0) system.scheduler?.setProcessAffinity(1);
         const addressSpace = system.process?.addressSpace;
         if (addressSpace) {
             this.dropStaleImageRegions(addressSpace, baseAddress, sizeOfImage, 'EXE');
