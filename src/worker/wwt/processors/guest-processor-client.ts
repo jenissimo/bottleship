@@ -96,6 +96,8 @@ export class GuestProcessorClient implements SecondProcessor {
     /** Code was dropped that its frames may go on in. */
     private stale = false;
     private unwind = false;
+    /** The code that asked for a look at written pages is still as it was, and goes on where it is. */
+    private unchanged = false;
     /** The table slot that answers a miss, 0 for none. */
     private slot = 0;
     private threadId = 0;
@@ -245,6 +247,7 @@ export class GuestProcessorClient implements SecondProcessor {
         this.occupied = true;
         this.host.started();
         this.slot = 0;
+        this.unchanged = false;
         if (this.inGuest) this.goOn(eip, false);
         else this.post(eip);
     }
@@ -256,10 +259,15 @@ export class GuestProcessorClient implements SecondProcessor {
         this.loadOf(this.threadId).calls++;
         this.unwind = false;
         this.slot = 0;
+        this.unchanged = false;
         // The thread has seen a later time than the main CPU's clocks may still show.
         this.hypercall.expireClock();
         switch (ints[control + P.KIND]) {
-            case P.CALL_FAULT: return this.moved(machine.remoteFault(cpu, a, b, ints[control + P.ARG_C] >>> 0), b);
+            case P.CALL_FAULT: {
+                const next = machine.remoteFault(cpu, a, b, ints[control + P.ARG_C] >>> 0);
+                this.unchanged = next === 0 && a === machine.abi.fault.SMC_RESUME;
+                return this.moved(next, b);
+            }
             case P.CALL_PREEMPT: return this.moved(machine.remotePreempt(cpu, a), a);
             case P.CALL_TRAP: {
                 const fault = this.trapFault(a, b);
@@ -359,7 +367,7 @@ export class GuestProcessorClient implements SecondProcessor {
             ints[control + P.RESULT] = unwind ? 1 : this.slot || 1;
             ints[(this.cpu + machine.abi.cpu.EIP) >>> 2] = address;
         } else {
-            ints[control + P.RESULT] = address;
+            ints[control + P.RESULT] = this.unchanged && !unwind ? 0 : address;
         }
         this.setRunning();
     }

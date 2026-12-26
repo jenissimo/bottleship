@@ -41,7 +41,29 @@ const instructions: Record<string, number[]> = {
     "lock btr imm": [LOCK, 0x0f, 0xba, ...at(6), 5],
     "lock bts imm": [LOCK, 0x0f, 0xba, ...at(5), 9],
     "lock btc imm": [LOCK, 0x0f, 0xba, ...at(7), 31],
+    "lock neg word": [WORD, LOCK, 0xf7, ...at(3, 2)],
+    "lock neg byte": [LOCK, 0xf6, ...at(3, 3)],
+    "lock not byte": [LOCK, 0xf6, ...at(2, 1)],
+    "mfence": [0x0f, 0xae, 0xf0],
 };
+// Unaligned, within eight aligned bytes and across their border.
+for (const offset of [1, 2, 3, 5, 6, 7]) {
+    const unaligned: Record<string, number[]> = {
+        "lock cmpxchg ecx": [LOCK, 0x0f, 0xb1, ...at(1, offset)],
+        "lock cmpxchg cx": [WORD, LOCK, 0x0f, 0xb1, ...at(1, offset | 1)],
+        "xchg ecx": [0x87, ...at(1, offset)],
+        "lock xadd cx": [WORD, LOCK, 0x0f, 0xc1, ...at(1, offset | 1)],
+        "lock neg": [LOCK, 0xf7, ...at(3, offset)],
+        "lock not": [LOCK, 0xf7, ...at(2, offset)],
+        "lock bts imm": [LOCK, 0x0f, 0xba, ...at(5, offset), 31],
+        "lock btc imm": [LOCK, 0x0f, 0xba, ...at(7, offset), 0],
+    };
+    for (const [i, name] of ["add", "or", "adc", "sbb", "and", "sub", "xor"].entries()) {
+        unaligned[`lock ${name} ecx`] = [LOCK, i * 8 + 1, ...at(1, offset)];
+    }
+    for (const [name, code] of Object.entries(unaligned)) instructions[`${name} at +${offset}`] = code;
+}
+instructions["lock cmpxchg8b at +4"] = [LOCK, 0x0f, 0xc7, ...at(1, 4)];
 for (const [i, name] of ["add", "or", "adc", "sbb", "and", "sub", "xor"].entries()) {
     instructions[`lock ${name} ecx`] = [LOCK, i * 8 + 1, ...at(1)];
     instructions[`lock ${name} ecx, unaligned`] = [LOCK, i * 8 + 1, ...at(1, 1)];

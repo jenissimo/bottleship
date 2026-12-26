@@ -24,6 +24,10 @@ const STACK_WRITE_THRESHOLD = 32;
 const STORE_MAP_CODE = 1;
 const STORE_MAP_CODE_NEXT = 4;
 const STORE_MAP_WRITTEN = 8;
+// What a CPU's SMC_WRITTEN asks for. Its own translations set the first when they write code. With several
+// processors only the machine sets it: marked pages may hold code that is old, or is known to be.
+const LOOK_AT_MARKS = 1;
+const FRAMES_ARE_OLD = 2;
 /** New translations in a row for a page that rewrites itself before the host interprets it instead. */
 const HOT_SMC_HITS = 16;
 type WasmFn = (...args: number[]) => number;
@@ -88,6 +92,8 @@ export class BottleShipMachine implements WwtMachine {
     private readonly traps?: WwtTrapMap;
     private readonly writableCodePages = new Set<number>();
     private readonly writtenPages: number[] = [];
+    /** Guest threads run in parallel, so code can be written by another processor. */
+    private parallel = false;
     private readonly cpus = new Set<number>();
     private tableUsed = 2;
     private parkExit?: { address: number; publish: (cpu: number, pc: number) => void };
@@ -180,8 +186,7 @@ export class BottleShipMachine implements WwtMachine {
         this.setL1(helperPage, this.zeroL2);
         this.entriesByPage.delete(helperPage);
         this.traps?.removeAll(helper);
-        this.bytes[this.storeMap + helperPage] &= ~STORE_MAP_CODE;
-        this.writableCodePages.delete(helperPage);
+        this.unmarkCodePage(helperPage);
     }
 
     nativeAlloc(size: number, alignment = 8): number {
@@ -300,13 +305,17 @@ export class BottleShipMachine implements WwtMachine {
         return retired;
     }
 
-    private flushSmc(cpu: number, resumePc?: number): boolean {
+    /**
+     * Drops the translations of the code that was written. Returns whether the CPU's frames may run old code.
+     * `pages`: whose marks to look at although the CPU does not ask for it, or all that may hold written code.
+     */
+    private flushSmc(cpu: number, resumePc?: number, pages: "asked" | "marked" | "all" = "asked"): boolean {
         const { SMC_FIRST_PAGE, SMC_END_PAGE, SMC_WRITTEN } = this.abi.cpu;
         if (SMC_END_PAGE === undefined) return false;
-        const endWord = (cpu + SMC_END_PAGE) >>> 2;
-        const end = this.words[endWord];
-        const written = SMC_WRITTEN !== undefined && this.words[(cpu + SMC_WRITTEN) >>> 2] !== 0;
-        if (!end && !written) return false;
+        const endWord = (cpu + SMC_END_PAGE) >>> 2, flagWord = (cpu + (SMC_WRITTEN ?? 0)) >>> 2;
+        const end = this.words[endWord], flag = SMC_WRITTEN === undefined ? 0 : this.words[flagWord];
+        const written = flag === LOOK_AT_MARKS || pages !== "asked";
+        if (!end && !flag && !written) return false;
         const first = this.words[(cpu + SMC_FIRST_PAGE) >>> 2];
         this.words[endWord] = 0;
         if (!this.wallClock) {
@@ -320,27 +329,72 @@ export class BottleShipMachine implements WwtMachine {
         }
         let invalidated = false;
         for (let page = first; page < end; page++) invalidated = this.checkWrittenPage(page, stackPage) || invalidated;
-        if (written) {
-            this.words[(cpu + SMC_WRITTEN) >>> 2] = 0;
-            for (const page of this.takeWrittenPages()) invalidated = this.checkWrittenPage(page, stackPage) || invalidated;
-        }
+        if (written) invalidated = this.checkWrittenPages(pages === "all", stackPage) || invalidated;
         if (invalidated) this.publishCodeWritePolicy();
+        // What was dropped here has asked this CPU too.
+        if (flag || this.parallel) this.words[flagWord] = 0;
+        return invalidated || flag === FRAMES_ARE_OLD;
+    }
+
+    private checkWrittenPages(all: boolean, stackPage = -1): boolean {
+        let invalidated = false;
+        for (const page of this.takeWrittenPages(all)) invalidated = this.checkWrittenPage(page, stackPage) || invalidated;
         return invalidated;
     }
 
     /** The code pages that translations made with "record" have marked. Only code the guest can write is looked for. */
-    private takeWrittenPages(): readonly number[] {
-        const { bytes, storeMap, writtenPages } = this;
+    private takeWrittenPages(all: boolean): readonly number[] {
+        const { writtenPages } = this;
         writtenPages.length = 0;
-        for (const page of this.writableCodePages) {
-            // A store that crosses into a page marks the page it starts on.
-            if ((bytes[storeMap + page] | bytes[storeMap + page - 1]) & STORE_MAP_WRITTEN) writtenPages.push(page);
-        }
-        for (const page of writtenPages) {
-            bytes[storeMap + page] &= ~STORE_MAP_WRITTEN;
-            bytes[storeMap + page - 1] &= ~STORE_MAP_WRITTEN;
-        }
+        for (const page of this.writableCodePages) if (all || this.isMarkedWritten(page)) writtenPages.push(page);
+        // Without the marks, another processor would find the old translations until they are dropped.
+        if (writtenPages.length) this.askProcessors(LOOK_AT_MARKS);
+        for (const page of writtenPages) this.takeMarks(page);
         return writtenPages;
+    }
+
+    /** A store that crosses into a page marks the page it starts on. */
+    private isMarkedWritten(page: number): boolean {
+        const { bytes, storeMap } = this;
+        return ((bytes[storeMap + page] | bytes[storeMap + page - 1]) & STORE_MAP_WRITTEN) !== 0;
+    }
+
+    private takeMarks(page: number): void {
+        this.unmark(page, STORE_MAP_WRITTEN);
+        this.unmark(page - 1, STORE_MAP_WRITTEN);
+    }
+
+    /** Another processor's translations change the same bytes. */
+    private mark(page: number, bits: number): void { Atomics.or(this.bytes, this.storeMap + page, bits); }
+    private unmark(page: number, bits: number): void { Atomics.and(this.bytes, this.storeMap + page, ~bits); }
+
+    private unmarkCodePage(page: number): void {
+        this.unmark(page, STORE_MAP_CODE);
+        this.writableCodePages.delete(page);
+    }
+
+    private askProcessors(what: number): void {
+        if (!this.parallel) return;
+        for (const cpu of this.cpus) {
+            const word = (cpu + this.abi.cpu.SMC_WRITTEN) >>> 2;
+            if (this.words[word] < what) Atomics.store(this.words, word, what);
+        }
+    }
+
+    /**
+     * Code in a page the guest can write looks at the marks of its pages before it runs. They are taken back
+     * with those of all writable code, except when the page has become read-only since.
+     */
+    private settleMarks(pc: number): boolean {
+        if (!this.parallel) return false;
+        let invalidated = false;
+        for (const { sourcePages } of [...this.linkedBySource.get(pc >>> 12) ?? []]) for (const page of sourcePages) {
+            if (!this.isMarkedWritten(page)) continue;
+            this.askProcessors(LOOK_AT_MARKS);
+            this.takeMarks(page);
+            invalidated = this.checkWrittenPage(page, -1) || invalidated;
+        }
+        return invalidated;
     }
 
     private checkWrittenPage(page: number, stackPage: number): boolean {
@@ -409,7 +463,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private resumePreempt(cpu: number, eip: number): number {
-        const wroteCode = this.flushSmc(cpu, eip);
+        const wroteCode = this.flushAtPreempt(cpu, eip);
         const precise = this.preciseFast;
         if (this.onPreempt?.(cpu, eip) ?? true) return 1;
         if (!wroteCode && this.preciseFast === precise) return 0;
@@ -417,14 +471,26 @@ export class BottleShipMachine implements WwtMachine {
         return 1;
     }
 
+    private flushAtPreempt(cpu: number, eip: number): boolean {
+        return this.flushSmc(cpu, eip, this.parallel && this.isMarkedWritten(eip >>> 12) ? "marked" : "asked");
+    }
+
+    /** Which pages to look at when the CPU stops for this. */
+    private pagesToCheck(fault: number): "asked" | "marked" | "all" {
+        const { SMC_RESUME, PORT_OUT32, ACCESS_VIOLATION_EXECUTE } = this.abi.fault;
+        if (!this.parallel || fault === PORT_OUT32 || fault === ACCESS_VIOLATION_EXECUTE) return "asked";
+        // Stores that share a lookup mark their page after the last of them. A fault can come before it.
+        return fault === SMC_RESUME ? "marked" : "all";
+    }
+
     private resumeFault(cpu: number, code: number, eip: number, info: number): number {
         const fault = code >>> 0;
         const { SMC_FIRST_PAGE, SMC_END_PAGE } = this.abi.cpu, page = eip >>> 12;
         const ownPage = fault === this.abi.fault.SMC_RESUME && this.words[(cpu + SMC_FIRST_PAGE) >>> 2] === page &&
             this.words[(cpu + SMC_END_PAGE) >>> 2] === page + 1;
-        const wroteCode = this.flushSmc(cpu, eip);
+        const wroteCode = this.flushSmc(cpu, eip, this.pagesToCheck(fault));
         if (fault === this.abi.fault.SMC_RESUME) {
-            if (this.wallClock && !wroteCode) return 0;
+            if (this.wallClock && !wroteCode && !this.settleMarks(eip)) return 0;
             this.hotSmcHits = ownPage ? (page === this.hotSmcPage ? this.hotSmcHits + 1 : 1) : 0;
             this.hotSmcPage = ownPage ? page : -1;
             this.restartAfterSmc = eip >>> 0;
@@ -451,6 +517,7 @@ export class BottleShipMachine implements WwtMachine {
     /** Take a module out of every lookup. Its table slots stay until `releaseSlots`. */
     private unlinkModule(module: LinkedModule): void {
         this.onUnlink?.();
+        this.askProcessors(FRAMES_ARE_OLD);
         for (const page of module.sourcePages) {
             const dependencies = this.linkedBySource.get(page)!;
             dependencies.delete(module);
@@ -474,10 +541,7 @@ export class BottleShipMachine implements WwtMachine {
             }
         }
         if (this.wallClock) for (const page of module.sourcePages) {
-            if (!this.linkedBySource.has(page) && this.l1At(page) === this.zeroL2) {
-                this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
-                this.writableCodePages.delete(page);
-            }
+            if (!this.linkedBySource.has(page) && this.l1At(page) === this.zeroL2) this.unmarkCodePage(page);
         }
         if (module.traps) this.traps?.remove(module.entries, module.traps);
     }
@@ -514,10 +578,7 @@ export class BottleShipMachine implements WwtMachine {
             const entries = this.entriesByPage.get(page);
             if (entries && this.traps) for (const pc of entries) this.traps.removeAll(pc);
             this.entriesByPage.delete(page);
-            if (this.wallClock && !this.linkedBySource.has(page)) {
-                this.bytes[this.storeMap + page] &= ~STORE_MAP_CODE;
-                this.writableCodePages.delete(page);
-            }
+            if (this.wallClock && !this.linkedBySource.has(page)) this.unmarkCodePage(page);
         }
         if (fullReset) {
             this.fullResets++;
@@ -544,7 +605,7 @@ export class BottleShipMachine implements WwtMachine {
         // Wasm frames, which can still hold direct intra-module links.
         for (const page of this.entriesByPage.keys()) {
             this.setL1(page, this.zeroL2);
-            this.bytes[this.storeMap + page] &= ~1;
+            this.unmark(page, STORE_MAP_CODE);
         }
         this.entriesByPage.clear();
         return true;
@@ -742,9 +803,12 @@ export class BottleShipMachine implements WwtMachine {
         let module: WebAssembly.Module;
         let ranges: Uint32Array | undefined;
         let built: number;
+        let source: Uint8Array;
         for (;;) {
             try {
-                wasm = this.compiler.translate(this.bytes.subarray(address, end), address, known,
+                // Another processor can write the code meanwhile.
+                source = this.parallel ? this.bytes.slice(address, end) : this.bytes.subarray(address, end);
+                wasm = this.compiler.translate(source, address, known,
                     this.guestLimit, this.guestMmio, this.regionOpt, codeWrites);
                 built = performance.now();
                 module = new WebAssembly.Module(wasm);
@@ -776,7 +840,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         if (resumeEnd && end === resumeEnd && ranges && ranges[ranges.length - 1] > end - MAX_INSTRUCTION_BYTES) this.resumeCuts.add(end);
         this.installCompiledModule(module, address.toString(16), undefined, undefined, this.wallClock !== undefined,
-            ranges && { root: address, ranges, wasm }, codeWrites);
+            ranges && { root: address, source, ranges, wasm }, codeWrites);
         if (!this.wallClock && this.abi.fault.SMC_RESUME !== undefined) {
             for (let page = address >>> 12; page <= (end - 1) >>> 12; page++) {
                 this.markCodePage(page);
@@ -951,7 +1015,7 @@ export class BottleShipMachine implements WwtMachine {
 
     private installCompiledModule(module: WebAssembly.Module, name: string, canInstall?: (address: number) => boolean,
         fullImage?: WwtPeImageBounds, keepExisting = false,
-        demand?: { root: number; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }, codeWrites: CodeWrites = "ignore",
+        demand?: { root: number; source: Uint8Array; ranges: Uint32Array; wasm: Uint8Array<ArrayBuffer> }, codeWrites: CodeWrites = "ignore",
         relink?: RelinkImage): WwtModule & { entries: number } {
         const [section] = WebAssembly.Module.customSections(module, this.abi.funcs_section);
         if (!section) throw new Error(`Missing i386 function map in ${name}`);
@@ -998,7 +1062,7 @@ export class BottleShipMachine implements WwtMachine {
             sourcePages = pages;
         } else if (demand) {
             // A demand input window may contain data. Track only what the compiler decoded.
-            const { ranges } = demand;
+            const { root, source, ranges } = demand;
             if (this.preciseFast) code = [];
             const pages = new Set<number>();
             for (let i = 0; i < ranges.length; i += 2) {
@@ -1007,7 +1071,7 @@ export class BottleShipMachine implements WwtMachine {
                     const page = address >>> 12;
                     const end = Math.min(finish, (page + 1) * PAGE);
                     pages.add(page);
-                    code?.push({ address, bytes: this.bytes.slice(address, end) });
+                    code?.push({ address, bytes: source.slice(address - root, end - root) });
                     address = end;
                 }
             }
@@ -1049,6 +1113,12 @@ export class BottleShipMachine implements WwtMachine {
             dependencies.add(module);
             if (!this.wallClock || keepExisting) this.markCodePage(page);
         }
+        // Until its page was marked as code, nothing told of a write by another processor.
+        if (this.parallel && code) for (const piece of code) {
+            if (holdsCode(this.bytes, piece)) continue;
+            this.checkedPages.delete(piece.address >>> 12);
+            this.mark(piece.address >>> 12, STORE_MAP_WRITTEN);
+        }
     }
 
     private reserveUpstreamTableSlots(count: number): number {
@@ -1089,7 +1159,8 @@ export class BottleShipMachine implements WwtMachine {
 
     updateCodePermissions(first: number, end: number): boolean {
         if (!this.wallClock) return false;
-        let invalidated = false;
+        // A page that stops being writable is not looked at again.
+        let invalidated = this.parallel && this.checkWrittenPages(false);
         for (let page = first; page < end; page++) {
             if (!(this.bytes[this.storeMap + page] & STORE_MAP_CODE) && !this.linkedBySource.has(page)) continue;
             const writable = this.isWritableCodePage(page);
@@ -1105,7 +1176,7 @@ export class BottleShipMachine implements WwtMachine {
     }
 
     private markCodePage(page: number): void {
-        this.bytes[this.storeMap + page] |= STORE_MAP_CODE;
+        this.mark(page, STORE_MAP_CODE);
         if (this.wallClock && this.isWritableCodePage(page) && !this.writableCodePages.has(page)) {
             this.writableCodePages.add(page);
             this.publishCodeWritePolicy();
@@ -1113,7 +1184,7 @@ export class BottleShipMachine implements WwtMachine {
         // A write starting on the preceding page can straddle into this
         // code page. Keep that uncommon range check inside the map slow path.
         if (page > 0 && this.abi.fault.SMC_RESUME !== undefined) {
-            this.bytes[this.storeMap + page - 1] |= STORE_MAP_CODE_NEXT;
+            this.mark(page - 1, STORE_MAP_CODE_NEXT);
         }
     }
 
@@ -1144,8 +1215,8 @@ export class BottleShipMachine implements WwtMachine {
             cpuFields: { EIP, GPR, FS_BASE, CALL_DEPTH, PREEMPT_AT } };
     }
 
-    /** Has the compiler use atomic operations for the guest's. Before the first translation, as it makes other code. */
-    useAtomics(): void { this.compiler.atomics = true; }
+    /** For guest threads that run in parallel. Before the first translation, as the compiler makes other code. */
+    useAtomics(): void { this.compiler.atomics = this.parallel = true; }
 
     /** The access that a trap in translated code stands for. */
     trapFault(cpu: number, entry: number, offset: number): { code: number; eip: number; address: number } | undefined {
@@ -1161,7 +1232,7 @@ export class BottleShipMachine implements WwtMachine {
     remoteMiss(cpu: number, address: number): number { return this.remotely(() => this.onMiss(cpu, address)); }
     remotePreempt(cpu: number, eip: number): number {
         return this.remotely(() => {
-            if (this.flushSmc(cpu, eip)) this.restartAfterSmc = eip;
+            if (this.flushAtPreempt(cpu, eip)) this.restartAfterSmc = eip;
             return 0;
         });
     }

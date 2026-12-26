@@ -566,6 +566,132 @@ describe("two processors", () => {
     }, 60_000);
 });
 
+type Part = Parameters<typeof assemble>[1][number];
+const JB = [0x0f, 0x82], JAE = [0x0f, 0x83], JE = [0x0f, 0x84], JNE = [0x0f, 0x85];
+const threadId = [0x64, 0xa1, ...u32(TEB_OFFSETS.clientIdThread)];  // mov eax, fs:[thread id]
+const countRound = [0xf0, 0xff, 0x05, ...u32(LOCKED)];              // lock inc [LOCKED]
+
+describe("memory that two processors share", () => {
+    const X = DATA + 0x400, WORD = DATA + 0x480, TURN = DATA + 0x4c0, FLAGS = DATA + 0x500;
+    const word = (at: number) => view.getUint32(at, true);
+    const finish: Part[] = [[0x6a, 0, 0x6a, 1], { call: FINISHED_STUB }, [0xeb, 0xfe]];
+    /** Both threads run `body` that many times. `ebx` counts down. */
+    async function both(rounds: number, body: Part[], before: Part[] = [], after = finish): Promise<void> {
+        assemble(CODE, [...before, [0xbb, ...u32(rounds)], "round", ...body, countRound, [0x4b], { op: JNE, to: "round" }, ...after]);
+        start([MAIN, SECOND]);
+        await runUntilFinished(2);
+        expect(word(LOCKED)).toBe(2 * rounds);
+    }
+
+    test("a spin lock made of lock bts has one owner", async () => {
+        const rounds = 500_000;
+        await both(rounds, [
+            [0xf0, 0x0f, 0xba, 0x2d, ...u32(WORD), 0], { op: JB, to: "round" }, // lock bts dword [WORD], 0 ; jc round
+            [0xff, 0x05, ...u32(GUARDED)],                          // inc [GUARDED]
+            [0xc7, 0x05, ...u32(WORD), 0, 0, 0, 0],                 // mov dword [WORD], 0
+        ]);
+        expect(word(GUARDED)).toBe(2 * rounds);
+    });
+
+    for (const [name, at, add] of [
+        ["stc ; lock adc 0", X, [0xf9, 0xf0, 0x83, 0x15, ...u32(X), 0]],
+        ["lock inc of a dword that is not aligned", X + 2, [0xf0, 0xff, 0x05, ...u32(X + 2)]],
+        ["lock inc of a dword across two cache lines", X + 62, [0xf0, 0xff, 0x05, ...u32(X + 62)]],
+        ["lock inc of a word across two cache lines", X + 63, [0x66, 0xf0, 0xff, 0x05, ...u32(X + 63)]],
+    ] as Array<[string, number, number[]]>) test(`no addition is lost with ${name}`, async () => {
+        const rounds = 1_000_000;
+        await both(rounds, [add]);
+        expect(name.includes("a word") ? view.getUint16(at, true) : word(at)).toBe(name.includes("a word") ? (2 * rounds) & 0xffff : 2 * rounds);
+    });
+
+    test("no change is lost with lock not and lock neg", async () => {
+        const at = [0, 1, 2, 3, 4, 5, 6, 7].map(i => X + 4 * i);
+        for (const a of at) view.setUint32(a + 32, 1, true);
+        // An even number of times for each of the dwords.
+        await both(800_000, [
+            [0x89, 0xd8, 0x83, 0xe0, 7],                            // mov eax, ebx ; and eax, 7
+            [0xf0, 0xf7, 0x14, 0x85, ...u32(X)],                    // lock not dword [eax*4+X]
+            [0xf0, 0xf7, 0x1c, 0x85, ...u32(X + 32)],               // lock neg dword [eax*4+X+32]
+        ]);
+        expect(at.map(a => [word(a), word(a + 32)])).toEqual(at.map(() => [0, 1]));
+    });
+
+    test("lock neg and lock not leave the other half of the dword alone", async () => {
+        view.setUint32(X, 0x00010001, true);
+        // Each thread changes its own word of the dword: neg twice, not twice.
+        await both(500_000, [
+            [0x66, 0xf0, 0xf7, 0x1e, 0x66, 0xf0, 0xf7, 0x16],       // lock neg word [esi] ; lock not word [esi]
+            [0x66, 0xf0, 0xf7, 0x16, 0x66, 0xf0, 0xf7, 0x1e],
+        ], [threadId, [0x8d, 0x34, 0x45, ...u32(X - 2)]]);          // lea esi, [eax*2+X-2]
+        expect(word(X)).toBe(0x00010001);
+    });
+
+    test("each thread owns a bit of one dword", async () => {
+        await both(500_000, [
+            [0xf0, 0x0f, 0xab, 0x35, ...u32(X)], { op: JAE, to: "was clear" }, [0x47], "was clear", // lock bts [X], esi ; jnc ; inc edi
+            [0xf0, 0x0f, 0xb3, 0x35, ...u32(X)], { op: JB, to: "was set" }, [0x47], "was set",      // lock btr [X], esi ; jc ; inc edi
+        ], [threadId, [0x89, 0xc6, 0x31, 0xff]],                    // mov esi, eax ; xor edi, edi
+        [[0x6a, 0, 0x57], { call: FINISHED_STUB }, [0xeb, 0xfe]]);
+        expect([result(MAIN)[0], result(SECOND)[0]]).toEqual([0, 0]);
+    });
+
+    test("mfence keeps a load behind the stores before it", async () => {
+        const rounds = 500_000;
+        // Peterson's lock.
+        await both(rounds, [
+            [0xc7, 0x06, 1, 0, 0, 0],                               // mov dword [esi], 1
+            [0x89, 0x2d, ...u32(TURN)],                             // mov [TURN], ebp
+            [0x0f, 0xae, 0xf0],                                     // mfence
+            "wait",
+            [0x83, 0x3f, 0], { op: JE, to: "go" },                  // cmp dword [edi], 0 ; je go
+            [0x39, 0x2d, ...u32(TURN)], { op: JE, to: "wait" },     // cmp [TURN], ebp ; je wait
+            "go",
+            [0xff, 0x05, ...u32(GUARDED)],
+            [0xc7, 0x06, 0, 0, 0, 0],                               // mov dword [esi], 0
+        ], [
+            threadId,
+            [0x8d, 0x34, 0x85, ...u32(FLAGS)],                      // lea esi, [eax*4+FLAGS]
+            [0xbd, 3, 0, 0, 0, 0x29, 0xc5],                         // mov ebp, 3 ; sub ebp, eax
+            [0x8d, 0x3c, 0xad, ...u32(FLAGS)],                      // lea edi, [ebp*4+FLAGS]
+        ]);
+        expect(word(GUARDED)).toBe(2 * rounds);
+    });
+
+    // CPUID after the signal is what Intel's manual asks for.
+    for (const [name, writer, cpuid] of [
+        ["the second processor", SECOND, true], ["the main CPU", MAIN, true], ["the second processor, without CPUID", SECOND, false],
+    ] as Array<[string, number, boolean]>) test(`code that ${name} has changed runs as it is now`, async () => {
+        const FUNCTION = 0x230000, rounds = 200;
+        const [changed, used] = [scheduler.createEvent(false, false), scheduler.createEvent(false, false)];
+        mem.set([0xb8, 0, 0, 0, 0, 0xc3], FUNCTION);                // mov eax, 0 ; ret
+        // As in a game: its own code cannot be written, the pages of the generated code can.
+        cpu.setCodePermissionReader(address => address >= FUNCTION && address < FUNCTION + 0x1000);
+        assemble(CODE, [
+            threadId, [0x31, 0xdb, 0x31, 0xed, 0x83, 0xf8, writer], { op: JE, to: "writer" }, // xor ebx, ebx ; xor ebp, ebp ; cmp
+            "use",
+            [0x43],                                                 // inc ebx
+            [0x6a, 0xff, 0x68, ...u32(changed)], { call: WAIT_STUB },
+            cpuid ? [0x53, 0x31, 0xc0, 0x0f, 0xa2, 0x5b] : [],      // push ebx ; xor eax, eax ; cpuid ; pop ebx
+            { call: FUNCTION },
+            [0x39, 0xd8], { op: JE, to: "fresh" },                  // cmp eax, ebx ; je fresh
+            [0x45],                                                 // inc ebp: the old code ran
+            "fresh", countRound,
+            [0x68, ...u32(used)], { call: SET_STUB },
+            [0x81, 0xfb, ...u32(rounds)], { op: JNE, to: "use" },   // cmp ebx, rounds
+            [0x6a, 0, 0x55], { call: FINISHED_STUB }, [0xeb, 0xfe],
+            "writer",
+            [0x43, 0x89, 0x1d, ...u32(FUNCTION + 1)],               // inc ebx ; mov [FUNCTION+1], ebx
+            [0x68, ...u32(changed)], { call: SET_STUB },
+            [0x6a, 0xff, 0x68, ...u32(used)], { call: WAIT_STUB },
+            [0x81, 0xfb, ...u32(rounds)], { op: JNE, to: "writer" },
+            ...finish,
+        ]);
+        start([MAIN, SECOND]);
+        try { await runUntilFinished(2); } finally { cpu.setCodePermissionReader(() => false); }
+        expect(result(MAIN + SECOND - writer)[0]).toBe(0);
+    });
+});
+
 test("a process that starts anew may have other code where the last one had its main-only stubs", () => {
     scheduler.registerNonPreemptibleRange(CODE, CODE + 16);
     expect([cpu.second!.canRun(CODE), cpu.second!.canRun(SPIN)]).toEqual([false, false]);
