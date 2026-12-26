@@ -38,7 +38,9 @@ export async function explainRelayFailure(url: string, error: Error, origin: str
     try {
         const health = await fetch(new URL("/health", url), { mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(3000) });
         if (health.type === "opaque" || health.ok) return Object.assign(new Error(relayOriginRejectedMessage(origin)), { code: "ORIGIN_REJECTED" });
-    } catch { /* Unreachable: the transport error is the answer. */ }
+    } catch {
+        return Object.assign(new Error(`Could not reach the server ${new URL(url).host}. Check its address or try again later.`), { cause: error });
+    }
     return error;
 }
 const clientIds = new WeakMap<LanNetwork, string>();
