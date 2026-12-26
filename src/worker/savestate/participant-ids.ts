@@ -6,6 +6,7 @@ export const PARTICIPANT_IDS = [
     'thunk-generator',
     'kernel32',
     'module-images',
+    'msvcp90',
     'msvcrt',
     'resources',
     'hypercall-page',
