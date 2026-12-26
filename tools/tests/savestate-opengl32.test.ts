@@ -8,7 +8,7 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { gammaService } from "../../src/worker/core/gamma-service";
 import { OpenGLBackendExecutor } from "../../src/worker/backends/webgpu/opengl/opengl-backend-executor";
-import { createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
+import { CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS, CMD_F32, LEGACY_CMD_F32, createOpenGLContext, VERT_FLOATS, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createCvaState } from "../../src/worker/modules/opengl32/client-arrays";
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import {
@@ -619,4 +619,44 @@ describe("the OpenGL display gamma ramp across a restore to default", () => {
         restoreInto(rig, legacy, graph);
         expect(gammaService.captureRamp()).toEqual(ramp);
     });
+});
+
+test("filled polygon offset is stored per draw and stops when disabled", () => {
+    const r = makeRig();
+    const offsetFill = 0x8037;
+    const draw = () => {
+        r.call("glBegin", GL_TRIANGLES);
+        r.call("glVertex3f", bits(0), bits(0), bits(0));
+        r.call("glVertex3f", bits(1), bits(0), bits(0));
+        r.call("glVertex3f", bits(0), bits(1), bits(0));
+        r.call("glEnd");
+    };
+    r.call("glEnable", offsetFill);
+    r.call("glPolygonOffset", bits(-1), bits(-2));
+    draw();
+    r.call("glDisable", offsetFill);
+    draw();
+    expect(r.ctx.commands.count).toBe(2);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(-1);
+    expect(r.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_FACTOR]).toBe(0);
+    expect(r.ctx.commands.f32[CMD_F32 + CF_POLYGON_OFFSET_UNITS]).toBe(0);
+
+    const { saved, graph } = capture(r);
+    const restored = makeRig();
+    restoreInto(restored, saved, graph);
+    expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(-1);
+    expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(-2);
+
+    const legacy = new Float32Array(2 * LEGACY_CMD_F32);
+    for (let i = 0; i < 2; i++) {
+        const base = i * CMD_F32;
+        legacy.set(r.ctx.commands.f32.subarray(base, base + LEGACY_CMD_F32), i * LEGACY_CMD_F32);
+    }
+    const { context: { commands } } = saved as { context: { commands: { f32: string } } };
+    commands.f32 = graph.blob(new Uint8Array(legacy.buffer));
+    restoreInto(restored, saved, graph);
+    expect(restored.ctx.commands.count).toBe(2);
+    expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_FACTOR]).toBe(0);
+    expect(restored.ctx.commands.f32[CF_POLYGON_OFFSET_UNITS]).toBe(0);
 });

@@ -15,7 +15,7 @@ import {
     CI_SCISSOR_X, CI_SCISSOR_Y, CI_SCISSOR_W, CI_SCISSOR_H, CI_VP_X, CI_VP_Y, CI_VP_W, CI_VP_H,
     CI_CLEAR_MASK, CI_CLEAR_STENCIL,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
+    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1, COMBINER_WORD_DEFAULT,
     CF_CLEAR_R, CF_CLEAR_G, CF_CLEAR_B, CF_CLEAR_A, CF_CLEAR_DEPTH,
@@ -1008,6 +1008,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             F[cf + CF_FOG_END] = ctx.fogEnd;
             F[cf + CF_DEPTH_RANGE_NEAR] = ctx.depthRangeNear;
             F[cf + CF_DEPTH_RANGE_FAR] = ctx.depthRangeFar;
+            F[cf + CF_POLYGON_OFFSET_FACTOR] = 0;
+            F[cf + CF_POLYGON_OFFSET_UNITS] = 0;
 
             ctx.frameSnapshot.drawCalls++;
             ctx.frameSnapshot.vertexCount += 6;

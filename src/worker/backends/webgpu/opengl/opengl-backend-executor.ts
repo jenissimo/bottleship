@@ -30,7 +30,7 @@ import {
     CI_COPY_TEX_ID, CI_COPY_TEX_REPLACING, CI_COPY_TEX_FORMAT, CI_COPY_TEX_X, CI_COPY_TEX_Y,
     CI_COPY_TEX_W, CI_COPY_TEX_H, CI_COPY_TEX_DST_X, CI_COPY_TEX_DST_Y, CI_COPY_TEX_TEX_W, CI_COPY_TEX_TEX_H,
     CF_ALPHA_REF, CF_FOG_R, CF_FOG_G, CF_FOG_B, CF_FOG_A, CF_FOG_DENSITY, CF_FOG_START, CF_FOG_END,
-    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR,
+    CF_DEPTH_RANGE_NEAR, CF_DEPTH_RANGE_FAR, CF_POLYGON_OFFSET_FACTOR, CF_POLYGON_OFFSET_UNITS,
     CI_COMBINE0_RGB, CI_COMBINE0_ALPHA, CI_COMBINE1_RGB, CI_COMBINE1_ALPHA,
     CF_ENV_COLOR0, CF_ENV_COLOR1,
     COMBINER_FN_REPLACE, COMBINER_FN_MODULATE, COMBINER_FN_ADD, COMBINER_FN_ADD_SIGNED,
@@ -483,6 +483,12 @@ export class OpenGLBackendExecutor {
                     this.writeUniforms(queue, uniformOffset, guestW, guestH, I, F, i, f, useTex0, useTex1, format0, format1);
 
                     const stencilTest = (flags & DF_STENCIL_TEST) !== 0;
+                    const offsetFill = prepared.topology === "triangle-list" && (flags & DF_DEPTH_TEST) !== 0;
+                    const units = F[f + CF_POLYGON_OFFSET_UNITS];
+                    const slope = Math.fround(F[f + CF_POLYGON_OFFSET_FACTOR] * scale);
+                    const depthBias = offsetFill && Number.isFinite(units)
+                        ? Math.min(2147483647, Math.max(-2147483648, Math.round(units))) : 0;
+                    const depthBiasSlopeScale = offsetFill && Number.isFinite(slope) ? slope : 0;
                     const pipelineCfg: OpenGLPipelineConfig = {
                         topology: prepared.topology,
                         blendEnabled: (flags & DF_BLEND) !== 0,
@@ -491,6 +497,8 @@ export class OpenGLBackendExecutor {
                         depthTest: (flags & DF_DEPTH_TEST) !== 0,
                         depthWrite: (flags & DF_DEPTH_MASK) !== 0,
                         depthFunc: I[i + CI_DEPTH_FUNC] >>> 0,
+                        depthBias,
+                        depthBiasSlopeScale,
                         cullEnabled,
                         cullFace,
                         frontFace: I[i + CI_FRONT_FACE] >>> 0,
@@ -1577,6 +1585,8 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 // In OpenGL depth writes happen only when depth test is enabled.
                 depthWriteEnabled: cfg.depthTest && cfg.depthWrite,
                 depthCompare,
+                depthBias: cfg.depthBias ?? 0,
+                depthBiasSlopeScale: cfg.depthBiasSlopeScale ?? 0,
                 stencilFront,
                 stencilBack: stencilFront,
                 stencilReadMask: cfg.stencilMask >>> 0,
