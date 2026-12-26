@@ -122,6 +122,27 @@ describe("a contended SRW lock", () => {
         expect(word()).toBe(HELD);
     });
 
+    test("with a second processor it is free after a release, and whoever wakes tries again", () => {
+        const EXCLUSIVE = 0x7000, SHARED = 0x7010;
+        (sched as any).srwRetry = { exclusive: EXCLUSIVE, shared: SHARED };
+        as(1, "AcquireSRWLockExclusive", LOCK);
+        expect(as(2, "AcquireSRWLockExclusive", LOCK)).toBe("parked");
+        for (const id of [3, 4]) expect(as(id, "AcquireSRWLockShared", LOCK)).toBe("parked");
+        as(1, "ReleaseSRWLockExclusive", LOCK);
+        expect([word(), ...states(2, 3, 4)]).toEqual([QUEUED, READY, WAITING, WAITING]);
+        const { eip, esp } = threadOf(2).context!;
+        expect([eip, esp, view.getUint32(esp, true)]).toEqual([EXCLUSIVE, espOf(2) - 4, RETURN_ADDR]);
+        // The one that left is faster, and the other queues up again.
+        expect(as(1, "AcquireSRWLockExclusive", LOCK)).toBe(0);
+        expect(as(2, "AcquireSRWLockExclusive", LOCK)).toBe("parked");
+        as(1, "ReleaseSRWLockExclusive", LOCK);
+        expect([word(), ...states(2, 3, 4)]).toEqual([QUEUED, WAITING, READY, READY]);
+        expect([3, 4].map(id => threadOf(id).context!.eip)).toEqual([SHARED, SHARED]);
+        for (const id of [3, 4]) expect(as(id, "AcquireSRWLockShared", LOCK)).toBe(0);
+        for (const id of [3, 4]) as(id, "ReleaseSRWLockShared", LOCK);
+        expect([word(), ...states(2)]).toEqual([0, READY]);
+    });
+
     test("a savestate keeps the queue", () => {
         as(1, "AcquireSRWLockExclusive", LOCK);
         as(2, "AcquireSRWLockExclusive", LOCK);
