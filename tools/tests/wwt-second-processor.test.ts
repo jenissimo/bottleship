@@ -489,6 +489,30 @@ describe("two processors", () => {
         expect(retiredSteppedBack).toBe(false);
     }, 60_000);
 
+    test("a thread that comes to where another one was called back goes on with its own registers", async () => {
+        const rounds = 10_000_000;
+        assemble(CODE, [
+            { op: [0xe9], to: "start" },
+            "count", [0x46, 0xc3],                                  // inc esi ; ret
+            // Leaves for a function of an earlier translation, which lies before it: a thread can be stopped there.
+            "add", [0x01, 0xef], { op: [0xe9], to: "count" },       // add edi, ebp ; jmp count
+            "start",
+            threadId, [0x89, 0xc5, 0x31, 0xf6, 0x31, 0xff],         // mov ebp, eax ; xor esi, esi ; xor edi, edi
+            [0xbb, ...u32(rounds)],                                 // mov ebx, rounds
+            { op: [0xe8], to: "count" },
+            "round", { op: [0xe8], to: "add" },
+            countRound, [0x4b], { op: JNE, to: "round" },           // dec ebx ; jnz round
+            [0x57, 0x56], { call: FINISHED_STUB }, [0xeb, 0xfe],    // push edi ; push esi ; call
+        ]);
+        const there = spyThreads();
+        start([SECOND, THIRD]);
+        let turn = 0;
+        await runUntil(() => { scheduler.assignThreads([++turn & 1 ? SECOND : THIRD]); return finished.size === 2; }, "both finish");
+        expect(there()).toEqual(new Set([SECOND, THIRD]));
+        expect([SECOND, THIRD].map(result)).toEqual([[rounds + 1, SECOND * rounds], [rounds + 1, THIRD * rounds]]);
+        expect(view.getUint32(LOCKED, true)).toBe(2 * rounds);
+    }, 60_000);
+
     test("a thread asleep on its own processor comes back when others are to share it", async () => {
         const event = scheduler.createEvent(false, false);
         writeCalls(event, [{ stub: WAIT_STUB, args: [event, 60_000] }]);
