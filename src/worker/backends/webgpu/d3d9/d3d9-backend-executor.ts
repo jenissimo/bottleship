@@ -3445,13 +3445,12 @@ export class D3D9BackendExecutor {
 
             // Upload queued data
             for (let i = 0; i < frame.uploadBuffers.length; i++) {
-                const bytes = frame.uploadData[i] as Uint8Array;
-                queue.writeBuffer(frame.uploadBuffers[i], frame.uploadOffsets[i] ?? 0, bytes as any);
+                const buffer = frame.uploadBuffers[i]!, offset = frame.uploadOffsets[i]!, length = frame.uploadLengths[i]!;
+                queue.writeBuffer(buffer, offset, frame.uploadSources[i]!, frame.uploadStarts[i]!, length);
                 // Already copied into the frame's own staging by queueUpload, so an
                 // off-thread staging copy adds nothing for this class (plan §5).
-                d3d9NoteStagedBytes("vertexIndexCopied", bytes.byteLength);
-                noteBufferUpload("d3d9", bytes.byteLength, (frame.uploadOffsets[i] ?? 0) === 0
-                    && bytes.byteLength >= frame.uploadBuffers[i]!.size);
+                d3d9NoteStagedBytes("vertexIndexCopied", length);
+                noteBufferUpload("d3d9", length, offset === 0 && length >= buffer.size);
             }
 
             // Pre-size the programmable per-draw uniform arenas for this frame.

@@ -4,6 +4,8 @@ import type { OcclusionPlan } from "./d3d9/occlusion-plan";
 
 /** Stage slots a pooled FfpDrawState carries — the FFP cap (d3d9 advertises 8 blend stages). */
 const FFP_STAGE_SLOTS = FFP_MAX_STAGES;
+/** Size limits of the chunk that queued uploads are copied to; a larger upload gets its own array. */
+const UPLOAD_CHUNK_MIN = 64 << 10, UPLOAD_CHUNK_MAX = 4 << 20;
 
 export const enum RenderCommandType {
     SetPipeline = 1,
@@ -160,7 +162,14 @@ export class RenderFrame {
     bufferRefs: GPUBuffer[] = [];
     private bufferRefCount = 0;
     uploadBuffers: GPUBuffer[] = [];
-    uploadData: Uint8Array[] = [];
+    /** Upload i is `uploadLengths[i]` bytes of `uploadSources[i]` from `uploadStarts[i]` on. */
+    uploadSources: Uint8Array<ArrayBuffer>[] = [];
+    uploadStarts: number[] = [];
+    uploadLengths: number[] = [];
+    /** Where small uploads are copied to, one after another. Kept across frames; a full one is
+     *  replaced, and the uploads in it keep it alive until the flush. */
+    private uploadChunk = new Uint8Array(0);
+    private uploadChunkUsed = 0;
     /** Destination byte offset per queued upload — a partial upload writes only the range
      *  the guest rewrote, so the flush cannot assume 0. Always a multiple of 4. */
     uploadOffsets: number[] = [];
@@ -197,7 +206,10 @@ export class RenderFrame {
         for (let i = 0; i < this.bufferRefCount; i++) this.bufferRefs[i] = undefined as unknown as GPUBuffer;
         this.bufferRefCount = 0;
         this.uploadBuffers.length = 0;
-        this.uploadData.length = 0;
+        this.uploadSources.length = 0;
+        this.uploadStarts.length = 0;
+        this.uploadLengths.length = 0;
+        this.uploadChunkUsed = 0;
         this.uploadOffsets.length = 0;
         this.temporaryBuffers.length = 0;
         this.pooledBuffers.length = 0;
@@ -416,9 +428,24 @@ export class RenderFrame {
         // OperationError on any other size (a 16-bit index buffer with an odd index
         // count is 2 mod 4), and one throw at flush time abandons every upload queued
         // after it — permanently, since their dirty flags were already cleared.
-        const padded = new Uint8Array((data.byteLength + 3) & ~3);
-        padded.set(data);
-        this.uploadData.push(padded);
+        const length = (data.byteLength + 3) & ~3;
+        let chunk = this.uploadChunk, start = this.uploadChunkUsed;
+        if (length > UPLOAD_CHUNK_MAX) {
+            chunk = new Uint8Array(length);
+            start = 0;
+        } else {
+            if (start + length > chunk.length) {
+                this.uploadChunk = chunk = new Uint8Array(
+                    Math.max(length, Math.min(UPLOAD_CHUNK_MAX, Math.max(UPLOAD_CHUNK_MIN, chunk.length * 2))));
+                start = 0;
+            }
+            this.uploadChunkUsed = start + length;
+        }
+        chunk.set(data, start);
+        for (let i = start + data.byteLength; i < start + length; i++) chunk[i] = 0;
+        this.uploadSources.push(chunk);
+        this.uploadStarts.push(start);
+        this.uploadLengths.push(length);
     }
 
     registerTemporaryBuffer(buffer: GPUBuffer): void {
