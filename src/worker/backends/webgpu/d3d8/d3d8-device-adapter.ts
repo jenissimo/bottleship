@@ -1019,6 +1019,10 @@ export class D3D8DeviceAdapter implements RenderActive, FFPLightingSource, Split
         this.markBufferAllDirty("ib", ibPtr, size);
     }
 
+    hasBuffer(ptr: number): boolean {
+        return this.vbData.has(ptr) || this.ibData.has(ptr);
+    }
+
     /** A binding or state-block reference that keeps a buffer alive past its public count. */
     addBufferInternalRef(kind: "vb" | "ib", ptr: number): void {
         const data = (kind === "vb" ? this.vbData : this.ibData).get(ptr);

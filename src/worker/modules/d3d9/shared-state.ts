@@ -178,9 +178,24 @@ export const deviceBackBufferInfo: Map<number, {
     windowed: boolean;
 }> = new Map();
 
-// Shared resource registry - maps COM object pointer to its parent D3D9Device
+/**
+ * Resource COM pointer -> its device. While a twin replays, the answer is the twin that has a
+ * buffer of that pointer at this point of the stream: the front may have released it since, and
+ * a render worker never sees the front's entries.
+ */
+class ResourceDeviceRegistry extends Map<number, D3D9Device> {
+    override get(key: number): D3D9Device | undefined {
+        if (splitReplayDepth === 0) return super.get(key);
+        for (const device of devices.values()) {
+            const twin = device.renderTwin ?? device;
+            if (twin.hasBuffer(key)) return twin;
+        }
+        return undefined;
+    }
+}
+
 // @participant(d3d9)
-export const resourceToDevice: Map<number, D3D9Device> = new Map();
+export const resourceToDevice: Map<number, D3D9Device> = new ResourceDeviceRegistry();
 
 // State block COM objects → captured/replayed state data
 // @participant(d3d9)

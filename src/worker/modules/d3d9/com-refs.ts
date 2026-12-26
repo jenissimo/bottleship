@@ -33,7 +33,7 @@
  */
 
 import { Mem } from '../../core/memory/mem-accessor';
-import { afterRingDrain, ringDrainActive } from '../../core/thunking/ring-drain';
+import { afterRingDrain, applyHeldSetters, heldSettersWaiting, ringDrainActive } from '../../core/thunking/ring-drain';
 import { invalidateResourceId, resetResourceIds } from './resource-ids';
 
 /**
@@ -339,16 +339,24 @@ export function releaseComRef(ptr: number): number | undefined {
  * The last reference is gone. Inside a ring drain that is not final: a Release answered in guest
  * code is counted at once, a binding still in the ring is not, so for `bind(other), bind(A),
  * A->Release()` the count of a bound A passes through zero before its new binding is taken.
+ * Nor is it final while a split front holds a setter back that binds the object.
  */
 function destroyUnreferenced(key: number): void {
-    if (!ringDrainActive()) {
-        destroyComObject(key);
+    const destroyIfStill = (): void => {
+        if (getComRefCount(key) === 0 && !comBindingRefs.has(key)) destroyComObject(key);
+    };
+    if (ringDrainActive()) {
+        storeCount(key, 0);
+        afterRingDrain(destroyIfStill);
         return;
     }
-    storeCount(key, 0);
-    afterRingDrain(() => {
-        if (getComRefCount(key) === 0 && !comBindingRefs.has(key)) destroyComObject(key);
-    });
+    if (heldSettersWaiting()) {
+        storeCount(key, 0);
+        applyHeldSetters();
+        destroyIfStill();
+        return;
+    }
+    destroyComObject(key);
 }
 
 function destroyComObject(key: number): void {

@@ -1030,6 +1030,14 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
                 if (device) device.setViewport(ptr + 8, mem8, true);
             });
 
+        // SetScissorRect(this, pRect[4 LONGs]) — payload at ptr+8.
+        dispatcher.registerStructCaptureWriteBufferFunction('d3d9', dev('SetScissorRect'), 2, 1, 4,
+            (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                const w = (ptr + 8) >> 2;
+                devices.lookup(mem32[ptr >> 2])?.setScissorRect(
+                    mem32[w]! | 0, mem32[w + 1]! | 0, mem32[w + 2]! | 0, mem32[w + 3]! | 0);
+            });
+
         // SetClipPlane(this, Index, pPlane[4 floats]) — payload at ptr+12.
         dispatcher.registerStructCaptureWriteBufferFunction('d3d9', dev('SetClipPlane'), 3, 2, 4,
             (_mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
@@ -1092,9 +1100,11 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }
 
     // ── What a split front may put off (dispatcher.drainSplitRing) ───────────
-    // Its setters only store state for someone to read back; its draws return at once, and a
-    // buffer lock or a query touches none of that state. State blocks, render targets and every
-    // Get* stay unnamed: they read it, so the setters before them are applied first.
+    // Its setters only store state for someone to read back; its draws are only counted, and a
+    // buffer lock, a query, a Clear or a change of attachments touches none of that state. Only
+    // SetRenderTarget resets the viewport and the scissor rectangle, so those go first. State
+    // blocks and every Get* of state stay unnamed: they read it, so all setters before them are
+    // applied first.
     if (typeof dispatcher.registerSplitFrontPolicy === 'function') {
         type TakesEffect = NonNullable<SplitFrontHooks['takesEffect']>;
         const value = (mem32: Uint32Array, ptr: number): number => mem32[(ptr + 4) >> 2]!;
@@ -1105,9 +1115,9 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         // A NULL declaration leaves GetFVF alone, which a real one zeroes.
         const declaration: TakesEffect = (mem32, ptr) => value(mem32, ptr) !== 0 && resolveVertexDeclComPtr(value(mem32, ptr)) !== null;
         const fvf: TakesEffect = (mem32, ptr) => value(mem32, ptr) !== 0;
-        const held = (method: string, counter: Parameters<typeof d3d9PerfAdd>[0] | null, takesEffect?: TakesEffect): void =>
+        const held = (method: string, counter: Parameters<typeof d3d9PerfAdd>[0] | null, takesEffect?: TakesEffect, resettable = false): void =>
             dispatcher.registerSplitFrontPolicy('d3d9', dev(method), 'held', {
-                takesEffect, noteOverwritten: counter ? (count: number) => d3d9PerfAdd(counter, count) : undefined,
+                takesEffect, noteOverwritten: counter ? (count: number) => d3d9PerfAdd(counter, count) : undefined, resettable,
             } satisfies SplitFrontHooks);
         held('SetRenderState', 'setRenderState');
         held('SetSamplerState', 'setSamplerState');
@@ -1122,15 +1132,24 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         held('SetVertexShaderConstantF', 'setVertexShaderConstantF');
         held('SetPixelShaderConstantF', 'setPixelShaderConstantF');
         held('SetStreamSourceFreq', null, (mem32, ptr) => streamSourceFreqArgsValid(value(mem32, ptr), mem32[(ptr + 8) >> 2]!));
-        for (const method of ['LightEnable', 'SetTransform', 'SetMaterial', 'SetLight', 'SetViewport', 'SetClipPlane',
+        held('SetViewport', null, undefined, true);
+        held('SetScissorRect', null, undefined, true);
+        for (const method of ['LightEnable', 'SetTransform', 'SetMaterial', 'SetLight', 'SetClipPlane',
             'SetVertexShaderConstantI', 'SetVertexShaderConstantB', 'SetPixelShaderConstantI', 'SetPixelShaderConstantB']) {
             held(method, null);
         }
-        for (const method of ['DrawPrimitive', 'DrawIndexedPrimitive', 'DrawPrimitiveUP', 'DrawIndexedPrimitiveUP']) {
+        for (const method of ['DrawPrimitive', 'DrawIndexedPrimitive']) {
+            const indexed = method === 'DrawIndexedPrimitive';
+            dispatcher.registerSplitFrontPolicy('d3d9', dev(method), 'independent', {
+                tally: (devicePtr, count) => devices.lookup(devicePtr)?.noteFrontDraws(indexed, count),
+            } satisfies SplitFrontHooks);
+        }
+        dispatcher.registerSplitFrontPolicy('d3d9', dev('SetRenderTarget'), 'independent', { resets: true });
+        for (const method of ['DrawPrimitiveUP', 'DrawIndexedPrimitiveUP', 'Clear', 'BeginScene', 'EndScene', 'SetDepthStencilSurface']) {
             dispatcher.registerSplitFrontPolicy('d3d9', dev(method), 'independent');
         }
         for (const name of ['IDirect3DVertexBuffer9_Lock', 'IDirect3DVertexBuffer9_Unlock', 'IDirect3DIndexBuffer9_Lock',
-            'IDirect3DIndexBuffer9_Unlock', 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_GetData']) {
+            'IDirect3DIndexBuffer9_Unlock', 'IDirect3DQuery9_Issue', 'IDirect3DQuery9_GetData', 'IDirect3DTexture9_GetSurfaceLevel']) {
             baseOnly?.registerSplitFrontPolicy('d3d9', name, 'independent');
         }
     }

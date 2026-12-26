@@ -39,7 +39,21 @@ class D3D8DeviceRegistry extends Map<number, D3D8DeviceAdapter> {
 }
 
 export const devices: Map<number, D3D8DeviceAdapter> = new D3D8DeviceRegistry();
-export const resourceToDevice: Map<number, D3D8DeviceAdapter> = new Map();
+
+/** Resource COM pointer -> its device. While a twin replays, the twin that has a buffer of that
+ *  pointer at this point of the stream: the front may have released it since, and a render worker
+ *  never sees the front's entries. */
+class D3D8ResourceRegistry extends Map<number, D3D8DeviceAdapter> {
+    override get(key: number): D3D8DeviceAdapter | undefined {
+        if (splitReplayDepth === 0) return super.get(key);
+        for (const device of devices.values()) {
+            const twin = device.role === "render" ? device : device.renderTwin;
+            if (twin?.hasBuffer(key)) return twin;
+        }
+        return undefined;
+    }
+}
+export const resourceToDevice: Map<number, D3D8DeviceAdapter> = new D3D8ResourceRegistry();
 const comRefCounts: Map<number, number> = new Map();
 
 /**

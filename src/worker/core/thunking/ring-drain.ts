@@ -18,6 +18,26 @@ export function afterRingDrain(work: () => void): void {
     atEnd.push(work);
 }
 
+/** The setters a split front has put off (dispatcher.drainSplitRing). */
+export interface HeldSetters {
+    waiting(): boolean;
+    apply(): void;
+}
+
+// @transient(wiring: bound again with the split client)
+let held: HeldSetters | null = null;
+
+export function bindHeldSetters(source: HeldSetters | null): void {
+    held = source;
+}
+
+/** Outside a drain: some setter the guest has already called has not run yet. */
+export const heldSettersWaiting = (): boolean => held !== null && held.waiting();
+
+export function applyHeldSetters(): void {
+    held?.apply();
+}
+
 export function ringDrainBegin(): void {
     depth++;
 }
