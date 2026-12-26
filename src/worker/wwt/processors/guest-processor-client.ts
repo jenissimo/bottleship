@@ -2,7 +2,7 @@ import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
 import { eventSlotForKernelHandle, KERNEL_EVENT_HANDLE_BASE } from "../../core/cpu/hypercall-event-mirror";
 import { setGuestStubLock } from "../../core/guest-stub-lock";
-import type { SecondProcessor } from "../../core/scheduler/second-processor";
+import type { AwayLoad, SecondProcessor } from "../../core/scheduler/second-processor";
 import { TEB_OFFSETS } from "../../core/teb-manager";
 import { TimeService } from "../../runtime/time";
 import { allocateHandlerConfig, type WwtHypercall } from "../hypercall";
@@ -100,7 +100,7 @@ export class GuestProcessorClient implements SecondProcessor {
     private slot = 0;
     private threadId = 0;
     private teb = 0;
-    private threadLoad = { ms: 0, calls: 0 };
+    private loads = new Map<number, AwayLoad>();
     /** Up to when, on the guest's clock, the load has the thread's time, and how long the processor had slept then. */
     private countedUntil = 0;
     private sleptUntil = 0;
@@ -213,17 +213,25 @@ export class GuestProcessorClient implements SecondProcessor {
     /** Adds what the thread did until then. */
     private count(until: number): void {
         const { times } = this, since = times[P.ASLEEP_SINCE], slept = times[P.SLEPT] + (since ? Math.max(0, until - since) : 0);
-        this.threadLoad.ms += Math.max(0, until - this.countedUntil - (slept - this.sleptUntil));
+        this.loadOf(this.threadId).ms += Math.max(0, until - this.countedUntil - (slept - this.sleptUntil));
         this.countedUntil = until;
         this.sleptUntil = slept;
     }
 
-    takeLoad(): { ms: number; calls: number } {
-        if (this.occupied && !this.calling) this.count(TimeService.getInstance().nowMs());
-        const load = this.threadLoad;
-        this.threadLoad = { ms: 0, calls: 0 };
+    private loadOf(threadId: number): AwayLoad {
+        let load = this.loads.get(threadId);
+        if (!load) this.loads.set(threadId, load = { ms: 0, calls: 0 });
         return load;
     }
+
+    takeLoads(): Map<number, AwayLoad> {
+        if (this.occupied && !this.calling) this.count(TimeService.getInstance().nowMs());
+        const { loads } = this;
+        this.loads = new Map();
+        return loads;
+    }
+
+    setShared(shared: boolean): void { Atomics.store(this.ints, this.control + P.SHARED, Number(shared)); }
 
     start(eip: number, threadId: number): void {
         const { ints, cpu } = this, { FPU_I64_VALID, FS_BASE } = this.machine.abi.cpu;
@@ -245,7 +253,7 @@ export class GuestProcessorClient implements SecondProcessor {
         const { ints, control, machine, cpu } = this;
         const a = ints[control + P.ARG_A] >>> 0, b = ints[control + P.ARG_B] >>> 0;
         this.count(this.times[P.CALLED_AT]);
-        this.threadLoad.calls++;
+        this.loadOf(this.threadId).calls++;
         this.unwind = false;
         this.slot = 0;
         // The thread has seen a later time than the main CPU's clocks may still show.

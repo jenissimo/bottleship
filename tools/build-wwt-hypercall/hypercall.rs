@@ -619,7 +619,7 @@ unsafe fn wait_on_processor(guest: Guest, page: u32, objects: u32, slot: u32) ->
         if waited >= WAIT_LIMIT || !sleep_us(changes, seen, left.min(WAIT_LIMIT - waited)) {
             // The host waits for the rest. The callee owns its arguments.
             if timeout != INFINITE {
-                guest.put_arg(1, (left / 1000.0) as u32 + 1);
+                guest.put_arg(1, whole_ms(left));
             }
             break None;
         }
@@ -645,10 +645,16 @@ unsafe fn sleep_on_processor(guest: Guest, page: u32) -> Option<u32> {
             return Some(0);
         }
         if !sleep_us(changes, seen, left) {
-            guest.put_arg(0, (left / 1000.0) as u32 + 1);
+            guest.put_arg(0, whole_ms(left));
             return None;
         }
     }
+}
+
+/// Rounded up: the host waits in milliseconds.
+fn whole_ms(us: f64) -> u32 {
+    let ms = (us / 1000.0) as u32;
+    ms + u32::from(1000.0 * f64::from(ms) < us)
 }
 
 /// Returns whether the thread may go on waiting here.

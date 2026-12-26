@@ -1043,7 +1043,8 @@ export class Scheduler {
 
     reset(): void {
         this.recallAwayThread();
-        this.assignedThreadId = 0;
+        this.assigned = [];
+        this.second?.setShared(false);
         this.processAffinity = 0;
         this.lastLoads.clear();
         this.secondChoice = new SecondProcessorChoice();
@@ -2444,9 +2445,9 @@ export class Scheduler {
     private second: SecondProcessor | null = null;
     /** Where a thread that was blocked on a critical section tries again, 0 if the section is handed over to it. */
     private sectionRetry = 0;
-    /** The one thread that may run there, 0 for none. */
-    private assignedThreadId = 0;
-    /** That thread while the processor has it: READY for everybody else, and in no run queue. */
+    /** The threads that may run there, one at a time. */
+    private assigned: readonly number[] = [];
+    /** The one that the processor has: READY for everybody else, and in no run queue. */
     private away: Thread | null = null;
     /** `away` still has its registers in its context: the processor has yet to take it. */
     private awayOffered = false;
@@ -2461,8 +2462,8 @@ export class Scheduler {
     private lastLoads = new Map<number, number>();
     private secondChoice = new SecondProcessorChoice();
 
-    /** The thread that the second processor may run, 0 for none. */
-    get secondProcessorThread(): number { return this.assignedThreadId; }
+    /** The threads that the second processor may run. */
+    get secondProcessorThreads(): readonly number[] { return this.assigned; }
 
     attachSecondProcessor(second: SecondProcessor): void {
         this.second = second;
@@ -2497,9 +2498,10 @@ export class Scheduler {
         }
         if (this.boundaryAtMs - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, performance.now());
         const current = this.getCurrentThread();
+        if (second.idle && !this.away) this.offerWaitingThread();
         if (second.idle && this.awayOffered) {
             this.startOffered(cpu, second, this.away!);
-        } else if (second.idle && current?.id === this.assignedThreadId && current.state === ThreadState.RUNNING
+        } else if (second.idle && current && this.assigned.includes(current.id) && current.state === ThreadState.RUNNING
             && this.canLeaveCurrent(cpu) && this.canLend(current, readEip(cpu))) {
             this.accumThreadCpu();
             this.sendAway(current);
@@ -2542,7 +2544,7 @@ export class Scheduler {
     /** Whether `thread` can go on at `eip` in the other worker, which has no scheduler, timers or callback frames. */
     private canLend(thread: Thread, eip: number): boolean {
         const phase = thread.dllNotify ?? DllNotifyPhase.NONE;
-        return thread.id === this.assignedThreadId && thread.suspendCount === 0 && thread.kernelPinCount === 0
+        return this.assigned.includes(thread.id) && thread.suspendCount === 0 && thread.kernelPinCount === 0
             && thread.apcQueue.length === 0 && (phase === DllNotifyPhase.NONE || phase === DllNotifyPhase.RUNNING)
             && !this.bootstrapUntilFirstWait.has(thread.id) && this.activeCriticalRuntime?.ownerThreadId !== thread.id
             && isValidGuestEip(eip) && this.second!.canRun(eip);
@@ -2555,15 +2557,25 @@ export class Scheduler {
         this.fpuLiveOwnerThreadId = null;
     }
 
-    /** The assigned thread became READY. Returns whether it waits for the second processor instead of the main CPU. */
-    private offerToSecondProcessor(): boolean {
-        const thread = this.threads.get(this.assignedThreadId);
+    /** An assigned thread became READY. Returns whether it waits for the second processor instead of the main CPU. */
+    private offerToSecondProcessor(threadId: number): boolean {
+        const thread = this.threads.get(threadId);
         if (!thread) return false;
         if (thread === this.away) return true;
-        if (!this.second?.idle || !thread.context || !this.canLend(thread, thread.context.eip)) return false;
+        if (this.away || !this.second?.idle || !thread.context || !this.canLend(thread, thread.context.eip)) return false;
         this.away = thread;
         this.awayOffered = true;
         return true;
+    }
+
+    /** The processor has room: for one that became READY while another thread was there. */
+    private offerWaitingThread(): void {
+        if (this.assigned.length === 0) return;
+        for (const id of this.runQueue) {
+            if (!this.assigned.includes(id) || !this.isRunnable(this.threads.get(id)) || !this.offerToSecondProcessor(id)) continue;
+            this.removeFromRunQueue(id);
+            return;
+        }
     }
 
     private startOffered(cpu: V86Cpu, second: SecondProcessor, thread: Thread): void {
@@ -2640,6 +2652,8 @@ export class Scheduler {
 
         if (this.currentThreadId !== thread.id || thread.state !== ThreadState.RUNNING) {
             second.release();
+            this.offerWaitingThread();
+            if (this.awayOffered) this.startOffered(cpu, second, this.away!);
             if (this.getCurrentThread()?.state !== ThreadState.RUNNING && this.runQueue.length > 0) this.switchMainCpu(cpu);
             return;
         }
@@ -2687,20 +2701,27 @@ export class Scheduler {
         const windowMs = now - this.loadsAtMs;
         this.loadsAtMs = now;
         this.accumThreadCpu();
-        const away = second.takeLoad();
+        const away = second.takeLoads();
         const loads: ThreadLoad[] = [], lastLoads = this.lastLoads;
         this.lastLoads = new Map();
         for (const t of this.threads.values()) {
             const ms = this.threadCpuMs.get(t.id) ?? 0, last = lastLoads.get(t.id);
             this.lastLoads.set(t.id, ms);
             if (last === undefined || t.state === ThreadState.TERMINATED || t.id === this.cachedWinmmTimerThreadId) continue;
-            loads.push({ id: t.id, ms: ms - last + (t.id === this.assignedThreadId ? away.ms : 0), bound: this.sharesItsProcessor(t) });
+            loads.push({ id: t.id, ms: ms - last + (away.get(t.id)?.ms ?? 0), bound: this.sharesItsProcessor(t) });
         }
-        const chosen = this.secondChoice.choose(loads, windowMs, now, this.assignedThreadId, away);
-        if (chosen === this.assignedThreadId) return;
-        this.recallAwayThread();
-        this.assignedThreadId = chosen;
-        Logger.log(LogCategory.THREAD, `Second processor: T${chosen}`);
+        this.assignThreads(this.secondChoice.choose(loads, windowMs, now, this.assigned, away));
+    }
+
+    private assignThreads(chosen: readonly number[]): void {
+        const { assigned } = this;
+        if (chosen.length === assigned.length && chosen.every(id => assigned.includes(id))) return;
+        const shared = chosen.length > 1;
+        // One that had the processor to itself may be asleep there.
+        if (this.away && (!chosen.includes(this.away.id) || (shared && assigned.length === 1))) this.recallAwayThread();
+        this.assigned = chosen;
+        this.second?.setShared(shared);
+        Logger.log(LogCategory.THREAD, `Second processor: ${chosen.map(id => `T${id}`).join(" ") || "nobody"}`);
     }
 
     /** What SetProcessAffinityMask allowed, 0 for all processors. */
@@ -2760,10 +2781,10 @@ export class Scheduler {
     }
 
     private obeyAffinity(): void {
-        const assigned = this.threads.get(this.assignedThreadId);
-        if (!assigned || !this.sharesItsProcessor(assigned)) return;
-        this.recallAwayThread();
-        this.assignedThreadId = 0;
+        this.assignThreads(this.assigned.filter(id => {
+            const thread = this.threads.get(id);
+            return !thread || !this.sharesItsProcessor(thread);
+        }));
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -6412,7 +6433,7 @@ export class Scheduler {
 
     /** Queues a READY thread once; `first` moves it to the head. */
     private enqueueReady(threadId: number, first = false): void {
-        if (threadId === this.assignedThreadId && this.offerToSecondProcessor()) return;
+        if (this.assigned.includes(threadId) && this.offerToSecondProcessor(threadId)) return;
         this.queueReady(threadId, first);
     }
 

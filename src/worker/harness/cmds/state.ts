@@ -200,8 +200,8 @@ export function registerStateCommands(svc: HarnessService): void {
         return buildHarnessReport(esp);
     });
 
-    /** guestProcessors() — how many processors the guest has, and the thread that the second one runs (0: none). */
-    svc.register("guestProcessors", () => ({ count: guestProcessorCount(), secondRuns: sys().scheduler.secondProcessorThread }));
+    /** guestProcessors() — how many processors the guest has, and the threads that take turns on the second one. */
+    svc.register("guestProcessors", () => ({ count: guestProcessorCount(), secondRuns: sys().scheduler.secondProcessorThreads }));
 
     svc.register("asyncParkReport", () => {
         const dispatcher = sys().process?.dispatcher;

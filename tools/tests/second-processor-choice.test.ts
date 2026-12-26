@@ -1,19 +1,26 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { SecondProcessorChoice, type ThreadLoad } from "../../src/worker/core/scheduler/second-processor";
+import { SecondProcessorChoice, type AwayLoad, type ThreadLoad } from "../../src/worker/core/scheduler/second-processor";
 import { resolveWwtProcessors } from "../../src/worker/wwt/mode";
 
 const WINDOW = 250;
 const GAME = 1, RENDERER = 10, LOADER = 7;
 
-type Away = Record<number, { ms: number; calls: number }>;
+type Away = Record<number, AwayLoad>;
 /** Runs windows of a game where each thread, on the second processor, runs and is served that much per window. */
-function play(choice: SecondProcessorChoice, away: Away, loads: ThreadLoad[], windows: number, from = 0, current = 0): number[] {
-    const chosen: number[] = [];
+function playAll(choice: SecondProcessorChoice, away: Away, loads: ThreadLoad[], windows: number, from = 0, current: number[] = []): number[][] {
+    const chosen: number[][] = [];
     for (let i = 0; i < windows; i++) {
-        current = choice.choose(loads, WINDOW, from + i * WINDOW, current, away[current] ?? { ms: 0, calls: 0 });
-        chosen.push(current);
+        const did = new Map(current.filter(id => away[id]).map(id => [id, away[id]!]));
+        chosen.push(current = choice.choose(loads, WINDOW, from + i * WINDOW, current, did));
     }
     return chosen;
+}
+/** The same where the processor gets one thread at most, 0 for none. */
+function play(choice: SecondProcessorChoice, away: Away, loads: ThreadLoad[], windows: number, from = 0, current = 0): number[] {
+    return playAll(choice, away, loads, windows, from, current ? [current] : []).map(ids => {
+        expect(ids.length).toBeLessThan(2);
+        return ids[0] ?? 0;
+    });
 }
 const all = [{ id: GAME, ms: 200 }, { id: RENDERER, ms: 180 }, { id: LOADER, ms: 60 }];
 /** Half-Life 2: the renderer is served 1.4 times as often per ms of its load, but hardly gets to run in between. */
@@ -56,9 +63,54 @@ describe("the thread for the second processor", () => {
     });
 
     test("one busy thread stays with the main CPU", () => {
-        const alone = [{ id: GAME, ms: 240 }, { id: RENDERER, ms: 5 }];
+        const alone = [{ id: GAME, ms: 240 }, { id: RENDERER, ms: 2 }];
         expect(play(new SecondProcessorChoice(), halfLife, alone, 5)).toEqual([0, 0, 0, 0, 0]);
         expect(play(new SecondProcessorChoice(), halfLife, alone, 5, 0, GAME)).toEqual([0, 0, 0, 0, 0]);
+    });
+
+    /** Crysis: one thread has most of the work, the sound mixer and the others a few percent each. */
+    const MIXER = 7, STREAM = 18, PHYSICS = 19, crysis = [{ id: GAME, ms: 190 }, { id: MIXER, ms: 12 }, { id: STREAM, ms: 4 }, { id: PHYSICS, ms: 8 }];
+    const cheap: Away = { [MIXER]: { ms: 11, calls: 60 }, [STREAM]: { ms: 4, calls: 20 }, [PHYSICS]: { ms: 8, calls: 10 } };
+
+    test("the small threads beside one with most of the work share it", () => {
+        expect(playAll(new SecondProcessorChoice(), cheap, crysis, 60)).toEqual(Array(60).fill([MIXER, STREAM, PHYSICS]));
+    });
+
+    test("so does a busy one, as long as the other has more than twice its work", () => {
+        const bursts = crysis.map(load => load.id === PHYSICS ? { ...load, ms: 80 } : load);
+        expect(playAll(new SecondProcessorChoice(), { ...cheap, [PHYSICS]: { ms: 80, calls: 10 } }, bursts, 5)).toEqual(Array(5).fill([MIXER, STREAM, PHYSICS]));
+    });
+
+    test("the one with most of the work goes instead if the other busy one costs too much there", () => {
+        const loads = [{ id: GAME, ms: 200 }, { id: RENDERER, ms: 80 }];
+        expect(play(new SecondProcessorChoice(), halfLife, loads, 12).slice(7)).toEqual(Array(5).fill(GAME));
+    });
+
+    test("loads near the limit do not make the threads change places", () => {
+        const choice = new SecondProcessorChoice(), away = { ...cheap, [PHYSICS]: { ms: 80, calls: 10 } };
+        for (let i = 0, current: number[] = []; i < 20; i++) {
+            [current] = playAll(choice, away, [{ id: GAME, ms: 190 }, { id: PHYSICS, ms: i & 1 ? 100 : 90 }], 1, i * WINDOW, current) as [number[]];
+            expect(current).toEqual([PHYSICS]);
+        }
+    });
+
+    test("a small thread that costs more than it takes off goes back, and gets another try later", () => {
+        const choice = new SecondProcessorChoice(), chatty = { ...cheap, [STREAM]: { ms: 4, calls: 200 } };
+        const chosen = playAll(choice, chatty, crysis, 125);
+        expect(chosen[3]).toEqual([MIXER, STREAM, PHYSICS]);
+        expect(chosen.slice(5, 120)).toEqual(Array(115).fill([MIXER, PHYSICS]));
+        expect(chosen.at(-1)).toEqual([MIXER, STREAM, PHYSICS]);
+    });
+
+    test("a small thread that has less to do for a while keeps its place, one that ended or got bound does not", () => {
+        const choice = new SecondProcessorChoice(), [game, mixer, stream] = crysis as [ThreadLoad, ThreadLoad, ThreadLoad];
+        const current = playAll(choice, cheap, crysis, 3).at(-1)!;
+        expect(playAll(choice, {}, [game, { ...mixer, ms: 0 }, { ...stream, bound: true }], 8, 3 * WINDOW, current)).toEqual(Array(8).fill([MIXER]));
+    });
+
+    test("nobody goes there while the main CPU has little to do", () => {
+        const menu = crysis.map(load => ({ ...load, ms: Math.min(load.ms, 20) }));
+        expect(playAll(new SecondProcessorChoice(), cheap, menu, 3, 0, [MIXER])).toEqual([[], [], []]);
     });
 
     test("a thread that is bound to the processor of another one never gets it", () => {
