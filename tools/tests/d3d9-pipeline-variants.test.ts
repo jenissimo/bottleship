@@ -88,6 +88,7 @@ interface Device {
     resolveProgrammablePipeline(...args: Args): number;
     resolvePipelineByKey(...args: [...Args, undefined, boolean]): number;
     activeSlotMask(): number;
+    getPipelineId(slotMask: number): number;
     _lrValid: boolean;
     setRenderState(state: number, value: number): number;
     getRenderState(state: number): number;
@@ -284,6 +285,43 @@ test("a state seen before needs no string key", async () => {
     device.resolvePipelineByKey = () => { throw new Error("built the key again"); };
     expect(await visit()).toEqual(first);
 });
+
+for (const later of [false, true]) {
+    test(`no shader module outlives the build of its pipeline (built ${later ? "later" : "at once"})`, async () => {
+        const { device, call } = await scene();
+        const modules: WeakRef<object>[] = [];
+        rig!.gpu.device.createShaderModule = (() => {
+            const module = { getCompilationInfo: async () => ({ messages: [] }) };
+            modules.push(new WeakRef(module));
+            return module;
+        }) as never;
+        const { backendExecutor } = rig!.device as unknown as {
+            backendExecutor: { mayWaitForPipelines: boolean; pipelineBuilds: { finish(): void } };
+        };
+        backendExecutor.mayWaitForPipelines = later;
+        const D3DRS_DESTBLEND = 20, D3DRS_ALPHABLENDENABLE = 27, BLENDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        device.setRenderState(D3DRS_ALPHABLENDENABLE, 1);
+        const ids = new Set<number>();
+        for (const blend of BLENDS) {
+            device.setRenderState(D3DRS_DESTBLEND, blend);
+            ids.add(device.resolveProgrammablePipeline(...DRAW));
+        }
+        await call("SetVertexShader", 0);
+        await call("SetPixelShader", 0);
+        for (const blend of BLENDS) {
+            device.setRenderState(D3DRS_DESTBLEND, blend);
+            ids.add(device.getPipelineId(1));
+        }
+        expect(ids.size).toBe(2 * BLENDS.length);
+        expect(ids.has(-1)).toBe(false);
+        expect(modules.length).toBe(ids.size);
+        backendExecutor.pipelineBuilds.finish();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        Bun.gc(true);
+        // The collector may take a stale stack slot for a reference to the last module.
+        expect(modules.filter(module => module.deref()).length).toBeLessThanOrEqual(2);
+    });
+}
 
 test("the SM3 LOD bias is a uniform: its value changes no pipeline, its presence does", async () => {
     const { device, resolve, setShaders } = await scene();

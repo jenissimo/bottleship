@@ -21,6 +21,7 @@ import {
     contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary,
     sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryPipeline, type LibraryStore, type PipelineSpec,
 } from "./pipeline-library-file";
+import { RecentModules } from "./shader-modules";
 
 /** Builds in flight. The driver takes them one by one, and a synchronous build waits for those
  *  ahead of it, so more would only make that wait longer. */
@@ -77,7 +78,7 @@ export class PipelineLibrary {
     private inFlight = 0;
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
-    private modulesByKey = new Map<string, Promise<GPUShaderModule>>();
+    private modulesByKey = new RecentModules<Promise<GPUShaderModule>>();
     private layoutsByKey = new Map<string, Promise<GPUPipelineLayout>>();
 
     private recorded = new Set<string>();
@@ -253,17 +254,16 @@ export class PipelineLibrary {
     private async prebuild(device: DeviceCalls, key: string, stats: PipelineLibraryStats): Promise<void> {
         try {
             const spec = JSON.parse(this.pipelines.get(key)!.spec) as PipelineSpec;
-            const shared = <T>(cache: Map<string, Promise<T>>, name: string, make: (text: string) => T): Promise<T> => {
-                let object = cache.get(name);
-                if (!object) cache.set(name, object = this.text(name).then((text) => scoped(device, () => make(text))));
-                return object;
-            };
-            const module = (name: string) => shared(this.modulesByKey, name, (code) => device.createShaderModule({ code }));
+            const create = <T>(name: string, make: (text: string) => T): Promise<T> =>
+                this.text(name).then((text) => scoped(device, () => make(text)));
+            const module = (name: string) => this.modulesByKey.get(name, () => create(name, (code) => device.createShaderModule({ code })));
+            let layoutReady = this.layoutsByKey.get(spec.layout);
+            if (!layoutReady) this.layoutsByKey.set(spec.layout, layoutReady = create(spec.layout, (text) => device.createPipelineLayout({
+                bindGroupLayouts: (JSON.parse(text) as Array<GPUBindGroupLayoutEntry[] | null>)
+                    .map((entries) => entries && device.createBindGroupLayout({ entries })),
+            })));
             const [layout, vertex, fragment] = await Promise.all([
-                shared(this.layoutsByKey, spec.layout, (text) => device.createPipelineLayout({
-                    bindGroupLayouts: (JSON.parse(text) as Array<GPUBindGroupLayoutEntry[] | null>)
-                        .map((entries) => entries && device.createBindGroupLayout({ entries })),
-                })),
+                layoutReady,
                 module(spec.vertex), spec.fragment === null ? null : module(spec.fragment),
             ]);
             if (this.device !== device || stats !== this.stats || this.requested.has(key)) return;
