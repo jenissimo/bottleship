@@ -192,7 +192,8 @@ import {
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
 import { WgbLoader, buildRomIndex, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
-import { parseWwtMode, resolveWwtMode, resolveWwtProcessors, type WwtMode } from "./wwt/mode";
+import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
+import { resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
 import { shouldPersistBundleUrl } from "./runtime/filesystem/wgb-cache-policy";
 import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
@@ -1701,7 +1702,7 @@ const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void
 async function switchWwtRuntime(manifest: WgbManifest | undefined, queueBoot: () => void): Promise<boolean> {
   const current = System.getInstance().process?.v86, mode = wwtModeFor(manifest);
   if (!(current instanceof WwtEmulator) || (activeWwtMode === mode &&
-    activeWwtProcessors === resolveWwtProcessors(mode, manifest?.emulator?.processors))) return false;
+    activeWwtProcessors === await resolveWwtProcessors(mode, manifest?.emulator?.processors))) return false;
   const canvas = state.canvas;
   if (!canvas) throw new Error("No canvas for WWT mode switch");
   queueBoot();
@@ -2678,7 +2679,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
   // Try to apply RAM configuration from pending bundle if available
   let ramSize = EMU_MEMORY_SIZE;
   let wwtMode = childBoot?.wwtMode ?? (childBoot?.wwtFlatRam === false ? "protected" : wwtModeFor());
-  let wwtProcessors = resolveWwtProcessors(wwtMode, childBoot?.wwtProcessors);
+  let wwtProcessors = await resolveWwtProcessors(wwtMode, childBoot?.wwtProcessors);
   if (childBoot?.config) ramSize = EmulatorConfig.getInstance().memory.ram;
   if (pendingBundle) {
     try {
@@ -2704,7 +2705,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       emulatorConfig.reset();
       emulatorConfig.applyFromManifest(bundle.manifest);
       wwtMode = wwtModeFor(bundle.manifest);
-      wwtProcessors = resolveWwtProcessors(wwtMode, bundle.manifest.emulator?.processors);
+      wwtProcessors = await resolveWwtProcessors(wwtMode, bundle.manifest.emulator?.processors);
       postBundleMeta(bundle.manifest, resolveGameId(bundle.manifest));
       if (bundle.manifest.emulator?.memory?.ram !== undefined) {
         ramSize = emulatorConfig.memory.ram;

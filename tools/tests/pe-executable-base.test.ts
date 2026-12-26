@@ -3,6 +3,7 @@ import { APIRegistry } from '../../src/worker/core/api-registry';
 import { AddressSpace } from '../../src/worker/core/memory/address-space';
 import { PELoader } from '../../src/worker/core/pe-loader';
 import { System } from '../../src/worker/core/system';
+import { setGuestProcessorCount } from '../../src/worker/core/guest-cpu-identity';
 import { ThunkGenerator } from '../../src/worker/core/thunking/thunk-generator';
 
 const DEFAULT_BASE = 0x00400000;
@@ -74,6 +75,24 @@ test('keeps the preferred base of a fixed executable', async () => {
         expect(result.baseAddress).toBe(preferred);
         expect(memory.getUint32(result.entryPoint + 4, true)).toBe(preferred + 0x1120);
     });
+});
+
+test('an executable for one processor only is bound to it', async () => {
+    const { scheduler } = System.getInstance();
+    setGuestProcessorCount(2);
+    try {
+        await withLoader(async loader => {
+            await loader.loadExecutable(executable(DEFAULT_BASE, true));
+            expect(scheduler.getProcessAffinity()).toBe(3);
+            const bytes = executable(DEFAULT_BASE, true);
+            bytes[0x57]! |= 0x40; // IMAGE_FILE_UP_SYSTEM_ONLY
+            await loader.loadExecutable(bytes);
+            expect(scheduler.getProcessAffinity()).toBe(1);
+        });
+    } finally {
+        scheduler.reset();
+        setGuestProcessorCount(1);
+    }
 });
 
 test('rejects a zero-base executable without relocation data', async () => {
