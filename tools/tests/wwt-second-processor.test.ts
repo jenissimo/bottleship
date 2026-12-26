@@ -657,10 +657,8 @@ describe("memory that two processors share", () => {
         expect(word(GUARDED)).toBe(2 * rounds);
     });
 
-    // CPUID after the signal is what Intel's manual asks for.
-    for (const [name, writer, cpuid] of [
-        ["the second processor", SECOND, true], ["the main CPU", MAIN, true], ["the second processor, without CPUID", SECOND, false],
-    ] as Array<[string, number, boolean]>) test(`code that ${name} has changed runs as it is now`, async () => {
+    /** One thread rewrites a function 200 times, and the other calls it each time. */
+    async function changeCode(writer: number, cpuid: boolean): Promise<void> {
         const FUNCTION = 0x230000, rounds = 200;
         const [changed, used] = [scheduler.createEvent(false, false), scheduler.createEvent(false, false)];
         mem.set([0xb8, 0, 0, 0, 0, 0xc3], FUNCTION);                // mov eax, 0 ; ret
@@ -689,6 +687,22 @@ describe("memory that two processors share", () => {
         start([MAIN, SECOND]);
         try { await runUntilFinished(2); } finally { cpu.setCodePermissionReader(() => false); }
         expect(result(MAIN + SECOND - writer)[0]).toBe(0);
+    }
+
+    // CPUID after the signal is what Intel's manual asks for.
+    for (const [name, writer, cpuid] of [
+        ["the second processor", SECOND, true], ["the main CPU", MAIN, true], ["the second processor, without CPUID", SECOND, false],
+    ] as Array<[string, number, boolean]>) test(`code that ${name} has changed runs as it is now`, () => changeCode(writer, cpuid));
+
+    test("the second processor lets go of translations that are gone", async () => {
+        const second = cpu.second as any, flags = globalThis as { __wwtNoRelink?: boolean }, known = second.code.length;
+        const passed = spy("passReleases");
+        flags.__wwtNoRelink = true;
+        try { await changeCode(MAIN, true); } finally { delete flags.__wwtNoRelink; }
+        expect(passed()).toBeGreaterThan(0);
+        // It had each of the 200.
+        expect(second.code.length).toBeLessThan(known + 20);
+        expect(second.released.length).toBeLessThan(20);
     });
 });
 

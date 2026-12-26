@@ -35,6 +35,10 @@ export const CLOCK_SETTING = 19;
 export const SIGNALLED = 22;
 /** Threads take turns on the processor, so none may sleep there. */
 export const SHARED = 23;
+/** How many translations are gone for good since the processor last looked, and for each its first slot and their number. */
+export const RELEASED = 28;
+export const RELEASES = 96;
+export const RELEASE_LIMIT = 16;
 export const SIGNALS = 32;
 export const SIGNAL_WORDS = 64;
 /**
@@ -47,7 +51,7 @@ export const CALLED_AT = 8;
 export const TICK_ORIGIN = 10;
 export const SLEPT = 12;
 export const ASLEEP_SINCE = 13;
-export const CONTROL_BYTES = 384;
+export const CONTROL_BYTES = 512;
 
 /** The guest runs, or the main worker has answered. */
 export const RUNNING = 1;

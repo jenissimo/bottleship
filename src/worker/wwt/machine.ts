@@ -141,6 +141,8 @@ export class BottleShipMachine implements WwtMachine {
     /** For the other processors: a translation was linked, went out of use, or needs a longer function table. */
     onLink?: (code: LinkedCode) => void;
     onUnlink?: () => void;
+    /** The slots of an unlinked translation are gone for good. */
+    onRelease?: (firstSlot: number) => void;
     onTableGrowth?: () => void;
     private kernelModule!: WebAssembly.Module;
 
@@ -512,6 +514,7 @@ export class BottleShipMachine implements WwtMachine {
         for (let slot = module.firstSlot; slot < module.firstSlot + module.slotCount; slot++) {
             this.table.set(slot, null);
         }
+        this.onRelease?.(module.firstSlot);
     }
 
     /** Take a module out of every lookup. Its table slots stay until `releaseSlots`. */
