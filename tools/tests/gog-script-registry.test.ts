@@ -95,6 +95,24 @@ describe("gog-script registry", () => {
         expect(seeds[0]!.values).toHaveLength(3);
     });
 
+    test("applies actions tagged with the installed language, with Delphi hex dwords", () => {
+        const action = (valueName: string, valueData: string, valueType: string, languages: string[]) => ({
+            install: { action: "setRegistry", arguments: { root: "HKCU", subkey: "Software\\Game", valueName, valueData, valueType } },
+            languages,
+        });
+        const bytes = new TextEncoder().encode(JSON.stringify({ actions: [
+            action("Path", "{app}", "string", ["fr-FR", "en-US"]),
+            action("PointSize", "$0000000c", "dword", ["en-US"]),
+            action("French", "1", "dword", ["fr-FR"]),
+        ] }));
+
+        expect(parseGogScriptRegistry(bytes, "C:\\")[0]!.values).toEqual([
+            { name: "Path", type: "REG_SZ", data: "C:\\" },
+            { name: "PointSize", type: "REG_DWORD", data: 12 },
+        ]);
+        expect(parseGogScriptRegistry(bytes, "C:\\", "fr-FR")[0]!.values.map((v) => v.name)).toEqual(["Path", "French"]);
+    });
+
     test("mergeRegistrySeeds lets later script values override Inno metadata", () => {
         const inno = [{
             root: "HKLM",

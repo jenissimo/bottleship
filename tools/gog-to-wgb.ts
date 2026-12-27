@@ -215,6 +215,7 @@ async function run() {
         installDir: get("--install-dir"),
         appDirDlls: get("--app-dir-dlls")?.split(/[,;]/).map(p => p.trim()).filter(Boolean),
         skipVideo: has("--skip-video"),
+        language,
     }, overrides);
     step(2, 2, "Packing disk-backed WGB");
     const packed = await packInstalledGog(appDir, output, synth, keepGog);

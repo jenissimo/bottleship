@@ -88,7 +88,7 @@ export async function installerToWgb(opts: InstallerToWgbOptions): Promise<Insta
         parsed,
         gameFiles: extracted,
         override,
-        cli: opts.synth,
+        cli: { ...opts.synth, language },
     });
 
     opts.onProgress?.({ phase: "packing", doneBytes: 0, totalBytes: extracted.size });

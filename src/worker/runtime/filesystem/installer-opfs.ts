@@ -130,7 +130,7 @@ export async function buildInstallerOnDisk(source: BuildSource, db: GogOverrides
             metadata.set(name, meta ? await file.readRange(0, file.size) : new Uint8Array(0));
         }
         const gog = parseGogGameInfo(metadata);
-        const synth = synthesizeInstallerManifest({ parsed, gameFiles: metadata, override: getOverride(db, gog.gameId), cli: source.cli });
+        const synth = synthesizeInstallerManifest({ parsed, gameFiles: metadata, override: getOverride(db, gog.gameId), cli: { ...source.cli, language } });
         output = await openSyncFile(dir, "game.wgb");
         const entries = [
             { name: "manifest.json", source: new BufferSource(new TextEncoder().encode(JSON.stringify(synth.manifest, null, 2))) },
