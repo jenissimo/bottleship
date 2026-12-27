@@ -148,13 +148,13 @@ function deviceRig(mayWait: boolean) {
         createRenderPipeline(d: Any) { built.push({ how: "now", d }); return { d }; },
         async createRenderPipelineAsync(d: Any) { built.push({ how: "ahead", d }); return { d }; },
     };
-    const backend = { getDevice: () => gpu, getQueue: () => ({}) };
+    const backend = { getDevice: () => gpu, getQueue: () => ({}), getFormat: () => "bgra8unorm" };
     const executor = new D3D9BackendExecutor(backend as never);
     executor.mayWaitForPipelines = mayWait;
     const device: Any = Object.create(D3D9Device.prototype);
     Object.assign(device, {
         backend, backendExecutor: executor, streams: { freq: new Uint32Array(16).fill(1) },
-        shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
+        renderTargetIndices: [null], shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
         beginShaderPair: () => ({ handle: 1 }), recordShaderCensus() {},
         activeColorTargetStates: () => [{ format: "bgra8unorm", writeMask: 0xF }],
         activeDepthTargetFormat: () => "depth24plus-stencil8",

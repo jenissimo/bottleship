@@ -83,6 +83,7 @@ export interface CompiledPs {
     analysis: PsAnalysis;
 }
 
+// @transient(weakly keyed by the compiled shader it was compiled from)
 const bytecodes = new WeakMap<CompiledVs | CompiledPs, Uint32Array>();
 /** The tokens `shader` was compiled from. */
 export function shaderBytecode(shader: CompiledVs | CompiledPs): Uint32Array | undefined {

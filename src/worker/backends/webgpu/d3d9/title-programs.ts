@@ -73,6 +73,7 @@ export function programRecipe(layout: GPUPipelineLayout, buffers: (GPUVertexBuff
     };
 }
 
+// @transient(weakly keyed by the compiled shader it spells)
 const bytecodeTexts = new WeakMap<CompiledVs | CompiledPs, NamedText>();
 function bytecodeText(shader: CompiledVs | CompiledPs): NamedText | null {
     let text = bytecodeTexts.get(shader);
