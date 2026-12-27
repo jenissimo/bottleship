@@ -200,6 +200,11 @@ const HANDLER_ITOA = 100;
 const HANDLER_ULTOA = 101;
 const HANDLER_STRCPY_S = 102;
 const HANDLER_STRCAT_S = 103;
+// A binary stream whose bytes are in the buffer of its FILE
+const HANDLER_FREAD = 104;
+const HANDLER_FSEEK = 105;
+const HANDLER_FTELL = 106;
+const HANDLER_FGETC = 107;
 /** v86 has no arm for these, and would answer such a call with an untouched EAX. */
 // @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([
@@ -207,6 +212,7 @@ const WWT_ONLY_HANDLERS = new Set([
     HANDLER_STRNCMP, HANDLER_STRNCPY, HANDLER_STRCHR, HANDLER_STRRCHR,
     HANDLER_ATOF, HANDLER_STRTOD, HANDLER_STRTOL, HANDLER_STRTOUL, HANDLER_SSCANF,
     HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
+    HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FTELL, HANDLER_FGETC,
 ]);
 
 // Arena slab control offsets (must match hypercall.rs)
@@ -244,6 +250,7 @@ const WASM_WRITE_HANDLERS = new Set<number>([
     HANDLER_WCSCPY, HANDLER_WCSCAT, HANDLER_WCSNCPY,
     HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY, HANDLER_STRNCPY,
     HANDLER_SSCANF, HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
+    HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FGETC,
 ]);
 
 /** Handlers that answer from a page CACHE of TEB state (LastError, the current thread's FLS
@@ -476,6 +483,12 @@ const HANDLER_MAP: Record<string, number> = {
     'crtdll._ultoa': HANDLER_ULTOA,
     'msvcrt.strcpy_s': HANDLER_STRCPY_S,
     'msvcrt.strcat_s': HANDLER_STRCAT_S,
+    // Not for crtdll, whose streams are its own.
+    'msvcrt.fread': HANDLER_FREAD,
+    'msvcrt.fseek': HANDLER_FSEEK,
+    'msvcrt.ftell': HANDLER_FTELL,
+    'msvcrt.fgetc': HANDLER_FGETC,
+    'msvcrt.getc': HANDLER_FGETC,
     'msvcrt.__rtdynamiccast': HANDLER_RT_DYNAMIC_CAST,
     'crtdll.__rtdynamiccast': HANDLER_RT_DYNAMIC_CAST,
     // Additional string/stdlib hypercalls

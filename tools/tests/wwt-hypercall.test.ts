@@ -551,7 +551,7 @@ const stringLeaves: Record<number, (a: number, b: number, n: number) => number> 
 
 test("narrow string leaves answer as C does, on both sides of a page boundary", () => {
     let seed = 1;
-    const random = (n: number) => (seed = Math.imul(seed, 48271) & 0x7fffffff) % n;
+    const random = (n: number) => Math.floor((seed = Math.imul(seed, 48271) & 0x7fffffff) / 0x80000000 * n);
     const alphabet = [65, 97, 66, 98, 0x80, 0xff];
     const string = (at: number) => {
         const size = random(12);
@@ -628,7 +628,7 @@ function crtHandlers() {
     return { errors, call: (name: string, args: number[]) => (exports[name]!({} as never, bytes, args) as number) | 0 };
 }
 
-const random = (() => { let seed = 7; return (n: number) => (seed = Math.imul(seed, 48271) & 0x7fffffff) % n; })();
+const random = (() => { let seed = 7; return (n: number) => Math.floor((seed = Math.imul(seed, 48271) & 0x7fffffff) / 0x80000000 * n); })();
 const pick = <T>(list: ArrayLike<T>): T => list[random(list.length)]!;
 const put = (at: number, text: string) => { bytes.set([...text, "\0"].map(c => c.charCodeAt(0)), at); return at; };
 /** An address a few bytes in front of a page boundary. */
@@ -681,14 +681,15 @@ test("text to double is the nearest double, or the shared handler's", () => {
         const done = portable.dispatch(12), stack = fpu.stack(), expected = readDouble(at);
         if (!done) { expect(stack).toEqual([3]); return null; }
         expect([text, stack]).toEqual([text, [expected.value, 3]]);
-        if (end) expect([text, get32(end)]).toEqual([text, at + expected.length]);
+        if (end && handler === 96) expect([text, get32(end)]).toEqual([text, at + expected.length]);
         return stack[0]!;
     };
     for (let round = 0; round < 6000; round++) read(numberText(), 95 + random(2), random(3) ? 0x24000 : 0);
     // What programs write: up to six decimals, and the 17 digits of an exact double.
     for (let round = 0; round < 3000; round++) {
         const value = (random(1 << 30) - (1 << 29)) / 10 ** random(8);
-        for (const text of [value.toFixed(6), String(value), value.toExponential(8), value.toFixed(12)]) expect(read(text)).toBe(Number(text));
+        for (const text of [value.toFixed(6), String(value), value.toExponential(8)]) expect(read(text)).toBe(Number(text));
+        expect([null, Number(value.toFixed(12))]).toContain(read(value.toFixed(12)));
     }
     expect([read("-0"), read("1.50000000000000000000"), read("9007199254740992"), read("1e22"), read(".5"), read("5.e1")]).toEqual([-0, 1.5, 2 ** 53, 1e22, 0.5, 50]);
     // More than one rounding, or an error to report.

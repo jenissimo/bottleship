@@ -333,6 +333,7 @@ fn ascii_lower(ch: u32) -> u32 {
 mod heap_slab;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
+mod crt_files;
 mod crt_numbers;
 mod stub_lock;
 use stub_lock::StubLock;
@@ -1262,6 +1263,10 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         99 => crt_numbers::scan(guest),
         100 | 101 => crt_numbers::integer_text(guest, id == 101),
         102 | 103 => checked_copy(guest, id == 103),
+        104 => crt_files::read(guest, page),
+        105 => crt_files::seek(guest, page),
+        106 => crt_files::tell(guest, page),
+        107 => crt_files::next_byte(guest, page),
         132 => eagl_token::dispatch(guest, page),
         _ => None,
     }
@@ -1276,7 +1281,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=103 | 128..=132) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=107 | 128..=132) as u32
 }
 
 #[no_mangle]
