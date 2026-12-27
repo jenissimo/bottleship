@@ -85,6 +85,9 @@ export interface PipelineLibraryStats {
     writeErrors: number;
 }
 
+// @transient(a constant)
+const NO_LOG: Promise<Uint8Array | null> = Promise.resolve(null);
+
 const emptyStats = (): PipelineLibraryStats => ({
     title: null, known: 0, bundled: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
     logBytes: 0, writeErrors: 0,
@@ -229,13 +232,39 @@ export class PipelineLibrary {
         return bundleLog([{ session: 1, texts, pipelines, damaged: false }]);
     }
 
-    /** The log its bundle came with, for the libraries of other devices. */
-    bundled: Uint8Array | null = null;
+    /** The log the title's bundle has, for the libraries of other devices. */
+    bundled: Promise<Uint8Array | null> = NO_LOG;
+    private opened: Promise<void> = Promise.resolve();
 
-    /** Take over the pipelines of `gameId`: those this device role recorded in earlier sessions, then
-     *  those of the log `bundled`. */
-    async open(gameId: string | null, role: DeviceRole, bundled: Uint8Array | null = null, store?: LibraryStore): Promise<void> {
-        if (gameId === this.title) return;
+    /** Take over the pipelines of `gameId` that this device role recorded in earlier sessions. */
+    open(gameId: string | null, role: DeviceRole, store?: LibraryStore): Promise<void> {
+        return gameId === this.title ? this.opened : this.opened = this.openLog(gameId, role, store);
+    }
+
+    /** And, after them, those of the log its bundle brings. */
+    async bring(bundled: Promise<Uint8Array | null>): Promise<void> {
+        const session = this.stats;
+        if (this.title === null) return;
+        this.bundled = bundled;
+        const [log] = await Promise.all([bundled, this.opened]);
+        if (!log || session !== this.stats) return;
+        const before = this.pipelines.size;
+        this.take(retainRecent(parseLibrary(log), Infinity, Math.max(0, MAX_PIPELINES - before)));
+        session.bundled = this.pipelines.size - before;
+        session.known += session.bundled;
+        this.pump();
+    }
+
+    private take(image: LibraryImage): void {
+        for (const [key, deflated] of image.texts) if (!this.texts.has(key)) this.texts.set(key, deflated);
+        for (const [key, pipeline] of image.pipelines) {
+            if (this.pipelines.has(key)) continue;
+            this.pipelines.set(key, pipeline);
+            this.queue.push(key);
+        }
+    }
+
+    private async openLog(gameId: string | null, role: DeviceRole, store?: LibraryStore): Promise<void> {
         void this.flush();
         const session = this.stats = emptyStats();
         this.title = session.title = (globalThis as { __noPipelineLibrary?: boolean }).__noPipelineLibrary ? null : gameId;
@@ -243,7 +272,7 @@ export class PipelineLibrary {
         this.session = 1;
         this.sessionWritten = false;
         this.gaveUp = false;
-        this.bundled = this.title === null ? null : bundled;
+        this.bundled = NO_LOG;
         this.texts.clear();
         this.pipelines.clear();
         this.logged.clear();
@@ -259,23 +288,15 @@ export class PipelineLibrary {
         const from = this.store;
         const log = await from?.read().catch(() => null);
         if (!from || this.store !== from) return;
-        const take = (image: LibraryImage): void => {
-            for (const [key, deflated] of image.texts) if (!this.texts.has(key)) this.texts.set(key, deflated);
-            for (const [key, pipeline] of image.pipelines) if (!this.pipelines.has(key)) this.pipelines.set(key, pipeline);
-        };
         if (log) {
             const image = parseLibrary(log), kept = retainRecent(image, KEEP_SESSIONS, MAX_PIPELINES);
             if (image.damaged || kept.pipelines.size < image.pipelines.size) this.write(() => from.replace(serializeLibrary(kept)));
             this.session = image.session + 1;
             session.logBytes = log.length;
-            take(kept);
+            this.take(kept);
             for (const key of [...kept.texts.keys(), ...kept.pipelines.keys()]) this.logged.add(key);
         }
-        const own = this.pipelines.size;
-        if (this.bundled) take(retainRecent(parseLibrary(this.bundled), Infinity, MAX_PIPELINES - own));
         session.known = this.pipelines.size;
-        session.bundled = session.known - own;
-        this.queue = [...this.pipelines.keys()];
         this.pump();
     }
 

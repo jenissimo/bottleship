@@ -36,6 +36,8 @@ function memoryStore(): LibraryStore & { log: Uint8Array | null } {
     };
 }
 
+const settle = async () => { for (let i = 0; i < 200; i++) await new Promise<void>((r) => setImmediate(r)); };
+
 /** A session of the title on a machine whose screen has `screen`'s format. */
 async function session(screen: string, bundled: Uint8Array | null = null, store: LibraryStore = memoryStore()) {
     const object = (d: Any) => ({ ...d });
@@ -59,9 +61,10 @@ async function session(screen: string, bundled: Uint8Array | null = null, store:
     });
     pipelineLibrary.attach(gpu);
     await pipelineLibrary.open(null, "render");
-    await pipelineLibrary.open("title", "render", bundled, store);
+    await pipelineLibrary.open("title", "render", store);
+    await pipelineLibrary.bring(Promise.resolve(bundled));
     device.buildProgramsAhead();
-    for (let i = 0; i < 200; i++) await new Promise<void>((r) => setImmediate(r));
+    await settle();
 
     const vs = compileVertexShader(new Uint32Array(VS));
     expect(vs.analysis.packedConstants).toBeTruthy();
@@ -140,6 +143,18 @@ test("a bundle brings them to a machine with another screen, and its own log tak
     await pipelineLibrary.flush();
     expect((await session("rgba8unorm", list.log, store)).stats()).toMatchObject({ known: PIPELINES, bundled: 0, built: PIPELINES });
     expect((await session("rgba8unorm", null, store)).stats()).toMatchObject({ known: PIPELINES, built: PIPELINES, failed: 0 });
+});
+
+test("a list that arrives late brings what was not drawn yet", async () => {
+    await (await session("bgra8unorm")).play();
+    const { log } = (await pipelineLibrary.exportSources())!;
+    const player = await session("bgra8unorm");
+    player.draw(PS_TEXTURE);
+    await pipelineLibrary.bring(Promise.resolve(log));
+    await settle();
+    expect(player.stats()).toMatchObject({ known: PIPELINES - 1, bundled: PIPELINES - 1, built: PIPELINES - 1, failed: 0, waiting: 0 });
+    player.play();
+    expect(player.stats()).toMatchObject({ ready: PIPELINES - 1, late: 0, fresh: 1 });
 });
 
 test("draws that differ in what their shaders ignore are one entry, in every session", async () => {

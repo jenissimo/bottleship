@@ -219,6 +219,7 @@ hand that out, and it would fit one graphics card and driver. Each player's mach
 the background while the game starts and loads. The list stays valid for later versions of
 BottleShip. Several lists add up, so record one per level or per quality setting if you like. The
 harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
+
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by

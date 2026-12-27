@@ -31,8 +31,9 @@ interface FlagsMessage { type: "flags"; flags: Record<string, unknown> }
 interface TargetMessage { type: "target"; width: number; height: number; quality: unknown }
 interface GammaMessage { type: "gamma"; ramp: GammaRampData | null }
 /** The running title: this device builds the pipelines it recorded for that title before. */
-interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null; bundled: Uint8Array | null }
-type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage;
+interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null }
+interface BundledPipelinesMessage { type: "bundledPipelines"; log: Uint8Array }
+type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage | BundledPipelinesMessage;
 
 // Filled by init: the modules are imported only after the flags they read at load are set.
 let replayer: import("./replay").SplitReplayer | null = null;
@@ -384,7 +385,12 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
             case "flags": applyFlags(msg.flags); break;
             case "pipelineLibrary": {
                 const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
-                await pipelineLibrary.open(msg.gameId, "render", msg.bundled);
+                await pipelineLibrary.open(msg.gameId, "render");
+                break;
+            }
+            case "bundledPipelines": {
+                const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+                await pipelineLibrary.bring(Promise.resolve(msg.log));
                 break;
             }
             case "gamma": {

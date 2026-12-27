@@ -2008,7 +2008,8 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // (covers ?game=dev&load=… where the shell would otherwise keep saying "Dev").
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
-    void pipelineLibrary.open(gameId, "main", await readBundleShaders(bundle.archive));
+    void pipelineLibrary.open(gameId, "main");
+    void pipelineLibrary.bring(readBundleShaders(bundle.archive));
     const streamed = (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.identity();
     const blocks = (globalThis as { __wgbBlockCache?: CachedSource }).__wgbBlockCache;
     if (streamed?.etag && blocks) await keepReadOrder(gameId, `${streamed.etag}|${streamed.size}`, blocks);

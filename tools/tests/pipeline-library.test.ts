@@ -76,7 +76,7 @@ const settle = async (): Promise<void> => { for (let i = 0; i < 40; i++) await n
 async function session(store: LibraryStore, options: Parameters<typeof fakeDevice>[0] = {}) {
     const library = new PipelineLibrary(), fake = fakeDevice(options);
     library.attach(fake.device);
-    await library.open("title", "render", null, store);
+    await library.open("title", "render", store);
     await settle();
     return { library, ...fake };
 }
@@ -127,7 +127,7 @@ describe("pipeline library", () => {
         const foreignGroup = fake.device.createBindGroupLayout({ entries: [] });
         library.attach(fake.device);
         const partly = fake.device.createPipelineLayout({ bindGroupLayouts: [foreignGroup] });
-        await library.open("title", "render", null, store);
+        await library.open("title", "render", store);
         expect(draw(fake.device, "a", { layout: "auto" }).built).toBe("sync");
         expect(draw(fake.device, "a", { layout: foreign }).built).toBe("sync");
         expect(draw(fake.device, "a", { layout: partly }).built).toBe("sync");
@@ -190,7 +190,7 @@ describe("pipeline library", () => {
         const { library, device, calls } = await session(a);
         draw(device, "a");
         draw(device, "shared");
-        await library.open("other", "render", null, b);
+        await library.open("other", "render", b);
         draw(device, "b");
         draw(device, "shared");
         await library.flush();
