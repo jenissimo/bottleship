@@ -139,7 +139,8 @@ pub unsafe fn run(guest: Guest) -> Option<u32> {
     }
     let (window, size) = (u32_at(state + WINDOW), u32_at(state + WINDOW_SIZE));
     let (held, newest) = (u32_at(state + WINDOW_HELD), u32_at(state + WINDOW_NEXT));
-    if held > size || newest > size || (held != 0 && !guest.span(window, size, false)) {
+    // Without a window the other fields may never have been set.
+    if held != 0 && (held > size || newest > size || !guest.span(window, size, false)) {
         return None;
     }
     let mut bits = Bits { hold: 0, count: u32_at(state + BITS) };

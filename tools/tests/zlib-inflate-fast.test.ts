@@ -150,6 +150,8 @@ test("tables, a window and a state that make no sense are left to the original",
     };
     const field = (n: number) => PLACES.state + 0x20 + n;
     expect(once(() => undefined)).toEqual(["done after writing", 0]);
+    // inflate() of a whole stream in one call never makes a window. Some releases leave the other fields as they came from the heap.
+    expect(once(() => [0, 0, 0x81726354, 0xffffff00].forEach((v, i) => set(field(4 * i), v)))).toEqual(["done after writing", 0]);
     // The original runs without a trap where nothing but the next symbol is wrong.
     expect(once(() => mem.fill(0xff, PLACES.lengths, PLACES.lengths + 4096))).toEqual(["stopped", 0]);
     expect(once(() => { mem.fill(0, PLACES.lengths, PLACES.lengths + 4096); for (let i = 0; i < 512; i++) set(PLACES.lengths + 4 * i, (1024 << 16) | 0x0909); })).toEqual(["stopped", 0]);
