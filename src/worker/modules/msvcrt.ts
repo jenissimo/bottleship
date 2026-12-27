@@ -1834,7 +1834,7 @@ export class Msvcrt implements IModule {
             maybeGrowHeapSlab();
         }
         try {
-            const ptr = this.process.memory.alloc(allocBytes);
+            const ptr = this.process.memory.allocHeapBlock(allocBytes);
             this.crtAllocations.set(ptr >>> 0, bytes >>> 0);
             return ptr;
         } catch (e) {

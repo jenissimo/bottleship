@@ -38,7 +38,7 @@ function boot(thunks?: ThunkGeneratorState, heapStart = 0x100000): Booted {
     const alloc = (size: number) => { allocs++; const p = next; next += (Math.max(4, size) + 3) & ~3; return p; };
     const ole = new Ole32() as Ole32 & Internals;
     ole.process = {
-        memory: { alloc, allocAt: () => undefined, allocSystemBlock: alloc, freeSystemBlock: () => undefined },
+        memory: { alloc, allocHeapBlock: alloc, allocAt: () => undefined, allocSystemBlock: alloc, freeSystemBlock: () => undefined },
         dispatcher: { registerModule: (name: string, h: Record<string, Handler>) => { handlers.set(name, h); }, applyPendingRegistrations: () => undefined },
         thunkGenerator: generator,
         getCurrentMemory: () => memory,

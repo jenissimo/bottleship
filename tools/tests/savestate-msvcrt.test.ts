@@ -30,7 +30,7 @@ function boot(): Msvcrt & Internals {
     const process = {
         resetGeneration: 0,
         environment: new Map([["PATH", "C:\\"]]),
-        memory: { alloc: (size: number) => { const p = heap; heap += (size + 3) & ~3; return p; }, free: () => undefined },
+        memory: { alloc: (size: number) => { const p = heap; heap += (size + 3) & ~3; return p; }, allocHeapBlock(size: number) { return this.alloc(size); }, free: () => undefined },
         v86: { mem8: mem },
         getCurrentMemory: () => mem,
     };

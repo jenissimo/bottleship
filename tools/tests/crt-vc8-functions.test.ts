@@ -62,7 +62,7 @@ beforeEach(() => {
     module.beginProcessExit = (code) => { ended.push(code); };
     module.initialize({
         environment: new Map([["TZ", "XST5"]]),
-        memory: { alloc: (size: number) => { const p = heap; heap += (size + 3) & ~3; return p; }, free: () => undefined, getSize: () => undefined },
+        memory: { alloc: (size: number) => { const p = heap; heap += (size + 3) & ~3; return p; }, allocHeapBlock(size: number) { return this.alloc(size); }, free: () => undefined, getSize: () => undefined },
         v86: { mem8: mem, cpu },
         getCurrentMemory: () => mem,
         dispatcher: {

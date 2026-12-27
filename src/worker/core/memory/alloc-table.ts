@@ -14,6 +14,8 @@ export class AllocTable<B> {
     /** 0 = no bucket; otherwise index+1 into `bucketValues`. */
     private buckets: Uint8Array;
     private hasSize: Uint8Array;
+    /** Bytes in front of the address that belong to the block, for its header. */
+    private fronts: Uint8Array;
     private used: Uint8Array;
     /** When the size was first recorded — the insertion order the Map it replaces iterated in. */
     private seqs: Float64Array;
@@ -30,6 +32,7 @@ export class AllocTable<B> {
         this.sizes = new Float64Array(cap);
         this.buckets = new Uint8Array(cap);
         this.hasSize = new Uint8Array(cap);
+        this.fronts = new Uint8Array(cap);
         this.used = new Uint8Array(cap);
         this.seqs = new Float64Array(cap);
         this.mask = cap - 1;
@@ -48,10 +51,17 @@ export class AllocTable<B> {
         return i >= 0 && this.hasSize[i] === 1 ? this.sizes[i] : undefined;
     }
 
-    setSize(addr: number, size: number): void {
+    /** The bytes in front of the address that are part of the block. */
+    getFront(addr: number): number {
+        const i = this.find(addr >>> 0);
+        return i >= 0 && this.hasSize[i] === 1 ? this.fronts[i] : 0;
+    }
+
+    setSize(addr: number, size: number, front = 0): void {
         const i = this.slotFor(addr >>> 0);
         if (this.hasSize[i] === 0) { this.hasSize[i] = 1; this.sizeCount++; this.seqs[i] = this.nextSeq++; }
         this.sizes[i] = size;
+        this.fronts[i] = front;
     }
 
     deleteSize(addr: number): void {
@@ -88,17 +98,17 @@ export class AllocTable<B> {
 
     /** Every address carrying a size, in the order the sizes were first recorded. Diagnostic
      *  and HeapWalk use only — it allocates. */
-    entriesByInsertion(): Array<{ addr: number; size: number; bucket: B | undefined }> {
-        const rows: Array<{ addr: number; size: number; bucket: B | undefined; seq: number }> = [];
+    entriesByInsertion(): Array<{ addr: number; size: number; front: number; bucket: B | undefined }> {
+        const rows: Array<{ addr: number; size: number; front: number; bucket: B | undefined; seq: number }> = [];
         for (let i = 0; i < this.keys.length; i++) {
             if (this.used[i] === 0 || this.hasSize[i] === 0) continue;
             rows.push({
-                addr: this.keys[i], size: this.sizes[i], seq: this.seqs[i],
+                addr: this.keys[i], size: this.sizes[i], front: this.fronts[i], seq: this.seqs[i],
                 bucket: this.buckets[i] === 0 ? undefined : this.bucketValues[this.buckets[i] - 1],
             });
         }
         rows.sort((a, b) => a.seq - b.seq);
-        return rows.map(({ addr, size, bucket }) => ({ addr, size, bucket }));
+        return rows.map(({ addr, size, front, bucket }) => ({ addr, size, front, bucket }));
     }
 
     firstOverlapping(start: number, end: number, skip: (addr: number) => boolean): { addr: number; size: number } | null {
@@ -106,7 +116,7 @@ export class AllocTable<B> {
             if (this.used[i] === 0 || this.hasSize[i] === 0 || this.buckets[i] === 0) continue;
             const addr = this.keys[i];
             const size = this.sizes[i];
-            if (addr >= end || addr + size <= start || skip(addr)) continue;
+            if (addr - this.fronts[i] >= end || addr + size <= start || skip(addr)) continue;
             return { addr, size };
         }
         return null;
@@ -144,6 +154,7 @@ export class AllocTable<B> {
         this.keys[i] = key;
         this.hasSize[i] = 0;
         this.buckets[i] = 0;
+        this.fronts[i] = 0;
         this.sizes[i] = 0;
         this.occupied++;
         return i;
@@ -165,6 +176,7 @@ export class AllocTable<B> {
             this.sizes[i] = this.sizes[j];
             this.buckets[i] = this.buckets[j];
             this.hasSize[i] = this.hasSize[j];
+            this.fronts[i] = this.fronts[j];
             this.seqs[i] = this.seqs[j];
             i = j;
         }
@@ -176,12 +188,13 @@ export class AllocTable<B> {
 
     private grow(): void {
         const oldKeys = this.keys, oldSizes = this.sizes, oldBuckets = this.buckets;
-        const oldHas = this.hasSize, oldUsed = this.used, oldSeqs = this.seqs;
+        const oldHas = this.hasSize, oldFronts = this.fronts, oldUsed = this.used, oldSeqs = this.seqs;
         const cap = oldKeys.length * 2;
         this.keys = new Uint32Array(cap);
         this.sizes = new Float64Array(cap);
         this.buckets = new Uint8Array(cap);
         this.hasSize = new Uint8Array(cap);
+        this.fronts = new Uint8Array(cap);
         this.used = new Uint8Array(cap);
         this.seqs = new Float64Array(cap);
         this.mask = cap - 1;
@@ -195,6 +208,7 @@ export class AllocTable<B> {
             this.sizes[i] = oldSizes[s];
             this.buckets[i] = oldBuckets[s];
             this.hasSize[i] = oldHas[s];
+            this.fronts[i] = oldFronts[s];
             this.seqs[i] = oldSeqs[s];
             this.occupied++;
         }
