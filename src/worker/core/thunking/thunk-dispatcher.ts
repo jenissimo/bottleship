@@ -6766,6 +6766,11 @@ export class ThunkDispatcher {
             const outer = this.sehDispatchStack[this.sehDispatchStack.length - 1];
             sched.enterCriticalRuntime('seh_dispatch', outer.ownerThreadId, outer.generation >>> 0);
             // Keep transient ranges and pin active
+            if (this.sehRuntimePinned && this.sehRuntimePinnedThreadId !== outer.ownerThreadId) {
+                sched.unpinThread(this.sehRuntimePinnedThreadId);
+                sched.pinThread(outer.ownerThreadId);
+                this.sehRuntimePinnedThreadId = outer.ownerThreadId;
+            }
         } else {
             this._clearSehTransientRanges();
             if (this.sehRuntimePinned) {

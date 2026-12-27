@@ -5033,6 +5033,11 @@ export class Scheduler {
         if (t) t.kernelPinCount++;
     }
 
+    pinThread(threadId: number): void {
+        const t = this.threads.get(threadId >>> 0);
+        if (t) t.kernelPinCount++;
+    }
+
     unpinCurrentThread(): void { this.unpin(this.getCurrentThread()); }
 
     private unpin(thread: Thread | null | undefined): void {
