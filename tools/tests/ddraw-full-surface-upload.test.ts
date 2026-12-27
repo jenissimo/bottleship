@@ -48,6 +48,13 @@ describe("DirectDraw uploads to fresh GPU textures", () => {
                 const restored = executor as unknown as { ensureSurfaceGPUResources(state: unknown): void };
                 restored.ensureSurfaceGPUResources(state);
             }
+            const loss = executor as unknown as { deviceLost: boolean };
+            loss.deviceLost = true;
+            executor.syncSurfaceFromMemory(state as unknown as Surface);
+            expect(uploads).toHaveLength(0);
+            expect(state).toMatchObject({ gpuDirty: true, version: 1 });
+            expect(state.lastUploadVersion).not.toBe(1);
+            loss.deviceLost = false;
             executor.syncSurfaceFromMemory(state as unknown as Surface);
             expect(uploads).toHaveLength(1);
             expect(uploads[0]!.size).toMatchObject({ width: 8, height: 8 });
