@@ -21,6 +21,13 @@ test('text templates registered by D3DX yield the same declarations as binary on
     expect(all.get('box')!.children).toEqual(['Mesh', 'FVFData']);
 });
 
+test('names that Object.prototype also has stay names', () => {
+    const all = parse(`
+        template constructor { <00000000-0000-0000-0000-000000000002> DWORD toString; constructor valueOf; }`);
+    expect([...all.keys()]).toEqual(['constructor']);
+    expect(all.get('constructor')!.members.map(m => [m.type, m.name])).toEqual([['DWORD', 'toString'], ['constructor', 'valueOf']]);
+});
+
 test('text templates reject binary headers, stray characters and missing GUIDs', () => {
     expect(() => readXTemplateText(new TextEncoder().encode('xof 0303bin 0032'))).toThrow();
     expect(() => parse(' template A { ? }')).toThrow();
