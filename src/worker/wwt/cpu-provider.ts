@@ -53,6 +53,8 @@ export interface WwtMachine {
     updateCodePermissions?(firstPage: number, endPage: number): boolean;
     setParkExit?(address: number, publish: (cpu: number, pc: number) => void): () => void;
     dispose?(): void;
+    /** The guest memory is about to go to another program. */
+    endProgram?(): void;
     codeEnd?: (address: number) => number;
     invalidateTranslationPages?(first: number, end: number, startByte?: number, endByte?: number): boolean;
     registerTransientCode?(start: number, end: number): void;
