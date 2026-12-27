@@ -120,6 +120,20 @@ only in the level and the time.
 In a harness script the same record comes from `soundLedger("start")` before `openWgb()` and
 `soundLedger("read")` later.
 
+### Does the library run with two processors?
+
+`--processors 1` or `--processors 2` sets the number of guest processors for every bundle of a
+run, whatever its manifest says:
+
+```powershell
+bun tools/harness/regression/library-smoke.ts http://127.0.0.1:5186 logs/processors/two $games --processors 2
+```
+
+Each game gets a line with the frames it showed, for how long the picture stood still at the
+end, and how many of its threads ran on the second processor; `<game>.sound.json` holds the
+same. Repeat a game that stopped or stood still with `--processors 1`: only what works there
+is a fault of the second processor.
+
 ## Several games at once
 
 Bringing a game up is mostly *waiting* — a bundle is gigabytes, a boot is minutes — so the harness
