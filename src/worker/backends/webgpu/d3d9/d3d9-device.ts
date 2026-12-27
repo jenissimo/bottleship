@@ -5813,6 +5813,7 @@ export class D3D9Device {
             entry.view = null;
             entry.dirty = true;
         }
+        this.stageWindowResolved = 0;
         this.arenaSamplerBankGeneration++;
     }
 
@@ -12527,6 +12528,8 @@ export class D3D9Device {
             && this.stageWindowHasPs === (ps !== null)
             && this.stageWindowRtGuard === this.attachmentGeneration
             && !(globalThis as { __noD3D9StagePartial?: boolean }).__noD3D9StagePartial;
+        const samplerDevice = this.backend.getDevice();
+        if (samplerDevice) this.readySamplerCache(samplerDevice);
         const known = stagePartialValid ? this.stageWindowResolved : 0;
         const verify = !!(globalThis as { __d3d9VerifyStagePartial?: boolean }).__d3d9VerifyStagePartial;
         const samplerStages = ps ? PROG_BIND.MAX_TEX : this.activeStageCount();
@@ -12548,6 +12551,10 @@ export class D3D9Device {
                 }
                 state.textures[stage] = view;
                 reused++;
+                if (ps) {
+                    state.samplers[stage] = this.stageWindowSamplers[stage] ?? null;
+                    continue;
+                }
             } else {
                 state.textures[stage] = this.stageWindowTextures[stage] = this.resolveFragmentStageView(stage, ps, cubeMask, volumeMask);
                 this.stageWindowSrcTex[stage] = ti ?? -1;
@@ -12893,19 +12900,23 @@ export class D3D9Device {
         return this.resolveTextureView(stage, ti, false);
     }
 
+    /** The sampler cache of this device. Samplers kept from another device or quality setting are dropped. */
+    private readySamplerCache(device: GPUDevice): DxSamplerCache {
+        const token = DxSamplerCache.qualityToken();
+        if (!this.samplerCache || device !== this.stageSamplerDevice || token !== this.stageSamplerQualityToken) {
+            if (!this.samplerCache || device !== this.stageSamplerDevice) this.samplerCache = new DxSamplerCache(device);
+            this.stageSamplerDevice = device;
+            this.stageSamplerQualityToken = token;
+            this.stageSamplersValid = 0;
+            this.stageWindowResolved = 0;
+        }
+        return this.samplerCache;
+    }
+
     private resolveStageSampler(stage: number, comparison = false): GPUSampler | null {
         const device = this.backend.getDevice();
         if (!device) return null;
-        if (!this.samplerCache || device !== this.stageSamplerDevice) {
-            this.samplerCache = new DxSamplerCache(device);
-            this.stageSamplerDevice = device;
-            this.stageSamplersValid = 0;
-        }
-        const token = DxSamplerCache.qualityToken();
-        if (token !== this.stageSamplerQualityToken) {
-            this.stageSamplerQualityToken = token;
-            this.stageSamplersValid = 0;
-        }
+        const cache = this.readySamplerCache(device);
         const slot = d3d9TextureStageSlot(stage);
         const bit = slot >= 0 ? (1 << slot) : 0;
         if (!comparison && bit !== 0 && (this.stageSamplersValid & bit) !== 0) return this.stageSamplers[slot]!;
@@ -12918,7 +12929,7 @@ export class D3D9Device {
         // Keep unsupported D3D9 modes explicit all the way to the draw boundary.  Pipeline
         // resolution normally rejects them first; tryAcquire is the defensive second fence for
         // direct/cached binding paths and returns null instead of silently changing semantics.
-        const sampler = this.samplerCache.tryAcquire(spec, comparison);
+        const sampler = cache.tryAcquire(spec, comparison);
         if (!comparison && bit !== 0 && !ownLimit) {
             this.stageSamplers[slot] = sampler;
             this.stageSamplersValid |= bit;
@@ -13233,16 +13244,13 @@ export class D3D9Device {
         // Programmable (VS/PS) draws carry their own per-draw constants/textures;
         // the frame-level uniforms serve only the FFP path.
         const renderViewport = { ...this.viewport };
+        const uniformW = renderViewport.width || vpW, uniformH = renderViewport.height || vpH;
+        let ffpBlock: Float32Array | null = null;
         const uniforms: UniformData = {
-            viewportWidth: renderViewport.width || vpW,
-            viewportHeight: renderViewport.height || vpH,
+            viewportWidth: uniformW,
+            viewportHeight: uniformH,
             mvp: this.stateTracker.getMVP(),
-            // Expanded FFP uniform block (viewport + MVP + worldView + material/lights/ambient).
-            // Consumed by the FFP shader path; the programmable path ignores it.
-            ffpBlock: this.buildFfpUniformBlock(
-                renderViewport.width || vpW,
-                renderViewport.height || vpH,
-            ),
+            ffpBlock: () => ffpBlock ??= this.buildFfpUniformBlock(uniformW, uniformH),
         };
         const textureView = this.resolveCurrentTexture();
         const system = System.getInstance();

@@ -395,8 +395,8 @@ export interface UniformData {
     mvp: Float32Array;
     /** Expanded fixed-function uniform block (viewport + MVP + worldView + material/lights +
      *  global ambient + control flags). Layout owned by d3d9/ffp-lighting.ts. The FFP shader
-     *  path binds this whole block at @binding(0); the programmable path ignores it. */
-    ffpBlock?: Float32Array;
+     *  path binds this whole block at @binding(0). A function, because only that path needs it. */
+    ffpBlock?: () => Float32Array;
     /** When a vertex shader is active, this contains c0..cN constant registers */
     vsConstants?: Float32Array;
     /** Number of vec4 constant registers to upload (determines buffer size) */
@@ -1203,7 +1203,7 @@ export class D3D9BackendExecutor {
         this.paddedVbSize = 0;
         this.padCount = 0;
         this.padCursor = 0;
-        this.boundVbBuffer.fill(null);
+        this.forgetPassBindings();
         this.fallbackTexture = null;
         this.fallbackTextureView = null;
         this.fallbackCubeTexture = null;
@@ -1332,6 +1332,47 @@ export class D3D9BackendExecutor {
     private boundVbSize = new Float64Array(MAX_VB_SLOTS);
     private boundVbOffset = new Float64Array(MAX_VB_SLOTS);
     private boundVbBuffer: (GPUBuffer | null)[] = new Array(MAX_VB_SLOTS).fill(null);
+    private boundIb: GPUBuffer | null = null;
+    private boundIbFormat: GPUIndexFormat = "uint16";
+    /** Two ids can name one pipeline, so the object decides whether the pass has it. */
+    private boundPipeline: GPURenderPipeline | null = null;
+
+    /** For a pass that begins, or that has run a bundle: nothing is bound. */
+    private forgetPassBindings(): void {
+        this.boundVbSize.fill(0);
+        this.boundVbOffset.fill(0);
+        this.boundVbBuffer.fill(null);
+        this.boundIb = null;
+        this.boundPipeline = null;
+        this.resetRenderPassBindCache();
+    }
+
+    private bindVertexBuffer(pass: GPURenderPassEncoder, slot: number, buffer: GPUBuffer, offset: number, size: number): void {
+        if (slot < MAX_VB_SLOTS) {
+            if (this.boundVbBuffer[slot] === buffer && this.boundVbOffset[slot] === offset && this.boundVbSize[slot] === size) return;
+            this.boundVbBuffer[slot] = buffer;
+            this.boundVbOffset[slot] = offset;
+            this.boundVbSize[slot] = size;
+        }
+        pass.setVertexBuffer(slot, buffer, offset, size);
+    }
+
+    private bindIndexBuffer(pass: GPURenderPassEncoder, buffer: GPUBuffer, format: GPUIndexFormat): void {
+        if (this.boundIb === buffer && this.boundIbFormat === format) return;
+        this.boundIb = buffer;
+        this.boundIbFormat = format;
+        pass.setIndexBuffer(buffer, format);
+    }
+
+    /** Returns whether the pass got another pipeline than it had. */
+    private bindPipeline(pass: GPURenderPassEncoder, pipeline: GPURenderPipeline): boolean {
+        if (this.boundPipeline === pipeline) return false;
+        this.boundPipeline = pipeline;
+        pass.setPipeline(pipeline);
+        this.resetRenderPassBindCache();
+        this.metrics.pipelineSets++;
+        return true;
+    }
 
     // ── Robustness padding for a slot a draw outruns ──────────────────────
     //
@@ -3406,11 +3447,7 @@ export class D3D9BackendExecutor {
         // Reset state tracking for the new frame/renderPass
         this.currentPipelineId = null;
         this.resetProgConstOffsetCache();
-        this.resetRenderPassBindCache();
-        // A fresh pass inherits no vertex bindings; every recorded draw sets its own first.
-        this.boundVbSize.fill(0);
-        this.boundVbOffset.fill(0);
-        this.boundVbBuffer.fill(null);
+        this.forgetPassBindings();
 
         // UP rows can carry their own capture bytes in the WASM bump arena. Build temporary
         // vertex buffers before opening the render pass so the arena's captured payload, rather
@@ -3882,21 +3919,12 @@ export class D3D9BackendExecutor {
                     // logical state immediately because the recorder may elide matching setup
                     // on the following non-bundled draw.
                     const last = segment.draws[segment.draws.length - 1]!;
+                    this.forgetPassBindings();
                     this.currentPipelineId = last.pipelineId;
-                    renderPass.setPipeline(last.pipeline);
-                    this.metrics.pipelineSets++;
-                    this.resetRenderPassBindCache();
+                    this.bindPipeline(renderPass, last.pipeline);
                     this.setBindGroup0(renderPass, last.bindGroup, last.vsOffset, last.psOffset);
-                    this.boundVbBuffer.fill(null);
-                    this.boundVbOffset.fill(0);
-                    this.boundVbSize.fill(0);
-                    for (const vb of last.vertexBindings) {
-                        renderPass.setVertexBuffer(vb.slot, vb.buffer, vb.offset, vb.size);
-                        this.boundVbBuffer[vb.slot] = vb.buffer;
-                        this.boundVbOffset[vb.slot] = vb.offset;
-                        this.boundVbSize[vb.slot] = vb.size;
-                    }
-                    renderPass.setIndexBuffer(last.indexBuffer, last.indexFormat);
+                    for (const vb of last.vertexBindings) this.bindVertexBuffer(renderPass, vb.slot, vb.buffer, vb.offset, vb.size);
+                    this.bindIndexBuffer(renderPass, last.indexBuffer, last.indexFormat);
                     commandIndex = segment.endCommand;
                     i = segment.endCommand;
                     continue;
@@ -3962,10 +3990,7 @@ export class D3D9BackendExecutor {
                         }
                         if (this.currentPipelineId !== newPipelineId) {
                             this.currentPipelineId = newPipelineId;
-                            renderPass.setPipeline(pipeline);
-                            this.resetRenderPassBindCache();
-                            this.metrics.pipelineSets++;
-                            bindCounterWeights();
+                            if (this.bindPipeline(renderPass, pipeline)) bindCounterWeights();
                         }
                         // Programmable pipelines bind per-draw via BindProgrammable.
                         if (!this.pipelineInfo[newPipelineId]?.programmable) {
@@ -3993,12 +4018,7 @@ export class D3D9BackendExecutor {
                         const vbSize = frame.commandC[i];
                         // commandD = vertex-buffer slot (D3D stream number); 0 for single-stream.
                         const slot = frame.commandD[i] | 0;
-                        renderPass.setVertexBuffer(slot, frame.bufferRefs[vbIndex], vbOffset, vbSize);
-                        if (slot < MAX_VB_SLOTS) {
-                            this.boundVbBuffer[slot] = frame.bufferRefs[vbIndex];
-                            this.boundVbOffset[slot] = vbOffset;
-                            this.boundVbSize[slot] = vbSize;
-                        }
+                        this.bindVertexBuffer(renderPass, slot, frame.bufferRefs[vbIndex]!, vbOffset!, vbSize!);
                         break;
                     }
 
@@ -4006,7 +4026,7 @@ export class D3D9BackendExecutor {
                         const ibIndex = frame.commandA[i];
                         const ibFormatFlag = frame.commandB[i];
                         const ibFormat = ibFormatFlag === 16 ? "uint16" : "uint32";
-                        renderPass.setIndexBuffer(frame.bufferRefs[ibIndex], ibFormat);
+                        this.bindIndexBuffer(renderPass, frame.bufferRefs[ibIndex]!, ibFormat);
                         break;
                     }
 
@@ -4059,19 +4079,13 @@ export class D3D9BackendExecutor {
                             const n = arenaCommandA[arenaBinding!.arenaDrawCommand] >>> 0;
                             const up = arenaUpBuffers.get(arenaBinding!.arenaDrawCommand)!;
                             if (n > 0 && n <= 0x7fffffff) vertexCount = n;
-                            renderPass.setVertexBuffer(0, up.buffer, 0, up.size);
-                            this.boundVbBuffer[0] = up.buffer;
-                            this.boundVbOffset[0] = 0;
-                            this.boundVbSize[0] = up.size;
+                            this.bindVertexBuffer(renderPass, 0, up.buffer, 0, up.size);
                         }
                         const variantId = arenaUsable ? drawPipeline(arenaBinding!.pipelineId) : null;
                         if (variantId !== null && this.currentPipelineId !== variantId) {
                             const arenaPipeline = this.pipelines[variantId]!;
                             this.currentPipelineId = variantId;
-                            renderPass.setPipeline(arenaPipeline);
-                            this.resetRenderPassBindCache();
-                            this.metrics.pipelineSets++;
-                            bindCounterWeights();
+                            if (this.bindPipeline(renderPass, arenaPipeline)) bindCounterWeights();
                         }
                         if (arenaUsable && arenaBinding!.bindStateIndex !== undefined) {
                             const arenaState = frame.drawStates[arenaBinding!.bindStateIndex];
@@ -4121,10 +4135,7 @@ export class D3D9BackendExecutor {
                         if (variantId !== null && this.currentPipelineId !== variantId) {
                             const arenaPipeline = this.pipelines[variantId]!;
                             this.currentPipelineId = variantId;
-                            renderPass.setPipeline(arenaPipeline);
-                            this.resetRenderPassBindCache();
-                            this.metrics.pipelineSets++;
-                            bindCounterWeights();
+                            if (this.bindPipeline(renderPass, arenaPipeline)) bindCounterWeights();
                         }
                         if (arenaUsable && arenaBinding!.bindStateIndex !== undefined) {
                             const arenaState = frame.drawStates[arenaBinding!.bindStateIndex];
@@ -4172,9 +4183,7 @@ export class D3D9BackendExecutor {
                         }
                         const megaPlan = megaBatchPlans.get(frame.commandA[i] >>> 0);
                         if (megaPlan) {
-                            renderPass.setPipeline(megaPlan.pipeline);
-                            this.metrics.pipelineSets++;
-                            this.resetRenderPassBindCache();
+                            this.bindPipeline(renderPass, megaPlan.pipeline);
                             // The storage VS binding is non-dynamic; binding 1 (PS) is the
                             // sole dynamic entry, so its offset is the only array element.
                             this.setBindGroup0(renderPass, megaPlan.bindGroup, megaPlan.psOffset, -1, 1);
@@ -4203,12 +4212,11 @@ export class D3D9BackendExecutor {
                                 this.metrics.megaBatchFusedOrdinaryDraws++;
                             }
                             if (megaBatchRestoreNormal.has(frame.commandA[i] >>> 0)) {
-                                const normalPipeline = this.pipelines[drawPipeline(run.pipelineId)];
+                                const normalId = drawPipeline(run.pipelineId);
+                                const normalPipeline = this.pipelines[normalId];
                                 if (normalPipeline) {
-                                    renderPass.setPipeline(normalPipeline);
-                                    this.metrics.pipelineSets++;
-                                    this.resetRenderPassBindCache();
-                                    this.currentPipelineId = run.pipelineId;
+                                    this.currentPipelineId = normalId;
+                                    if (this.bindPipeline(renderPass, normalPipeline)) bindCounterWeights();
                                 } else {
                                     this.currentPipelineId = null;
                                 }
@@ -4219,7 +4227,8 @@ export class D3D9BackendExecutor {
                             }
                             break;
                         }
-                        const runPipeline = this.pipelines[drawPipeline(run.pipelineId)];
+                        const runPipelineId = drawPipeline(run.pipelineId);
+                        const runPipeline = this.pipelines[runPipelineId];
                         if (!runPipeline) {
                             this.arenaDrainStats.arenaRunInvariantFailures++;
                             (globalThis as { __noD3D9ArenaRuns?: boolean }).__noD3D9ArenaRuns = true;
@@ -4227,11 +4236,9 @@ export class D3D9BackendExecutor {
                                 `[D3D9 arena-run] missing pipeline ${run.pipelineId}; expected ${run.expectedPairCount} draws`);
                             break;
                         }
-                        if (this.currentPipelineId !== run.pipelineId) {
-                            this.currentPipelineId = run.pipelineId;
-                            renderPass.setPipeline(runPipeline);
-                            this.resetRenderPassBindCache();
-                            this.metrics.pipelineSets++;
+                        if (this.currentPipelineId !== runPipelineId) {
+                            this.currentPipelineId = runPipelineId;
+                            if (this.bindPipeline(renderPass, runPipeline)) bindCounterWeights();
                         }
                         // Both per-pair replays below write one uniform block per logical draw.
                         // Prove the whole run fits BEFORE the first write: a shortfall found
@@ -5696,7 +5703,7 @@ struct VsOut { @builtin(position) position: vec4<f32> };
             // FFP path: the expanded uniform block (viewport + MVP + worldView + material/lights;
             // layout owned by d3d9/ffp-lighting.ts). NO TRANSPOSE needed — WebGPU's column-major
             // read of D3D row-major bytes effectively transposes, matching M * v in the shader.
-            const block = uniforms.ffpBlock;
+            const block = uniforms.ffpBlock?.();
             if (block) {
                 if (!this.uniformBuffer || this.uniformBufferSize < block.byteLength) {
                     this.uniformBuffer?.destroy();
