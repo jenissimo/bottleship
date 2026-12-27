@@ -298,6 +298,18 @@ describe('DirectDraw mode sets', () => {
         });
     }
 
+    for (const name of ['IDirectDraw7_RestoreDisplayMode', 'IDirectDraw7_Release']) {
+        test(`${name} derives the host view after DirectDraw gave up the screen`, () => {
+            const provider = (ddCtx as unknown as { resourceProvider: { getComObjectByAddress: () => unknown } }).resourceProvider;
+            provider.getComObjectByAddress = () => ({ release: () => 0 });
+            ddCtx.cooperative = { hwnd: mkWindow(), exclusive: true, flags: 0x11 };
+            const ownedAtResize: boolean[] = [];
+            (System.getInstance() as unknown as Record<string, unknown>).requestHostResize = () => { ownedAtResize.push(ddCtx.cooperative.exclusive); };
+            thunk(name, [0x100]);
+            expect(ownedAtResize).toEqual([false]);
+        });
+    }
+
     test('entering fullscreen covers the screen in the current mode and sends WM_SIZE', () => {
         const own = mkWindow();
         ddCtx.display.width = 1024;
