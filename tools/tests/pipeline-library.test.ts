@@ -216,7 +216,59 @@ describe("pipeline library", () => {
 
         const next = await session(store, { hold: true });
         for (const name of names("new")) draw(next.device, name);
-        expect(next.library.getStats()).toMatchObject({ known: 4096, fresh: 0 });
+        expect(next.library.getStats()).toMatchObject({ known: 4000, fresh: 0 });
+    });
+
+    /** A session that asks for `names`. */
+    async function after(store: LibraryStore, names: string[]) {
+        const played = await session(store);
+        for (const name of names) draw(played.device, name);
+        await played.library.flush();
+        return played;
+    }
+    const some = (what: string, count: number) => Array.from({ length: count }, (_, i) => `${what} ${i}`);
+
+    test("pipelines of an older version are given up once the title asks for others", async () => {
+        const store = memoryStore();
+        await after(store, [...some("menu", 40), ...some("old", 300)]);
+        const updated = await session(store, { hold: true });
+        for (const name of [...some("menu", 40), ...some("new", 215)]) draw(updated.device, name);
+        expect(updated.library.getStats()).toMatchObject({ known: 340, outdated: 0, late: 40, waiting: 340 });
+        draw(updated.device, "new 215");
+        expect(updated.library.getStats()).toMatchObject({ outdated: 300, waiting: 2 });
+        draw(updated.device, "new 216");
+        await updated.library.flush();
+        updated.held.splice(0).forEach((go) => go());
+        await settle();
+        expect(updated.calls.async).toBe(2);
+
+        const next = await session(store);
+        expect(next.library.getStats()).toMatchObject({ known: 257, built: 257, outdated: 0 });
+    });
+
+    test("a new level after a known one gives nothing up, and neither does the first session", async () => {
+        const store = memoryStore();
+        const first = await after(store, some("level 1", 300));
+        expect(first.library.getStats().outdated).toBe(0);
+        const second = await after(store, [...some("level 1", 100), ...some("level 2", 290)]);
+        expect(second.library.getStats()).toMatchObject({ ready: 100, fresh: 290, outdated: 0 });
+        expect((await session(store)).library.getStats().known).toBe(590);
+    });
+
+    test("while the device builds for the title the library starts nothing", async () => {
+        const store = memoryStore();
+        await after(store, some("a", 6));
+        const { device, calls, held, library } = await session(store, { hold: true });
+        const finish = async () => { held.shift()!(); await settle(); };
+        expect(calls.async).toBe(2);
+        const own = draw(device, "b", {}, "async");
+        await finish();
+        await finish();
+        expect(calls.async).toBe(3);
+        expect(library.getStats()).toMatchObject({ built: 2, waiting: 4 });
+        await finish();
+        expect((await own).built).toBe("async");
+        expect(calls.async).toBe(5);
     });
 
     test("asking again for a recorded pipeline writes nothing", async () => {
