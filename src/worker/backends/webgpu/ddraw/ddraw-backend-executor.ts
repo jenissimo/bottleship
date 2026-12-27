@@ -1536,6 +1536,7 @@ export class DDrawWebGPUExecutor implements QueueWriteGuard {
      * CPU fallback (small textures, unsupported formats) does convertToRGBA loops — can block main thread.
      */
     syncSurfaceFromMemory(state: DirectDrawSurfaceState): void {
+        if (this.deviceLost) return;
         logSurfaceState(state, "syncSurfaceFromMemory entry");
 
         // Registry snapshot (surfacePtr=0): no CPU data — don't overwrite GPU with zeros.
