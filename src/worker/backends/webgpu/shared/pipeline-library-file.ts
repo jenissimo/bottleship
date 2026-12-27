@@ -10,7 +10,7 @@
  *   SESSION   u32 number                      the USED frames after it belong to this session
  *   USED      u32[2] key ...                  pipelines the title asked for, in that order
  *
- * A bundle carries the same log as `shaders.bin`, with sources only: WGSL is good for the version
+ * A bundle carries the same log as `wgb-shaders.bin`, with sources only: WGSL is good for the version
  * that generated it, a source for every later one.
  */
 
@@ -69,7 +69,8 @@ export interface LibraryStore {
 
 const TEXT = 1, PIPELINE = 2, SESSION = 3, USED = 4;
 // @transient(constant bytes, identical in every session)
-const MAGIC = new TextEncoder().encode("BSPIPE01");
+const MAGIC = new TextEncoder().encode("BSPIPE02");
+const VERSION_AT = 7, WITHOUT_SOURCES = 0x31;
 const HEADER_BYTES = 5;
 const MAX_LOG_BYTES = 128 * 1024 * 1024;
 
@@ -136,9 +137,15 @@ export function joinBytes(parts: readonly Uint8Array[]): Uint8Array {
     return out;
 }
 
+/** Whether a title's own log is from before pipelines were remembered by their sources: it names every
+ *  program by the WGSL of that day. A bundle's list has the same frames and only ever held sources. */
+export function predatesSources(log: Uint8Array): boolean {
+    return log[VERSION_AT] === WITHOUT_SOURCES;
+}
+
 export function parseLibrary(log: Uint8Array): LibraryImage {
     const image: LibraryImage = { session: 0, texts: new Map(), pipelines: new Map(), damaged: true };
-    if (!MAGIC.every((byte, i) => log[i] === byte)) return image;
+    if (!MAGIC.every((byte, i) => log[i] === byte || (i === VERSION_AT && predatesSources(log)))) return image;
     const view = new DataView(log.buffer, log.byteOffset, log.byteLength);
     const utf8 = new TextDecoder();
     let at = MAGIC.length, session = 0, order = 0;

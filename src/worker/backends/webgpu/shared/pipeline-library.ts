@@ -23,7 +23,7 @@ import { deflate, inflate } from "../../../savestate/chunk-store";
 import { Logger, LogCategory } from "../../../core/logger";
 import {
     bundleLog, contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary,
-    sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryImage, type LibraryPipeline, type LibraryStore,
+    predatesSources, sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryImage, type LibraryPipeline, type LibraryStore,
     type PipelineSource, type PipelineSpec,
 } from "./pipeline-library-file";
 import { RecentModules } from "./shader-modules";
@@ -289,7 +289,8 @@ export class PipelineLibrary {
         const log = await from?.read().catch(() => null);
         if (!from || this.store !== from) return;
         if (log) {
-            const image = parseLibrary(log), kept = retainRecent(image, KEEP_SESSIONS, MAX_PIPELINES);
+            // The WGSL of another version would be built for nothing and take the room of the bundle's list.
+            const image = parseLibrary(predatesSources(log) ? new Uint8Array() : log), kept = retainRecent(image, KEEP_SESSIONS, MAX_PIPELINES);
             if (image.damaged || kept.pipelines.size < image.pipelines.size) this.write(() => from.replace(serializeLibrary(kept)));
             this.session = image.session + 1;
             session.logBytes = log.length;

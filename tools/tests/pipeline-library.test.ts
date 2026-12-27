@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { PipelineLibrary } from "../../src/worker/backends/webgpu/shared/pipeline-library";
 import {
-    contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary, sessionFrame, textFrame,
+    bundleLog, contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary, sessionFrame, textFrame,
     usedFrame, type LibraryStore,
 } from "../../src/worker/backends/webgpu/shared/pipeline-library-file";
 import { deflate } from "../../src/worker/savestate/chunk-store";
@@ -244,6 +244,25 @@ describe("pipeline library", () => {
 
         const next = await session(store);
         expect(next.library.getStats()).toMatchObject({ known: 257, built: 257, outdated: 0 });
+    });
+
+    test("a full log of before sources leaves its room to the bundle's list", async () => {
+        const store = memoryStore(), code = contentKey("bytecode"), text = await deflate(new TextEncoder().encode("bytecode"));
+        const list = Array.from({ length: 50 }, (_, i) => JSON.stringify({ api: "d3d9", program: code, vertex: code, fragment: null, state: i }));
+        const { log } = bundleLog([{
+            session: 1, damaged: false, texts: new Map([[code, text]]),
+            pipelines: new Map(list.map((spec, order) => [contentKey(spec), { spec, session: 1, order }])),
+        }])!;
+        await after(store, some("old", 4096));
+        store.log![7] = log[7] = "1".charCodeAt(0);
+
+        const { library, calls, device } = await session(store);
+        await library.bring(Promise.resolve(log));
+        expect(library.getStats()).toMatchObject({ known: 50, bundled: 50, outdated: 0 });
+        expect(calls.async).toBe(0);
+        draw(device, "new");
+        await library.flush();
+        expect((await session(store)).library.getStats()).toMatchObject({ known: 1, built: 1 });
     });
 
     test("a new level after a known one gives nothing up, and neither does the first session", async () => {
