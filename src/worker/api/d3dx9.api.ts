@@ -116,5 +116,6 @@ export const d3dx9Module: ModuleDescriptor = {
         makeFunc("D3DXGetShaderOutputSemantics", 3, { onUnimplemented: "hresult" }),
         makeFunc("D3DXFloat32To16Array", 3),
         makeFunc("D3DXFloat16To32Array", 3),
+        makeFunc("D3DXCreateCubeTextureFromFileInMemory", 4, { onUnimplemented: "hresult" }),
     ],
 };
