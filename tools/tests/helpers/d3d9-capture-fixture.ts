@@ -36,6 +36,7 @@ export function captureFixture(bump = false, relative = false, banks = false) {
         boundComparisonSamplers: () => new Map(), boundComparisonMask: () => 0, boundCubeMask: () => 0,
         boundVolumeMask: () => 0, boundVertexVolumeMask: () => 0,
         resolveFragmentStageView: (s: number) => views[s] ?? null,
+        backend: { getDevice: () => null },
         resolveStageSampler: (s: number) => samplers[s < 16 ? s : s - 241],
         textures: { getView: (i: number) => views[i] }, isVolumeIndex: () => false,
         fragmentStageInputsUnchanged: () => false,
