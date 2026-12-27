@@ -192,7 +192,13 @@ export class Texture {
         gl.texParameteri(t, gl.TEXTURE_MAX_LEVEL, this.mipLevelCount - 1);
     }
     createView(d: GPUTextureViewDescriptor = {}) {
-        return { texture: this, mipLevel: d.baseMipLevel ?? 0, layer: d.baseArrayLayer ?? 0, levels: d.mipLevelCount };
+        return {
+            texture: this,
+            mipLevel: d.baseMipLevel ?? 0,
+            layer: d.baseArrayLayer ?? 0,
+            levels: d.mipLevelCount,
+            srgb: !!d.format?.endsWith("-srgb") && !this.format.endsWith("-srgb"),
+        };
     }
     face(layer: number) {
         return this.target === this.gl.TEXTURE_CUBE_MAP ? this.gl.TEXTURE_CUBE_MAP_POSITIVE_X + layer : this.target;
