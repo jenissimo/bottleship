@@ -6,8 +6,6 @@ export interface PeAotHost {
     memoryGB: unknown;
 }
 
-const processorCount = (reported: unknown) => Number.isInteger(reported) ? reported as number : 1;
-
 export interface PeAotThreadCounts {
     /** While the player waits for the translation. */
     waiting: number;
@@ -24,6 +22,9 @@ const MOST_RUNNING = 3;
 
 /** A machine where a translation in the background takes its processor from the program, the renderer or the browser. */
 const FEW_PROCESSORS = 4;
+
+const processorCount = (reported: unknown) => Number.isInteger(reported) ? reported as number : 1;
+const hasLittleMemory = (reported: unknown) => typeof reported === "number" && reported < FEWEST_GB;
 
 type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; userAgent?: string };
 
@@ -45,8 +46,9 @@ export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {})
     };
 }
 
-export function peAotRefreshPace({ processors }: PeAotHost): PeAotRefreshPace {
-    return processorCount(processors) > FEW_PROCESSORS ? { most: Infinity, quietMs: 0 } : { most: 2, quietMs: 20_000 };
+export function peAotRefreshPace({ processors, memoryGB }: PeAotHost): PeAotRefreshPace {
+    // Every file that waits is held in memory, while the program loads its own.
+    return processorCount(processors) > FEW_PROCESSORS && !hasLittleMemory(memoryGB) ? { most: Infinity, quietMs: 0 } : { most: 2, quietMs: 20_000 };
 }
 
 /**
@@ -55,8 +57,7 @@ export function peAotRefreshPace({ processors }: PeAotHost): PeAotRefreshPace {
  */
 export function peAotThreadCounts({ sharedMemory, processors, memoryGB }: PeAotHost, fileBytes: number): PeAotThreadCounts {
     const cores = processorCount(processors);
-    const littleMemory = typeof memoryGB === "number" && memoryGB < FEWEST_GB;
-    if (!sharedMemory || cores < 2 || littleMemory || fileBytes < FEWEST_BYTES) return { waiting: 1, running: 1 };
+    if (!sharedMemory || cores < 2 || hasLittleMemory(memoryGB) || fileBytes < FEWEST_BYTES) return { waiting: 1, running: 1 };
     // In Chrome with 2, 4 and 8 processors, one thread for each was the fastest or within 10% of it, for files of 0.2 to 9 MB.
     return { waiting: Math.min(MOST_WAITING, cores), running: Math.min(MOST_RUNNING, Math.max(1, cores >> 2)) };
 }
