@@ -54,9 +54,10 @@ describe("d3d8 pipeline strides reach the vertex-range guard", () => {
         );
         const call = /registerPipeline\(([^;]*?)\);/s.exec(src);
         expect(call).not.toBeNull();
-        // Derived from link.vertexBuffers — the same array handed to createRenderPipeline —
+        // Derived from the layouts handed to createRenderPipeline,
         // rather than a stride guessed from state that the pipeline may not have been built with.
-        expect(call![1]).toMatch(/link\.vertexBuffers\.map\(\s*b\s*=>\s*b\?\.arrayStride\s*\?\?\s*0\s*\)/);
+        expect(call![1]).toMatch(/\bbuffers\.map\(\s*b\s*=>\s*b\?\.arrayStride\s*\?\?\s*0\s*\)/);
+        expect(src).toMatch(/const descriptor = withShader\(programRecipe\(pipelineLayout, buffers, state\), module\);/);
     });
 });
 

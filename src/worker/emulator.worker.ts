@@ -192,7 +192,7 @@ import {
   EMU_AUDIO_SAMPLE_UPDATE_INTERVAL_MS,
   EMU_NATIVE_VIDEO_DLLS
 } from "./core/cpu/emulator-config";
-import { WgbLoader, buildRomIndex, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
+import { WgbLoader, buildRomIndex, readBundleShaders, readEntrypointBytes, type WgbManifest, type WgbWriteFileSpec } from "./runtime/filesystem/wgb-loader";
 import { parseWwtMode, resolveWwtMode, type WwtMode } from "./wwt/mode";
 import { resolveWwtProcessors } from "./wwt/processors/processor-count";
 import { WgbCache } from "./runtime/filesystem/wgb-cache";
@@ -2009,6 +2009,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
     void pipelineLibrary.open(gameId, "main");
+    void pipelineLibrary.bring(readBundleShaders(bundle.archive));
     const streamed = (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.identity();
     const blocks = (globalThis as { __wgbBlockCache?: CachedSource }).__wgbBlockCache;
     if (streamed?.etag && blocks) await keepReadOrder(gameId, `${streamed.etag}|${streamed.size}`, blocks);

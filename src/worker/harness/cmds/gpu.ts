@@ -19,6 +19,7 @@ import type { HarnessService } from "../service";
 import { HarnessError, HarnessErrorCode } from "../rpc";
 import { sys } from "../serialize";
 import { gpuDeviceLifecycle } from "../../core/gpu/gpu-device-lifecycle";
+import { bytesToBase64 } from "./screen";
 import { deviceCooperativeLevel, lostSurfaceCount } from "../../core/gpu/gpu-device-loss-contract";
 import { lastSurfaceLossTally } from "../../modules/ddraw/surface-device-loss";
 import { devices as d3d9Devices } from "../../modules/d3d9/shared-state";
@@ -166,6 +167,17 @@ export function registerGpuCommands(svc: HarnessService): void {
         const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
         const { getD3D9RenderClient } = await import("../../render/d3d9-render-client");
         return { emulator: pipelineLibrary.getStats(), renderWorker: await getD3D9RenderClient()?.request("pipelineLibrary") ?? null };
+    });
+
+    /**
+     * pipelineSources() — what a bundle can carry of the pipelines known here: the title's own
+     * shaders and state (base64). `bun tools/harness.ts shaders <bundle>` puts it there.
+     */
+    svc.register("pipelineSources", async () => {
+        const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+        const { getD3D9RenderClient } = await import("../../render/d3d9-render-client");
+        const logs = [(await pipelineLibrary.exportSources())?.log, await getD3D9RenderClient()?.request("pipelineSources") as Uint8Array | null | undefined];
+        return { title: pipelineLibrary.title, logs: logs.filter((log) => log instanceof Uint8Array).map((log) => bytesToBase64(log)) };
     });
 
     /** gpuDeviceState() — status/generation + the answers the guest would get. */

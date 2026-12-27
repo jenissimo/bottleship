@@ -45,6 +45,8 @@ import { EmulatorConfig } from "../../../core/emulator-config-manager";
 import {DepthColorPadding, type PaddedColorSource} from './depth-color-padding';
 import { PipelineBuilds, type PipelineBuild } from "./pipeline-builds";
 import { withShader, type PipelineRecipe } from "../shared/shader-modules";
+import { pipelineLibrary, type TitlePipeline } from "../shared/pipeline-library";
+import { countedTitle, TitlePrograms, type PackingOf } from "./title-programs";
 
 export interface PipelineInfo {
     hasTexture: boolean;
@@ -583,6 +585,12 @@ interface PassRingEntry {
     rts: Array<string | null> | undefined; atPresent: number;
 }
 
+interface CountingRecipe {
+    recipe: PipelineRecipe;
+    source: string;
+    title: TitlePipeline | null;
+}
+
 export class D3D9BackendExecutor {
     private backend: WebGPUBackend;
     /** By id; undefined until pipelineBuilds has built the pipeline. */
@@ -593,7 +601,8 @@ export class D3D9BackendExecutor {
     retireCountedQuery(id: number): void {
         this.occlusionCounters?.retire(id);
     }
-    private countingRecipes = new Map<number, { recipe: PipelineRecipe; source: string }>();
+    private countingRecipes = new Map<number, CountingRecipe>();
+    private programsAhead = false;
     private countingPipelines = new Map<string, number>();
     private occlusionCounters: OcclusionCounters | null = null;
     /** The group layout inside each explicit pipeline layout, which WebGPU does not hand back. */
@@ -610,7 +619,19 @@ export class D3D9BackendExecutor {
         const known = this.countingRecipes.get(id);
         if (!known) throw new Error('Missing query pipeline recipe');
         const module = device.createShaderModule({code:countingFragment(known.source, location, targetCount)});
-        const recipe = known.recipe;
+        const recipe = this.countingRecipe(known.recipe, location, targetCount, device);
+        const descriptor = withShader(recipe, module);
+        if (known.title) pipelineLibrary.rememberSource(descriptor, countedTitle(known.title, location, targetCount));
+        const pipeline = device.createRenderPipeline(descriptor);
+        const variantId = this.pipelines.length;
+        if (recipe.layout === 'auto') this.implicitCountingPipelines.add(variantId);
+        this.pipelines.push(pipeline);
+        this.pipelineInfo.push({...this.pipelineInfo[id]!});
+        this.countingPipelines.set(key,variantId);
+        return variantId;
+    }
+
+    private countingRecipe(recipe: PipelineRecipe, location: number, targetCount: number, device: GPUDevice): PipelineRecipe {
         const targets = Array.from(recipe.fragment.targets);
         while (targets.length < location) targets.push(null);
         if (targets.length !== location) throw new Error('Query attachment overlaps a color target');
@@ -620,7 +641,7 @@ export class D3D9BackendExecutor {
             if (!counting) {
                 const guest = this.guestGroupLayouts.get(layout);
                 if (!guest) throw new Error('Query pipeline has an unknown layout');
-                counting = this.occlusionCounters!.pipelineLayout(guest);
+                counting = (this.occlusionCounters ??= new OcclusionCounters(device)).pipelineLayout(guest);
                 this.countingLayouts.set(layout, counting);
             }
             layout = counting;
@@ -628,15 +649,22 @@ export class D3D9BackendExecutor {
         const counter: GPUColorTargetState = {format:'r32float',writeMask:GPUColorWrite.RED,
             blend:{color:{srcFactor:'one',dstFactor:'one',operation:'add'},
                    alpha:{srcFactor:'one',dstFactor:'one',operation:'add'}}};
-        const pipeline = device.createRenderPipeline(withShader({...recipe, layout,
-            fragment: {...recipe.fragment, targets:[...targets, ...new Array(targetCount).fill(counter)]},
-        }, module));
-        const variantId = this.pipelines.length;
-        if (layout === 'auto') this.implicitCountingPipelines.add(variantId);
-        this.pipelines.push(pipeline);
-        this.pipelineInfo.push({...this.pipelineInfo[id]!});
-        this.countingPipelines.set(key,variantId);
-        return variantId;
+        return {...recipe, layout,
+            fragment: {...recipe.fragment, targets:[...targets, ...new Array(targetCount).fill(counter)]}};
+    }
+
+    /** From the title's first shader on, let the pipeline library build what it knows of its programs. */
+    buildProgramsAhead(api: string, packing: PackingOf): void {
+        if (this.programsAhead) return;
+        this.programsAhead = true;
+        const device = (): GPUDevice => this.backend.getDevice()!;
+        pipelineLibrary.makeSources(api, new TitlePrograms({
+            screenFormat: () => this.backend.getFormat()!,
+            createShaderModule: (code) => device().createShaderModule({ code }),
+            layoutOf: (link, vsStorage) => this.getProgrammableLayout(
+                link.cubeMask, link.comparisonMask, link.volumeMask, link.vertexVolumeMask, vsStorage).pipelineLayout,
+            counting: (recipe, location, targets) => this.countingRecipe(recipe, location, targets, device()),
+        }, packing));
     }
     private pipelineInfo: PipelineInfo[] = [];
     /** Full canonical arena identities are registered alongside pipelines. The compact
@@ -1244,7 +1272,7 @@ export class D3D9BackendExecutor {
         attrEnds: number[] = [],
         arenaIdentity?: string,
         ffpCubeMask = 0,
-        counting?: { recipe: PipelineRecipe; source: string },
+        counting?: CountingRecipe,
     ): number {
         const later = this.buildsPipelinesLater();
         const pipeline = later ? undefined : build.now();

@@ -57,12 +57,12 @@ test("a triangle pipeline takes the bias; lines and expanded points do not", () 
         pushErrorScope() {}, popErrorScope: async () => null,
         createRenderPipeline: (d: Any) => { descriptors.push(d); return { d }; },
     };
-    const backend = { getDevice: () => gpu };
+    const backend = { getDevice: () => gpu, getFormat: () => "bgra8unorm" };
     const rs = new Map([[7, 1], [23, 4], [162, 0xFFFFFFFF], [D3DRS_DEPTHBIAS, bits(-1e-4)], [D3DRS_SLOPESCALEDEPTHBIAS, bits(1)]]);
     const device: Any = Object.create(D3D9Device.prototype);
     Object.assign(device, {
         backend, backendExecutor: new D3D9BackendExecutor(backend as never), streams: { freq: new Uint32Array(16).fill(1) },
-        shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
+        renderTargetIndices: [null], shaderOutputOverride: null, shaderBuildFailures: 0, shaderPipelinePairs: new Map(),
         beginShaderPair: () => ({ handle: 1 }), recordShaderCensus() {},
         activeColorTargetStates: () => [{ format: "bgra8unorm", writeMask: 0xF }],
         activeDepthTargetFormat: () => "depth24plus-stencil8", activeRenderTargetSampleCount: () => 1,
