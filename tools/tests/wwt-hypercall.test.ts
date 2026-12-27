@@ -366,6 +366,28 @@ test("slab bump, free and reuse preserve the guest heap headers and counters", (
     expect(get32(control + 0x24)).toBe(0);
 });
 
+test("malloc and free take the blocks of HeapAlloc, the larger sizes in the order they came back", () => {
+    const control = 0x20000, base = 0x21000, recent = 0x2a000, large = 0x2b000;
+    bytes.fill(0, control, control + 0x80);
+    bytes.fill(0, recent, recent + 256);
+    set32(page + 0x1444, control);
+    [base, 0x29000, base].forEach((v, i) => set32(control + 4 * i, v));
+    set32(control + 0x70, recent);
+    set32(recent, large);
+    set32(recent + 4, 5120 | 1);
+    const malloc = (n: number) => { bind(20, 118, [n]); return portable.dispatch(20) ? cpu.reg32[0]! >>> 0 : null; };
+    const free = (ptr: number) => { bind(21, 119, [ptr]); return portable.dispatch(21); };
+    bytes.fill(0x42, base, 0x29000);
+    const [a, b] = [malloc(1000), malloc(600)];
+    expect([a, b, bytes[a!], get32(a! - 4)]).toEqual([base + 16, base + 16 + 1024 + 16, 0x42, 0x534c4106]);
+    expect([free(a!), free(b!), free(b!), malloc(513), malloc(1024)]).toEqual([true, true, false, a, b]);
+    bind(21, 71, [0, 0, b!]);
+    expect([portable.dispatch(21), malloc(1024)]).toEqual([true, b]);
+    expect([malloc(5117), malloc(5117), free(large), malloc(5120), malloc(4096)! > b!]).toEqual([large, null, true, large, true]);
+    // Zero bytes, and what no list has, are the host's.
+    expect([malloc(0), malloc(70000), free(0), free(0x2c000), free(a! + 16)]).toEqual([null, null, true, false, false]);
+});
+
 test("a recent block above the slab's sizes is handed out zeroed and given back", () => {
     const control = 0x20000, base = 0x21000, recent = 0x23000, block = 0x24000, size = 5120;
     bytes.fill(0, control, control + 0x80);

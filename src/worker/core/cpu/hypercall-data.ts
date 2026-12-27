@@ -216,6 +216,8 @@ const HANDLER_SNPRINTF_S = 114;
 const HANDLER_VSNPRINTF_S = 115;
 const HANDLER_SCPRINTF = 116;
 const HANDLER_VSCPRINTF = 117;
+const HANDLER_MALLOC = 118;
+const HANDLER_FREE = 119;
 /** v86 has no arm for these, and would answer such a call with an untouched EAX. */
 // @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([
@@ -225,7 +227,7 @@ const WWT_ONLY_HANDLERS = new Set([
     HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
     HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FTELL, HANDLER_FGETC,
     HANDLER_SPRINTF, HANDLER_VSPRINTF, HANDLER_SNPRINTF, HANDLER_VSNPRINTF, HANDLER_SPRINTF_S, HANDLER_VSPRINTF_S,
-    HANDLER_SNPRINTF_S, HANDLER_VSNPRINTF_S, HANDLER_SCPRINTF, HANDLER_VSCPRINTF,
+    HANDLER_SNPRINTF_S, HANDLER_VSNPRINTF_S, HANDLER_SCPRINTF, HANDLER_VSCPRINTF, HANDLER_MALLOC, HANDLER_FREE,
 ]);
 
 // Arena slab control offsets (must match hypercall.rs)
@@ -531,6 +533,12 @@ const HANDLER_MAP: Record<string, number> = {
     // Heap arena hypercalls
     'kernel32.heapalloc': HANDLER_HEAP_ALLOC,
     'kernel32.heapfree': HANDLER_HEAP_FREE,
+    'msvcrt.malloc': HANDLER_MALLOC,
+    'msvcrt._malloc_crt': HANDLER_MALLOC,
+    'msvcrt.??2@yapaxi@z': HANDLER_MALLOC,
+    'msvcrt.free': HANDLER_FREE,
+    'msvcrt.??3@yaxpax@z': HANDLER_FREE,
+    'msvcrt.??_v@yaxpax@z': HANDLER_FREE,
 };
 
 // Mirror msvcrt hypercall entries for msvcr90 (VC9 CRT alias).

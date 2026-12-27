@@ -1276,6 +1276,7 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         112 | 113 => crt_format::checked(guest, id == 113),
         114 | 115 => crt_format::checked_counted(guest, id == 115),
         116 | 117 => crt_format::measured(guest, id == 117),
+        118 | 119 => heap_slab::crt(guest, page, id == 118),
         132 => eagl_token::dispatch(guest, page),
         _ => None,
     }
@@ -1290,7 +1291,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=117 | 128..=132) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=119 | 128..=132) as u32
 }
 
 #[no_mangle]

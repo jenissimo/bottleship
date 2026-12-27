@@ -34,7 +34,7 @@ import { retireMbwcStubTable } from "./kernel32/codepage-lut";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { asBufferSource } from "../../dom-buffer";
-import { getSlabSizeForPtr, freeHeapBlock, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_MAX } from "./kernel32/memory";
+import { getSlabSizeForPtr, maybeGrowHeapSlab, HEAP_SMALL_ALLOC_MAX } from "./kernel32/memory";
 import { ensureNativeQsort } from "./crt-qsort";
 import { ensureNativeCBsearch } from "./crt-cbsearch";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
@@ -1861,9 +1861,7 @@ export class Msvcrt implements IModule {
         }
         if (this.crtAllocations.has(addr)) {
             try {
-                // Respect lookaside park-state: a malloc'd block that was HeapFree-parked
-                // must not be double-handed-out by a second free here (see kernel32).
-                freeHeapBlock(this.process, addr);
+                this.process.memory.recycle(addr);
                 this.crtAllocations.delete(addr);
             } catch (e) {
                 Logger.warn(LogCategory.SYSTEM, `msvcrt.free failed: ${e}`);
@@ -1871,11 +1869,11 @@ export class Msvcrt implements IModule {
             }
             return 0;
         }
-        // HeapAlloc / direct MemoryManager blocks are not tracked in crtAllocations.
+        // Not tracked: a block of HeapAlloc, or one that heap_slab.rs handed out a second time.
         const guestSize = this.process.memory.getSize(addr);
         if (guestSize !== undefined) {
             try {
-                freeHeapBlock(this.process, addr);
+                this.process.memory.recycle(addr);
             } catch (e) {
                 Logger.warn(LogCategory.SYSTEM, `msvcrt.free failed: ${e}`);
                 this.setErrno(22);
@@ -4157,9 +4155,10 @@ export class Msvcrt implements IModule {
         // then the JS-tracked allocation size. Mirrors kernel32 HeapSize.
         const slabSize = getSlabSizeForPtr(ptr >>> 0);
         if (slabSize !== undefined) return slabSize;
+        // The block may be the second one here: heap_slab.rs hands out blocks of the same rounded size.
+        const size = this.process.memory.getSize(ptr >>> 0) ?? 0;
         const tracked = this.crtAllocations.get(ptr >>> 0);
-        if (tracked !== undefined) return tracked >>> 0;
-        return 0;
+        return tracked === 0 || (tracked !== undefined && tracked <= size && size - tracked < 8) ? tracked : size;
     }
 
     private u32PairToDouble(lo: number, hi: number): number {
