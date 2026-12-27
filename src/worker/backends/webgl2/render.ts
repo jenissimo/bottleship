@@ -1,5 +1,5 @@
 import { BufferResource, type View } from "./resources";
-import { link, type Stage } from "./shaders";
+import { encodeSrgb, link, type Stage, type Transfer } from "./shaders";
 
 type GL = WebGL2RenderingContext;
 type BufferRange = { buffer: BufferResource; offset?: number; size?: number };
@@ -14,9 +14,12 @@ type Group = {
 function bindingPlan(group: Group) {
     const keys = group.layout.entries?.filter(e => e.buffer?.hasDynamicOffset).map(e => e.binding) ?? [];
     keys.sort((a, b) => a - b);
+    const decode = group.entries.filter(e => "srgb" in e.resource && e.resource.srgb).map(e => e.binding);
     return {
         bindings: new Map(group.entries.map(e => [e.binding, e.resource])),
         dynamic: new Map(keys.map((key, index) => [key, index])),
+        decode,
+        decodeKey: decode.join(),
     };
 }
 
@@ -27,8 +30,8 @@ type Pass = {
 };
 export type Pipeline = GPURenderPipelineDescriptor & {
     linked?: ReturnType<typeof link>;
+    transfers?: Map<string, ReturnType<typeof link>>;
     streams?: ReturnType<typeof vertexStreams>;
-    unitsAssigned?: boolean;
     layoutKey?: string;
     configureColor(): void;
     getBindGroupLayout(index: number): GroupLayout;
@@ -224,6 +227,10 @@ export function recordPass(
 ) {
     let pipeline: Pipeline;
     let applied: Pipeline | undefined;
+    let program: ReturnType<typeof link> | undefined;
+    const encode = desc.colorAttachments.flatMap((v, i) => (v?.view.srgb ? [i] : []));
+    const encodeKey = encode.join();
+    let converts = encode.length > 0;
     let appliedStencil = 0;
     type ArrayState = { vao: WebGLVertexArrayObject; inputs: Slot[]; index?: BufferResource };
     const arrays = new Map<string, ArrayState>();
@@ -274,7 +281,9 @@ export function recordPass(
             attach(gl, point, depth.view);
         }
         colors.forEach((v, i) => {
-            if (v?.loadOp === "clear") gl.clearBufferfv(gl.COLOR, i, color(v.clearValue));
+            if (v?.loadOp !== "clear") return;
+            const [r, g, b, a] = color(v.clearValue);
+            gl.clearBufferfv(gl.COLOR, i, v.view.srgb ? [encodeSrgb(r), encodeSrgb(g), encodeSrgb(b), a] : [r, g, b, a]);
         });
         if (depth?.depthLoadOp === "clear") gl.clearBufferfv(gl.DEPTH, 0, [depth.depthClearValue ?? 1]);
         if (depth?.stencilLoadOp === "clear") gl.clearBufferiv(gl.STENCIL, 0, [depth.stencilClearValue ?? 0]);
@@ -287,10 +296,25 @@ export function recordPass(
         gl.drawArraysInstanced(gl.TRIANGLES, triangleFirst, triangleCount, 1);
         triangleCount = 0;
     }
+    function transferred(p: Pipeline) {
+        let key = encodeKey;
+        for (let i = 0; i < groups.length; i++) key += `|${groups[i]?.decodeKey ?? ""}`;
+        const variants = (p.transfers ??= new Map());
+        let linked = variants.get(key);
+        if (!linked) {
+            const transfer: Transfer = {
+                encode,
+                decode: groups.flatMap((plan, group) => plan?.decode.map((id): [number, number] => [group, id]) ?? []),
+            };
+            linked = link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage, transfer);
+            variants.set(key, linked);
+        }
+        return linked;
+    }
     function draw(count: number, instances = 1, first = 0, base = 0, start = 0, indexed = false) {
         commands.push(() => {
             const p = pipeline;
-            const data = (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
+            const data = converts ? transferred(p) : (p.linked ??= link(gl, compile, p.vertex as unknown as Stage, p.fragment as unknown as Stage));
             const streams = (p.streams ??= vertexStreams(gl, p));
             const stream = !indexed && instances === 1 && count > 0 && count % 3 === 0 &&
                 (p.primitive?.topology ?? "triangle-list") === "triangle-list" &&
@@ -305,7 +329,7 @@ export function recordPass(
                 }
                 flushTriangles();
             }
-            const changed = applied !== p;
+            const changed = applied !== p || program !== data;
             if (changed) gl.useProgram(data.program);
             if (changed || stencil !== appliedStencil) {
                 configure(gl, p, stencil);
@@ -354,9 +378,9 @@ export function recordPass(
                     gl.bindSampler(unit, filter);
                     samplers[unit] = filter;
                 }
-                if (!p.unitsAssigned) gl.uniform1i(location, unit);
+                if (!data.unitsAssigned) gl.uniform1i(location, unit);
             }
-            p.unitsAssigned = true;
+            data.unitsAssigned = true;
             if (changed) {
                 const key = p.layoutKey ??= JSON.stringify(streams);
                 let state = arrays.get(key);
@@ -401,6 +425,7 @@ export function recordPass(
                 }
             }
             applied = p;
+            program = data;
             const mode = {
                 "point-list": gl.POINTS,
                 "line-list": gl.LINES,
@@ -451,6 +476,7 @@ export function recordPass(
             commands.push(() => {
                 flushTriangles();
                 groups[i] = plan;
+                converts = encode.length > 0 || groups.some(g => g?.decode.length > 0);
                 dynamicOffsets[i] = values;
             });
         },
