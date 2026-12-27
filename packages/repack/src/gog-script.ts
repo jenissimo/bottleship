@@ -25,9 +25,11 @@ function resolveAppPath(value: string, installRoot = "C:\\"): string {
     return normalized.replace(/\{app\}/gi, root);
 }
 
-function actionApplies(languages: unknown): boolean {
+/** An action is tagged with the locales it installs for; "*" and "neutral" mean all. */
+function actionApplies(languages: unknown, language: string): boolean {
     if (!Array.isArray(languages) || languages.length === 0) return true;
-    return languages.some((l) => l === "*" || l === "neutral");
+    const wanted = language.toLowerCase();
+    return languages.some((l) => l === "*" || l === "neutral" || String(l).toLowerCase() === wanted);
 }
 
 function mapValueType(valueType: unknown): "REG_SZ" | "REG_DWORD" | null {
@@ -55,7 +57,8 @@ function parseScriptRegistryAction(
 
     let rawData = String(args.valueData ?? "");
     if (regType === "REG_DWORD") {
-        const n = parseInt(rawData, 10);
+        // "$0000000c" is the Delphi/Inno spelling of hex.
+        const n = rawData.startsWith("$") ? parseInt(rawData.slice(1), 16) : parseInt(rawData, 10);
         if (!Number.isFinite(n)) return null;
         return { root, path: subkey, name: valueName, type: regType, data: n >>> 0 };
     }
@@ -69,6 +72,7 @@ function parseScriptRegistryAction(
 export function parseGogScriptRegistry(
     scriptBytes: Uint8Array,
     installRoot = "C:\\",
+    language = "en-US",
 ): RegistrySeed[] {
     let parsed: { actions?: unknown[] };
     try {
@@ -81,7 +85,7 @@ export function parseGogScriptRegistry(
     for (const item of parsed.actions ?? []) {
         if (!item || typeof item !== "object") continue;
         const row = item as { install?: { action?: string; arguments?: Record<string, unknown> }; languages?: unknown };
-        if (!actionApplies(row.languages)) continue;
+        if (!actionApplies(row.languages, language)) continue;
         const install = row.install;
         if (!install || install.action !== "setRegistry") continue;
         const args = install.arguments;
@@ -109,13 +113,14 @@ export function parseGogScriptRegistry(
 export function synthesizeRegistryFromGogScripts(
     gameFiles: Map<string, Uint8Array>,
     installRoot = "C:\\",
+    language = "en-US",
 ): RegistrySeed[] {
     const byKey = new Map<string, RegistrySeed>();
 
     for (const [path, data] of gameFiles) {
         const base = path.split("/").pop() ?? "";
         if (!/^goggame-.*\.script$/i.test(base)) continue;
-        for (const seed of parseGogScriptRegistry(data, installRoot)) {
+        for (const seed of parseGogScriptRegistry(data, installRoot, language)) {
             const seedKey = `${seed.root}\\${seed.path}`;
             const existing = byKey.get(seedKey);
             if (!existing) {
