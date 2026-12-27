@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
-import { shellFileTarget, shellImagePath } from "../../src/worker/modules/shell32";
+import { shellFileTarget, shellImagePath, shellLaunchImage } from "../../src/worker/modules/shell32";
 
 test("ShellExecute resolves file: URLs to the path the shell opens", () => {
     expect(shellFileTarget("file:C:/New Star Tennis.exe")).toBe("C:\\New Star Tennis.exe");
@@ -28,4 +28,21 @@ test("a rooted file: URL keeps the root of the drive the shell is working on", (
     expect(shellImagePath(system, "file:///E:/tools/game.exe", "")).toBe("E:\\tools\\game.exe");
     expect(shellImagePath(system, "game.exe", "")).toBe("C:\\Games\\game.exe");
     expect(shellImagePath(system, "file://server/share/game.exe", "")).toBe("");
+});
+
+test("ShellExecute finds a file named relative to a relative or NULL directory", () => {
+    const executablePath = "C:\\Games\\launcher.exe";
+    const files = new Set(["C:\\Games\\Sub\\game.exe", "C:\\Games\\tool.exe"]);
+    const system = {
+        executablePath,
+        resolveImagePath: (f: string, d: string) => System.prototype.resolveImagePath.call({ executablePath }, f, d),
+        fileSystem: {
+            currentDir: "C:\\Games\\Sub\\",
+            resolvePath: (p: string) => "C:\\Games\\" + p,
+            fileExists: (p: string) => files.has(p),
+        },
+    };
+    expect(shellLaunchImage(system, "game.exe", "Sub").imagePath).toBe("C:\\Games\\Sub\\game.exe");
+    expect(shellLaunchImage(system, "game.exe", "").imagePath).toBe("C:\\Games\\Sub\\game.exe");
+    expect(shellLaunchImage(system, "tool.exe", "").imagePath).toBe("C:\\Games\\tool.exe");
 });
