@@ -31,7 +31,7 @@ interface FlagsMessage { type: "flags"; flags: Record<string, unknown> }
 interface TargetMessage { type: "target"; width: number; height: number; quality: unknown }
 interface GammaMessage { type: "gamma"; ramp: GammaRampData | null }
 /** The running title: this device builds the pipelines it recorded for that title before. */
-interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null }
+interface PipelineLibraryMessage { type: "pipelineLibrary"; gameId: string | null; bundled: Uint8Array | null }
 type InMessage = InitMessage | TwinMessage | QueueMessage | RenderRequest | FlagsMessage | TargetMessage | GammaMessage | PipelineLibraryMessage;
 
 // Filled by init: the modules are imported only after the flags they read at load are set.
@@ -325,6 +325,11 @@ async function answer(msg: RenderRequest): Promise<void> {
                 value = pipelineLibrary.getStats();
                 break;
             }
+            case "pipelineSources": {
+                const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
+                value = (await pipelineLibrary.exportSources())?.log ?? null;
+                break;
+            }
             case "markThread":
                 // harness threadMarks: names this thread in a trace (analyze-trace --thread split-render).
                 performance.mark("bottleship.thread", { detail: "split-render" });
@@ -379,7 +384,7 @@ self.onmessage = (e: MessageEvent<InMessage>) => {
             case "flags": applyFlags(msg.flags); break;
             case "pipelineLibrary": {
                 const { pipelineLibrary } = await import("../../backends/webgpu/shared/pipeline-library");
-                await pipelineLibrary.open(msg.gameId, "render");
+                await pipelineLibrary.open(msg.gameId, "render", msg.bundled);
                 break;
             }
             case "gamma": {

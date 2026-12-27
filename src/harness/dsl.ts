@@ -448,6 +448,8 @@ export class HarnessChain {
     gpuDeviceState(): this { return this.push("gpuDeviceState", []); }
     /** Pipelines remembered from earlier sessions, and how many requests found theirs built. */
     pipelineLibrary(): this { return this.push("pipelineLibrary", []); }
+    /** The title's shaders and state, as `harness.ts shaders` puts them into a bundle. */
+    pipelineSources(): this { return this.push("pipelineSources", []); }
 
     // ── perf (frame profiler / worst-frames, POJO equivalent of the System Profiler) ──
     /** Arm (default) / disarm + optionally reset the worker frame profiler. */

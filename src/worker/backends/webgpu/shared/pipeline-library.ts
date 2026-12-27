@@ -13,13 +13,18 @@
  * synchronous request for one of them is answered with the finished object. A request it cannot
  * answer goes to the device unchanged, so the library decides only when a pipeline is compiled,
  * never which one. While the device builds one of those the library starts none of its own.
+ *
+ * Where a backend can say what a pipeline was made from (rememberSource), that is what is remembered:
+ * the title's own shaders and state. The descriptor is then made again by the linker of the day
+ * (makeSources), and a bundle can bring the list of a title nobody has played on this machine yet.
  */
 
 import { deflate, inflate } from "../../../savestate/chunk-store";
 import { Logger, LogCategory } from "../../../core/logger";
 import {
-    contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary,
-    sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryPipeline, type LibraryStore, type PipelineSpec,
+    bundleLog, contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary,
+    sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryImage, type LibraryPipeline, type LibraryStore,
+    type PipelineSource, type PipelineSpec,
 } from "./pipeline-library-file";
 import { RecentModules } from "./shader-modules";
 
@@ -34,11 +39,25 @@ const FLUSH_DELAY_MS = 4000;
  *  outdated it: an update changed the text of the shaders. */
 const OUTDATED_FROM = 256;
 
-/** A shader module's or a pipeline layout's text, hashed when first needed. */
-class NamedText {
+/** A text a pipeline names, hashed when first needed. */
+export class NamedText {
     private known: string | null = null;
     constructor(readonly text: string) {}
     get key(): string { return this.known ??= contentKey(this.text); }
+}
+
+/** What the title made a pipeline of. */
+export interface TitlePipeline extends Omit<PipelineSource, "program" | "vertex" | "fragment"> {
+    program: NamedText;
+    vertex: NamedText;
+    fragment: NamedText | null;
+}
+
+/** A backend's way back from a source and the texts it names to the descriptor. */
+export interface SourceMaker {
+    make(source: PipelineSource, texts: { program: string; vertex: string; fragment: string | null }): GPURenderPipelineDescriptor;
+    /** Nothing is left to make for now. */
+    rest(): void;
 }
 
 type DeviceCalls = Pick<GPUDevice, "createShaderModule" | "createBindGroupLayout" | "createPipelineLayout"
@@ -46,12 +65,16 @@ type DeviceCalls = Pick<GPUDevice, "createShaderModule" | "createBindGroupLayout
 
 export interface PipelineLibraryStats {
     title: string | null;
-    /** Pipelines known from earlier sessions, and how far building them has come. */
+    /** Pipelines known from earlier sessions or from the bundle, and how far building them has come. */
     known: number;
+    /** Those only the bundle knew. */
+    bundled: number;
     built: number;
     failed: number;
     waiting: number;
     buildMs: number;
+    /** Making descriptors out of sources, on this thread. */
+    makeMs: number;
     /** Distinct pipelines the title asked for: found ready, known but not ready, never seen. */
     ready: number;
     late: number;
@@ -63,7 +86,7 @@ export interface PipelineLibraryStats {
 }
 
 const emptyStats = (): PipelineLibraryStats => ({
-    title: null, known: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
+    title: null, known: 0, bundled: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
     logBytes: 0, writeErrors: 0,
 });
 
@@ -78,15 +101,24 @@ export class PipelineLibrary {
     /** Known texts and pipelines: deflated from the log, plain from this session. */
     private texts = new Map<string, Uint8Array | string>();
     private pipelines = new Map<string, Pick<LibraryPipeline, "spec">>();
+    /** What this title's own log holds, texts and pipelines. The rest is the bundle's. */
+    private logged = new Set<string>();
     private queue: string[] = [];
+    /** Sources whose backend has yet to come, by API. */
+    private idle = new Map<string, string[]>();
+    private makers = new Map<string, SourceMaker>();
+    private sources = new WeakMap<GPURenderPipelineDescriptor, TitlePipeline>();
 
     private device: DeviceCalls | null = null;
     private next = 0;
     private inFlight = 0;
     /** The title's own builds that the device is at. */
     private awaited = 0;
+    private specOf: (desc: GPURenderPipelineDescriptor) => string | null = () => null;
+    /** By the key of the descriptor. */
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
+    private asked = 0;
     private modulesByKey = new RecentModules<Promise<GPUShaderModule>>();
     private layoutsByKey = new Map<string, Promise<GPUPipelineLayout>>();
 
@@ -128,12 +160,19 @@ export class PipelineLibrary {
             if (entries.every((entry) => entry !== undefined)) layouts.set(layout, new NamedText(`[${entries.join(",")}]`));
             return layout;
         };
-        const request = (desc: GPURenderPipelineDescriptor): GPURenderPipeline | null => {
-            if (this.title === null || this.device !== calls) return null;
+        const textsOf = (desc: GPURenderPipelineDescriptor): DescriptorTexts | null => {
             const layout = typeof desc.layout === "string" ? undefined : layouts.get(desc.layout);
             const vertex = modules.get(desc.vertex.module);
             const fragment = desc.fragment ? modules.get(desc.fragment.module) : null;
-            return layout && vertex && fragment !== undefined ? this.request(desc, layout, vertex, fragment) : null;
+            return layout && vertex && fragment !== undefined ? [layout, vertex, fragment] : null;
+        };
+        const request = (desc: GPURenderPipelineDescriptor): GPURenderPipeline | null => {
+            const texts = this.title === null || this.device !== calls ? null : textsOf(desc);
+            return texts && this.request(desc, texts);
+        };
+        this.specOf = (desc) => {
+            const texts = textsOf(desc);
+            return texts && pipelineSpec(desc, texts);
         };
         device.createRenderPipeline = (desc) => request(desc) ?? calls.createRenderPipeline(desc);
         device.createRenderPipelineAsync = async (desc) => {
@@ -151,15 +190,48 @@ export class PipelineLibrary {
         this.device = calls;
         this.built.clear();
         this.requested.clear();
+        this.asked = 0;
         this.modulesByKey.clear();
         this.layoutsByKey.clear();
+        for (const maker of this.makers.values()) maker.rest();
+        this.idle.clear();
         this.queue = [...this.pipelines.keys()];
         this.next = 0;
         this.pump();
     }
 
-    /** Take over the pipelines of `gameId`, which this device role recorded in earlier sessions. */
-    async open(gameId: string | null, role: DeviceRole, store?: LibraryStore): Promise<void> {
+    /** `desc`, which a pipeline is about to be created from, was made of `source`. */
+    rememberSource(desc: GPURenderPipelineDescriptor, source: TitlePipeline): void {
+        if (this.title !== null) this.sources.set(desc, source);
+    }
+
+    /** From now on `maker` can make the descriptors of `api`'s sources, on the attached device. */
+    makeSources(api: string, maker: SourceMaker): void {
+        this.makers.set(api, maker);
+        this.queue.push(...this.idle.get(api) ?? []);
+        this.idle.delete(api);
+        this.pump();
+    }
+
+    /** The log a bundle can carry: every source known here. */
+    async exportSources(): Promise<{ log: Uint8Array; pipelines: number } | null> {
+        const texts = new Map<string, Uint8Array>();
+        for (const [key, text] of this.texts) texts.set(key, typeof text === "string" ? await deflate(new TextEncoder().encode(text)) : text);
+        // Asked for in this session first, then as they were read.
+        const pipelines = new Map<string, LibraryPipeline>();
+        for (const key of [...this.recorded, ...this.pipelines.keys()]) {
+            const spec = this.pipelines.get(key)?.spec;
+            if (spec && !pipelines.has(key)) pipelines.set(key, { spec, session: 1, order: pipelines.size });
+        }
+        return bundleLog([{ session: 1, texts, pipelines, damaged: false }]);
+    }
+
+    /** The log its bundle came with, for the libraries of other devices. */
+    bundled: Uint8Array | null = null;
+
+    /** Take over the pipelines of `gameId`: those this device role recorded in earlier sessions, then
+     *  those of the log `bundled`. */
+    async open(gameId: string | null, role: DeviceRole, bundled: Uint8Array | null = null, store?: LibraryStore): Promise<void> {
         if (gameId === this.title) return;
         void this.flush();
         const session = this.stats = emptyStats();
@@ -168,24 +240,38 @@ export class PipelineLibrary {
         this.session = 1;
         this.sessionWritten = false;
         this.gaveUp = false;
+        this.bundled = this.title === null ? null : bundled;
         this.texts.clear();
         this.pipelines.clear();
+        this.logged.clear();
+        this.idle.clear();
+        this.makers.clear();
         this.recorded.clear();
         this.built.clear();
         this.requested.clear();
+        this.asked = 0;
         this.queue = [];
         this.next = 0;
         const from = this.store;
         const log = await from?.read().catch(() => null);
-        if (!log || !from || this.store !== from) return;
-        const image = parseLibrary(log), kept = retainRecent(image, KEEP_SESSIONS, MAX_PIPELINES);
-        if (image.damaged || kept.pipelines.size < image.pipelines.size) this.write(() => from.replace(serializeLibrary(kept)));
-        this.session = image.session + 1;
-        session.logBytes = log.length;
-        session.known = kept.pipelines.size;
-        for (const [key, deflated] of kept.texts) if (!this.texts.has(key)) this.texts.set(key, deflated);
-        for (const [key, pipeline] of kept.pipelines) this.pipelines.set(key, pipeline);
-        this.queue = [...kept.pipelines.keys()];
+        if (!from || this.store !== from) return;
+        const take = (image: LibraryImage): void => {
+            for (const [key, deflated] of image.texts) if (!this.texts.has(key)) this.texts.set(key, deflated);
+            for (const [key, pipeline] of image.pipelines) if (!this.pipelines.has(key)) this.pipelines.set(key, pipeline);
+        };
+        if (log) {
+            const image = parseLibrary(log), kept = retainRecent(image, KEEP_SESSIONS, MAX_PIPELINES);
+            if (image.damaged || kept.pipelines.size < image.pipelines.size) this.write(() => from.replace(serializeLibrary(kept)));
+            this.session = image.session + 1;
+            session.logBytes = log.length;
+            take(kept);
+            for (const key of [...kept.texts.keys(), ...kept.pipelines.keys()]) this.logged.add(key);
+        }
+        const own = this.pipelines.size;
+        if (this.bundled) take(retainRecent(parseLibrary(this.bundled), Infinity, MAX_PIPELINES - own));
+        session.known = this.pipelines.size;
+        session.bundled = session.known - own;
+        this.queue = [...this.pipelines.keys()];
         this.pump();
     }
 
@@ -199,7 +285,7 @@ export class PipelineLibrary {
         this.timer = undefined;
         const store = this.store;
         if (!store || !this.newUses.length) return this.writes;
-        const texts = this.newTexts.map((key) => [key, this.texts.get(key) as string] as const);
+        const texts = this.newTexts.map((key) => [key, this.texts.get(key)!] as const);
         const specs = this.newPipelines.map((key) => this.pipelines.get(key)!.spec);
         const tail = [...specs.map(pipelineFrame), ...(this.sessionWritten ? [] : [sessionFrame(this.session)]), usedFrame(this.newUses)];
         this.sessionWritten = true;
@@ -208,7 +294,7 @@ export class PipelineLibrary {
         this.newUses = [];
         return this.write(async () => {
             const frames: Uint8Array[] = [];
-            for (const [key, text] of texts) frames.push(textFrame(key, await deflate(new TextEncoder().encode(text))));
+            for (const [key, text] of texts) frames.push(textFrame(key, typeof text === "string" ? await deflate(new TextEncoder().encode(text)) : text));
             await store.append(joinBytes([...frames, ...tail]));
         });
     }
@@ -219,24 +305,19 @@ export class PipelineLibrary {
         return this.writes = this.writes.then(run).catch(() => { stats.writeErrors++; });
     }
 
-    private request(desc: GPURenderPipelineDescriptor, layout: NamedText, vertex: NamedText, fragment: NamedText | null): GPURenderPipeline | null {
-        const { layout: _layout, label: _label, vertex: { module: _vs, ...vertexState }, fragment: fragmentDesc, ...fixed } = desc;
-        const state: PipelineSpec["state"] = { ...fixed, vertex: vertexState };
-        if (fragmentDesc) {
-            const { module: _fs, ...fragmentState } = fragmentDesc;
-            state.fragment = fragmentState;
-        }
-        const spec = JSON.stringify({ layout: layout.key, vertex: vertex.key, fragment: fragment?.key ?? null, state } satisfies PipelineSpec);
-        const key = contentKey(spec);
+    private request(desc: GPURenderPipelineDescriptor, texts: DescriptorTexts): GPURenderPipeline | null {
+        const spec = pipelineSpec(desc, texts), key = contentKey(spec), source = this.sources.get(desc);
+        const named = source ? sourceSpec(source) : spec, name = source ? contentKey(named) : key;
         const ready = this.built.get(key) ?? null;
         if (!this.requested.has(key)) {
-            this.requested.add(key);
+            this.requested.add(key).add(name);
+            this.asked++;
             if (ready) this.stats.ready++;
-            else if (this.pipelines.has(key)) this.stats.late++;
+            else if (this.pipelines.has(name) || this.pipelines.has(key)) this.stats.late++;
             else this.stats.fresh++;
         }
-        this.record(key, spec, [layout, vertex, fragment]);
-        const asked = this.requested.size;
+        this.record(name, named, source ? [source.program, source.vertex, source.fragment] : texts);
+        const asked = this.asked;
         if (!this.gaveUp && this.stats.known > 0 && asked >= OUTDATED_FROM && 4 * (asked - this.stats.fresh) < asked) this.giveUpUnused();
         return ready;
     }
@@ -247,28 +328,31 @@ export class PipelineLibrary {
         this.gaveUp = true;
         this.queue = [];
         this.next = 0;
+        this.idle.clear();
         for (const key of this.pipelines.keys()) {
             if (this.recorded.has(key)) continue;
             this.pipelines.delete(key);
-            this.built.delete(key);
             this.stats.outdated++;
         }
+        for (const key of this.built.keys()) if (!this.requested.has(key)) this.built.delete(key);
         this.session += KEEP_SESSIONS;
         this.sessionWritten = false;
         this.newUses = [...this.recorded];
     }
 
-    private record(key: string, spec: string, texts: Array<NamedText | null>): void {
+    private record(key: string, spec: string, texts: ReadonlyArray<NamedText | null>): void {
         if (this.recorded.has(key)) return;
-        if (!this.pipelines.has(key)) {
+        if (!this.logged.has(key)) {
             // Only this session's count: an update can replace every shader, and what the log holds of
             // the old ones must not keep the new ones out. open() trims the log, newest first.
             if (this.recorded.size >= MAX_PIPELINES) return;
+            this.logged.add(key);
             this.pipelines.set(key, { spec });
             this.newPipelines.push(key);
             for (const text of texts) {
-                if (!text || this.texts.has(text.key)) continue;
-                this.texts.set(text.key, text.text);
+                if (!text || this.logged.has(text.key)) continue;
+                this.logged.add(text.key);
+                if (!this.texts.has(text.key)) this.texts.set(text.key, text.text);
                 this.newTexts.push(text.key);
             }
         }
@@ -283,36 +367,36 @@ export class PipelineLibrary {
         while (this.inFlight < MAX_IN_FLIGHT && this.next < this.queue.length) {
             const key = this.queue[this.next++]!;
             if (this.requested.has(key)) continue;
+            const spec = JSON.parse(this.pipelines.get(key)!.spec) as PipelineSpec | PipelineSource;
+            if ("api" in spec && !this.makers.has(spec.api)) {
+                const waiting = this.idle.get(spec.api);
+                if (waiting) waiting.push(key);
+                else this.idle.set(spec.api, [key]);
+                continue;
+            }
             this.inFlight++;
-            void this.prebuild(device, key, this.stats).finally(() => { this.inFlight--; this.pump(); });
+            void this.prebuild(device, key, spec, this.stats).finally(() => { this.inFlight--; this.pump(); });
         }
         if (this.inFlight === 0) {
             this.modulesByKey.clear();
             this.layoutsByKey.clear();
+            for (const maker of this.makers.values()) maker.rest();
         }
     }
 
-    private async prebuild(device: DeviceCalls, key: string, stats: PipelineLibraryStats): Promise<void> {
+    private async prebuild(device: DeviceCalls, key: string, spec: PipelineSpec | PipelineSource, stats: PipelineLibraryStats): Promise<void> {
         try {
-            const spec = JSON.parse(this.pipelines.get(key)!.spec) as PipelineSpec;
-            const create = <T>(name: string, make: (text: string) => T): Promise<T> =>
-                this.text(name).then((text) => scoped(device, () => make(text)));
-            const module = (name: string) => this.modulesByKey.get(name, () => create(name, (code) => device.createShaderModule({ code })));
-            let layoutReady = this.layoutsByKey.get(spec.layout);
-            if (!layoutReady) this.layoutsByKey.set(spec.layout, layoutReady = create(spec.layout, (text) => device.createPipelineLayout({
-                bindGroupLayouts: (JSON.parse(text) as Array<GPUBindGroupLayoutEntry[] | null>)
-                    .map((entries) => entries && device.createBindGroupLayout({ entries })),
-            })));
-            const [layout, vertex, fragment] = await Promise.all([
-                layoutReady,
-                module(spec.vertex), spec.fragment === null ? null : module(spec.fragment),
-            ]);
-            if (this.device !== device || stats !== this.stats || this.requested.has(key)) return;
+            const stale = (): boolean => this.device !== device || stats !== this.stats || this.requested.has(key);
+            const desc = "api" in spec ? await this.fromSource(device, spec, stats, stale) : await this.fromSpec(device, spec);
+            if (!desc || stale()) return;
+            if ("api" in spec) {
+                const made = this.specOf(desc);
+                if (made === null) throw new Error("a source made a pipeline of foreign objects");
+                key = contentKey(made);
+                if (this.requested.has(key) || this.built.has(key)) return;
+            }
             const started = performance.now();
-            const pipeline = await device.createRenderPipelineAsync({
-                ...spec.state, layout, vertex: { ...spec.state.vertex, module: vertex },
-                fragment: fragment && spec.state.fragment ? { ...spec.state.fragment, module: fragment } : undefined,
-            });
+            const pipeline = await device.createRenderPipelineAsync(desc);
             if (this.device !== device || stats !== this.stats) return;
             this.built.set(key, pipeline);
             stats.built++;
@@ -323,6 +407,39 @@ export class PipelineLibrary {
         }
     }
 
+    private async fromSource(device: DeviceCalls, source: PipelineSource, stats: PipelineLibraryStats, stale: () => boolean): Promise<GPURenderPipelineDescriptor | null> {
+        const [program, vertex, fragment] = await Promise.all([
+            this.text(source.program), this.text(source.vertex), source.fragment === null ? null : this.text(source.fragment),
+        ]);
+        const maker = this.makers.get(source.api);
+        if (!maker || stale()) return null;
+        const started = performance.now();
+        try {
+            return scoped(device, () => maker.make(source, { program, vertex, fragment }));
+        } finally {
+            stats.makeMs += performance.now() - started;
+        }
+    }
+
+    private async fromSpec(device: DeviceCalls, spec: PipelineSpec): Promise<GPURenderPipelineDescriptor> {
+        const create = <T>(name: string, make: (text: string) => T): Promise<T> =>
+            this.text(name).then((text) => scoped(device, () => make(text)));
+        const module = (name: string) => this.modulesByKey.get(name, () => create(name, (code) => device.createShaderModule({ code })));
+        let layoutReady = this.layoutsByKey.get(spec.layout);
+        if (!layoutReady) this.layoutsByKey.set(spec.layout, layoutReady = create(spec.layout, (text) => device.createPipelineLayout({
+            bindGroupLayouts: (JSON.parse(text) as Array<GPUBindGroupLayoutEntry[] | null>)
+                .map((entries) => entries && device.createBindGroupLayout({ entries })),
+        })));
+        const [layout, vertex, fragment] = await Promise.all([
+            layoutReady,
+            module(spec.vertex), spec.fragment === null ? null : module(spec.fragment),
+        ]);
+        return {
+            ...spec.state, layout, vertex: { ...spec.state.vertex, module: vertex },
+            fragment: fragment && spec.state.fragment ? { ...spec.state.fragment, module: fragment } : undefined,
+        };
+    }
+
     private async text(key: string): Promise<string> {
         const stored = this.texts.get(key);
         if (stored === undefined) throw new Error(`text ${key} is gone`);
@@ -330,6 +447,23 @@ export class PipelineLibrary {
         if (contentKey(text) !== key) throw new Error(`text ${key} is damaged`);
         return text;
     }
+}
+
+/** Layout, vertex and fragment module of a descriptor. */
+type DescriptorTexts = readonly [layout: NamedText, vertex: NamedText, fragment: NamedText | null];
+
+function pipelineSpec(desc: GPURenderPipelineDescriptor, [layout, vertex, fragment]: DescriptorTexts): string {
+    const { layout: _layout, label: _label, vertex: { module: _vs, ...vertexState }, fragment: fragmentDesc, ...fixed } = desc;
+    const state: PipelineSpec["state"] = { ...fixed, vertex: vertexState };
+    if (fragmentDesc) {
+        const { module: _fs, ...fragmentState } = fragmentDesc;
+        state.fragment = fragmentState;
+    }
+    return JSON.stringify({ layout: layout.key, vertex: vertex.key, fragment: fragment?.key ?? null, state } satisfies PipelineSpec);
+}
+
+function sourceSpec({ api, program, vertex, fragment, state }: TitlePipeline): string {
+    return JSON.stringify({ api, program: program.key, vertex: vertex.key, fragment: fragment?.key ?? null, state } satisfies PipelineSource);
 }
 
 /** Create an object whose validation error is ours to drop, not the device's uncaptured one. */

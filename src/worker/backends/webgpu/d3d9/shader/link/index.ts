@@ -83,18 +83,28 @@ export interface CompiledPs {
     analysis: PsAnalysis;
 }
 
+const bytecodes = new WeakMap<CompiledVs | CompiledPs, Uint32Array>();
+/** The tokens `shader` was compiled from. */
+export function shaderBytecode(shader: CompiledVs | CompiledPs): Uint32Array | undefined {
+    return bytecodes.get(shader);
+}
+function compiledFrom<T extends CompiledVs | CompiledPs>(tokens: Uint32Array, shader: T): T {
+    bytecodes.set(shader, tokens);
+    return shader;
+}
+
 export function compileVertexShader(tokens: Uint32Array): CompiledVs {
     const prog = inlineCalls(parseShader(tokens));
     if (prog.isPixelShader) throw new Error("Expected a vertex shader");
     if (!prog.terminated) throw new Error("Unterminated vertex shader bytecode");
-    return { prog, analysis: analyzeVs(prog) };
+    return compiledFrom(tokens, { prog, analysis: analyzeVs(prog) });
 }
 
 export function compilePixelShader(tokens: Uint32Array): CompiledPs {
     const prog = inlineCalls(parseShader(tokens));
     if (!prog.isPixelShader) throw new Error("Expected a pixel shader");
     if (!prog.terminated) throw new Error("Unterminated pixel shader bytecode");
-    return { prog, analysis: analyzePs(prog) };
+    return compiledFrom(tokens, { prog, analysis: analyzePs(prog) });
 }
 
 /**

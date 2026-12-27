@@ -263,8 +263,10 @@ far too much log output to grep. So the harness gives you structured views inste
   instant at which "did we tell the guest?" is answerable.
 - **Pipeline compiles.** A frame that first draws with new state waits for the driver to compile
   its shaders. The pipeline library remembers a title's pipelines (`pipelines-*.bin` in its
-  container) and builds them ahead in the next session. **`pipelineLibrary()`** reports, per GPU
-  device, how many it knows and has built, and what the title's requests found: `ready`, `late`
+  container) and builds them ahead in the next session. Direct3D 8 and 9 shader pipelines are kept as
+  the title's own shaders and state, which a bundle can bring along (`bun tools/harness.ts shaders`,
+  [bundles](bundles.md#shaders-built-ahead)). **`pipelineLibrary()`** reports, per GPU
+  device, how many it knows (`bundled`: from the bundle only) and has built, and what the title's requests found: `ready`, `late`
   (known, not built yet) or `fresh` (never seen). The last two were compiled inside a frame, so a
   hitch comparison needs both arms in the same state: `setWorkerFlag('__noPipelineLibrary', true)`
   before the load turns the library off. D3D9 pipelines the library does not have are built side by

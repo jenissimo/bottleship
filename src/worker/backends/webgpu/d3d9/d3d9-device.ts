@@ -8,6 +8,10 @@ import { GpuWriteLedger } from "../../../core/gpu/gpu-write-ledger";
 import { registerBackendQualitySupport } from "../shared/quality-capabilities";
 import { withShader, type PipelineRecipe } from "../shared/shader-modules";
 import type { PipelineBuild } from "./pipeline-builds";
+import { pipelineLibrary } from "../shared/pipeline-library";
+import {
+    linkTitleProgram, programRecipe, programVertexBuffers, titlePipeline, type ProgramLink, type TitleState,
+} from "./title-programs";
 import { EmulatorConfig } from "../../../core/emulator-config-manager";
 // Side-effect import: the surface-side device-loss observer. A pure-d3d9 title never loads the
 // ddraw executor, but its render targets and the texture-handle registry are the same objects.
@@ -114,7 +118,7 @@ import { recordGpuError } from "../../../core/gpu-error-log";
 import { D3DSWAPEFFECT_DISCARD, d3d9SwapEffectDiscardsBackBuffer, readD3d9SwapEffect } from "../../../modules/d3d9/presentation-params";
 import { statsOverlay } from "../../../core/stats-overlay";
 import {
-    compileVertexShader, compilePixelShader, linkProgram, computeCubeMask, computeVolumeMask,
+    compileVertexShader, compilePixelShader, computeCubeMask, computeVolumeMask,
     computeVertexVolumeMask,
     CompiledVs, CompiledPs, LinkResult, RawVertexElement, PROG_BIND,
 } from "./shader";
@@ -2670,11 +2674,17 @@ export class D3D9Device {
         return tokens;
     }
 
+    /** The device that draws, not the front that records for it, knows the title's pipelines. */
+    private buildProgramsAhead(): void {
+        if (this.role !== "front") this.backendExecutor.buildProgramsAhead("d3d9", (shader) => this.packedConstantsOf(shader));
+    }
+
     createVertexShader(bytecodePtr: number, mem: Uint8Array): { hr: number; handle: number; bytecode: Uint32Array } {
         return this.createVertexShaderFromTokens(this.captureShaderTokens(bytecodePtr, mem));
     }
 
     createVertexShaderFromTokens(bytecode: Uint32Array): { hr: number; handle: number; bytecode: Uint32Array } {
+        this.buildProgramsAhead();
         try {
             if (bytecode.length === 0) throw new Error("shader bytecode has no END token");
             const compiled = compileVertexShader(bytecode);
@@ -2701,6 +2711,7 @@ export class D3D9Device {
     }
 
     createPixelShaderFromTokens(bytecode: Uint32Array): { hr: number; handle: number; bytecode: Uint32Array } {
+        this.buildProgramsAhead();
         try {
             if (bytecode.length === 0) throw new Error("shader bytecode has no END token");
             const compiled = compilePixelShader(bytecode);
@@ -11202,7 +11213,7 @@ export class D3D9Device {
                 this.pipelineBuild(gpuDevice, withShader(recipe, shaderModule), null, "ffp-pipeline"),
                 hasTexture, false, ffpStageCount,
                 layoutStrides(vertexBuffers), layoutAttributeEnds(vertexBuffers), undefined, cubeMask,
-                { recipe, source: countingSource });
+                { recipe, source: countingSource, title: null });
             d3d9NoteFfpSamplerDims(cubeMask);
             this.pipelineCache.set(cacheKey, pipelineId);
             return pipelineId;
@@ -11691,7 +11702,9 @@ export class D3D9Device {
         try {
             const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, packedConstants: this.packedConstantsOf(vs), packedPixelConstants: ps && this.packedConstantsOf(ps) });
+            const program: ProgramLink = { declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets };
+            const packing = (shader: CompiledVs | CompiledPs) => this.packedConstantsOf(shader);
+            const link = linkTitleProgram(program, vs, ps, packing);
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -11719,24 +11732,14 @@ export class D3D9Device {
                 if (cullD3D === D3DCULL_CW) cullMode = "front";
                 else if (cullD3D === D3DCULL_CCW) cullMode = "back";
             }
-            // One layout per stream the declaration spans. A declaration addresses its elements
-            // as (stream, offset) and each stream steps by ITS OWN stride, so folding them into
-            // a single slot-0 layout reads every non-zero stream's attributes out of stream 0 —
-            // and sizes the draw against the wrong stride, which WebGPU rejects (invalidating
-            // the whole frame's command buffer, not just the draw).
-            const buffers: (GPUVertexBufferLayout | null)[] = applyStepModes(streamStrides
-                ? link.vertexBuffers
-                : [{
-                    arrayStride: (stride && stride > 0) ? stride : link.arrayStride,
-                    attributes: link.vertexAttributes,
-                }], this.streams.freq);
+            // A draw sized against the wrong stride is one WebGPU rejects, and the whole frame's
+            // command buffer with it.
+            const buffers = programVertexBuffers(program, link, this.streams.freq);
             if (!validateWebGpuVertexBufferStrides(buffers, "programmable")) return -1;
             const depthStencil = buildDepthStencilState(this.activeDepthTargetFormat(), this.getRS, depthBias);
             pair.pipelineState = { colorTargets, vertexBuffers: buffers, depthStencil };
-            const recipe: PipelineRecipe = {
-                layout: pipelineLayout,
-                vertex: { entryPoint: "vs_main", buffers },
-                fragment: { entryPoint: "fs_main", targets: colorTargets },
+            const state: TitleState = {
+                targets: colorTargets,
                 primitive: {
                     topology, frontFace: "cw", cullMode,
                     ...(topology === "triangle-strip" ? { stripIndexFormat: "uint16" as const } : {}),
@@ -11747,22 +11750,25 @@ export class D3D9Device {
                 },
                 depthStencil,
             };
+            const recipe = programRecipe(pipelineLayout, buffers, state);
+            const descriptor = withShader(recipe, module);
+            const screen = this.renderTargetIndices[0] === null ? this.backend.getFormat() : null;
+            const instanced = buffers.flatMap((buffer, stream) => buffer?.stepMode === "instance" ? [stream] : []);
+            const title = diagnostic ? null : titlePipeline("d3d9", { link: program, instanced }, vs, ps, state, screen);
+            if (title) pipelineLibrary.rememberSource(descriptor, title);
             pair.build = "built";
             const pipelineId = this.backendExecutor.registerPipeline(
-                this.pipelineBuild(gpuDevice, withShader(recipe, module), pair, `programmable-pipeline:${pair.handle}`),
+                this.pipelineBuild(gpuDevice, descriptor, pair, `programmable-pipeline:${pair.handle}`),
                 link.hasTexture, true, 1, layoutStrides(buffers), layoutAttributeEnds(buffers), arenaIdentity, 0,
-                { recipe, source: link.wgsl });
+                { recipe, source: link.wgsl, title });
             // Exact programmable MegaBatch variant. A new shader stage costs the driver tens of
             // milliseconds, so it is built for the first arena run that would draw with it; the
             // inputs are captured here because GPURenderPipeline is opaque and cannot be cloned.
-            const hasInstanceRateStream = buffers.some(buffer => buffer?.stepMode === "instance");
-            if (!diagnostic && !preTransformed && !pointExpansion && !hasInstanceRateStream
+            if (!diagnostic && !preTransformed && !pointExpansion && instanced.length === 0
                 && !vs.analysis.readsIntegerBooleanBank) {
-                const megaOptions: Parameters<typeof linkProgram>[0] = {
-                    vs, ps, declElements, streamStride: stride, streamStrides: streamStrides?.slice() ?? null, alphaTest,
-                    cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers: new Map(comparisonSamplers), samplerStates,
-                    projectedStages, ffpStageCount: hybridStages || undefined,
-                    pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, vsConstantMode: "instance-storage",
+                const megaProgram: ProgramLink = {
+                    ...program, streamStrides: streamStrides?.slice() ?? null, comparisonSamplers: new Map(comparisonSamplers),
+                    vsConstantMode: "instance-storage",
                 };
                 this.backendExecutor.deferMegaBatchPipeline(pipelineId, (attach) => {
                     // MegaBatch is an optional companion to the exact programmable pipeline.
@@ -11772,7 +11778,7 @@ export class D3D9Device {
                         Logger.warn(LogCategory.D3D9, `[D3D9] MegaBatch variant unavailable: ${error}`);
                     };
                     try {
-                        const megaLink = linkProgram(megaOptions);
+                        const megaLink = linkTitleProgram(megaProgram, vs, ps, packing);
                         if (megaLink.interpolantBudgetExceeded || megaLink.vsStorageSlotBytes <= 0) return;
                         const module = gpuDevice.createShaderModule({ code: megaLink.wgsl });
                         this.observeShaderCompilation(module, null, `programmable-megabatch:${pair.handle}`);
@@ -11781,6 +11787,8 @@ export class D3D9Device {
                             megaLink.volumeMask, megaLink.vertexVolumeMask, true,
                         );
                         const megaDescriptor = withShader({ ...recipe, layout: megaLayout.pipelineLayout }, module);
+                        const megaTitle = titlePipeline("d3d9", { link: megaProgram }, vs, ps, state, screen);
+                        if (megaTitle) pipelineLibrary.rememberSource(megaDescriptor, megaTitle);
                         const slotBytes = megaLink.vsStorageSlotBytes;
                         if (this.backendExecutor.buildsPipelinesLater()) {
                             gpuDevice.createRenderPipelineAsync(megaDescriptor)

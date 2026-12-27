@@ -201,6 +201,24 @@ bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
 [Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in
 the settings of a library game.
+
+### Shaders built ahead
+
+A Direct3D 8 or 9 game says which shaders it needs at the draw that needs them, and compiling them
+there holds up the frame. BottleShip remembers them and builds them ahead from the second start on.
+A bundle can bring the list, so that the first start is smooth too:
+
+```sh
+# play through what a player will see, at the settings of the bundle, then with the game still running:
+bun tools/harness.ts shaders shaders.bin
+bun tools/wgb.ts shaders game.wgb shaders.bin   # add it; without a list, say what the bundle has
+```
+
+The list holds the game's own shaders and the state it drew with, not compiled code: browsers do not
+hand that out, and it would fit one graphics card and driver. Each player's machine compiles it, in
+the background while the game starts and loads. The list stays valid for later versions of
+BottleShip. Several lists add up, so record one per level or per quality setting if you like. The
+harness names what a run found ready: `pipelineLibrary()` in [the harness guide](harness.md).
 ## Bringing your own game
 
 `manifest.emulator.graphicsAdapter` selects the virtual adapter identity exposed by
