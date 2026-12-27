@@ -40,6 +40,16 @@ const TOUCH_GRANULE = 64 * 1024;
  *  interleaves more files than this loses readahead accuracy, never correctness. */
 const MAX_ENTRY_STATES = 32;
 
+/** How far the replay of an earlier session's read order runs ahead of the guest, and in
+ *  how many requests of at most how many bytes. */
+const REPLAY_AHEAD_BYTES = 16 * 1024 * 1024;
+const REPLAY_RUNS = 4;
+const REPLAY_RUN_BYTES = 1024 * 1024;
+/** The window after a change of direction; it doubles with every read that follows the order. */
+const REPLAY_FIRST_BLOCKS = 4;
+/** Longest order that is recorded: 256 KiB on disk. */
+const REPLAY_MOST_BLOCKS = 64 * 1024;
+
 /** Default block granularity. Matches the msvcrt getc refill chunk (256 KiB),
  *  which is a good amortization point for async fault-ins. */
 const DEFAULT_BLOCK_SIZE = 256 * 1024;
@@ -146,6 +156,7 @@ export class CachedSource implements ZipSource {
     /** Background prefetch runs issued (the overlap work that keeps getc off the
      *  blocking path). */
     private _prefetchRuns = 0;
+    private _replayRuns = 0;
 
     // ---- cursor hint (see ReadHint) ----
     /**
@@ -168,6 +179,22 @@ export class CachedSource implements ZipSource {
      *  bought at the price of the bytes actually needed. */
     private hintSequential: boolean | null = null;
 
+    // ---- read order of an earlier session (see replayReadOrder) ----
+    /** Blocks in the order this session needed them, again when they had been evicted. */
+    private readonly reads: number[] = [];
+    private readonly wasRead: Uint8Array;
+    private learned = new Uint32Array(0);
+    /** Block -> its first place in `learned`; place -> the next one of the same block, or 0. */
+    private readonly learnedAt = new Map<number, number>();
+    private nextSame = new Uint32Array(0);
+    /** The guest is before this place, and `replayNext`..`replayEnd` is still to be fetched. */
+    private replayCursor = 0;
+    private replayNext = 0;
+    private replayEnd = 0;
+    private replayWindow = REPLAY_FIRST_BLOCKS;
+    private strayAt = -1;
+    private replayRuns = 0;
+    private readonly replayPending = new Set<number>();
     /** One bit per TOUCH_GRANULE, set when bytes are DELIVERED to a caller. */
     private readonly touched: Uint8Array;
     private _touchedGranules = 0;
@@ -208,6 +235,7 @@ export class CachedSource implements ZipSource {
         this.access = opts.recordProfile ? [] : null;
         this.syncFaultCapable = typeof inner.readRangeSync === "function" && inner.syncFaultCapable !== false;
         this.touched = new Uint8Array(Math.ceil(Math.max(1, this.size) / TOUCH_GRANULE / 8));
+        this.wasRead = new Uint8Array(Math.ceil(this.size / this.blockSize));
     }
 
     // ---- ZipSource ----
@@ -233,8 +261,10 @@ export class CachedSource implements ZipSource {
         // Resolve every covering block, holding direct references so assembly is
         // immune to eviction that a later insert may trigger.
         const datas: Uint8Array[] = [];
+        let place = -1;
         for (let b = first; b <= last; b++) {
             let data = this.blocks.get(b);
+            const missed = !data;
             if (data) {
                 this.touch(b);
             } else {
@@ -243,6 +273,7 @@ export class CachedSource implements ZipSource {
                 if (!buf) { this._syncMisses++; return null; }
                 data = buf;
             }
+            if (!hint?.speculative) place = Math.max(place, this.noteRead(b, missed));
             this.prefetchedUnread.delete(b);
             this.readaheadUnread.delete(b);
             datas.push(data);
@@ -251,6 +282,7 @@ export class CachedSource implements ZipSource {
         const out = this.assemble(datas, first, last, s, e);
         this._syncHits++;
         this.markTouched(s, e, hint);
+        this.followOrder(place);
         // Advance the read cursor and top the prefetch pipeline back up — done on
         // resident HITS too, so a sequential scan through already-prefetched blocks
         // keeps the window full instead of draining until the next cold fault.
@@ -269,6 +301,11 @@ export class CachedSource implements ZipSource {
         const first = Math.floor(s / this.blockSize);
         const last = Math.floor((e - 1) / this.blockSize);
         if (hint) this.noteHint(hint, first);
+        if (!hint?.speculative) {
+            let place = -1;
+            for (let b = first; b <= last; b++) place = Math.max(place, this.noteRead(b, !this.blocks.has(b)));
+            this.followOrder(place);
+        }
 
         // Hold direct references to every covering block's bytes so assembly is
         // immune to eviction that may happen as later blocks are inserted.
@@ -300,7 +337,7 @@ export class CachedSource implements ZipSource {
 
     stats(): {
         syncHits: number; syncMisses: number; faults: number; blockingFaults: number;
-        prefetchRuns: number; residentBytes: number; blocks: number;
+        prefetchRuns: number; replayRuns: number; residentBytes: number; blocks: number;
         uniqueTouchedBytes: number; touchGranuleBytes: number; prefetchEvictedUnreadBytes: number;
         blockSize: number;
         faultBlocksAsked: number; faultBlocksReadahead: number;
@@ -313,6 +350,7 @@ export class CachedSource implements ZipSource {
             faults: this._faults,
             blockingFaults: this._blockingFaults,
             prefetchRuns: this._prefetchRuns,
+            replayRuns: this._replayRuns,
             residentBytes: this.residentBytes,
             blocks: this.blocks.size,
             /** Distinct bytes ever DELIVERED to a caller, rounded up to TOUCH_GRANULE.
@@ -368,6 +406,95 @@ export class CachedSource implements ZipSource {
         this.hintEntryEnd = hint.entryEnd;
         this.current = st;
         this.hintSequential = hint.sequential;
+    }
+
+    get isClosed(): boolean { return this.closed; }
+    get readCount(): number { return this.reads.length; }
+
+    /**
+     * Read ahead along the order in which an earlier session needed the blocks. A game
+     * loads the same files in the same order at every start, but jumps between files, so
+     * the sequential window never sees the next read coming and this order does.
+     */
+    replayReadOrder(order: Uint32Array): void {
+        this.learned = order.filter(b => b < this.wasRead.length);
+        this.learnedAt.clear();
+        this.nextSame = new Uint32Array(this.learned.length);
+        for (let at = this.learned.length - 1; at >= 0; at--) {
+            this.nextSame[at] = this.learnedAt.get(this.learned[at]!) ?? 0;
+            this.learnedAt.set(this.learned[at]!, at);
+        }
+        this.replayCursor = this.replayNext = this.replayEnd = 0;
+        this.replayWindow = REPLAY_FIRST_BLOCKS;
+        this.strayAt = -1;
+    }
+
+    /** This session's order, then what an earlier one read and this one has not reached. */
+    readOrder(): Uint32Array {
+        const rest = this.learned.filter(b => !this.wasRead[b]);
+        const order = new Uint32Array(this.reads.length + rest.length);
+        order.set(this.reads);
+        order.set(rest, this.reads.length);
+        return order.subarray(0, REPLAY_MOST_BLOCKS);
+    }
+
+    /** Record that the guest needs block `b`; answers its place in the learned order, or -1. */
+    private noteRead(b: number, missed: boolean): number {
+        // A block the replay brought back counts as needed again, or the next order would lack it.
+        if (this.wasRead[b] && !missed && !this.prefetchedUnread.has(b)) return -1;
+        this.wasRead[b] = 1;
+        if (this.reads.length < REPLAY_MOST_BLOCKS) this.reads.push(b);
+        let place = this.learnedAt.get(b) ?? -1;
+        while (place >= 0 && place < this.replayCursor && this.nextSame[place]) place = this.nextSame[place]!;
+        return place;
+    }
+    /** The guest needed the block at place `at` of the order: move the window along. */
+    private followOrder(at: number): void {
+        if (at < 0) return;
+        const most = Math.ceil(Math.min(REPLAY_AHEAD_BYTES, this.maxBytes / 4) / this.blockSize);
+        if (at < this.replayCursor - most || at >= this.replayCursor + 2 * most) {
+            // One read elsewhere is another thread or a detour. Two close together are the new
+            // way, and the window grows only as far as the guest really follows it.
+            const alone = this.strayAt < 0 || Math.abs(at - this.strayAt) > most;
+            this.strayAt = at;
+            if (alone) return;
+            this.replayCursor = this.replayNext = at + 1;
+            this.replayWindow = REPLAY_FIRST_BLOCKS;
+        } else {
+            this.replayCursor = Math.max(this.replayCursor, at + 1);
+            this.replayWindow = Math.min(most, this.replayWindow * 2);
+        }
+        this.replayNext = Math.max(this.replayNext, this.replayCursor);
+        this.replayEnd = Math.min(this.learned.length, this.replayCursor + this.replayWindow);
+        this.pumpReplay();
+    }
+    private pumpReplay(): void {
+        const wanted = (b: number | undefined): boolean =>
+            b !== undefined && !this.blocks.has(b) && !this.replayPending.has(b);
+        const runBlocks = Math.max(1, Math.floor(REPLAY_RUN_BYTES / this.blockSize));
+        while (!this.closed && this.replayRuns < REPLAY_RUNS && this.replayNext < this.replayEnd) {
+            const b = this.learned[this.replayNext++]!;
+            if (!wanted(b)) continue;
+            let end = b;
+            while (end - b + 1 < runBlocks && this.replayNext < this.replayEnd
+                && this.learned[this.replayNext] === end + 1 && wanted(end + 1)) { end++; this.replayNext++; }
+            const start = b * this.blockSize, stop = Math.min(this.size, (end + 1) * this.blockSize);
+            for (let rb = b; rb <= end; rb++) this.replayPending.add(rb);
+            this.replayRuns++;
+            this._faults++;
+            this._replayRuns++;
+            this.inner.readRange(start, stop, { entryStart: start, entryEnd: stop, cursor: start, sequential: false, speculative: true })
+                .then(buf => {
+                    this.insertRun(b, end, buf);
+                    for (let rb = b; rb <= end; rb++) if (this.blocks.has(rb)) this.prefetchedUnread.add(rb);
+                })
+                .catch(() => { /* the guest's own read asks again */ })
+                .finally(() => {
+                    for (let rb = b; rb <= end; rb++) this.replayPending.delete(rb);
+                    this.replayRuns--;
+                    this.pumpReplay();
+                });
+        }
     }
 
     setProfilePhase(phase: string): void { this.profilePhase = phase; }
@@ -520,6 +647,8 @@ export class CachedSource implements ZipSource {
         // A hinting caller that says it is not scanning gets no speculation: NT reads
         // ahead off the file object's own sequential state for the same reason.
         if (this.hintSequential === false) return;
+        // Where the replay knows what comes next, this window only pushes other blocks out.
+        if (this.learnedAt.has(this.readCursorBlock)) return;
         const lastBlock = this.lastBlockFor(this.currentHint());
         const windowEnd = this.readCursorBlock + this.prefetchAhead * this.prefetchDepthRuns;
 
