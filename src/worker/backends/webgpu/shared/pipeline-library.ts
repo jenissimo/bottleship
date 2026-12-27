@@ -12,7 +12,7 @@
  * createRenderPipelineAsync, a few at a time and in the order the title last needed them, and a
  * synchronous request for one of them is answered with the finished object. A request it cannot
  * answer goes to the device unchanged, so the library decides only when a pipeline is compiled,
- * never which one.
+ * never which one. While the device builds one of those the library starts none of its own.
  */
 
 import { deflate, inflate } from "../../../savestate/chunk-store";
@@ -30,6 +30,9 @@ const KEEP_SESSIONS = 16;
 const MAX_PIPELINES = 4096;
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 const FLUSH_DELAY_MS = 4000;
+/** From this many distinct requests on, a session of which the log knows less than a quarter has
+ *  outdated it: an update changed the text of the shaders. */
+const OUTDATED_FROM = 256;
 
 /** A shader module's or a pipeline layout's text, hashed when first needed. */
 class NamedText {
@@ -53,12 +56,15 @@ export interface PipelineLibraryStats {
     ready: number;
     late: number;
     fresh: number;
+    /** Known ones given up because the title hardly asked for any. */
+    outdated: number;
     logBytes: number;
     writeErrors: number;
 }
 
 const emptyStats = (): PipelineLibraryStats => ({
-    title: null, known: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, ready: 0, late: 0, fresh: 0, logBytes: 0, writeErrors: 0,
+    title: null, known: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
+    logBytes: 0, writeErrors: 0,
 });
 
 export class PipelineLibrary {
@@ -67,6 +73,7 @@ export class PipelineLibrary {
     private stats = emptyStats();
     private store: LibraryStore | null = null;
     private session = 0;
+    private gaveUp = false;
 
     /** Known texts and pipelines: deflated from the log, plain from this session. */
     private texts = new Map<string, Uint8Array | string>();
@@ -76,6 +83,8 @@ export class PipelineLibrary {
     private device: DeviceCalls | null = null;
     private next = 0;
     private inFlight = 0;
+    /** The title's own builds that the device is at. */
+    private awaited = 0;
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
     private modulesByKey = new RecentModules<Promise<GPUShaderModule>>();
@@ -127,7 +136,17 @@ export class PipelineLibrary {
             return layout && vertex && fragment !== undefined ? this.request(desc, layout, vertex, fragment) : null;
         };
         device.createRenderPipeline = (desc) => request(desc) ?? calls.createRenderPipeline(desc);
-        device.createRenderPipelineAsync = async (desc) => request(desc) ?? await calls.createRenderPipelineAsync(desc);
+        device.createRenderPipelineAsync = async (desc) => {
+            const ready = request(desc);
+            if (ready) return ready;
+            this.awaited++;
+            try {
+                return await calls.createRenderPipelineAsync(desc);
+            } finally {
+                this.awaited--;
+                this.pump();
+            }
+        };
 
         this.device = calls;
         this.built.clear();
@@ -148,6 +167,7 @@ export class PipelineLibrary {
         this.store = this.title === null ? null : store ?? opfsLibraryStore(this.title, role);
         this.session = 1;
         this.sessionWritten = false;
+        this.gaveUp = false;
         this.texts.clear();
         this.pipelines.clear();
         this.recorded.clear();
@@ -216,13 +236,34 @@ export class PipelineLibrary {
             else this.stats.fresh++;
         }
         this.record(key, spec, [layout, vertex, fragment]);
+        const asked = this.requested.size;
+        if (!this.gaveUp && this.stats.known > 0 && asked >= OUTDATED_FROM && 4 * (asked - this.stats.fresh) < asked) this.giveUpUnused();
         return ready;
+    }
+
+    /** Stop building what this title no longer asks for. The jump in the session's number makes the
+     *  next open() drop it from the log. */
+    private giveUpUnused(): void {
+        this.gaveUp = true;
+        this.queue = [];
+        this.next = 0;
+        for (const key of this.pipelines.keys()) {
+            if (this.recorded.has(key)) continue;
+            this.pipelines.delete(key);
+            this.built.delete(key);
+            this.stats.outdated++;
+        }
+        this.session += KEEP_SESSIONS;
+        this.sessionWritten = false;
+        this.newUses = [...this.recorded];
     }
 
     private record(key: string, spec: string, texts: Array<NamedText | null>): void {
         if (this.recorded.has(key)) return;
         if (!this.pipelines.has(key)) {
-            if (this.pipelines.size >= MAX_PIPELINES) return;
+            // Only this session's count: an update can replace every shader, and what the log holds of
+            // the old ones must not keep the new ones out. open() trims the log, newest first.
+            if (this.recorded.size >= MAX_PIPELINES) return;
             this.pipelines.set(key, { spec });
             this.newPipelines.push(key);
             for (const text of texts) {
@@ -238,7 +279,7 @@ export class PipelineLibrary {
 
     private pump(): void {
         const device = this.device;
-        if (!device || this.title === null) return;
+        if (!device || this.title === null || this.awaited > 0) return;
         while (this.inFlight < MAX_IN_FLIGHT && this.next < this.queue.length) {
             const key = this.queue[this.next++]!;
             if (this.requested.has(key)) continue;

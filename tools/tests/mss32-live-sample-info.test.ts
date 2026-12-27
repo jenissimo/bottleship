@@ -5,7 +5,7 @@ import { createSampleBufferExports } from "../../src/worker/modules/mss32/sample
 import { decodeAudioFile } from "../../src/worker/modules/mss32/audio-decode";
 import { updateEmulatorState, resetMssRingBuffers } from "../../src/worker/modules/mss32/playback-engine";
 import type { MSSSample } from "../../src/worker/modules/mss32/types";
-import { CTRL_BLOCK_BYTES, CTRL_FREQUENCY, getCtrl } from "../../src/audio/audio-ring-buffer";
+import { CTRL_BLOCK_BYTES, CTRL_FREQUENCY, CTRL_LOOP_START_FRAME, CTRL_LOOP_END_FRAME, getCtrl } from "../../src/audio/audio-ring-buffer";
 
 const HANDLE = 0x400, INFO = 0x800, DATA = 0x2000, FRAMES = 64;
 let memory: Uint8Array, ctx: MSSContext, sample: MSSSample, oldSelf: PropertyDescriptor | undefined;
@@ -160,5 +160,71 @@ describe("AIL_set_sample_info voices read the application's buffer", () => {
         updateEmulatorState(ctx);
         expect(ringFloats()[10]).toBeCloseTo(1000 / 32768, 6);
         expect(sample.fileData![0]).toBe(82);
+    });
+});
+
+describe("Miles loop block offsets address the source data", () => {
+    const BLOCK = 36, BLOCK_FRAMES = 1 + (BLOCK - 4) * 2, BLOCKS = 6;
+    const loop = () => {
+        const sab = rings.get(sample.id)!;
+        return [getCtrl(sab, CTRL_LOOP_START_FRAME), getCtrl(sab, CTRL_LOOP_END_FRAME)];
+    };
+    const setLoop = (start: number, end: number) => {
+        call("_AIL_set_sample_loop_block@12", [HANDLE, start, end]);
+        return loop();
+    };
+
+    function writeImaWave(seed: number): void {
+        const v = new DataView(memory.buffer);
+        memory.fill(seed, DATA, DATA + 44 + BLOCK * BLOCKS);
+        [0x46464952, 36 + BLOCK * BLOCKS, 0x45564157, 0x20746d66, 16, 0x10011, 22050,
+            Math.floor(22050 * BLOCK / BLOCK_FRAMES), BLOCK | 4 << 16, 0x61746164, BLOCK * BLOCKS]
+            .forEach((word, i) => v.setUint32(DATA + i * 4, word, true));
+    }
+
+    function startLooping(): void {
+        expect(call("_AIL_set_sample_file@12", [HANDLE, DATA, 0])).toBe(1);
+        call("_AIL_set_sample_loop_count@8", [HANDLE, 0]);
+        call("_AIL_start_sample@4", [HANDLE]);
+        expect(sample.decodedData!.length).toBe(BLOCKS * BLOCK_FRAMES);
+    }
+
+    test("an ADPCM voice loops the same frames on first decode and on cache reuse", () => {
+        writeImaWave(0x21);
+        startLooping();
+        const decoded = sample.decodedData;
+        for (let pass = 0; pass < 2; pass++) {
+            expect(loop()).toEqual([0, 0]);
+            expect(setLoop(0, BLOCK * 5)).toEqual([0, BLOCK_FRAMES * 5]);
+            expect(setLoop(BLOCK * 2, BLOCK * 5 + 10)).toEqual([BLOCK_FRAMES * 2, BLOCK_FRAMES * 5 + 13]);
+            expect(setLoop(BLOCK + 20, -1)).toEqual([BLOCK_FRAMES * 2, 0]);
+            expect(setLoop(0, -1)).toEqual([0, 0]);
+            startLooping();
+            expect(sample.decodedData).toBe(decoded);
+        }
+    });
+
+    test("ADPCM sample info uses its declared block size", () => {
+        writeImaWave(0x32);
+        const v = new DataView(memory.buffer);
+        v.setInt32(INFO, 5, true);
+        v.setUint32(INFO + 4, DATA + 44, true);
+        v.setUint32(INFO + 8, BLOCK * BLOCKS, true);
+        v.setInt32(INFO + 16, 4, true);
+        v.setUint32(INFO + 28, BLOCK, true);
+        expect(call("_AIL_set_sample_info@8", [HANDLE, INFO])).toBe(1);
+        call("_AIL_set_sample_loop_count@8", [HANDLE, 0]);
+        call("_AIL_start_sample@4", [HANDLE]);
+        expect(setLoop(BLOCK, BLOCK * 4)).toEqual([BLOCK_FRAMES, BLOCK_FRAMES * 4]);
+    });
+
+    test("PCM offsets stay frame offsets", () => {
+        writeWave(22050);
+        expect(call("_AIL_set_sample_file@12", [HANDLE, DATA, 0])).toBe(1);
+        call("_AIL_set_sample_loop_count@8", [HANDLE, 0]);
+        call("_AIL_start_sample@4", [HANDLE]);
+        expect(setLoop(20, 100)).toEqual([10, 50]);
+        expect(setLoop(21, 101)).toEqual([10, 50]);
+        expect(setLoop(100, 20)).toEqual([0, 0]);
     });
 });

@@ -8,6 +8,7 @@ import {
     isEncodedFormat, encodedMimeType,
     getDigitalMasterVolume, getMemory,
 } from "./helpers";
+import { scanWavChunks, sourceBytesToFrames } from "./audio-decode";
 import { invokeEOSCallback } from "./callbacks";
 import { updateSampleBufferPlayback } from "./sample-buffer-playback";
 import { serviceQuickAudio } from "./quick";
@@ -371,12 +372,19 @@ function volumeToCentibels(vol127: number): number {
 
 /** Publish the sample's loop block in frames of the ring's data (0/0 = whole sample). */
 function writeLoopBlock(sab: SharedArrayBuffer, sample: MSSSample): void {
-    const guestAlign = Math.max(1, sample.blockAlign
-        || Math.max(1, sample.channels) * Math.max(1, sample.bitsPerSample >> 3));
     const start = sample.loopStartBytes ?? 0;
     const end = sample.loopEndBytes ?? -1;
-    const startFrame = Math.floor(start / guestAlign);
-    const endFrame = end > 0 ? Math.floor(end / guestAlign) : 0;
+    let startFrame = 0;
+    let endFrame = 0;
+    if (start > 0 || end > 0) {
+        const wav = sample.fileFormat === "wav" && sample.fileData ? scanWavChunks(sample.fileData) : null;
+        const format = wav ?? sample;
+        const align = Math.max(1, format.blockAlign
+            || Math.max(1, format.channels) * Math.max(1, format.bitsPerSample >> 3));
+        const adpcm = format.formatTag === 2 || format.formatTag === 17;
+        startFrame = sourceBytesToFrames(adpcm ? Math.round(start / align) * align : start, format.formatTag, format.channels, align);
+        endFrame = end > 0 ? sourceBytesToFrames(end, format.formatTag, format.channels, align) : 0;
+    }
     const valid = endFrame === 0 || endFrame > startFrame;
     setCtrl(sab, CTRL_LOOP_START_FRAME, valid ? startFrame : 0);
     setCtrl(sab, CTRL_LOOP_END_FRAME, valid ? endFrame : 0);

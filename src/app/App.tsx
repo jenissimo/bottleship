@@ -1713,6 +1713,7 @@ export default function App() {
           code: typeof event.data.exitCode === "number" ? event.data.exitCode : 0,
           crashed: !!event.data.crashed,
           fault: event.data.fault ?? undefined,
+          unsavedFiles: Array.isArray(event.data.unsavedFiles) ? event.data.unsavedFiles : undefined,
         };
         exitInfoRef.current = info;
         setExitInfo(info);

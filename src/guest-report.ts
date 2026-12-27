@@ -100,6 +100,7 @@ export interface GuestExitInfo {
   code: number;
   crashed?: boolean;
   fault?: CrashFault;
+  unsavedFiles?: string[];
 }
 
 /** Format a guest exit/crash fault into plain text for the clipboard / a bug report. */

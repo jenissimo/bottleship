@@ -23,7 +23,7 @@ export function readXTemplateText(bytes: Uint8Array): XBinaryToken[] {
         const text = match[0];
         if (match[1]) {
             if (!restriction) tokens.push({ kind: 'guid', value: guidBytes(match.slice(1, 6)) });
-        } else if (text in PUNCT) {
+        } else if (Object.hasOwn(PUNCT, text)) {
             restriction = text === '[' || (restriction && text !== ']');
             tokens.push({ kind: 'punct', code: PUNCT[text] });
         } else if (/^\d/.test(text)) {

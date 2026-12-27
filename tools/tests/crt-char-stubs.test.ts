@@ -44,7 +44,7 @@ beforeAll(async () => {
         environment: new Map(), v86: { mem8: mem, cpu: {} }, getCurrentMemory: () => mem,
         memory: { alloc: (size: number) => { const at = heap; heap += (size + 15) & ~15; return at; }, free: () => undefined },
     } as never);
-    stubs = writeCrtCharStubs({ alloc: () => STUBS }, () => mem, crt.getCtypeTableAddr());
+    stubs = writeCrtCharStubs({ alloc: () => STUBS }, () => mem, crt.getCharStubAddresses());
     mem.set([0xba, 0x34, 0x12, 0, 0, 0xef], DONE);          // mov edx,0x1234 ; out dx,eax
     cpu.io.register_write(0xb077, null, undefined, undefined, () => { traps++; });
     cpu.io.register_write(0x1234, null, undefined, undefined, (v: number) => { answer = v >>> 0; cpu.requestYield(); });
@@ -86,7 +86,7 @@ const CLASSES: Record<string, (c: number) => boolean> = {
 describe("CRT character stubs", () => {
     for (const [name, member] of Object.entries(CLASSES)) {
         test(`${name} classifies every byte and EOF, and returns the bits of the CRT's table`, () => {
-            const table = crt.getCtypeTableAddr();
+            const table = crt.getCharStubAddresses().ctypeTable;
             for (let c = -1; c < 256; c++) {
                 const got = stub(name, c);
                 expect([c, got !== 0]).toEqual([c, c >= 0 && member(c)]);
@@ -95,6 +95,13 @@ describe("CRT character stubs", () => {
             }
         });
     }
+
+    test("_errno and __doserrno name the two cells of the CRT", () => {
+        const { errno, dosErrno } = crt.getCharStubAddresses();
+        expect(errno).not.toBe(dosErrno);
+        expect([stub("_errno"), stub("__doserrno")]).toEqual([errno, dosErrno]);
+        expect([handler("_errno"), handler("__doserrno")]).toEqual([errno, dosErrno]);
+    });
 
     test("abs and labs", () => {
         for (const [value, want] of [[0, 0], [7, 7], [-7, 7], [0x7fffffff, 0x7fffffff], [-0x7fffffff, 0x7fffffff], [-0x80000000, 0x80000000]] as const) {
@@ -174,7 +181,7 @@ describe("CRT character stubs", () => {
 
     test("the emission stays inside its region", () => {
         const small = new Uint8Array(0x1000).fill(0xa5);
-        expect(() => writeCrtCharStubs({ alloc: () => 0x100 }, () => small, 0x800, 128)).toThrow(/emit past/);
+        expect(() => writeCrtCharStubs({ alloc: () => 0x100 }, () => small, { ctypeTable: 0x800, errno: 0x900, dosErrno: 0x904 }, 128)).toThrow(/emit past/);
         expect(small.subarray(0x180).every((b) => b === 0xa5)).toBe(true);
     });
 });
