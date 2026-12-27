@@ -252,8 +252,8 @@ describe("msvcrt participant", () => {
         const crt = played();
         const system = System.getInstance();
         const flushed: string[] = [];
-        const oldFlush = system.fileSystem.flushFile;
-        system.fileSystem.flushFile = async (path: string) => { flushed.push(path); };
+        const oldFlush = system.fileSystem.holdFlush;
+        system.fileSystem.holdFlush = (path: string) => { flushed.push(path); };
         let closed = 0;
         const h = system.resourceProvider.registerFileHandle({ vfsHandle: { path: "C:\\log.txt", source: "overlay", position: 0 }, close: () => { closed++; } });
         try {
@@ -264,7 +264,7 @@ describe("msvcrt participant", () => {
             expect(flushed).toEqual(["C:\\log.txt"]);
             expect(fileIo.CloseHandle!({} as never, mem, [h])).toBe(0);
         } finally {
-            system.fileSystem.flushFile = oldFlush;
+            system.fileSystem.holdFlush = oldFlush;
             system.resourceProvider.unregisterFileHandle(h);
         }
     });

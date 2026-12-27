@@ -8,14 +8,14 @@ export const CHILD_IO_BYTES = 2 * 1024 * 1024;
 const CHUNK = 64 * 1024;
 const methods = new Set([
     'open', 'openSync', 'read', 'readSync', 'write', 'writeSync', 'tell', 'setPosition',
-    'duplicateHandle', 'flushFile', 'flushAll', 'truncateAt', 'fileExists', 'hasRomFile',
+    'duplicateHandle', 'flushFile', 'holdFlush', 'flushAll', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
     'resolveRomMediaPath',
 ]);
 const pathMethods = new Set([
-    'open', 'openSync', 'flushFile', 'truncateAt', 'fileExists', 'hasRomFile',
+    'open', 'openSync', 'flushFile', 'holdFlush', 'truncateAt', 'fileExists', 'hasRomFile',
     'resolveStoredFile', 'getFileSize', 'directoryExists', 'listDirectory', 'statEntry',
     'createDirectory', 'createDirectorySync', 'deleteFile', 'removeDirectory',
     'classifyOpenFailure', 'parentDirectoryExists', 'ensureParentDirsSync', 'ensureDirTreeSync',
@@ -413,6 +413,7 @@ export function createChildVfsClient(
         // Promise-returning methods retain their contract even though the transport is blocking.
         flushAll: async () => { call('flushAll', []); },
         flushFile: async (path: string) => { call('flushFile', [path]); },
+        holdFlush: (path: string) => { call('holdFlush', [path]); },
         ensureOverlayIndex: async () => {},
         prefetchRomFiles: async () => 0,
         pinRomFiles: async () => 0,

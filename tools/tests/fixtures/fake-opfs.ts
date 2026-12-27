@@ -24,6 +24,7 @@ function typeMismatch(): Error {
 export class FakeFile {
     /** Committed bytes — what a reader observes. */
     data = new Uint8Array(0);
+    lastModified = Date.now();
     /** When > 0, every sync read returns at most this many bytes per call. */
     shortReadLimit = 0;
     /**
@@ -58,12 +59,14 @@ class FakeSyncAccessHandle {
             this.file.data = grown;
         }
         this.file.data.set(buffer, opts.at);
+        this.file.lastModified = Date.now();
         return buffer.length;
     }
     truncate(size: number): void {
         const next = new Uint8Array(size);
         next.set(this.file.data.subarray(0, Math.min(size, this.file.data.length)), 0);
         this.file.data = next;
+        this.file.lastModified = Date.now();
     }
     getSize(): number { return this.file.data.length; }
     flush(): void { /* already in memory */ }
@@ -96,7 +99,10 @@ class FakeWritable {
         this.cursor = end;
     }
     /** Only on close does a writable stream's content become visible. */
-    async close(): Promise<void> { this.file.data = this.staged; }
+    async close(): Promise<void> {
+        this.file.data = this.staged;
+        this.file.lastModified = Date.now();
+    }
     async abort(): Promise<void> { /* discard */ }
 }
 
@@ -107,6 +113,7 @@ export class FakeFileHandle {
         const data = this.file.data;
         return {
             size: data.length,
+            lastModified: this.file.lastModified,
             arrayBuffer: async () => data.buffer,
             text: async () => new TextDecoder().decode(data),
             slice: (start: number, end: number) => ({

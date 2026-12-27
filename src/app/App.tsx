@@ -2611,10 +2611,19 @@ export default function App() {
     };
     const handleVisibilityChange = () => {
       if (document.hidden) handleBlur();
+      globalWorker?.postMessage({ type: "page_visibility", hidden: document.hidden });
+    };
+    const handlePageHide = () => {
+      globalWorker?.postMessage({ type: "page_visibility", hidden: true });
+    };
+    const handlePageShow = () => {
+      globalWorker?.postMessage({ type: "page_visibility", hidden: document.hidden });
     };
 
     window.addEventListener("blur", handleBlur);
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
 
     // Gamepad polling + input-status overlay live in their own focused effect
     // (see the "Gamepad polling" effect below) so they don't share this effect's
@@ -2979,6 +2988,8 @@ export default function App() {
       window.removeEventListener("pointerdown", unlockAudio);
       window.removeEventListener("blur", handleBlur);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
       document.removeEventListener("pointerlockchange", handlePointerLockChange);
       // The armed capture-phase listener outlives this effect otherwise, and would keep
       // requesting lock against a stale canvasRef after unmount/remount.
