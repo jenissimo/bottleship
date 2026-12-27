@@ -88,3 +88,65 @@ test('a write the storage refuses is reported instead of dropped in silence', as
     expect(notice.flushStalled).toBeUndefined();
     expect(committed('good.dat', 1)).toBe(true);
 });
+
+const until = async (done: () => boolean) => { while (!done()) await new Promise(r => setTimeout(r, 5)); };
+const refuseUntil = () => {
+    const storage = { refused: 0, full: true };
+    slowStorage(async name => {
+        if (!storage.full || name !== 'full.dat') return;
+        storage.refused++;
+        throw new Error('QuotaExceededError');
+    });
+    return storage;
+};
+const open = (disposition: number) => vfs.openSync('C:\\full.dat', 0x40000000, disposition)!;
+const loseBufferedRun = async () => {
+    const storage = refuseUntil();
+    const handle = open(2);
+    vfs.writeSync(handle, new Uint8Array(64).fill(1));
+    await until(() => storage.refused >= 1);
+    await new Promise(r => setTimeout(r, 5));
+    storage.full = false;
+    return handle;
+};
+const exitNotice = () => { system.postProcessExitWhenDurable({ exitCode: 0 }); return exit; };
+
+test('bytes lost in the timed flush are named although storage works again at exit', async () => {
+    await loseBufferedRun();
+    expect((await exitNotice()).unsavedFiles).toEqual(['C:\\full.dat']);
+});
+
+test('a later commit of another part of the file does not hide the lost bytes', async () => {
+    const handle = await loseBufferedRun();
+    vfs.writeSync(handle, new Uint8Array(64).fill(2));
+    await vfs.flushFile('C:\\full.dat');
+    const again = open(3);
+    vfs.setPosition(again, 128, 0);
+    vfs.writeSync(again, new Uint8Array(64).fill(3));
+    await vfs.flushFile('C:\\full.dat');
+    expect((await exitNotice()).unsavedFiles).toEqual(['C:\\full.dat']);
+});
+
+for (const [how, size] of [['small', 64], ['large', 600 * 1024]] as const)
+    test(`writing the whole file again (${how}) makes up for the lost bytes`, async () => {
+        await loseBufferedRun();
+        vfs.writeSync(open(2), new Uint8Array(size).fill(4));
+        expect(await exitNotice()).toEqual({ type: 'process_exit', exitCode: 0 });
+        const data = findFakeByName(root, 'full.dat')!.data;
+        expect(data.length).toBe(size);
+        expect(data.every(b => b === 4)).toBe(true);
+    });
+
+test('overwriting every byte in place makes up for the lost bytes', async () => {
+    const handle = await loseBufferedRun();
+    vfs.setPosition(handle, 0, 0);
+    vfs.writeSync(handle, new Uint8Array(64).fill(5));
+    expect(await exitNotice()).toEqual({ type: 'process_exit', exitCode: 0 });
+    expect(committed('full.dat', 5)).toBe(true);
+});
+
+test('deleting the file drops the report', async () => {
+    await loseBufferedRun();
+    await vfs.deleteFile('C:\\full.dat');
+    expect(await exitNotice()).toEqual({ type: 'process_exit', exitCode: 0 });
+});

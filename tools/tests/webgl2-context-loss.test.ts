@@ -1,5 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { createWebGL2Device } from "../../src/worker/backends/webgl2/device";
+import { useWebGpuFlags } from "./helpers/scoped-globals";
+
+// createWebGL2Device defines the missing ones for good, read-only, in every later test file too.
+useWebGpuFlags();
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {

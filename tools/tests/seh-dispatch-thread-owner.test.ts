@@ -24,7 +24,7 @@ function fixture() {
         registerTransientExecRange() {}, unregisterTransientExecRange() {},
         enterCriticalRuntime(_s: string, owner: number, generation: number) { runtime[0] = { owner, generation }; },
         exitCriticalRuntime() { runtime.length = 0; },
-        pinCurrentThread() { pinned = current; }, unpinThread(id: number) { if (pinned === id) pinned = 0; },
+        pinCurrentThread() { pinned = current; }, pinThread(id: number) { pinned = id; }, unpinThread(id: number) { if (pinned === id) pinned = 0; },
     });
     view.setUint32(0x10000, 0x50000, true);
     view.setUint32(0x50000, 0xffffffff, true);
@@ -78,6 +78,7 @@ test('two threads dispatching at once each finish on their own state', () => {
     expect(a.ebx).toBe(0x501);
     expect(f.d.sehDispatchStack).toEqual([second]);
     expect(f.runtime).toEqual([{ owner: 7, generation: second.generation }]);
+    expect(f.pinned()).toBe(7);
     const b = f.finish(7, second);
     expect(b.target).toBe(RETURN_TO + 0x700);
     expect(b.ebx).toBe(0x507);
@@ -96,4 +97,13 @@ test('a terminated thread takes its dispatch with it', () => {
     const f = fixture(); f.raise(1, 0x30000); const other = f.raise(7, 0x80000);
     f.d.discardSehContextsFor(1);
     expect(f.d.sehDispatchStack).toEqual([other]);
+    expect(f.pinned()).toBe(7);
+});
+
+test('the pin stays on the first thread when the second one finishes before it', () => {
+    const f = fixture(), first = f.raise(1, 0x30000), second = f.raise(7, 0x80000);
+    f.finish(7, second);
+    expect(f.pinned()).toBe(1);
+    f.finish(1, first);
+    expect(f.pinned()).toBe(0);
 });
