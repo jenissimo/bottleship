@@ -382,6 +382,16 @@ function countImaAdpcmFrames(dataLen: number, blockAlign: number, channels: numb
     return blocks * samplesPerBlock;
 }
 
+export function sourceBytesToFrames(bytes: number, formatTag: number, channels: number, blockAlign: number): number {
+    if (bytes <= 0 || blockAlign <= 0) return 0;
+    const blocks = Math.floor(bytes / blockAlign);
+    if (formatTag !== 2 && formatTag !== 17) return blocks;
+    const header = (formatTag === 2 ? 7 : 4) * channels;
+    const headerFrames = formatTag === 2 ? 2 : 1;
+    const framesIn = (n: number) => n < header ? 0 : headerFrames + Math.floor(((n - header) * 2) / channels);
+    return blocks * framesIn(blockAlign) + framesIn(bytes % blockAlign);
+}
+
 export function decodeAdpcmToS16(
     data: Uint8Array,
     formatTag: number,
