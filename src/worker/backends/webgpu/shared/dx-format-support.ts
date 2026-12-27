@@ -689,8 +689,6 @@ function computeDxDeviceFormat(
     switch (rType) {
         case D3DRTYPE_SURFACE:
         case D3DRTYPE_TEXTURE:
-            // Every format reaching this switch has passed the supported-format gate. A depth
-            // format is only valid here when DEPTHSTENCIL usage is asked.
             hr = D3D_OK;
             break;
         case D3DRTYPE_CUBETEXTURE:
@@ -721,7 +719,9 @@ function computeDxDeviceFormat(
 
     if (hr === D3D_OK && (rType === D3DRTYPE_SURFACE || rType === D3DRTYPE_TEXTURE ||
         rType === D3DRTYPE_CUBETEXTURE) && isDxDepthStencilFormat(fmt, version)) {
-        hr = (usage & D3DUSAGE_DEPTHSTENCIL) !== 0 ? D3D_OK : D3DERR_NOTAVAILABLE;
+        hr = (usage & D3DUSAGE_DEPTHSTENCIL) !== 0 || (version === 9 && rType === D3DRTYPE_TEXTURE)
+            ? D3D_OK
+            : D3DERR_NOTAVAILABLE;
     }
 
     // Auto-generated mip sublevels: nothing generates them for a D3D9 texture (mip slots
