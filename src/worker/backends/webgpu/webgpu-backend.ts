@@ -233,6 +233,16 @@ export class WebGPUBackend implements RenderBackend {
         });
     }
 
+    ensureCanvasConfigured(): void {
+        if (!this.context || !this.device || !this.format) return;
+        try {
+            this.context.getCurrentTexture();
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== "InvalidStateError") throw error;
+            this.configureContext();
+        }
+    }
+
     /** The backend's own eagerly-built resources. Everything else here is lazy. */
     private createDeviceResources(): void {
         if (!this.device || !this.format) return;

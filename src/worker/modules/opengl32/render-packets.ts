@@ -63,6 +63,7 @@ export async function replayOpenGLPacket(
     const audit: GLWorkExecutorAudit | undefined = packet.audit
         ? { encodedDraws: 0, encodedVertices: 0, submissions: 0, fallback: false }
         : undefined;
+    if (canvas && packet.present) backend.ensureCanvasConfigured();
     const submitted = executor.executeFrame({ commands, vertArena: packet.vertices, textures }, audit, packet.present);
     const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
     const value: OpenGLFrameReply = { submitted, bitmap, audit, space: executor.getRenderSpace(), rect: bitmap ? getPresentRect() : null };
