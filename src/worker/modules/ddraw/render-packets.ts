@@ -199,6 +199,7 @@ export async function replayDDrawPacket(
             Math.max(1, texture.height >>> level), level);
         return { value: { rgba, metrics }, transfer: rgba.buffer instanceof ArrayBuffer ? [rgba.buffer] : [] };
     }
+    backend.ensureCanvasConfigured();
     const out = context.getCurrentTexture();
     const encoder = device.createCommandEncoder();
     backend.drawTexture(texture.createView({ baseMipLevel: 0, mipLevelCount: 1 }), out.createView(), encoder,

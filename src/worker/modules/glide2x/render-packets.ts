@@ -61,6 +61,7 @@ export async function replayGlidePacket(
         case "frame": {
             if (packet.mirror) executor.enableFramebufferMirror();
             stream.restore(packet.commands, packet.vertices);
+            if (canvas && packet.present) backend.ensureCanvasConfigured();
             const submitted = executor.executeFrame({ ...packet.frame, ...overlays, stream }, packet.present);
             const bitmap = submitted && packet.present ? canvas?.transferToImageBitmap() ?? null : null;
             // Send the mirror only when a readback replaced it; the front keeps the last copy.
