@@ -1,0 +1,19 @@
+[package]
+name = "wwt-dxbc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+d3dgpu-dxbc = { path = "../../vendor/webwindows/crates/d3dgpu-dxbc" }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+panic = "abort"
+overflow-checks = true
+strip = "symbols"

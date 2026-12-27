@@ -12,6 +12,10 @@ export const WWT_ABI11_THREADS_SHA256: string = "417c780ce0a2095903d7948519f678c
 
 export interface WwtAbi {
     version: number;
+    cpu64?: Record<string, number>;
+    funcs64_section?: string;
+    stop_address64?: number;
+    yield_address64?: number;
     traps_section?: string;
     trap?: Record<string, number>;
     stop_address: number;
