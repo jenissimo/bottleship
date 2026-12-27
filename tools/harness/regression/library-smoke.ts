@@ -163,7 +163,7 @@ for (const bundle of bundles) {
     writeFileSync(soundFile(out, game), JSON.stringify(run, null, 2));
     console.log(`\n${game}: ${run.ended ? `ended: ${run.ended}` : `ran ${seconds} s`}, first frame after ${run.firstFrameMs} ms, audio clock at ${Math.round((run.audioClock ?? 0) * 100)}%`);
     const still = run.frames.length - run.frames.indexOf(run.frames.at(-1)!) - 1;
-    console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, ${run.movedThreads.length} threads ran on the second` : ""}`);
+    console.log(`     ${run.frames.at(-1) ?? 0} frames${still > 0 ? `, none in the last ${still * STEP_MS / 1000} s` : ""}; processors: ${run.processors}${run.movedThreads.length > 0 ? `, threads on the second one: ${run.movedThreads.length}` : ""}`);
     for (const line of describeSound(run.sound)) console.log(`     ${line}`);
     if (values.before.length > 0 && !reportSound(run, values.before)) process.exitCode = 1;
 }
