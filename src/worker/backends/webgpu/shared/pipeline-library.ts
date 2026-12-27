@@ -118,6 +118,8 @@ export class PipelineLibrary {
     /** By the key of the descriptor. */
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
+    /** The source each descriptor was first made of. Others lead to it too: they differ in what its shaders ignore. */
+    private sourceOf = new Map<string, string>();
     private asked = 0;
     private modulesByKey = new RecentModules<Promise<GPUShaderModule>>();
     private layoutsByKey = new Map<string, Promise<GPUPipelineLayout>>();
@@ -190,6 +192,7 @@ export class PipelineLibrary {
         this.device = calls;
         this.built.clear();
         this.requested.clear();
+        this.sourceOf.clear();
         this.asked = 0;
         this.modulesByKey.clear();
         this.layoutsByKey.clear();
@@ -249,6 +252,7 @@ export class PipelineLibrary {
         this.recorded.clear();
         this.built.clear();
         this.requested.clear();
+        this.sourceOf.clear();
         this.asked = 0;
         this.queue = [];
         this.next = 0;
@@ -307,7 +311,9 @@ export class PipelineLibrary {
 
     private request(desc: GPURenderPipelineDescriptor, texts: DescriptorTexts): GPURenderPipeline | null {
         const spec = pipelineSpec(desc, texts), key = contentKey(spec), source = this.sources.get(desc);
-        const named = source ? sourceSpec(source) : spec, name = source ? contentKey(named) : key;
+        const named = source ? sourceSpec(source) : spec, first = this.sourceOf.get(key);
+        const name = first !== undefined && this.pipelines.has(first) ? first : source ? contentKey(named) : key;
+        if (source) this.sourceOf.set(key, name);
         const ready = this.built.get(key) ?? null;
         if (!this.requested.has(key)) {
             this.requested.add(key).add(name);
@@ -392,7 +398,9 @@ export class PipelineLibrary {
             if ("api" in spec) {
                 const made = this.specOf(desc);
                 if (made === null) throw new Error("a source made a pipeline of foreign objects");
+                const source = key;
                 key = contentKey(made);
+                if (!this.sourceOf.has(key)) this.sourceOf.set(key, source);
                 if (this.requested.has(key) || this.built.has(key)) return;
             }
             const started = performance.now();

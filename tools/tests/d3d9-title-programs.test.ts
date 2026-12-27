@@ -104,7 +104,7 @@ async function session(screen: string, bundled: Uint8Array | null = null, store:
         pipelines.push(executor.getPipeline(executor.countingPipeline(ids[0], 1, 2, gpu)), executor.getPipeline(executor.countingPipeline(ids[14], 1, 1, gpu)));
         return pipelines;
     };
-    return { play, stats: () => pipelineLibrary.getStats() };
+    return { draw, play, stats: () => pipelineLibrary.getStats() };
 }
 
 const PIPELINES = 20;
@@ -140,6 +140,20 @@ test("a bundle brings them to a machine with another screen, and its own log tak
     await pipelineLibrary.flush();
     expect((await session("rgba8unorm", list.log, store)).stats()).toMatchObject({ known: PIPELINES, bundled: 0, built: PIPELINES });
     expect((await session("rgba8unorm", null, store)).stats()).toMatchObject({ known: PIPELINES, built: PIPELINES, failed: 0 });
+});
+
+test("draws that differ in what their shaders ignore are one entry, in every session", async () => {
+    const store = memoryStore(), entries = () => parseLibrary(store.log!).pipelines.size;
+    // PS_CONSTANT samples nothing.
+    const draws = ["nearest", "linear"].map((min) => (at: Any) => at.draw(PS_CONSTANT, { samplers: new Map([[0, { ...SAMPLER, min }]]) }));
+    for (const order of [draws, draws.toReversed(), draws]) {
+        const next = await session("bgra8unorm", null, store);
+        for (const draw of order) draw(next);
+        await pipelineLibrary.flush();
+        expect(entries()).toBe(1);
+        expect((await pipelineLibrary.exportSources())!.pipelines).toBe(1);
+    }
+    expect(pipelineLibrary.getStats()).toMatchObject({ known: 1, built: 1, ready: 1, fresh: 0 });
 });
 
 test("a list with a damaged end still brings what precedes it", async () => {
