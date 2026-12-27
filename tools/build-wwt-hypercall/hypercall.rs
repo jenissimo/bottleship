@@ -333,6 +333,7 @@ fn ascii_lower(ch: u32) -> u32 {
 mod heap_slab;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
+mod crt_numbers;
 mod stub_lock;
 use stub_lock::StubLock;
 
@@ -356,6 +357,24 @@ unsafe fn string_copy(guest: Guest, width: u32, append: bool) -> Option<u32> {
     }
     copy(src as *const u8, target as *mut u8, bytes as usize);
     Some(dst)
+}
+
+/// `strcpy_s` and `strcat_s` for a text that fits. The host answers the errors: they empty the
+/// buffer and set errno.
+unsafe fn checked_copy(guest: Guest, append: bool) -> Option<u32> {
+    let (dst, size, src) = (guest.arg(0)?, guest.arg(1)?, guest.arg(2)?);
+    let used = if append { guest.length_up_to(dst, 1, size)? } else { 0 };
+    let length = guest.length_up_to(src, 1, size - used)?;
+    if length == size - used {
+        return None;
+    }
+    let target = dst + used;
+    if !guest.span(target, length + 1, true) {
+        return None;
+    }
+    copy(src as *const u8, target as *mut u8, length as usize);
+    *((target + length) as *mut u8) = 0;
+    Some(0)
 }
 
 unsafe fn counted_copy(guest: Guest, width: u32) -> Option<u32> {
@@ -1238,6 +1257,11 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
             guest.arg(2)?,
         ),
         93 | 94 => guest.find(guest.arg(0)?, 1, guest.arg(1)? & 0xff, id == 94),
+        95 | 96 => crt_numbers::double(guest, id == 96),
+        97 | 98 => crt_numbers::integer(guest, id == 98),
+        99 => crt_numbers::scan(guest),
+        100 | 101 => crt_numbers::integer_text(guest, id == 101),
+        102 | 103 => checked_copy(guest, id == 103),
         132 => eagl_token::dispatch(guest, page),
         _ => None,
     }
@@ -1252,7 +1276,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=94 | 128..=132) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=103 | 128..=132) as u32
 }
 
 #[no_mangle]
@@ -1293,7 +1317,7 @@ pub unsafe extern "C" fn dispatch_integer_native(config: u32, wwt_cpu: u32) -> i
     }
     let handler = lookup_handler(page, u32_at(regs));
     let fpu = X87::translated(config, wwt_cpu);
-    if handler == 0 || (fpu.is_none() && matches!(handler, 17..=45)) {
+    if handler == 0 || (fpu.is_none() && matches!(handler, 17..=45 | 95 | 96)) {
         return 0;
     }
     let store_map = u32_at(config + 4);

@@ -4,6 +4,15 @@ import { cpuViewsForBuffer } from "../../src/worker/core/cpu/cpu-views";
 import { FPU_ST_OFFSET } from "../../src/worker/core/fpu-helper";
 import type { WwtMachine } from "../../src/worker/wwt/cpu-provider";
 import { installWwtHypercall, type WwtHypercall } from "../../src/worker/wwt/hypercall";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { registerCrtConvExports, type CrtConvHost } from "../../src/worker/modules/crt-conv";
+import { readDouble, registerCrtNumberTextExports } from "../../src/worker/modules/crt-number-text";
+import { countScanfConversions, scanfCore, scanfText } from "../../src/worker/modules/crt-scanf";
+import { registerCrtVc8Exports, type CrtVc8Host } from "../../src/worker/modules/crt-vc8";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 const hypercall = Bun.file(new URL("../../public/wwt-hypercall.wasm", import.meta.url));
 const d3d9Arena = Bun.file(new URL("../../public/wwt-d3d9-arena.wasm", import.meta.url));
@@ -596,5 +605,152 @@ test("narrow string leaves leave NULL and absent pages to the host", () => {
         bind(12, handler, args);
         expect(portable.dispatch(12)).toBe(answer !== null);
         if (answer !== null) expect(cpu.reg32[0]).toBe(answer);
+    }
+});
+
+/** The host's handlers of the calls that the module answers from text, over the same memory. */
+function crtHandlers() {
+    Mem.bind(() => bytes);
+    const exports: Record<string, ThunkImplementation> = {}, errors: number[] = [];
+    const text = (at: number) => { let end = at; while (bytes[end]) end++; return String.fromCharCode(...bytes.subarray(at, end)); };
+    const host = {
+        setErrno: (code: number) => { errors.push(code); }, readCString: text,
+        writeCString: (at: number, value: string) => { bytes.set([...value, "\0"].map(c => c.charCodeAt(0)), at); },
+    };
+    registerCrtNumberTextExports(exports, host as never);
+    registerCrtConvExports(exports, host as unknown as CrtConvHost);
+    registerCrtVc8Exports(exports, host as unknown as CrtVc8Host);
+    exports["sscanf"] = (_ctx, _mem, args) => {
+        const input = scanfText(args[0]!, 0x10000), format = text(args[1]!);
+        const { assigned, eof } = scanfCore(input.text, format, args.slice(2, 2 + countScanfConversions(format)), 0, false, input.more);
+        return eof && assigned === 0 ? -1 : assigned;
+    };
+    return { errors, call: (name: string, args: number[]) => (exports[name]!({} as never, bytes, args) as number) | 0 };
+}
+
+const random = (() => { let seed = 7; return (n: number) => (seed = Math.imul(seed, 48271) & 0x7fffffff) % n; })();
+const pick = <T>(list: ArrayLike<T>): T => list[random(list.length)]!;
+const put = (at: number, text: string) => { bytes.set([...text, "\0"].map(c => c.charCodeAt(0)), at); return at; };
+/** An address a few bytes in front of a page boundary. */
+const nearPageEnd = (page: number) => page + 0xff0 + random(24);
+const numberText = () => [
+    pick(["", " ", "\t\n "]), pick(["", "", "-", "+"]), pick(["", "0", "0x", "00", "12", "7", "255", "65536", "2147483648", "9999999999"]),
+    pick(["", "", ".", ".5", ".25", ".000125", "12", "f", "z", "."]), pick(["", "", "0", "00000", "5"]),
+    pick(["", "", "", "e", "e5", "E-3", "e+", "d2", "e+12", "e-30"]), pick(["", ",", " 1", "\n", "%", "x"]),
+].join("");
+
+/** Runs a call on the module and on the host's handler from the same memory. Null where the module declined. */
+function compare(handler: number, name: string, args: number[], host: ReturnType<typeof crtHandlers>): boolean {
+    const before = bytes.slice(0x20000, 0x30000);
+    bind(12, handler, args);
+    const done = portable.dispatch(12), answer = cpu.reg32[0]! | 0, after = bytes.slice(0x20000, 0x30000);
+    if (!done) return false;
+    bytes.set(before, 0x20000);
+    host.errors.length = 0;
+    expect([name, host.call(name, args), host.errors]).toEqual([name, answer, []]);
+    if (Buffer.compare(bytes.subarray(0x20000, 0x30000), after) !== 0) throw new Error(`${name} left other bytes for ${JSON.stringify(args)}`);
+    return true;
+}
+
+test("text to integer and back is what the shared handlers answer", () => {
+    const host = crtHandlers();
+    let declined = 0;
+    for (let round = 0; round < 6000; round++) {
+        const at = put(nearPageEnd(0x20000), numberText()), end = random(4) ? 0x24000 + random(8) : 0, base = pick([0, 0, 10, 10, 16, 8, 2, 36]);
+        for (const [handler, name] of [[97, "strtol"], [98, "strtoul"]] as const) if (!compare(handler, name, [at, end, base], host)) declined++;
+        const value = pick([0, 1, -1, 9, 10, 255, 0x7fffffff, -0x80000000, random(1 << 30), -random(1 << 30)]), buffer = nearPageEnd(0x28000);
+        for (const [handler, name] of [[100, "_itoa"], [100, "_ltoa"], [101, "_ultoa"]] as const)
+            expect([name, compare(handler, name, [value, buffer, pick([10, 10, 16, 2, 8, 36])], host)]).toEqual([name, true]);
+    }
+    // What is out of range sets errno and stays with the host.
+    expect(declined).toBeGreaterThan(0);
+    expect(declined).toBeLessThan(4000);
+    for (const [text, base] of [["2147483648", 10], ["-2147483649", 10], ["4294967296", 0], ["1", 1], ["1", 37]] as const) {
+        bind(12, base === 0 ? 98 : 97, [put(0x20000, text), 0, base]);
+        expect([text, portable.dispatch(12)]).toEqual([text, false]);
+    }
+});
+
+test("text to double is the nearest double, or the shared handler's", () => {
+    const host = crtHandlers(), fpu = x87(false);
+    expect(host.errors).toEqual([]);
+    const read = (text: string, handler = 95, end = 0): number | null => {
+        const at = put(nearPageEnd(0x20000), text);
+        fpu.load([3]);
+        bind(12, handler, [at, end]);
+        const done = portable.dispatch(12), stack = fpu.stack(), expected = readDouble(at);
+        if (!done) { expect(stack).toEqual([3]); return null; }
+        expect([text, stack]).toEqual([text, [expected.value, 3]]);
+        if (end) expect([text, get32(end)]).toEqual([text, at + expected.length]);
+        return stack[0]!;
+    };
+    for (let round = 0; round < 6000; round++) read(numberText(), 95 + random(2), random(3) ? 0x24000 : 0);
+    // What programs write: up to six decimals, and the 17 digits of an exact double.
+    for (let round = 0; round < 3000; round++) {
+        const value = (random(1 << 30) - (1 << 29)) / 10 ** random(8);
+        for (const text of [value.toFixed(6), String(value), value.toExponential(8), value.toFixed(12)]) expect(read(text)).toBe(Number(text));
+    }
+    expect([read("-0"), read("1.50000000000000000000"), read("9007199254740992"), read("1e22"), read(".5"), read("5.e1")]).toEqual([-0, 1.5, 2 ** 53, 1e22, 0.5, 50]);
+    // More than one rounding, or an error to report.
+    for (const text of ["9007199254740993", "1e23", "0.1234567890123456789", "1e400", "1e-400"]) expect([text, read(text)]).toEqual([text, null]);
+    fpu.load([1, 2, 3, 4, 5, 6, 7, 8]);
+    bind(12, 96, [put(0x20000, "1"), 0x24000]);
+    set32(0x24000, 77);
+    expect([portable.dispatch(12), get32(0x24000)]).toEqual([false, 77]);
+});
+
+test("sscanf stores and counts what the shared scan does", () => {
+    const host = crtHandlers();
+    const pieces = ["%d", "%i", "%u", "%x", "%X", "%o", "%p", "%f", "%lf", "%g", "%e", "%Lf", "%hd", "%hhd", "%ld", "%lld", "%3d", "%2x", "%2i", "%1x", "%4f", "%0d",
+        "%s", "%4s", "%c", "%3c", "%[a-z]", "%[^,]", "%[]x1]", "%[^]]", "%[0-9.-]", "%[a", "%5[0-9]", "%*d", "%*s", "%*f", "%*[a-z ]", "%n", "%hn", "%%", ",", " ", "x", "(", "%", "%5", "%*"];
+    let done = 0, assigned = 0;
+    for (let round = 0; round < 40000; round++) {
+        const format = Array.from({ length: 1 + random(5) }, () => pick(pieces)).join(pick(["", "", " ", ","]));
+        const input = Array.from({ length: random(5) }, () => pick([numberText(), "abc", "x", ",", "] ", "%", "(1,2)"])).join(pick(["", " ", ",", "\n"]));
+        bytes.fill(0x7b, 0x24000, 0x24400);
+        const targets = Array.from({ length: 5 }, (_, i) => random(20) ? 0x24000 + i * 128 + random(5) : 0);
+        const args = [put(nearPageEnd(0x20000), input), put(nearPageEnd(0x28000), format), ...targets];
+        const ran = compare(99, "sscanf", args, host);
+        // Only a number of too many digits and a conversion that does not exist are the host's here.
+        if (!ran) expect([format, input, /\d{10}|e[-+]?\d/i.test(input) || /%\*?\d*[,( ]/.test(format)]).toEqual([format, input, true]);
+        done += Number(ran);
+        assigned += Number(ran && cpu.reg32[0]! > 0);
+    }
+    expect(done).toBeGreaterThan(36000);
+    expect(assigned).toBeGreaterThan(5000);
+    // The vectors and pairs of settings files.
+    for (let round = 0; round < 2000; round++) {
+        const numbers = Array.from({ length: 3 }, () => ((random(1 << 20) - (1 << 19)) / 1000).toFixed(random(7))), end = nearPageEnd(0x20000);
+        for (const [input, format] of [[numbers.join(","), "%f,%f,%f"], [`(${numbers.join(" ")})`, "(%f %f %f)"], [`key = ${numbers[0]}`, "%s = %lf"]] as const) {
+            expect([input, compare(99, "sscanf", [put(end, input), put(0x28000, format), 0x24000, 0x24100, 0x24200], host)]).toEqual([input, true]);
+        }
+    }
+    for (const [input, format] of [["\u00e9", "%s"], ["\u00e9", "\u00e9"], ["a", "%ls"], ["a", "%S"], ["1", "%I64d"], ["\u00e9", "%c"], ["\u00e9", "%[^a]"], ["a", "%[\u00e9]"], ["1", "%a"]] as const) {
+        bind(12, 99, [put(0x20000, input), put(0x28000, format), 0x24000]);
+        expect([input, format, portable.dispatch(12)]).toEqual([input, format, false]);
+    }
+    for (const args of [[0, 0x28000], [0x20000, 0]]) {
+        bind(12, 99, args);
+        expect(portable.dispatch(12)).toBe(false);
+    }
+});
+
+test("strcpy_s and strcat_s copy what fits and leave the errors to the host", () => {
+    const host = crtHandlers();
+    for (let round = 0; round < 6000; round++) {
+        const src = nearPageEnd(0x20000), dst = nearPageEnd(0x24000), length = random(20), used = random(12), size = random(34);
+        put(src, "s".repeat(length));
+        bytes.fill(0x7b, dst, dst + 40);
+        put(dst, "d".repeat(used));
+        expect([length, size, compare(102, "strcpy_s", [dst, size, src], host)]).toEqual([length, size, length < size]);
+        put(dst, "d".repeat(used));
+        expect([length, used, size, compare(103, "strcat_s", [dst, size, src], host)]).toEqual([length, used, size, used + length < size]);
+    }
+    // Appending a text to itself, and one that starts inside the buffer.
+    put(0x24000, "abc");
+    expect(compare(103, "strcat_s", [0x24000, 16, 0x24001], host)).toBe(true);
+    for (const args of [[0, 8, 0x20000], [0x24000, 8, 0]]) {
+        bind(12, 102, args);
+        expect(portable.dispatch(12)).toBe(false);
     }
 });

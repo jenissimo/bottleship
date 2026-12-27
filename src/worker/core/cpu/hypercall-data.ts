@@ -190,11 +190,23 @@ const HANDLER_STRNCMP = 91;
 const HANDLER_STRNCPY = 92;
 const HANDLER_STRCHR = 93;
 const HANDLER_STRRCHR = 94;
+// Numbers in text, and copies that know the size of their buffer
+const HANDLER_ATOF = 95;
+const HANDLER_STRTOD = 96;
+const HANDLER_STRTOL = 97;
+const HANDLER_STRTOUL = 98;
+const HANDLER_SSCANF = 99;
+const HANDLER_ITOA = 100;
+const HANDLER_ULTOA = 101;
+const HANDLER_STRCPY_S = 102;
+const HANDLER_STRCAT_S = 103;
 /** v86 has no arm for these, and would answer such a call with an untouched EAX. */
 // @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([
     HANDLER_MBSLEN, HANDLER_MBSNBCNT, HANDLER_MBSNINC, HANDLER_MBSINC,
     HANDLER_STRNCMP, HANDLER_STRNCPY, HANDLER_STRCHR, HANDLER_STRRCHR,
+    HANDLER_ATOF, HANDLER_STRTOD, HANDLER_STRTOL, HANDLER_STRTOUL, HANDLER_SSCANF,
+    HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
 ]);
 
 // Arena slab control offsets (must match hypercall.rs)
@@ -231,6 +243,7 @@ const OFF_HC_SLAB_CTL_PTR = 0x1444;
 const WASM_WRITE_HANDLERS = new Set<number>([
     HANDLER_WCSCPY, HANDLER_WCSCAT, HANDLER_WCSNCPY,
     HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY, HANDLER_STRNCPY,
+    HANDLER_SSCANF, HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
 ]);
 
 /** Handlers that answer from a page CACHE of TEB state (LastError, the current thread's FLS
@@ -445,6 +458,24 @@ const HANDLER_MAP: Record<string, number> = {
     'crtdll.atoi': HANDLER_ATOI,
     'msvcrt.atol': HANDLER_ATOI,
     'crtdll.atol': HANDLER_ATOI,
+    'msvcrt.atof': HANDLER_ATOF,
+    'crtdll.atof': HANDLER_ATOF,
+    'msvcrt.strtod': HANDLER_STRTOD,
+    'crtdll.strtod': HANDLER_STRTOD,
+    'msvcrt.strtol': HANDLER_STRTOL,
+    'crtdll.strtol': HANDLER_STRTOL,
+    'msvcrt.strtoul': HANDLER_STRTOUL,
+    'crtdll.strtoul': HANDLER_STRTOUL,
+    'msvcrt.sscanf': HANDLER_SSCANF,
+    'crtdll.sscanf': HANDLER_SSCANF,
+    'msvcrt._itoa': HANDLER_ITOA,
+    'crtdll._itoa': HANDLER_ITOA,
+    'msvcrt._ltoa': HANDLER_ITOA,
+    'crtdll._ltoa': HANDLER_ITOA,
+    'msvcrt._ultoa': HANDLER_ULTOA,
+    'crtdll._ultoa': HANDLER_ULTOA,
+    'msvcrt.strcpy_s': HANDLER_STRCPY_S,
+    'msvcrt.strcat_s': HANDLER_STRCAT_S,
     'msvcrt.__rtdynamiccast': HANDLER_RT_DYNAMIC_CAST,
     'crtdll.__rtdynamiccast': HANDLER_RT_DYNAMIC_CAST,
     // Additional string/stdlib hypercalls
