@@ -33,6 +33,11 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
                   ? "The process called ExitProcess (code 0)."
                   : `The process exited with code ${exitInfo.code}.`}
             </div>
+            {!!exitInfo.unsavedFiles?.length && (
+              <div className={s["app__exit-sub"]}>
+                {`${exitInfo.unsavedFiles.length} file(s) could not be saved: ${exitInfo.unsavedFiles.slice(0, 5).join(", ")}`}
+              </div>
+            )}
             {exitInfo.fault?.lastThunk && (
               <div className={s["app__exit-sub"]}>Last call: {exitInfo.fault.lastThunk}</div>
             )}

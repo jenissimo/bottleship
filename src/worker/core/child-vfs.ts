@@ -85,6 +85,27 @@ export function settleWithin(work: Promise<unknown>, budgetMs: number): Promise<
     ]).finally(() => clearTimeout(timer));
 }
 
+// @transient(constant outside tests)
+let STALL_TICK_MS = 1000;
+const STALL_TICKS = 30;
+export function setStallTickForTests(ms: number): void { STALL_TICK_MS = ms; }
+
+export function settleWhileMoving(work: Promise<unknown>, progress: () => number): Promise<boolean> {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let last = progress(), idle = 0;
+    return Promise.race([
+        work.then(() => false, () => false),
+        new Promise<boolean>(resolve => {
+            timer = setInterval(() => {
+                const now = progress();
+                idle = now === last ? idle + 1 : 0;
+                last = now;
+                if (idle >= STALL_TICKS) resolve(true);
+            }, STALL_TICK_MS);
+        }),
+    ]).finally(() => clearInterval(timer));
+}
+
 /**
  * What a child asked of the parent's filesystem, kept on the PARENT: a child that saves at
  * exit takes its own diagnostics down with it. Reads and pure queries are left out —
