@@ -2,6 +2,8 @@ import { sha256Hex } from "../savestate/chunk-store";
 
 const HEADER_BYTES = 32;
 const DISK_BUDGET = 1024 * 1024 * 1024;
+/** Marks the usual targets, which older entries go without: their Wasm follows the seeds. */
+const USUAL_TARGETS = 0x4c4c4143;
 const stats = { hits: 0, misses: 0, writes: 0, writeErrors: 0, bytesRead: 0, bytesWritten: 0 };
 type Directory = FileSystemDirectoryHandle & { entries(): AsyncIterable<[string, FileSystemHandle]> };
 
@@ -37,7 +39,10 @@ export async function decodePeAotFile(raw: Uint8Array<ArrayBuffer>): Promise<PeA
     const wasmStart = 4 + count * 4;
     if (count > 65_536 || wasmStart >= payload.length) return;
     const seeds = Array.from({ length: count }, (_, i) => view.getUint32(4 + i * 4, true));
-    return { bytes: payload.subarray(wasmStart), seeds };
+    if (wasmStart + 8 > payload.length || view.getUint32(wasmStart, true) !== USUAL_TARGETS) return { bytes: payload.subarray(wasmStart), seeds };
+    const targetsStart = wasmStart + 8, targetsEnd = targetsStart + view.getUint32(wasmStart + 4, true);
+    if (targetsEnd >= payload.length) return;
+    return { bytes: payload.subarray(targetsEnd), seeds, usualTargets: payload.slice(targetsStart, targetsEnd) };
 }
 
 async function readEntry(dir: Directory, key: string): Promise<PeAotCacheEntry | undefined> {
@@ -68,6 +73,8 @@ async function makeRoom(dir: Directory, except: string, required: number): Promi
 export interface PeAotCacheEntry {
     bytes: Uint8Array<ArrayBuffer>;
     seeds: number[];
+    /** Those it was translated with (peUsualTargets). */
+    usualTargets?: Uint8Array<ArrayBuffer>;
 }
 
 /** `image` is the packed PE or its SHA-256. */
@@ -121,9 +128,27 @@ export function planPeAot(cachedSeeds: readonly number[] | null, profile: readon
     return missing >= cachedSeeds.length * WORTH_REFRESHING ? "use-and-refresh" : "use";
 }
 
-export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = []): Promise<void> {
+/**
+ * Whether so many usual targets were learned since a translation that a new one pays. They only make
+ * calls faster, so the old one stays good.
+ */
+export function outgrewUsualTargets(cached: Uint8Array<ArrayBuffer> | undefined, learned: Uint8Array<ArrayBuffer> | undefined): boolean {
+    return !!learned && missingUsualTargets(cached, learned) * 4 > learned.length / 8;
+}
+
+/** How many of the learned pairs a cached translation was made without. */
+export function missingUsualTargets(cached: Uint8Array<ArrayBuffer> | undefined, learned: Uint8Array<ArrayBuffer> | undefined): number {
+    if (!learned) return 0;
+    const pairs = (bytes: Uint8Array<ArrayBuffer>) => new BigUint64Array(bytes.slice().buffer);
+    const known = new Set(cached && pairs(cached));
+    return pairs(learned).filter(pair => !known.has(pair)).length;
+}
+
+export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, seeds: readonly number[] = [],
+    usualTargets?: Uint8Array<ArrayBuffer>): Promise<void> {
     const dir = await cacheDirectory();
-    const metadataBytes = 4 + seeds.length * 4;
+    const seedsEnd = 4 + seeds.length * 4;
+    const metadataBytes = seedsEnd + (usualTargets ? 8 + usualTargets.length : 0);
     const size = HEADER_BYTES + metadataBytes + bytes.length;
     if (!dir || !bytes.length || size > DISK_BUDGET) return;
     try {
@@ -132,6 +157,11 @@ export async function writePeAot(key: string, bytes: Uint8Array<ArrayBuffer>, se
         const view = new DataView(payload.buffer);
         view.setUint32(0, seeds.length, true);
         for (let i = 0; i < seeds.length; i++) view.setUint32(4 + i * 4, seeds[i]!, true);
+        if (usualTargets) {
+            view.setUint32(seedsEnd, USUAL_TARGETS, true);
+            view.setUint32(seedsEnd + 4, usualTargets.length, true);
+            payload.set(usualTargets, seedsEnd + 8);
+        }
         payload.set(bytes, metadataBytes);
         const hash = await crypto.subtle.digest("SHA-256", payload);
         await writeFile(dir, key, [hash, payload]);

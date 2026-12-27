@@ -2,7 +2,8 @@ import type { WwtMachine, WwtModule, WwtPeImageBounds } from "./cpu-provider";
 import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./translator";
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
-import { getPeAotFile, missingSeeds, notePeAotLookup, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
+import { PeCallRecorder } from "./pe-call-targets";
+import { getPeAotFile, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
@@ -202,8 +203,9 @@ export class BottleShipMachine implements WwtMachine {
 
     newCpu(): number {
         const A = this.abi.cpu;
-        const at = this.recycledCpus.pop() ?? this.nativeAlloc(A.SIZE, 64);
-        this.bytes.fill(0, at, at + A.SIZE);
+        const size = Math.max(A.SIZE, (A.CALL_TARGETS ?? 0) + (A.CALL_TARGET_SLOTS ?? 0) * 8);
+        const at = this.recycledCpus.pop() ?? this.nativeAlloc(size, 64);
+        this.bytes.fill(0, at, at + size);
         if (this.wallClock) this.cpus.add(at);
         this.words[(at + A.CODE_WRITABLE) >>> 2] = Number(!this.wallClock || this.writableCodePages.size > 0);
         return at;
@@ -894,7 +896,7 @@ export class BottleShipMachine implements WwtMachine {
     async loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile: number[] = [], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile: boolean | "background" = true,
-        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void> {
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Promise<void> {
         const guestMmio = this.guestMmio;
         if (this.wallClock && (!fullImage || !this.canLinkUpstreamImage(fullImage))) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
@@ -906,6 +908,7 @@ export class BottleShipMachine implements WwtMachine {
         let translated = false;
         // Snapshot the exact bytes used for both the cache lookup and any deferred refresh.
         const edges = inlineProfile?.length && this.compiler.supportsInlineProfile ? inlineProfile.slice() : undefined;
+        const targets = usualTargets?.length && this.compiler.supportsUsualTargets ? usualTargets.slice() : undefined;
         const digest = await sha256Hex(file);
         const keyFor = (mode: CodeWrites) => peAotCacheKey(digest,
             `${this.compiler.cacheId}/${this.guestLimit}/${this.compiler.flags(this.guestLimit, guestMmio, mode)}/${policy}-opt1`, edges);
@@ -923,7 +926,7 @@ export class BottleShipMachine implements WwtMachine {
         }
         const relink: RelinkImage | undefined = tracked && codeWrites === "ignore" ? current => this.loadPeAot(file, name, executable,
             () => current() && holdsPackedCode(this.bytes, file, tracked.base, tracked.executableRanges!),
-            profile, tracked, undefined, bundle, allowCompile !== false, undefined, inlineProfile) : undefined;
+            profile, tracked, undefined, bundle, allowCompile !== false, undefined, inlineProfile, usualTargets) : undefined;
         const cached = allowCompile ? await readPeAot(key) : null;
         const background = allowCompile && !!this.wallClock && typeof Worker !== "undefined";
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
@@ -937,14 +940,15 @@ export class BottleShipMachine implements WwtMachine {
             return;
         }
         notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
-        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges,
-            atomics: this.compiler.atomics, loadThreaded: this.loadThreadedCompiler };
+        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges, usualTargets: targets,
+            atomics: this.compiler.atomics, recordCalls: this.compiler.recordCalls, loadThreaded: this.loadThreadedCompiler };
         const store = async (wasm: Uint8Array<ArrayBuffer>) => {
-            await writePeAot(key, wasm, profile);
+            await writePeAot(key, wasm, profile, targets);
             await bundle?.record(key);
         };
         const refreshInBackground = () => {
-            const refresh = this.peCompiler.refresh(request, key, store, missingSeeds(cached?.seeds ?? [], profile));
+            const gain = missingSeeds(cached?.seeds ?? [], profile) + missingUsualTargets(cached?.usualTargets, targets);
+            const refresh = this.peCompiler.refresh(request, key, store, gain);
             if (refresh) this.peAotWrites.push(refresh);
         };
         // A profiled runtime DLL can warm the cache for a future load. Never link
@@ -961,7 +965,6 @@ export class BottleShipMachine implements WwtMachine {
         } else if (plan !== "rebuild") {
             bytes = cached!.bytes;
             void bundle?.record(key);
-            if (plan === "use-and-refresh") refreshInBackground();
         } else {
             const start = performance.now();
             if (this.wallClock && typeof Worker !== "undefined") {
@@ -978,13 +981,16 @@ export class BottleShipMachine implements WwtMachine {
                 });
             } else {
                 onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
-                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, codeWrites, edges);
+                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, codeWrites, edges, targets);
             }
             translateMs = performance.now() - start;
             translated = true;
             onStatus?.({ phase: "output" });
             if (!background) await store(bytes);
         }
+        const outdated = layerModule ? outgrewUsualTargets(baked!.usualTargets, targets)
+            : plan === "use-and-refresh" || outgrewUsualTargets(cached?.usualTargets, targets);
+        if (!translated && background && outdated) refreshInBackground();
         const source = translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });
         const compiling = performance.now();
@@ -1220,6 +1226,14 @@ export class BottleShipMachine implements WwtMachine {
 
     /** For guest threads that run in parallel. Before the first translation, as the compiler makes other code. */
     useAtomics(): void { this.compiler.atomics = this.parallel = true; }
+
+    /** Whether the code that is translated from now on notes its indirect calls. */
+    recordCalls(on: boolean): PeCallRecorder | undefined {
+        const { CALL_TARGETS, CALL_TARGET_SLOTS } = this.abi.cpu;
+        this.compiler.recordCalls = on && !!this.wallClock && !!CALL_TARGET_SLOTS;
+        if (!this.compiler.recordCalls) return;
+        return new PeCallRecorder(new Int32Array(this.memory.buffer), this.cpus, CALL_TARGETS, CALL_TARGET_SLOTS);
+    }
 
     /** The access that a trap in translated code stands for. */
     trapFault(cpu: number, entry: number, offset: number): { code: number; eip: number; address: number } | undefined {

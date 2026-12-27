@@ -1,7 +1,7 @@
-const MAX_ENTRIES = 65536;
+export const MAX_ENTRIES = 65536;
 type CodeRange = { start: number; end: number };
 
-async function openDirectory(create: boolean): Promise<FileSystemDirectoryHandle | undefined> {
+export async function openPeProfiles(create: boolean): Promise<FileSystemDirectoryHandle | undefined> {
     try {
         const root = await navigator.storage.getDirectory();
         const app = await root.getDirectoryHandle("bottleship", { create });
@@ -23,7 +23,7 @@ async function readRvas(dir: FileSystemDirectoryHandle, name: string): Promise<n
 
 export async function peProfileEntries(digest: string, base: number, size: number): Promise<number[]> {
     const profiles = (globalThis as { __wwtPeProfile?: Record<string, unknown> }).__wwtPeProfile;
-    const dir = profiles ? undefined : await openDirectory(false);
+    const dir = profiles ? undefined : await openPeProfiles(false);
     const hints = profiles?.[digest] ?? (dir ? await readRvas(dir, digest) : []);
     if (!Array.isArray(hints) || hints.length > MAX_ENTRIES) return [];
     return [...new Set<number>(hints.filter(rva => Number.isSafeInteger(rva) && rva >= 0 && rva < size))]
@@ -90,7 +90,7 @@ export class PeProfileRecorder {
         const batch = Array.from(this.dirty, hash => [hash, [...this.seen.get(hash)!]] as const);
         this.dirty.clear();
         this.pending = this.pending.then(async () => {
-            const dir = await openDirectory(true);
+            const dir = await openPeProfiles(true);
             if (!dir) return;
             for (const [hash, samples] of batch) {
                 const merge = async () => {
