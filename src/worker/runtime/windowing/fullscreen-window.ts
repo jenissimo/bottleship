@@ -28,6 +28,9 @@ const WS_VISIBLE = 0x10000000;
 const WS_CHILD = 0x40000000;
 const HWND_TOP = 0;
 
+/** How the WM_SIZE a resize owes reaches the guest; a caller that can send it synchronously does. */
+export type DeliverSize = (hwnd: number, wParam: number, lParam: number) => void;
+
 /**
  * Put `hwnd`'s client area at `width`x`height` and tell the guest about it.
  *
@@ -40,6 +43,7 @@ export function resizeFullscreenWindowToMode(
     width: number,
     height: number,
     source: string,
+    deliverSize?: DeliverSize,
 ): void {
     if (!hwnd || width <= 0 || height <= 0) return;
     const system = System.getInstance();
@@ -78,8 +82,11 @@ export function resizeFullscreenWindowToMode(
     // and DefWindowProc then has no WM_SIZE to send. Engines that answer WM_SIZE with a
     // device Reset would otherwise Reset, hear WM_SIZE, and Reset again without end.
     if (sizeChanged || !wasVisible) {
-        system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED,
-            ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0);
+        const lParam = ((width & 0xFFFF) | ((height & 0xFFFF) << 16)) >>> 0;
+        // A window being shown now has its activation messages still queued; Windows
+        // delivers those before WM_SIZE, so the size stays behind them.
+        if (deliverSize && wasVisible) deliverSize(hwnd, SIZE_RESTORED, lParam);
+        else system.windowManager?.postMessage(hwnd, WM_SIZE, SIZE_RESTORED, lParam);
     }
     Logger.log(LogCategory.SYSTEM,
         `${source}: fullscreen window resize hwnd=0x${hwnd.toString(16)} -> ${width}x${height}`);

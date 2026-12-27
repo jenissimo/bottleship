@@ -334,6 +334,8 @@ export const STACK_CLEANUP_ENUMDISPLAYMODES = 20; // 5 args * 4 bytes
 export const STACK_CLEANUP_SETDISPLAYMODE_V1 = 16; // this + 3 args
 export const STACK_CLEANUP_SETDISPLAYMODE = 24; // this + 5 args (v2/v4/v7)
 export const STACK_CLEANUP_RESTOREDISPLAYMODE = 4; // this
+export const STACK_CLEANUP_RELEASE = 4; // this
+export const STACK_CLEANUP_SETCOOPERATIVELEVEL = 12; // this + hwnd + flags
 export const STACK_CLEANUP_ENUMSURFACES = 20; // 5 args * 4 bytes
 
 // DDENUMSURFACES flags
