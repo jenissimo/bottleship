@@ -549,6 +549,11 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         return D3D_OK;
     };
 
+    exports['D3DXCreateCubeTextureFromFileInMemory'] = (ctx, mem, args) => exports['D3DXCreateCubeTextureFromFileInMemoryEx']!(ctx, mem, [
+        args[0]!, args[1]!, args[2]!, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED,
+        D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0, args[3]!,
+    ]);
+
     const createTextureFromMemoryEx: ThunkImplementation = (_ctx, mem, args) => {
         const devicePtr = args[0] >>> 0;
         const pSrc = args[1] >>> 0;
