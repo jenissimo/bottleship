@@ -68,7 +68,7 @@ describe("HLE buffer access faults through guest SEH",()=>{
   expect(f.view.getUint32(s+L.FRAME_LIST,true)).toBe(0xffffffff);
  });
  it("bounds nested faults and leaves a rejected frame intact",()=>{
-  const f=fixture();f.d.sehDispatchStack=Array.from({length:4},()=>({}));
+  const f=fixture();f.d.sehDispatchStack=Array.from({length:4},()=>({ownerThreadId:f.d.ensureScheduler().getCurrentThreadId()}));
   expect(f.raise()).toBeNull();expect(f.view.getUint32(f.esp,true)).toBe(f.ret);
  });
  it("keeps software RaiseException ContinueExecution returning with its own cleanup",()=>{
