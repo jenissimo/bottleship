@@ -30,8 +30,6 @@ export function createDirectDrawStubsExports(context: DDrawContext): Record<stri
                 // resize the host, and send WM_DISPLAYCHANGE. Leaving exclusive returns
                 // the screen to GDI.
                 const changed = restoreDisplayModeToDesktop(System.getInstance(), context);
-                context.cooperative.exclusive = false;
-                context.gdiSurfaceVisible = true;
                 if (changed) {
                     return sendDisplayChange(ctx, mem, context.display,
                         STACK_CLEANUP_RESTOREDISPLAYMODE, "IDirectDraw7_RestoreDisplayMode", DD_OK);

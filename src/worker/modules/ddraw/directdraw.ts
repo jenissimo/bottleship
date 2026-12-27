@@ -259,9 +259,10 @@ function applySetDisplayMode(
 }
 
 /**
- * Faithful RestoreDisplayMode: revert the current display mode back to the desktop mode and
- * resize the host. Returns whether the mode actually changed (the thunk then sends
- * WM_DISPLAYCHANGE). Returns the screen to GDI (the caller also sets gdiSurfaceVisible).
+ * Faithful RestoreDisplayMode: DirectDraw gives the screen back to GDI, the current display mode
+ * goes back to the desktop mode, and the host view follows. It is derived from who owns the
+ * screen, so exclusive mode ends first. Returns whether the mode actually changed (the thunk
+ * then sends WM_DISPLAYCHANGE).
  */
 export function restoreDisplayModeToDesktop(system: System, ddrawCtx: DDrawContext): boolean {
     const prevW = ddrawCtx.display.width;
@@ -272,6 +273,8 @@ export function restoreDisplayModeToDesktop(system: System, ddrawCtx: DDrawConte
     ddrawCtx.display.height = ddrawCtx.desktopMode.height;
     ddrawCtx.display.bpp = ddrawCtx.desktopMode.bpp;
     ddrawCtx.display.refresh = ddrawCtx.desktopMode.refresh;
+    ddrawCtx.cooperative.exclusive = false;
+    ddrawCtx.gdiSurfaceVisible = true;
 
     // RestoreDisplayMode returns the desktop mode — also a mode-set, back to the original.
     system.requestHostResize(ddrawCtx.display.width, ddrawCtx.display.height, {
@@ -301,8 +304,6 @@ export const createDirectDrawExports = (context: DDrawContext): Record<string, T
             return refs;
         }
         const changed = restoreDisplayModeToDesktop(System.getInstance(), context);
-        context.cooperative.exclusive = false;
-        context.gdiSurfaceVisible = true;
         return changed
             ? sendDisplayChange(ctx, mem, context.display, STACK_CLEANUP_RELEASE, "IDirectDraw_Release", refs)
             : refs;
