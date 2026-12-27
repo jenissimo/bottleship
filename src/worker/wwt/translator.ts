@@ -18,6 +18,8 @@ const FLAG_PAGE_LOCAL_PE = 1 << 11;
 const FLAG_ATOMICS = 1 << 12;
 // Always so with FLAG_PROTECTED.
 const FLAG_PORT_OUT32 = 1 << 13;
+// Indirect calls without a usual target note where they go (pe-call-targets.ts).
+const FLAG_RECORD_CALLS = 1 << 14;
 
 // @transient(browser WebAssembly trap stack capability, independent of the guest)
 let supportsTrapOffsets: boolean | undefined;
@@ -57,6 +59,8 @@ interface TranslatorExports {
     wwt_translate_pe_with_progress?: TranslatePe;
     wwt_translate_pe_with_inline_profile?(file: number, length: number, profile: number, profileCount: number,
         optLevel: number, flags: number, edges: number, edgeCount: number, progress: number): number;
+    wwt_translate_pe_with_call_profile?(file: number, length: number, profile: number, profileCount: number,
+        optLevel: number, flags: number, edges: number, edgeCount: number, targets: number, targetCount: number, progress: number): number;
     wwt_translate(code: number, length: number, base: bigint, entries: number, entryCount: number,
         known: number, knownCount: number, optLevel: number, flags: number): number;
     // Only the threaded compiler has these.
@@ -88,6 +92,7 @@ export class WwtCompiler {
     readonly threaded: boolean;
     /** The guest runs on more than one processor. */
     atomics = false;
+    recordCalls = false;
     private wasm: TranslatorExports;
 
     private constructor(readonly module: WebAssembly.Module, readonly target: WwtTarget, readonly cacheId: string,
@@ -141,6 +146,7 @@ export class WwtCompiler {
             // writable (turning it on drops every translation and unwinds first), so
             // cpu.CODE_WRITABLE stays 0 and a code-write check could never take its branch.
             return fixedLimit | FLAG_PORT_OUT32 | (this.memTraps ? FLAG_MEM_TRAPS : 0) | (this.atomics ? FLAG_ATOMICS : 0)
+                | (this.recordCalls ? FLAG_RECORD_CALLS : 0)
                 | (codeWrites === "ignore" ? FLAG_NO_SMC_CHECKS : codeWrites === "record" ? FLAG_SMC_RECORD : FLAG_SMC_DEOPT);
         }
         return fixedLimit | FLAG_PROTECTED | (guestMmio ? FLAG_MMIO : this.target === "protected-flat" ? FLAG_FLAT : 0);
@@ -202,11 +208,15 @@ export class WwtCompiler {
         return this.target === "fast" && typeof this.wasm.wwt_translate_pe_with_inline_profile === "function";
     }
 
+    get supportsUsualTargets(): boolean {
+        return this.target === "fast" && typeof this.wasm.wwt_translate_pe_with_call_profile === "function";
+    }
+
     translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
-        codeWrites: CodeWrites = "ignore", inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+        codeWrites: CodeWrites = "ignore", inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
         const flags = this.flags(guestLimit, guestMmio, codeWrites) |
             (this.target !== "fast" && pageLocal ? FLAG_PAGE_LOCAL_PE : 0);
-        return this.translateImage(file, profile, flags, inlineProfile);
+        return this.translateImage(file, profile, flags, inlineProfile, usualTargets);
     }
 
     translatePe64(file: Uint8Array, memory64: boolean): Uint8Array<ArrayBuffer> {
@@ -214,22 +224,28 @@ export class WwtCompiler {
     }
 
     private translateImage(file: Uint8Array, profile: number[], flags: number,
-        inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+        inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const input = ex.wwt_alloc(file.length) >>> 0;
         const withEdges = this.supportsInlineProfile && inlineProfile?.length && inlineProfile.length % 8 === 0 &&
             inlineProfile.length <= MAX_INLINE_EDGES * 8 ? ex.wwt_translate_pe_with_inline_profile : undefined;
         const seedBytes = Math.max(profile.length, 1) * 8;
         const edgeBytes = withEdges ? inlineProfile!.length : 0;
-        const profileBytes = seedBytes + edgeBytes;
+        const withTargets = this.supportsUsualTargets && usualTargets?.length ? ex.wwt_translate_pe_with_call_profile : undefined;
+        const targetBytes = withTargets ? usualTargets!.length : 0;
+        const profileBytes = seedBytes + edgeBytes + targetBytes;
         const seeds = ex.wwt_alloc(profileBytes) >>> 0;
         try {
             new Uint8Array(ex.memory.buffer, input, file.length).set(file);
             const view = new DataView(ex.memory.buffer, seeds, seedBytes);
             if (withEdges) new Uint8Array(ex.memory.buffer, seeds + seedBytes, edgeBytes).set(inlineProfile!);
+            if (withTargets) new Uint8Array(ex.memory.buffer, seeds + seedBytes + edgeBytes, targetBytes).set(usualTargets!);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
-            const wasm = this.invokeTranslation(() => withEdges
+            const wasm = this.invokeTranslation(() => withTargets
+                ? withTargets(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8,
+                    seeds + seedBytes + edgeBytes, targetBytes / 8, Number(!!this.peProgress))
+                : withEdges
                 ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))
                 : translate(input, file.length, seeds, profile.length, 1, flags), Boolean(this.peProgress));
             if (wasm.length === 0) throw new WwtPeRefused("WWT could not translate the linked PE");

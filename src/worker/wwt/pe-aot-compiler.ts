@@ -9,10 +9,13 @@ interface PeAotTranslation {
     file: Uint8Array<ArrayBuffer>;
     profile: number[];
     inlineProfile?: Uint8Array<ArrayBuffer>;
+    usualTargets?: Uint8Array<ArrayBuffer>;
     guestLimit: number;
     codeWrites?: CodeWrites;
     /** WwtCompiler.atomics */
     atomics?: boolean;
+    /** WwtCompiler.recordCalls */
+    recordCalls?: boolean;
 }
 
 export interface PeAotCompileRequest extends PeAotTranslation {

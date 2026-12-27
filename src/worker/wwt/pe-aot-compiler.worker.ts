@@ -24,12 +24,13 @@ function createCompiler({ module, threads, cacheId }: PeAotWorkerRequest, progre
 scope.onmessage = ({ data: request }: MessageEvent<PeAotWorkerRequest>) => {
     const startedAt = performance.timeOrigin + performance.now();
     try {
-        const { file, profile, guestLimit, codeWrites, inlineProfile } = request;
+        const { file, profile, guestLimit, codeWrites, inlineProfile, usualTargets } = request;
         const progress = createPeAotWorkReporter(work => scope.postMessage({ type: "compiling", startedAt, work }));
         const compiler = createCompiler(request, progress.update);
         compiler.atomics = !!request.atomics;
+        compiler.recordCalls = !!request.recordCalls;
         scope.postMessage({ type: "compiling", startedAt });
-        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile);
+        const wasm = compiler.translatePe(file, profile, guestLimit, false, false, codeWrites, inlineProfile, usualTargets);
         // A browser takes seconds to end a worker that is blocked, and the shared heap lives as long.
         if (compiler.threaded) compiler.endThreads();
         progress.flush();

@@ -1,5 +1,6 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { PeCallRecorder } from "./pe-call-targets";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
@@ -81,7 +82,8 @@ export interface WwtMachine {
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean | "background",
-        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void>;
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Promise<void>;
+    recordCalls?(on: boolean): PeCallRecorder | undefined;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }
