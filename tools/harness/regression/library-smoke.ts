@@ -18,6 +18,7 @@ const USAGE = `Usage: bun tools/harness/regression/library-smoke.ts DEV_URL OUTP
   --before <dir>    an earlier OUTPUT_DIR to compare with; repeat it for several runs
   --seconds <n>     how long each game runs after its first frame (default 75)
   --processors <n>  processors of the guest (1 or 2) instead of what the bundle says
+  --chaos           with two: random waits and moves, so that a rare race shows up sooner
   --mute-api <api>  drop every sound of this API, to see that the check reports it
 BS_CDP_PORT picks the browser's debugging port. BS_AUDIBLE=1 lets the games be heard; they
 can take the mouse then.`;
@@ -29,13 +30,14 @@ const { values, positionals } = parseArgs({
         seconds: { type: "string", default: "75" },
         "mute-api": { type: "string" },
         processors: { type: "string" },
+        chaos: { type: "boolean", default: false },
     },
 });
 const [originArg, out, ...bundles] = positionals;
 const seconds = Number(values.seconds), muteApi = values["mute-api"];
 if (!originArg || !out || bundles.length === 0 || !(seconds > 0)) throw Error(USAGE);
 const processors = values.processors === undefined ? undefined : Number(values.processors);
-if (processors !== undefined && processors !== 1 && processors !== 2) throw Error(USAGE);
+if ((processors !== undefined && processors !== 1 && processors !== 2) || (values.chaos && processors !== 2)) throw Error(USAGE);
 if (muteApi && !(SOUND_APIS as readonly string[]).includes(muteApi)) throw Error(`--mute-api takes one of: ${SOUND_APIS.join(", ")}`);
 /** A tab with a session name is quiet, see src/harness/quiet-tab.ts. */
 const url = sessionUrl(new URL(originArg).origin + "/?game=dev", QUIET_SMOKE_RUNS ? cdpSession() || "library-smoke" : "");
@@ -104,6 +106,7 @@ async function play(bundle: string, game: string): Promise<SmokeRun> {
         }
         if (muteApi) await pageEval(page, muteApiInPage);
         if (processors !== undefined) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__guestProcessors", ${processors})`);
+        if (values.chaos) await pageEval(page, `window.__BS__.harness.setWorkerFlag("__processorChaos", true)`);
         await pageEval(page, `void window.loadApp(${JSON.stringify("/__wgb/?path=" + encodeURIComponent(bundle))}, {})`);
         const start = Date.now();
         let steps = 0, clock: { at: number; audio: number } | null = null;

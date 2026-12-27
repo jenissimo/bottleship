@@ -47,7 +47,8 @@ import { SyncObjectManager, recordSyncEvent } from './sync-objects';
 import { WaitEngine } from './wait-engine';
 import { CallbackCoordinator } from './callback-coord';
 import { postHostTask } from '../host-task';
-import { SecondProcessorChoice, type SecondProcessor, type ThreadLoad } from './second-processor';
+import { ChaoticChoice, processorChaos } from './processor-chaos';
+import { SecondProcessorChoice, type SecondProcessor, type ThreadChoice, type ThreadLoad } from './second-processor';
 import { lockGuestStubs, unlockGuestStubs } from '../guest-stub-lock';
 import { guestProcessorMask } from '../guest-cpu-identity';
 import { basePriority, IDLE_PRIORITY_CLASS, LOW_REALTIME_PRIORITY, NORMAL_PRIORITY_CLASS } from './thread-priority';
@@ -96,8 +97,7 @@ type ConditionLock = WaitReason.CRITICAL_SECTION | WaitReason.SRW_LOCK;
 
 /** Sole-runnable Sleep(ms): credit+yield only for short pump sleeps; longer → blockThread. */
 const SOLE_RUNNABLE_SLEEP_CREDIT_MAX_MS = 50;
-/** How often the thread for the second processor is chosen anew. */
-const LOAD_WINDOW_MS = 250;
+
 
 // Fairness budget for the winmm timer thread before its queued callbacks are deferred.
 // The software audio mixer runs as a timeSetEvent callback on this thread, and cutting it
@@ -1052,7 +1052,7 @@ export class Scheduler {
         this.second?.setShared(false);
         this.processAffinity = 0;
         this.lastLoads.clear();
-        this.secondChoice = new SecondProcessorChoice();
+        this.secondChoice = this.newThreadChoice();
         this.releaseWwtPark?.();
         this.releaseWwtPark = undefined;
         this.parkEipArmed = false;
@@ -2467,10 +2467,12 @@ export class Scheduler {
     private boundaryAtMs = 0;
     /** How long each thread had run when the loads were last compared. */
     private lastLoads = new Map<number, number>();
-    private secondChoice = new SecondProcessorChoice();
+    private secondChoice: ThreadChoice = this.newThreadChoice();
 
     /** The threads that the second processor may run. */
     get secondProcessorThreads(): readonly number[] { return this.assigned; }
+
+    private newThreadChoice(): ThreadChoice { return processorChaos() ? new ChaoticChoice() : new SecondProcessorChoice(); }
 
     attachSecondProcessor(second: SecondProcessor): void {
         this.second = second;
@@ -2506,7 +2508,7 @@ export class Scheduler {
             this.takeSignals();
             this.hurryRequestedSwitch(cpu);
         }
-        if (this.boundaryAtMs - this.loadsAtMs >= LOAD_WINDOW_MS) this.assignSecondProcessor(second, performance.now());
+        if (this.boundaryAtMs - this.loadsAtMs >= this.secondChoice.windowMs) this.assignSecondProcessor(second, performance.now());
         const current = this.getCurrentThread();
         if (second.idle && !this.away) this.offerWaitingThread();
         if (second.idle && this.awayOffered) {
