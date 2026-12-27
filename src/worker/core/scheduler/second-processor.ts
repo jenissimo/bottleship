@@ -58,6 +58,13 @@ export interface ThreadLoad {
     bound?: boolean;
 }
 
+export interface ThreadChoice {
+    /** How often the threads for the second processor are chosen anew. */
+    readonly windowMs: number;
+    /** `current`: the threads that it may run. `away`: what each did there in this window. */
+    choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: readonly number[], away: ReadonlyMap<number, AwayLoad>): number[];
+}
+
 /** A thread that runs less than this share of the time does not need a processor of its own. */
 const BUSY_SHARE = 0.1;
 /** Next to a thread with more than this many times its load, a busy thread is a helper too, and stays one down to the second. */
@@ -84,14 +91,14 @@ const MORE_WORK = 2;
  * with the main CPU, and all others that take more off it than they cost share the second processor. But
  * if a busy one of them costs more, that one stays, and the first may be the one to go.
  */
-export class SecondProcessorChoice {
+export class SecondProcessorChoice implements ThreadChoice {
+    readonly windowMs = 250;
     /** The share of the main CPU's time that a thread freed from its place there, when that was measured, and how long the thread ran then. */
     private readonly trials = new Map<number, { gain: number; at: number; ms: number }>();
     /** What a helper did on the second processor since then, or since when it may not go there. */
     private readonly helpers = new Map<number, AwayLoad & { since: number; refused: boolean }>();
     private sharing = false;
 
-    /** `current`: the threads that the second processor may run. `away`: what each did there in this window. */
     choose(loads: readonly ThreadLoad[], windowMs: number, now: number, current: readonly number[], away: ReadonlyMap<number, AwayLoad>): number[] {
         const busy = loads.filter(load => load.ms >= windowMs * BUSY_SHARE).sort((a, b) => b.ms - a.ms);
         // An idle main CPU has nothing to give away.

@@ -129,6 +129,8 @@ export interface ProcessorStart {
     bootUptimeMs: number;
     /** Where a TEB has the thread's id. */
     tebThreadId: number;
+    /** Random waits (processor-chaos.ts). */
+    chaos: boolean;
     cpuFields: { EIP: number; GPR: number; FS_BASE: number; CALL_DEPTH: number; PREEMPT_AT: number };
 }
 

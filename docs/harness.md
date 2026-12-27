@@ -134,6 +134,11 @@ end, and how many of its threads ran on the second processor; `<game>.sound.json
 same. Repeat a game that stopped or stood still with `--processors 1`: only what works there
 is a fault of the second processor.
 
+A race between two threads may show once in a hundred runs. `--processors 2 --chaos` makes it
+common: both processors wait for a random moment wherever one tells the other something, and
+the threads change places every few milliseconds. The game runs slower then, so do not measure
+with it. In a harness script it is the worker flag `__processorChaos`, set before `openWgb()`.
+
 ## Several games at once
 
 Bringing a game up is mostly *waiting* — a bundle is gigabytes, a boot is minutes — so the harness

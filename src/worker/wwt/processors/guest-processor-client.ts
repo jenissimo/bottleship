@@ -2,6 +2,7 @@ import { CPU_VIEW_OFFSETS } from "../../core/cpu/cpu-views";
 import { hypercallDataManager } from "../../core/cpu/hypercall-data";
 import { eventSlotForKernelHandle, KERNEL_EVENT_HANDLE_BASE } from "../../core/cpu/hypercall-event-mirror";
 import { setGuestStubLock } from "../../core/guest-stub-lock";
+import { chaoticWait, processorChaos } from "../../core/scheduler/processor-chaos";
 import type { AwayLoad, SecondProcessor } from "../../core/scheduler/second-processor";
 import { TEB_OFFSETS } from "../../core/teb-manager";
 import { TimeService } from "../../runtime/time";
@@ -109,6 +110,7 @@ export class GuestProcessorClient implements SecondProcessor {
     private countedUntil = 0;
     private sleptUntil = 0;
     private dispatchVersion = -1;
+    private readonly chaos = processorChaos();
 
     /** `cpu`: its registers. `mainPreemptAt`: the word that makes the main CPU look for requests. */
     constructor(private readonly machine: BottleShipMachine, private readonly host: ProcessorHost,
@@ -145,7 +147,7 @@ export class GuestProcessorClient implements SecondProcessor {
         const start: P.ProcessorStart = { ...machine.processorLayout(), hypercall: hypercall.module, lockOwner: SECOND, control, cpu,
             mainPreemptAt, transfer: this.transfer, lock, hypercallConfig: config, hypercallPage: this.page,
             hypercallStackTop: stack + stackBytes, hostState: this.hostState, bootUptimeMs: TimeService.GUEST_BOOT_UPTIME_MS,
-            tebThreadId: TEB_OFFSETS.clientIdThread };
+            tebThreadId: TEB_OFFSETS.clientIdThread, chaos: this.chaos };
         this.worker.postMessage({ start } satisfies P.ProcessorMessage);
     }
 
@@ -199,6 +201,7 @@ export class GuestProcessorClient implements SecondProcessor {
     }
 
     takeSignals(): number[] {
+        if (this.chaos) chaoticWait();
         const { ints, control } = this, handles: number[] = [];
         Atomics.store(ints, control + P.SIGNALLED, 0);
         for (let word = 0; word < P.SIGNAL_WORDS; word++) {
@@ -257,6 +260,7 @@ export class GuestProcessorClient implements SecondProcessor {
     }
 
     serve(): number {
+        if (this.chaos) chaoticWait();
         const { ints, control, machine, cpu } = this;
         const a = ints[control + P.ARG_A] >>> 0, b = ints[control + P.ARG_B] >>> 0;
         this.count(this.times[P.CALLED_AT]);
@@ -385,6 +389,7 @@ export class GuestProcessorClient implements SecondProcessor {
         this.times[P.TICK_ORIGIN] = time.fromPerformanceNow(this.machine.wallClock!.origin);
         this.times[P.ANSWERED_AT] = this.countedUntil = time.nowMs();
         this.sleptUntil = this.times[P.SLEPT];
+        if (this.chaos) chaoticWait();
         Atomics.store(ints, (this.cpu + this.machine.abi.cpu.PREEMPT_AT) >>> 2, P.NEVER);
         if (Atomics.exchange(ints, control + P.STATE, P.RUNNING) === P.ASLEEP) Atomics.notify(ints, control + P.STATE);
     }
