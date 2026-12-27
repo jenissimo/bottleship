@@ -1330,6 +1330,11 @@ export class HypercallDataManager {
             `[HYPERCALL] Registered ${key} (funcId=${functionId}) → handler ${handlerId}`);
     }
 
+    /** Whether the engine itself says that it has this handler. v86 does not say. */
+    hasNativeHandler(handlerId: number): boolean {
+        return this.backendSupportsHandler?.(handlerId) ?? false;
+    }
+
     /**
      * Bind a raw functionId → handler_id (no name lookup). Used by Guarded
      * Inner-Loop HLE: the hle-lib patcher hands the

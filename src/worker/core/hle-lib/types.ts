@@ -344,6 +344,8 @@ export interface HookedFunctionMatch {
     name: string;
     /** Absolute address of the function entry in guest memory. */
     address: number;
+    /** The prologue length in this build, where it is not the declared one. */
+    prologueLen?: number;
 }
 
 export interface LibMatch {

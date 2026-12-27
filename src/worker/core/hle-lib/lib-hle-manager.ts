@@ -252,6 +252,7 @@ class LibHleManager {
 
         for (const fm of functionMatches) {
             const decl = descriptor.functions[fm.name];
+            const prologueLen = fm.prologueLen ?? decl.prologueLen;
             const key = LibHleManager.patchKey(descriptor.id, module.name, fm.name);
 
             // Guarded Inner-Loop HLE: shadow-enabled hooks derive their handler
@@ -262,7 +263,7 @@ class LibHleManager {
             let runtime: ShadowHookRuntime | null = null;
             const needsTrampoline = decl.shadow?.validateInGame === true;
             if (decl.shadow) {
-                if (needsTrampoline && decl.prologueLen === undefined) {
+                if (needsTrampoline && prologueLen === undefined) {
                     Logger.error(LogCategory.SYSTEM,
                         `[HLE-lib] ${descriptor.id}:${fm.name} sets validateInGame but no prologueLen — ` +
                         `the original-call path is impossible; skipping hook`);
@@ -296,7 +297,7 @@ class LibHleManager {
                 Logger.warn(LogCategory.SYSTEM, `[HLE-lib] ${descriptor.id}: no handler for '${fm.name}' — skipping patch`);
                 continue;
             }
-            if (decl.entryFilter && decl.prologueLen === undefined) {
+            if (decl.entryFilter && prologueLen === undefined) {
                 Logger.error(LogCategory.SYSTEM,
                     `[HLE-lib] ${descriptor.id}:${fm.name} declares entryFilter but no prologueLen — ` +
                     `the filter's decline path (trampoline) is impossible; skipping hook`);
@@ -310,7 +311,7 @@ class LibHleManager {
                 callingConvention: decl.callingConvention,
                 argCount: decl.argCount,
                 handler,
-                prologueLen: (needsTrampoline || decl.entryFilter) ? decl.prologueLen : undefined,
+                prologueLen: (needsTrampoline || decl.entryFilter) ? prologueLen : undefined,
                 entryFilter: decl.entryFilter,
             });
             if (handle) {
