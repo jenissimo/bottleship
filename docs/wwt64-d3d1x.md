@@ -4,7 +4,7 @@ The project lives in the BottleShip worktree `codex/astra-wwt64-dx11`, starting 
 `cc5bf758e`. Keep the default i386 machine and its saved-state format usable independently.
 Use the pinned WebWindows compiler `821e6deb` and its shared memory ABI 11.
 
-## First executable milestone
+## Executable path
 
 The [Win64 machine](../src/worker/wwt/win64/machine.ts) hosts an isolated, single-threaded
 PE32+ process. `memory64` selects the Wasm address width. Both modes execute x86-64 code,
@@ -15,20 +15,73 @@ lookup tables and CPU above 4 GiB. A 64-bit calculation alone cannot pass that c
 The [Direct3D handlers](../src/worker/wwt/win64/d3d.ts) implement COM dispatch against
 the appropriate native vtables, including separate D3D11 device and immediate context.
 The [renderer](../src/worker/backends/d3d1x/webgpu.ts) links the two shader stages
-through [the DXBC translator](../tools/build-wwt-dxbc/README.md). It renders into a
-single offscreen texture and reads it back at the frame boundary. The [fixtures](../tools/wwt64-fixtures/README.md)
+through [the DXBC translator](../tools/build-wwt-dxbc/README.md). The worker composites
+the offscreen back buffer directly into the shared WebGPU canvas. Readback is explicit
+in the harness. The [fixtures](../tools/wwt64-fixtures/README.md)
 run the same triangle and C++ arcade game through each API. The native build adds a
 staging texture and captures just before Present. Only a successful call emits a record.
 
-This experiment is intended for trusted, freestanding fixtures. The flat fast kernel
+Use trusted, freestanding fixtures. The flat fast kernel
 checks guest bounds. HLE accessors additionally check region permissions, which the
-kernel cannot enforce as Windows page tables. The fixtures have a callable entry point
-and receive a window handle from the harness. The initial thread has an image TLS
-template and process-attach callbacks. There is no general Win32 message pump,
-per-DLL TLS lifecycle, SEH unwinding, loader for dependent DLLs, process scheduler or WGB
-launch in this path yet. Writable executable sections are declined. The graphics slice
-currently uses one vertex stream, non-indexed Draw, VS and PS without sampled resources,
-one windowed single-sample discard buffer and no depth attachment.
+kernel cannot enforce as Windows page tables. Writable executable sections are declined.
+This is a single guest thread. A host call may yield after returning to the guest, or
+the fast ABI can yield at an emitted poll. These are worker responsiveness boundaries.
+Poll counts vary with the translated code and cannot measure retired instructions.
+The i386 scheduler keeps its instruction-based quantum unchanged.
+
+## Worker and WGB
+
+The [worker](../src/worker/emulator.worker.ts) selects AMD64 from the actual machine
+and PE32+ header after the existing bundle, overlay and registry setup. It stops the
+i386 CPU before starting a [Win64 process](../src/worker/wwt/win64/process.ts).
+Pause, resume, first present, durable exit and game switching use the regular worker
+interface. Switching cancels the previous process timer and retires its GPU resources.
+The normal i386 boot and savestate paths are separate. AMD64 savestates and child
+startup fail explicitly. There is no ABI switch based on the bundle name.
+
+The initial thread has image TLS and process-attach callbacks. The
+[loader](../src/worker/wwt/win64/modules.ts) exposes the executable and registered
+HLE DLLs, named and ordinal exports, reference counts and loader handles. Unloading
+the last dynamic reference retires the handle. Previously acquired HLE thunk
+addresses share a dispatcher and are not revoked. Loading guest DLL code and
+per-DLL TLS notifications are still open.
+
+The [desktop](../src/worker/wwt/win64/desktop.ts) routes windows, the
+[MSG structure](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msg)
+and keyboard input through BottleShip. The callback probe checks five real WNDPROC
+calls, two yields inside guest callbacks, full-width message values and dynamic DLL
+lookup and release. The implemented message path covers an unfiltered window queue
+and basic window creation. Full USER32 filtering, menus and controls remain open.
+Use `bun tools/harness.ts win64` for full-width registers, the resume address,
+recent imports, module state, COM counts, draws and presents. Fault reporting uses
+[AMD64 unwind records](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)
+and a private register copy. The walker reports where it stopped. It does not
+dispatch Windows exception handlers.
+
+## Graphics coverage
+
+The implemented path covers one vertex stream, triangle lists, Draw and DrawIndexed,
+constant buffers, VS and PS bytecode, sampled 2D textures and samplers, a depth view
+and one windowed single-sample discard buffer. The indexed fixture exercises a
+two-byte R16 index offset, start index 1, base vertex −1, a vertex constant and a
+4 × 4 checkerboard texture. The two quads overlap by 256 pixels. Depth testing
+keeps the nearer quad over the second quad in a single indexed draw.
+The 64 × 64 pixel oracle expects 2,304 background, 896 cyan and 896 orange pixels
+at individually checked coordinates.
+
+The [ResizeBuffers contract](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-resizebuffers)
+advises callers to release all references and unbind views first. On the tested
+Windows D3D11 runtime, an explicit texture or RTV reference caused
+`DXGI_ERROR_INVALID_CALL`. With only the immediate context holding the RTV, resize
+succeeded and `OMGetRenderTargets` returned a null view before explicit unbinding.
+The test checks this observed behavior separately. The D3D10 and 10.1 cases keep
+an explicit reference while bound. Failed resizes preserve the old descriptor and
+bindings. The new target is reacquired, drawn and compared to Windows.
+
+Device loss terminates the affected process. WebGPU validation scopes close before
+yielding the worker, and readback and clean exit wait for pending results. A delayed
+failure cannot retroactively change an HRESULT. Recreating guest objects on a
+replacement GPU device, full feature-level coverage and arbitrary games remain open.
 
 ## Windows and Chrome comparison
 
@@ -42,7 +95,7 @@ the longer script. The isolated 3-vertex triangle adds one more frame per API.
 Chrome matched all 621 frames in both Wasm address modes. The Node high-address
 run also matched all 206 D3D11 states and submitted vertex counts at RIP `0x100401000`.
 
-The repository gate reported 13,811 passes, 15 skips and zero failures across
+The first milestone's gate reported 13,811 passes, 15 skips and zero failures across
 four shards. The separate 37-file WWT run passed all 529 tests. The browser smoke
 test switched 11 → 10 → 10.1 → 11, checked a pixel on the ship, moved it, paused
 and restarted. This evidence covers correctness for the stated workload only.
@@ -53,7 +106,8 @@ and restarted. This evidence covers correctness for the stated workload only.
 | 10.1 | 206 | 206 | 136164 | 1648 | 0 | 0 |
 | 11 | 206 | 206 | 136164 | 1854 | 0 | 0 |
 
-All three APIs produced the same native trace hashes. The WebGPU check compares
+All three APIs produced the same native triangle, game and indexed trace hashes.
+The resize trace also includes HRESULTs, which vary by API. The WebGPU check compares
 individual channels directly. Hashes are given for reproducing the exact inputs.
 
 | File or trace | SHA-256 |
@@ -63,23 +117,99 @@ individual channels directly. Hashes are given for reproducing the exact inputs.
 | Triangle | `4c4cc32a756d6c13fa5977bfc196336854f5213bdd7a938dadec75f379cf3e23` |
 | Game, 65 frames | `3359d59e34bd0db5ae03d304adc1aa086088e6685b31f4a17fd2bb81be41ab63` |
 | Game, 206 frames | `a18a9792d0e286035583c8cac9f5d408560c21d1f976d2b1f6b0ab31cc5c4b22` |
+| Indexed | `279de5cc3fcf4f9ca94e2b8dc0f13959203f43eea836ad9fbe396ab859c932ff` |
+| Resize, D3D10 and 10.1 | `318e54ba79b78072a47d92afddfec37adc7923fd382f3e13bc00aa9c8c1d6ef0` |
+| Resize, D3D11 | `dd45c194fd55592903f200e8c3cdaf5e790edb86a6b5e28dfa50ad6a98e7ec85` |
+
+### Worker integration checks
+
+The [reproduction commands](../tools/wwt64-fixtures/README.md) use a private Chrome
+profile. Across 1,460 frames compared in the browser, no RGBA channel differed from
+the native result. The repeated high-address run is listed separately. No frame
+from the interactive WGB run contributes to these counts.
+
+| WWT execution | Triangle | Game | Indexed | Resize | Total |
+|---|---:|---:|---:|---:|---:|
+| Memory32, all three APIs | 3 | 618 | 3 | 3 | 627 |
+| Memory64, all three APIs | 3 | 618 | 3 | 3 | 627 |
+| Memory64 above 4 GiB, D3D11 | 0 | 206 | 0 | 0 | 206 |
+
+The resize probe observed one successful resize, three refusals and 17 released
+objects for each D3D10 interface. D3D11 reported two successes, two refusals and
+19 releases. The real-device loss probe drew one indexed frame, destroyed its
+private WebGPU device and observed one failure notification, HRESULT
+`0x887a0005` and an unchanged present count of one.
+
+All nine standalone WGBs booted via `openWgb` with one initial page load.
+Each stopped on Escape with exit code zero, no outstanding COM objects and equal
+draw, submission and presentation counts. The regular harness screen mirror and
+Chrome canvas capture agreed in the D3D11 game check. A separate switch test
+ran AMD64 D3D11 → i386 PE32 → AMD64 D3D10 in one page, followed by the
+window-callback and DLL lifetime test. The focused suite passed 83 tests, and
+the 39-file WWT run passed 555. The suites overlap. The full `bun run gate`
+completed with 13,847 passes, 15 skips and no failures in four shards.
+The paused indexed scene survived a host canvas resize to 320 × 256 and back
+on each API. Its restored composite matched the original byte for byte without
+an extra guest draw or presentation.
 
 ## Independent compatibility target
 
-Use [ClassiCube](https://github.com/ClassiCube/ClassiCube#compiling) built for Windows x64
+Use [ClassiCube 1.4.0](https://github.com/ClassiCube/ClassiCube/tree/38206c309f759fb7cec126e0857682d56eabbb08) built for Windows x64
 with [the D3D11 override](https://github.com/ClassiCube/ClassiCube/blob/master/doc/overriding-defaults.md)
 `CC_GFX_BACKEND=CC_GFX_BACKEND_D3D11`. Its [renderer](https://github.com/ClassiCube/ClassiCube/blob/master/src/Graphics_D3D11.c)
 uses dynamic D3D11 loading, the IDXGIDevice → adapter → factory path, BGRA swap chains,
 textures, depth and DrawIndexed. A 10.x feature level on that device still exercises D3D11.
 Retain the native D3D10 and 10.1 fixtures for their own API contracts.
 
+The [upstream build](https://github.com/ClassiCube/ClassiCube/blob/38206c309f759fb7cec126e0857682d56eabbb08/.github/workflows/build_windows.yml#L104-L150)
+uses the MinGW entry `main_real`. For a clean source directory, run this in an
+MSYS2 MinGW64 shell with GNU make. `WINDRES=` omits the optional icon. The
+source tree and the directory used to stage playable files must stay separate.
+
+```sh
+make -f misc/makefiles/windows.mk -j4 OS=posix RELEASE=1 TARGET=cc-w64-d3d11 \
+    CC=x86_64-w64-mingw32-gcc WINDRES= \
+    EXTRA_CFLAGS="-fno-stack-protector -DCC_NOMAIN -fno-ident -Wno-error -DCC_GFX_BACKEND=CC_GFX_BACKEND_D3D11" \
+    EXTRA_LDFLAGS="-nostartfiles -Wl,-emain_real"
+```
+
+In BottleShip run `bun tools/wwt64-fixtures/imports.ts <path-to-cc-w64-d3d11.exe>`
+to compare the normal import table against the Win64 HLE registration. This
+does not execute third-party code. The dynamically loaded D3D11 exports are
+outside that count.
+
+### Import baseline
+
+Built `cc-w64-d3d11.exe` from the pinned commit. LLVM identified AMD64, GUI
+subsystem, preferred image base `0x140000000` and entry `0x1400645f0`.
+SHA-256 of this build was `5e00b9a314a79351a302cc2b4fb80117fca319596d51d61f1fb0c13731c63b1a`.
+Both LLVM and the BottleShip mapper found 140 normal imports. The HLE resolved
+26 and lacked 114. This blocks execution before the first guest instruction.
+The client has not been launched. Symbols are listed once per DLL in this build.
+
+| DLL | Missing | Imports |
+|---|---:|---|
+| `KERNEL32.dll` | 57 | `CloseHandle`, `CreateDirectoryA`, `CreateDirectoryW`, `CreateEventA`, `CreateFileA`, `CreateFileW`, `CreateProcessA`, `CreateProcessW`, `CreateThread`, `DeleteCriticalSection`, `DeleteFileW`, `EnterCriticalSection`, `FindClose`, `FindFirstFileA`, `FindFirstFileW`, `FindNextFileA`, `FindNextFileW`, `FormatMessageW`, `GetCommandLineA`, `GetCurrentDirectoryA`, `GetFileAttributesA`, `GetFileAttributesW`, `GetFileSize`, `GetFileTime`, `GetLocalTime`, `GetProcessHeap`, `GetStdHandle`, `GetSystemDirectoryA`, `GetSystemTime`, `GetVersionExA`, `GetWindowsDirectoryW`, `GlobalAlloc`, `GlobalLock`, `GlobalSize`, `GlobalUnlock`, `HeapAlloc`, `HeapDestroy`, `HeapFree`, `HeapReAlloc`, `InitializeCriticalSection`, `LeaveCriticalSection`, `LocalFree`, `MoveFileExW`, `OutputDebugStringA`, `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `ReadFile`, `ReadProcessMemory`, `ResumeThread`, `SetCurrentDirectoryW`, `SetEvent`, `SetFilePointer`, `SetFileTime`, `SetUnhandledExceptionFilter`, `SystemTimeToFileTime`, `WaitForSingleObject`, `WriteFile` |
+| `USER32.dll` | 29 | `AdjustWindowRect`, `BringWindowToTop`, `ClientToScreen`, `ClipCursor`, `CloseClipboard`, `EmptyClipboard`, `GetClipboardData`, `GetCursorPos`, `GetDC`, `GetForegroundWindow`, `GetSystemMetrics`, `GetWindowLongA`, `GetWindowPlacement`, `GetWindowRect`, `LoadCursorA`, `LoadImageA`, `MessageBoxA`, `OpenClipboard`, `RegisterClassA`, `ReleaseDC`, `SetClipboardData`, `SetCursorPos`, `SetForegroundWindow`, `SetWindowLongA`, `SetWindowPos`, `SetWindowTextA`, `SetWindowTextW`, `ShowCursor`, `ValidateRect` |
+| `WINMM.dll` | 8 | `waveOutClose`, `waveOutGetErrorTextA`, `waveOutGetNumDevs`, `waveOutOpen`, `waveOutPrepareHeader`, `waveOutReset`, `waveOutUnprepareHeader`, `waveOutWrite` |
+| `GDI32.dll` | 7 | `BitBlt`, `CreateCompatibleDC`, `CreateDIBSection`, `DeleteObject`, `GetDeviceCaps`, `SelectObject`, `SetDIBitsToDevice` |
+| `msvcrt.dll` | 6 | `_setjmp`, `longjmp`, `memcpy`, `memmove`, `memset`, `strlen` |
+| `comdlg32.dll` | 5 | `CommDlgExtendedError`, `GetOpenFileNameA`, `GetOpenFileNameW`, `GetSaveFileNameA`, `GetSaveFileNameW` |
+| `SHELL32.dll` | 2 | `ShellExecuteA`, `ShellExecuteW` |
+
+Start with the process heap, command line, clocks, strings and per-handle VFS
+operations. Then cover synchronization, windows, clipboard, GDI and audio with
+small independent native probes. Loading all symbols cannot by itself establish
+that the implementations satisfy the application. Retest the dynamic
+`IDXGIDevice` → adapter → factory path separately from the static audit.
+
 For offline replay, pass the absolute path of a small custom 32³ [ClassicWorld map](https://github.com/ClassiCube/ClassiCube/blob/master/src/Formats.c)
 as the only argument. Its Spawn data fixes position, yaw and pitch. This uses the
 [single-player map path](https://github.com/ClassiCube/ClassiCube/blob/master/src/Server.c)
 before procedural generation. Record the client revision, map and texture hashes,
 640 × 480 viewport, input sequence and present serial. Keep third-party content outside
-all checkouts and use an explicit sidecar root. The source audit establishes the
-requirements for a future test. ClassiCube has not been run on this machine.
+all checkouts and use an explicit sidecar root. Stage an authorized texture pack
+under `texpacks/` before attempting offline play.
 
 ## Acceptance path
 
@@ -126,5 +256,5 @@ at the host boundary. Upstream calls out exception handling, thread creation and
 The [D3D workstream](https://github.com/Glavin001/WebWindows/blob/5c845c1b45659cfb5ed00a0da5d3870025c022f3/docs/d3d-webgpu.md)
 already provides DXBC translation, the D3D11 command model and reference scenes. Reuse
 `d3dgpu-dxbc` for WGSL and [the scene definitions](https://github.com/Glavin001/WebWindows/tree/5c845c1b45659cfb5ed00a0da5d3870025c022f3/crates/d3dgpu-scenes)
-as independent oracles. BottleShip still needs the Win64 COM boundary, DXGI presentation
-and integration with its own WebGPU worker.
+as independent oracles. The Win64 COM boundary and DXGI presentation live in BottleShip,
+so its worker retains control over the canvas, diagnostics and game switching.

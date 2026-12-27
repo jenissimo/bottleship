@@ -3,6 +3,7 @@ import { x87Math } from "../x87-math";
 import { Win64Call, Win64Imports } from "./abi";
 import { EXECUTE, PAGE, Win64AccessViolation, Win64Memory, WRITE } from "./memory";
 import { mapPe64, packMappedPe64, parsePe64, type MappedPe64 } from "./pe64";
+import { walkWin64Stack } from "./unwind";
 
 const MIB = 1024 * 1024;
 const L2_BYTES = PAGE * 4;
@@ -35,13 +36,19 @@ export interface Win64Options {
     maxPolls?: number;
 }
 
-/** One synchronous PE process on the ABI 11 fast kernel. The native tables never overlap its VA range. */
+export type Win64Boundary =
+    | { kind: "sleep"; milliseconds: number }
+    | { kind: "preempt" }
+    | { kind: "exit"; exitCode: number };
+
+/** One PE process on the ABI 11 fast kernel. The native tables never overlap its VA range. */
 export class Win64Machine {
     readonly memory: Win64Memory;
     readonly memory64: boolean;
     readonly imports: Win64Imports;
     readonly call: Win64Call;
     readonly stop: bigint;
+    private readonly yieldPc: bigint;
     readonly stats = { entries: 0, misses: 0, hostCalls: 0, polls: 0 };
     private readonly table = new WebAssembly.Table({ element: "anyfunc", initial: 2 });
     private readonly l1: Uint32Array | BigUint64Array;
@@ -57,6 +64,14 @@ export class Win64Machine {
     private stackTop = 0n;
     private entry = 0n;
     private running = false;
+    private started = false;
+    private nextPc = 0n;
+    private faultPc?: bigint;
+    private inHostCall = false;
+    private image?: Pick<MappedPe64, "headers" | "baseAddress">;
+    private expectedReturn = 0n;
+    private boundary: Win64Boundary | undefined;
+    private terminated = false;
 
     constructor(private readonly compiler: WwtCompiler, options: Win64Options = {}) {
         const abi = compiler.abi;
@@ -72,6 +87,7 @@ export class Win64Machine {
         this.memory = new Win64Memory(memory, limit);
         this.imports = new Win64Imports(this.memory);
         this.stop = BigInt(this.memory64 ? abi.stop_address64! : abi.stop_address >>> 0);
+        this.yieldPc = BigInt(this.memory64 ? abi.yield_address64! : abi.yield_address >>> 0);
         this.nativeNext = limit + abi.native_layout.LOOKUP_L1;
         const count = this.memory64 ? limit / PAGE + 1 : 1 << 20;
         const l1 = this.take(count * (this.memory64 ? 8 : 4));
@@ -99,7 +115,17 @@ export class Win64Machine {
             thunk_base: this.constant(this.memory.thunkBase), thunk_size: this.constant(WASM_PAGE),
             host_call: (_cpu: Word, at: Word) => {
                 this.stats.hostCalls++;
-                return this.word(this.imports.dispatch(this.call, unsigned(at)));
+                this.faultPc = unsigned(at);
+                this.inHostCall = true;
+                const pc = this.imports.dispatch(this.call, this.faultPc);
+                this.inHostCall = false;
+                this.faultPc = undefined;
+                // Win64Call has already popped the return PC. Save that exact PC across a parked import.
+                if (this.boundary) {
+                    this.nextPc = pc;
+                    return this.word(this.yieldPc);
+                }
+                return this.word(pc);
             },
             miss: (_cpu: Word, at: Word) => this.miss(unsigned(at)),
         } });
@@ -159,10 +185,16 @@ export class Win64Machine {
             math: x87Math, sin: Math.sin, cos: Math.cos,
             preempt: (_cpu: Word, pc: Word) => {
                 this.stats.polls++;
-                if (--this.pollsRemaining < 0) throw new Error(`WWT poll budget exceeded at 0x${unsigned(pc).toString(16)}`);
+                if (--this.pollsRemaining < 0) {
+                    if (!this.started) throw new Error(`WWT poll budget exceeded at 0x${unsigned(pc).toString(16)}`);
+                    this.nextPc = unsigned(pc);
+                    this.boundary = { kind: "preempt" };
+                    return 1;
+                }
                 return 0;
             },
             fault: (_cpu: Word, code: number, pc: Word, info: Word) => {
+                this.faultPc = unsigned(pc);
                 throw new Error(`WWT fault ${code} at RIP 0x${unsigned(pc).toString(16)}, info 0x${unsigned(info).toString(16)}`);
             },
         } });
@@ -177,12 +209,14 @@ export class Win64Machine {
 
     private miss(pc: bigint): number {
         this.stats.misses++;
+        this.faultPc = pc;
         let size = PAGE - Number(pc % BigInt(PAGE));
         // An instruction can cross the end of its first page.
         if (this.memory.valid(pc + BigInt(size), PAGE, EXECUTE)) size += PAGE;
         const code = this.memory.bytes(pc, size, EXECUTE);
         const slot = this.install(this.compiler.translateX64(code, pc, this.memory64), pc);
         if (!slot) throw new Error(`WWT did not compile RIP 0x${pc.toString(16)}`);
+        this.faultPc = undefined;
         return slot;
     }
 
@@ -206,6 +240,7 @@ export class Win64Machine {
         }
         const code = this.compiler.translatePe64(packMappedPe64(image), this.memory64);
         this.memory.writeGuestCode(image);
+        this.image = { headers: image.headers, baseAddress: image.baseAddress };
         const size = Math.max(WASM_PAGE, Number(h.sizeOfStackReserve));
         const bottom = this.memory.allocate(size);
         this.stackBottom = bottom;
@@ -270,26 +305,78 @@ export class Win64Machine {
         return callbacks;
     }
 
+    suspend(boundary: Win64Boundary): void {
+        if (!this.started || !this.running || this.boundary) throw new Error("Cannot park this Win64 call");
+        this.boundary = boundary;
+    }
+
+    /** No extra call frame on resume. WWT unwinds its Wasm frames while the Windows stack remains live. */
+    runSlice(): Win64Boundary {
+        if (!this.entry || this.running || this.terminated) throw new Error("Win64 process is not ready");
+        if (!this.started) {
+            this.call.enter(this.stop, this.stackTop, []);
+            this.expectedReturn = this.call.rsp + 8n;
+            this.started = true;
+            this.nextPc = this.entry;
+        }
+        this.boundary = undefined;
+        try {
+            const exit = this.execute(this.nextPc);
+            if (exit === this.yieldPc && this.boundary) {
+                const result: Win64Boundary = this.takeBoundary();
+                this.terminated = result.kind === "exit";
+                return result;
+            }
+            if (exit !== this.stop || this.call.rsp !== this.expectedReturn) throw new Error("Invalid Win64 process return");
+            this.terminated = true;
+            return { kind: "exit", exitCode: Number(this.call.reg(0) & 0xffffffffn) };
+        } catch (error) {
+            this.terminated = true;
+            throw error;
+        }
+    }
+
+    private takeBoundary(): Win64Boundary {
+        const boundary = this.boundary!;
+        this.boundary = undefined;
+        return boundary;
+    }
+
+    get resumeAddress(): bigint { return this.started ? this.nextPc : this.entry; }
+
+    faultStack() {
+        if (!this.image || this.faultPc === undefined) return;
+        const { headers, baseAddress } = this.image;
+        return walkWin64Stack(this.memory, this.call, headers, baseAddress, this.faultPc, 32, this.stop, this.inHostCall);
+    }
+
+    private execute(pc: bigint): bigint {
+        const depth = new DataView(this.memory.wasm.buffer, this.call.cpu + this.compiler.abi.cpu.CALL_DEPTH, 4);
+        const saved = depth.getUint32(0, true);
+        this.pollsRemaining = this.maxPolls;
+        this.running = true;
+        try {
+            return unsigned(this.run(this.word(this.call.cpu), this.word(pc)));
+        } finally {
+            depth.setUint32(0, saved, true);
+            this.running = false;
+        }
+    }
+
     invoke(args: readonly bigint[] = [], pc = this.entry): bigint {
-        if (!this.entry || this.running) throw new Error("Win64 process is not ready");
+        if (!this.entry || this.running || this.started) throw new Error("Win64 process is not ready");
         if (!this.memory.valid(pc, 1, EXECUTE)) throw new Win64AccessViolation(pc, 1, EXECUTE);
         if (this.stackTop - this.stackBottom < BigInt(Math.max(4, args.length) * 8 + 23)) {
             throw new RangeError("Win64 arguments exceed the stack");
         }
-        this.running = true;
-        this.pollsRemaining = this.maxPolls;
-        const depth = new DataView(this.memory.wasm.buffer, this.call.cpu + this.compiler.abi.cpu.CALL_DEPTH, 4);
-        const saved = depth.getUint32(0, true);
         try {
             this.call.enter(this.stop, this.stackTop, args);
             const expected = this.call.rsp + 8n;
-            const exit = unsigned(this.run(this.word(this.call.cpu), this.word(pc)));
+            const exit = this.execute(pc);
             if (exit !== this.stop || this.call.rsp !== expected) throw new Error(`Invalid Win64 return at 0x${exit.toString(16)}`);
             return this.call.reg(0);
         } finally {
-            depth.setUint32(0, saved, true);
             this.call.setReg(4, this.stackTop);
-            this.running = false;
         }
     }
 }

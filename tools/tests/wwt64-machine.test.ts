@@ -25,6 +25,69 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             return m;
         }
 
+        test("a parked Win64 import resumes after CALL with its return register and caller stack intact", () => {
+            const m = machine();
+            const top = m.imports.define("D3D11.dll", "D3D11CreateDevice", () => {
+                m.suspend({ kind: "sleep", milliseconds: 16 });
+                return 41;
+            });
+            m.load(program([0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 0x20, 0, 0,
+                0x48, 0x83, 0xc4, 0x28, 0xff, 0xc0, 0xc3]));
+            expect(m.memory.u64(low + 0x3060n)).toBe(top);
+            const stack = m.call.rsp;
+            expect(m.runSlice()).toEqual({ kind: "sleep", milliseconds: 16 });
+            expect(m.resumeAddress).toBe(low + 0x101an);
+            expect(m.call.rsp).toBe(stack - 80n);
+            expect(m.runSlice()).toEqual({ kind: "exit", exitCode: 42 });
+            expect(m.stats.hostCalls).toBe(1);
+            expect(() => m.runSlice()).toThrow(/not ready/);
+        });
+
+        test("an HLE fault reports the import and observed guest return PC without changing RSP", () => {
+            const m = machine();
+            const thunk = m.imports.define("D3D11.dll", "D3D11CreateDevice", () => { throw new Error("failed call"); });
+            m.load(program([0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 0x20, 0, 0,
+                0x48, 0x83, 0xc4, 0x28, 0xc3]));
+            expect(() => m.runSlice()).toThrow("failed call");
+            const rsp = m.call.rsp;
+            expect(m.faultStack()?.frames).toEqual([{ rip: thunk, rsp }, { rip: low + 0x101an, rsp: rsp + 8n }]);
+            expect(m.call.rsp).toBe(rsp);
+        });
+
+        test("a parked nested import returns to its callback before the original caller", () => {
+            const m = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64 });
+            m.imports.define("d3d11.dll", 0xf00d, call => {
+                expect(call.rsp & 15n).toBe(8n);
+                m.suspend({ kind: "sleep", milliseconds: 0 });
+                return call.arg(0) + 1n;
+            });
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => ({
+                address: low + 0x1060n, args: [40n], complete: value => value + 1n,
+            }));
+            const bytes = program([0xff, 0x25, 0x4a, 0x20, 0, 0]);
+            bytes.set([0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0xfe, 0x1f, 0, 0,
+                0x48, 0x83, 0xc4, 0x28, 0xc3], TEXT + 0x60);
+            m.load(bytes);
+            expect(m.runSlice()).toEqual({ kind: "sleep", milliseconds: 0 });
+            expect(m.resumeAddress).toBe(low + 0x106an);
+            expect(m.runSlice()).toEqual({ kind: "exit", exitCode: 42 });
+            expect(m.stats.hostCalls).toBe(3);
+        });
+
+        test("loop preemption resumes with live CPU state and retires each increment exactly once", () => {
+            const m = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64, maxPolls: 8 });
+            m.imports.define("d3d11.dll", 0xf00d, () => 1);
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
+            m.load(program([0xb9, 0, 0x10, 0, 0, 0x31, 0xc0, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xfa, 0xc3]));
+            let preemptions = 0, next = m.runSlice();
+            while (next.kind === "preempt" && ++preemptions <= 4096) {
+                expect(m.call.reg(0) + m.call.reg(1)).toBe(4096n);
+                next = m.runSlice();
+            }
+            expect(preemptions).toBeGreaterThan(0);
+            expect(next).toEqual({ kind: "exit", exitCode: 4096 });
+        });
+
         test("relocates a movabs and protects HLE reads and writes", () => {
             const m = machine();
             m.imports.define("D3D11.DLL", "D3D11CreateDevice", () => 0);

@@ -7,9 +7,76 @@ export const variants = ["d3d10", "d3d10_1", "d3d11"] as const;
 export const pixelBytes = 64 * 64 * 4;
 export const recordBytes = 36 + pixelBytes;
 
+export function isIndexed(name: string) {
+    return name.startsWith("indexed-") || name.startsWith("resize-");
+}
+
+const palette = [[32, 64, 128, 255], [53, 230, 204, 255], [255, 120, 76, 255]];
+
+function pixelColor(pixels: Uint8Array, offset: number): number {
+    for (let color = 0; color < palette.length; ++color) {
+        const rgba = palette[color];
+        let i = 0;
+        while (i < 4 && Math.abs(pixels[offset + i] - rgba[i]) <= 1) ++i;
+        if (i === 4) return color;
+    }
+    return -1;
+}
+
+/** Independently classify the observed colors, then check the near square wins the overlap. */
+export function verifyIndexedPixels(pixels: Uint8Array, source: string) {
+    if (pixels.length !== pixelBytes) throw new Error(`${source}: invalid RGBA extent`);
+    const counts = [0, 0, 0];
+    for (let y = 0; y < 64; ++y) {
+        for (let x = 0; x < 64; ++x) {
+            const offset = (y * 64 + x) * 4;
+            const color = pixelColor(pixels, offset);
+            const near = x >= 8 && x < 40 && y >= 8 && y < 40;
+            const far = x >= 24 && x < 56 && y >= 24 && y < 56;
+            const parity = ((x >> 3) ^ (y >> 3)) & 1;
+            const expected = near ? 1 + parity : far ? 2 - parity : 0;
+            if (color !== expected) {
+                throw new Error(`${source} (${x},${y}): RGBA ${pixels.subarray(offset, offset + 4)}, expected ${palette[expected]}`);
+            }
+            ++counts[color];
+        }
+    }
+    const [background, cyan, orange] = counts;
+    if (background !== 2304 || cyan !== 896 || orange !== 896) {
+        throw new Error(`${source}: incorrect background, cyan and orange pixel totals: ${counts}`);
+    }
+    return { background, cyan, orange };
+}
+
+export function verifyIndexedWork(name: string, frames: number, com: ReturnType<typeof installD3D1x>,
+    indexedDraws: number, indices: number) {
+    const d11 = name.endsWith("d3d11");
+    const probes = name.startsWith("resize-") ? frames : 0;
+    // The D3D11 probe releases the application's RTV before attempt three.
+    const resizes = (d11 ? 2 : 1) * probes;
+    const releases = (d11 ? 16 : 15) * frames + probes + resizes;
+    if (com.resizes !== resizes || com.resizeFailures !== 4 * probes - resizes || com.clears !== frames + probes ||
+        com.depthClears !== frames || com.indexedDraws !== frames || com.released !== releases ||
+        indexedDraws !== frames || indices !== frames * 12) {
+        throw new Error(`${name}: expected ${frames} indexed draws, got ${indexedDraws}, ${indices} indices, COM ${JSON.stringify(com)}`);
+    }
+}
+
 /** Cross-check the fixed input script independently of the game executable and its reported state. */
 export function verifyTranscript(name: string, trace: Uint8Array, vertices: number) {
     const frames = trace.length / recordBytes;
+    if (isIndexed(name)) {
+        if (vertices !== 12 * frames) throw new Error("Unexpected indexed vertex count");
+        const invalid = 0x887a0001; // DXGI_ERROR_INVALID_CALL
+        const resize = new Uint32Array([invalid, invalid, name.endsWith("d3d11") ? 0 : invalid, 0, 32, 32, 64, 64]);
+        let counts: ReturnType<typeof verifyIndexedPixels> | undefined;
+        for (let i = 0; i < frames; ++i) {
+            const input = traceInput(trace, i);
+            if (name.startsWith("resize-")) input.check(resize);
+            counts = verifyIndexedPixels(input.pixels, `${name} Windows frame ${i}`);
+        }
+        return counts;
+    }
     if (!name.startsWith("game-")) {
         if (vertices !== 3 * frames) throw new Error("Unexpected triangle count");
         return;
@@ -39,11 +106,11 @@ export function boot(compiler: WwtCompiler, sink: D3D1xSink, exe: Uint8Array, op
     const out = machine.memory.allocate(32);
     const state = new Uint32Array(8);
     let serial = 0;
-    function frame(keys: number) {
+    function frame(keys: number, clearsPerFrame = 1) {
         const result = Number(machine.invoke([1n, BigInt(keys), out]) & 0xffffffffn);
         ++serial;
         if (result !== 0 || com.invalidCalls || com.liveObjects || com.created !== com.released ||
-            com.clears !== serial || com.draws !== serial || com.presents !== serial) {
+            com.clears !== serial * clearsPerFrame || com.draws !== serial || com.presents !== serial) {
             throw new Error(`Frame ${serial}, HRESULT 0x${result.toString(16)}, COM ${JSON.stringify(com)}`);
         }
         const view = machine.memory.view(out, 32);

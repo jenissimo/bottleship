@@ -84,7 +84,7 @@ export class Win64Com<T> {
                     this.unsupported(error.message);
                     return E_POINTER;
                 }
-            });
+            }, `${name}[${slot}]`);
             this.memory.set64(type.table + BigInt(slot * 8), address);
         }
         return type;

@@ -39,9 +39,9 @@ export async function openGame(variant: typeof variants[number]) {
     }
 }
 
-export async function verifyAll(memory64?: boolean) {
+async function verifyVariants(prefixes: string[], memory64?: boolean) {
     const results: object[] = [];
-    for (const prefix of ["", "game-"]) {
+    for (const prefix of prefixes) {
         for (const api of variants) {
             const { send, close } = session();
             try {
@@ -52,6 +52,27 @@ export async function verifyAll(memory64?: boolean) {
         }
     }
     return results;
+}
+
+export function verifyAll(memory64?: boolean) {
+    return verifyVariants(["", "game-"], memory64);
+}
+
+export function verifyIndexed(memory64?: boolean) {
+    return verifyVariants(["indexed-"], memory64);
+}
+
+export function verifyResize(memory64?: boolean) {
+    return verifyVariants(["resize-"], memory64);
+}
+
+export async function verifyDeviceLoss() {
+    const { send, close } = session();
+    try {
+        return await send<object>({ cmd: "loss" });
+    } finally {
+        close();
+    }
 }
 
 export async function verifyHigh() {

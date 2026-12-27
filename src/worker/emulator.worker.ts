@@ -261,6 +261,9 @@ import "./core/diagnostics-commands";
 import { handleDbgCommand } from "./core/debug/dbg-commands";
 import { debugSession } from "./core/debug/debug-session";
 import { harnessService } from "./harness/service";
+import { win64Report } from "./harness/build-report";
+import { readPeHeaders } from "@bottleship/formats/pe";
+import type { Win64Process } from "./wwt/win64/process";
 import { HARNESS_RPC, HARNESS_CANCEL } from "./harness/rpc";
 import "./harness/commands"; // side-effect: register all harness commands
 import { appliedWorkerFlags, noteAppliedWorkerFlag } from "./harness/cmds/dbg";
@@ -434,8 +437,12 @@ let gdiPresentDiagLogged = false;
  *  gdiPresentOnce. -1 means "no frame observed yet", which forces the first repaint. */
 let gdiLastGuestPresentSerial = -1;
 let isPaused = false;
+/** @refuse(AMD64 CPU and GPU state have no i386 savestate representation) */
+let win64Process: Win64Process | null = null;
+win64Report.read = () => win64Process?.status() ?? null;
+harnessService.register("win64", win64Report.read);
 let _prefetchController: AbortController | null = null;
-/** Serializes load_bundle so a new game always waits for the previous switch teardown. */
+/** Both raw and bundled PEs must finish the previous switch before publishing a new CPU. */
 let loadBundleChain: Promise<void> = Promise.resolve();
 let sessionNetworkReady: Promise<void> = Promise.resolve();
 let networkRevision = 0;
@@ -770,7 +777,7 @@ const gdiPresentLoop = () => {
  * old request is cancelled before the normal recurring loop is restarted.
  */
 const kickGdiPresentLoop = () => {
-  if (isPaused || gdiPresentKickPending) return;
+  if (isPaused || win64Process || gdiPresentKickPending) return;
   gdiPresentKickPending = true;
   setTimeout(() => {
     gdiPresentKickPending = false;
@@ -811,7 +818,7 @@ const startHeartbeat = (v86: any) => {
   let lastWorkerTerminationTime = 0;
 
   heartbeatInterval = setInterval(() => {
-    if (isPaused) return;
+    if (isPaused || win64Process) return;
 
     profiler.start("heartbeat");
     try {
@@ -1121,7 +1128,7 @@ const startScheduler = (v86: any) => {
   }
 
   schedulerInterval = setInterval(() => {
-    if (isPaused) return;
+    if (isPaused || win64Process) return;
 
     const system = System.getInstance();
     if (!system.process || system.isExiting) return;
@@ -1259,6 +1266,11 @@ const drawPlaceholder = () => {
  *  or the host is told the load succeeded and keeps its launch overlay up over the crash. */
 type PeLoadResult = "ok" | "queued" | "failed";
 
+function isAmd64Image(file: Uint8Array): boolean {
+  const pe = readPeHeaders(file);
+  return !!pe?.is64 && pe.machine === 0x8664;
+}
+
 const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launchId = peAotLaunch.id): Promise<PeLoadResult> => {
   const system = System.getInstance();
   if (!system.process) {
@@ -1280,6 +1292,33 @@ const loadPeData = async (peData: Uint8Array, skipReset: boolean = false, launch
   await finishProcessNetworkLifetime();
   beginProcessNetworkLifetime();
   beginProcessIpcLifetime();
+
+  if (isAmd64Image(peData)) {
+    try {
+      if (childStartupGate) throw new Error("AMD64 child process startup is unsupported");
+      if (savestatesEnabled()) throw new Error("AMD64 process savestates are unsupported");
+      if (!skipReset) {
+        system.executableName = "app.exe";
+        system.executablePath = "C:\\app.exe";
+        system.executableArgs = "";
+      }
+      placeholderActive = false;
+      await system.process.v86.stop();
+      await awaitSessionNetwork();
+      const { Win64Process } = await import("./wwt/win64/process");
+      const guestMiB = Math.max(64, Math.ceil(EmulatorConfig.getInstance().memory.ram / (1024 * 1024)));
+      win64Process = await Win64Process.load(system, peData, guestMiB);
+      if (!skipReset) system.services.render.armFirstPresent();
+      resumeEmulator();
+      gameSessionActive = true;
+      return "ok";
+    } catch (error) {
+      win64Process?.dispose();
+      win64Process = null;
+      system.reportGuestCrash({ reason: `Win64 PE load failed: ${error}`, eip: 0, threadId: null });
+      return "failed";
+    }
+  }
 
   // Let every HLE module settle what depends on WHICH build of its DLL the bundle ships,
   // before ANY stub for it exists: a stub's RET N is emitted into guest code, and the
@@ -1651,6 +1690,8 @@ async function importInstallerBundle(source: BuildSource) {
 
 /** Pause the scheduler before replacing guest state. */
 const prepareFullGameSwitch = async (preserveBundleSource = false): Promise<void> => {
+  win64Process?.dispose();
+  win64Process = null;
   execHealth.reset();
   statsOverlay.reset();
   stopChildProcesses();
@@ -2393,7 +2434,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // A failed load has already torn the process down and told the host (crash dialog).
     // Everything below announces a SUCCESSFUL boot — the "done" progress post alone would
     // put the launch overlay back over that dialog and read as a hang.
-    if (system.process?.v86 instanceof WwtEmulator) {
+    if (system.process?.v86 instanceof WwtEmulator && !isAmd64Image(changedImage ?? bundle.entrypointBytes)) {
       const pins = (import.meta.env.VITE_WGB_AOT_TRUSTED_SIGNERS ?? "").split(/\s*,\s*/).filter(Boolean);
       system.process.v86.cpu.bundlePeAot = await bundlePeAot(bundle.archive, romRoot, pins);
     }
@@ -2447,7 +2488,7 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     // pause the 1 ms scheduler tick runs the guest through every await and the JIT takes
     // pages out from under us (that is where the rc-2 refusals came from). v86.run() only
     // schedules, so nothing has executed yet at this point in the microtask.
-    if (aotPrepared) {
+    if (aotPrepared && !win64Process) {
       try {
         const t0 = performance.now();
         pauseEmulator();
@@ -2507,6 +2548,12 @@ const loadBundle = (payload: BundleLoadPayload) => {
     .catch(err => Logger.error(LogCategory.SYSTEM, `load_bundle failed: ${err}`));
   return loadBundleChain;
 };
+
+function queuePe(bytes: Uint8Array, launchId: number): void {
+  loadBundleChain = loadBundleChain
+    .then(async () => { await loadPeData(bytes, false, launchId); })
+    .catch(err => Logger.error(LogCategory.SYSTEM, `load_pe failed: ${err}`));
+}
 
 /**
  * Restart the guest with a new command line — the single-process realization of a
@@ -3665,7 +3712,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       if (pendingPeData) {
         const buffered = pendingPeData;
         pendingPeData = null;
-        loadPeData(buffered.bytes, false, buffered.launchId);
+        queuePe(buffered.bytes, buffered.launchId);
       }
       if (pendingBundle) {
         const buffered = pendingBundle;
@@ -3733,6 +3780,7 @@ function pauseEmulator(): void {
   system.scheduler?.accumThreadCpu();
   isPaused = true;
   system.isPaused = true;
+  win64Process?.pause();
   announceGuestPauseState(true);
   if (gdiPresentRafId !== null) { cancelAnimationFrame(gdiPresentRafId); gdiPresentRafId = null; }
   system.windowManager.wakeWaiters();
@@ -3753,12 +3801,16 @@ function resumeEmulator(): void {
   isPaused = false;
   system.isPaused = false;
   announceGuestPauseState(false);
+  if (win64Process) {
+    win64Process.resume();
+    return;
+  }
   if (gdiPresentRafId === null) gdiPresentRafId = requestAnimationFrame(gdiPresentLoop);
   TimeService.getInstance().notifyPauseResume();
   hypercallDataManager.resetInsnBaseline();
   const v86 = system.process.v86;
   const kick = (): void => {
-    if (isPaused) return;                                   // a newer pause owns the CPU now
+    if (isPaused || win64Process) return;                   // a newer pause or guest owns the CPU
     if (System.getInstance().process?.v86 !== v86) return;   // process replaced under us
     if (!(v86.is_running?.() ?? false)) { v86.run(); Logger.log(LogCategory.SYSTEM, "[RESUME] Emulator resumed"); return; }
     // Seen from outside do_tick, running && !idle means the last tick threw out of main_loop:
@@ -4099,6 +4151,8 @@ const handleWorkerMessage = (event: MessageEvent): void => {
       const backend = system.services.render.getBackend();
       if (backend instanceof WebGPUBackend) {
         (backend as WebGPUBackend).reconfigure();
+        // Resizing discards the canvas. A paused or static guest may never submit another frame.
+        if (win64Process) system.services.render.getActive()?.repaintLastFrame?.();
       }
     }
     // The window plane is guest-space, so a HOST resize must not touch it.
@@ -4116,8 +4170,7 @@ const handleWorkerMessage = (event: MessageEvent): void => {
   if (message?.type === "load_pe") {
     if (Object.hasOwn(message, "network")) applySessionNetwork(message.network);
     startNetworkPermission();
-    const peData = message.data as Uint8Array;
-    loadPeData(peData, false, message.launchId ?? 0).catch(err => Logger.error(LogCategory.SYSTEM, `load_pe failed: ${err}`));
+    queuePe(message.data as Uint8Array, message.launchId ?? 0);
   }
 
   if (message?.type === "hle_enable") {

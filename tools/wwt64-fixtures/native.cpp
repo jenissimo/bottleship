@@ -10,7 +10,7 @@
 #endif
 using Microsoft::WRL::ComPtr;
 
-#ifdef WWT_GAME
+#if defined(WWT_GAME) || defined(WWT_RESIZE)
 extern "C" HRESULT WINAPI entry(HWND, UINT, UINT *);
 #else
 extern "C" HRESULT WINAPI entry(HWND);
@@ -18,6 +18,15 @@ extern "C" HRESULT WINAPI entry(HWND);
 
 static unsigned char pixels[64 * 64 * 4];
 static bool captured;
+
+#if defined(WWT_RESIZE) && D3D_VERSION == 110
+extern "C" void inspect_resize_om(ID3D11DeviceContext *context) {
+    ComPtr<ID3D11RenderTargetView> view;
+    context->OMGetRenderTargets(1, view.GetAddressOf(), nullptr);
+    printf("Native D3D11 after third ResizeBuffers, before explicit unbind: RTV %s\n",
+        view.Get() ? "still bound" : "unbound");
+}
+#endif
 
 extern "C" HRESULT capture_frame(IUnknown *back) {
 #if D3D_VERSION == 110
@@ -78,13 +87,17 @@ int main(int argc, char **argv) {
         if (*input < '0' || *input > '7') return 5;
         UINT record[9] = {unsigned(*input - '0')};
         captured = false;
-#ifdef WWT_GAME
+#if defined(WWT_GAME) || defined(WWT_RESIZE)
         HRESULT hr = entry(window, record[0], record + 1);
 #else
         HRESULT hr = entry(window);
 #endif
         if (FAILED(hr) || !captured) {
             fprintf(stderr, "Native D3D %d frame %u failed (0x%08lx, captured=%u)\n", D3D_VERSION, serial, hr, captured);
+#ifdef WWT_RESIZE
+            fprintf(stderr, "ResizeBuffers: %08x %08x %08x %08x, %ux%u -> %ux%u\n",
+                record[1], record[2], record[3], record[4], record[5], record[6], record[7], record[8]);
+#endif
             return 6;
         }
         if (fwrite(record, sizeof record, 1, file) != 1 || fwrite(pixels, sizeof pixels, 1, file) != 1) return 7;

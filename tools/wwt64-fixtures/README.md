@@ -2,7 +2,7 @@
 
 Run `./tools/wwt64-fixtures/build.ps1` in PowerShell on Windows with LLVM, the
 MSVC headers and a Windows SDK containing FXC. The build prints SHA-256 hashes
-and checks the single imported symbol of each PE32+ executable.
+and checks the imports. These are the three callable triangle variants.
 
 | File under `out/` | Import | Vertex and pixel shader model |
 |---|---|---|
@@ -118,3 +118,79 @@ For interactive play, run `bun run dev` and open
 Rebuild only the three guest game PEs with `-Game` when native captures are unnecessary.
 The game calls are driven by the page in a dedicated worker. Every frame includes a
 readback for inspection. This test does not measure normal swap-chain performance.
+
+## Indexed rendering and resizing
+
+The indexed scene draws two textured quads with a depth overlap. Each trace has a
+separate CPU oracle for the indices, buffer offsets, constant data, texels and sampler,
+and a pixel oracle for the individual background, cyan and orange samples.
+The resize variant first clears a 32 × 32 back buffer magenta, checks four
+`ResizeBuffers` calls and their HRESULTs, then draws into a new 64 × 64 buffer.
+Only one frame should reach Present. The [project notes](../../docs/wwt64-d3d1x.md)
+cover the D3D11 runtime's treatment of the bound view.
+
+```powershell
+./tools/wwt64-fixtures/build.ps1 -Indexed -Native
+./tools/wwt64-fixtures/build.ps1 -Resize -Native
+bun tools/wwt64-fixtures/check.ts --indexed
+bun tools/wwt64-fixtures/check.ts --resize
+bun build --target=node tools/wwt64-fixtures/check.ts --outfile=tools/wwt64-fixtures/out/check.mjs
+node --experimental-wasm-memory64 tools/wwt64-fixtures/out/check.mjs --high --indexed
+node --experimental-wasm-memory64 tools/wwt64-fixtures/out/check.mjs --high --resize
+bun tools/harness.ts eval "import('/tools/wwt64-fixtures/browser.ts').then(m=>m.verifyIndexed(true))"
+bun tools/harness.ts eval "import('/tools/wwt64-fixtures/browser.ts').then(m=>m.verifyResize(true))"
+bun tools/harness.ts eval "import('/tools/wwt64-fixtures/browser.ts').then(m=>m.verifyDeviceLoss())"
+```
+
+Use `false` for the same browser fixtures on memory32. The device-loss test owns
+a private GPUDevice. It draws and checks the indexed scene before destroying that
+device and checking the removal result, failure notification and present count.
+
+## Standalone Windows processes
+
+Build the callable Windows references above first. The standalone variants have a
+normal process entry, create their own window, pump messages, sleep between frames
+and exit on Escape. A and D or the arrow keys move the ship. R resets the game.
+The standalone game reuses the device and swap chain across frames.
+
+```powershell
+./tools/wwt64-fixtures/build.ps1 -Standalone
+./tools/wwt64-fixtures/build.ps1 -Standalone -Game
+./tools/wwt64-fixtures/build.ps1 -Standalone -Indexed
+./tools/wwt64-fixtures/build.ps1 -Callbacks -Native
+./tools/wwt64-fixtures/build.ps1 -I386 -Native
+
+$env:BS_TAB = "astra64"
+$env:BS_CDP_PORT = "9576"
+$env:BS_DEV_PORT = "5267"
+$env:BS_SIDECAR_PORT = "3267"
+$env:BS_CHROME_PROFILE = "$PWD\logs\astra64-profile"
+$env:BS_CHROME_FLAGS = "--headless=new"
+$env:BS_WGB_ROOTS = "G:/WGB;G:/playable"
+$env:BS_WIN64_FIXTURES = "G:/playable/astra64"
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES -Variant callbacks
+./tools/wwt64-fixtures/pack.ps1 -Root $env:BS_WIN64_FIXTURES -Variant i386
+bun tools/harness.ts up
+bun tools/wwt64-fixtures/wgb.harness.ts
+bun tools/wwt64-fixtures/wgb.harness.ts switch callbacks
+```
+
+Keep the staging directory and WGB files outside every checkout. Change the
+sidecar root and fixture directory together on other machines. The first harness
+run boots nine WGBs, reusing the same worker after the first launch. It checks
+pause, keyboard delivery, draw and presentation counts, screen and layer PNGs,
+Escape and COM teardown. The two static scenes require byte-exact native RGBA.
+The second run switches from x64 D3D11 to i386 and back to x64 D3D10, then runs
+the module and callback test. Results and PNGs are written under `logs/astra64/`.
+
+To play the standalone game from the bare emulator, open `?game=dev` on the
+running server and load `G:/playable/astra64/game-d3d11.wgb` with Load File.
+For a single automated run use `bun tools/wwt64-fixtures/wgb.harness.ts game-d3d11`.
+The `win64` and `report` harness commands remain available after guest exit.
+
+To audit external AMD64 programs without running their code, use
+`bun tools/wwt64-fixtures/imports.ts <path-to-exe>`. Each JSON result includes
+the image hash, preferred base, entry, counts and missing normal imports by DLL.
+Exit status 1 indicates unresolved symbols. A clean result only covers static
+linkage. It cannot validate dynamic imports, unsupported COM slots or guest behavior.

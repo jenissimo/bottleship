@@ -54,8 +54,13 @@ export class Win64Memory {
     }
 
     allocate(size: number): bigint {
+        return this.allocateAt(this.findSpace(Math.ceil(size / PAGE) * PAGE), size);
+    }
+
+    allocateAt(address: bigint, size: number): bigint {
         const reserved = Math.ceil(size / PAGE) * PAGE;
-        const base = Number(this.findSpace(reserved));
+        if (!this.canMap(address, reserved)) throw new RangeError("Unavailable Win64 allocation");
+        const base = Number(address);
         this.reserve(base, reserved);
         this.permissions.fill(READ | WRITE, base / PAGE, (base + reserved) / PAGE);
         return BigInt(base);

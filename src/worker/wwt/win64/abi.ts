@@ -1,8 +1,14 @@
 import type { WwtAbi } from "../cpu-provider";
-import type { Win64Memory } from "./memory";
+import { EXECUTE, WRITE, type Win64Memory } from "./memory";
 
 const ARG_GPR = [1, 2, 8, 9] as const;
-export type Win64Handler = (call: Win64Call) => bigint | number | void;
+export interface Win64Callback {
+    address: bigint;
+    args: readonly bigint[];
+    complete: (value: bigint) => Win64Result;
+}
+export type Win64Result = bigint | number | void | Win64Callback;
+export type Win64Handler = (call: Win64Call) => Win64Result;
 
 /** Arguments keep their original position, including this and hidden return-buffer pointers. */
 export class Win64Call {
@@ -21,6 +27,7 @@ export class Win64Call {
     reg(index: number): bigint { return this.state.getBigUint64(this.gpr + 8 * index, true); }
     setReg(index: number, value: bigint): void { this.state.setBigUint64(this.gpr + 8 * index, value, true); }
     setGs(teb: bigint): void { this.state.setBigUint64(this.gsBase, teb, true); }
+    get teb(): bigint { return this.state.getBigUint64(this.gsBase, true); }
     get rsp(): bigint { return this.reg(4); }
 
     arg(index: number): bigint {
@@ -43,8 +50,12 @@ export class Win64Call {
     }
 
     /** No stack cleanup on Win64. The caller owns the home space and any additional argument slots. */
-    invoke(handler: Win64Handler): bigint {
+    invoke(handler: Win64Handler, redirect?: (call: Win64Call, callback: Win64Callback) => bigint): bigint {
         const result = handler(this);
+        if (typeof result === "object") {
+            if (!redirect) throw new Error("Missing Win64 callback dispatcher");
+            return redirect(this, result);
+        }
         if (result !== undefined) this.setReg(0, typeof result === "bigint" ? result : BigInt(result >>> 0));
         const rsp = this.rsp;
         const next = this.memory.u64(rsp);
@@ -66,13 +77,19 @@ export class Win64Call {
 /** WWT routes misses in the reserved host range directly to host_call. No x86 stubs are executable here. */
 export class Win64Imports {
     private readonly handlers = new Map<bigint, Win64Handler>();
+    private readonly labels = new Map<bigint, string>();
+    private readonly history = new BigUint64Array(32);
+    private calls = 0;
     private readonly modules = new Map<string, Map<string | number, bigint>>();
+    private readonly frames: { rsp: bigint; after: bigint; complete: Win64Callback["complete"] }[] = [];
+    private returnThunk = 0n;
     constructor(private readonly memory: Win64Memory) {}
 
-    thunk(handler: Win64Handler): bigint {
+    thunk(handler: Win64Handler, label = "callback return"): bigint {
         const at = this.memory.thunkBase + this.handlers.size * 16;
         if (at >= this.memory.limit) throw new RangeError("Win64 thunk space exhausted");
         this.handlers.set(BigInt(at), handler);
+        this.labels.set(BigInt(at), label);
         return BigInt(at);
     }
 
@@ -81,7 +98,7 @@ export class Win64Imports {
         let exports = this.modules.get(name);
         if (!exports) this.modules.set(name, exports = new Map());
         if (exports.has(symbol)) throw new Error(`Duplicate Win64 export ${dll}!${symbol}`);
-        const address = this.thunk(handler);
+        const address = this.thunk(handler, `${name}!${symbol}`);
         exports.set(symbol, address);
         return address;
     }
@@ -89,9 +106,41 @@ export class Win64Imports {
     readonly resolve = (dll: string, symbol: string | number): bigint | undefined =>
         this.modules.get(dll.toLowerCase())?.get(symbol);
 
+    hasModule(dll: string): boolean { return this.modules.has(dll.toLowerCase()); }
+    exportsOf(dll: string): ReadonlyMap<string | number, bigint> | undefined {
+        return this.modules.get(dll.toLowerCase());
+    }
+
+    private readonly redirect = (call: Win64Call, cb: Win64Callback): bigint => {
+        if (!call.memory.valid(cb.address, 1, EXECUTE)) throw new Error("Invalid Win64 callback address");
+        if (!this.returnThunk) this.returnThunk = this.thunk(c => {
+            const frame = this.frames.pop();
+            if (!frame || c.rsp !== frame.after) throw new Error("Unbalanced Win64 callback return");
+            c.setReg(4, frame.rsp);
+            return frame.complete(c.reg(0));
+        });
+        // Leave the importing function's return address intact. A nested message loop can park here.
+        const rsp = call.rsp;
+        const bytes = Math.max(4, cb.args.length) * 8 + 23;
+        if (!call.memory.valid(rsp - BigInt(bytes), bytes, WRITE)) throw new RangeError("Win64 callback stack exhausted");
+        call.enter(this.returnThunk, rsp, cb.args);
+        this.frames.push({ rsp, after: call.rsp + 8n, complete: cb.complete });
+        return cb.address;
+    };
+
     dispatch(call: Win64Call, at: bigint): bigint {
+        this.history[this.calls++ & 31] = at;
         const handler = this.handlers.get(at);
         if (!handler) throw new Error(`Unknown Win64 thunk 0x${at.toString(16)}`);
-        return call.invoke(handler);
+        return call.invoke(handler, this.redirect);
+    }
+
+    recent(): string[] {
+        const calls: string[] = [];
+        for (let i = Math.max(0, this.calls - this.history.length); i < this.calls; ++i) {
+            const at = this.history[i & 31];
+            calls.push(this.labels.get(at) ?? "0x" + at.toString(16));
+        }
+        return calls;
     }
 }

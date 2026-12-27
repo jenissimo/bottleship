@@ -30,6 +30,13 @@ typedef ID3D10Device Device;
 #include "vertex.h"
 #include "pixel.h"
 #include "draw-input.h"
+#ifdef WWT_INDEXED
+#include "indexed-input.h"
+#endif
+
+#ifdef WWT_STANDALONE
+extern BOOL wait_for_frame(HWND window, const Vertex **vertices, UINT *count);
+#endif
 
 #ifdef NATIVE_ORACLE
 extern HRESULT capture_frame(IUnknown *back);
@@ -49,13 +56,11 @@ static const UINT stride = sizeof(Vertex), offset = 0;
 #define TRY(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
 #define RELEASE(obj) do { if (obj) IUnknown_Release((IUnknown *)(obj)); } while (0)
 
-static HRESULT render(HWND window, const Vertex *vertices, UINT count) {
-    const DESC(BUFFER_DESC) buffer_desc = {
-        .ByteWidth = count * sizeof(Vertex),
-        .Usage = DESC(USAGE_IMMUTABLE),
-        .BindFlags = DESC(BIND_VERTEX_BUFFER),
-    };
-    const DESC(SUBRESOURCE_DATA) initial = {.pSysMem = vertices};
+#ifdef WWT_RESIZE
+#include "resize.h"
+#endif
+
+static HRESULT render(HWND window, const Vertex *vertices, UINT count, UINT *resize_results) {
     HRESULT hr;
     IDXGISwapChain *swap = NULL;
     Device *device = NULL;
@@ -65,6 +70,15 @@ static HRESULT render(HWND window, const Vertex *vertices, UINT count) {
     OBJECT(PixelShader) *ps = NULL;
     OBJECT(InputLayout) *layout = NULL;
     OBJECT(Buffer) *buffer = NULL;
+    OBJECT(DepthStencilView) *dsv = NULL;
+#ifdef WWT_INDEXED
+    OBJECT(Buffer) *index_buffer = NULL;
+    OBJECT(Buffer) *constants = NULL;
+    OBJECT(Texture2D) *texture = NULL;
+    OBJECT(Texture2D) *depth = NULL;
+    OBJECT(ShaderResourceView) *srv = NULL;
+    OBJECT(SamplerState) *sampler = NULL;
+#endif
     DXGI_SWAP_CHAIN_DESC desc = {
         .BufferDesc = {.Width = 64, .Height = 64, .RefreshRate = {0, 1}, .Format = DXGI_FORMAT_R8G8B8A8_UNORM},
         .SampleDesc = {1, 0},
@@ -74,6 +88,9 @@ static HRESULT render(HWND window, const Vertex *vertices, UINT count) {
         .Windowed = TRUE,
         .SwapEffect = DXGI_SWAP_EFFECT_DISCARD,
     };
+#ifdef WWT_RESIZE
+    desc.BufferDesc.Width = desc.BufferDesc.Height = 32;
+#endif
 #if D3D_VERSION == 110
     ID3D11DeviceContext *context = NULL;
     TRY(D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
@@ -88,7 +105,13 @@ static HRESULT render(HWND window, const Vertex *vertices, UINT count) {
 #endif
     Device *context = device;
 #endif
+#ifdef WWT_RESIZE
+    TRY(probe_resize(swap, device, context, resize_results));
+#endif
     TRY(IDXGISwapChain_GetBuffer(swap, 0, &TEXTURE_IID, (void **)&back));
+#ifdef WWT_RESIZE
+    TRY(check_back(back, 64));
+#endif
     TRY(DEVICE(CreateRenderTargetView)(device, (OBJECT(Resource) *)back, NULL, &view));
 #if D3D_VERSION == 110
     TRY(DEVICE(CreateVertexShader)(device, vertex_code, sizeof(vertex_code), NULL, &vs));
@@ -98,29 +121,71 @@ static HRESULT render(HWND window, const Vertex *vertices, UINT count) {
     TRY(DEVICE(CreatePixelShader)(device, pixel_code, sizeof(pixel_code), &ps));
 #endif
     TRY(DEVICE(CreateInputLayout)(device, elements, 2, vertex_code, sizeof(vertex_code), &layout));
-    TRY(DEVICE(CreateBuffer)(device, &buffer_desc, &initial, &buffer));
-
-    CONTEXT(OMSetRenderTargets)(context, 1, &view, NULL);
-    CONTEXT(RSSetViewports)(context, 1, &viewport);
-    CONTEXT(ClearRenderTargetView)(context, view, clear_color);
-    CONTEXT(IASetInputLayout)(context, layout);
-    CONTEXT(IASetVertexBuffers)(context, 0, 1, &buffer, &stride, &offset);
-    CONTEXT(IASetPrimitiveTopology)(context, DESC(PRIMITIVE_TOPOLOGY_TRIANGLELIST));
+#ifdef WWT_INDEXED
+    TRY(DEVICE(CreateBuffer)(device, &index_desc, &index_data, &index_buffer));
+    TRY(DEVICE(CreateBuffer)(device, &constant_desc, &constant_data, &constants));
+    TRY(DEVICE(CreateTexture2D)(device, &checker_desc, &checker_data, &texture));
+    TRY(DEVICE(CreateShaderResourceView)(device, (OBJECT(Resource) *)texture, NULL, &srv));
+    TRY(DEVICE(CreateSamplerState)(device, &sampler_desc, &sampler));
+    TRY(DEVICE(CreateTexture2D)(device, &depth_desc, NULL, &depth));
+    TRY(DEVICE(CreateDepthStencilView)(device, (OBJECT(Resource) *)depth, NULL, &dsv));
+#endif
+    for (;;) {
+        const DESC(BUFFER_DESC) buffer_desc = {
+            .ByteWidth = count * sizeof(Vertex),
+            .Usage = DESC(USAGE_IMMUTABLE),
+            .BindFlags = DESC(BIND_VERTEX_BUFFER),
+        };
+        const DESC(SUBRESOURCE_DATA) initial = {.pSysMem = vertices};
+        TRY(DEVICE(CreateBuffer)(device, &buffer_desc, &initial, &buffer));
+        CONTEXT(OMSetRenderTargets)(context, 1, &view, dsv);
+        CONTEXT(RSSetViewports)(context, 1, &viewport);
+        CONTEXT(ClearRenderTargetView)(context, view, clear_color);
+        CONTEXT(IASetInputLayout)(context, layout);
+        CONTEXT(IASetVertexBuffers)(context, 0, 1, &buffer, &stride, &offset);
+        CONTEXT(IASetPrimitiveTopology)(context, DESC(PRIMITIVE_TOPOLOGY_TRIANGLELIST));
 #if D3D_VERSION == 110
-    CONTEXT(VSSetShader)(context, vs, NULL, 0);
-    CONTEXT(PSSetShader)(context, ps, NULL, 0);
+        CONTEXT(VSSetShader)(context, vs, NULL, 0);
+        CONTEXT(PSSetShader)(context, ps, NULL, 0);
 #else
-    CONTEXT(VSSetShader)(context, vs);
-    CONTEXT(PSSetShader)(context, ps);
+        CONTEXT(VSSetShader)(context, vs);
+        CONTEXT(PSSetShader)(context, ps);
 #endif
-    CONTEXT(Draw)(context, count, 0);
+#ifdef WWT_INDEXED
+        CONTEXT(ClearDepthStencilView)(context, dsv, DESC(CLEAR_DEPTH), 1.0f, 0);
+        CONTEXT(IASetIndexBuffer)(context, index_buffer, DXGI_FORMAT_R16_UINT, 2);
+        CONTEXT(VSSetConstantBuffers)(context, 0, 1, &constants);
+        CONTEXT(PSSetShaderResources)(context, 0, 1, &srv);
+        CONTEXT(PSSetSamplers)(context, 0, 1, &sampler);
+        CONTEXT(DrawIndexed)(context, 12, 1, -1);
+#else
+        CONTEXT(Draw)(context, count, 0);
+#endif
 #ifdef NATIVE_ORACLE
-    TRY(capture_frame((IUnknown *)back));
+        TRY(capture_frame((IUnknown *)back));
 #endif
-    hr = IDXGISwapChain_Present(swap, 0, 0);
+        TRY(IDXGISwapChain_Present(swap, 0, 0));
+#ifdef WWT_STANDALONE
+        if (!wait_for_frame(window, &vertices, &count)) break;
+        if (!count) { hr = E_FAIL; break; }
+        RELEASE(buffer);
+        buffer = NULL;
+#else
+        break;
+#endif
+    }
 
 done:
     RELEASE(buffer);
+#ifdef WWT_INDEXED
+    RELEASE(dsv);
+    RELEASE(depth);
+    RELEASE(sampler);
+    RELEASE(srv);
+    RELEASE(texture);
+    RELEASE(constants);
+    RELEASE(index_buffer);
+#endif
     RELEASE(layout);
     RELEASE(ps);
     RELEASE(vs);
@@ -138,7 +203,15 @@ done:
 HRESULT WINAPI entry(HWND window, UINT keys, UINT *out) {
     const Vertex *vertices;
     const UINT count = game_step(keys, out, &vertices);
-    return count ? render(window, vertices, count) : E_FAIL;
+    return count ? render(window, vertices, count, NULL) : E_FAIL;
+}
+#elif defined(WWT_RESIZE)
+HRESULT WINAPI entry(HWND window, UINT reserved, UINT *out) {
+    return render(window, quads, ARRAYSIZE(quads), out);
+}
+#elif defined(WWT_INDEXED)
+HRESULT WINAPI entry(HWND window) {
+    return render(window, quads, ARRAYSIZE(quads), NULL);
 }
 #else
 HRESULT WINAPI entry(HWND window) {
@@ -147,6 +220,6 @@ HRESULT WINAPI entry(HWND window) {
         {{ 0.75f, -0.75f, 0, 1}, {0, 1, 0, 1}},
         {{-0.75f, -0.75f, 0, 1}, {0, 0, 1, 1}},
     };
-    return render(window, triangle, 3);
+    return render(window, triangle, 3, NULL);
 }
 #endif
