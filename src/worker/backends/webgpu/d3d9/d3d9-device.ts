@@ -4922,16 +4922,19 @@ export class D3D9Device {
     captureIndexedUpBytes(
         primitiveType: number, minVertexIndex: number, numVertices: number, primitiveCount: number,
         indexDataPtr: number, indexIs32: boolean, vertexDataPtr: number, stride: number,
+        ringSources?: { index: Uint8Array; vertex: Uint8Array },
     ): { index: Uint8Array; vertex: Uint8Array } | null {
         const idxCount = d3dPrimitiveVertexCount(primitiveType, primitiveCount);
         const indexBytes = idxCount * (indexIs32 ? 4 : 2);
         const vertexBytes = (minVertexIndex + numVertices) * stride;
         if (!Number.isSafeInteger(indexBytes) || indexBytes <= 0 || !Number.isSafeInteger(vertexBytes) || vertexBytes <= 0) return null;
-        const mem = this.memory;
-        if (!isValidAddress(mem, indexDataPtr, indexBytes) || !isValidAddress(mem, vertexDataPtr, vertexBytes)) return null;
+        const vertexMem = ringSources?.vertex ?? this.memory;
+        const indexMem = ringSources?.index ?? vertexMem;
+        if (!this.upSourceInRange(indexMem, ringSources?.index, indexDataPtr, indexBytes)
+            || !this.upSourceInRange(vertexMem, ringSources?.vertex, vertexDataPtr, vertexBytes)) return null;
         return {
-            index: mem.slice(indexDataPtr, indexDataPtr + indexBytes),
-            vertex: mem.slice(vertexDataPtr, vertexDataPtr + vertexBytes),
+            index: indexMem.slice(indexDataPtr, indexDataPtr + indexBytes),
+            vertex: vertexMem.slice(vertexDataPtr, vertexDataPtr + vertexBytes),
         };
     }
 
@@ -8744,7 +8747,8 @@ export class D3D9Device {
         indexIs32: boolean,
         vertexDataPtr: number,
         stride: number,
-        /** Split twin: the index and vertex spans copied at the call; the pointers are offsets into them. */
+        /** Where the index and vertex bytes were copied to at the call (the WBUF ring, or a split
+         *  twin's record); the pointers are offsets into them. */
         upSources?: { index: Uint8Array; vertex: Uint8Array },
     ): number {
         if (this.gpuGone) return d3d9DropDraw("drawIndexedPrimitiveUP:deviceLost");
