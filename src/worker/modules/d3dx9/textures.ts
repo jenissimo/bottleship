@@ -326,18 +326,6 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
         return createTextureFromDecoded(devicePtr, ppTexture, decoded);
     };
 
-    exports['D3DXCreateTextureFromFileInMemory'] = async (_ctx, mem, args) => {
-        const devicePtr = args[0] >>> 0;
-        const pSrc = args[1] >>> 0;
-        const srcLen = args[2] >>> 0;
-        const ppTexture = args[3] >>> 0;
-        if (!devicePtr || !pSrc || !srcLen || !ppTexture) return D3DERR_INVALIDCALL;
-        const data = mem.subarray(pSrc, pSrc + srcLen);
-        const decoded = await decodeImageBytes(data);
-        if (!decoded) return D3DERR_INVALIDCALL;
-        return createTextureFromDecoded(devicePtr, ppTexture, decoded);
-    };
-
     // ---- *Ex variants ----
     // Many games call only the Ex forms; they previously fell through to D3DERR_INVALIDCALL (texture
     // never created → missing textures / load-failure branches). We honor MipLevels and fill pSrcInfo;
@@ -584,6 +572,10 @@ export function createTextureExports(): Record<string, ThunkImplementation> {
     };
 
     exports['D3DXCreateTextureFromFileInMemoryEx'] = createTextureFromMemoryEx;
+    exports['D3DXCreateTextureFromFileInMemory'] = (ctx, mem, args) => createTextureFromMemoryEx(ctx, mem, [
+        args[0]!, args[1]!, args[2]!, D3DX_DEFAULT, D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, D3DPOOL_MANAGED,
+        D3DX_DEFAULT, D3DX_DEFAULT, 0, 0, 0, args[3]!,
+    ]);
 
     /** Everything a decode is needed for: PNG/JPG/BMP/TGA, and a DDS we could not hand over. */
     const createTextureFromMemoryAsync = async (
