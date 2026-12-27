@@ -6,6 +6,11 @@ import { BufferSource, ZipArchive } from "@bottleship/formats/zip";
 import { diskWgbEtag, wgbEtag } from "../../deploy/wgb-etag";
 import { WgbCache } from "../../src/worker/runtime/filesystem/wgb-cache";
 import { FakeDirHandle } from "./fixtures/fake-opfs";
+import { readBundleShaders } from "../../src/worker/runtime/filesystem/wgb-loader";
+import {
+    contentKey, joinBytes, parseLibrary, pipelineFrame, serializeLibrary, textFrame,
+} from "../../src/worker/backends/webgpu/shared/pipeline-library-file";
+import { deflate } from "../../src/worker/savestate/chunk-store";
 import { ZipStoreWriter } from "../internal/zip-store-writer";
 import { useProcessTestTimeout } from "./helpers/process-test-timeout";
 useProcessTestTimeout();
@@ -37,6 +42,48 @@ test("add-dir replaces Windows-spelled entries without creating path aliases", a
             const entry = zip.listEntries()[0]!;
             expect(new TextDecoder().decode(await zip.readEntry(entry))).toBe("replacement");
         }
+    } finally { cleanup(root); }
+});
+
+async function openBundle(path: string): Promise<ZipArchive> {
+    const zip = new ZipArchive(new BufferSource(new Uint8Array(await Bun.file(path).arrayBuffer())));
+    await zip.init();
+    return zip;
+}
+
+test("wgb.ts shaders adds recorded lists to what the bundle has", async () => {
+    const root = fixture(), bundle = join(root, "game.wgb");
+    const list = async (name: string, ...shaders: string[]) => {
+        const texts = await Promise.all(["{}", ...shaders].map(async (text) => [contentKey(text), await deflate(new TextEncoder().encode(text))] as const));
+        const specs = texts.slice(1).map(([vertex]) => JSON.stringify({ api: "d3d9", program: texts[0]![0], vertex, fragment: null, state: {} }));
+        writeFileSync(join(root, name), joinBytes([
+            serializeLibrary({ texts: new Map(), pipelines: new Map() }), ...texts.map((text) => textFrame(...text)), ...specs.map(pipelineFrame)]));
+        return join(root, name);
+    };
+    const run = async (...args: string[]) => {
+        const child = Bun.spawn(["bun", "tools/wgb.ts", "shaders", bundle, ...args], { stdout: "pipe", stderr: "pipe" });
+        const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+        return { code, out };
+    };
+    const writer = new ZipStoreWriter(bundle);
+    writer.addBuffer("manifest.json", Buffer.from("{}"));
+    writer.addBuffer("rom/game.exe", Buffer.from("MZ"));
+    writer.finish();
+    try {
+        expect((await run()).out).toContain("no shader list");
+        expect(await readBundleShaders(await openBundle(bundle))).toBeNull();
+        expect((await run(await list("menu.bin", "a", "b"))).out).toContain("2 of them new");
+        expect((await run(await list("level.bin", "b", "c"), join(root, "menu.bin"))).out).toContain("1 of them new");
+        expect((await run(join(root, "level.bin"))).out).toContain("nothing new: 3 pipelines");
+        writeFileSync(join(root, "other.bin"), "MZ");
+        expect((await run(join(root, "other.bin"))).code).not.toBe(0);
+        expect((await run()).out).toContain("3 pipelines");
+
+        const zip = await openBundle(bundle);
+        expect(zip.listEntries().map((entry) => entry.name).sort()).toEqual(["manifest.json", "rom/game.exe", "wgb-shaders.bin"]);
+        const image = parseLibrary((await readBundleShaders(zip))!);
+        expect(image).toMatchObject({ damaged: false });
+        expect([image.pipelines.size, image.texts.size]).toEqual([3, 4]);
     } finally { cleanup(root); }
 });
 
