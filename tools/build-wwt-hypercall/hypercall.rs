@@ -198,6 +198,8 @@ impl Guest {
     /// cross a page without joining the neighboring units in the word scan.
     unsafe fn length_up_to(self, start: u32, width: u32, limit: u32) -> Option<u32> {
         let mut chars = 0;
+        // For a width of 1 or 2. A division would bring in the panic of core.
+        let shift = width >> 1;
         let (low, high) = if width == 1 {
             (0x0101_0101_0101_0101, 0x8080_8080_8080_8080)
         } else {
@@ -205,7 +207,7 @@ impl Guest {
         };
         while chars < limit {
             let addr = start.checked_add(chars * width)?;
-            let room = ((0x1000 - (addr & 0xfff)) / width).min(limit - chars);
+            let room = ((0x1000 - (addr & 0xfff)) >> shift).min(limit - chars);
             if room == 0 {
                 if self.unit(addr, width)? == 0 {
                     return Some(chars);
@@ -217,12 +219,12 @@ impl Guest {
                 return None;
             }
             let mut i = 0;
-            let word_units = 8 / width;
+            let word_units = 8 >> shift;
             while i + word_units <= room {
                 let word = read_unaligned((addr + i * width) as *const u64);
                 let zeroes = word.wrapping_sub(low) & !word & high;
                 if zeroes != 0 {
-                    return Some(chars + i + zeroes.trailing_zeros() / (width * 8));
+                    return Some(chars + i + (zeroes.trailing_zeros() >> (3 + shift)));
                 }
                 i += word_units;
             }
@@ -334,6 +336,7 @@ mod heap_slab;
 #[path = "reused/hypercall_rtti.rs"]
 mod rtti;
 mod crt_files;
+mod crt_format;
 mod crt_numbers;
 mod stub_lock;
 use stub_lock::StubLock;
@@ -1267,6 +1270,12 @@ unsafe fn handle(guest: Guest, page: u32, id: u8) -> Option<u32> {
         105 => crt_files::seek(guest, page),
         106 => crt_files::tell(guest, page),
         107 => crt_files::next_byte(guest, page),
+        // The odd ones take their values as a va_list.
+        108 | 109 => crt_format::unbounded(guest, id == 109),
+        110 | 111 => crt_format::counted(guest, id == 111),
+        112 | 113 => crt_format::checked(guest, id == 113),
+        114 | 115 => crt_format::checked_counted(guest, id == 115),
+        116 | 117 => crt_format::measured(guest, id == 117),
         132 => eagl_token::dispatch(guest, page),
         _ => None,
     }
@@ -1281,7 +1290,7 @@ pub extern "C" fn abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn supports_handler(id: u32) -> u32 {
-    matches!(id, 1 | 3..=45 | 51..=68 | 70..=107 | 128..=132) as u32
+    matches!(id, 1 | 3..=45 | 51..=68 | 70..=117 | 128..=132) as u32
 }
 
 #[no_mangle]

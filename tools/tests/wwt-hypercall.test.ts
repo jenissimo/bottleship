@@ -6,10 +6,13 @@ import type { WwtMachine } from "../../src/worker/wwt/cpu-provider";
 import { installWwtHypercall, type WwtHypercall } from "../../src/worker/wwt/hypercall";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import type { ThunkImplementation } from "../../src/worker/core/thunking/thunk-dispatcher";
+import { registerCrtBoundedFormatExports } from "../../src/worker/modules/crt-bounded-format";
 import { registerCrtConvExports, type CrtConvHost } from "../../src/worker/modules/crt-conv";
 import { readDouble, registerCrtNumberTextExports } from "../../src/worker/modules/crt-number-text";
 import { countScanfConversions, scanfCore, scanfText } from "../../src/worker/modules/crt-scanf";
+import { ArrayVaListReader } from "../../src/worker/modules/crt-format";
 import { registerCrtVc8Exports, type CrtVc8Host } from "../../src/worker/modules/crt-vc8";
+import { Msvcrt } from "../../src/worker/modules/msvcrt";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 preserveMemBinding();
@@ -620,6 +623,10 @@ function crtHandlers() {
     registerCrtNumberTextExports(exports, host as never);
     registerCrtConvExports(exports, host as unknown as CrtConvHost);
     registerCrtVc8Exports(exports, host as unknown as CrtVc8Host);
+    registerCrtBoundedFormatExports(exports, host);
+    const crt = Object.assign(Object.create(Msvcrt.prototype), { setErrno: host.setErrno });
+    exports["sprintf"] = (_ctx, _mem, args) => crt.vsprintf(args[0], args[1], new ArrayVaListReader(args, 2));
+    exports["_snprintf"] = (_ctx, _mem, args) => crt.countedPrintf(args, new ArrayVaListReader(args, 3), false);
     exports["sscanf"] = (_ctx, _mem, args) => {
         const input = scanfText(args[0]!, 0x10000), format = text(args[1]!);
         const { assigned, eof } = scanfCore(input.text, format, args.slice(2, 2 + countScanfConversions(format)), 0, false, input.more);
@@ -753,5 +760,109 @@ test("strcpy_s and strcat_s copy what fits and leave the errors to the host", ()
     for (const args of [[0, 8, 0x20000], [0x24000, 8, 0]]) {
         bind(12, 102, args);
         expect(portable.dispatch(12)).toBe(false);
+    }
+});
+
+/** The two argument slots of a double or of a 64-bit integer. */
+const slots = (value: number | bigint) => {
+    const cell = new DataView(new ArrayBuffer(8));
+    if (typeof value === "bigint") cell.setBigInt64(0, value, true); else cell.setFloat64(0, value, true);
+    return [cell.getUint32(0, true), cell.getUint32(4, true)];
+};
+const PRINTERS = [
+    [108, "sprintf", 0], [110, "_snprintf", 1], [112, "sprintf_s", 1], [114, "_snprintf_s", 2], [116, "_scprintf", -1],
+] as const;
+
+/** Prints on the module and on the host, with the values on the stack and in a list. False where the module declined. */
+function print([handler, name, sizes]: typeof PRINTERS[number], room: number[], format: string, values: number[], host: ReturnType<typeof crtHandlers>): boolean {
+    const target = sizes < 0 ? [] : [0x2a000 + random(8), ...room.slice(0, sizes)];
+    const pattern = put(nearPageEnd(0x28000), format), list = 0x2c000 + 4 * random(1024);
+    values.forEach((value, i) => set32(list + 4 * i, value));
+    bytes.fill(0x7b, 0x2a000, 0x2b000);
+    const direct = compare(handler, name, [...target, pattern, ...values], host), length = cpu.reg32[0], stored = bytes.slice(0x2a000, 0x2b000);
+    bytes.fill(0x7b, 0x2a000, 0x2b000);
+    bind(12, handler + 1, [...target, pattern, list]);
+    expect([format, portable.dispatch(12)]).toEqual([format, direct]);
+    if (direct) expect([format, cpu.reg32[0], Buffer.compare(bytes.subarray(0x2a000, 0x2b000), stored)]).toEqual([format, length, 0]);
+    return direct;
+}
+
+const doubles = [
+    () => pick([0, -0, 1, 0.5, 2.5, 1 / 3, 0.1, 1e-5, 9.9999995, 999999.5, 99999.95, 0.00099999, 1e15, 1e16, 1e17, 123456789012345680, 1e22, 3e38, 0.7, 0.07]),
+    () => Math.fround((random(1 << 30) - (1 << 29)) / 10 ** random(12)),
+    () => (random(1 << 30) - (1 << 29)) / 10 ** random(12),
+    () => (random(1 << 30) + random(1 << 30) * 2 ** 30) * 2 ** (random(100) - 75),
+    // Where a text of 17 or of fewer digits ends in a tie.
+    () => (2 * random(1 << random(20)) + 1) * 2 ** -random(26),
+    () => (random(1 << 20) + 0.5) / 10 ** random(4),
+];
+
+test("a double prints in all formats as the shared printf prints it", () => {
+    const host = crtHandlers();
+    for (let round = 0; round < 60000; round++) {
+        const value = pick(doubles)(), format = "%" + pick(["", "", "", "-", "0", "+", " ", "#", "#0+", "- "]) + pick(["", "", "9", "24"])
+            + pick(["", "", ".0", ".1", ".2", ".3", ".8", ".9", ".15", ".16", ".17", ".20", "."]) + pick(["", "", "l", "L"]) + pick([..."fgeGE"]);
+        const done = print(PRINTERS[0], [], format, slots(value), host);
+        // Smaller ones need more than 128 bits unless they come from a float.
+        if (value === 0 || Math.abs(value) >= 1e-6 || Math.fround(value) === value) expect([format, value, done]).toEqual([format, value, true]);
+    }
+    for (const value of [1e300, 1.1e-9, 5e-324, NaN, Infinity]) expect([value, print(PRINTERS[0], [], "%g", slots(value), host)]).toEqual([value, false]);
+});
+
+test("printf puts together what the shared one does and stores what the buffer has room for", () => {
+    const host = crtHandlers();
+    const values: Record<string, () => number[]> = {
+        d: () => [pick([0, 1, -1, 7, 255, 65535, 0x7fffffff, -0x80000000, random(1 << 30), -random(1 << 30)])],
+        q: () => slots(pick([0n, 1n, -1n, -(1n << 63n), 0x4004000001n, BigInt(random(1 << 30)) << BigInt(random(34))])),
+        s: () => [put(0x20000 + 0x200 * random(16) + 0xf0 + random(24), pick(["", "a", "Materials/water", "x".repeat(random(60)), "%d"]))],
+        c: () => [pick([65, 0x20, 0x161, 0, 0x7f])],
+        g: () => slots(pick(doubles)()),
+    };
+    const conversions = [
+        ..."diuxXo".split("").map(c => [c, "d"]), ["ld", "d"], ["hd", "d"], ["hx", "d"], ["hu", "d"], ["I32x", "d"], ["p", "d"],
+        ["I64X", "q"], ["I64x", "q"], ["lld", "q"], ["llu", "q"], ["I64o", "q"], ["I64i", "q"], ["s", "s"], ["hs", "s"], ["Ls", "s"], ["c", "c"], ["hc", "c"], ["g", "g"], ["f", "g"],
+    ] as const;
+    const done = PRINTERS.map(() => 0), rounds = 12000;
+    for (let round = 0; round < rounds; round++) {
+        let format = "";
+        const args: number[] = [];
+        for (let part = random(6); part >= 0; part--) {
+            format += pick(["", "", " ", "%%", "(", "RT_", ", ", "\n"]);
+            const [conversion, kind] = pick(conversions);
+            format += "%" + pick(["", "", "", "-", "0", "+", " ", "#", "#0", "-+ "]);
+            const width = pick(["", "", "", "1", "8", "12", "*"]), precision = pick(["", "", "", ".", ".0", ".3", ".8", ".*"]);
+            if (width === "*") args.push(random(30) - 15);
+            if (precision === ".*") args.push(random(12) - 3);
+            format += width + precision + conversion;
+            args.push(...values[kind]!());
+        }
+        const size = 1 + random(random(3) ? 200 : 20), room = random(4) ? [size, pick([-1, random(200), random(20)])] : [size, size];
+        const native = PRINTERS.map(printer => print(printer, room, format, args, host));
+        native.forEach((ran, i) => { done[i]! += Number(ran); });
+        // A count below the size, and _TRUNCATE, cut the text off without an error.
+        if (room[1]! < room[0]!) expect([format, native[3]]).toEqual([format, native[0]]);
+    }
+    // The host reports what does not fit into a checked buffer.
+    expect(done.map(count => count > rounds * 0.5)).toEqual([true, true, true, true, true]);
+    expect([done[0]! > rounds * 0.9, done[2]! < rounds * 0.95, done[4]]).toEqual([true, true, done[0]!]);
+});
+
+test("printf leaves errors, wide text and the code page to the host", () => {
+    const host = crtHandlers(), text = put(0x20000, "abc"), accent = put(0x20100, "\u00e9");
+    for (const [format, value] of [
+        ["%ls", text], ["%S", text], ["%C", 65], ["%lc", 65], ["%s", 0], ["%s", accent], ["\u00e9", 0], ["%c", 0xe9], ["%n", 0x24000], ["%a", 0], ["%hhd", 1],
+        ["%zd", 1], ["%Id", 1], ["%F", 1], ["%5%", 1], ["%", 1], ["%5", 1], ["%*5d", 1], ["%3000d", 1], ["%.3000f", 1], ["%k", 1],
+    ] as const) expect([format, print(PRINTERS[0], [], format, [value, 0], host)]).toEqual([format, false]);
+    // A buffer that is printed into itself, and one that ends at an absent page.
+    put(0x24000, "path");
+    expect(compare(108, "sprintf", [0x24000, put(0x28000, "%s/%s.%d"), 0x24000, 0x24000, 7], host)).toBe(true);
+    expect(String.fromCharCode(...bytes.subarray(0x24000, 0x2400c))).toBe("path/path.7\0");
+    expect(compare(110, "_snprintf", [0, 0, put(0x28000, "%d"), 12345], host)).toBe(true);
+    for (const [handler, args] of [
+        [108, [0, 0x28000]], [108, [0x24000, 0]], [110, [0, 5, 0x28000, 1]], [112, [0x24000, 0, 0x28000, 1]], [112, [0x24000, 5, 0x28000, 12345]],
+        [114, [0x24000, 0, 0, 0x28000, 1]], [114, [0x24000, 5, 9, 0x28000, 12345]], [109, [0x24000, 0x28000, 0]], [116, [0]], [108, [guestSize - 5, 0x28000, 12345]],
+    ] as const) {
+        bind(12, handler, [...args]);
+        expect([handler, args, portable.dispatch(12)]).toEqual([handler, args, false]);
     }
 });

@@ -205,6 +205,17 @@ const HANDLER_FREAD = 104;
 const HANDLER_FSEEK = 105;
 const HANDLER_FTELL = 106;
 const HANDLER_FGETC = 107;
+// printf into a buffer. The V ones take a va_list.
+const HANDLER_SPRINTF = 108;
+const HANDLER_VSPRINTF = 109;
+const HANDLER_SNPRINTF = 110;
+const HANDLER_VSNPRINTF = 111;
+const HANDLER_SPRINTF_S = 112;
+const HANDLER_VSPRINTF_S = 113;
+const HANDLER_SNPRINTF_S = 114;
+const HANDLER_VSNPRINTF_S = 115;
+const HANDLER_SCPRINTF = 116;
+const HANDLER_VSCPRINTF = 117;
 /** v86 has no arm for these, and would answer such a call with an untouched EAX. */
 // @transient(constant handler-id set, never mutated)
 const WWT_ONLY_HANDLERS = new Set([
@@ -213,6 +224,8 @@ const WWT_ONLY_HANDLERS = new Set([
     HANDLER_ATOF, HANDLER_STRTOD, HANDLER_STRTOL, HANDLER_STRTOUL, HANDLER_SSCANF,
     HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
     HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FTELL, HANDLER_FGETC,
+    HANDLER_SPRINTF, HANDLER_VSPRINTF, HANDLER_SNPRINTF, HANDLER_VSNPRINTF, HANDLER_SPRINTF_S, HANDLER_VSPRINTF_S,
+    HANDLER_SNPRINTF_S, HANDLER_VSNPRINTF_S, HANDLER_SCPRINTF, HANDLER_VSCPRINTF,
 ]);
 
 // Arena slab control offsets (must match hypercall.rs)
@@ -251,6 +264,8 @@ const WASM_WRITE_HANDLERS = new Set<number>([
     HANDLER_MEMCPY, HANDLER_MEMSET, HANDLER_STRCPY, HANDLER_STRNCPY,
     HANDLER_SSCANF, HANDLER_ITOA, HANDLER_ULTOA, HANDLER_STRCPY_S, HANDLER_STRCAT_S,
     HANDLER_FREAD, HANDLER_FSEEK, HANDLER_FGETC,
+    HANDLER_SPRINTF, HANDLER_VSPRINTF, HANDLER_SNPRINTF, HANDLER_VSNPRINTF, HANDLER_SPRINTF_S, HANDLER_VSPRINTF_S,
+    HANDLER_SNPRINTF_S, HANDLER_VSNPRINTF_S,
 ]);
 
 /** Handlers that answer from a page CACHE of TEB state (LastError, the current thread's FLS
@@ -483,6 +498,19 @@ const HANDLER_MAP: Record<string, number> = {
     'crtdll._ultoa': HANDLER_ULTOA,
     'msvcrt.strcpy_s': HANDLER_STRCPY_S,
     'msvcrt.strcat_s': HANDLER_STRCAT_S,
+    'msvcrt.sprintf': HANDLER_SPRINTF,
+    'crtdll.sprintf': HANDLER_SPRINTF,
+    'msvcrt.vsprintf': HANDLER_VSPRINTF,
+    'crtdll.vsprintf': HANDLER_VSPRINTF,
+    // Not for crtdll, which reports a text that fills the buffer as cut off.
+    'msvcrt._snprintf': HANDLER_SNPRINTF,
+    'msvcrt._vsnprintf': HANDLER_VSNPRINTF,
+    'msvcrt.sprintf_s': HANDLER_SPRINTF_S,
+    'msvcrt.vsprintf_s': HANDLER_VSPRINTF_S,
+    'msvcrt._snprintf_s': HANDLER_SNPRINTF_S,
+    'msvcrt._vsnprintf_s': HANDLER_VSNPRINTF_S,
+    'msvcrt._scprintf': HANDLER_SCPRINTF,
+    'msvcrt._vscprintf': HANDLER_VSCPRINTF,
     // Not for crtdll, whose streams are its own.
     'msvcrt.fread': HANDLER_FREAD,
     'msvcrt.fseek': HANDLER_FSEEK,

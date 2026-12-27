@@ -6,18 +6,18 @@
 use super::*;
 
 /// Guest bytes that are read one after another, checked once per page.
-struct Text {
+pub struct Text {
     guest: Guest,
     start: u32,
     end: u32,
 }
 
 impl Text {
-    fn new(guest: Guest) -> Self {
+    pub fn new(guest: Guest) -> Self {
         Self { guest, start: 0, end: 0 }
     }
 
-    unsafe fn at(&mut self, address: u32) -> Option<u8> {
+    pub unsafe fn at(&mut self, address: u32) -> Option<u8> {
         if address < self.start || address >= self.end {
             let end = (address | 0xfff).checked_add(1)?;
             if !self.guest.span(address, end - address, false) {
