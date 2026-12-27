@@ -4,6 +4,7 @@ import { MEM_THUNK_DATA_BASE } from "../../src/worker/core/cpu/emulator-config";
 import { AddressSpace } from "../../src/worker/core/memory/address-space";
 import { RECENT_BLOCKS_POINTER } from "../../src/worker/core/memory/recent-blocks";
 import { MemoryManager } from "../../src/worker/core/process";
+import { Msvcrt } from "../../src/worker/modules/msvcrt";
 
 const CONTROL = 0x2000, KB = 1024;
 const mem = new Uint8Array(MEM_THUNK_DATA_BASE + 0x10000);
@@ -110,4 +111,19 @@ test("before the slab has a control block recycle() frees", () => {
     control = 0;    const block = manager.alloc(8 * KB);
     manager.recycle(block);
     expect(manager.getSize(block)).toBeUndefined();
+});
+
+test("free lists a block of the CRT, and _msize knows the size it has now", () => {
+    const crt = Object.assign(Object.create(Msvcrt.prototype), { process: { memory: manager }, crtAllocations: new Map(), setErrno: () => true });
+    const block = crt.malloc(5001), empty = crt.malloc(0);
+    expect([crt.msize(block), crt.msize(empty)]).toEqual([5001, 0]);
+    crt.free(block);
+    expect(list()).toEqual([[block, 5008, true]]);
+    // What the native malloc does with it.
+    expect(manager.alloc(5004)).toBe(block);
+    expect(crt.msize(block)).toBe(5008);
+    crt.free(block);
+    expect(list()).toEqual([[block, 5008, true]]);
+    expect(crt.malloc(5002)).toBe(block);
+    expect(crt.msize(block)).toBe(5002);
 });

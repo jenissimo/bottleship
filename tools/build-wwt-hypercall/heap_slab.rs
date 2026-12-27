@@ -1,4 +1,4 @@
-//! HeapAlloc/HeapFree slab fast paths for the existing BottleShip guest control ABI.
+//! HeapAlloc/HeapFree and malloc/free slab fast paths for the existing BottleShip guest control ABI.
 //! The same blocks are shared with the generated x86 allocator stubs and JS heap.
 
 use super::{put_u32, stub_lock::StubLock, u32_at, write_bytes, Guest, OFF_HC_SLAB_CTL_PTR};
@@ -96,9 +96,7 @@ impl Slab {
         Some(ptr)
     }
 
-    unsafe fn alloc(self) -> Option<u32> {
-        let flags = self.guest.arg(1)?;
-        let requested = self.guest.arg(2)?;
+    unsafe fn alloc(self, requested: u32, zeroed: bool) -> Option<u32> {
         if requested == 0 {
             return None;
         }
@@ -140,15 +138,14 @@ impl Slab {
             ptr
         };
         put_u32(pointer - 4, MAGIC_BUSY | bin);
-        if flags & 8 != 0 {
+        if zeroed {
             write_bytes(pointer as *mut u8, 0, size as usize);
         }
         self.bump_counter(ALLOC_COUNT);
         Some(pointer)
     }
 
-    unsafe fn free(self) -> Option<u32> {
-        let ptr = self.guest.arg(2)?;
+    unsafe fn free(self, ptr: u32) -> Option<u32> {
         if ptr == 0 {
             return Some(1);
         }
@@ -201,8 +198,19 @@ pub(super) unsafe fn dispatch(guest: Guest, page: u32, alloc: bool) -> Option<u3
     let _lock = StubLock::take(page);
     let slab = Slab::new(guest, page)?;
     if alloc {
-        slab.alloc()
+        slab.alloc(guest.arg(2)?, guest.arg(1)? & 8 != 0)
     } else {
-        slab.free()
+        slab.free(guest.arg(2)?)
+    }
+}
+
+/// malloc and free: the CRT's heap is the process heap. The guest's own stubs answer the smallest sizes.
+pub(super) unsafe fn crt(guest: Guest, page: u32, alloc: bool) -> Option<u32> {
+    let _lock = StubLock::take(page);
+    let slab = Slab::new(guest, page)?;
+    if alloc {
+        slab.alloc(guest.arg(0)?, false)
+    } else {
+        slab.free(guest.arg(0)?)
     }
 }
