@@ -64,6 +64,25 @@ const BUCKET_KINDS: RegionKind[] = ['HEAP', 'HEAP_HIGH', 'SURFACE', 'THUNK_CODE'
 
 const SPILLED_SURFACE_MIN = 0x1000;
 
+/**
+ * What a block of the guest's heap has in front of it, a multiple of 16 so that the addresses keep
+ * their alignment. The last 8 bytes are Windows XP's HEAP_ENTRY: a program that reads just before
+ * its buffer finds a header there, never the end of somebody else's data.
+ */
+const HEAP_HEADER_BYTES = 16;
+const HEAP_ENTRY_BYTES = 8;
+const HEAP_ENTRY_BUSY = 1;
+
+function writeHeapEntry(mem: Uint8Array, block: number, size: number, requested: number): void {
+    const units = (size + HEAP_ENTRY_BYTES) / 8, at = block - HEAP_ENTRY_BYTES;
+    mem[at] = units;
+    mem[at + 1] = units >>> 8;
+    mem[at + 2] = mem[at + 3] = mem[at + 4] = 0;
+    mem[at + 5] = HEAP_ENTRY_BUSY;
+    mem[at + 6] = size + HEAP_ENTRY_BYTES - requested;
+    mem[at + 7] = 0;
+}
+
 /** What a full heap takes from SURFACE at a time. */
 const SURFACE_LOAN_BYTES = 32 * 1024 * 1024;
 
@@ -162,7 +181,8 @@ export class MemoryManager {
 
     captureState(): MemoryManagerState {
         return {
-            allocs: this.allocs.entriesByInsertion().map(e => [e.addr, e.size, e.bucket ?? null]),
+            // Sizes are multiples of 8, so an odd one says that the block has a header in front.
+            allocs: this.allocs.entriesByInsertion().map(e => [e.addr, e.size + (e.front ? 1 : 0), e.bucket ?? null]),
             totalAllocated: this.totalAllocated,
             currentBytes: this.currentBytes,
             peakBytes: this.peakBytes,
@@ -178,7 +198,8 @@ export class MemoryManager {
     restoreState(state: MemoryManagerState): void {
         this.allocs.clear();
         for (const [addr, size, bucket] of state.allocs) {
-            this.allocs.setSize(addr, size);
+            const headed = size % 2;
+            this.allocs.setSize(addr, size - headed, headed * HEAP_HEADER_BYTES);
             if (bucket !== null) this.allocs.setBucket(addr, bucket);
         }
         this.totalAllocated = state.totalAllocated;
@@ -314,7 +335,12 @@ export class MemoryManager {
         return start >= floor && end <= ceiling;
     }
 
-    alloc(size: number, kind?: RegionKind, perms?: RegionPerms, alignment?: number): number {
+    /** A block for the guest's heap functions: HeapAlloc, malloc and what is built on them. */
+    allocHeapBlock(size: number): number {
+        return this.alloc(size, 'HEAP', 'rw', 8, HEAP_HEADER_BYTES);
+    }
+
+    alloc(size: number, kind?: RegionKind, perms?: RegionPerms, alignment?: number, front = 0): number {
         // Sanity guard against corrupted/garbage sizes only. The real ceiling is the
         // bucket's free space (a too-large request fails there → caller gets NULL). A 256MB
         // cap here under-served guests with >256MB RAM: a legit 300MB GlobalAlloc threw,
@@ -347,31 +373,31 @@ export class MemoryManager {
         // contiguous is what makes the bump frontier and the slab arena meet predictably,
         // and a title that fits in 512MB must behave exactly as it did.
         let usedBucketKind = bucketKind;
-        let addr = this.allocateInBucket(bucket, aligned, minAlign, bucketKind);
+        let start = this.allocateInBucket(bucket, front + aligned, minAlign, bucketKind);
         const canSpill = bucketKind === 'HEAP' || bucketKind === 'SURFACE';
-        if (addr === 0 && canSpill) {
+        if (start === 0 && canSpill) {
             const high = this.bucketState.get('HEAP_HIGH');
             if (high) {
-                addr = this.allocateInBucket(high, aligned, minAlign, 'HEAP_HIGH');
-                if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
+                start = this.allocateInBucket(high, front + aligned, minAlign, 'HEAP_HIGH');
+                if (start !== 0) usedBucketKind = 'HEAP_HIGH';
             }
         }
-        if (addr === 0 && bucketKind === 'HEAP' && this.borrowFromSurface(aligned + minAlign)) {
-            addr = this.allocateInBucket(this.bucketState.get('HEAP_HIGH')!, aligned, minAlign, 'HEAP_HIGH');
-            if (addr !== 0) usedBucketKind = 'HEAP_HIGH';
+        if (start === 0 && bucketKind === 'HEAP' && this.borrowFromSurface(front + aligned + minAlign)) {
+            start = this.allocateInBucket(this.bucketState.get('HEAP_HIGH')!, front + aligned, minAlign, 'HEAP_HIGH');
+            if (start !== 0) usedBucketKind = 'HEAP_HIGH';
         }
-        if (addr === 0 && bucketKind === 'SURFACE') {
+        if (start === 0 && bucketKind === 'SURFACE') {
             const heap = this.bucketState.get('HEAP');
             if (heap) {
                 const spill = Math.max(aligned, SPILLED_SURFACE_MIN);
-                addr = this.allocateInBucket(heap, spill, minAlign, 'HEAP');
-                if (addr !== 0) {
+                start = this.allocateInBucket(heap, spill, minAlign, 'HEAP');
+                if (start !== 0) {
                     usedBucketKind = 'HEAP';
                     aligned = spill;
                 }
             }
         }
-        if (addr === 0) {
+        if (start === 0) {
             // Genuinely out of guest heap — the one case that IS exceptional, so the
             // message (and its stack) is built once here rather than per allocation.
             // Both halves are named: after a spill the low bucket's numbers alone say nothing
@@ -386,6 +412,8 @@ export class MemoryManager {
                 `${describe(bucketKind, bucket)}` +
                 `${canSpill ? `; ${describe('HEAP_HIGH', high)}` : ''})`);
         }
+
+        const addr = start + front;
 
         // [DIAG/SAFETY] Double-hand-out detector: the allocator must never return an
         // address that is still recorded live. A real heap never hands out a busy block;
@@ -415,16 +443,17 @@ export class MemoryManager {
             });
         }
 
-        this.recordAllocation(addr, aligned);
+        this.recordAllocation(addr, aligned, front);
         this.allocs.setBucket(addr, usedBucketKind);
         this.logLargeEvent('alloc', addr, aligned);
 
         if (isHeapBucket(usedBucketKind) || usedBucketKind === 'SURFACE') {
-            ensureGuestPagesCommitted(addr, aligned);
+            ensureGuestPagesCommitted(start, front + aligned);
         }
+        if (front) writeHeapEntry(this.getMemory(), addr, aligned, size);
         // Handed out: from here the owner may write it. Every path above returned zeroed
         // memory (allocateInBucket), and that is what VirtualAlloc's commit relies on.
-        markGuestPagesDirty(addr, aligned);
+        markGuestPagesDirty(start, front + aligned);
 
         maybeInvalidateExecutableRange(finalKind, finalPerms, addr, aligned);
 
@@ -679,7 +708,7 @@ export class MemoryManager {
     /** free() for a block of the guest's heap, which may soon want the same size again. */
     recycle(ptr: number): void {
         const size = this.allocs.getSize(ptr);
-        if (size === undefined || !this.recent.accepts(size) || !isHeapBucket(this.allocs.getBucket(ptr))) {
+        if (size === undefined || !this.recent.accepts(size) || this.allocs.getFront(ptr) === 0) {
             this.free(ptr);
             return;
         }
@@ -700,6 +729,7 @@ export class MemoryManager {
             this.addressSpace.releaseRegion(ptr);
         }
         this.currentBytes -= size;
+        const front = this.allocs.getFront(ptr), start = ptr - front, whole = front + size;
         this.allocs.deleteSize(ptr);
 
         if (bucketKind) {
@@ -708,14 +738,14 @@ export class MemoryManager {
             // MEM_TOP_DOWN / slab frontier: LIFO free at slabTop rejoins the high zone
             // instead of the bottom-up free lists (keeps high VA available for TOP_DOWN).
             if (bucket && isHeapBucket(bucketKind) && bucket.slabTop !== undefined &&
-                (bucket.slabTop >>> 0) === (ptr >>> 0)) {
-                bucket.slabTop = (ptr + size) >>> 0;
-            } else if (size >= MemoryManager.LARGE_ALLOC_FRESH_THRESHOLD) {
+                (bucket.slabTop >>> 0) === (start >>> 0)) {
+                bucket.slabTop = (start + whole) >>> 0;
+            } else if (whole >= MemoryManager.LARGE_ALLOC_FRESH_THRESHOLD) {
                 // VirtualAlloc-class blocks release into their own list, never the
                 // small-block free list (see allocateLargeFromReleased).
-                this.releaseLargeBlock(bucketKind, ptr, size);
+                this.releaseLargeBlock(bucketKind, start, whole);
             } else {
-                this.releaseToFreeList(bucketKind, ptr, size);
+                this.releaseToFreeList(bucketKind, start, whole);
             }
         }
         this.logLargeEvent('free', ptr, size);
@@ -1075,8 +1105,8 @@ export class MemoryManager {
         return 'HEAP';
     }
 
-    private recordAllocation(address: number, size: number): void {
-        this.allocs.setSize(address, size);
+    private recordAllocation(address: number, size: number, front = 0): void {
+        this.allocs.setSize(address, size, front);
         this.currentBytes += size;
         this.totalAllocated += size;
         this.peakBytes = Math.max(this.peakBytes, this.currentBytes);

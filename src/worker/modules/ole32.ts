@@ -683,7 +683,7 @@ export class Ole32 implements IModule {
 
             // Allocate wide string via CoTaskMemAlloc
             const byteLen = (guid.length + 1) * 2;
-            const ptr = System.getInstance().process?.memory?.alloc(byteLen);
+            const ptr = System.getInstance().process?.memory?.allocHeapBlock(byteLen);
             if (!ptr) return 0x8007000E; // E_OUTOFMEMORY
 
             const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
@@ -809,7 +809,7 @@ export class Ole32 implements IModule {
     /** The task allocator behind both CoTaskMemAlloc and IMalloc::Alloc. */
     private taskMemAlloc(cb: number): number {
         if (cb === 0) return 0;
-        const ptr = System.getInstance().process?.memory?.alloc(cb);
+        const ptr = System.getInstance().process?.memory?.allocHeapBlock(cb);
         if (!ptr) return 0;
         this.taskMemSizes.set(ptr >>> 0, cb);
         return ptr >>> 0;

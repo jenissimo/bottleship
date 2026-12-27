@@ -122,7 +122,7 @@ export const exports: Record<string, ThunkImplementation> = (() => {
         let targetPtr = lpBufferArg;
 
         if (isAllocate) {
-            targetPtr = System.getInstance().process?.memory.alloc(byteSize) ?? 0;
+            targetPtr = System.getInstance().process?.memory.allocHeapBlock(byteSize) ?? 0;
             if (!targetPtr) {
                 System.getInstance().scheduler.setLastError(ERROR_INSUFFICIENT_BUFFER);
                 return 0;

@@ -83,7 +83,7 @@ export class Oleaut32 implements IModule {
     initialize(process: Process): void {
         if (savestatesEnabled()) this.registerSavestate();
         this.process = process;
-        const alloc = (size: number) => System.getInstance().process?.memory?.alloc(size) ?? 0;
+        const alloc = (size: number) => System.getInstance().process?.memory?.allocHeapBlock(size) ?? 0;
 
         this.typeLibRuntime.initialize(process);
 
@@ -403,7 +403,7 @@ export class Oleaut32 implements IModule {
     }
 
     private copyBstr(mem: Uint8Array, srcBstr: number): number {
-        const alloc = (size: number) => System.getInstance().process?.memory?.alloc(size) ?? 0;
+        const alloc = (size: number) => System.getInstance().process?.memory?.allocHeapBlock(size) ?? 0;
         if (!srcBstr) return 0;
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const byteLen = view.getUint32(srcBstr - 4, true);
@@ -528,7 +528,7 @@ export class Oleaut32 implements IModule {
                 default: return null;
             }
             const wcharLen = text.length;
-            const alloc = (size: number) => System.getInstance().process?.memory?.alloc(size) ?? 0;
+            const alloc = (size: number) => System.getInstance().process?.memory?.allocHeapBlock(size) ?? 0;
             const totalSize = 4 + wcharLen * 2 + 2;
             const block = alloc(totalSize);
             if (!block) return null;

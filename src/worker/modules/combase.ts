@@ -37,7 +37,7 @@ export class Combase implements IModule {
         const strings = new HStrings({
             alloc: (bytes) => {
                 try {
-                    return process.memory.alloc(bytes);
+                    return process.memory.allocHeapBlock(bytes);
                 } catch {
                     return 0;
                 }

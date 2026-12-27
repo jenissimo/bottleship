@@ -62,7 +62,7 @@ export class Ntdll implements IModule {
             if (!process || size === 0) return 0;
 
             try {
-                const address = process.memory.alloc(size);
+                const address = process.memory.allocHeapBlock(size);
                 if ((flags & HEAP_ZERO_MEMORY) !== 0) {
                     mem.fill(0, address, address + size);
                 }
@@ -95,7 +95,7 @@ export class Ntdll implements IModule {
             if (!process || newSize === 0) return 0;
 
             try {
-                const newAddress = process.memory.alloc(newSize);
+                const newAddress = process.memory.allocHeapBlock(newSize);
                 if (oldAddress !== 0) {
                     const oldSize = process.memory.getSize(oldAddress) ?? 0;
                     const copySize = Math.min(oldSize, newSize);

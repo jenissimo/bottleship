@@ -199,6 +199,7 @@ describe("EDIT clipboard", () => {
                     sizes.set(ptr, bytes);
                     return ptr;
                 },
+                allocHeapBlock(bytes: number) { return this.alloc(bytes); },
                 getSize: (ptr: number) => sizes.get(ptr),
                 free: (ptr: number) => sizes.delete(ptr),
             },

@@ -93,7 +93,8 @@ describe("VirtualAlloc at a fixed address claims the range from the anonymous al
         const pool = alloc(MB, RESERVE);
         expect(alloc(MB, COMMIT, pool)).toBe(pool);
         const block = call("LocalAlloc", [0, 0x644]) >>> 0;
-        expect(block).toBe(pool + MB);
+        // Its header is the first thing behind the pool.
+        expect(block).toBe(pool + MB + 16);
         view.setUint32(block + 0x274, 0xD5C, true);
 
         expect(alloc(MB, RESERVE, pool + MB)).toBe(0);
