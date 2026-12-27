@@ -11691,7 +11691,7 @@ export class D3D9Device {
         try {
             const colorTargets = this.activeColorTargetStates(ps?.analysis.writesColor);
             const boundColorTargets = colorTargets?.reduce<number>((mask, target, i) => target ? mask | 1 << i : mask, 0);
-            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, packedConstants: this.packedConstantsOf(vs) });
+            const link = linkProgram({ vs, ps, declElements, streamStride: stride, streamStrides, alphaTest, cubeMask, volumeMask, vertexVolumeMask, comparisonSamplers, samplerStates, projectedStages, ffpStageCount: hybridStages || undefined, preTransformed, pointExpansion, pointSpriteEnable, clipPlanes, depthBias, boundColorTargets, packedConstants: this.packedConstantsOf(vs), packedPixelConstants: ps && this.packedConstantsOf(ps) });
             const diagnostic = this.shaderOutputOverride;
             if (diagnostic && diagnostic.vs === this.activeVertexShader && diagnostic.ps === this.activePixelShader) {
                 if (!/return (?:oC0|r0);/.test(link.wgsl)) {
@@ -12320,9 +12320,7 @@ export class D3D9Device {
         // values in psConstants.
         // Hybrid VS + NULL-PS draws repurpose the PS uniform binding for one unused c-register,
         // TEXTUREFACTOR, and eight FfpStage {a,b} records: 4 + 4 + 8*8 floats.
-        const psCVecs = ps ? Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) : 0;
-        const psIntegers = ps?.analysis.readsIntegerBooleanBank ? this.psIntegerBits : null;
-        const psBankLen = psCVecs * 4 + (psIntegers ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
+        const psBankLen = ps ? this.pixelBanksLen(ps) : 0;
         const biasSlots = ps ? this.uniformBiasSlots(ps) : 0;
         const psFogLen = ps ? 8 : 0;
         const biasLen = biasSlots !== 0 ? 16 : 0;
@@ -12388,8 +12386,7 @@ export class D3D9Device {
             d3d9PerfBackendInc("capturePixelBlockShared");
         } else if (ps) {
             frame.takePixelBlock(state, psLen);
-            const bankKey = this.copyProgrammableBankWithKey(
-                state.psBits, this.psConstantBits, psCVecs * 4, psIntegers, this.psBooleanMask);
+            const bankKey = this.capturePixelBanks(state, ps);
             state.psConst.fill(0, psBankLen, psLen);
             if (ps.analysis.usesLegacyBumpEnv) {
                 // LegacyBumpStage { mat: vec4(M00,M01,M10,M11), lum: vec4(scale,offset,0,0) }
@@ -12602,11 +12599,34 @@ export class D3D9Device {
             && psConst[at + 7] === this.pixelFogMode(ps);
     }
 
-    /** What draws with `vs` capture instead of its whole register span. The render twin only:
+    /** What draws with this shader capture instead of its whole register span. The render twin only:
      *  arena runs, which a device without a twin replays, write registers into captured blocks. */
-    private packedConstantsOf(vs: CompiledVs): ConstantPacking | null {
-        const packing = this.role === "render" ? vs.analysis.packedConstants ?? null : null;
+    private packedConstantsOf(shader: CompiledVs | CompiledPs): ConstantPacking | null {
+        const packing = this.role === "render" ? shader.analysis.packedConstants ?? null : null;
         return packing?.paged && !this.backendExecutor.bindsBankPages() ? null : packing;
+    }
+
+    /** Words of the float registers a draw with `ps` captures. The struct has at least c[0]. */
+    private pixelFloatsLen(ps: CompiledPs): number {
+        const count = this.packedConstantsOf(ps)?.count ?? Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT);
+        return Math.max(1, count) * 4;
+    }
+
+    /** Words of all constant banks at the start of its pixel block. */
+    private pixelBanksLen(ps: CompiledPs): number {
+        return this.pixelFloatsLen(ps) + (ps.analysis.readsIntegerBooleanBank ? SHADER_INTEGER_BOOLEAN_WORDS : 0);
+    }
+
+    /** Copies them there and returns their content key. */
+    private capturePixelBanks(state: ProgrammableDrawState, ps: CompiledPs): number {
+        const { psBits } = state, bank = this.psConstantBits, len = this.pixelFloatsLen(ps);
+        const integers = ps.analysis.readsIntegerBooleanBank ? this.psIntegerBits : null;
+        const packing = this.packedConstantsOf(ps);
+        if (!packing) return this.copyProgrammableBankWithKey(psBits, bank, len, integers, this.psBooleanMask);
+        const packed = packing.count * 4;
+        copyPackedConstants(psBits, bank, packing);
+        psBits.fill(0, packed, len);
+        return this.copyProgrammableBankWithKey(psBits, psBits, len, integers, this.psBooleanMask, bank, packed, packing);
     }
 
     /** Ends the VS block of a draw with the page table of the float bank, and `key` with it. */
@@ -12647,12 +12667,7 @@ export class D3D9Device {
                 pixelCenterClipDy(this.viewport.height, renderScale));
         }
         if (this.lastCapturePsVersion !== this.psConstantsVersion) {
-            const cLen = Math.max(1, Math.min(ps.analysis.constantCount, PS_FLOAT_REGISTER_COUNT)) * 4;
-            const integers = ps.analysis.readsIntegerBooleanBank ? this.psIntegerBits : null;
-            const bankKey = this.copyProgrammableBankWithKey(state.psBits, this.psConstantBits, cLen,
-                integers, this.psBooleanMask);
-            state.psVersion = extendContentKey(bankKey, state.psBits,
-                cLen + (integers ? SHADER_INTEGER_BOOLEAN_WORDS : 0), state.psLen);
+            state.psVersion = extendContentKey(this.capturePixelBanks(state, ps), state.psBits, this.pixelBanksLen(ps), state.psLen);
         }
         state.cubeMask = previous.cubeMask;
         state.volumeMask = previous.volumeMask;

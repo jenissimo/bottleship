@@ -1,6 +1,6 @@
-/** A draw uploads the float constants its vertex shader reads; the shader must find each of them in the packed block. */
+/** A draw uploads the float constants its shaders read; each shader must find every one of them in its packed block. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { compileVertexShader, linkProgram } from "../../src/worker/backends/webgpu/d3d9/shader/index";
+import { compilePixelShader, compileVertexShader, linkProgram } from "../../src/worker/backends/webgpu/d3d9/shader/index";
 import { Op, RegType } from "../../src/worker/backends/webgpu/d3d9/shader/sm-enums";
 import { D3D9BackendExecutor } from "../../src/worker/backends/webgpu/d3d9/d3d9-backend-executor";
 import { RenderFrame } from "../../src/worker/backends/webgpu/render-frame";
@@ -33,6 +33,24 @@ function shader(matrix: number, reads: number[], defined: number[] = [], relativ
         0xFFFF,
     ]));
 }
+
+/** ps_2_0: r0 = the sum of `reads`, written to oC0. */
+function pixelShader(reads: number[], defined: number[] = []) {
+    const op = (code: number, ...args: number[]): number[] => [(code | args.length << 24) >>> 0, ...args];
+    return compilePixelShader(new Uint32Array([
+        0xFFFF0200,
+        ...defined.flatMap((num, i) => op(Op.DEF, dst(RegType.CONST, num), 0x3F800000 + i, 0, 0, 0)),
+        ...op(Op.MOV, dst(RegType.TEMP, 0), c(reads[0]!)),
+        ...reads.slice(1).flatMap(num => op(Op.ADD, dst(RegType.TEMP, 0), src(RegType.TEMP, 0), c(num))),
+        ...op(Op.MOV, dst(RegType.COLOROUT, 0), src(RegType.TEMP, 0)),
+        0xFFFF,
+    ]));
+}
+
+const linkPixel = (ps: ReturnType<typeof pixelShader>, packed: boolean) => linkProgram({
+    vs: shader(0, [4]), ps, declElements: DECL, streamStride: 16,
+    packedPixelConstants: packed ? ps.analysis.packedConstants : null,
+}).wgsl;
 
 const link = (vs: ReturnType<typeof shader>, packed: boolean, clipPlanes = false) => linkProgram({
     vs, ps: null, declElements: DECL, streamStride: 16, clipPlanes, depthBias: true,
@@ -83,11 +101,31 @@ test("the packed shader is the whole one with every constant at its new place", 
     }
 });
 
+test("the same holds for a pixel shader", () => {
+    let seed = 11;
+    const random = (n: number): number => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 8) % n);
+    let packedRounds = 0;
+    for (let round = 0; round < 60; round++) {
+        const ps = pixelShader(Array.from({ length: 1 + random(6) }, () => random(32)), [random(32)]);
+        const { packedConstants: packed, constantCount } = ps.analysis;
+        if (!packed) continue;
+        packedRounds++;
+        const registers = [...packed.slots.keys()];
+        const whole = linkPixel(ps, true)
+            .replace(/psc\.c\[(\d+)\]/g, (_, at) => `psc.c[${registers[+at]}]`)
+            .replace(`struct PsUniforms { c: array<vec4<f32>, ${Math.max(1, packed.count)}>`, `struct PsUniforms { c: array<vec4<f32>, ${constantCount}>`);
+        expect(whole).toBe(linkPixel(ps, false));
+    }
+    expect(packedRounds).toBeGreaterThan(40);
+});
+
 const validator = probeOfflineWgslValidator();
 if (process.env.BS_REQUIRE_WGSL_VALIDATOR === "1" && !validator.available) throw new Error("the WGSL validator is required");
 test.skipIf(!validator.available)("the packed shader is valid WGSL", () => {
     expect(validateWgslOffline(link(shader(8, [70, 90], [9]), true, true), validator)).toMatchObject({ status: "passed" });
     expect(validateWgslOffline(link(shader(8, [120, 70, 9], [9, 121], true), true, true), validator)).toMatchObject({ status: "passed" });
+    expect(validateWgslOffline(linkPixel(pixelShader([9, 30], [9]), true), validator)).toMatchObject({ status: "passed" });
+    expect(validateWgslOffline(linkPixel(pixelShader([9], [9]), true), validator)).toMatchObject({ status: "passed" });
 });
 
 test("a relative read goes to the pages, still over the whole bank, and still sees what the shader defines", () => {
@@ -136,6 +174,69 @@ describe("the capture of a render twin", () => {
         expect(draw().vsVersion).toBe(key!);
         set(40, 1); // far from anything read
         expect(draw().vsVersion).toBe(key!);
+    });
+
+    describe("of a pixel shader", () => {
+        function pixelTwin(ps: ReturnType<typeof pixelShader>, role = "render") {
+            const made = twin(shader(0, [4]), { role }), { d, frame } = made;
+            d.getActivePsShader = () => ps;
+            const set = (register: number, value: number): void => {
+                d.psConstants.fill(value, register * 4, register * 4 + 4);
+                d.invalidateBankBlocks(d.psConstantBits, register * 4, 4);
+                d.psConstantsVersion++;
+            };
+            for (let register = 0; register < 224; register++) set(register, register + 0.5);
+            const draw = () => frame.drawStates[d.captureDrawState()]!;
+            /** First lane of `count` vectors from the start of the block. */
+            const lanes = (state: { psConst: Float32Array }, count: number) => Array.from({ length: count }, (_, i) => state.psConst[i * 4]!);
+            return { ...made, set, draw, lanes };
+        }
+        const FOG = 8;
+
+        for (const constantsOnly of [true, false]) test(`carries what it reads, short path ${constantsOnly}`, () => {
+            flags.__d3d9ConstOnlyCapture = constantsOnly;
+            flags.__d3d9VerifyConstOnlyCapture = constantsOnly;
+            const { set, draw, lanes } = pixelTwin(pixelShader([3, 20, 21, 22, 23, 9], [9]));
+            const first = draw(), key = first.psVersion;
+            expect(first.psLen).toBe(5 * 4 + FOG);
+            expect(lanes(first, 5)).toEqual([3.5, 20.5, 21.5, 22.5, 23.5]);
+            set(20, 1);
+            const second = draw();
+            expect(lanes(second, 5)).toEqual([3.5, 1, 21.5, 22.5, 23.5]);
+            expect(second.psVersion).not.toBe(key);
+            expect(lanes(first, 5)).toEqual([3.5, 20.5, 21.5, 22.5, 23.5]);
+            set(20, 20.5);
+            set(12, 1); // far from anything read
+            expect(draw().psVersion).toBe(key);
+        });
+
+        test("puts the integer and boolean banks behind them", () => {
+            const ps = pixelShader([3, 20]);
+            const { d, draw, lanes } = pixelTwin({ ...ps, analysis: { ...ps.analysis, readsIntegerBooleanBank: true } });
+            d.psIntegerBits.set([7, 8, 9]);
+            d.psBooleanMask = 5;
+            const state = draw();
+            expect(lanes(state, 2)).toEqual([3.5, 20.5]);
+            expect([...state.psBits.subarray(8, 11)]).toEqual([7, 8, 9]);
+            expect(state.psBits[8 + 64]).toBe(5);
+            expect(state.psLen).toBe(8 + 68 + FOG);
+        });
+
+        test("holds one zero vector when all it reads is its own", () => {
+            const { frame, draw } = pixelTwin(pixelShader([9], [9]));
+            frame.takePixelBlock({} as never, 64);
+            (frame as unknown as { pixelBlocks: { psConst: Float32Array }[] }).pixelBlocks[0]!.psConst.fill(3);
+            frame.reset();
+            const state = draw();
+            expect(state.psLen).toBe(4 + FOG);
+            expect([...state.psConst.subarray(0, 4)]).toEqual([0, 0, 0, 0]);
+        });
+
+        test("stays whole on a device without a twin", () => {
+            const { draw, lanes } = pixelTwin(pixelShader([3, 20]), "both"), state = draw();
+            expect(state.psLen).toBe(21 * 4 + FOG);
+            expect(lanes(state, 21)).toEqual(Array.from({ length: 21 }, (_, i) => i + 0.5));
+        });
     });
 
     test("tells equal words of different layouts apart", () => {

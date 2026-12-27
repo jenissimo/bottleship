@@ -26,9 +26,13 @@ import { emitFlow, type FlowInstructionContext } from "./flow";
 import { FFP_FOG_WGSL } from "../../ffp-fog";
 import type { SamplerSpec } from "../../../shared/dx-sampler";
 import { readsIntegerBooleanBank } from "../link/uniforms";
+import { packConstants, packedSlot, type ConstantPacking } from "../passes/pack-constants";
 
 export interface PsAnalysis {
     constantCount: number;
+    /** The registers read, packed, or null when that saves nothing or the shader reads by relative
+     *  address (LinkOptions.packedPixelConstants). */
+    packedConstants?: ConstantPacking | null;
     readsColor: [boolean, boolean];
     /** Pixel outputs written by the shader. oC0 is always declared for the PS ABI; the
      * remaining slots are declared only when the bytecode writes them. Optional keeps the
@@ -275,6 +279,7 @@ export function analyzePs(prog: SmProgram): PsAnalysis {
         constantCount: prog.usesRelativeConst
             ? PS_FLOAT_REGISTER_COUNT
             : Math.min(PS_FLOAT_REGISTER_COUNT, Math.max(0, usage.maxConst + 1)),
+        packedConstants: prog.usesRelativeConst ? null : packConstants(prog, defConsts),
         readsColor,
         writesColor,
         readsTexcoord,
@@ -315,6 +320,8 @@ export function emitPsMain(
     clipPlanes = false,
     /** Bit n: render target n is bound. D3D9 ignores a write to oCn without one. */
     boundColorTargets = 0xF,
+    /** Place of each float register in c[]; absent when c[] is the register file. */
+    constantSlots?: ReadonlyMap<number, number>,
 ): string {
     const ps1x = prog.major === 1;
     const writesColor: [boolean, boolean, boolean, boolean] = [
@@ -347,10 +354,10 @@ export function emitPsMain(
     };
 
     const constExpr = (num: number): string => {
-        const bounded = Math.min(Math.max(0, num), Math.max(0, maxConstIdx));
+        const slot = (): number => constantSlots ? packedSlot(constantSlots, num) : Math.min(Math.max(0, num), maxConstIdx);
         const base = prog.usesRelativeConst
             ? relativeConstExpr(`${num}`)
-            : (a.defConsts.has(num) ? `dc${num}` : `psc.c[${bounded}]`);
+            : (a.defConsts.has(num) ? `dc${num}` : `psc.c[${slot()}]`);
         return ps1x ? `clamp(${base}, vec4<f32>(-1.0), vec4<f32>(1.0))` : base;
     };
 

@@ -18,7 +18,7 @@ import { emitPredicateStore, emitStore } from "./store";
 import { genericInterpolantSlot } from "./semantics";
 import { Emitter } from "../emitter";
 import { analyzeRegisterUsage } from "../passes/analyze";
-import { packConstants, type ConstantPacking } from "../passes/pack-constants";
+import { packConstants, packedSlot, type ConstantPacking } from "../passes/pack-constants";
 import { structureProgram } from "../passes/structure";
 import { planUniformity } from "../passes/uniformity";
 import { Census } from "../census";
@@ -258,13 +258,8 @@ export function emitVsMain(prog: SmProgram, a: VsAnalysis, opts: VsEmitOptions):
 
     const defLiteral = (values: Float32Array): string =>
         `vec4<f32>(${fmt(values[0])}, ${fmt(values[1])}, ${fmt(values[2])}, ${fmt(values[3])})`;
-    const constantSlot = (register: number): number => {
-        if (!opts.constantSlots) return Math.min(Math.max(0, register), maxConstIdx);
-        const slot = opts.constantSlots.get(register);
-        // The block carries nothing for it, so any index would read another constant.
-        if (slot === undefined) throw new Error(`packed vertex constants lack c${register}`);
-        return slot;
-    };
+    const constantSlot = (register: number): number =>
+        opts.constantSlots ? packedSlot(opts.constantSlots, register) : Math.min(Math.max(0, register), maxConstIdx);
     const relativeConstExpr = (index: string): string => {
         const bounded = `clamp(${index}, 0, ${opts.pagedConstants ? VS_FLOAT_REGISTER_COUNT - 1 : maxConstIdx})`;
         let result = opts.pagedConstants ? `vsBank(${bounded})` : `${vsc}.c[${bounded}]`;
