@@ -222,7 +222,9 @@ export class PipelineLibrary {
     private record(key: string, spec: string, texts: Array<NamedText | null>): void {
         if (this.recorded.has(key)) return;
         if (!this.pipelines.has(key)) {
-            if (this.pipelines.size >= MAX_PIPELINES) return;
+            // Only this session's count: an update can replace every shader, and what the log holds of
+            // the old ones must not keep the new ones out. open() trims the log, newest first.
+            if (this.recorded.size >= MAX_PIPELINES) return;
             this.pipelines.set(key, { spec });
             this.newPipelines.push(key);
             for (const text of texts) {

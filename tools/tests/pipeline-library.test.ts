@@ -204,6 +204,21 @@ describe("pipeline library", () => {
         expect(parseLibrary(b.log!).pipelines.size).toBe(2);
     });
 
+    test("a log full of an older version's pipelines does not keep the new ones out", async () => {
+        const store = memoryStore(), names = (version: string) => Array.from({ length: 4000 }, (_, i) => `${version} ${i}`);
+        const first = await session(store);
+        for (const name of names("old")) draw(first.device, name);
+        await first.library.flush();
+        const updated = await session(store, { hold: true });
+        for (const name of names("new")) draw(updated.device, name);
+        expect(updated.library.getStats()).toMatchObject({ known: 4000, fresh: 4000 });
+        await updated.library.flush();
+
+        const next = await session(store, { hold: true });
+        for (const name of names("new")) draw(next.device, name);
+        expect(next.library.getStats()).toMatchObject({ known: 4096, fresh: 0 });
+    });
+
     test("asking again for a recorded pipeline writes nothing", async () => {
         const store = memoryStore(), { library, device } = await session(store);
         draw(device, "a");
