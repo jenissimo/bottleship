@@ -1337,10 +1337,10 @@ export class Msvcrt implements IModule {
         return this.terminateProcess(code, reason);
     }
 
-    /** The table _pctype points to: 256 words of character class bits. */
-    getCtypeTableAddr(): number {
-        if (this.pctypeTableAddr === 0) this.ensureRuntimeStorage();
-        return this.pctypeTableAddr;
+    /** What the guest stubs of crt-char-stubs.ts refer to: the 256 words of character classes, errno and _doserrno. */
+    getCharStubAddresses(): { ctypeTable: number; errno: number; dosErrno: number } {
+        this.ensureRuntimeStorage();
+        return { ctypeTable: this.pctypeTableAddr, errno: this.errnoAddr, dosErrno: this.dosErrnoAddr };
     }
 
     getCaseTableAddrs(): { lower: number; upper: number } {
