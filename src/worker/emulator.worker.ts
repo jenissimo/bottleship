@@ -1,4 +1,5 @@
 import { keepFilesInMemoryWhenBlocked } from "./runtime/filesystem/memory-opfs";
+import { keepReadOrder } from "./runtime/filesystem/read-order";
 import { parseIoProfile, profileChunkOrder, type WgbIoPolicy } from "@bottleship/formats/wgb/io-profile";
 import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
@@ -200,6 +201,7 @@ import { detectSourceFormat, sniffBlobHead } from "@bottleship/repack/detect";
 import { blobRandomAccess } from "./runtime/filesystem/installer-opfs";
 import { InnoFormatError } from "@bottleship/formats/inno";
 import { SabIoSource } from "./runtime/filesystem/sab-io-source";
+import type { CachedSource } from "./runtime/filesystem/cached-source";
 import { RegistryPersistence } from "./runtime/filesystem/registry-persistence";
 import { resolveGameId, gameIdToContainerDir } from "@bottleship/formats/wgb/container-id";
 import { aotCache } from "./core/cpu/aot-cache";
@@ -2007,6 +2009,9 @@ const loadBundleImpl = async (payload: BundleLoadPayload) => {
     postBundleMeta(bundle.manifest, gameId);
     await system.fileSystem.initOverlay(gameId);
     void pipelineLibrary.open(gameId, "main");
+    const streamed = (globalThis as { __wgbSabIo?: SabIoSource }).__wgbSabIo?.identity();
+    const blocks = (globalThis as { __wgbBlockCache?: CachedSource }).__wgbBlockCache;
+    if (streamed?.etag && blocks) await keepReadOrder(gameId, `${streamed.etag}|${streamed.size}`, blocks);
     bootMark("overlay-opened");
     await system.fileSystem.ensureOverlayIndex();
     // Filled after manifest config is applied; AOT versioning depends on CPU flags.
