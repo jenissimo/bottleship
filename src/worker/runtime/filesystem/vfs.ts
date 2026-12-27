@@ -2541,6 +2541,9 @@ interface WriterCacheEntry {
     predecessor?: Promise<void>;
     /** Open the next writable stream as a replacement/truncate, not as keep-existing-data. */
     replaceExisting?: boolean;
+    replacesFile?: boolean;
+    lostBytes?: boolean;
+    superseded?: boolean;
     // Memory buffer for sequential writes
     memoryBuffer: Uint8Array;
     bufferOffset: number;       // File offset where buffer starts
@@ -2838,6 +2841,7 @@ class OpfsOverlay {
         this.closeSyncHandle(path);
         const staleWriter = this.writerCache.get(key);
         if (staleWriter) {
+            staleWriter.superseded = true;
             this.writerCache.delete(key);
             if (staleWriter.flushTimer !== null) {
                 clearTimeout(staleWriter.flushTimer);
@@ -2864,6 +2868,7 @@ class OpfsOverlay {
             queue: Promise.resolve(),
             predecessor: this.pendingFlushes.get(key),
             replaceExisting: true,
+            replacesFile: true,
             memoryBuffer: new Uint8Array(0),
             bufferOffset: 0,
             flushTimer: null,
@@ -3045,6 +3050,7 @@ class OpfsOverlay {
                 throw error;
             }
             this.entries.set(key, { size: bytes.length, kind: "file", path: physicalPath });
+            this.failedCommits.delete(key);
             this.cacheReset(key);
             this.cacheWrite(key, 0, bytes);
             return true;
@@ -3070,6 +3076,7 @@ class OpfsOverlay {
                     staleWriter.flushTimer = null;
                 }
                 // Don't flush — we're about to truncate anyway
+                staleWriter.superseded = true;
                 try { await staleWriter.writer?.close(); } catch {}
             }
 
@@ -3083,6 +3090,7 @@ class OpfsOverlay {
             await writer.close();
             Logger.verbose(LogCategory.SYSTEM, `VFS: truncateFile closed`);
             this.entries.set(toKey(path), { size: 0, kind: "file", path: normalizePath(path) });
+            this.failedCommits.delete(key);
             this.cacheReset(key);  // authoritative empty content for read-after-write
         } catch (e) {
             Logger.error(LogCategory.SYSTEM, `VFS: truncateFile("${path}") failed: ${e}`);
@@ -3120,7 +3128,7 @@ class OpfsOverlay {
                 // Bytes below the new EOF may still exist only in the write buffer.
                 await this.flushWriteBuffer(staleWriter);
                 await staleWriter.queue;
-                await staleWriter.writer?.close();
+                try { await staleWriter.writer?.close(); } catch (e) { this.recordLoss(staleWriter); throw e; }
             }
             this.closeSyncHandle(path);
             const handle = await this.getFileHandle(path, true);
@@ -3354,7 +3362,7 @@ class OpfsOverlay {
             }
             await this.flushWriteBuffer(writerEntry);
             await writerEntry.queue;
-            try { await writerEntry.writer?.close(); } catch {}
+            try { await writerEntry.writer?.close(); } catch { this.recordLoss(writerEntry); }
             Logger.verbose(LogCategory.SYSTEM, `OPFS: readFile("${path}") flushed and closed active writer before read`);
         }
 
@@ -3567,8 +3575,6 @@ class OpfsOverlay {
                 Logger.warn(LogCategory.SYSTEM,
                     `OPFS: writer unavailable for "${entry.path}" (offset=${offsetToWrite}, ${bufferToWrite.length} bytes): ${e}`);
                 if (await this.commitBufferViaSyncHandle(entry.path, offsetToWrite, bufferToWrite)) return;
-                Logger.error(LogCategory.SYSTEM,
-                    `OPFS: LOST ${bufferToWrite.length} buffered bytes at offset ${offsetToWrite} of "${entry.path}" — no writable and no sync handle`);
                 throw e;
             }
             const doFlush = async () => {
@@ -3590,11 +3596,24 @@ class OpfsOverlay {
         entry.flushInFlight = run;
         try {
             await run;
+        } catch (e) {
+            if (bufferToWrite.length > 0) {
+                Logger.error(LogCategory.SYSTEM,
+                    `OPFS: LOST ${bufferToWrite.length} buffered bytes at offset ${offsetToWrite} of "${entry.path}": ${e}`);
+                this.recordLoss(entry);
+            }
+            throw e;
         } finally {
             if (entry.flushInFlight === run) {
                 entry.flushInFlight = null;
             }
         }
+    }
+
+    private recordLoss(entry: WriterCacheEntry): void {
+        if (entry.superseded) return;
+        entry.lostBytes = true;
+        this.failedCommits.set(toKey(entry.path), entry.path);
     }
 
     private scheduleBufferFlush(entry: WriterCacheEntry, key: string): void {
@@ -3604,7 +3623,7 @@ class OpfsOverlay {
             entry.flushTimer = null;
             const current = this.writerCache.get(key);
             if (current === entry) {
-                await this.flushWriteBuffer(entry);
+                try { await this.flushWriteBuffer(entry); } catch {}
                 this.scheduleWriterCleanup();
             }
         }, this.WRITE_BUFFER_FLUSH_MS) as unknown as number;
@@ -3633,6 +3652,7 @@ class OpfsOverlay {
 
             this.committingPaths.add(key);
             let failed = false;
+            let wholeFile = false;
             try {
                 if (cacheEntry.flushTimer !== null) {
                     clearTimeout(cacheEntry.flushTimer);
@@ -3660,6 +3680,8 @@ class OpfsOverlay {
                 const pending = cacheEntry.memoryBuffer;
                 const pendingOffset = cacheEntry.bufferOffset;
                 const replace = cacheEntry.replaceExisting;
+                wholeFile = (!!cacheEntry.replacesFile && !cacheEntry.lostBytes) || (pendingOffset === 0 && pending.length > 0
+                    && pending.length >= (this.entries.get(key)?.size ?? Infinity));
 
                 try {
                     if (cacheEntry.writer) {
@@ -3701,7 +3723,7 @@ class OpfsOverlay {
                 }
             } finally {
                 if (failed) this.failedCommits.set(key, path);
-                else this.failedCommits.delete(key);
+                else if (wholeFile) this.failedCommits.delete(key);
                 this.writeProgress++;
                 this.committingPaths.delete(key);
             }
