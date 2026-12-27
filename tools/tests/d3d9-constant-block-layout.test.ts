@@ -58,6 +58,7 @@ function capture(vs: object, ps: object) {
         getRS: (k: number) => rs.get(k) ?? 0, stateTracker: { getRenderState: (k: number) => rs.get(k) ?? 0, getTexture: () => null },
         boundComparisonSamplers: () => new Map(), boundComparisonMask: () => 0, boundCubeMask: () => 0, boundVolumeMask: () => 0,
         boundVertexVolumeMask: () => 0, resolveFragmentStageView: () => null, resolveStageSampler: () => null,
+        backend: { getDevice: () => null },
         fragmentStageInputsUnchanged: () => false, bankHashCacheFor: () => null, integerHashCacheFor: () => null,
     });
     d.vsConstants.fill(0.25); d.psConstants.fill(0.5);
