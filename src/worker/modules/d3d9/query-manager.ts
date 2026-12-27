@@ -152,7 +152,6 @@ export type QueryManagerCounters = {
 
 type RecordState = {
     id: QueryId;
-    key: string;
     kind: QueryKind;
     record: QueryRecordContract;
     mode: 'gpu' | 'fallback';
@@ -222,10 +221,6 @@ const TRANSIENT_FALLBACK_REASONS = new Set([
     'occlusion-interval-pass-split',
 ]);
 
-function keyOf(id: QueryId): string {
-    return `${typeof id}:${String(id)}`;
-}
-
 function kindForType(type: number): QueryKind | null {
     if (type === D3D9_QUERYTYPE_OCCLUSION) return 'occlusion';
     if (type === D3D9_QUERYTYPE_TIMESTAMP) return 'timestamp';
@@ -260,7 +255,7 @@ export class D3D9QueryManager {
     private readonly fallback: QueryFallbackContext | undefined;
     private readonly requireCountedOcclusion: boolean;
     private readonly pools = new Map<QueryKind, SlotPool[]>();
-    private readonly records = new Map<string, RecordState>();
+    private readonly records = new Map<QueryId, RecordState>();
     /** A displaced generation is no longer reachable from `records`, but still owns its
      *  slot until its batch retires; every walk over the live records must also walk this
      *  set or the generation is invisible to device loss and destruction. */
@@ -334,7 +329,7 @@ export class D3D9QueryManager {
     /** True when an occlusion BEGIN crossed a command-buffer submission boundary. */
     needsRebegin(id: QueryId): boolean {
         if (this.requireCountedOcclusion) return false;
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         return !state?.precise && state?.splitSubmission !== undefined;
     }
 
@@ -372,8 +367,7 @@ export class D3D9QueryManager {
 
     /** Lazily reserve one query-set slot for a QueryRecord. */
     acquire(id: QueryId, record: QueryRecordContract): QueryHandle {
-        const key = keyOf(id);
-        const existing = this.records.get(key);
+        const existing = this.records.get(id);
         if (existing) {
             // A COM pointer may be recycled while the old GPU readback is still in
             // flight. Never hand the new logical query the old slot: its completion
@@ -383,12 +377,11 @@ export class D3D9QueryManager {
             if (existing.mode === 'gpu' && (existing.encoded || existing.submitted || existing.releaseRequested)) {
                 const replacement = this.createFallbackState(
                     id,
-                    key,
                     existing.kind,
                     record,
                     'query-id-reused-before-retire',
                 );
-                this.records.set(key, replacement);
+                this.records.set(id, replacement);
                 return this.handleFor(replacement);
             }
             return this.handleFor(existing);
@@ -397,35 +390,35 @@ export class D3D9QueryManager {
         const kind = kindForType(record.type);
         if (!kind) {
             const state: RecordState = {
-                id, key, kind: 'timestamp', record, mode: 'fallback',
+                id, kind: 'timestamp', record, mode: 'fallback',
                 reason: `query-type-${record.type}-not-managed`,
                 began: false, recorded: false, encoded: false, submitted: false, releaseRequested: false,
             };
-            this.records.set(key, state);
+            this.records.set(id, state);
             return this.handleFor(state);
         }
 
         const capability = this.getCapability(kind);
         if (!capability.supported) {
-            const state = this.createFallbackState(id, key, kind, record, capability.reason!);
-            this.records.set(key, state);
+            const state = this.createFallbackState(id, kind, record, capability.reason!);
+            this.records.set(id, state);
             return this.handleFor(state);
         }
 
         const slot = this.isCounted(kind) ? undefined : this.allocateSlot(kind);
         if (slot === null) {
             const reason = this.capabilityFailures.get(kind) ?? 'query-set-allocation-failed';
-            const state = this.createFallbackState(id, key, kind, record, reason);
-            this.records.set(key, state);
+            const state = this.createFallbackState(id, kind, record, reason);
+            this.records.set(id, state);
             return this.handleFor(state);
         }
 
         const index = slot?.free.pop();
         const state: RecordState = {
-            id, key, kind, record, mode: 'gpu', pool: slot, index,
+            id, kind, record, mode: 'gpu', pool: slot, index,
             began: false, recorded: false, encoded: false, submitted: false, releaseRequested: false,
         };
-        this.records.set(key, state);
+        this.records.set(id, state);
         return this.handleFor(state);
     }
 
@@ -438,14 +431,13 @@ export class D3D9QueryManager {
      * query advances to a fresh slot while the old generation remains owned by its
      * resolve batch; completing that batch must not overwrite or reclaim the new state. */
     rearm(id: QueryId, record: QueryRecordContract): QueryHandle | null {
-        const key = keyOf(id);
-        const state = this.records.get(key);
+        const state = this.records.get(id);
         if (!state) return this.acquire(id, record);
         // The same gate acquire() applies: device loss makes every kind unsupported, and a
         // GPU slot handed out past it can only pend forever.
         const capability = this.getCapability(state.kind);
         if (state.mode === 'gpu' && !capability.supported) {
-            return this.replaceWithFallback(id, key, state, record, capability.reason!);
+            return this.replaceWithFallback(id, state, record, capability.reason!);
         }
         if (state.mode === 'gpu' && (state.encoded || state.submitted)) {
             // WebGPU binds ONE occlusion set per render pass, so a generation that lands in
@@ -457,7 +449,7 @@ export class D3D9QueryManager {
                 : this.allocateSlot(state.kind);
             if (slot === null) {
                 this.counters.poolExhaustedFallbacks++;
-                return this.replaceWithFallback(id, key, state, record, 'query-pool-exhausted-in-pass');
+                return this.replaceWithFallback(id, state, record, 'query-pool-exhausted-in-pass');
             }
             const index = slot?.free.pop();
 
@@ -468,12 +460,12 @@ export class D3D9QueryManager {
             this.displaced.add(state);
             this.counters.displacedGenerations++;
             const replacement: RecordState = {
-                id, key, kind: state.kind, record,
+                id, kind: state.kind, record,
                 mode: 'gpu', pool: slot, index,
                 began: false, recorded: false, encoded: false, submitted: false,
                 releaseRequested: false,
             };
-            this.records.set(key, replacement);
+            this.records.set(id, replacement);
             return this.handleFor(replacement);
         }
         // Slot pressure is transient: without this retry the one query demoted for a full
@@ -508,7 +500,6 @@ export class D3D9QueryManager {
      *  its slot until its batch retires, so it is displaced rather than reclaimed. */
     private replaceWithFallback(
         id: QueryId,
-        key: string,
         state: RecordState,
         record: QueryRecordContract,
         reason: string,
@@ -520,8 +511,8 @@ export class D3D9QueryManager {
         } else {
             this.reclaim(state);
         }
-        const replacement = this.createFallbackState(id, key, state.kind, record, reason);
-        this.records.set(key, replacement);
+        const replacement = this.createFallbackState(id, state.kind, record, reason);
+        this.records.set(id, replacement);
         return this.handleFor(replacement);
     }
 
@@ -536,7 +527,7 @@ export class D3D9QueryManager {
         let querySet: GPUQuerySet | undefined;
         let split: RecordState[] | undefined;
         for (const id of ids) {
-            const state = this.records.get(keyOf(id));
+            const state = this.records.get(id);
             if (!state || state.kind !== 'occlusion' || state.mode !== 'gpu') continue;
             const candidate = state.pool?.querySet;
             if (!candidate) { (split ??= []).push(state); continue; }
@@ -570,7 +561,7 @@ export class D3D9QueryManager {
     beginOcclusion(
         id: QueryId, pass: QueryPassEncoder, record?: QueryRecordContract, sampleScale = 1,
     ): QueryOperationResult {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state || state.kind !== 'occlusion') return { ok: false, reason: 'occlusion-query-not-acquired' };
         if (state.mode === 'fallback') return this.fallbackResult(state, record);
         if (state.submitted || state.encoded) return { ok: false, reason: 'occlusion-query-already-submitted' };
@@ -590,7 +581,7 @@ export class D3D9QueryManager {
 
     /** Attachment counters survive render-pass boundaries; native predicates do not. */
     beginCountedOcclusion(id: QueryId, scale = 1): void {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state || state.kind !== 'occlusion' || state.mode !== 'gpu') return;
         state.precise = true;
         state.began = true;
@@ -599,19 +590,19 @@ export class D3D9QueryManager {
 
     /** The interval goes on in another pass, which may render at another scale. */
     continueCountedOcclusion(id: QueryId, scale: number): void {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (state?.precise && state.began && state.sampleScale !== scale) state.sampleScaleMixed = true;
     }
 
     /** An END was issued and the frame that holds the interval is not submitted yet. */
     awaitsSubmission(id: QueryId): boolean {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         return state !== undefined && state.mode === 'gpu' && state.record.issued
             && !state.encoded && !state.submitted && state.value === undefined && !state.error;
     }
 
     endCountedOcclusion(id: QueryId): void {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state?.precise || !state.began) return;
         state.began = false;
         state.recorded = true;
@@ -620,13 +611,13 @@ export class D3D9QueryManager {
     /** The executor cannot measure the current interval of `id`: GetData has to say so rather
      *  than wait for a count that will never come. */
     failOcclusion(id: QueryId, reason: string): void {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (state?.kind === 'occlusion' && state.mode === 'gpu' && !state.encoded && !state.submitted) this.failState(state, reason);
     }
 
     /** End an occlusion query in the caller's active render pass. */
     endOcclusion(id: QueryId, pass: QueryPassEncoder, record?: QueryRecordContract): QueryOperationResult {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state || state.kind !== 'occlusion') return { ok: false, reason: 'occlusion-query-not-acquired' };
         if (state.mode === 'fallback') return this.fallbackResult(state, record);
         if (state.submitted || state.encoded) return { ok: false, reason: 'occlusion-query-already-submitted' };
@@ -656,7 +647,7 @@ export class D3D9QueryManager {
 
     /** Encode one timestamp write at the D3D9 END point. */
     writeTimestamp(id: QueryId, encoder: QueryCommandEncoder, record?: QueryRecordContract): QueryOperationResult {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state || state.kind !== 'timestamp') return { ok: false, reason: 'timestamp-query-not-acquired' };
         if (state.mode === 'fallback') return this.fallbackResult(state, record);
         if (state.submitted || state.encoded) return { ok: false, reason: 'timestamp-query-already-submitted' };
@@ -690,7 +681,7 @@ export class D3D9QueryManager {
 
         const entries: BatchEntry[] = [];
         for (const id of ids) {
-            const state = this.records.get(keyOf(id));
+            const state = this.records.get(id);
             if (!state || state.mode !== 'gpu') continue;
             if (state.encoded || state.submitted) continue;
             if (!state.recorded || state.error) continue;
@@ -885,7 +876,7 @@ export class D3D9QueryManager {
     }
 
     poll(id: QueryId): QueryReadback {
-        const state = this.records.get(keyOf(id));
+        const state = this.records.get(id);
         if (!state) return { state: 'unavailable', reason: 'query-not-acquired' };
         const failure = state.error ?? (state.mode === 'fallback' ? state.reason : undefined);
         if (failure && !this.reportedErrors.has(failure) && this.reportedErrors.size < 16) {
@@ -911,8 +902,7 @@ export class D3D9QueryManager {
 
     /** Retire a record; an in-flight slot is returned only after its readback resolves. */
     release(id: QueryId, record?: QueryRecordContract): void {
-        const key = keyOf(id);
-        const state = this.records.get(key);
+        const state = this.records.get(id);
         if (!state) return;
         // Release callbacks capture the logical QueryRecord. If its numeric COM
         // pointer has already been recycled, an old callback must not release the
@@ -947,14 +937,13 @@ export class D3D9QueryManager {
 
     private createFallbackState(
         id: QueryId,
-        key: string,
         kind: QueryKind,
         record: QueryRecordContract,
         reason: string,
     ): RecordState {
         const value = this.fallback?.value?.(kind, record) ?? null;
         return {
-            id, key, kind, record, mode: 'fallback', reason,
+            id, kind, record, mode: 'fallback', reason,
             ...(value === null ? {} : { fallbackValue: value }),
             began: false, recorded: false, encoded: false, submitted: false, releaseRequested: false,
         };
@@ -1217,6 +1206,6 @@ export class D3D9QueryManager {
         }
         // A numeric COM pointer can be recycled before an old GPU readback
         // retires. Do not let the old batch delete the replacement state.
-        if (this.records.get(state.key) === state) this.records.delete(state.key);
+        if (this.records.get(state.id) === state) this.records.delete(state.id);
     }
 }
