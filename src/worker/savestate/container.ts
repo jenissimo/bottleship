@@ -23,6 +23,7 @@ export interface SavestateHeader {
     createdAt: number;
     gameId: string;
     ram: RamManifest;
+    currentDirectory?: string;
 }
 
 export interface Savestate {
@@ -127,6 +128,7 @@ export function validateHeader(value: unknown): SavestateHeader {
     checkString(value.overlay, 'overlay');
     checkString(value.gameId, 'gameId');
     if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) throw new SavestateFormatError('savestate: createdAt is not a number');
+    if (value.currentDirectory !== undefined) checkString(value.currentDirectory, 'currentDirectory');
     try { validateRamManifest(value.ram); } catch (e) { throw new SavestateFormatError(`savestate: ${(e as Error).message}`); }
     return value as unknown as SavestateHeader;
 }
