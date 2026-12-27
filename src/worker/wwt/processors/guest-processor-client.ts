@@ -385,9 +385,9 @@ export class GuestProcessorClient implements SecondProcessor {
         const time = TimeService.getInstance();
         this.stale = false;
         this.passReleases();
+        this.times[P.ANSWERED_AT] = this.countedUntil = time.nowMs();
         ints[control + P.CLOCK_SETTING] = time.settings;
         this.times[P.TICK_ORIGIN] = time.fromPerformanceNow(this.machine.wallClock!.origin);
-        this.times[P.ANSWERED_AT] = this.countedUntil = time.nowMs();
         this.sleptUntil = this.times[P.SLEPT];
         if (this.chaos) chaoticWait();
         Atomics.store(ints, (this.cpu + this.machine.abi.cpu.PREEMPT_AT) >>> 2, P.NEVER);
