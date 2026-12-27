@@ -73,6 +73,7 @@ import { registerGuestRefStubs } from './guest-ref-stubs';
 
 const D3D_OK = 0;
 const D3DERR_INVALIDCALL = 0x8876086c;
+const D3DFMT_INDEX32 = 102;
 const D3DMATRIX_SIZE = 16 * 4;
 const D3DMATERIAL9_SIZE = 68;
 const D3DLIGHT9_SIZE = 104;
@@ -102,6 +103,13 @@ const D3D9_MAX_STREAMS = 16;
 
 const NO_CONTEXT = {} as X86Context;
 
+function ordinaryHandler(name: string): ThunkImplementation | undefined {
+    const module = System.getInstance().process?.getModule('d3d9') as {
+        exports?: Record<string, ThunkImplementation>;
+    } | undefined;
+    return module?.exports?.[name];
+}
+
 /**
  * Answer a call on the fast tier with its ordinary handler, `IDirect3DDevice9_X` or the name
  * given. Only for a handler that is synchronous, does not re-enter the guest, and neither reads
@@ -113,10 +121,7 @@ function registerOrdinaryFastPath(
 ): void {
     const args = new Array<number>(argCount).fill(0);
     dispatcher?.registerFastPath('d3d9', name, (esp: number, view: DataView, mem: Uint8Array): number | null => {
-        const module = System.getInstance().process?.getModule('d3d9') as {
-            exports?: Record<string, ThunkImplementation>;
-        } | undefined;
-        const handler = module?.exports?.[handlerName];
+        const handler = ordinaryHandler(handlerName);
         if (!handler) return null;
         for (let i = 0; i < argCount; i++) args[i] = view.getUint32(esp + 4 + i * 4, true);
         const hr = handler(NO_CONTEXT, mem, args) as number;
@@ -526,8 +531,9 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     }, { trivial: true });
 
     // ── Per-pass and per-material calls whose own handler is the whole answer ──────
-    // Half-Life 2 makes several hundred of these a frame. They stay traps: a render target or
-    // depth surface can be refused, and the caller is owed that HRESULT.
+    // Half-Life 2 makes several hundred of these a frame. A render target or depth surface can be
+    // refused, and the caller is owed that HRESULT, so those stay traps. For DrawIndexedPrimitiveUP
+    // and Issue this is what the ring cannot take.
     const ordinary = (method: string, argCount: number, trivial = true): void =>
         registerOrdinaryFastPath(dispatcher, dev(method), `IDirect3DDevice9_${method}`, argCount, trivial);
     ordinary('SetRenderTarget', 3);
@@ -551,9 +557,7 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // (DrawPrimitive/DrawIndexedPrimitive) this is now the RING-OVERFLOW FALLBACK:
     // the primary path is the WBUF ring registration below (no trap per draw; the
     // ring drains at the next real trap — Present at the latest — with the draw as
-    // a coalesce barrier). DrawPrimitiveUP keeps this as its ONLY path: its vertex
-    // data is a guest scratch pointer (capture-at-call requirement, same class as
-    // shader constants). Handlers are pure-sync (read args → device.draw* → D3D_OK).
+    // a coalesce barrier). Handlers are pure-sync (read args → device.draw* → D3D_OK).
     // NON-trivial: per completeFastPathSync, trapped Draw* always notify the
     // scheduler boundary (no deferral), matching the legacy slow-path behaviour.
     // IDirect3DDevice9_DrawPrimitive(thisPtr, PrimitiveType, StartVertex, PrimitiveCount)
@@ -901,9 +905,9 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
     // draw DOES need is barrier semantics inside the ring: it OBSERVES buffered
     // state, so the drain-side coalescer must not apply a later same-key setter
     // across it (barrier:true → per-segment coalesce keys in drainWriteBuffer).
-    // Scalar-arg draws only: DrawPrimitiveUP/DrawIndexedPrimitiveUP pass guest
-    // scratch pointers (capture-at-call required) and stay on the FastPath trap.
-    // The FastPath handlers above remain the ring-overflow fallback.
+    // DrawPrimitiveUP/DrawIndexedPrimitiveUP pass guest scratch pointers and have
+    // their own capture-at-call trampolines below. The FastPath handlers above
+    // remain the ring-overflow fallback.
     // Kill-switch (A/B, boot-time): globalThis.__noDrawWbuf.
     if (!(globalThis as any).__noDrawWbuf) {
         // DrawPrimitive(thisPtr, PrimitiveType, StartVertex, PrimitiveCount)
@@ -922,6 +926,19 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
                     mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2] | 0, mem32[(ptr + 12) >> 2],
                     mem32[(ptr + 16) >> 2], mem32[(ptr + 20) >> 2], mem32[(ptr + 24) >> 2]);
             }, true, 0, { barrier: true });
+
+        // IDirect3DQuery9_Issue(thisPtr, dwIssueFlags): the boundary of a query is its place among
+        // the draws, which the ring keeps, and GetData traps, so it finds every Issue before it
+        // applied. It answers D3D_OK for any live query. The front runs it (`readsGuest`): the
+        // query's state is there, and what the twin gets is the boundary that handler records.
+        const issueArgs = [0, 0];
+        baseOnly?.registerWriteBufferFunction('d3d9', 'IDirect3DQuery9_Issue', 2,
+            (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                issueArgs[0] = mem32[ptr >> 2]!;
+                issueArgs[1] = mem32[(ptr + 4) >> 2]!;
+                const hr = ordinaryHandler('IDirect3DQuery9_Issue')?.(NO_CONTEXT, mem8, issueArgs) as number;
+                if ((hr & 0x80000000) !== 0) apiCensus.recordFailure('d3d9:IDirect3DQuery9_Issue', hr, 0);
+            }, true, 0, { barrier: true, readsGuest: true });
     }
 
     // Buffer Lock/Unlock on the ring. The guest answers a NOOVERWRITE lock itself
@@ -1070,11 +1087,11 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
         }
     }
 
-    // ── DrawPrimitiveUP on the ring (capture-at-call) ────────────────────────
-    // The trampoline computes vertexCount×stride in x86 and copies the vertex
-    // bytes into the ring; the drain passes the ring address of the captured
-    // bytes to the device (drawPrimitiveUP reads/converts synchronously). Barrier
-    // entry like the scalar draws. Shares the __noDrawWbuf kill-switch.
+    // ── DrawPrimitiveUP / DrawIndexedPrimitiveUP on the ring (capture-at-call) ──
+    // The trampolines compute the byte counts in x86 and copy the vertices (and
+    // indices) into the ring; the drain passes the ring address of the captured
+    // bytes to the device, which reads them synchronously. Barrier entries like
+    // the scalar draws. Share the __noDrawWbuf kill-switch.
     if (typeof dispatcher.registerUpDrawWriteBufferFunction === 'function'
         && !(globalThis as any).__noDrawWbuf) {
         dispatcher.registerUpDrawWriteBufferFunction('d3d9', dev('DrawPrimitiveUP'),
@@ -1083,6 +1100,19 @@ function registerD3D9Paths(dispatcher: HleDispatcher, names: D3D9PathNames, inhe
                 if (device) device.drawPrimitiveUP(
                     mem32[(ptr + 4) >> 2], mem32[(ptr + 8) >> 2], ptr + 20, mem32[(ptr + 12) >> 2], mem8);
             });
+
+        // [this][primType][primCount][stride][byteCount][numVertices][indexFormat][indices][vertices]
+        dispatcher.registerUpDrawWriteBufferFunction('d3d9', dev('DrawIndexedPrimitiveUP'),
+            (mem8: Uint8Array, mem32: Uint32Array, ptr: number) => {
+                const device = devices.lookup(mem32[ptr >> 2]);
+                if (!device) return;
+                const stride = mem32[(ptr + 12) >> 2]!, numVertices = mem32[(ptr + 20) >> 2]!;
+                device.drawIndexedPrimitiveUP(
+                    mem32[(ptr + 4) >> 2]!, 0, numVertices, mem32[(ptr + 8) >> 2]!,
+                    ptr + 28, mem32[(ptr + 24) >> 2] === D3DFMT_INDEX32,
+                    ptr + 20 + mem32[(ptr + 16) >> 2]! - numVertices * stride, stride,
+                    { index: mem8, vertex: mem8 });
+            }, true);
     }
 
     // Shader constants — WBUF with inline capture-at-call (dedicated trampoline).

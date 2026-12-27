@@ -16,6 +16,7 @@ import {
     writeShadowListTrampoline,
     writeStructCaptureTrampoline,
     writeMultiStructCaptureTrampoline,
+    writeIndexedUpDrawCaptureTrampoline,
     writeUpDrawCaptureTrampoline,
     writeIncRefStubTrampoline,
     writeDecRefStubTrampoline,
@@ -67,6 +68,7 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
         stubs.multi = writeMultiStructCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY,
             { argCount: 3, ptrArgIndices: [0, 2], payloadDwords: 2 }).trampAddr;
         stubs.upDraw = writeUpDrawCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY).trampAddr;
+        stubs.indexedUp = writeIndexedUpDrawCaptureTrampoline(allocator, getMemory, CTRL, RING, CAPACITY).trampAddr;
         const wbuf = (ThunkMemoryManager.prototype as unknown as {
             writeWriteBufTrampolines(m: Uint8Array, base: number, ctrl: number, data: number, cap: number): { addrs: number[] };
         }).writeWriteBufTrampolines.call({}, mem, allocator.alloc(0x1000), CTRL, RING, CAPACITY).addrs;
@@ -121,6 +123,8 @@ function buildImage(preserve: boolean): { bytes: Uint8Array; calls: Call[]; stub
             { stub: 'ptr4f', args: [PAYLOAD], ringHead: CAPACITY - 8 },  // ring full -> OUT
             { stub: 'save', args: [BLOCK], ringHead: CAPACITY - 8 },     // ring full -> OUT, list untouched
             { stub: 'save', args: [BLOCK] },                     // the gate is closed: list := stale
+            { stub: 'indexedUp', args: [DEV, 4, 0, 3, 1, VERTS, 101, VERTS + 16, 8] },  // 3 word indices, padded
+            { stub: 'indexedUp', args: [DEV, 4, 0, 3, 1, VERTS, 100, VERTS + 16, 8] },  // no index format -> OUT
         ];
 
         // Driver: per call, seed callee-saved sentinels, push args, call, record the state.
@@ -223,7 +227,7 @@ describe.skipIf(!HAVE_V86)('guest stub trampolines, executed', () => {
         expect(eax(11)).toBe(5);                                  // Release answered in guest
         expect(a.obj).toEqual([5, 9, 1]);                         // 5->6->5; foreign & 1->0 untouched
         expect(a.owner).toBe(0);                                  // disarmed
-        expect(a.outs).toEqual([fid(9), fid(10), fid(12), fid(16), fid(19), fid(23), fid(25), fid(28), fid(29)]);
+        expect(a.outs).toEqual([fid(9), fid(10), fid(12), fid(16), fid(19), fid(23), fid(25), fid(28), fid(29), fid(32)]);
         expect(a.list).toEqual([1, 2, SLOTS, 0, SLOTS + 4, 0]);   // stale, values untouched
         const ring = a.ring;
         const expected = [
@@ -245,6 +249,7 @@ describe.skipIf(!HAVE_V86)('guest stub trampolines, executed', () => {
             fid(26), 0xa0000000,
             fid(27), 0xa0000000, 0xa0000001, 0xa0000002, 0xa0000003,
             fid(30), BLOCK,
+            fid(31), DEV, 4, 1, 8, 40, 3, 101, 0xb0000000, 1, ...Array.from({ length: 6 }, (_, i) => 0xb0000004 + i),
         ];
         expect(ring.map(v => v.toString(16))).toEqual(expected.map(v => (v >>> 0).toString(16)));
     }, 60_000);
