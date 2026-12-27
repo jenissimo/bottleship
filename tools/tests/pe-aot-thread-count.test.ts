@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { peAotHost, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
+import { peAotHost, peAotRefreshPace, peAotThreadCounts, type PeAotHost } from "../../src/worker/wwt/pe-aot-thread-count";
 
 const LARGE = 4 << 20;
 const counts = (host: Partial<PeAotHost>, bytes = LARGE) => {
@@ -15,6 +15,12 @@ describe("threads of a PE translation", () => {
 
     test.each([undefined, null, 0, -4, 2.5, NaN, Infinity, "8", {}])("an odd processor count means one thread: %p", processors => {
         expect(counts({ processors })).toEqual([1, 1]);
+    });
+
+    test("few or unknown processors translate again little, and only once the program is loaded", () => {
+        const pace = (processors: unknown) => peAotRefreshPace({ sharedMemory: true, processors, memoryGB: 8 });
+        for (const processors of [1, 2, 4, undefined, "8"]) expect(pace(processors)).toEqual({ most: 2, quietMs: 20_000 });
+        for (const processors of [5, 6, 8, 24]) expect(pace(processors)).toEqual({ most: Infinity, quietMs: 0 });
     });
 
     test("threads need shared memory", () => {

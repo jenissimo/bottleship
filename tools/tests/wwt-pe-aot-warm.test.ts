@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { peAotCacheKey, planPeAot, readPeAot, writePeAot, peAotCacheStats } from "../../src/worker/wwt/pe-aot-cache";
 import { PeAotCompiler, PeAotCompileTimeoutError, type PeAotCompileRequest, type PeAotCompileMessage } from "../../src/worker/wwt/pe-aot-compiler";
+import type { PeAotRefreshPace } from "../../src/worker/wwt/pe-aot-thread-count";
 import { FakeFileHandle, installFakeOpfs, type FakeDirHandle } from "./fixtures/fake-opfs";
 
 async function withFakeOpfs(run: (root: FakeDirHandle) => Promise<void>): Promise<void> {
@@ -35,10 +36,17 @@ test("new seeds keep the cached translation in use and refresh it in the backgro
     expect(planPeAot([1], [1, 3], false)).toBe("rebuild");
 });
 
+test("a few new seeds wait until there are enough of them for another translation", () => {
+    const known = Array.from({ length: 80 }, (_, at) => at), found = (count: number) => [...known, ...Array.from({ length: count }, (_, at) => 100 + at)];
+    expect(planPeAot(known, found(9), true)).toBe("use");
+    expect(planPeAot(known, found(10), true)).toBe("use-and-refresh");
+    expect(planPeAot(known, found(9), false)).toBe("rebuild");
+});
+
 test("a late worker stops reporting progress and cannot overlap another background compile", async () => {
     const original = globalThis.Worker;
     const workers: CompileWorker[] = [];
-    const compiler = new PeAotCompiler();
+    const compiler = new PeAotCompiler({ most: Infinity, quietMs: 0 });
     class CompileWorker {
         onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
         terminated = false;
@@ -68,8 +76,11 @@ test("a late worker stops reporting progress and cannot overlap another backgrou
             expect(progress).toEqual([1]);
             expect(compiler.compile(requests, undefined, options)).toBe(pending);
             expect(compiler.refresh(requests, key, publish)).toBeUndefined();
-            expect(compiler.refresh(requests, "other-key", publish)).toBeUndefined();
+            const waiting = compiler.refresh(requests, "other-key", publish);
+            expect(waiting).toBeDefined();
             expect(workers).toHaveLength(1);
+            compiler.endProgram();
+            await waiting;
 
             worker.emit({ type: "done", wasm: Uint8Array.of(9, 9) });
             await late;
@@ -77,7 +88,7 @@ test("a late worker stops reporting progress and cannot overlap another backgrou
             expect(peAotCacheStats().writes - before).toBe(1);
             expect((await readPeAot(key))?.bytes).toEqual(Uint8Array.of(9, 9));
 
-            const refresh = compiler.refresh(requests, key, publish, 5);
+            const refresh = compiler.refresh(requests, key, publish, 0, 5);
             expect(refresh).toBeDefined();
             await refresh;
             expect(workers[1]?.terminated).toBe(true);
@@ -85,6 +96,89 @@ test("a late worker stops reporting progress and cannot overlap another backgrou
         });
     } finally {
         globalThis.Worker = original;
+    }
+});
+
+class RefreshWorker {
+    static readonly all: RefreshWorker[] = [];
+    onmessage: ((event: { data: PeAotCompileMessage }) => void) | null = null;
+    file = "";
+    constructor() { RefreshWorker.all.push(this); }
+    postMessage({ file }: PeAotCompileRequest): void { this.file = new TextDecoder().decode(file); }
+    terminate(): void {}
+    done(): void { this.onmessage!({ data: { type: "done", wasm: Uint8Array.of(1) } }); }
+}
+
+async function withRefreshes(pace: PeAotRefreshPace, run: (refresh: (key: string, gain: number) => Promise<void> | undefined,
+    compiler: PeAotCompiler, published: string[]) => Promise<void>): Promise<void> {
+    const original = globalThis.Worker;
+    globalThis.Worker = RefreshWorker as unknown as typeof Worker;
+    RefreshWorker.all.length = 0;
+    try {
+        const compiler = new PeAotCompiler(pace), published: string[] = [];
+        await run((key, gain) => compiler.refresh({ module: {} as WebAssembly.Module, cacheId: "c", file: new TextEncoder().encode(key), profile: [], guestLimit: 0 },
+            key, async () => { published.push(key); }, gain), compiler, published);
+    } finally {
+        globalThis.Worker = original;
+    }
+}
+const started = () => RefreshWorker.all.map(worker => worker.file);
+
+test("refreshes take turns, the largest gain first, and one that fails does not stop the others", async () => {
+    await withRefreshes({ most: Infinity, quietMs: 0 }, async (refresh, _compiler, published) => {
+        const tasks = [refresh("first", 1), refresh("small", 2), refresh("large", 9), refresh("middle", 5)];
+        expect([refresh("first", 1), refresh("large", 9)]).toEqual([undefined, undefined]);
+        expect(started()).toEqual(["first"]);
+        RefreshWorker.all[0]!.done();
+        await tasks[0];
+        expect(started()).toEqual(["first", "large"]);
+        RefreshWorker.all[1]!.onmessage!({ data: { type: "error", error: "broken" } });
+        await tasks[2];
+        RefreshWorker.all[2]!.done();
+        await tasks[3];
+        RefreshWorker.all[3]!.done();
+        await tasks[1];
+        expect(started()).toEqual(["first", "large", "middle", "small"]);
+        expect(published).toEqual(["first", "middle", "small"]);
+    });
+});
+
+test("few processors: a start translates little again, once no more files come, and the next program starts afresh", async () => {
+    jest.useFakeTimers();
+    try {
+        await withRefreshes({ most: 2, quietMs: 1000 }, async (refresh, compiler, published) => {
+            const tasks = [refresh("a", 1)];
+            jest.advanceTimersByTime(999);
+            tasks.push(refresh("b", 3), refresh("c", 2));
+            jest.advanceTimersByTime(999);
+            expect(started()).toEqual([]);
+            jest.advanceTimersByTime(1);
+            expect(started()).toEqual(["b"]);
+            // Comes late, so there is another wait.
+            tasks.push(refresh("d", 9));
+            RefreshWorker.all[0]!.done();
+            await tasks[1];
+            expect(started()).toEqual(["b"]);
+            jest.advanceTimersByTime(1000);
+            expect(started()).toEqual(["b", "d"]);
+            RefreshWorker.all[1]!.done();
+            await Promise.all(tasks);
+            expect(published).toEqual(["b", "d"]);
+
+            compiler.endProgram();
+            const next = refresh("a", 1);
+            jest.advanceTimersByTime(1000);
+            expect(started()).toEqual(["b", "d", "a"]);
+            const dropped = refresh("c", 1);
+            compiler.endProgram();
+            await dropped;
+            RefreshWorker.all[2]!.done();
+            await next;
+            jest.advanceTimersByTime(5000);
+            expect(started()).toHaveLength(3);
+        });
+    } finally {
+        jest.useRealTimers();
     }
 });
 

@@ -6,6 +6,8 @@ export interface PeAotHost {
     memoryGB: unknown;
 }
 
+const processorCount = (reported: unknown) => Number.isInteger(reported) ? reported as number : 1;
+
 export interface PeAotThreadCounts {
     /** While the player waits for the translation. */
     waiting: number;
@@ -20,7 +22,18 @@ const FEWEST_GB = 4;
 const MOST_WAITING = 8;
 const MOST_RUNNING = 3;
 
+/** A machine where a translation in the background takes its processor from the program, the renderer or the browser. */
+const FEW_PROCESSORS = 4;
+
 type HostNavigator = { hardwareConcurrency?: unknown; deviceMemory?: unknown; userAgent?: string };
+
+/** How much of the processor the translations get that only make the next start faster. */
+export interface PeAotRefreshPace {
+    /** How many files one start translates again. */
+    most: number;
+    /** They begin once no further file has asked for it for this long: the program is loaded then. */
+    quietMs: number;
+}
 
 export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {}): PeAotHost {
     const { hardwareConcurrency, deviceMemory, userAgent = "" } = navigator;
@@ -32,12 +45,16 @@ export function peAotHost(navigator: HostNavigator = globalThis.navigator ?? {})
     };
 }
 
+export function peAotRefreshPace({ processors }: PeAotHost): PeAotRefreshPace {
+    return processorCount(processors) > FEW_PROCESSORS ? { most: Infinity, quietMs: 0 } : { most: 2, quietMs: 20_000 };
+}
+
 /**
  * How many threads translate a PE file of this size, the translating one included. The output does
  * not depend on it. A mode for hosts with little memory has to be chosen here too.
  */
 export function peAotThreadCounts({ sharedMemory, processors, memoryGB }: PeAotHost, fileBytes: number): PeAotThreadCounts {
-    const cores = Number.isInteger(processors) ? processors as number : 1;
+    const cores = processorCount(processors);
     const littleMemory = typeof memoryGB === "number" && memoryGB < FEWEST_GB;
     if (!sharedMemory || cores < 2 || littleMemory || fileBytes < FEWEST_BYTES) return { waiting: 1, running: 1 };
     // In Chrome with 2, 4 and 8 processors, one thread for each was the fastest or within 10% of it, for files of 0.2 to 9 MB.

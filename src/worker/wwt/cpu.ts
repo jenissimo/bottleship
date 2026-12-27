@@ -421,6 +421,7 @@ export class WwtCpu {
         // The scheduler takes its thread back later, and until then nobody answers it.
         if (this.second?.busy) this.second.stop();
         this.peAotGeneration++;
+        this.machine.endProgram?.();
         this.bundlePeAot = undefined;
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
