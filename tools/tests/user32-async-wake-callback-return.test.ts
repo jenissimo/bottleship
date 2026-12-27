@@ -24,7 +24,7 @@ const system = System.getInstance();
 const saved = {
     process: system.process, scheduler: system.scheduler, isExiting: system.isExiting,
     peek: system.windowManager.peekMessage, wait: system.windowManager.waitForMessage,
-    forEachTopLevel: system.windowManager.forEachTopLevel, poll: system.inputManager.poll,
+    forEachTopLevel: system.windowManager.forEachTopLevel, getWindow: system.windowManager.getWindow, poll: system.inputManager.poll,
 };
 
 const STUB_POOL = 0x4000, STUB_POOL_SIZE = 0x4000;
@@ -92,6 +92,7 @@ afterEach(() => {
     system.windowManager.peekMessage = saved.peek;
     system.windowManager.waitForMessage = saved.wait;
     system.windowManager.forEachTopLevel = saved.forEachTopLevel;
+    system.windowManager.getWindow = saved.getWindow;
     system.inputManager.poll = saved.poll;
 });
 
@@ -201,6 +202,7 @@ describe("WM_SETCURSOR sent from GetMessage", () => {
 describe("a message sent to every top-level window (sendToTopLevelSync)", () => {
     beforeEach(() => {
         system.windowManager.forEachTopLevel = ((visit: (win: unknown) => void) => visit(windows.get(HWND))) as any;
+        system.windowManager.getWindow = ((hwnd: number) => windows.get(hwnd)) as any;
     });
 
     test("resumes its caller from the carried return address", () => {
