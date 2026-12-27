@@ -45,4 +45,10 @@ test("ShellExecute finds a file named relative to a relative or NULL directory",
     expect(shellLaunchImage(system, "game.exe", "Sub").imagePath).toBe("C:\\Games\\Sub\\game.exe");
     expect(shellLaunchImage(system, "game.exe", "").imagePath).toBe("C:\\Games\\Sub\\game.exe");
     expect(shellLaunchImage(system, "tool.exe", "").imagePath).toBe("C:\\Games\\tool.exe");
+
+    // An absolute directory is the caller's own spelling: resolvePath would move D:\ to the CD folder.
+    for (const directory of ["D:\\", "\"D:\\\"", "D:/"]) {
+        expect(shellLaunchImage(system, "setup.exe", directory))
+            .toEqual({ imagePath: "D:\\setup.exe", currentDirectory: "D:\\" });
+    }
 });

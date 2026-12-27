@@ -276,9 +276,13 @@ export function shellLaunchImage(
     },
     file: string, directory: string,
 ): { imagePath: string; currentDirectory: string } {
-    const currentDirectory = directory ? system.fileSystem.resolvePath(directory) : system.fileSystem.currentDir;
+    const stated = directory.trim().replace(/^"+|"+$/g, "").replace(/\//g, "\\");
+    // An absolute directory stays as written: resolvePath applies the CD redirect, and a
+    // run-from-CD check expects the child to see the drive the caller named.
+    const currentDirectory = !stated ? system.fileSystem.currentDir
+        : /^[a-z]:\\/i.test(stated) ? stated : system.fileSystem.resolvePath(stated);
     let imagePath = shellImagePath(system, file, currentDirectory);
-    if (!directory && !(imagePath && system.fileSystem.fileExists(imagePath))) {
+    if (!stated && !(imagePath && system.fileSystem.fileExists(imagePath))) {
         imagePath = shellImagePath(system, file, "");
     }
     return { imagePath, currentDirectory };
