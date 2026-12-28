@@ -46,7 +46,7 @@ export class Galaxy implements IModule {
         if (!shipped) return;
         // Unreal's audio Galaxy.dll has the same name and none of these interfaces.
         const names = readExportNameDirectory(shipped.image)?.names.values() ?? [];
-        if (![...names].some((name) => name.endsWith('@api@galaxy@@YAXXZ'))) return;
+        if (![...names].some((name) => name.includes('@api@galaxy@@'))) return;
         selectGogGalaxyRelease(readPeFixedFileVersion(shipped.image), shipped.path);
     }
 

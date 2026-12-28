@@ -21,9 +21,12 @@ import {
     gogGalaxyFactoryFor,
     gogGalaxyReleaseFor,
     resetGogGalaxyState,
+    selectedGogGalaxyLayouts,
 } from "../../src/worker/modules/galaxy/gog-sdk";
 import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from "../../src/worker/modules/galaxy/gog-exports";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
+import { Galaxy } from "../../src/worker/modules/galaxy";
+import { peWithVersion } from "./helpers/pe-with-version";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 /** GalaxyFactory generation — Galaxy.dll of Worms World Party (see gog-sdk.ts). */
@@ -301,6 +304,31 @@ describe("GOG Galaxy exports", () => {
     test("no export name is declared twice", () => {
         const names = galaxyModule.functions.map((f) => f.name);
         expect(names.length).toBe(new Set(names).size);
+    });
+});
+
+describe("the Galaxy.dll that a bundle ships", () => {
+    afterEach(resetGogGalaxyState);
+
+    /** The layouts that the module takes after it has looked at this DLL. */
+    async function layoutsOf(minor: number, exports: readonly string[]) {
+        const module = new Galaxy();
+        const image = peWithVersion(0x10000 | minor, 0x20000, exports);
+        Object.assign(module, { ctx: { process: { loader: { readShippedDll: async () => ({ image, path: "C:\\GAME\\Galaxy.dll" }) } } } });
+        await module.prepareForBundle();
+        const { galaxy, user } = selectedGogGalaxyLayouts();
+        return { galaxy, user };
+    }
+
+    test("decides the layouts in both generations, by its exports and its version", async () => {
+        expect(await layoutsOf(100, Object.values(GOG_GALAXY_EXPORTS))).toMatchObject({ galaxy: "IGalaxy1100" });
+        expect(await layoutsOf(139, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade139" });
+        expect(await layoutsOf(152, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade" });
+    });
+
+    test("is not asked when it is the audio library of the same name", async () => {
+        const { galaxy, user } = selectedGogGalaxyLayouts();
+        expect(await layoutsOf(100, ["_glxInit@4"])).toEqual({ galaxy, user });
     });
 });
 

@@ -753,6 +753,9 @@ export function selectGogGalaxyRelease(version: PeFileVersion | null, path: stri
     }
 }
 
+/** The layouts in force. */
+export const selectedGogGalaxyLayouts = (): Readonly<ReturnType<typeof layoutsFor>> => release;
+
 /** Run the listeners' methods as guest code, one after another, inside the suspended ProcessData. */
 function deliverAnswers(process: Process, ctx: unknown, answers: readonly ListenerCall[]): ThunkResult | number {
     const queue = answers.flatMap((call) => {
