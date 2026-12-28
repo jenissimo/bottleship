@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
 import { createMessageExports, registerFastPathMessageFunctions } from "../../src/worker/modules/user32/message";
 import { isSentinelWndProc } from "../../src/worker/modules/user32/dialog";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { msvfw32Module } from "../../src/worker/api/msvfw32.api";
+import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
 
 const system = System.getInstance();
 const memory = new Uint8Array(0x20000);
@@ -15,6 +16,11 @@ const fastPaths = new Map<string, Function>();
 registerFastPathMessageFunctions({ registerFastPath: (_module: string, name: string, impl: Function) => { fastPaths.set(name, impl); } } as any);
 
 describe("PeekMessage removal flags on both tiers", () => {
+    // The fast path declines while mouse input waits, and other test files leave some in the shared manager.
+    const shared = system.windowManager;
+    beforeAll(() => { system.windowManager = new WindowManager(); });
+    afterAll(() => { system.windowManager = shared; });
+
     for (const flags of [0, 1, 2, 3, 0x10000, 0x10001]) {
         for (const fast of [false, true]) {
             test(`${fast ? "fast" : "slow"}, flags ${flags}`, () => {

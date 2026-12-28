@@ -18,7 +18,7 @@ import {
     isCursorClipped,
     isGuestCursorVisible,
 } from "../modules/user32/shared-state";
-import { getWindowClass, getWindowClassByName } from "../modules/user32/class";
+import { windowClassOf } from "../modules/user32/class";
 import { getActiveDeviceCursor, isDeviceCursorVisible } from "../core/device-cursor";
 import { gammaService } from "../core/gamma-service";
 import { describePointerPolicy } from "../core/pointer-policy";
@@ -341,12 +341,6 @@ export function serializeSurfaces(): unknown {
     return out;
 }
 
-/** The registered class behind a window, by atom when we have one and by name otherwise. */
-function windowClassInfo(w: { classId?: number; nativeClassName?: string }): { hCursor?: number } | undefined {
-    if (w.classId !== undefined) return getWindowClass(w.classId);
-    return w.nativeClassName ? getWindowClassByName(w.nativeClassName) : undefined;
-}
-
 export function serializeWindows(): unknown {
     const out: unknown[] = [];
     const wm = sys().windowManager;
@@ -408,8 +402,8 @@ export function serializeWindows(): unknown {
             // Resolved by name as well as by atom: CreateWindowEx only records classId
             // when the app passed an ATOM, so a class-cursor read keyed on classId alone
             // answers 0 for nearly every window — indistinguishable from a real NULL.
-            classCursor: u32(windowClassInfo(w)?.hCursor),
-            classKnown: !!windowClassInfo(w),
+            classCursor: u32(windowClassOf(w)?.hCursor),
+            classKnown: !!windowClassOf(w),
         });
     }
     return out;

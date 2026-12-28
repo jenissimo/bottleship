@@ -63,6 +63,8 @@ export class Win64Threads implements GuestKernel {
     private tid = FIRST_TID + 4;
     private disposed = false;
     private asyncError?: Error;
+    /** Runs while the thread can still be looked at. Not for the end of the process. */
+    onExit?: (tid: number) => void;
     readonly stats = { created: 0, exited: 0, switches: 0, asyncCalls: 0, preemptions: 0, sleeps: 0, eventWaits: 0 };
 
     constructor(private readonly machine: Win64Machine, private readonly handles: Win64Handles,
@@ -317,6 +319,7 @@ export class Win64Threads implements GuestKernel {
                 t.object.terminated = true;
                 t.state = ThreadState.TERMINATED;
                 this.timers.poll(this.clock.nowMs());
+                this.onExit?.(t.id);
                 for (const mutex of this.syncObjects.releaseAllMutexesForThread(t.id)) this.signalled(mutex);
                 this.signalled(t.handle);
                 this.threads.delete(t.id);

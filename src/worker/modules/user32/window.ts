@@ -6,13 +6,15 @@
 
 import { type HleDispatcher, FastPathImplementation, ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
+import { ERROR_CANNOT_FIND_WND_CLASS } from '../../core/thunking/thunk-errors';
 import { System } from '../../core/system';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
-import { getWindowClass, getWindowClassByName, getWindowClassId } from './class';
+import { findWindowClass, presentWindowClass, windowClassOf } from './class';
+import { CLASS_EXPORTS, classNameAt } from '../../winapi/user32/classes';
 import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { hasPendingStartupShowWindow } from '../../core/process-startup-info';
-import { WindowInfo, windows, getWindowByHandle, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, killWindowTimers, registerWindowDestroyFinalizer, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect } from './shared-state';
+import { WindowInfo, windows, getWindowByHandle, updateCursorDisplayCount, isGuestCursorVisible, syncHostCursorToGuestState, installCursorAndUpdateHostVisibility, getAbsoluteWindowPosition, markGuestCustomPaint, markWindowPaintCycleRan, registerWindowDestroyFinalizer, shouldSeedPaintFromParent, tryLockWindowUpdate, isWindowUpdateLocked, hasSystemControlChildren, getChildWindowExclusions, isEffectivelyVisible, getAncestorClipRect } from './shared-state';
 import {
     invalidateWindow,
     validateWindow,
@@ -35,6 +37,7 @@ import { exports32 } from '../../winapi/guest32';
 import { ACTIVATION_EXPORTS } from '../../winapi/user32/activation';
 import { CURSOR_EXPORTS } from '../../winapi/user32/cursor';
 import { defaultProcedure } from '../../winapi/user32/default-procedure';
+import { DESTROY_EXPORTS } from '../../winapi/user32/destroy';
 import { SHOW_WINDOW_EXPORTS } from '../../winapi/user32/show-window';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
 import { captureDeferredPositions, restoreDeferredPositions, WINDOW_POS_EXPORTS } from '../../winapi/user32/window-pos';
@@ -43,8 +46,7 @@ import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
 import { makeClipRegion, normalizeClipRegion, clipRegionType } from '../gdi32/dc-clip';
 import { setRegionContents } from '../gdi32/painting-dc-state';
-import { ensureAnimateControlClasses, clearAnimateState } from './animate-control';
-import { clearMciWndState } from '../msvfw32-mciwnd';
+import { ensureAnimateControlClasses } from './animate-control';
 import { getBuiltinSystemClass, getDefDlgProcAddress, getDefWindowProcAddress } from './system-classes';
 import {
     getSystemCursorHandle, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
@@ -66,11 +68,9 @@ import { windowGuest32 } from './window-screen';
 import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
 
-const ERROR_CANNOT_FIND_WND_CLASS = 1407;
-import { noteDialogOverlayCandidate, eraseDialogOverlay, isWindowFullyCoveredByHigherTopLevel, isOverlayForm } from './dialog-overlay';
+import { noteDialogOverlayCandidate, isWindowFullyCoveredByHigherTopLevel } from './dialog-overlay';
 import { eraseControlOverlayRect, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
 import {
-    resetControlInteractionState,
     handleSystemControlClassMouse,
     handleSystemControlKey,
     takePendingControlNotification,
@@ -89,13 +89,10 @@ import {
     type OwnerDrawDeps,
     type DirectThunkReturn,
 } from './owner-draw';
-import { beginSyncDestroyDelivery } from './destroy-sync';
 import { refreshHostView } from "../../runtime/windowing/host-view-policy";
 import {
     postInitialActivationMessages,
     activateTopLevelWindow,
-    reactivateOwnerIfNeeded,
-    deactivateWithoutSuccessor,
     buildPendingActivationSteps,
     buildInitialActivationSteps,
     markActivationDelivered,
@@ -341,10 +338,7 @@ function windowClientRect(window: WindowInfo): ClientRect {
 
 /** WNDCLASS.hbrBackground, still in its raw (possibly COLOR_* + 1) form. */
 function getClassBackgroundBrush(window: WindowInfo): number {
-    const classInfo = window.classId !== undefined
-        ? getWindowClass(window.classId)
-        : (window.nativeClassName ? getWindowClassByName(window.nativeClassName) : undefined);
-    return (classInfo?.hbrBackground ?? 0) >>> 0;
+    return (windowClassOf(window)?.hbrBackground ?? 0) >>> 0;
 }
 
 /**
@@ -642,10 +636,7 @@ export interface SetCursorParentForward {
 
 /** The class cursor of the window the pointer is over, 0 when the class declares none. */
 function classCursorOf(win: WindowInfo): number {
-    const classInfo = win.classId !== undefined
-        ? getWindowClass(win.classId)
-        : (win.nativeClassName ? getWindowClassByName(win.nativeClassName) : undefined);
-    return (classInfo?.hCursor ?? 0) >>> 0;
+    return (windowClassOf(win)?.hCursor ?? 0) >>> 0;
 }
 
 /**
@@ -808,7 +799,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     };
 
     function createInternal(
-        className: string | number,
+        lpClassName: number,
+        wide: boolean,
         windowName: string,
         dwStyle: number,
         dwExStyle: number,
@@ -821,47 +813,35 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         hInstance: number,
         lpParam: number
     ): WindowInfo | null {
-        // Find class
-        let classInfo: any;
-        let classId: number | undefined;
-
-        if (typeof className === 'number') {
-            classId = className;
-            classInfo = getWindowClass(classId);
-        } else {
-            classInfo = getWindowClassByName(className);
-        }
-
-        if (!classInfo && typeof className === 'string') {
+        const className = classNameAt(userGuest32, lpClassName, wide);
+        let classInfo = findWindowClass(className, hInstance);
+        if (!classInfo) {
             ensureAnimateControlClasses();
-            classInfo = getWindowClassByName(className);
+            classInfo = findWindowClass(className, hInstance);
         }
 
-        // An empty class name can never name a registered class: CreateWindowEx fails with
-        // ERROR_CANNOT_FIND_WND_CLASS (Wine WIN_CreateWindowEx). Apps that fill a fixed control
-        // table create the unused slots this way and rely on the NULL HWND; a placeholder window
-        // there is an invisible-in-intent top-level window covering the app's own dialog.
-        if (!classInfo && className === '') {
+        // An empty name, an atom and the class of another module never name a class that is missing
+        // on our side: CreateWindowEx fails with ERROR_CANNOT_FIND_WND_CLASS (Wine WIN_CreateWindowEx).
+        // Apps that fill a fixed control table create the unused slots with an empty name and rely on
+        // the NULL HWND; a placeholder window there is an invisible-in-intent top-level window
+        // covering the app's own dialog.
+        if (!classInfo && (className === '' || lpClassName <= 0xffff || findWindowClass(className, 0))) {
             Logger.warn(LogCategory.USER32, `CreateWindowEx: class ${JSON.stringify(className)} is not registered`);
             System.getInstance().scheduler.setLastError(ERROR_CANNOT_FIND_WND_CLASS);
             return null;
         }
 
-        if (classId === undefined && typeof className === 'string') classId = getWindowClassId(className);
-
-        if (!classInfo && typeof className === 'string') {
+        if (classInfo) presentWindowClass(System.getInstance().windowManager, classInfo);
+        else {
             // A named class we do not implement is a missing implementation, not an app
             // error; the placeholder keeps the gap visible in the log.
             Logger.warn(LogCategory.USER32, `CreateWindowEx: class "${className}" not found, using dummy`);
-            classInfo = { lpfnWndProc: 0 };
         }
 
         // Built-in user32 control class (Button/Static/Edit/...) not shadowed by an
         // app-registered class: create a JS-driven system control, same machinery as
         // dialog-template children.
-        const builtinDescr = (typeof className === 'string' && classInfo?.isBuiltinSystemClass)
-            ? getBuiltinSystemClass(className)
-            : undefined;
+        const builtinDescr = classInfo?.isBuiltinSystemClass ? getBuiltinSystemClass(className) : undefined;
 
         const WS_CHILD = 0x40000000;
         const isChildWindow = (dwStyle & WS_CHILD) !== 0;
@@ -875,9 +855,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const size = clientSizeFromCreateWindow(
             dwStyle, dwExStyle, hMenu, outerSize.width, outerSize.height);
 
-        const resolvedClassName = typeof className === 'string'
-            ? (builtinDescr?.name ?? className)
-            : (classInfo?.className ?? 'Static');
+        const resolvedClassName = classInfo?.className ?? className;
 
         // Create in system WindowManager FIRST to get the canonical hwnd
         // This ensures hwnd is consistent between shared-state and WindowManager.
@@ -915,7 +893,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
         const windowInfo: WindowInfo = {
             handle: hwnd, // Use hwnd from WindowManager
-            classId,
+            classId: classInfo?.atom,
             title: windowName,
             style: dwStyle,
             exStyle: System.getInstance().windowManager.getWindow(hwnd)?.exStyle ?? dwExStyle,
@@ -981,7 +959,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             }
         }
 
-        Logger.log(LogCategory.USER32, `Created window ${windowInfo.handle} (${windowInfo.width}x${windowInfo.height}) at (${resolvedX},${resolvedY}) reqXY=(${X | 0},${Y | 0}) child=${isChildWindow ? 1 : 0}`);
+        Logger.log(LogCategory.USER32, `Created window ${windowInfo.handle} "${resolvedClassName}" "${windowName}" 0x${dwStyle.toString(16)} (${windowInfo.width}x${windowInfo.height}) at (${resolvedX},${resolvedY}) reqXY=(${X | 0},${Y | 0}) child=${isChildWindow ? 1 : 0}`);
 
         return windowInfo;
     }
@@ -1252,7 +1230,7 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         return windowInfo.handle;
     }
 
-    exports['CreateWindowExA'] = (ctx, mem, args) => {
+    const createWindowEx = (wide: boolean): ThunkImplementation => (ctx, mem, args) => {
         const dwExStyle = args[0];
         const lpClassName = args[1];
         const lpWindowName = args[2];
@@ -1266,133 +1244,19 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const hInstance = args[10];
         const lpParam = args[11];
 
-        const className = (lpClassName > 0 && lpClassName < 0x10000) ? lpClassName : Marshaler.readString(mem, lpClassName);
-        const windowName = Marshaler.readString(mem, lpWindowName);
+        const windowName = wide ? Marshaler.readWideString(mem, lpWindowName) : Marshaler.readString(mem, lpWindowName);
 
-        Logger.log(LogCategory.USER32, `CreateWindowExA("${className}", "${windowName}", 0x${dwStyle.toString(16)})`);
-
-        const windowInfo = createInternal(className, windowName, dwStyle, dwExStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+        const windowInfo = createInternal(lpClassName, wide, windowName, dwStyle, dwExStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
         if (!windowInfo) return 0;
         if (!hWndParent && (windowName || windowInfo.visible)) {
             System.getInstance().notifyWindowTitle(windowName, 'CreateWindowEx', windowInfo.visible);
         }
 
-        return fireCreateWindowCallbacks(ctx, windowInfo, lpParam, hInstance, hMenu, hWndParent, dwStyle, lpWindowName, lpClassName, dwExStyle, 'CreateWindowExA');
+        return fireCreateWindowCallbacks(ctx, windowInfo, lpParam, hInstance, hMenu, hWndParent, dwStyle, lpWindowName, lpClassName, dwExStyle, wide ? 'CreateWindowExW' : 'CreateWindowExA');
     };
+    exports['CreateWindowExA'] = createWindowEx(false);
+    exports['CreateWindowExW'] = createWindowEx(true);
 
-    exports['CreateWindowExW'] = (ctx, mem, args) => {
-        const dwExStyle = args[0];
-        const lpClassName = args[1];
-        const lpWindowName = args[2];
-        const dwStyle = args[3];
-        const X = args[4];
-        const Y = args[5];
-        const nWidth = args[6];
-        const nHeight = args[7];
-        const hWndParent = args[8];
-        const hMenu = args[9];
-        const hInstance = args[10];
-        const lpParam = args[11];
-
-        const className = (lpClassName > 0 && lpClassName < 0x10000) ? lpClassName : Marshaler.readWideString(mem, lpClassName);
-        const windowName = Marshaler.readWideString(mem, lpWindowName);
-
-        Logger.log(LogCategory.USER32, `CreateWindowExW("${className}", "${windowName}", 0x${dwStyle.toString(16)})`);
-
-        const windowInfo = createInternal(className, windowName, dwStyle, dwExStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
-        if (!windowInfo) return 0;
-        if (!hWndParent && (windowName || windowInfo.visible)) {
-            System.getInstance().notifyWindowTitle(windowName, 'CreateWindowEx', windowInfo.visible);
-        }
-
-        return fireCreateWindowCallbacks(ctx, windowInfo, lpParam, hInstance, hMenu, hWndParent, dwStyle, lpWindowName, lpClassName, dwExStyle, 'CreateWindowExW');
-    };
-
-    // DestroyWindow - destroys the specified window
-    exports['DestroyWindow'] = (ctx, mem, args) => {
-        const hWnd = args[0];
-        Logger.log(LogCategory.USER32, `DestroyWindow(0x${hWnd.toString(16)})`);
-
-        const windowInfo = windows.get(hWnd);
-        if (!windowInfo) {
-            Logger.verbose(LogCategory.USER32, `DestroyWindow: window 0x${hWnd.toString(16)} already destroyed`);
-            return 1;
-        }
-        if (windowInfo.pendingDestroy) {
-            // Already torn down once (e.g. parent's child-loop ran, then the guest calls
-            // DestroyWindow on the same child) — its WM_DESTROY/WM_NCDESTROY are already
-            // queued; don't double-post.
-            return 1;
-        }
-
-        clearAnimateState(hWnd);
-        clearMciWndState(hWnd);
-
-        // Win32: DestroyWindow SYNCHRONOUSLY sends WM_DESTROY, destroys children, then
-        // WM_NCDESTROY — MFC's CWnd::OnNcDestroy (on WM_NCDESTROY) detaches the CWnd from
-        // afxMapHWND. We must deliver these synchronously (re-entering the guest) BEFORE
-        // DestroyWindow returns, so MFC detaches before any later queued message (e.g. an
-        // owner-draw button's hover WM_TIMER) is pumped — otherwise a pre-translate
-        // (WalkPreTranslateTree → FromHandlePermanent) derefs a not-yet-detached, freed CWnd
-        // and crashes. Mark the subtree pending-destroy + invisible + kill its
-        // timers up-front (so IsWindow=false, input/paint skip them, no new WM_TIMER posts),
-        // then deliver the destroy + owner-activation chain via beginSyncDestroyDelivery,
-        // which finalizes each window (removes it from the maps, purging its queued messages)
-        // right after that window's WM_NCDESTROY.
-        // Mark the subtree invisible BEFORE erasing its overlay pixels. eraseDialogOverlay
-        // synchronously repaints the PARENT dialog (invokeOverlayRepairRepaint) to patch the
-        // hole its erase just cut — if this window were still `visible=true` at that moment,
-        // the parent's recursive repaint (paintWindowSubtreeToOverlay walks all children,
-        // visible or not filtered by each child's own flag) would walk right back into this
-        // window and repaint it, resurrecting the ghost in the same synchronous call chain.
-        // getWindowVisualBounds (what the erase rect is computed from) never reads .visible,
-        // so marking invisible first doesn't affect what gets erased — only what gets excluded
-        // from the immediately-following parent repair repaint.
-        const markSubtree = (h: number): void => {
-            const wi = windows.get(h);
-            if (!wi || wi.pendingDestroy) return;
-            wi.pendingDestroy = true;
-            wi.visible = false;
-            killWindowTimers(h);
-            for (const childHwnd of [...wi.children]) markSubtree(childHwnd);
-        };
-        markSubtree(hWnd);
-
-        // The active window going with nothing to take over is deactivated first, while it
-        // still exists — the app hears WM_ACTIVATEAPP(FALSE) before WM_DESTROY (Wine
-        // send_destroy_message → activate_other_window; see deactivateWithoutSuccessor).
-        const deactivation = deactivateWithoutSuccessor(hWnd);
-
-        // Erase the dialog's pixels from the GDI overlay BEFORE teardown, while its
-        // rect is still known — otherwise a closed dialog lingers as a ghost over the
-        // game (the overlay is a persistent screen-space canvas). Only #32770 dialogs
-        // paint into the overlay; skip for other windows (no-op rect).
-        if (windowInfo.nativeClassName === '#32770') {
-            eraseDialogOverlay(hWnd);
-            resetControlInteractionState();
-        } else if (isOverlayForm(hWnd)) {
-            eraseDialogOverlay(hWnd);
-        }
-
-        const ownerHwnd = windowInfo.parent ?? 0;
-        const stackCleanup = 4;
-        const sync = beginSyncDestroyDelivery(
-            ctx, mem, hWnd, finalizeDestroy, stackCleanup,
-            () => reactivateOwnerIfNeeded(hWnd, ownerHwnd),
-            deactivation,
-        );
-        if (sync) {
-            return sync;
-        }
-
-        // Nothing was delivered to the guest — beginSyncDestroyDelivery already finalized the
-        // subtree and ran the owner reactivation. Done.
-        return 1; // TRUE
-    };
-
-    // Deferred-destroy finalizer: actually remove a window from the maps. Called from
-    // DispatchMessageW once WM_NCDESTROY has been delivered to the window's wndProc (so
-    // MFC's OnNcDestroy has detached the CWnd). Idempotent. See DestroyWindow above.
     const finalizeDestroy = (hWnd: number): void => {
         const wi = windows.get(hWnd);
         if (!wi) return;
@@ -1425,8 +1289,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
         const WM_SETTEXT_DEF = 0x000C;
         const WM_GETTEXT_DEF = 0x000D;
         const WM_GETTEXTLENGTH_DEF = 0x000E;
-        const WM_CLOSE = 0x0010;
-        const WM_DESTROY = 0x0002;
         const WM_SETCURSOR = 0x0020;
         const WM_NCHITTEST = 0x0084;
 
@@ -1534,19 +1396,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             // client: a window whose whole UI is child controls shows whatever was on the
             // screen between them (here, the DirectDraw primary) until this fills it.
             return eraseWindowBackground(hWnd, wParam >>> 0);
-        }
-
-        if (Msg === WM_CLOSE) {
-            // Default: DestroyWindow(hWnd) which posts WM_DESTROY
-            Logger.log(LogCategory.USER32, `DefWindowProcA: WM_CLOSE -> DestroyWindow(0x${hWnd.toString(16)})`);
-            exports['DestroyWindow']?.(ctx, mem, [hWnd]);
-            return 0;
-        }
-
-        if (Msg === WM_DESTROY) {
-            // DefWindowProc does NOT call PostQuitMessage — that's the app's responsibility.
-            // Only return 0 to indicate "processed".
-            return 0;
         }
 
         return 0; // 0 = processed
@@ -2285,8 +2134,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     };
 
     registerWindowQueryExports(exports);
-    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS }, userGuest32), sendingExports32(ACTIVATION_EXPORTS, userGuest32),
-        sendingExports32({ ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS }, windowGuest32));
+    Object.assign(exports, exports32({ ...WINDOW_EXPORTS, ...CURSOR_EXPORTS, ...CLASS_EXPORTS }, userGuest32), sendingExports32(ACTIVATION_EXPORTS, userGuest32),
+        sendingExports32({ ...WINDOW_POS_EXPORTS, ...SHOW_WINDOW_EXPORTS, ...DESTROY_EXPORTS }, windowGuest32));
     registerWindowPropExports(exports);
     registerWindowDrawingExports(exports);
     registerDrawStateExports(exports);

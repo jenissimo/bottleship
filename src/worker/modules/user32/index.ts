@@ -7,7 +7,6 @@ import { Process } from '../../core/process';
 import { System } from '../../core/system';
 import { ThunkImplementation } from '../../core/thunking/thunk-dispatcher';
 
-import { createClassExports as class_ } from './class';
 import { createDialogExports as dialog } from './dialog';
 import { createInputExports as input, registerFastPathInputFunctions } from './input';
 import { createMenuExports as menu } from './menu';
@@ -38,7 +37,6 @@ export class User32 implements IModule {
     initialize(process: Process): void {
         installUser32WindowObservers(System.getInstance().windowManager);
         // class functions
-        Object.assign(this.exports, class_());
         // dialog functions
         Object.assign(this.exports, dialog());
         // input functions

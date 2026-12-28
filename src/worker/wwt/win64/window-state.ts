@@ -1,4 +1,5 @@
 import { EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-manager";
+import type { User32ClassInfo } from "../../modules/user32/class";
 import { removeWindowUpdate } from "../../modules/user32/paint-region";
 import { windows as views } from "../../modules/user32/shared-state";
 import { clientRectFromWindowPos, removeWindowPlacement } from "../../modules/user32/window-geometry";
@@ -18,8 +19,8 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
     const fail = (c: Win64Call, error = 1400) => { memory.set32(c.teb + 0x68n, error); return 0; };
 
     /** The rectangle is the one of the whole window. */
-    function create(hwnd: number, x: number, y: number, width: number, height: number, atom: number, menu: number): WindowView {
-        const win = windows.getWindow(hwnd)!, view = new WindowView(win, atom, win.style & WS_CHILD ? undefined : menu || undefined);
+    function create(hwnd: number, x: number, y: number, width: number, height: number, windowClass: User32ClassInfo, menu: number): WindowView {
+        const win = windows.getWindow(hwnd)!, view = new WindowView(win, windowClass, menu);
         views.set(hwnd, view);
         if (view.parent) views.get(view.parent)?.children.push(hwnd);
         Object.assign(view, clientRectFromWindowPos(view, x, y, width, height));

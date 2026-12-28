@@ -28,11 +28,18 @@ export const binkw32Module: ModuleDescriptor = {
 
         // Video open/close
         makeFunc("_BinkOpen@8", 2),               // name, flags
+        makeFunc("_BinkOpenWithOptions@12", 3),   // name, BINK_OPEN_OPTIONS*, flags
         makeFunc("_BinkClose@4", 1),              // handle
 
         // Frame control
         makeFunc("_BinkDoFrame@4", 1),            // handle
+        makeFunc("_BinkStartAsyncThread@8", 2),   // thread, param
+        makeFunc("_BinkDoFrameAsync@12", 3),      // handle, thread, second thread
+        makeFunc("_BinkDoFrameAsyncWait@8", 2),   // handle, microseconds (-1: until it is done)
+        makeFunc("_BinkRequestStopAsyncThread@4", 1), // thread
+        makeFunc("_BinkWaitStopAsyncThread@4", 1), // thread
         makeFunc("_BinkNextFrame@4", 1),          // handle
+        makeFunc("_BinkSetWillLoop@8", 2),        // handle, onoff
         makeFunc("_BinkWait@4", 1),               // handle
         makeFunc("_BinkService@4", 1),            // handle
         makeFunc("_BinkGoto@12", 3),              // handle, frame, flags
@@ -63,6 +70,7 @@ export const binkw32Module: ModuleDescriptor = {
         // Sound control
         makeFunc("_BinkOpenMiles@4", 1),          // HDIGDRIVER
         makeFunc("_BinkOpenDirectSound@4", 1),    // LPDIRECTSOUND (0 = let Bink open one)
+        makeFunc("_BinkOpenXAudio2@4", 1),        // IXAudio2* (0 = let Bink open one)
         // Bink >= 1.9 gave BinkSetVolume a track parameter, and BOTH generations ship. The
         // decoration is the contract either way — a stdcall export pops exactly what its
         // `@N` says, and every real binkw32 we have (0.8i, 1.0v, 1.5v) exports `@8` and

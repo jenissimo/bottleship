@@ -77,7 +77,7 @@ test("Bink accepts a legacy file-handle flag without treating a filename as a ha
         expect(duplicate).toHaveBeenCalledWith(original, 1024);
         expect(filename).not.toHaveBeenCalled();
         expect(await module.exports["_BinkOpen@8"]({} as never, mem, [32, 0x08000000])).toBe(512);
-        expect(filename).toHaveBeenCalledWith("intro.bik", 44);
+        expect(filename).toHaveBeenCalledWith("intro.bik", 44, 0);
     } finally {
         config.skipVideo = oldSkip;
         memWrite.mockRestore();
