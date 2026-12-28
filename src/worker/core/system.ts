@@ -24,7 +24,7 @@ import { memoryWatch } from "./memory/memory-watch";
 import { profiler, Profiler } from "./profiler";
 import { leaseRegistry } from "./memory/lease-registry";
 import { memoryEventBuffer } from "./memory/memory-event-buffer";
-import { faultRecorder, missingImportReason } from "./memory/fault-recorder";
+import { faultRecorder, unhandledFaultReason } from "./memory/fault-recorder";
 import { loadDiagnostics } from "./diagnostics/load-diagnostics";
 import { processCrtBinding } from "./crt-binding";
 import { serializeCpu } from "../harness/serialize";
@@ -547,16 +547,7 @@ export class System {
             // PROCESS (not an infinite one-thread spin that freezes the whole
             // emulator). The fault handler already populated faultRecorder;
             // reportGuestCrash merges it in.
-            const fault = faultRecorder.last();
-            const status = fault?.errorCode ?? 0;
-            const reason = fault?.missingImport
-                ? missingImportReason(fault.missingImport)
-                : status === 0xC000001D
-                ? "Unhandled illegal instruction"
-                : status === 0xC0000005
-                    ? "Unhandled general protection fault"
-                    : "Unhandled access violation";
-            this.reportGuestCrash({ reason, eip, threadId });
+            this.reportGuestCrash({ reason: unhandledFaultReason(faultRecorder.last()), eip, threadId });
         };
 
         Logger.log(LogCategory.SYSTEM, 'System initialized');
