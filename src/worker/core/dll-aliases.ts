@@ -52,6 +52,12 @@ const D3DX9_DEBUG = /^d3dx9d_\d+$/i;
  */
 const XINPUT_VERSIONED = /^xinput1_\d+$/i;
 
+/**
+ * x3daudio1_4 … x3daudio1_7 give the same results. The older ones spread a source over the
+ * speakers in other ways and have other structures, so a program that imports one is told so.
+ */
+const X3DAUDIO_VERSIONED = /^x3daudio1_[4-7]$/i;
+
 function stripDllExtension(value: string): string {
     return value.replace(/\.dll$/i, "");
 }
@@ -82,6 +88,10 @@ export function resolveThunkedDllAlias(name: string): string {
 
     if (XINPUT_VERSIONED.test(base)) {
         return "xinput1_3";
+    }
+
+    if (X3DAUDIO_VERSIONED.test(base)) {
+        return "x3daudio1_7";
     }
 
     if (UCRT_APISET.test(base) || UCRT_RUNTIME.test(base) || MSVCR_VERSIONED.test(base)) {

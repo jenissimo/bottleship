@@ -144,6 +144,7 @@ import { Wtsapi32 } from "./modules/wtsapi32";
 import { Pdh } from "./modules/pdh";
 import { Powrprof } from "./modules/powrprof";
 import { Faultrep } from "./modules/faultrep";
+import { X3DAudio1_7 } from "./modules/x3daudio1_7";
 import { Secur32 } from "./modules/secur32";
 import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
@@ -3029,6 +3030,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const pdh = new Pdh();
       const powrprof = new Powrprof();
       const faultrep = new Faultrep();
+      const x3daudio1_7 = new X3DAudio1_7();
       const secur32 = new Secur32();
       const msacm32 = new Msacm32();
       const imm32 = new Imm32();
@@ -3118,6 +3120,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       pdh.initialize(process);
       powrprof.initialize(process);
       faultrep.initialize(process);
+      x3daudio1_7.initialize(process);
       secur32.initialize(process);
       msacm32.initialize(process);
       imm32.initialize(process);
@@ -3204,6 +3207,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(pdh.name, pdh);
       process.registerModule(powrprof.name, powrprof);
       process.registerModule(faultrep.name, faultrep);
+      process.registerModule(x3daudio1_7.name, x3daudio1_7);
       process.registerModule(secur32.name, secur32);
       process.registerModule(msacm32.name, msacm32);
       process.registerModule(imm32.name, imm32);
@@ -3293,6 +3297,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(pdh.name, pdh.exports);
       process.dispatcher.registerModule(powrprof.name, powrprof.exports);
       process.dispatcher.registerModule(faultrep.name, faultrep.exports);
+      process.dispatcher.registerModule(x3daudio1_7.name, x3daudio1_7.exports);
       process.dispatcher.registerModule(secur32.name, secur32.exports);
       process.dispatcher.registerModule(msacm32.name, msacm32.exports);
       process.dispatcher.registerModule(imm32.name, imm32.exports);

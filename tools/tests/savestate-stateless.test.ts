@@ -7,6 +7,7 @@ import { newObjectGraph } from "../../src/worker/savestate/object-codecs";
 const HOST_FIELDS = new Set(["name", "exports", "process"]);
 
 const MODULES: Record<string, () => Promise<object>> = {
+    x3daudio1_7: async () => new (await import("../../src/worker/modules/x3daudio1_7")).X3DAudio1_7(),
     shlwapi: async () => new (await import("../../src/worker/modules/shlwapi")).Shlwapi(),
     shfolder: async () => new (await import("../../src/worker/modules/shfolder")).Shfolder(),
     psapi: async () => new (await import("../../src/worker/modules/psapi")).Psapi(),
