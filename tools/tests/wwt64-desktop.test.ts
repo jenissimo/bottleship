@@ -5,6 +5,7 @@ import { WindowManager } from "../../src/worker/runtime/windowing/window-manager
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { resolveMessageBox } from "../../src/worker/runtime/dialog-bridge";
 import { SystemResourceProvider } from "../../src/worker/core/resources/system-resource-provider";
+import { resetUser32Classes } from "../../src/worker/modules/user32/class";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Desktop } from "../../src/worker/wwt/win64/desktop";
@@ -16,6 +17,7 @@ import { fixture, OPT } from "./fixtures/amd64-pe";
 const compiler = await WwtCompiler.fromBytes(await Bun.file("public/wwt-provider/wwt_abi11.wasm").arrayBuffer(), "fast");
 const STYLE = 0xcf0000n;
 function harness(cursorReply = 0n) {
+    resetUser32Classes();
     const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64: false });
     const { call, memory, imports } = machine;
     const windows = new WindowManager(), input = new InputManager(windows, () => machine.activeContext.tid);

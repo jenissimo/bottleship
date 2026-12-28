@@ -57,9 +57,6 @@ interface AnimateState {
 // @refuse(animation controls are not part of a v1 savestate)
 const animateStates = new Map<number, AnimateState>();
 
-// @transient(registers the animation classes once per worker; a restored class table already holds them)
-let classesRegistered = false;
-
 function emptyState(filePath = '', vfsPath = ''): AnimateState {
     return {
         filePath,
@@ -79,8 +76,6 @@ function emptyState(filePath = '', vfsPath = ''): AnimateState {
 }
 
 export function ensureAnimateControlClasses(): void {
-    if (classesRegistered) return;
-    classesRegistered = true;
     // Common-control HWNDs participate in USER's system-control paint ordering.
     // In particular, ACS_TRANSPARENT must leave the parent's pixels underneath;
     // treating the control as a guest-owned child punches an unpainted hole there.

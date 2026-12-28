@@ -20,7 +20,7 @@ import type { ThunkResult } from '../../core/thunking/thunk-dispatcher';
 import { windows, buttonCheckStates, type WindowInfo } from './shared-state';
 import { paintTraceEnabled, logOwnerDrawChain, logPaintRequest } from './paint-trace';
 import { isButtonSystemControl, repaintChildControls } from './controls';
-import { isAppRegisteredClass } from './class';
+import { windowClassOf } from './class';
 import { invalidateWindow, clearWindowUpdate, hasPendingUpdate } from './paint-region';
 import {
     enumerateCtlColorChildren,
@@ -159,7 +159,7 @@ export function isGuestPaintedControl(child: WindowInfo | undefined): boolean {
     if (!child || !child.visible || !child.wndProc) return false;
     if (isButtonSystemControl(child)) return false;
     if (child.externalPaintManaged) return false;
-    const custom = !child.isSystemControl && isAppRegisteredClass(child.nativeClassName);
+    const custom = !child.isSystemControl && windowClassOf(child)?.appRegistered === true;
     return !!child.wndProcSubclassed || custom;
 }
 

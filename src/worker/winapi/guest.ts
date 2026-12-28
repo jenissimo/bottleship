@@ -5,6 +5,7 @@
  */
 import { decodeAnsi } from "../core/memory/ansi-text";
 import type { Scheduler } from "../core/scheduler/scheduler";
+import { encodeAnsi } from "../modules/codepage-utils";
 import type { PointerSize } from "./struct";
 
 /**
@@ -72,7 +73,7 @@ export type SharedExport<G extends Guest = Guest> = readonly [signature: string,
 export type SharedExports<G extends Guest = Guest> = Readonly<Record<string, SharedExport<G>>>;
 
 /** The A and W variants of a function that differ only in how they read text. */
-export function ansiAndWide(name: string, signature: string, run: (wide: boolean) => SharedExport[1]): SharedExports {
+export function ansiAndWide<G extends Guest = Guest>(name: string, signature: string, run: (wide: boolean) => SharedExport<G>[1]): SharedExports<G> {
     return { [name + "A"]: [signature, run(false)], [name + "W"]: [signature, run(true)] };
 }
 
@@ -140,4 +141,16 @@ export function readText(memory: GuestMemory, address: number, wide: boolean, li
     let text = "";
     for (let i = 0; i < bytes.length; i += 2) text += String.fromCharCode(bytes[i]! | bytes[i + 1]! << 8);
     return text;
+}
+
+/** Zero-terminated text, cut where the buffer of `capacity` characters ends. Returns how many there are before the zero. */
+export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean): number {
+    const ansi = wide ? undefined : encodeAnsi(text), length = Math.min((ansi ?? text).length, capacity - 1);
+    if (length < 0 || !memory.usable(address, (length + 1) * (wide ? 2 : 1))) return 0;
+    const to = memory.data();
+    for (let i = 0; i <= length; ++i) {
+        if (ansi) to.setUint8(address + i, i < length ? ansi[i]! : 0);
+        else to.setUint16(address + i * 2, i < length ? text.charCodeAt(i) : 0, true);
+    }
+    return length;
 }
