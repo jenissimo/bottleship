@@ -1,7 +1,7 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
-import { GUEST_CPU_SIGNATURE, guestProcessorCount, setGuestProcessorCount } from "../core/guest-cpu-identity";
+import { GUEST_CPU_SIGNATURE, guestProcessorCount, setGuestCpuMhz, setGuestProcessorCount, WWT_CPU_MHZ } from "../core/guest-cpu-identity";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import type { BottleShipMachine } from "./machine";
 import { GuestProcessorClient } from "./processors/guest-processor-client";
@@ -107,6 +107,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam);
     const processors = machine.wallClock ? options.processors ?? 1 : 1;
     setGuestProcessorCount(processors);
+    setGuestCpuMhz(WWT_CPU_MHZ);
     try {
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
         const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase, undefined, processors);
