@@ -229,9 +229,7 @@ class FileHandleWrapper {
 
     close(): void {
         // Flush pending writes for this file, if any
-        this.vfs.flushFile(this.handle.path).catch((error) => {
-            Logger.warn(LogCategory.KERNEL32, `Flush on close failed for "${this.handle.path}": ${error}`);
-        });
+        this.vfs.holdFlush(this.handle.path);
     }
 }
 
@@ -2185,9 +2183,7 @@ const fileIoModule = (() => {
                     // ROM files don't need flush
                     if (vfsHandle.source === 'overlay') {
                         const vfs = System.getInstance().fileSystem;
-                        vfs.flushFile(vfsHandle.path).catch(error => {
-                            Logger.warn(LogCategory.KERNEL32, `CloseHandle: fire-and-forget flush failed for "${filename}": ${error}`);
-                        });
+                        vfs.holdFlush(vfsHandle.path);
                     }
                     fileHandle.close();
                     resourceProvider.unregisterFileHandle(hObject);

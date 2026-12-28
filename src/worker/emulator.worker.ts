@@ -4055,6 +4055,11 @@ const handleWorkerMessage = (event: MessageEvent): void => {
     return;
   }
 
+  if (message?.type === "page_visibility") {
+    System.getInstance().fileSystem?.setPageHidden(message.hidden === true);
+    return;
+  }
+
   if (message?.type === "set_session") {
     // This tab's harness session (?bs=<name>) — see src/harness/session.ts. Only used to
     // report the real on-disk path of the dumps we emit; the host does the writing.

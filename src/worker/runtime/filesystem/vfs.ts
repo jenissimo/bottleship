@@ -5,6 +5,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { harnessBus } from "../../harness/event-bus";
 import { getContainerDir, SHADOW_INDEX_FILE } from "./container-store";
 import { PathPolicy, DEFAULT_PATH_POLICY } from "./path-policy";
+import { OverlayJournal, type JournalFile, type JournalRecord } from "./overlay-journal";
 import { isVirtualHleSystemFile, VIRTUAL_HLE_DLL_SIZE } from "../../core/hle-system-catalog";
 import { expandFileLookupPaths } from "./guest-path-resolver";
 import { asArrayBuffer } from "../../../dom-buffer";
@@ -1480,6 +1481,14 @@ export class VirtualFileSystem {
         await this.overlay.flushFile(path);
     }
 
+    holdFlush(path: string): void {
+        this.overlay?.holdFlush(path);
+    }
+
+    setPageHidden(hidden: boolean): void {
+        this.overlay?.setHidden(hidden);
+    }
+
     async flushAll(): Promise<void> {
         if (!this.overlay) return;
         await this.overlay.flushAll();
@@ -2598,6 +2607,17 @@ interface FileCreateBatch {
     pending: number;
 }
 
+interface HeldFile {
+    path: string;
+    reopened: boolean;
+    bytes: number;
+}
+
+interface JournaledFile {
+    committed: boolean;
+    stale: boolean;
+}
+
 class OpfsOverlay {
     private root: FileSystemDirectoryHandle | null = null;
     /** Container dir (parent of overlay/) — where the shadow-index sidecar lives. */
@@ -2643,6 +2663,23 @@ class OpfsOverlay {
     private pendingFlushes = new Map<string, Promise<void>>();
     writeProgress = 0;
     private failedCommits = new Map<string, string>();
+    private readonly held = new Map<string, HeldFile>();
+    private heldBytes = 0;
+    private heldSince = 0;
+    private lastHeld = 0;
+    private widestGap = 0;
+    private heldTimer: number | null = null;
+    private readonly LONE_FILE_MS = 40;
+    private readonly QUIET_MS = 250;
+    private readonly HIDDEN_QUIET_MS = 100;
+    private readonly MAX_QUIET_MS = 500;
+    private readonly MAX_HOLD_MS = 15_000;
+    private readonly JOURNAL_COMMIT_MS = 30_000;
+    private readonly journal = new OverlayJournal();
+    private readonly journaled = new Map<string, JournaledFile>();
+    private commitQueue: Promise<void> = Promise.resolve();
+    private queuedCommits = 0;
+    private hidden = false;
     /**
      * Paths whose pendingFlushes commit is currently ON THE STACK. That commit awaits the
      * entry's flushInFlight, which reaches ensureWriter — whose lock-conflict recovery
@@ -2755,6 +2792,7 @@ class OpfsOverlay {
         this.container = container;
         this.root = await container.getDirectoryHandle("overlay", { create: true });
         await this.loadShadowIndex();
+        await OverlayJournal.recover(container, records => this.replayJournal(records));
     }
 
     /** True when the overlay file fully masks its ROM underlay (truncated / created-fresh). */
@@ -2805,14 +2843,19 @@ class OpfsOverlay {
                 const e = this.entries.get(k);
                 if (!e || e.kind !== "file") this.shadowed.delete(k);
             }
-            const fh = await this.container.getFileHandle(SHADOW_INDEX_FILE, { create: true });
-            const writable = await fh.createWritable();
-            await writable.write(JSON.stringify({ shadowed: Array.from(this.shadowed) }));
-            await writable.close();
-            this.shadowDirty = false;
+            await this.persistShadowIndex();
         } catch (e) {
+            this.shadowDirty = true;
             Logger.warn(LogCategory.SYSTEM, `OPFS: saveShadowIndex failed: ${e}`);
         }
+    }
+
+    private async persistShadowIndex(): Promise<void> {
+        this.shadowDirty = false;
+        const fh = await this.container!.getFileHandle(SHADOW_INDEX_FILE, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(JSON.stringify({ shadowed: Array.from(this.shadowed) }));
+        await writable.close();
     }
 
     /**
@@ -2827,6 +2870,11 @@ class OpfsOverlay {
         try { await this.flushAll(); } catch (e) {
             Logger.warn(LogCategory.SYSTEM, `OPFS: close() flushAll failed: ${e}`);
         }
+        if (this.heldTimer !== null) {
+            clearTimeout(this.heldTimer);
+            this.heldTimer = null;
+        }
+        await this.journal.close();
         if (this.writerCleanupTimer !== null) {
             clearTimeout(this.writerCleanupTimer);
             this.writerCleanupTimer = null;
@@ -2888,6 +2936,7 @@ class OpfsOverlay {
                 staleWriter.flushTimer = null;
             }
             if (staleWriter.writer) {
+                this.beforeCommit(key);
                 // close() is async and holds OPFS's exclusive lock until it settles, so
                 // it is registered as a pending commit rather than dropped: the next
                 // writer for this path awaits it instead of failing to open (ensureWriter).
@@ -2899,6 +2948,7 @@ class OpfsOverlay {
                 closing.then(done, done);
             }
         }
+        this.markWritten(key);
         this.entries.set(key, { size: 0, kind: "file", path: normalizePath(path) });
         this.cacheReset(key);  // authoritative empty content for read-after-write
         this.writerCache.set(key, {
@@ -2924,6 +2974,7 @@ class OpfsOverlay {
     writeFileSync(path: string, offset: number, data: Uint8Array): number {
         const key = toKey(path);
         if (this.policy.isEphemeral(path)) return this.ephemeralWrite(key, path, offset, data);
+        this.markWritten(key);
         this.cacheWrite(key, offset, data);  // authoritative in-memory copy for reads
         let cacheEntry = this.writerCache.get(key);
         if (!cacheEntry) {
@@ -3064,6 +3115,7 @@ class OpfsOverlay {
                 return true;
             }
 
+            this.forgetJournaled(key);
             this.invalidateNameLookups(path);
             const { dirHandle, name, path: physicalPath } = await this.getDirectoryHandle(path, true);
             let handle: FileSystemFileHandle;
@@ -3108,6 +3160,7 @@ class OpfsOverlay {
         try {
             // Evict stale writer — its writable stream references pre-truncate state
             const key = toKey(path);
+            this.forgetJournaled(key);
             const staleWriter = this.writerCache.get(key);
             if (staleWriter) {
                 this.writerCache.delete(key);
@@ -3158,6 +3211,7 @@ class OpfsOverlay {
         }
         try {
             const key = toKey(path);
+            this.forgetJournaled(key);
             const staleWriter = this.writerCache.get(key);
             if (staleWriter) {
                 this.writerCache.delete(key);
@@ -3400,6 +3454,7 @@ class OpfsOverlay {
                 clearTimeout(writerEntry.flushTimer);
                 writerEntry.flushTimer = null;
             }
+            this.beforeCommit(key);
             await this.flushWriteBuffer(writerEntry);
             await writerEntry.queue;
             try { await writerEntry.writer?.close(); } catch { this.recordLoss(writerEntry); }
@@ -3439,6 +3494,7 @@ class OpfsOverlay {
         try {
             const key = toKey(path);
             if (this.policy.isEphemeral(path)) return this.ephemeralWrite(key, path, offset, data);
+            this.markWritten(key);
             this.cacheWrite(key, offset, data);  // authoritative in-memory copy for reads
             let cacheEntry = this.writerCache.get(key);
             if (!cacheEntry) {
@@ -3561,6 +3617,7 @@ class OpfsOverlay {
     private async commitBufferViaSyncHandle(path: string, offset: number, buf: Uint8Array): Promise<boolean> {
         const sh = await this.ensureSyncHandle(path, true);
         if (!sh) return false;
+        this.forgetJournaled(toKey(path));
         try {
             sh.write(buf, { at: offset });
             sh.flush();
@@ -3672,6 +3729,7 @@ class OpfsOverlay {
     async flushFile(path: string): Promise<void> {
         const key = toKey(path);
         if (this.ephemeralFiles.has(key)) return;  // ephemeral — nothing to persist
+        this.dropHeld(key);
         const cacheEntry = this.writerCache.get(key);
         if (!cacheEntry) {
             // Nothing buffered, but a previous flush may still be committing — let readers
@@ -3724,6 +3782,7 @@ class OpfsOverlay {
                     && pending.length >= (this.entries.get(key)?.size ?? Infinity));
 
                 try {
+                    this.beforeCommit(key);
                     if (cacheEntry.writer) {
                         // A WritableFileStream was already opened for this file — finish through
                         // it and close so the file is committed.
@@ -3763,7 +3822,11 @@ class OpfsOverlay {
                 }
             } finally {
                 if (failed) this.failedCommits.set(key, path);
-                else if (wholeFile) this.failedCommits.delete(key);
+                else {
+                    if (wholeFile) this.failedCommits.delete(key);
+                    const journaled = this.journaled.get(key);
+                    if (journaled && !cacheEntry.lostBytes) journaled.committed = true;
+                }
                 this.writeProgress++;
                 this.committingPaths.delete(key);
             }
@@ -3787,6 +3850,13 @@ class OpfsOverlay {
      * the next run (the "create -> not found -> crash, relaunch, repeat" symptom).
      */
     async flushAll(): Promise<void> {
+        await this.releaseHeld(true);
+        await this.commitQueue;
+        await this.drain();
+        this.clearJournalWhenCommitted();
+    }
+
+    private async drain(): Promise<void> {
         // Settle in-flight CloseHandle commits FIRST: flushFile holds a sync access
         // handle, and OPFS refuses a WritableFileStream on a file one is open on — so
         // draining first makes the drain fail on exactly the files a commit just touched.
@@ -3796,6 +3866,216 @@ class OpfsOverlay {
         await this.settlePendingFlushes();
         // Persist CoW tombstones so a relaunch re-opens the truncated state, not stale ROM.
         await this.saveShadowIndex();
+    }
+
+    holdFlush(path: string): void {
+        const key = toKey(path);
+        const entry = this.writerCache.get(key);
+        if (!entry || this.ephemeralFiles.has(key)) return;
+        if (entry.flushTimer !== null) {
+            clearTimeout(entry.flushTimer);
+            entry.flushTimer = null;
+        }
+        const known = this.held.get(key);
+        if (known) {
+            known.reopened = false;
+        } else {
+            const now = performance.now();
+            if (this.held.size === 0) {
+                this.heldSince = now;
+                this.widestGap = 0;
+            } else {
+                this.widestGap = Math.max(this.widestGap, now - this.lastHeld);
+            }
+            this.lastHeld = now;
+            this.held.set(key, { path, reopened: false, bytes: 0 });
+            if (this.container && this.held.size > 1) void this.journal.prepare(this.container);
+        }
+        this.countHeld(this.held.get(key)!, (this.contentCache.get(key) ?? entry.memoryBuffer).length);
+        // The journal does not take a burst above its limit, so waiting would only pile up memory.
+        if (this.heldBytes > OverlayJournal.MAX_BYTES) void this.releaseHeld(false);
+        else this.scheduleRelease();
+    }
+
+    private countHeld(file: HeldFile, bytes: number): void {
+        this.heldBytes += bytes - file.bytes;
+        file.bytes = bytes;
+    }
+
+    private dropHeld(key: string): void {
+        const file = this.held.get(key);
+        if (!file) return;
+        this.countHeld(file, 0);
+        this.held.delete(key);
+    }
+
+    setHidden(hidden: boolean): void {
+        this.hidden = hidden;
+        if (this.held.size > 0) this.scheduleRelease();
+    }
+
+    private quietPeriod(): number {
+        if (this.held.size === 1) return this.hidden ? 0 : this.LONE_FILE_MS;
+        const least = this.hidden ? this.HIDDEN_QUIET_MS : this.QUIET_MS;
+        return Math.min(this.MAX_QUIET_MS, Math.max(least, this.widestGap * 3));
+    }
+
+    private scheduleRelease(): void {
+        if (this.heldTimer !== null) clearTimeout(this.heldTimer);
+        const due = Math.min(this.lastHeld + this.quietPeriod(), this.heldSince + this.MAX_HOLD_MS);
+        this.heldTimer = setTimeout(() => {
+            this.heldTimer = null;
+            void this.releaseHeld(false);
+        }, Math.max(0, due - performance.now())) as unknown as number;
+    }
+
+    private async releaseHeld(everything: boolean): Promise<void> {
+        if (this.heldTimer !== null) {
+            clearTimeout(this.heldTimer);
+            this.heldTimer = null;
+        }
+        if (this.held.size > 1 && this.heldBytes <= OverlayJournal.MAX_BYTES && this.container && !this.journal.ready) {
+            await this.journal.prepare(this.container);
+        }
+        let burst: string[] = [];
+        for (const [key, file] of this.held) {
+            if (file.reopened && !everything) continue;
+            this.dropHeld(key);
+            if (this.writerCache.has(key)) burst.push(key);
+        }
+        if (this.held.size > 0) this.heldSince = performance.now();
+        if (burst.length === 0) return;
+        if (burst.length > 1) burst = this.journalBurst(burst);
+        this.queuedCommits += burst.length;
+        this.commitQueue = this.commitQueue.then(() => this.commitBurst(burst));
+    }
+
+    /** Returns the commit order: files the journal cannot hold go first, so that only they are unprotected. */
+    private journalBurst(burst: string[]): string[] {
+        const files: JournalFile[] = [];
+        const keys: string[] = [];
+        const unprotected: string[] = [];
+        let total = 0;
+        for (const key of burst) {
+            const entry = this.writerCache.get(key)!;
+            const whole = this.contentCache.get(key);
+            if (!whole && (entry.writer || entry.flushInFlight)) {
+                unprotected.push(key);
+                continue;
+            }
+            const bytes = whole ?? entry.memoryBuffer;
+            files.push({
+                path: this.entries.get(key)?.path ?? entry.path,
+                replace: whole !== undefined || entry.replaceExisting === true,
+                shadowed: this.shadowed.has(key),
+                offset: whole ? 0 : entry.bufferOffset,
+                bytes,
+            });
+            keys.push(key);
+            total += bytes.length;
+        }
+        if (files.length === 0 || !this.journal.fits(total)) return burst;
+        if (!this.journal.append({ time: Date.now(), files })) return burst;
+        for (const key of keys) this.journaled.set(key, { committed: false, stale: false });
+        return [...unprotected, ...keys];
+    }
+
+    private async commitBurst(burst: string[]): Promise<void> {
+        const batch = this.fileCreateBatch ??= { names: new Map(), pending: 0 };
+        batch.pending++;
+        try {
+            for (const key of burst) {
+                const entry = this.writerCache.get(key);
+                if (!this.held.has(key) && !this.journaled.get(key)?.stale) {
+                    try { await (entry ? this.flushFile(entry.path) : this.pendingFlushes.get(key)); }
+                    catch (e) { Logger.warn(LogCategory.SYSTEM, `OPFS: commit after close failed for "${key}": ${e}`); }
+                }
+                this.queuedCommits--;
+            }
+        } finally {
+            if (--batch.pending === 0 && this.fileCreateBatch === batch) this.fileCreateBatch = undefined;
+        }
+        await this.saveShadowIndex();
+        this.clearJournalWhenCommitted();
+    }
+
+    private clearJournalWhenCommitted(): void {
+        if (this.queuedCommits > 0 || this.held.size > 1) return;
+        for (const file of this.journaled.values()) if (!file.committed) return;
+        this.journal.clear();
+        this.journaled.clear();
+    }
+
+    private markWritten(key: string): void {
+        const held = this.held.get(key);
+        if (held) {
+            held.reopened = true;
+            this.countHeld(held, 0);
+        }
+        const journaled = this.journaled.get(key);
+        if (journaled) journaled.stale = true;
+    }
+
+    private beforeCommit(key: string): void {
+        if (this.journaled.get(key)?.stale) this.forgetJournaled(key);
+    }
+
+    private forgetJournaled(key: string): void {
+        if (!this.journaled.delete(key)) return;
+        const path = this.entries.get(key)?.path ?? key;
+        if (this.journal.append({ time: Date.now(), files: [], forget: [path] })) return;
+        this.journal.clear();
+        this.journaled.clear();
+    }
+
+    private async replayJournal(records: JournalRecord[]): Promise<void> {
+        const pending = new Map<string, Array<{ time: number; file: JournalFile }>>();
+        for (const record of records) {
+            for (const path of record.forget ?? []) pending.delete(toKey(path));
+            for (const file of record.files) {
+                const key = toKey(file.path);
+                if (file.replace) pending.set(key, []);
+                const operations = pending.get(key) ?? [];
+                operations.push({ time: record.time, file });
+                pending.set(key, operations);
+            }
+        }
+        for (const [key, operations] of pending) if (await this.changedSince(operations)) {
+            Logger.warn(LogCategory.SYSTEM, `OPFS: save journal is older than "${key}" — discarded`);
+            return;
+        }
+        for (const [key, operations] of pending) {
+            for (const { file } of operations) {
+                const handle = await this.getFileHandle(file.path, true);
+                const writer = await handle.createWritable({ keepExistingData: !file.replace });
+                await writer.seek(file.offset);
+                await writer.write(file.bytes.slice());
+                await writer.close();
+                if (file.shadowed && !this.shadowed.has(key)) {
+                    this.shadowed.add(key);
+                    this.shadowDirty = true;
+                }
+            }
+        }
+        if (this.shadowDirty) await this.persistShadowIndex();
+        Logger.log(LogCategory.SYSTEM, `OPFS: finished an interrupted save of ${pending.size} file(s)`);
+    }
+
+    private async changedSince(operations: Array<{ time: number; file: JournalFile }>): Promise<boolean> {
+        const last = operations[operations.length - 1]!;
+        try {
+            const stored = await (await this.getFileHandle(last.file.path, false)).getFile();
+            if (stored.lastModified <= last.time + this.JOURNAL_COMMIT_MS) return false;
+            const bytes = new Uint8Array(await stored.arrayBuffer());
+            const end = Math.max(...operations.map(({ file }) => file.offset + file.bytes.length));
+            const replayed = new Uint8Array(operations[0]!.file.replace ? end : Math.max(end, bytes.length));
+            if (!operations[0]!.file.replace) replayed.set(bytes);
+            for (const { file } of operations) replayed.set(file.bytes, file.offset);
+            return replayed.length !== bytes.length || replayed.some((value, i) => value !== bytes[i]);
+        } catch (e) {
+            if ((e as { name?: string }).name === "NotFoundError") return false;
+            throw e;
+        }
     }
 
     private async settlePendingFlushes(): Promise<void> {
@@ -3883,6 +4163,7 @@ class OpfsOverlay {
         const existing = this.entries.get(key);
         if (!existing || existing.kind !== "file") return false;
         await this.settleWritesBeforeDelete(path);
+        this.forgetJournaled(key);
         this.failedCommits.delete(key);
         this.closeSyncHandle(path);
         try {
@@ -3939,6 +4220,7 @@ class OpfsOverlay {
         const entries = Array.from(this.writerCache.entries());
         for (const [key, entry] of entries) {
             if (now - entry.lastUsed < this.writerIdleCloseMs) continue;
+            if (this.held.get(key)?.reopened === false) continue;
 
             try {
                 if (this.writerCache.get(key) === entry) await this.flushFile(entry.path);

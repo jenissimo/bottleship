@@ -12,6 +12,7 @@
 import { buildZip, crc32 } from "@bottleship/formats/wgb/zip-build";
 import { BlobSource, BufferSource, ZipArchive, type ZipEntry } from "@bottleship/formats/zip";
 import { getContainerDir, MAX_SAVE_CONTENT_BYTES, PERSISTENT_ROOT_FILES, SHADOW_INDEX_FILE } from "./container-store";
+import { OVERLAY_JOURNAL_FILE } from "./overlay-journal";
 import { Logger, LogCategory } from "../../core/logger";
 import { asWriteChunk } from "../../../dom-buffer";
 
@@ -182,8 +183,8 @@ export async function restorePersistentFiles(
             throw error;
         }
     }
-    if (!files.has(SHADOW_INDEX_FILE)) {
-        try { await container.removeEntry(SHADOW_INDEX_FILE); }
+    for (const name of files.has(SHADOW_INDEX_FILE) ? [OVERLAY_JOURNAL_FILE] : [SHADOW_INDEX_FILE, OVERLAY_JOURNAL_FILE]) {
+        try { await container.removeEntry(name); }
         catch (error) { if ((error as DOMException).name !== "NotFoundError") throw error; }
     }
     return files.size;
