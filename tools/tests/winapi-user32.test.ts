@@ -1,10 +1,12 @@
-/** Clipboard, metrics, registered names and DPI awareness: one behaviour, called through both ABIs. */
+/** Messages, clipboard, metrics, registered names and DPI awareness: one behaviour, called through both ABIs. */
 import { describe, expect, test } from "bun:test";
 import { getVirtualScreenRect } from "../../src/worker/modules/user32/shared-state";
+import { MSG } from "../../src/worker/winapi/user32/messages";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
 
 const CF_TEXT = 1, CF_BITMAP = 2, CF_UNICODETEXT = 13, CF_PRIVATEFIRST = 0x200, GMEM_MOVEABLE = 2;
-const ACCESS_DENIED = 5, MORE_DATA = 234, NOT_FOUND = 1168, INVALID_WINDOW = 1400, NOT_OPEN = 1418;
+const ACCESS_DENIED = 5, MORE_DATA = 234, NOT_FOUND = 1168, INVALID_WINDOW = 1400, NOT_OPEN = 1418, INVALID_THREAD = 1444;
+const WM_USER = 0x400;
 const ansi = (text: string) => [...new TextEncoder().encode(text), 0];
 const wide = (text: string) => [...new Uint8Array(Uint16Array.from([...text, "\0"], c => c.charCodeAt(0)).buffer)];
 
@@ -20,6 +22,64 @@ describe.each(guestRigs())("%s", (_abi, create) => {
         expect(rig.call("EmptyClipboard")).toBe(1);
         return { rig, hwnd };
     };
+
+    describe("messages", () => {
+        /** Removes the next message and reads it, parameters as whole numbers. */
+        const next = (rig: GuestRig, min = 0, max = 0) => {
+            const { memory } = rig, at = MSG[memory.pointerSize], msg = rig.data(at.size);
+            if (!rig.call("PeekMessageW", msg, 0, min, max, 1)) return null;
+            const whole = (address: number) => memory.u32(address) + (memory.pointerSize === 8 ? memory.i32(address + 4) * 2 ** 32 : 0);
+            return {
+                hwnd: memory.pointer(msg + at.hwnd), message: memory.u32(msg + at.message),
+                wParam: whole(msg + at.wParam), lParam: whole(msg + at.lParam), x: memory.i32(msg + at.x), y: memory.i32(msg + at.y),
+            };
+        };
+        /** What is left of a 64-bit value in a parameter of this ABI. */
+        const fits = (rig: GuestRig, value: number) => rig.memory.pointerSize === 8 ? value : value >>> 0;
+        const message = (rig: GuestRig, hwnd: number, number: number, wParam: number, lParam: number) =>
+            ({ hwnd, message: number, wParam: fits(rig, wParam), lParam: fits(rig, lParam), x: 0, y: 0 });
+        const post = (rig: GuestRig, ...args: number[]) => rig.call("PostMessageW", ...args);
+
+        test("a posted parameter keeps all of its bits", () => {
+            const rig = create(), hwnd = rig.window();
+            const values = [[5, 7], [0x1234_9abc_def0, 0x3_8000_0000], [0x8000_0000, 0x8000_0001], [-2, -1]] as const;
+            values.forEach(([wParam, lParam], i) => { expect(post(rig, hwnd, WM_USER + i, wParam, lParam)).toBe(1); });
+            values.forEach(([wParam, lParam], i) => { expect(next(rig)).toEqual(message(rig, hwnd, WM_USER + i, wParam, lParam)); });
+            expect(next(rig)).toBeNull();
+        });
+
+        test("parameters stay with their message when others leave the queue first", () => {
+            const rig = create(), kept = rig.window(), closed = rig.window(), high = 0x1_0000_0000;
+            post(rig, kept, WM_USER, high, 1);
+            post(rig, closed, WM_USER + 1, high * 2, 2);
+            post(rig, kept, WM_USER + 2, 3, high * 3);
+            rig.windows.postMessage(kept, WM_USER + 3, 4, 4);
+            post(rig, kept, WM_USER + 4, high * 5, 5);
+            expect(next(rig, WM_USER + 2, WM_USER + 2)).toEqual(message(rig, kept, WM_USER + 2, 3, high * 3));
+            rig.closeWindow(closed);
+            expect([next(rig), next(rig), next(rig)]).toEqual([
+                message(rig, kept, WM_USER, high, 1), message(rig, kept, WM_USER + 3, 4, 4), message(rig, kept, WM_USER + 4, high * 5, 5),
+            ]);
+        });
+
+        test("coordinates left of the origin stay negative in a message of the system", () => {
+            const rig = create(), hwnd = rig.window();
+            rig.windows.postMessage(hwnd, WM_USER, 0x8000_0000, 0xfff0_0010, -3, -16);
+            expect(next(rig)).toEqual({ ...message(rig, hwnd, WM_USER, 0x8000_0000, -0xf_fff0), x: -3, y: -16 });
+        });
+
+        test("a thread, every top-level window, or nobody", () => {
+            const rig = create(), windows = [rig.window(), rig.window()];
+            expect(rig.call("PostThreadMessageA", rig.me, WM_USER, 1, 2)).toBe(1);
+            expect(post(rig, 0, WM_USER + 1, 3, 4)).toBe(1);
+            expect([next(rig), next(rig)]).toEqual([message(rig, 0, WM_USER, 1, 2), message(rig, 0, WM_USER + 1, 3, 4)]);
+            expect(post(rig, 0xffff, WM_USER, 5, 6)).toBe(1);
+            expect([next(rig), next(rig)].map(m => m!.hwnd).sort()).toEqual(windows);
+            refused(rig, INVALID_WINDOW, "PostMessageA", 0x7777, WM_USER, 0, 0);
+            refused(rig, INVALID_THREAD, "PostThreadMessageW", 0x7777, WM_USER, 0, 0);
+            expect(next(rig)).toBeNull();
+        });
+    });
 
     describe("clipboard", () => {
         test("only a program that opened it can use it", () => {

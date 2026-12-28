@@ -38,7 +38,7 @@ export type GuestKernel = Pick<Scheduler,
     "createEvent" | "setEvent" | "resetEvent" | "pulseEvent" | "hasWaitersForHandle" |
     "createMutex" | "releaseMutex" | "createSemaphore" | "releaseSemaphore" |
     "registerCriticalSectionOwner" | "clearCriticalSectionOwner" | "getCriticalSectionOwner" |
-    "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">;
+    "wakeMessageWaiters" | "registerCsLockSemaphore" | "unregisterCsLockSemaphore" | "getCsLockSemaphore" | "handsSectionsOver">;
 
 export interface Guest {
     readonly memory: GuestMemory;
@@ -57,7 +57,9 @@ export const PARKED = Number.MIN_SAFE_INTEGER;
 /**
  * One exported function: its signature and its behaviour. The signature has a letter per argument,
  * a colon and the letter of the result:
- *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits.
+ *   p pointer or SIZE_T, h handle, u unsigned 32 bits (also BOOL), i signed 32 bits,
+ *   m WPARAM or LPARAM, which can be any 64 bits: the function gets the lower half and the upper
+ *     half as two parameters. The upper one is 0 on i386.
  * Win64 needs it. The upper half of a register is undefined for a 32-bit argument, and a handle is
  * returned sign-extended.
  */
@@ -69,7 +71,16 @@ export function ansiAndWide(name: string, signature: string, run: (wide: boolean
     return { [name + "A"]: [signature, run(false)], [name + "W"]: [signature, run(true)] };
 }
 
-/** Runs a shared function with `count` arguments read by `at`. The usual numbers of them take no array. */
+/** For each parameter of a shared function its letter, M for an upper half, and the argument that holds it. */
+export function parametersOf(signature: string): { letters: string; places: number[]; args: number; result: string } {
+    const [given, result] = signature.split(":") as [string, string];
+    const letters = given.replaceAll("m", "mM"), places: number[] = [];
+    let args = 0;
+    for (const letter of letters) places.push(letter === "M" ? args - 1 : args++);
+    return { letters, places, args, result };
+}
+
+/** Runs a shared function with `count` parameters read by `at`. The usual numbers of them take no array. */
 export function invokeShared<G extends Guest, Source>(
     run: SharedExport<G>[1], guest: G, count: number, at: (source: Source, index: number) => number, source: Source,
 ): number {
@@ -80,6 +91,7 @@ export function invokeShared<G extends Guest, Source>(
         case 3: return run(guest, at(source, 0), at(source, 1), at(source, 2));
         case 4: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3));
         case 5: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3), at(source, 4));
+        case 6: return run(guest, at(source, 0), at(source, 1), at(source, 2), at(source, 3), at(source, 4), at(source, 5));
         default: return run(guest, ...Array.from({ length: count }, (_, i) => at(source, i)));
     }
 }

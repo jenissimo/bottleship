@@ -12,6 +12,7 @@ import type { ThunkImplementation } from "../../../src/worker/core/thunking/thun
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
+import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { windows as windows32, type WindowInfo } from "../../../src/worker/modules/user32/shared-state";
 import { InputManager } from "../../../src/worker/runtime/input/input-manager";
 import { WindowManager } from "../../../src/worker/runtime/windowing/window-manager";
@@ -41,6 +42,7 @@ export interface GuestRig {
     readonly memory: GuestMemory;
     readonly kernel: GuestKernel;
     readonly me: number;
+    readonly windows: WindowManager;
     /** A kernel32 or user32 call of the first thread. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
     lastError(): number;
@@ -56,6 +58,14 @@ const HANDLERS32: Record<string, ThunkImplementation> = {
     ...heap32, ...sync, ...exports32(CLIPBOARD_EXPORTS, userGuest32),
     ...exports32({ ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS }),
 };
+
+/** One window class without a procedure, and all of the input of the host. */
+function desktop(threadId: () => number) {
+    const windowManager = new WindowManager();
+    windowManager.registerClass({ name: "Test", wndProc: 0, hInstance: 0, style: 0, hbrBackground: 0 });
+    return { windowManager, inputManager: new InputManager(windowManager, threadId) };
+}
+const newWindow = (windows: WindowManager, thread: number) => windows.createWindow("Test", "", 0, 0, 0, 0, 10, 10, 0, 0, 0, 0, thread);
 
 function i386(): GuestRig {
     const mem = new Uint8Array(0x20000), system = System.getInstance() as any;
@@ -79,6 +89,8 @@ function i386(): GuestRig {
         alloc, allocHeapBlock: alloc, getSize: (at: number) => blocks.get(at), free: (at: number) => blocks.delete(at),
     };
     system.process = { getCurrentMemory: () => mem, memory, v86: { cpu } };
+    const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
+    const handlers = { ...HANDLERS32, ...createMessageExports() };
     const espOf = (id: number) => 0x1000 + id * 0x100;
     const add = (id: number, state: ThreadState) => {
         threads.set(id, {
@@ -94,16 +106,16 @@ function i386(): GuestRig {
     const as = (id: number, name: string, args: number[]): number | undefined => {
         (sched as any).currentThreadId = id;
         const context = { eax: 0, ecx: 0, edx: 0, ebx: 0, esp: espOf(id), ebp: 0, esi: 0, edi: 0, eip: 0, eflags: 0x202 };
-        const result = HANDLERS32[name]!(context, mem, args.map(arg => arg >>> 0));
+        const result = handlers[name]!(context, mem, args.map(arg => arg >>> 0));
         if (typeof result === "number") return result >>> 0;
         const thunk = result as { blockedNoSwitch?: boolean; value: number };
         return thunk.blockedNoSwitch ? undefined : thunk.value >>> 0;
     };
-    let next = 0x8000, peers = 1, hwnd = 0x20000;
+    let next = 0x8000, peers = 1;
     add(1, ThreadState.RUNNING);
     (sched as any).currentThreadId = 1;
     return {
-        memory: memory32, kernel: sched, me: 1,
+        memory: memory32, kernel: sched, me: 1, windows,
         call(name, ...args) {
             const result = as(1, name, args);
             if (result === undefined) throw new Error(`${name} parked the first thread`);
@@ -127,12 +139,16 @@ function i386(): GuestRig {
             return { id, result: async () => value ?? (thread.state === ThreadState.READY ? thread.context!.eax >>> 0 : undefined) };
         },
         window() {
-            windows32.set(++hwnd, {
+            const hwnd = newWindow(windows, 1);
+            windows32.set(hwnd, {
                 handle: hwnd, title: "", style: 0, x: 0, y: 0, width: 10, height: 10, children: [], visible: true, wndProc: 0,
             } satisfies WindowInfo);
             return hwnd;
         },
-        closeWindow: window => { windows32.delete(window); },
+        closeWindow(hwnd) {
+            windows32.delete(hwnd);
+            windows.destroyWindow(hwnd);
+        },
         dispose() { windows32.clear(); },
     };
 }
@@ -145,9 +161,8 @@ function amd64(): GuestRig {
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, {} as System, handles);
     const threads = new Win64Threads(machine, handles, () => {});
-    const windows = new WindowManager();
-    const desktop = installWin64Desktop(machine, { windowManager: windows, inputManager: new InputManager(windows, () => machine.activeContext.tid) }, threads.guest, heap);
-    windows.registerClass({ name: "Test", wndProc: 0, hInstance: 0, style: 0, hbrBackground: 0 });
+    const screen = desktop(() => machine.activeContext.tid), windows = screen.windowManager;
+    const user = installWin64Desktop(machine, screen, threads.guest, heap);
     const { imports, memory } = machine;
     const words = (value: bigint) => new Uint8Array(new BigUint64Array([value]).buffer);
     const word = (value: number) => BigInt.asUintN(64, BigInt(value));
@@ -197,7 +212,7 @@ function amd64(): GuestRig {
     };
     threads.run();
     return {
-        memory, kernel: threads, me: main.tid,
+        memory, kernel: threads, me: main.tid, windows,
         call: (name, ...args) => Number(BigInt.asUintN(32, invoke(name, args.map(word)))),
         lastError: () => memory.u32(call.teb + 0x68n),
         data(bytes) {
@@ -212,10 +227,10 @@ function amd64(): GuestRig {
             await settle();
             return { id: memory.u32(id), result: async () => { await settle(); return job.result; } };
         },
-        window: () => windows.createWindow("Test", "", 0, 0, 0, 0, 10, 10, 0, 0, 0, 0, main.tid),
+        window: () => newWindow(windows, main.tid),
         closeWindow: hwnd => { windows.destroyWindow(hwnd); },
         dispose() {
-            desktop.dispose();
+            user.dispose();
             threads.dispose();
         },
     };
@@ -224,12 +239,11 @@ function amd64(): GuestRig {
 /** Call inside describe(): the i386 guest replaces singletons of the emulator. */
 export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
     preserveMemBinding();
-    const system = System.getInstance() as any, { scheduler, process } = system;
+    const system = System.getInstance() as any, { scheduler, process, windowManager, inputManager } = system;
     const live: GuestRig[] = [];
     afterAll(() => {
         for (const rig of live) rig.dispose();
-        system.scheduler = scheduler;
-        system.process = process;
+        Object.assign(system, { scheduler, process, windowManager, inputManager });
     });
     return ([["i386", i386], ["AMD64", amd64]] as const).map(([name, create]) => [name, () => {
         // One worker runs one program, so these are the state of the module.

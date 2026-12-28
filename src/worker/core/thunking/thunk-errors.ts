@@ -20,6 +20,7 @@ export const ERROR_NOACCESS = 998;
 export const ERROR_NOT_FOUND = 1168;
 export const ERROR_INVALID_WINDOW_HANDLE = 1400;
 export const ERROR_CLIPBOARD_NOT_OPEN = 1418;
+export const ERROR_INVALID_THREAD_ID = 1444;
 export const ERROR_NO_SYSTEM_RESOURCES = 1450;
 export const ERROR_TIMEOUT = 1460;
 

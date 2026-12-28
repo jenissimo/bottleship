@@ -1,7 +1,7 @@
 import { System } from "../../core/system";
 import type { X86Context } from "../../core/thunking/thunk-dispatcher";
 import { exports as heap } from "../../modules/kernel32/memory";
-import { windows } from "../../modules/user32/shared-state";
+import { windows as windowInfos } from "../../modules/user32/shared-state";
 import { Guest32 } from "../guest32";
 import type { UserGuest } from "./user-guest";
 
@@ -10,8 +10,10 @@ import type { UserGuest } from "./user-guest";
 const NO_REGISTERS = {} as X86Context;
 
 class UserGuest32 extends Guest32 implements UserGuest {
+    get windows() { return System.getInstance().windowManager; }
+
     isWindow(hwnd: number): boolean {
-        const window = windows.get(hwnd);
+        const window = windowInfos.get(hwnd);
         return window !== undefined && !window.pendingDestroy;
     }
 

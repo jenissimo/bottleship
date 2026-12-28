@@ -3,16 +3,17 @@ import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
 import { clientSizeFromWindowSize } from "../../modules/user32/window-geometry";
 import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
-import type { Message, QuitSource } from "../../runtime/windowing/message-queue";
+import type { QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Guest } from "../../winapi/guest";
 import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
+import { MSG, POST_EXPORTS, writeMessage } from "../../winapi/user32/messages";
 import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
 import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
 import type { UserGuest } from "../../winapi/user32/user-guest";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
-import { EXECUTE, WRITE, type Win64Memory } from "./memory";
+import { EXECUTE, WRITE } from "./memory";
 import { installWindowInput } from "./window-input";
 import { installWindowState } from "./window-state";
 import { installWindowGdi } from "./gdi";
@@ -21,7 +22,6 @@ import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
 import { defineShared } from "./shared";
 
-const MSG_SIZE = 48;
 const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16;
 const WM_SETCURSOR = 0x20;
 const WM_NCCREATE = 0x81, WM_NCDESTROY = 0x82, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
@@ -30,18 +30,6 @@ const CW_USEDEFAULT = -2147483648;
 export type Desktop = Pick<System, "windowManager" | "inputManager"> &
     Partial<Pick<System, "services" | "gdiContext" | "refreshHostView" | "fileSystem" | "requestReExec" | "isSelfImage" | "notifyWindowTitle" | "resourceProvider">>;
 type Procedure = (result: bigint) => Win64Result;
-
-function writeMessage(memory: Win64Memory, address: bigint, msg: Message): void {
-    const v = memory.view(address, MSG_SIZE, WRITE);
-    v.setBigUint64(0, BigInt(msg.hwnd), true);
-    v.setUint32(8, msg.message, true);
-    v.setBigUint64(16, BigInt(msg.wParam), true);
-    v.setBigInt64(24, BigInt(msg.lParam | 0), true);
-    v.setUint32(32, msg.time, true);
-    v.setInt32(36, msg.ptX, true);
-    v.setInt32(40, msg.ptY, true);
-    v.setUint32(44, 0, true);
-}
 
 /** The window manager owns handles, input routing and the queue. Guest procedure addresses stay 64-bit. */
 export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: Guest, heap: { freeGlobal(handle: bigint): boolean }) {
@@ -145,16 +133,16 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
     user("PostQuitMessage", c => {
         exits.set(memory.u32(c.teb + 0x48n), { exitCode: c.u32(0) });
     });
-    const guest: UserGuest = {
-        ...program, isWindow: hwnd => windows.getWindow(hwnd) !== undefined,
-        freeGlobal: handle => { heap.freeGlobal(BigInt(handle)); },
-    };
+    const guest: UserGuest = Object.assign(Object.create(program) as Guest, {
+        windows, isWindow: (hwnd: number) => windows.getWindow(hwnd) !== undefined,
+        freeGlobal: (handle: number) => { heap.freeGlobal(BigInt(handle)); },
+    });
     defineShared(imports, "user32.dll", guest, {
-        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS,
+        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS, ...POST_EXPORTS,
     });
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
-        const m = memory.view(c.arg(0), MSG_SIZE);
+        const m = memory.view(c.arg(0), MSG[8].size);
         const id = m.getUint32(8, true);
         if (id === WM_KEYDOWN || id === 0x104) {
             const hwnd = m.getUint32(0, true), vk = m.getUint32(16, true) & 0xff;
@@ -170,7 +158,7 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         return +(id === WM_KEYDOWN || id === 0x101 || id === 0x104 || id === 0x105);
     });
 
-    function retrieve(ptr: bigint, remove: boolean, min: number, max: number, tid: number): Win64Result {
+    function retrieve(ptr: number, remove: boolean, min: number, max: number, tid: number): Win64Result {
         const message = windows.peekMessage(remove, min, max, tid);
         if (!message) return 0;
         if (message.hitPending) {
@@ -260,14 +248,14 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, pro
         user("DefWindowProc" + suffix, c => c.u32(1) === 12 ? state.setText(c.u32(0), c.arg(3), wide)
             : defaultProc(c.u32(0), c.u32(1), c.arg(2), c.arg(3)));
         user("PeekMessage" + suffix, c => {
-            const ptr = c.arg(0);
-            if (!memory.valid(ptr, MSG_SIZE, WRITE)) return fail(c, 998);
+            const ptr = c.ptr(0);
+            if (!memory.valid(ptr, MSG[8].size, WRITE)) return fail(c, 998);
             input.poll();
             raw.poll();
             return retrieve(ptr, !!(c.u32(4) & 1), c.u32(2), c.u32(3), memory.u32(c.teb + 0x48n));
         });
         user("DispatchMessage" + suffix, c => {
-            const v = memory.view(c.arg(0), MSG_SIZE);
+            const v = memory.view(c.arg(0), MSG[8].size);
             const hwnd = v.getUint32(0, true), msg = v.getUint32(8, true);
             if (!hwnd || !windows.getWindow(hwnd)) return 0;
             const lp = v.getBigUint64(24, true);
