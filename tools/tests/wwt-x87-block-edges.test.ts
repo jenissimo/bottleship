@@ -24,11 +24,15 @@ const head = [
     0xd9, 0xc9,
 ];
 const edgeEnd = pc + head.length;
+const loop = pc + 4;
+/** A short loop looks at the deadline every 64 rounds. */
+const ROUNDS = 200;
 
 const programs = {
     exit: [...head, 0xff, 0xe0],
     fault: [...head, 0xdc, 0x03, 0xc3],
-    preempt: [...head, 0xdd, 0x17, 0x49, 0x75, 0x100 - (head.length + 5), 0xc3],
+    // fldz; fldz; loop: fstp st(0); fstp st(0); ..; fst qword [edi]; dec ecx; jnz loop
+    preempt: [0xd9, 0xee, 0xd9, 0xee, 0xdd, 0xd8, 0xdd, 0xd8, ...head, 0xdd, 0x17, 0x49, 0x75, 0x100 - (head.length + 9), 0xc3],
 };
 
 // The tail is reached through the dispatcher and reloads both values from the CPU struct.
@@ -127,11 +131,13 @@ for (const target of ["fast", "protected"] as const) {
 
         test(`${target} ${name}: canonical x87 state at scheduler preemption after a carried edge`, async () => {
             const reference = await fixture(target, cw, programs.preempt);
+            reference.view.setUint32(reference.cpu + reference.machine.abi.cpu.GPR + 4, ROUNDS, true);
             expect(reference.machine.run(reference.cpu, pc)).toBe(reference.machine.stopAddress);
             const uninterrupted = snapshot(reference.machine, reference.cpu);
 
             const { machine, cpu, view } = await fixture(target, cw, programs.preempt);
             const A = machine.abi.cpu;
+            view.setUint32(cpu + A.GPR + 4, ROUNDS, true);
             view.setUint32(cpu + A.PREEMPT_AT, 1, true);
             view.setUint32(machine.tickAddr, 100, true);
             let paused: [number, X87State] | undefined;
@@ -141,19 +147,18 @@ for (const target of ["fast", "protected"] as const) {
             };
             expect(machine.run(cpu, pc)).toBe(machine.yieldAddress);
             const atYield = expected(cw, first, product);
-            expect(paused).toEqual([pc, atYield]);
-            expect(view.getUint32(cpu + A.GPR + 4, true)).toBe(1);
+            expect(paused).toEqual([loop, atYield]);
+            expect(view.getUint32(cpu + A.GPR + 4, true)).toBeGreaterThan(0);
+            expect(view.getUint32(cpu + A.GPR + 4, true)).toBeLessThan(ROUNDS);
             expect(view.getBigUint64(dst, true)).toBe(bits(first));
 
             view.setUint32(cpu + A.PREEMPT_AT, 0x70000000, true);
             view.setUint32(machine.tickAddr, 0, true);
             machine.onPreempt = undefined;
-            expect(machine.run(cpu, pc)).toBe(machine.stopAddress);
+            expect(machine.run(cpu, loop)).toBe(machine.stopAddress);
             const resumed = snapshot(machine, cpu);
             expect(resumed).toEqual(uninterrupted);
-            expect(resumed.top).toBe(4);
-            expect(resumed.tag).toBe(0xf0);
-            expect(resumed.st.slice(4, 6)).toEqual([bits(first), bits(product)]);
+            expect(resumed).toEqual(atYield);
         });
     }
 }

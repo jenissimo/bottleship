@@ -165,7 +165,8 @@ for (const target of ["fast", "protected"] as const) {
         view.setBigInt64(src, value, true);
         cpu.mem8.set([0xdf, 0x2e, 0xe9, offset & 255, (offset >>> 8) & 255, 0, 0], pc);
         cpu.mem8.set([0x49, 0x75, 0xfd, 0xdf, 0x3f, 0xef], loop);
-        cpu.reg32[1] = 12;
+        // A short loop looks at the deadline every 64 rounds.
+        cpu.reg32[1] = 200;
         cpu.reg32[2] = 0x1234;
         cpu.reg32[4] = stack;
         cpu.reg32[6] = src;
@@ -190,7 +191,7 @@ for (const target of ["fast", "protected"] as const) {
         expect(finished).toBe(false);
         expect(view.getBigInt64(dst, true)).toBe(0n);
 
-        view.setUint32(budgetAddress, 1000, true);
+        view.setUint32(budgetAddress, 10_000, true);
         machine.onMiss = onMiss;
         cpu.main_loop();
         expect(finished).toBe(true);
