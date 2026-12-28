@@ -42,8 +42,8 @@ if (!(audit.imports > 0) || audit.unreadable > 0) {
 }
 
 if (audit.trapped > 0) {
-    console.log(`REGRESSION: ${audit.trapped} of ${audit.imports} imports are bound to the trap stub `
-        + `${audit.trapStub} — ${JSON.stringify(audit.byDll)}`);
+    console.log(`REGRESSION: ${audit.trapped} of ${audit.imports} imports are bound to a trap: `
+        + JSON.stringify(audit.byDll));
     for (const r of audit.rows) console.log(`  ${r.module} <- ${r.dll}:${r.name}`);
     process.exit(1);
 }

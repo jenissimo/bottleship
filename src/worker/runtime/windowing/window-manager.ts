@@ -613,10 +613,10 @@ export class WindowManager {
     }
 
     /** Clear active/foreground/focus slots when a top-level window is hidden and no successor exists. */
-    clearActiveWindow(hwnd: number): void {
+    clearActiveWindow(hwnd: number, moveFocus = true): void {
         if (this.activeHwnd === hwnd) this.activeHwnd = 0;
         if (this.foregroundHwnd === hwnd) this.setForegroundSlot(0);
-        if (this.focusHwnd === hwnd || this.isDescendantOf(this.focusHwnd, hwnd)) this.focusHwnd = 0;
+        if (moveFocus && (this.focusHwnd === hwnd || this.isDescendantOf(this.focusHwnd, hwnd))) this.focusHwnd = 0;
     }
 
     /** Focus window (GetFocus) — may be a child. */
@@ -661,8 +661,9 @@ export class WindowManager {
      * SetActiveWindow routes through activateTopLevelWindow, which posts the chain). Keeping
      * this silent preserves the existing flow (input-manager click-activate must not
      * double-post). The destroy-successor path posts its own chain via postActivationChain.
+     * Without `moveFocus` the caller moves the focus when the activation has settled.
      */
-    setActiveWindow(hwnd: number): number {
+    setActiveWindow(hwnd: number, moveFocus = true): number {
         const prevActive = this.activeHwnd;
         const win = this.windows.get(hwnd);
         // Child windows (WS_CHILD) can never be active — SetActiveWindow on a child is a no-op.
@@ -670,7 +671,7 @@ export class WindowManager {
         if (win && (win.style & WS_CHILD) === 0) {
             this.activeHwnd = hwnd;
             this.setForegroundSlot(hwnd);
-            this.focusHwnd = hwnd;
+            if (moveFocus) this.focusHwnd = hwnd;
             this.bringToTop(hwnd);
             for (const observer of this.activationObservers) observer(hwnd);
             Logger.log(LogCategory.SYSTEM, `WindowManager: active window changed 0x${prevActive.toString(16)} -> 0x${hwnd.toString(16)}`);
@@ -678,9 +679,14 @@ export class WindowManager {
         return prevActive;
     }
 
+    /** Sets the focus slot alone, for the one who sends WM_KILLFOCUS and WM_SETFOCUS itself. */
+    focusWindow(hwnd: number): void {
+        this.focusHwnd = hwnd;
+    }
+
     /**
-     * Faithful SetFocus: set the focus window (a CHILD is allowed). Sends WM_KILLFOCUS to
-     * the old focus and WM_SETFOCUS to the new one. Does NOT change the active/foreground
+     * Moves the focus (a CHILD is allowed) and POSTS WM_KILLFOCUS and WM_SETFOCUS, for changes
+     * that USER makes outside of a call of the program. Does NOT change the active/foreground
      * window. Returns the previous focus hwnd.
      */
     setFocus(hwnd: number): number {

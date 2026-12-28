@@ -86,9 +86,9 @@ export function parametersOf(signature: string): { letters: string; places: numb
 }
 
 /** Runs a shared function with `count` parameters read by `at`. The usual numbers of them take no array. */
-export function invokeShared<G extends Guest, Source>(
-    run: SharedExport<G>[1], guest: G, count: number, at: (source: Source, index: number) => number, source: Source,
-): number {
+export function invokeShared<G extends Guest, Source, Result = number>(
+    run: (guest: G, ...args: number[]) => Result, guest: G, count: number, at: (source: Source, index: number) => number, source: Source,
+): Result {
     switch (count) {
         case 0: return run(guest);
         case 1: return run(guest, at(source, 0));

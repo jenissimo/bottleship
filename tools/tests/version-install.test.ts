@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { expandInstallFile, verInstallFile } from "../../src/worker/modules/version-install";
 import { System } from "../../src/worker/core/system";
-import { buildVersionBlock } from "../../src/worker/core/version-block";
+import { peWithVersion } from "./helpers/pe-with-version";
 import { versionModule } from "../../src/worker/api/version.api";
 import { calculateStackCleanup } from "../../src/worker/api/types";
 import { buildHleModuleImage } from "../../src/worker/core/hle-module-image";
@@ -23,38 +23,6 @@ test("keeps ordinary uncompressed files byte-for-byte", () => {
     const input = Uint8Array.of(0x4d, 0x5a, 0x00);
     expect(expandInstallFile(input)).toBe(input);
 });
-
-function peWithVersion(ms: number, ls: number): Uint8Array {
-    const block = buildVersionBlock({
-        fixed: { fileVersionMS: ms, fileVersionLS: ls, productVersionMS: ms, productVersionLS: ls,
-            fileFlagsMask: 0x3f, fileFlags: 0, fileOS: 4, fileType: 2, fileSubtype: 0 },
-        strings: [],
-        translations: [{ lang: 0x0409, codePage: 0x04b0 }],
-    }, true);
-    const out = new Uint8Array(0x400);
-    const v = new DataView(out.buffer);
-    out[0] = 0x4d; out[1] = 0x5a; v.setUint32(0x3c, 0x40, true);
-    v.setUint32(0x40, 0x4550, true);
-    v.setUint16(0x44, 0x14c, true); v.setUint16(0x46, 1, true); v.setUint16(0x54, 224, true); v.setUint16(0x56, 0x2102, true);
-    const oh = 0x58;
-    v.setUint16(oh, 0x10b, true); v.setUint32(oh + 0x1c, 0x10000000, true);
-    v.setUint32(oh + 0x20, 0x1000, true); v.setUint32(oh + 0x24, 0x200, true);
-    v.setUint32(oh + 0x38, 0x2000, true); v.setUint32(oh + 0x3c, 0x200, true);
-    v.setUint32(oh + 0x5c, 16, true);
-    v.setUint32(oh + 0x60 + 2 * 8, 0x1000, true); v.setUint32(oh + 0x60 + 2 * 8 + 4, 0x100, true);
-    const section = oh + 224;
-    out.set([0x2e, 0x72, 0x73, 0x72, 0x63], section);
-    v.setUint32(section + 8, 0x200, true); v.setUint32(section + 12, 0x1000, true);
-    v.setUint32(section + 16, 0x200, true); v.setUint32(section + 20, 0x200, true);
-    v.setUint32(section + 36, 0x40000040, true);
-    const r = 0x200;
-    v.setUint16(r + 14, 1, true); v.setUint32(r + 16, 16, true); v.setUint32(r + 20, 0x80000018, true);
-    v.setUint16(r + 0x18 + 14, 1, true); v.setUint32(r + 0x18 + 16, 1, true); v.setUint32(r + 0x18 + 20, 0x80000030, true);
-    v.setUint16(r + 0x30 + 14, 1, true); v.setUint32(r + 0x30 + 16, 0x409, true); v.setUint32(r + 0x30 + 20, 0x48, true);
-    v.setUint32(r + 0x48, 0x1060, true); v.setUint32(r + 0x4c, block.length, true);
-    out.set(block, r + 0x60);
-    return out;
-}
 
 const OLD = peWithVersion(0x00010000, 0x00010000);
 const NEW = peWithVersion(0x00020000, 0x00010000);

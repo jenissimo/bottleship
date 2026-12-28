@@ -18,11 +18,15 @@ import {
     GOG_GALAXY_INTERFACES,
     GOG_GALAXY_RELEASES,
     GOG_GALAXY_SLOT_RETURNS,
+    gogGalaxyFactoryFor,
     gogGalaxyReleaseFor,
     resetGogGalaxyState,
+    selectedGogGalaxyLayouts,
 } from "../../src/worker/modules/galaxy/gog-sdk";
 import { GOG_GALAXY_API_EXPORTS, GOG_GALAXY_EXPORTS } from "../../src/worker/modules/galaxy/gog-exports";
 import { galaxyModule } from "../../src/worker/api/galaxy.api";
+import { Galaxy } from "../../src/worker/modules/galaxy";
+import { peWithVersion } from "./helpers/pe-with-version";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 
 /** GalaxyFactory generation — Galaxy.dll of Worms World Party (see gog-sdk.ts). */
@@ -66,7 +70,20 @@ const API_139_LAYOUTS: Record<string, number[]> = {
         1, 1, 0, 3, 4, 3, 3, 2, 1, 3, 3, 5, 2, 7, 1, 4, 2, 2,
     ],
 };
-const ALL_LAYOUTS = { ...FACTORY_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS };
+/** GalaxyFactory generation, SDK 1.100.2 — Galaxy.dll of DOOM 3 BFG Edition. */
+const FACTORY_1100_LAYOUTS: Record<string, number[]> = {
+    IGalaxy1100: [1, 1, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    IUser1100: [1, 0, 1, 1, 1, 4, 1, 3, 2, 2, 3, 5, 2, 2, 7, 1, 0, 2, 3, 0, 0, 2, 1],
+    IFriends1100: [1, 3, 0, 2, 0, 2, 4, 2, 3, 5, 3, 5, 3, 0, 2, 0, 2, 2, 1, 0, 2, 3, 5, 2, 7, 1, 3],
+    IMatchmaking1100: [1, 4, 1, 3, 3, 2, 2, 2, 2, 3, 2, 2, 4, 3, 2, 3, 2, 2, 3, 5, 4, 2, 7, 3, 5, 7, 4, 4, 9, 3, 3, 4, 6],
+    INetworking1100: [1, 6, 5, 2, 5, 1, 2],
+    IStats1100: [1, 2, 3, 3, 2, 2, 4, 5, 1, 1, 0, 0, 1, 3, 1, 3, 1, 0, 1, 3, 1, 1, 3, 5, 3, 4, 7, 3, 5, 1, 1, 4, 2, 2],
+    IUtils1100: [1, 3, 3, 1, 6, 1],
+    IStorage1100: [1, 3, 3, 1, 1, 1, 1, 0, 1, 3, 1, 2, 2, 4, 2, 3, 5, 2, 0, 1, 1],
+    ICustomNetworking1100: [1, 1, 2, 4, 2, 4, 4, 3],
+    IServerListenerRegistrar: [1, 2, 2],
+};
+const ALL_LAYOUTS = { ...FACTORY_LAYOUTS, ...FACTORY_1100_LAYOUTS, ...API_LAYOUTS, ...API_139_LAYOUTS };
 
 describe("GOG Galaxy vtable layouts", () => {
     for (const [name, args] of Object.entries(ALL_LAYOUTS)) {
@@ -117,6 +134,25 @@ describe("GOG Galaxy SDK releases", () => {
         expect(gogGalaxyReleaseFor(null).user).toBe("IUserFacade");
     });
 
+    test("GalaxyFactory hands out the IGalaxy of its release", () => {
+        const factory = (major: number, minor: number) => gogGalaxyFactoryFor({ major, minor, build: 0, revision: 0 });
+        expect(factory(1, 100)).toBe("IGalaxy1100");
+        expect(factory(1, 120)).toBe("IGalaxy1100");
+        expect(factory(1, 88)).toBe("IGalaxy");
+        expect(gogGalaxyFactoryFor(null)).toBe("IGalaxy");
+    });
+
+    // The two calls of a real 1.100 client that end the program over the older table: a stub
+    // that pops four arguments of three, and a slot past its end.
+    test("the slots a 1.100 client calls are the methods it means", () => {
+        expect(slot("IGalaxy1100", 2)).toEqual(["InitOverload3", 3]);
+        expect(slot("IGalaxy", 2)).toEqual(["InitOverload", 4]);
+        expect(slot("IGalaxy1100", 15)).toEqual(["GetListenerRegistrar", 0]);
+        expect(slot("IGalaxy1100", 17)).toEqual(["ProcessData", 0]);
+        expect(slot("IUser1100", 6)).toEqual(["SignIn6", 1]);
+        expect(slot("IStats1100", 25)[1]).toBe(4);
+    });
+
     test("every release names published interfaces", () => {
         for (const { user, apps, friends, stats, utils } of GOG_GALAXY_RELEASES) {
             for (const name of [user, apps, friends, stats, utils]) expect(GOG_GALAXY_INTERFACE_LAYOUTS[name]).toBeDefined();
@@ -139,7 +175,17 @@ describe("GOG Galaxy SDK releases", () => {
  * guest `strcmp`s the result unchecked — which is how a live boot died inside
  * `IApps::GetCurrentGameLanguage`. A slot dropping off this list is that bug returning.
  */
-const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: number }> = {
+const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: number; value?: number }> = {
+    // What the offline classes of 1.100.2 return where it is not a zero in EAX.
+    ...Object.fromEntries(["IUser1100_Slot10", "IUser1100_Slot20", "IFriends1100_Slot2", "IFriends1100_Slot5", "IFriends1100_Slot8",
+        "IFriends1100_Slot21", "IMatchmaking1100_Slot18", "IMatchmaking1100_Slot24", "IStats1100_Slot12", "IStats1100_Slot14",
+        "IStats1100_Slot18", "IStorage1100_Slot8", "IStorage1100_Slot12"].map((slot) => [slot, { kind: "str", text: "" }])),
+    ...Object.fromEntries(["IUser1100_Slot2", "IFriends1100_Slot16", "IMatchmaking1100_Slot6", "IMatchmaking1100_Slot12",
+        "IMatchmaking1100_Slot30", "IStorage1100_Slot15"].map((slot) => [slot, { kind: "sret", bytes: 8 }])),
+    IUser1100_Slot19: { kind: "int64" },
+    IStorage1100_Slot19: { kind: "int64" },
+    IStats1100_Slot3: { kind: "float" },
+    INetworking1100_Slot6: { kind: "value", value: -1 },
     // Struct by value: the one pushed argument is MSVC's hidden return buffer, and the
     // callee hands that pointer back in EAX.
     IUserFacade_GetGalaxyID: { kind: "sret", bytes: 8 },
@@ -177,7 +223,7 @@ const POINTER_SLOTS: Record<string, { kind: string; text?: string; bytes?: numbe
 };
 
 describe("GOG Galaxy slot return kinds", () => {
-    test("exactly the measured pointer-returning slots are declared", () => {
+    test("exactly the measured slots with an answer other than 0 are declared", () => {
         expect([...GOG_GALAXY_SLOT_RETURNS.keys()].sort())
             .toEqual(Object.keys(POINTER_SLOTS).sort());
     });
@@ -261,6 +307,31 @@ describe("GOG Galaxy exports", () => {
     });
 });
 
+describe("the Galaxy.dll that a bundle ships", () => {
+    afterEach(resetGogGalaxyState);
+
+    /** The layouts that the module takes after it has looked at this DLL. */
+    async function layoutsOf(minor: number, exports: readonly string[]) {
+        const module = new Galaxy();
+        const image = peWithVersion(0x10000 | minor, 0x20000, exports);
+        Object.assign(module, { ctx: { process: { loader: { readShippedDll: async () => ({ image, path: "C:\\GAME\\Galaxy.dll" }) } } } });
+        await module.prepareForBundle();
+        const { galaxy, user } = selectedGogGalaxyLayouts();
+        return { galaxy, user };
+    }
+
+    test("decides the layouts in both generations, by its exports and its version", async () => {
+        expect(await layoutsOf(100, Object.values(GOG_GALAXY_EXPORTS))).toMatchObject({ galaxy: "IGalaxy1100" });
+        expect(await layoutsOf(139, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade139" });
+        expect(await layoutsOf(152, Object.values(GOG_GALAXY_API_EXPORTS))).toMatchObject({ user: "IUserFacade" });
+    });
+
+    test("is not asked when it is the audio library of the same name", async () => {
+        const { galaxy, user } = selectedGogGalaxyLayouts();
+        expect(await layoutsOf(100, ["_glxInit@4"])).toEqual({ galaxy, user });
+    });
+});
+
 describe("GOG Galaxy listeners", () => {
     const AUTH = 7, ON_AUTH_FAILURE = 0x5000, NOT_AVAILABLE = 1;
     const originalRead = Mem.readUint32;
@@ -309,6 +380,20 @@ describe("GOG Galaxy listeners", () => {
         call("IListenerRegistrar_Unregister", AUTH, 0x110);
         expect(finish()).toBe(0);
         expect(calls.map((c) => c.thisPtr)).toEqual([0x100]);
+    });
+
+    test("the ProcessData of a 1.100 IGalaxy delivers its sign-in failure", () => {
+        const { calls, call, finish } = sdk();
+        call("IListenerRegistrar_Register", AUTH, 0x100);
+        call("IServerListenerRegistrar_Register", AUTH, 0x110);
+        call("IUser1100_SignIn6", 0);
+        expect(call("IGalaxy1100_ProcessData")).toMatchObject({ suspendedForCallback: true, stackCleanup: 0 });
+        expect(finish()).toBe(0);
+        expect(calls).toEqual([{ fn: ON_AUTH_FAILURE, args: [6], thisPtr: 0x100 }]);
+        call("IUser1100_SignIn6", 0);
+        call("IGalaxy1100_Shutdown");
+        expect(call("IGalaxy1100_ProcessData")).toBe(0);
+        expect(call("INetworking1100_Slot6", 0, 0)).toBe(0xffffffff);
     });
 
     test("nothing is delivered without a listener, or after Shutdown", () => {

@@ -156,7 +156,7 @@ const SCHEMAS = {
     kernel32Memory: stateKeys<Kernel32MemoryState>({ createdHeaps: true, nextCreatedHeapHandle: true, heapCompatibility: true, terminationOnCorruption: true, slabRanges: true, totalSlabBytes: true, nextSlabSize: true, virtualAllocRegions: true, decommittedPages: true, freeVirtualPages: true, vaFreeCache: true, vaProtectionTouched: true }),
     thunkGenerator: {
         state: stateKeys<ThunkGeneratorState>({ currentAddress: true, nextFunctionId: true, stubs: true, aliases: true, names: true, dataExports: true }),
-        stub: stateKeys<ThunkStub>({ address: true, dllName: true, functionName: true, functionId: true, argCount: true, stackCleanupBytes: true, absentDll: true, redirectedTo: true }),
+        stub: stateKeys<ThunkStub>({ address: true, dllName: true, functionName: true, functionId: true, argCount: true, stackCleanupBytes: true, absentDll: true, redirectedTo: true, unbound: true }),
     },
     resources: { state: stateKeys<ResourceProviderState>({ com: true, gdi: true, kernel: true, user: true, file: true, attributes: true, addressToHandle: true, handleToAddress: true, handleToPrimaryAddress: true, surfacePtrs: true, counters: true, freeCom: true, freeUser: true, freeFile: true, comGenerations: true, userGenerations: true }), kernelRecords: KERNEL_RECORDS },
     hypercallPage: stateKeys<HypercallState>({ registered: true, enabled: true, slabControlAddr: true, mutexMirrorAddr: true, eaglTokenCfgAddr: true, eventTable: true, flsAllocated: true, flsValues: true, flsCurrentTid: true, captureHwnd: true, suspendSlots: true, suspendTable: true, wasmStringWritersOff: true, tebStubsBound: true }),
@@ -219,7 +219,9 @@ export function registerCoreParticipants(): void {
         restore: (s) => restoreKernel32Memory(as<Kernel32MemoryState>(s)),
     });
     savestateParticipants.add({
-        id: 'thunk-generator', version: 1, order: 5, schema: schema(SCHEMAS.thunkGenerator),
+        id: 'thunk-generator', version: 2, order: 5, schema: schema(SCHEMAS.thunkGenerator),
+        // v2 added the traps of missing imports; an older session bound all of them to the shared one.
+        migrations: { 1: { schemaHash: '2673e673145253a5', migrate: s => s } },
         capture: () => save(process().thunkGenerator.captureState()),
         restore: (s) => process().thunkGenerator.restoreState(as<ThunkGeneratorState>(s)),
     });

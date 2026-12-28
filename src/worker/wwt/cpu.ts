@@ -1,7 +1,7 @@
 import { CPU_VIEW_OFFSETS as V, cpuViewsForBuffer } from "../core/cpu/cpu-views";
 import { decodeF80, F80_SIZE, FPU_ST_OFFSET } from "../core/fpu-helper";
 import { EmulatorConfig, VER_PLATFORM_WIN32_WINDOWS } from "../core/emulator-config-manager";
-import { GUEST_CPU_SIGNATURE, guestProcessorCount, setGuestProcessorCount } from "../core/guest-cpu-identity";
+import { GUEST_CPU_SIGNATURE, guestProcessorCount, setGuestCpuMhz, setGuestProcessorCount, WWT_CPU_MHZ } from "../core/guest-cpu-identity";
 import { loadWwtProvider, type WwtMachine } from "./cpu-provider";
 import type { BottleShipMachine } from "./machine";
 import { GuestProcessorClient } from "./processors/guest-processor-client";
@@ -12,7 +12,8 @@ import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { hostLearnsCalls, peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
+import { peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
+import { hostImprovesPeAot } from "./pe-aot-thread-count";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -106,6 +107,7 @@ export async function createWwtCpu(options: WwtCpuOptions): Promise<WwtCpu> {
     const machine = await loadWwtProvider(providerBase, memorySize, options.mode ?? options.flatRam);
     const processors = machine.wallClock ? options.processors ?? 1 : 1;
     setGuestProcessorCount(processors);
+    setGuestCpuMhz(WWT_CPU_MHZ);
     try {
         const cpuStateBase = machine.nativeAlloc(PAGE, PAGE);
         const hypercall = await installWwtHypercall(machine, memorySize, cpuStateBase, undefined, processors);
@@ -669,7 +671,7 @@ export class WwtCpu {
             // out of the cache key for the current image.
             const profile = defaultFast ? saved.filter(executable) : saved;
             if (this.peAotGeneration !== generation) return;
-            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostLearnsCalls());
+            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostImprovesPeAot());
             this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
             this.callRecorder?.watch(digest, base, base + size);
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);

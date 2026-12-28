@@ -7,7 +7,7 @@ import type { Process } from "../core/process";
 import type { ThunkImplementation } from "../core/thunking/thunk-dispatcher";
 import { Mem } from "../core/memory/mem-accessor";
 import { Logger, LogCategory } from "../core/logger";
-import { GUEST_CPU_MHZ, guestProcessorCount } from "../core/guest-cpu-identity";
+import { guestCpuMhz, guestProcessorCount } from "../core/guest-cpu-identity";
 import { System } from "../core/system";
 
 const STATUS_SUCCESS = 0;
@@ -60,7 +60,7 @@ function processorInformation(): Uint8Array {
     const out = new Uint32Array(guestProcessorCount() * 6);
     for (let i = 0; i < guestProcessorCount(); i++) {
         // Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState
-        out.set([i, GUEST_CPU_MHZ, GUEST_CPU_MHZ, GUEST_CPU_MHZ, 0, 0], i * 6);
+        out.set([i, guestCpuMhz(), guestCpuMhz(), guestCpuMhz(), 0, 0], i * 6);
     }
     return new Uint8Array(out.buffer);
 }

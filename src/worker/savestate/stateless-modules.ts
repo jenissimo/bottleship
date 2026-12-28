@@ -1,4 +1,5 @@
 export const STATELESS_MODULES: Readonly<Record<string, string>> = {
+    x3daudio1_7: 'X3DAudioCalculate reads and writes only the caller\'s structures; the handle is in guest memory',
     shlwapi: 'path, string and URL helpers that read and write only the caller\'s buffers',
     shfolder: 'SHGetFolderPath forwarder that answers from the fixed folder layout',
     psapi: 'answers from the process and module tables, which kernel32 and the loader own',

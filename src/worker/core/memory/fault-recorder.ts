@@ -70,8 +70,28 @@ export interface FaultRecord {
      *  `slotAddr` is -1 for the register form (`call reg`), where the target came from a
      *  register rather than a memory slot. */
     badCall?: { callSite: number; slotAddr: number; slotValue: number; operand: string };
+    /** The fault is a call to an import nothing answers: "dll:name". */
+    missingImport?: string;
     /** HOW control reached a wild EIP — see classifyWildTransfer. */
     transfer?: WildTransfer;
+}
+
+/** What the user is told when a call to an import nothing answers ends the program. */
+export const missingImportReason = (name: string): string => `The program called ${name}, which BottleShip does not implement`;
+
+const FAULT_NAMES: Record<number, string> = {
+    0x80000003: "breakpoint",
+    0xC0000005: "general protection fault",
+    0xC000001D: "illegal instruction",
+    0xC000008C: "array bound violation",
+    0xC0000094: "division by zero",
+    0xC0000095: "integer overflow",
+};
+
+/** What the user is told when nothing in the program handled this fault. A #PF records its own error code, not a status. */
+export function unhandledFaultReason(fault: Pick<FaultRecord, "errorCode" | "missingImport"> | null | undefined): string {
+    if (fault?.missingImport) return missingImportReason(fault.missingImport);
+    return `Unhandled ${FAULT_NAMES[fault?.errorCode ?? 0] ?? "access violation"}`;
 }
 
 const REG_NAMES = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"];

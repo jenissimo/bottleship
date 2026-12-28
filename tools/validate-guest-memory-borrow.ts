@@ -68,7 +68,6 @@ const LEGACY = new Map<string, number>([
     ["modules/user32/controls.ts", 2],
     ["modules/user32/dialog.ts", 5],
     ["modules/user32/message.ts", 4],
-    ["modules/user32/window.ts", 1],
 ]);
 
 /** Fixed Uint8Array access in WWT's own lifecycle, I/O and protected-mode leaves. */

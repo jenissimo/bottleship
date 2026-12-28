@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { faultrepModule } from "../../src/worker/api/faultrep.api";
 import { powrprofModule } from "../../src/worker/api/powrprof.api";
 import { shlwapiModule } from "../../src/worker/api/shlwapi.api";
-import { GUEST_CPU_MHZ, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
+import { guestCpuMhz, guestProcessorCount } from "../../src/worker/core/guest-cpu-identity";
 import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { Faultrep } from "../../src/worker/modules/faultrep";
@@ -30,7 +30,7 @@ describe("POWRPROF", () => {
         expect(call(powrprof, "CallNtPowerInformation", 11, 0, 0, OUT, size + 24)).toBe(0);
         const view = new DataView(mem.buffer, OUT);
         const record = Array.from({ length: 6 }, (_, i) => view.getUint32(i * 4, true));
-        expect(record).toEqual([0, GUEST_CPU_MHZ, GUEST_CPU_MHZ, GUEST_CPU_MHZ, 0, 0]);
+        expect(record).toEqual([0, guestCpuMhz(), guestCpuMhz(), guestCpuMhz(), 0, 0]);
         expect(mem[OUT + size]).toBe(0xcc);
     });
 

@@ -181,6 +181,16 @@ export function layoutAttributeEnds(buffers: readonly (GPUVertexBufferLayout | n
     });
 }
 
+/** The slots whose layout steps per instance, a bit each. */
+export function instanceStepSlots(buffers: Iterable<GPUVertexBufferLayout | null | undefined>): number {
+    let slots = 0, slot = 0;
+    for (const layout of buffers) {
+        if (layout?.stepMode === "instance") slots |= 1 << slot;
+        slot++;
+    }
+    return slots;
+}
+
 /**
  * Bytes a NON-indexed draw reads out of one slot: WebGPU's exact rule,
  * (firstVertex + vertexCount - 1) * arrayStride + <end of the last attribute>.

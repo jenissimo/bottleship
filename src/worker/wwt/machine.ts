@@ -3,8 +3,9 @@ import { WwtCompiler, WwtTranslationStackOverflow, type CodeWrites } from "./tra
 import { sha256Hex } from "../savestate/chunk-store";
 import { holdsPackedCode } from "./pe-aot";
 import { PeCallRecorder } from "./pe-call-targets";
-import { getPeAotFile, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
+import { getPeAotFile, joinSeeds, joinUsualTargets, missingSeeds, missingUsualTargets, notePeAotLookup, outgrewUsualTargets, peAotCacheKey, planPeAot, readPeAot, writePeAot } from "./pe-aot-cache";
 import { PeAotCompiler } from "./pe-aot-compiler";
+import { hostImprovesPeAot } from "./pe-aot-thread-count";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtWallClock } from "./wall-clock";
@@ -932,40 +933,41 @@ export class BottleShipMachine implements WwtMachine {
         const plan = planPeAot(cached?.seeds ?? null, profile, background);
         let layerModule: WebAssembly.Module | undefined;
         const baked = plan !== "use" ? await bundle?.read(key).catch(() => undefined) : undefined;
-        if (baked && planPeAot(baked.seeds, profile, false) === "use") {
+        const bakedPlan = planPeAot(baked?.seeds ?? null, profile, background);
+        if (baked && bakedPlan !== "rebuild" && (!cached || missingSeeds(baked.seeds, profile) < missingSeeds(cached.seeds, profile))) {
             layerModule = await WebAssembly.compile(baked.bytes).catch(() => undefined);
         }
-        if (!allowCompile && !layerModule) {
+        const inUse = layerModule ? baked! : plan === "rebuild" ? null : cached;
+        if (!allowCompile && !inUse) {
             onStatus?.({ phase: "fallback", reason: "ineligible" });
             return;
         }
+        const seeds = joinSeeds([...baked?.seeds ?? [], ...cached?.seeds ?? []], profile);
         const targets = joinUsualTargets(joinUsualTargets(baked?.usualTargets, cached?.usualTargets), learned);
-        notePeAotLookup(layerModule ? baked!.bytes : plan === "rebuild" ? null : cached!.bytes);
-        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges, usualTargets: targets,
+        notePeAotLookup(inUse?.bytes ?? null);
+        const request = { module: this.compiler.module, cacheId: this.compiler.cacheId, file, profile: seeds, guestLimit: this.guestLimit, codeWrites, inlineProfile: edges, usualTargets: targets,
             atomics: this.compiler.atomics, recordCalls: this.compiler.recordCalls, loadThreaded: this.loadThreadedCompiler };
         const store = async (wasm: Uint8Array<ArrayBuffer>) => {
-            await writePeAot(key, wasm, profile, targets);
+            await writePeAot(key, wasm, seeds, targets);
             await bundle?.record(key);
         };
         const refreshInBackground = () => {
-            const gain = missingSeeds(cached?.seeds ?? [], profile) + missingUsualTargets(cached?.usualTargets, learned);
+            const gain = missingSeeds(inUse?.seeds ?? [], profile) + missingUsualTargets(inUse?.usualTargets, learned);
             const refresh = this.peCompiler.refresh(request, key, store, gain);
             if (refresh) this.peAotWrites.push(refresh);
         };
         // A profiled runtime DLL can warm the cache for a future load. Never link
         // after returning to the guest, which may have already unmapped the DLL.
-        if (allowCompile === "background" && !layerModule && plan === "rebuild") {
+        if (allowCompile === "background" && !inUse) {
             this.translationStats.runtimePeDemand++;
             if (background && profile.length && !skipSignal?.aborted) refreshInBackground();
             onStatus?.({ phase: "fallback", reason: "skipped" });
             return;
         }
         let bytes: Uint8Array<ArrayBuffer>;
-        if (layerModule) {
-            bytes = baked!.bytes;
-        } else if (plan !== "rebuild") {
-            bytes = cached!.bytes;
-            void bundle?.record(key);
+        if (inUse) {
+            bytes = inUse.bytes;
+            if (!layerModule) void bundle?.record(key);
         } else {
             const start = performance.now();
             if (this.wallClock && typeof Worker !== "undefined") {
@@ -982,15 +984,15 @@ export class BottleShipMachine implements WwtMachine {
                 });
             } else {
                 onStatus?.({ phase: "compiling", startedAt: performance.timeOrigin + performance.now() });
-                bytes = this.compiler.translatePe(file, profile, this.guestLimit, guestMmio, !fullImage, codeWrites, edges, targets);
+                bytes = this.compiler.translatePe(file, seeds, this.guestLimit, guestMmio, !fullImage, codeWrites, edges, targets);
             }
             translateMs = performance.now() - start;
             translated = true;
             onStatus?.({ phase: "output" });
             if (!background) await store(bytes);
         }
-        const outdated = (!layerModule && plan === "use-and-refresh")
-            || (this.compiler.recordCalls && outgrewUsualTargets((layerModule ? baked : cached)?.usualTargets, learned));
+        const outdated = (layerModule ? bakedPlan === "use-and-refresh" && hostImprovesPeAot() : plan === "use-and-refresh")
+            || (this.compiler.recordCalls && outgrewUsualTargets(inUse?.usualTargets, learned));
         if (!translated && background && outdated) refreshInBackground();
         const source = translated ? "compiler" : "cache";
         onStatus?.({ phase: "finalizing", source });

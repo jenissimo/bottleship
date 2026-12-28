@@ -1796,7 +1796,11 @@ export class PELoader {
                     if (argCount === undefined) {
                         Logger.warn(LogCategory.SYSTEM, `[PE] Unknown arg count for ${dllName}:${name}${aliasTarget ? ` (aliased from ${dllNameRaw})` : ''}`);
                         loadDiagnostics.noteUnknownArgCount(dllName, name, aliasTarget ? dllNameRaw : null);
-                        if (trapsUnknownImport(f, aliasTarget !== null)) {
+                        const aliased = aliasTarget !== null;
+                        if (aliased || !this.thunkGenerator.canGenerateStub(name, { argCount, stackCleanupBytes, callingConvention })) {
+                            if (!trapsUnknownImport(f, aliased)) {
+                                throw new Error(`${dllNameRaw} has the variable ${name}, which BottleShip does not provide`);
+                            }
                             unknownFunctions.add(name.toLowerCase());
                             continue;
                         }
@@ -2063,10 +2067,9 @@ export class PELoader {
                 for (const func of functions) {
                     const funcKey = this.resolveImportName(dllName, func).toLowerCase();
                     if (unknownFunctions.has(funcKey)) {
-                        // Unknown function from aliased DLL — use trap stub
-                        this.thunkGenerator.writeTrapStub(this.memory);
-                        this.view.setUint32(iatAddr, this.thunkGenerator.getTrapStubAddress(), true);
-                        Logger.warn(LogCategory.SYSTEM, `[PE] Trap stub for unknown ${dllName}:${this.resolveImportName(dllName, func)}${aliasTarget ? ` (from alias ${dllNameRaw})` : ' (ordinal import with no table entry)'}`);
+                        const importName = this.resolveImportName(dllName, func);
+                        this.view.setUint32(iatAddr, this.thunkGenerator.bindUnboundImport(this.memory, dllName, importName), true);
+                        Logger.warn(LogCategory.SYSTEM, `[PE] Trap stub for unknown ${dllName}:${importName}${aliasTarget ? ` (from alias ${dllNameRaw})` : ''}`);
                     } else {
                         // Heap slab fast path: override IAT with inline x86 stub when available.
                         // Inline stub's fallback JMPs to the original OUT-trap stub. HEAP_ZERO
@@ -2284,9 +2287,8 @@ export class PELoader {
                         } else {
                             Logger.warn(LogCategory.SYSTEM,
                                 `[PE] Export not found in real DLL: ${dllName}:${funcName}`);
-                            // Use trap stub for missing exports
-                            this.thunkGenerator.writeTrapStub(this.memory);
-                            this.view.setUint32(iatAddr, this.thunkGenerator.getTrapStubAddress(), true);
+                            this.view.setUint32(iatAddr, this.thunkGenerator.bindUnboundImport(
+                                this.memory, dllName, this.resolveImportName(dllName, func)), true);
                         }
                         iatAddr += 4;
                     }
@@ -2397,7 +2399,6 @@ export class PELoader {
             return false;
         });
         if (trapped.size) {
-            this.thunkGenerator.writeTrapStub(this.memory);
             Logger.warn(LogCategory.SYSTEM,
                 `[PE] ${dllName}: ${trapped.size} import(s) without a known stack cleanup bound to the trap stub; ` +
                 `a call fails there instead of aborting the load`);
@@ -2412,7 +2413,8 @@ export class PELoader {
             if (stubAddress) {
                 this.view.setUint32(addr, stubAddress, true);
             } else if (trapped.has(importName)) {
-                this.view.setUint32(addr, this.thunkGenerator.getTrapStubAddress(), true);
+                this.view.setUint32(addr, this.thunkGenerator.bindUnboundImport(
+                    this.memory, dllName, this.resolveImportName(dllName, func)), true);
             } else {
                 Logger.warn(LogCategory.SYSTEM, `[PE] Failed to generate stub for ${dllName}:${this.resolveImportName(dllName, func)}`);
             }
