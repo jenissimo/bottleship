@@ -39,6 +39,15 @@ export class DirectPlay8Callbacks {
         this.queue.onSpace = () => { this.promote(); if (!this.closed) { this.onSpace?.(); this.session.resumeCallbacks(); } };
     }
     get pending(): number { return this.queue.size + this.waiting.length; }
+    openForSavestate(): string[] {
+        const out: string[] = [];
+        if (this.closed || this.closing) out.push('closing callbacks');
+        if (this.pending) out.push(`${this.pending} queued callback(s)`);
+        if (this.buffers.size) out.push(`${this.buffers.size} receive buffer(s) not returned`);
+        if (this.inlineReservation || this.reservedReceiveCount || this.nativeAdmissions.size || this.nativeTerminations.size) out.push('reserved callbacks');
+        if (this.retry) out.push('a callback retry');
+        return out;
+    }
     reserveNative(count: number, storageBytes: number): DirectPlayCallbackReservation | undefined {
         if (this.closed || this.waiting.length) return;
         return this.queue.executor.reserve(this.queue, count, storageBytes);

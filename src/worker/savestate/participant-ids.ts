@@ -32,6 +32,7 @@ export const PARTICIPANT_IDS = [
     'd3dxof',
     'winmm',
     'dplayx',
+    'dpnet',
     'dmusic',
     'binkw32',
     'openal',

@@ -1,7 +1,7 @@
 import type { Process } from "../../core/process";
 import { System } from "../../core/system";
 import { Mem } from "../../core/memory/mem-accessor";
-import { ModuleCallbackQueue, type ModuleCallbackTask, type ModuleCallbackInvocation } from "../../core/module-callback-queue";
+import { ModuleCallbackQueue, type ModuleCallbackTask, type ModuleCallbackInvocation, type SavedModuleCallbackQueue } from "../../core/module-callback-queue";
 import type { ThunkResult, X86Context } from "../../core/thunking/thunk-dispatcher";
 import { DPN } from "./constants";
 
@@ -14,6 +14,8 @@ interface Worker {
     queue: ModuleCallbackQueue; busy: boolean; stopping: boolean; ready: Promise<void>; started(): void;
     stopped: Promise<void>; finish(): void; observer?: Observer; context: number; notified: boolean; job?: Job; task?: ModuleCallbackTask;
 }
+export interface DirectPlayExecutorState { target: number; queues: SavedModuleCallbackQueue[] }
+/** @participant(dpnet) */
 const executors = new WeakMap<Process, DirectPlayCallbackExecutor>();
 
 /** One callback scheduling policy for every DirectPlay object in this process. */
@@ -265,6 +267,35 @@ export class DirectPlayCallbackExecutor {
         };
         try { next(); } catch { manager.abandonSuspendedFrame(frame); finish(); return DPN.GENERIC; }
         return { value: result(), suspendedForCallback: true, callbackId: first, stackCleanup: cleanup, skipStackCheck: true };
+    }
+    static existing(process: Process): DirectPlayCallbackExecutor | undefined {
+        const executor = executors.get(process);
+        return executor?.live ? executor : undefined;
+    }
+    openForSavestate(): string[] {
+        const out: string[] = [];
+        if (this.observer) out.push('an initialized thread pool');
+        if (this.explicit) out.push(`an explicit thread count of ${this.target}`);
+        if (this.transitionCount) out.push('a thread count change');
+        if (this.jobs.length || this.reservations.size) out.push(`${this.jobs.length} queued callback(s) and ${this.reservations.size} reservation(s)`);
+        if (this.activeThreads.size) out.push('a running callback');
+        const busy = this.workers.filter(w => w.busy || w.stopping).length;
+        if (busy) out.push(`${busy} busy worker thread(s)`);
+        if (this.workers.length !== this.target) out.push(`${this.workers.length} worker thread(s) for a count of ${this.target}`);
+        return out;
+    }
+    captureSavestate(): DirectPlayExecutorState {
+        const open = this.openForSavestate();
+        if (open.length) throw new Error(`DirectPlay callbacks are not idle: ${open.join(', ')}`);
+        return { target: this.target, queues: this.workers.map(w => w.queue.captureSavestate()) };
+    }
+    restoreSavestate(saved: DirectPlayExecutorState): void {
+        const open = this.openForSavestate();
+        if (open.length) throw new Error(`DirectPlay callbacks of the fresh session are not idle: ${open.join(', ')}`);
+        if (this.target !== saved.target || this.workers.length !== saved.queues.length) {
+            throw new Error(`DirectPlay callbacks: ${this.workers.length} worker thread(s) for ${saved.queues.length} saved`);
+        }
+        saved.queues.forEach((queue, i) => this.workers[i]!.queue.restoreSavestate(queue));
     }
     reset(): void {
         if (!this.live) return; this.live = false; this.generation++; this.removeReset();
