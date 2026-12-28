@@ -772,7 +772,13 @@ export function handleEditMessage(
             if (line < 0 || line >= lines.length) return 0;
             // First WORD of the buffer holds its capacity in chars (Win32 contract).
             const cap = Mem.readUint16(lParam) ?? 0;
-            const encoded = encodeAnsi(lines[line].text).subarray(0, cap);
+            const { text } = lines[line];
+            if (textWidth === 'wide') {
+                const length = Math.min(text.length, cap);
+                for (let i = 0; i < length; ++i) Mem.writeUint16(lParam + 2 * i, text.charCodeAt(i));
+                return length;
+            }
+            const encoded = encodeAnsi(text).subarray(0, cap);
             if (encoded.length > 0) Mem.writeBytes(lParam, encoded);
             return encoded.length;
         }

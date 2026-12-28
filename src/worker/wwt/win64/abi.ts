@@ -137,7 +137,8 @@ export class Win64Imports {
     }
 
     private readonly redirect = (call: Win64Call, cb: Win64Callback): bigint => {
-        if (!call.memory.valid(cb.address, 1, EXECUTE)) throw new Error("Invalid Win64 callback address");
+        // A window class can name DefWindowProc itself.
+        if (!this.handlers.has(cb.address) && !call.memory.valid(cb.address, 1, EXECUTE)) throw new Error("Invalid Win64 callback address");
         if (!this.returnThunk) this.returnThunk = this.thunk(c => {
             const frame = c.frames.pop();
             if (!frame || c.rsp !== frame.after) throw new Error("Unbalanced Win64 callback return");

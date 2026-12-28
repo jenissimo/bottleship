@@ -7,12 +7,13 @@ import { clearMciWndState } from '../msvfw32-mciwnd';
 import { clearAnimateState, isAnimateControlWindow, onAnimateShowWindow } from './animate-control';
 import { resetControlInteractionState } from './control-interaction';
 import { applyComboBoxClosedHeight } from './controls';
+import { applyDefaultSetText } from './dialog-control-messages';
 import { noteDialogOverlayCandidate } from './dialog-overlay';
 import { eraseHiddenWindowPixels, repaintDialogAfterContentChange, repaintDialogOverlayIfVisible, requestGuestDialogPaint } from './dialog-paint';
 import { hasPendingUpdate } from './paint-region';
 import { finalizeWindowDestroy, hasSystemControlChildren, isEffectivelyVisible, killWindowTimers, type WindowInfo } from './shared-state';
 import { syncWindowDCsToGeometry } from './window-dc-geometry';
-import { guestWndProcOf, post } from './window-guest';
+import { guestWndProcOf, post, procedureOf, subclass } from './window-guest';
 
 const WM_PAINT = 0x000F;
 const WS_CHILD = 0x40000000;
@@ -55,6 +56,7 @@ const screen: WindowScreen = {
         else if (hasPendingUpdate(window.handle)) paintChanged(window);
     },
 
+    rename: applyDefaultSetText,
     refresh: refreshHostView,
 };
 
@@ -62,6 +64,8 @@ class WindowGuest32 extends UserGuest32 implements WindowGuest {
     readonly screen = screen;
 
     receives(hwnd: number): boolean { return guestWndProcOf(hwnd) !== 0; }
+    procedureOf(window: WindowInfo, wide: boolean): number { return procedureOf(window, wide); }
+    subclass(window: WindowInfo, procedure: number): void { subclass(window, procedure); }
     allocate(size: number): number { return System.getInstance().process?.memory.alloc(size, 'HEAP', 'rw') ?? 0; }
     release(address: number): void { System.getInstance().process?.memory.free(address); }
     post = post;

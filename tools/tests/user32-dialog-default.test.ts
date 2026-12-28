@@ -10,6 +10,7 @@ import { createDialogExports } from "../../src/worker/modules/user32/dialog";
 import { dialogNeedsPointMouseRouting, getWindowVisualBounds } from "../../src/worker/modules/user32/dialog-overlay";
 import { createMessageExports } from "../../src/worker/modules/user32/message";
 import { activeDialogs, resetDialogPumps } from "../../src/worker/modules/user32/modal-dialog-state";
+import { resetDefWindowProcCache } from "../../src/worker/modules/user32/system-classes";
 import { armPaintTrace, clearPaintTrace, readPaintTrace } from "../../src/worker/modules/user32/paint-trace";
 import { hasPendingUpdate, invalidateWindow } from "../../src/worker/modules/user32/paint-region";
 import { windows } from "../../src/worker/modules/user32/shared-state";
@@ -19,7 +20,7 @@ import { WindowManager } from "../../src/worker/runtime/windowing/window-manager
 import { endThreadWindows } from "../../src/worker/winapi/user32/destroy";
 import { progress, waitOn } from "./helpers/progress-wait";
 
-const WM_SIZE = 5, WM_PAINT = 0xf, WM_CLOSE = 0x10, WM_QUERYOPEN = 0x13, WM_INITDIALOG = 0x110, WM_COMMAND = 0x111, WM_SYSCOMMAND = 0x112;
+const WM_SIZE = 5, WM_SETTEXT = 0xc, WM_GETTEXT = 0xd, WM_PAINT = 0xf, WM_CLOSE = 0x10, WM_QUERYOPEN = 0x13, WM_INITDIALOG = 0x110, WM_COMMAND = 0x111, WM_SYSCOMMAND = 0x112;
 const SC_MINIMIZE = 0xf020, SC_CLOSE = 0xf060, SC_RESTORE = 0xf120;
 const WS_POPUP = 0x80000000, WS_VISIBLE = 0x10000000, WS_MINIMIZE = 0x20000000, WS_DISABLED = 0x08000000;
 const IDCANCEL = 2, DWLP_MSGRESULT = 0, DLGPROC = 0x401000, TEMPLATE = 0x100, MSG = 0x200, FRAME = 7, THREAD = 1;
@@ -56,7 +57,7 @@ function call(name: string, ...args: number[]): number {
 const until = waitOn(progress("messages of the dialog", () => heard.length));
 const reached = (what: string, condition: () => boolean) => until(() => { returned = answer() ?? returned; return condition(); }, what);
 
-function open(name: "DialogBoxIndirectParamA" | "CreateDialogIndirectParamA", owner = 0): number {
+function open(name: "DialogBoxIndirectParamA" | "DialogBoxIndirectParamW" | "CreateDialogIndirectParamA" | "CreateDialogIndirectParamW", owner = 0): number {
     const view = new DataView(mem.buffer);
     view.setUint32(TEMPLATE, (WS_POPUP | WS_VISIBLE) >>> 0, true);
     view.setInt16(TEMPLATE + 14, 100, true);
@@ -109,6 +110,7 @@ afterEach(() => {
     armPaintTrace(false);
     clearPaintTrace();
     resetDialogPumps();
+    resetDefWindowProcCache();
     resetPostedActivations();
     for (const { hwnd } of system.windowManager.getAllWindows()) {
         windows.delete(hwnd);
@@ -227,6 +229,43 @@ test("a modeless dialog gets the default from DispatchMessage and SendMessage", 
     call("SendMessageA", dialog, WM_CLOSE, 0, 0);
     expect(windows.has(dialog)).toBe(true);
     expect(system.windowManager.getMessage(THREAD)).toMatchObject({ hwnd: dialog, message: WM_COMMAND, wParam: IDCANCEL });
+});
+
+test("a dialog keeps the text that its procedure declines, and its procedure can be replaced", () => {
+    // A lower address would be the number of a resource.
+    mem = new Uint8Array(0x20000);
+    const freed: number[] = [], DEF_DLG_PROC = 0x700000, GWLP_WNDPROC = -4;
+    Object.assign(system.process as object, { v86: { mem8: mem }, memory: { alloc: () => 0x11000, free: (address: number) => freed.push(address) } });
+    (system.process as { dispatcher: object }).dispatcher = {
+        ...(system.process as { dispatcher: object }).dispatcher,
+        thunkGenerator: { getExportAddress: (name: string) => name === "user32:defdlgproca" ? DEF_DLG_PROC : undefined },
+    };
+    const dialog = open("CreateDialogIndirectParamA"), text = 0x10000, buffer = 0x10100, DWLP_DLGPROC = 4;
+    mem.set([0x4f, 0x6b], text);
+    expect(call("SetWindowTextA", dialog, text)).toBe(1);
+    expect(windows.get(dialog)!.title).toBe("Ok");
+    expect(call("GetWindowTextA", dialog, buffer, 8)).toBe(2);
+    expect([...mem.subarray(buffer, buffer + 3)]).toEqual([0x4f, 0x6b, 0]);
+    expect(heard.map(([message]) => message)).toEqual([WM_SETTEXT, WM_GETTEXT]);
+
+    expect(call("SetWindowLongA", dialog, DWLP_DLGPROC, 0x402000)).toBe(DLGPROC);
+    expect(windows.get(dialog)!.wndProc).toBe(0x402000);
+    // What the program calls when it takes the place of DefDlgProc.
+    expect(call("SetWindowLongA", dialog, GWLP_WNDPROC, 0x403000)).toBe(DEF_DLG_PROC);
+    expect(call("SetWindowLongA", dialog, DWLP_DLGPROC, 0x404000)).toBe(0x402000);
+    expect(call("GetWindowLongA", dialog, GWLP_WNDPROC)).toBe(0x403000);
+    expect(call("IsWindowUnicode", dialog)).toBe(0);
+    for (const name of ["DialogBoxIndirectParamW", "CreateDialogIndirectParamW"] as const) {
+        const wide = open(name);
+        expect(call("IsWindowUnicode", wide)).toBe(1);
+        freed.length = 0;
+        expect(call("SetWindowTextA", wide, text)).toBe(1);
+        expect(freed).toEqual([0x11000]);
+        expect(call("GetWindowTextA", wide, buffer, 8)).toBe(2);
+        expect(freed).toEqual([0x11000, 0x11000]);
+        expect(call("DefDlgProcW", wide, WM_GETTEXT, 8, buffer)).toBe(2);
+        expect([...mem.subarray(buffer, buffer + 6)]).toEqual([0x4f, 0, 0x6b, 0, 0, 0]);
+    }
 });
 
 test("a dialog procedure answers through DWLP_MSGRESULT", () => {

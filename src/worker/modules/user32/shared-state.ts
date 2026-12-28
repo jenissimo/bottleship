@@ -34,6 +34,12 @@ export interface WindowInfo {
     visible: boolean;
     wndProc: number;
     userData?: number;
+    /** The upper half of GWLP_USERDATA, only for a 64-bit program. */
+    userDataUpper?: number;
+    /** The module that CreateWindowEx got. Without it the one of the class stands in. */
+    hInstance?: number;
+    /** Set when the program has replaced the procedure: whether it did so with the W function. */
+    unicode?: boolean;
     /** lpParam from CreateWindowEx, retained for lifecycle diagnostics. Frameworks such as
      * Delphi attach the owning object during WM_NCCREATE through this value. */
     createParam?: number;
@@ -1076,7 +1082,7 @@ export const WINDOW_INFO_FIELDS = {
     wndProcSubclassed: 'save', createSyncVisibleDelivered: 'save', sizeMovePending: 'save', createSyncActivationDelivered: 'save',
     activationDelivered: 'save', dialogInitInProgress: 'transient', createInProgress: 'transient',
     pendingDestroy: 'save', overlayOnFlipScreen: 'save', lastOverlayFillBounds: 'host',
-    guestValidatedPaint: 'host',
+    guestValidatedPaint: 'host', userDataUpper: 'transient', hInstance: 'transient', unicode: 'transient',
 } as const satisfies Record<keyof WindowInfo, FieldPolicy>;
 
 export const LIST_CONTROL_FIELDS = {
