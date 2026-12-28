@@ -29,6 +29,7 @@ import { hypercallDataManager } from "../core/cpu/hypercall-data";
 import { LARGE_IO_TRACE_ENABLED, traceLargeRead } from "../core/diagnostics/large-io-trace";
 import { ensureNativeQsort } from "./crt-qsort";
 import { fillStatStruct, STAT32_OFFSETS } from "./crt-vc9-io";
+import { commitClosedFile } from "./crt-path";
 import { unixTimeOf } from "../runtime/filesystem/file-time";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
 import { CaptureRefusal } from "../savestate/object-codecs";
@@ -831,6 +832,7 @@ export class Crtdll implements IModule {
             this.setErrno(9);
             return -1;
         }
+        commitClosedFile(this.fds.get(fd)!);
         this.fds.delete(fd);
         return 0;
     }
