@@ -84,7 +84,7 @@ const LIMIT_K = 1 - LIMIT_T;
 // audio-engine.ts verifies the echo and logs loudly on a mismatch or timeout,
 // because a cache hit that silently skips this whole file is worse than a version
 // bump you forgot: the failure otherwise looks identical to "nothing is wrong".
-const WORKLET_MODULE_VERSION = 16;
+const WORKLET_MODULE_VERSION = 17;
 
 // Discontinuity detector threshold: |s[n]−s[n−1]| above this between adjacent
 // output samples counts as a click/splice candidate.
@@ -792,7 +792,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
       // For streaming sources, read write cursor once per process() call
       // writeCursorFrame = boundary up to which data has been written by the app
       const writeCursorBytes = isStreaming ? Atomics.load(ctrl, CTRL_WRITE_CURSOR) : 0;
-      const writeCursorFrame = isStreaming ? Math.floor(writeCursorBytes / blockAlign) : 0;
+      const writeCursorFrame = isStreaming ? Math.floor(writeCursorBytes / blockAlign) % totalFrames : 0;
       const lead = (writeCursorFrame - Math.floor(pos) % totalFrames + totalFrames) % totalFrames;
       // This block takes a looping stream past the app's last byte, into the lap before it.
       const overrun = isStreaming && !streamingHold && lead > 0 && lead <= frames * rate;
@@ -824,6 +824,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         leftGain = 1;
         rightGain = 1;
       }
+      // Looked up once: a lookup for each sample costs a third of the time of a 48 kHz source.
+      const first = target[0], second = targetChannels > 1 ? target[1] : first;
 
       // A looping dsound buffer whose guest stopped refilling it keeps mixing the stale
       // ring — that is the documented looping behavior: DirectSound tracks only the play
@@ -873,9 +875,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         // Output silence (don't advance pos) until app writes more data
         let availableFrames = 0;
         if (streamingHold) {
-          const playFrame = Math.floor(pos) % totalFrames;
-          // Check if we've caught up: available = (write - play + total) % total
-          availableFrames = (writeCursorFrame - playFrame + totalFrames) % totalFrames;
+          availableFrames = writeCursorFrame - Math.floor(pos);
+          if (availableFrames < 0) availableFrames += totalFrames;
           if (availableFrames === 0) {
             // Play position caught up to write cursor — no more data this block.
             if (i === 0) starvedBlocks++; else underrunMid++;
@@ -897,9 +898,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           }
         }
 
-        const frameIndex = Math.floor(pos);
-        const frac = pos - frameIndex;
-        const wrappedFrame = isCircular ? frameIndex % totalFrames : frameIndex;
+        const wrappedFrame = Math.floor(pos); // the loops above have brought it into the data
+        const frac = pos - wrappedFrame;
 
         // The sinc window must not read past a holding stream's frontier.
         let sincMode = SINC_OFF;
@@ -959,10 +959,8 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
             let nextFrame = wrappedFrame + 1;
             if (streamingHold && availableFrames === 1) {
               nextFrame = wrappedFrame; // interpolation cannot read beyond the producer's frontier
-            } else if (isCircular) {
-              nextFrame = nextFrame % totalFrames;
-            } else {
-              nextFrame = Math.min(nextFrame, totalFrames - 1);
+            } else if (nextFrame === totalFrames) {
+              nextFrame = isCircular ? 0 : wrappedFrame;
             }
             const byteOffNext = CTRL_BLOCK_BYTES + (nextFrame * blockAlign) + (srcCh * bytesPerSample);
 
@@ -992,8 +990,13 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           const contrib = fadeIn > 0 ? sample * gain * (1 - fadeIn / CONCEAL_FADE_FRAMES) : sample * gain;
           const ca = contrib < 0 ? -contrib : contrib;
           if (ca > srcPeak) srcPeak = ca;
-          target[ch][i] += contrib;
-          if (ch === 0) concealLast0 = contrib; else if (ch === 1) concealLast1 = contrib;
+          if (ch === 0) {
+            first[i] += contrib;
+            concealLast0 = contrib;
+          } else if (ch === 1) {
+            second[i] += contrib;
+            concealLast1 = contrib;
+          } else target[ch][i] += contrib;
         }
 
         if (fadeIn > 0) fadeIn--;
