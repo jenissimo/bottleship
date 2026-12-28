@@ -168,6 +168,17 @@ const ucrtFunctions: FunctionDescriptor[] = [
     makeFunc("__std_exception_destroy", 1, { returnType: "void" }),
     makeFunc("__std_terminate", 0, { returnType: "void" }),
     makeFunc("__std_type_info_destroy_list", 1, { returnType: "void" }),
+    makeFunc("__std_type_info_name", 2),
+    makeFunc("__std_type_info_hash", 1),
+    makeFunc("__std_type_info_compare", 2),
+    makeFunc("__vcrt_InitializeCriticalSectionEx", 3),
+    makeFunc("__vcrt_GetModuleFileNameW", 3),
+    makeFunc("__vcrt_GetModuleHandleW", 1),
+    makeFunc("__vcrt_LoadLibraryExW", 3),
+    makeFunc("__RTCastToVoid", 1),
+    makeFunc("__telemetry_main_invoke_trigger", 1, { returnType: "void" }),
+    makeFunc("__telemetry_main_return_trigger", 1, { returnType: "void" }),
+    makeFunc("__report_gsfailure", 0, { returnType: "void" }),
 ];
 
 export const msvcrtModule: ModuleDescriptor = {

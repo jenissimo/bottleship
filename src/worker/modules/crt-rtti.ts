@@ -254,6 +254,14 @@ export function registerRttiExports(
         return result;
     };
 
+    // void* __cdecl __RTCastToVoid(void *pv) — dynamic_cast<void*>, the complete object.
+    exports['__RTCastToVoid'] = (_ctx, mem, args) => {
+        const inptr = args[0] >>> 0;
+        if (!inptr) return 0;
+        const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+        return locateCompleteObject(mem, dv, inptr, getCompleteObjectLocator(mem, dv, inptr)) || host.throwBadTypeid();
+    };
+
     // type_info& __cdecl __RTtypeid(void *pv) — the typeid() operator on a polymorphic
     // (has-a-vtable) expression. pv's vtable[-1] slot is the RTTICompleteObjectLocator;
     // its pTypeDescriptor (+12) IS a type_info* (TypeDescriptor and type_info share layout:

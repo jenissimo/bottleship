@@ -68,6 +68,8 @@ import { ensureNativeEHProlog } from "./crt-eh-prolog";
 import { registerRttiExports, demangleTypeInfoName } from "./crt-rtti";
 import { registerUcrtExports } from "./crt-ucrt";
 import { GUEST_LOCK_SIZE, initGuestLock } from "./crt-guest-lock";
+import { registerVcruntimeExports } from "./crt-vcruntime";
+import { resolveHleExportAddress } from "../core/thunking/export-resolver";
 import { invokeGuestVoidChain, readFunctionPointerTable } from "./crt-callback-chain";
 import { CrtEnvironment, readWideEnvironmentString, type CrtEnvironmentState } from "./crt-environment";
 import { savestateParticipants, savestatesEnabled, stateKeys, type FieldPolicy } from "../savestate/participant";
@@ -1082,6 +1084,13 @@ export class Msvcrt implements IModule {
             commandLineAddr: () => this.acmdlnAddr,
             newHandler: () => this.newHandlerPtr >>> 0,
             setNewMode: (mode) => { const prev = this.newMode; this.newMode = mode; return prev; },
+        });
+        registerVcruntimeExports(exports, {
+            malloc: (n) => this.malloc(n),
+            readCString: (p, max) => this.readCString(p, max),
+            writeCString: (p, v) => this.writeCString(p, v),
+            terminateProcess: (c, r) => this.terminateProcess(c, r),
+            kernel32Export: (name) => resolveHleExportAddress(this.process.dispatcher, "kernel32", name),
         });
         registerVc9SetjmpExports(exports, { process: this.process });
         registerLegacyCrtStringExports(exports);

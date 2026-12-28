@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { demangleTypeInfoName, getCompleteObjectLocator, rtDynamicCast } from "../../src/worker/modules/crt-rtti";
+import { demangleTypeInfoName, getCompleteObjectLocator, registerRttiExports, rtDynamicCast } from "../../src/worker/modules/crt-rtti";
 
 describe("crt-rtti re-exports", () => {
     test("demangleTypeInfoName is re-exported from msvc-demangle", () => {
@@ -177,6 +177,13 @@ describe("rtDynamicCast — multiple inheritance", () => {
     test("cross-cast B1* -> B2* lands on the sibling subobject", () => {
         const { b, tdB1, tdB2, obj } = buildMi();
         expect(cast(b, obj, tdB1, tdB2)).toBe(obj + 8);
+    });
+
+    test("dynamic_cast<void*> gives the complete object from any subobject", () => {
+        const { b, obj } = buildMi();
+        const exports: Record<string, any> = {};
+        registerRttiExports(exports, { throwBadCast: () => ({ value: 0 }), throwBadTypeid: () => ({ value: 0 }) });
+        expect([0, obj, obj + 8].map((p) => exports["__RTCastToVoid"]({}, b.mem, [p]))).toEqual([0, obj, obj]);
     });
 
     test("downcast fails to unrelated type", () => {
