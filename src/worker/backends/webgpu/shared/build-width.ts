@@ -4,21 +4,22 @@
  * A driver compiles shaders side by side as long as there are processors for them. But one that keeps
  * them under a lock (NVIDIA's does it when its shader cache on disk is full) only takes longer over
  * each, and a synchronous build then waits for all of those ahead of it. So the width doubles, and stays
- * doubled only if the builds do not take longer for it.
+ * doubled only if the shaders do not take longer for it.
  */
 
 const LEAST = 2, MOST = 8;
 /** Builds to judge a width by. */
-const ENOUGH = 12;
+const ENOUGH = 24;
 /** Below this the browser had the shaders in its cache, and the driver nothing to do. */
-const COMPILED_FROM_MS = 15;
-/** One after another, twice as many take twice as long. */
-const LONGER = 1.5;
+const COMPILED_FROM_MS = 8;
+/** One after another, twice as many take twice as long. Side by side on busy processors it was up to 1.45 times. */
+const LONGER = 1.7;
 
 export class BuildWidth {
+    /** The widths that were tried, and the usual time of a shader at each. */
+    readonly tried: [width: number, ms: number][] = [];
     private width = LEAST;
     private times: number[] = [];
-    private narrower = 0;
     private settled: boolean;
     private readonly most: number;
 
@@ -30,19 +31,19 @@ export class BuildWidth {
 
     get value(): number { return this.width; }
 
-    /** A build took `ms`; `width` is what it was when the build started. */
-    built(ms: number, width: number): void {
-        if (this.settled || width !== this.width || ms < COMPILED_FROM_MS) return;
-        if (this.times.push(ms) < ENOUGH) return;
-        const usual = this.times.sort((a, b) => a - b)[ENOUGH >> 1]!;
+    /**
+     * A build took `ms`, in which the driver compiled `shaders` that it did not know. Pipelines differ in
+     * how many that are, the later ones need fewer. `width` is what it was when the build started.
+     */
+    built(ms: number, shaders: number, width: number): void {
+        const each = ms / shaders;
+        if (this.settled || width !== this.width || shaders === 0 || each < COMPILED_FROM_MS) return;
+        if (this.times.push(each) < ENOUGH) return;
+        const usual = Math.round(this.times.sort((a, b) => a - b)[ENOUGH >> 1]!), narrower = this.tried.at(-1)?.[1] ?? Infinity;
         this.times = [];
-        if (this.narrower > 0 && usual > LONGER * this.narrower) {
-            this.width = Math.max(LEAST, this.width >> 1);
-            this.settled = true;
-            return;
-        }
-        this.narrower = usual;
-        this.settled = this.width === this.most;
-        this.width = Math.min(this.most, this.width * 2);
+        this.tried.push([width, usual]);
+        const tooWide = usual > LONGER * narrower;
+        this.settled = tooWide || width === this.most;
+        this.width = tooWide ? Math.max(LEAST, width >> 1) : Math.min(this.most, width * 2);
     }
 }

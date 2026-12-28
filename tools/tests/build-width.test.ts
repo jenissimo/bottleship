@@ -5,8 +5,9 @@ import { BuildWidth } from "../../src/worker/backends/webgpu/shared/build-width"
 /** Builds until nothing changes any more; `cost` is what a build takes at a width. */
 function widths(processors: number, cost: (width: number, build: number) => number): number[] {
     const width = new BuildWidth(processors), seen = [width.value];
-    for (let i = 0; i < 200; i++) {
-        width.built(cost(width.value, i), width.value);
+    for (let i = 0; i < 300; i++) {
+        // A build that brings two shaders takes twice as long.
+        width.built((1 + i % 2) * cost(width.value, i), 1 + i % 2, width.value);
         if (seen.at(-1) !== width.value) seen.push(width.value);
     }
     return seen;
@@ -26,11 +27,15 @@ test("a driver that takes one shader after another gets no more than two", () =>
     expect(widths(24, (width, i) => varied(500 * width, i))).toEqual([2, 4, 2]);
     // And one that stops at four of them.
     expect(widths(24, (width) => 130 * Math.max(1, width / 4))).toEqual([2, 4, 8, 4]);
+    // Processors that share their caches and their clock are no reason to go back.
+    expect(widths(24, (width) => 130 * (width === 8 ? 1.45 : 1))).toEqual([2, 4, 8]);
 });
 
-test("shaders from the browser's cache, and builds of an earlier width, say nothing", () => {
+test("shaders that the browser or the driver knows, and builds of an earlier width, say nothing", () => {
     expect(widths(24, () => 3)).toEqual([2]);
     const width = new BuildWidth(24);
-    for (let i = 0; i < 100; i++) width.built(100, 4);
+    for (let i = 0; i < 100; i++) width.built(100, 1, 4);
+    for (let i = 0; i < 100; i++) width.built(100, 0, 2);
     expect(width.value).toBe(2);
+    expect(width.tried).toEqual([]);
 });

@@ -72,8 +72,9 @@ export interface PipelineLibraryStats {
     known: number;
     /** Those only the bundle knew. */
     bundled: number;
-    /** How many are built at a time. */
+    /** How many are built at a time, and what a new shader took at the widths tried before. */
     width: number;
+    widths: ReadonlyArray<readonly [width: number, ms: number]>;
     built: number;
     failed: number;
     waiting: number;
@@ -94,7 +95,7 @@ export interface PipelineLibraryStats {
 const NO_LOG: Promise<Uint8Array | null> = Promise.resolve(null);
 
 const emptyStats = (): PipelineLibraryStats => ({
-    title: null, known: 0, bundled: 0, width: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
+    title: null, known: 0, bundled: 0, width: 0, widths: [], built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
     logBytes: 0, writeErrors: 0,
 });
 
@@ -126,7 +127,9 @@ export class PipelineLibrary {
     private passedOver: Due[] = [];
     /** The title's own builds that the device is at. */
     private awaited = 0;
-    private specOf: (desc: GPURenderPipelineDescriptor) => string | null = () => null;
+    private textsOf: (desc: GPURenderPipelineDescriptor) => DescriptorTexts | null = () => null;
+    /** The shaders this device has compiled, by stage and text. */
+    private compiled = new Set<string>();
     /** By the key of the descriptor. */
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
@@ -184,10 +187,7 @@ export class PipelineLibrary {
             const texts = this.title === null || this.device !== calls ? null : textsOf(desc);
             return texts && this.request(desc, texts);
         };
-        this.specOf = (desc) => {
-            const texts = textsOf(desc);
-            return texts && pipelineSpec(desc, texts);
-        };
+        this.textsOf = textsOf;
         device.createRenderPipeline = (desc) => request(desc) ?? calls.createRenderPipeline(desc);
         device.createRenderPipelineAsync = async (desc) => {
             const ready = request(desc);
@@ -202,6 +202,7 @@ export class PipelineLibrary {
         };
 
         this.device = calls;
+        this.compiled.clear();
         this.built.clear();
         this.requested.clear();
         this.sourceOf.clear();
@@ -314,7 +315,7 @@ export class PipelineLibrary {
 
     getStats(): PipelineLibraryStats {
         const waiting = this.queue.length - this.next + this.passedOver.length + this.building.size;
-        return { ...this.stats, width: this.width.value, waiting };
+        return { ...this.stats, width: this.width.value, widths: this.width.tried, waiting };
     }
 
     /** Append what this session added. Runs by itself a few seconds after a new pipeline. */
@@ -349,6 +350,7 @@ export class PipelineLibrary {
         const name = first !== undefined && this.pipelines.has(first) ? first : source ? contentKey(named) : key;
         if (source) this.sourceOf.set(key, name);
         const ready = this.built.get(key) ?? null;
+        if (!ready) for (const stage of stagesOf(texts[1].key, texts[2]?.key)) this.compiled.add(stage);
         if (!this.requested.has(key)) {
             this.requested.add(key).add(name);
             this.asked++;
@@ -445,14 +447,17 @@ export class PipelineLibrary {
             const stale = (): boolean => this.device !== device || stats !== this.stats || this.requested.has(key);
             const desc = "api" in spec ? await this.fromSource(device, spec, stats, stale) : await this.fromSpec(device, spec);
             if (!desc || stale()) return;
+            let stages: string[];
             if ("api" in spec) {
-                const made = this.specOf(desc);
-                if (made === null) throw new Error("a source made a pipeline of foreign objects");
+                const texts = this.textsOf(desc);
+                if (!texts) throw new Error("a source made a pipeline of foreign objects");
+                stages = stagesOf(texts[1].key, texts[2]?.key);
                 const source = key;
-                key = contentKey(made);
+                key = contentKey(pipelineSpec(desc, texts));
                 if (!this.sourceOf.has(key)) this.sourceOf.set(key, source);
                 if (this.requested.has(key) || this.built.has(key)) return;
-            }
+            } else stages = stagesOf(spec.vertex, spec.fragment);
+            const unknown = stages.filter((stage) => !this.compiled.has(stage)).length;
             const started = performance.now(), width = this.width.value;
             const pipeline = await device.createRenderPipelineAsync(desc);
             if (this.device !== device || stats !== this.stats) return;
@@ -460,8 +465,9 @@ export class PipelineLibrary {
             this.built.set(key, pipeline);
             stats.built++;
             stats.buildMs += ms;
+            for (const stage of stages) this.compiled.add(stage);
             // The title's own builds would have held this one up.
-            if (this.awaited === 0) this.width.built(ms, width);
+            if (this.awaited === 0) this.width.built(ms, unknown, width);
         } catch (error) {
             // Another adapter, or a pipeline that never was valid: the title's own request answers for it.
             if (stats.failed++ === 0) Logger.warn(LogCategory.SYSTEM, `[WEBGPU] a remembered pipeline did not build: ${error}`);
@@ -512,6 +518,11 @@ export class PipelineLibrary {
 
 /** Layout, vertex and fragment module of a descriptor. */
 type DescriptorTexts = readonly [layout: NamedText, vertex: NamedText, fragment: NamedText | null];
+
+/** What the driver compiles for a pipeline: a text once for each stage it is used in. */
+function stagesOf(vertex: string, fragment: string | null | undefined): string[] {
+    return fragment ? [`v${vertex}`, `f${fragment}`] : [`v${vertex}`];
+}
 
 function pipelineSpec(desc: GPURenderPipelineDescriptor, [layout, vertex, fragment]: DescriptorTexts): string {
     const { layout: _layout, label: _label, vertex: { module: _vs, ...vertexState }, fragment: fragmentDesc, ...fixed } = desc;

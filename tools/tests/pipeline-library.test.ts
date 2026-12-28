@@ -3,7 +3,7 @@
  * pipeline the device would have built from the same descriptor, and every other request must
  * reach the device unchanged.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { PipelineLibrary } from "../../src/worker/backends/webgpu/shared/pipeline-library";
 import {
     bundleLog, contentKey, joinBytes, opfsLibraryStore, parseLibrary, pipelineFrame, retainRecent, serializeLibrary, sessionFrame, textFrame,
@@ -307,6 +307,29 @@ describe("pipeline library", () => {
         expect(order).toEqual(["a", "b", "a", "c"]);
         expect(held).toHaveLength(0);
         expect(library.getStats()).toMatchObject({ built: 4, late: 1, waiting: 0 });
+    });
+
+    test("a width is judged by what one new shader takes", async () => {
+        const store = memoryStore(), first = await session(store), front = { primitive: { topology: "triangle-list", cullMode: "front" } };
+        const names = Array.from({ length: 24 }, (_, i) => `s${i}`);
+        for (const [i, name] of names.entries()) {
+            draw(first.device, name);
+            if (i < 3) draw(first.device, name, front); // brings no new shader
+        }
+        await first.library.flush();
+        let now = 0;
+        const clock = spyOn(performance, "now").mockImplementation(() => now);
+        try {
+            // One after another, 100 ms each: with two at a time a build takes 200 ms, and has two new shaders.
+            const { held, library } = await session(store, { hold: true });
+            const finish = async () => { now += 100; held.shift()!(); await settle(); };
+            for (let i = 0; i < 26; i++) await finish();
+            expect(library.getStats()).toMatchObject({ width: 2, widths: [], built: 26 });
+            await finish();
+            expect(library.getStats()).toMatchObject({ width: 4, widths: [[2, 100]], built: 27 });
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     test("asking again for a recorded pipeline writes nothing", async () => {
