@@ -2,8 +2,14 @@ import type { System } from "../../core/system";
 import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
 import { clientSizeFromWindowSize } from "../../modules/user32/window-geometry";
+import { resetDpiAwareness } from "../../modules/user32/dpi-awareness";
 import type { Message, QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
+import type { Guest } from "../../winapi/guest";
+import { CLIPBOARD_EXPORTS, resetClipboard } from "../../winapi/user32/clipboard";
+import { DPI_AWARENESS_EXPORTS, METRIC_EXPORTS } from "../../winapi/user32/metrics";
+import { USER_ATOM_EXPORTS, resetUserAtoms } from "../../winapi/user32/user-atoms";
+import type { UserGuest } from "../../winapi/user32/user-guest";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
 import { EXECUTE, WRITE, type Win64Memory } from "./memory";
@@ -13,6 +19,7 @@ import { installWindowGdi } from "./gdi";
 import { installWindowDialogs } from "./dialogs";
 import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
+import { defineShared } from "./shared";
 
 const MSG_SIZE = 48;
 const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16;
@@ -37,8 +44,7 @@ function writeMessage(memory: Win64Memory, address: bigint, msg: Message): void 
 }
 
 /** The window manager owns handles, input routing and the queue. Guest procedure addresses stay 64-bit. */
-export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
-    global?: { freeGlobal(handle: bigint): boolean }) {
+export function installWin64Desktop(machine: Win64Machine, desktop: Desktop, program: Guest, heap: { freeGlobal(handle: bigint): boolean }) {
     const { imports, memory } = machine;
     const { windowManager: windows, inputManager: input } = desktop;
     const classes = new Map<string, { proc: bigint; wide: boolean; cursor: number }>();
@@ -139,39 +145,12 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
     user("PostQuitMessage", c => {
         exits.set(memory.u32(c.teb + 0x48n), { exitCode: c.u32(0) });
     });
-    const clipboard = new Map<number, bigint>();
-    let opener = 0n, openingWindow = 0, clipboardOwner = 0;
-    function empty() {
-        for (const h of new Set(clipboard.values())) global?.freeGlobal(h);
-        clipboard.clear();
-    }
-    user("OpenClipboard", c => {
-        const hwnd = c.u32(0);
-        if (hwnd && !windows.getWindow(hwnd)) return fail(c, ERROR_INVALID_WINDOW_HANDLE);
-        if (opener && (opener !== c.teb || openingWindow !== hwnd)) return fail(c, 5);
-        opener = c.teb; openingWindow = hwnd;
-        return 1;
-    });
-    user("CloseClipboard", c => {
-        if (opener !== c.teb) return fail(c, 1418);
-        opener = 0n; openingWindow = 0;
-        return 1;
-    });
-    user("EmptyClipboard", c => {
-        if (opener !== c.teb) return fail(c, 1418);
-        empty();
-        clipboardOwner = openingWindow;
-        return 1;
-    });
-    user("GetClipboardData", c => opener === c.teb ? clipboard.get(c.u32(0)) ?? 0n : fail(c, 1418));
-    user("IsClipboardFormatAvailable", c => +clipboard.has(c.u32(0)));
-    user("SetClipboardData", c => {
-        if (opener !== c.teb) return fail(c, 1418);
-        if (!clipboardOwner || !c.u32(0) || !c.arg(1)) return fail(c, 87);
-        const old = clipboard.get(c.u32(0));
-        clipboard.set(c.u32(0), c.arg(1));
-        if (old && old !== c.arg(1) && ![...clipboard.values()].includes(old)) global?.freeGlobal(old);
-        return c.arg(1);
+    const guest: UserGuest = {
+        ...program, isWindow: hwnd => windows.getWindow(hwnd) !== undefined,
+        freeGlobal: handle => { heap.freeGlobal(BigInt(handle)); },
+    };
+    defineShared(imports, "user32.dll", guest, {
+        ...CLIPBOARD_EXPORTS, ...METRIC_EXPORTS, ...DPI_AWARENESS_EXPORTS, ...USER_ATOM_EXPORTS,
     });
     user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
@@ -302,7 +281,9 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
         dispose() {
             exits.clear();
             dialogs.dispose();
-            empty();
+            resetClipboard();
+            resetUserAtoms();
+            resetDpiAwareness();
             for (const hwnd of handles) drop(hwnd);
             for (const address of creating) memory.free(address);
             creating.length = 0;

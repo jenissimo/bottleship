@@ -4,12 +4,13 @@ import { CaptureRefusal } from "../../src/worker/savestate/object-codecs";
 import { savestateParticipants, type Participant } from "../../src/worker/savestate/participant";
 import { newCaptureRun } from "../../src/worker/savestate/session";
 import { WindowManager } from "../../src/worker/runtime/windowing/window-manager";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import {
     WINDOW_INFO_FIELDS, buttonCheckStates, getOrCreateListState, getOrCreateTrackbarState, windows,
     setCursorClipRect, type WindowInfo,
 } from "../../src/worker/modules/user32/shared-state";
-import { captureUser32State, registerUser32Participants, restoreUser32State } from "../../src/worker/modules/user32/savestate";
+import { captureUser32State, registerUser32Participants, restoreUser32State, type User32State } from "../../src/worker/modules/user32/savestate";
 import { installHook, pushActiveHook, popActiveHook, resetHooks } from "../../src/worker/modules/user32/hooks";
 import { createMenuExports, resetMenuState } from "../../src/worker/modules/user32/menu";
 import { invalidateWindow, restorePaintRegions } from "../../src/worker/modules/user32/paint-region";
@@ -24,6 +25,9 @@ import { resetEditStatesForTests, setEditControlText } from "../../src/worker/mo
 import { purgeControlState } from "../../src/worker/modules/user32/shared-state";
 import { clearTimerHandler } from "../../src/worker/core/scheduler/timer-wheel";
 import { TimerKind } from "../../src/worker/core/scheduler/types";
+import { captureClipboard, openClipboard, setClipboardData } from "../../src/worker/winapi/user32/clipboard";
+import { userGuest32 } from "../../src/worker/winapi/user32/user-guest32";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
 
 const bytes = (v: unknown) => {
     const e = encodeValue(v as SaveValue);
@@ -228,10 +232,29 @@ describe("user32 module state", () => {
 });
 
 describe("user32 export factories", () => {
+    preserveMemBinding();
     const flag = globalThis as { __savestates?: unknown };
     afterEach(() => { delete flag.__savestates; });
 
     const participant = (id: string): Participant => savestateParticipants.all().find(p => p.id === id)!;
+
+    test("version 3 knew no opening thread, so its clipboard comes back closed", () => {
+        registerUser32Participants();
+        const user32 = participant("user32"), hwnd = 0x20060;
+        windows.set(hwnd, windowInfo(hwnd));
+        openClipboard(userGuest32, hwnd);
+        setClipboardData(userGuest32, 1, 0x5000);
+        const { windows: { clipboardOpenThread, clipboardOwner, ...saved }, ...rest } =
+            user32.capture(newCaptureRun()) as unknown as User32State;
+        expect([saved.clipboardOpenOwner, clipboardOpenThread, clipboardOwner]).toEqual([hwnd, 1, 0]);
+        const old = { ...rest, windows: saved } as unknown as SaveValue;
+        user32.restore(user32.migrations![3]!.migrate(old), { object: () => null });
+        expect(captureClipboard()).toEqual({
+            clipboard: [[1, 0x5000]], clipboardSequence: saved.clipboardSequence,
+            clipboardOpenOwner: null, clipboardOpenThread: 0, clipboardOwner: 0,
+        });
+        windows.delete(hwnd);
+    });
 
     test("register their participants only while savestates are enabled", () => {
         const before = savestateParticipants.all().map(p => p.id);
@@ -265,6 +288,7 @@ describe("user32 export factories", () => {
         const before = createSystemExports();
         const ctx = {} as never;
         const mem = new Uint8Array(0x1000);
+        Mem.bind(() => mem);
         const encoder = new TextEncoder();
         encoder.encodeInto("Allegro execute\0", mem.subarray(0x100));
         encoder.encodeInto("Allegro focus\0", mem.subarray(0x140));

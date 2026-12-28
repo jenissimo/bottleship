@@ -290,6 +290,7 @@ export const user32Module: ModuleDescriptor = {
         makeFunc("SetClipboardData", 2),
         makeFunc("GetClipboardData", 1),
         makeFunc("IsClipboardFormatAvailable", 1),
+        makeFunc("EnumClipboardFormats", 1),
         makeFunc("CountClipboardFormats", 0),
         makeFunc("RegisterClipboardFormatA", 1),
         makeFunc("RegisterClipboardFormatW", 1),

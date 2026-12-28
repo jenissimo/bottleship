@@ -24,13 +24,6 @@ import { savestateParticipants, savestatesEnabled, stateKeys } from '../../saves
 import type { SaveValue } from '../../savestate/value-codec';
 import { loadIconFromPeResource } from '../kernel32/icon-extractor';
 import {
-    clipboardDataByFormat,
-    isClipboardOpen,
-    openClipboard as openClipboardState,
-    closeClipboard as closeClipboardState,
-    emptyClipboard as emptyClipboardState,
-    setClipboardFormatData,
-    getClipboardSequenceNumber,
     getDoubleClickTimeMs,
     setDoubleClickTimeMs,
     setCapture as setCaptureState,
@@ -51,6 +44,11 @@ import { registerDeviceNotification, unregisterDeviceNotification } from './devi
 import { invokeWindowMessageSync, sendDisplayChange } from './message';
 import { PRIMARY_HMONITOR, monitorFromRect, monitorFallback } from './monitor';
 import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
+import { exports32 } from '../../winapi/guest32';
+import { CLIPBOARD_EXPORTS } from '../../winapi/user32/clipboard';
+import { SM_SWAPBUTTON, systemMetric } from '../../winapi/user32/metrics';
+import { USER_ATOM_EXPORTS, captureUserAtoms, resetUserAtoms, restoreUserAtoms } from '../../winapi/user32/user-atoms';
+import { userGuest32 } from '../../winapi/user32/user-guest32';
 
 // wsprintf's output buffer: reused across calls (hot path, thousands per frame) and
 // sized to the API's own 1024 code-unit budget including the terminator.
@@ -58,14 +56,6 @@ import { DESKTOP_HWND } from '../../runtime/windowing/window-manager';
 const wsprintfScratch = new Uint8Array(1024 * 2);
 // @transient(host scratch)
 const wsprintfScratchView = new DataView(wsprintfScratch.buffer);
-
-/** The DBCS ANSI code pages (Shift-JIS, GBK, Wansung, Big5) — the ones whose
- *  MaximumCharacterSize is 2 and which therefore make SM_DBCSENABLED true. */
-// @transient(constant table)
-const DBCS_CODE_PAGES = new Set([932, 936, 949, 950, 1361]);
-function isDbcsCodePage(cp: number): boolean {
-    return DBCS_CODE_PAGES.has(cp);
-}
 
 /** '#RRGGBB' → COLORREF 0x00BBGGRR, so one palette can serve both painters and the API. */
 function cssToColorRef(css: string): number {
@@ -432,13 +422,12 @@ export function setGuestCursor(hCursor: number): number {
 }
 
 export function createSystemExports(): Record<string, ThunkImplementation> {
-    const exports: Record<string, ThunkImplementation> = {};
+    const exports: Record<string, ThunkImplementation> = {
+        ...exports32(CLIPBOARD_EXPORTS, userGuest32), ...exports32(USER_ATOM_EXPORTS),
+    };
+    resetUserAtoms();
     // @participant(user32-system)
     let mouseButtonsSwapped = false;
-    // @participant(user32-system)
-    const registeredClipboardFormats = new Map<string, number>();
-    // @participant(user32-system)
-    let nextRegisteredClipboardFormat = 0xC000;
     if (savestatesEnabled()) savestateParticipants.add({
         id: 'user32-system', version: 2, order: 43,
         schema: stateKeys<User32SystemState>({
@@ -448,10 +437,11 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
             sysColors: true, sysColorBrushes: true,
         }),
         capture: () => {
+            const atoms = captureUserAtoms();
             const state: User32SystemState = {
                 mouseButtonsSwapped,
-                registeredClipboardFormats: [...registeredClipboardFormats],
-                nextRegisteredClipboardFormat,
+                registeredClipboardFormats: atoms.names,
+                nextRegisteredClipboardFormat: atoms.next,
                 nextInputDesktop,
                 openInputDesktops: [...openInputDesktops],
                 nextIconHandle,
@@ -465,9 +455,7 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         restore: (saved) => {
             const s = saved as unknown as User32SystemState;
             mouseButtonsSwapped = s.mouseButtonsSwapped;
-            registeredClipboardFormats.clear();
-            for (const [name, id] of s.registeredClipboardFormats) registeredClipboardFormats.set(name, id);
-            nextRegisteredClipboardFormat = s.nextRegisteredClipboardFormat;
+            restoreUserAtoms(s.registeredClipboardFormats, s.nextRegisteredClipboardFormat);
             nextInputDesktop = s.nextInputDesktop;
             openInputDesktops.clear();
             for (const h of s.openInputDesktops) openInputDesktops.add(h);
@@ -483,216 +471,9 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         },
     });
 
-    // System metrics constants
-    const SM_CXSCREEN = 0;       // Width of screen
-    const SM_CYSCREEN = 1;       // Height of screen
-    const SM_CXVSCROLL = 2;      // Width of vertical scrollbar
-    const SM_CYHSCROLL = 3;      // Height of horizontal scrollbar
-    const SM_CYCAPTION = 4;      // Height of caption
-    const SM_CXBORDER = 5;       // Width of window border
-    const SM_CYBORDER = 6;       // Height of window border
-    const SM_CXDLGFRAME = 7;     // Width of dialog frame
-    const SM_CYDLGFRAME = 8;     // Height of dialog frame
-    const SM_CYVTHUMB = 9;       // Height of vertical scrollbar thumb
-    const SM_CXHTHUMB = 10;      // Width of horizontal scrollbar thumb
-    const SM_CXICON = 11;        // Icon width
-    const SM_CYICON = 12;        // Icon height
-    const SM_CXCURSOR = 13;      // Cursor width
-    const SM_CYCURSOR = 14;      // Cursor height
-    const SM_CYMENU = 15;        // Height of menu bar
-    const SM_CXFULLSCREEN = 16;  // Full screen width
-    const SM_CYFULLSCREEN = 17;  // Full screen height
-    const SM_CYKANJIWINDOW = 18; // Kanji window height
-    const SM_MOUSEPRESENT = 19;  // Mouse present
-    const SM_CYVSCROLL = 20;     // Height of vertical scrollbar arrow
-    const SM_CXHSCROLL = 21;     // Width of horizontal scrollbar arrow
-    const SM_DEBUG = 22;         // Debug version
-    const SM_SWAPBUTTON = 23;    // Swap mouse buttons
-    const SM_CXMIN = 28;         // Minimum window width
-    const SM_CYMIN = 29;         // Minimum window height
-    const SM_CXSIZE = 30;        // Width of title bar button
-    const SM_CYSIZE = 31;        // Height of title bar button
-    const SM_CXFRAME = 32;       // Sizing frame width
-    const SM_CYFRAME = 33;       // Sizing frame height
-    const SM_CXMINTRACK = 34;    // Minimum tracking width
-    const SM_CYMINTRACK = 35;    // Minimum tracking height
-    const SM_CXDOUBLECLK = 36;   // Double-click width
-    const SM_CYDOUBLECLK = 37;   // Double-click height
-    const SM_CXICONSPACING = 38; // Icon horizontal spacing
-    const SM_CYICONSPACING = 39; // Icon vertical spacing
-    const SM_MENUDROPALIGNMENT = 40;
-    const SM_PENWINDOWS = 41;
-    const SM_DBCSENABLED = 42;
-    const SM_CMOUSEBUTTONS = 43; // Number of mouse buttons
-    const SM_CXSMICON = 49;      // Small icon width
-    const SM_CYSMICON = 50;      // Small icon height
-    const SM_CYSMCAPTION = 51;   // Small caption height
-    const SM_CXSMSIZE = 52;      // Small caption button width
-    const SM_CYSMSIZE = 53;      // Small caption button height
-    const SM_CXMENUSIZE = 54;    // Menu bar button width
-    const SM_CYMENUSIZE = 55;    // Menu bar button height
-    const SM_SECURE = 44;        // Security present
-    const SM_CXEDGE = 45;        // 3D border width
-    const SM_CYEDGE = 46;        // 3D border height
-    const SM_CXMINSPACING = 47;  // Minimized-window grid cell width
-    const SM_CYMINSPACING = 48;  // Minimized-window grid cell height
-    const SM_ARRANGE = 56;       // How minimized windows arrange
-    const SM_CXMINIMIZED = 57;   // Minimized-window width
-    const SM_CYMINIMIZED = 58;   // Minimized-window height
-    const SM_CXMAXTRACK = 59;    // Max tracking width
-    const SM_CYMAXTRACK = 60;    // Max tracking height
-    const SM_CXMAXIMIZED = 61;   // Maximized-window width
-    const SM_CYMAXIMIZED = 62;   // Maximized-window height
-    const SM_NETWORK = 63;       // Bit 0 = a network is present
-    const SM_CLEANBOOT = 67;     // Safe-mode boot
-    const SM_CXDRAG = 68;        // Drag-start threshold X
-    const SM_CYDRAG = 69;        // Drag-start threshold Y
-    const SM_SHOWSOUNDS = 70;    // Accessibility: visual cue for sounds
-    const SM_CXMENUCHECK = 71;   // Menu check-mark width
-    const SM_CYMENUCHECK = 72;   // Menu check-mark height
-    const SM_SLOWMACHINE = 73;   // Low-end machine
-    const SM_MIDEASTENABLED = 74; // Hebrew/Arabic support installed
-    const SM_MOUSEWHEELPRESENT = 75; // Wheel present
-    const SM_XVIRTUALSCREEN = 76; // Virtual screen origin X (single monitor = 0)
-    const SM_YVIRTUALSCREEN = 77;
-    const SM_CXVIRTUALSCREEN = 78;
-    const SM_CYVIRTUALSCREEN = 79;
-    const SM_CMONITORS = 80;
-    const SM_SAMEDISPLAYFORMAT = 81; // All monitors share one colour format
-    const SM_IMMENABLED = 82;    // IME enabled
-    const SM_CXFOCUSBORDER = 83; // Focus border width
-    const SM_CYFOCUSBORDER = 84; // Focus border height
-    const SM_TABLETPC = 86;
-    const SM_MEDIACENTER = 87;
-    const SM_STARTER = 88;
-    const SM_SERVERR2 = 89;
-    const SM_MOUSEHORIZONTALWHEELPRESENT = 91;
-    const SM_CXPADDEDBORDER = 92; // Themed extra frame padding (0 = classic)
-    const SM_REMOTESESSION = 0x1000;
-    const SM_SHUTTINGDOWN = 0x2000;
-    const SM_REMOTECONTROL = 0x2001;
-    const SM_DIGITIZER = 94;
-    const SM_MAXIMUMTOUCHES = 95;
-
-
-    exports['GetSystemMetrics'] = (ctx, mem, args) => {
-        const nIndex = args[0];
-
-        Logger.verbose(LogCategory.USER32, `GetSystemMetrics(${nIndex})`);
-
-        // Use DDraw display mode if set (games call SetDisplayMode to change resolution).
-        // On real Windows, GetSystemMetrics reflects the current display mode.
-        const { width: screenW, height: screenH } = getCurrentScreenMode();
-
-        switch (nIndex) {
-            case SM_CXSCREEN:       return screenW;
-            case SM_CYSCREEN:       return screenH;
-            case SM_CXVSCROLL:      return 16;   // Vertical scrollbar width
-            case SM_CYHSCROLL:      return 16;   // Horizontal scrollbar height
-            case SM_CYCAPTION:      return 19;   // Caption height
-            case SM_CXBORDER:       return 1;    // Border width
-            case SM_CYBORDER:       return 1;    // Border height
-            case SM_CXDLGFRAME:     return 3;    // Dialog frame width
-            case SM_CYDLGFRAME:     return 3;    // Dialog frame height
-            case SM_CYVTHUMB:       return 16;   // VScroll thumb height
-            case SM_CXHTHUMB:       return 16;   // HScroll thumb width
-            case SM_CXICON:         return 32;   // Icon width
-            case SM_CYICON:         return 32;   // Icon height
-            case SM_CXCURSOR:       return 32;   // Cursor width
-            case SM_CYCURSOR:       return 32;   // Cursor height
-            case SM_CYMENU:         return 19;   // Menu bar height
-            case SM_CXFULLSCREEN:   return screenW;  // Full screen width
-            case SM_CYFULLSCREEN:   return screenH;  // Full screen height
-            case SM_CYKANJIWINDOW:  return 0;    // No Kanji window
-            case SM_MOUSEPRESENT:   return 1;    // Mouse present
-            case SM_CYVSCROLL:      return 16;   // VScroll arrow height
-            case SM_CXHSCROLL:      return 16;   // HScroll arrow width
-            case SM_DEBUG:          return 0;    // Not debug version
-            case SM_SWAPBUTTON:     return mouseButtonsSwapped ? 1 : 0;
-            case SM_CXMIN:          return 112;  // Min window width
-            case SM_CYMIN:          return 27;   // Min window height
-            case SM_CXSIZE:         return 18;   // Title bar button width
-            case SM_CYSIZE:         return 18;   // Title bar button height
-            case SM_CXFRAME:        return 4;    // Sizing frame width
-            case SM_CYFRAME:        return 4;    // Sizing frame height
-            case SM_CXMINTRACK:     return 112;  // Min tracking width
-            case SM_CYMINTRACK:     return 27;   // Min tracking height
-            case SM_CXDOUBLECLK:    return 4;    // Double-click width
-            case SM_CYDOUBLECLK:    return 4;    // Double-click height
-            case SM_CXICONSPACING:  return 75;   // Icon horizontal spacing
-            case SM_CYICONSPACING:  return 75;   // Icon vertical spacing
-            case SM_MENUDROPALIGNMENT: return 0; // Menu drops aligned left
-            case SM_PENWINDOWS:     return 0;    // No pen support
-            // "A DBCS version of user32 is installed" — true exactly when the ANSI code
-            // page is multi-byte, which is what the bundle's codepage setting decides.
-            case SM_DBCSENABLED:    return isDbcsCodePage(getAnsiCodePage()) ? 1 : 0;
-            case SM_CMOUSEBUTTONS:  return 3;    // 3 mouse buttons
-            case SM_CXSMICON:       return 16;   // Small icon width
-            case SM_CYSMICON:       return 16;   // Small icon height
-            case SM_CYSMCAPTION:    return 15;   // Small caption height
-            case SM_CXSMSIZE:       return 12;   // Small caption button width
-            case SM_CYSMSIZE:       return 14;   // Small caption button height
-            case SM_CXMENUSIZE:     return 18;   // Menu bar button width
-            case SM_CYMENUSIZE:     return 18;   // Menu bar button height
-            case SM_SECURE:         return 0;    // No security (Win9x-class desktop)
-            // The 3D edge is one border plus one highlight, which is what the classic
-            // painters draw — see controls.ts's SM_CXEDGE note.
-            case SM_CXEDGE:         return 2;
-            case SM_CYEDGE:         return 2;
-            case SM_CXMINIMIZED:    return 160;  // MINIMIZEDMETRICS iWidth (154) + 6
-            case SM_CYMINIMIZED:    return 24;   // SM_CYSIZE (18) + 6
-            case SM_CXMINSPACING:   return 160;  // + iHorzGap (0)
-            case SM_CYMINSPACING:   return 24;   // + iVertGap (0)
-            case SM_ARRANGE:        return 8;    // ARW_HIDE — the MINIMIZEDMETRICS default
-            // A maximized window's frame hangs off-screen; we model no taskbar, so the
-            // work area is the whole screen and nothing is subtracted.
-            case SM_CXMAXIMIZED:    return screenW + 2 * 4;   // + 2 * SM_CXFRAME
-            case SM_CYMAXIMIZED:    return screenH + 2 * 19;  // + 2 * SM_CYCAPTION
-            case SM_CXMAXTRACK:     return screenW + 4 + 2 * 4;
-            case SM_CYMAXTRACK:     return screenH + 4 + 2 * 4;
-            // Bit 0 = "a network is present". We serve winsock/wsock32 and the DPlay
-            // transports, so a title gating multiplayer on this must not be told there is
-            // no adapter — the menu item greys out and the whole path becomes unreachable.
-            case SM_NETWORK:        return 3;
-            case SM_CLEANBOOT:      return 0;    // Normal boot, not safe mode
-            case SM_CXDRAG:         return 4;    // Drag threshold (SPI_GETDRAGWIDTH default)
-            case SM_CYDRAG:         return 4;
-            case SM_SHOWSOUNDS:     return 0;    // No visual-cue accessibility mode
-            case SM_CXMENUCHECK:    return 13;   // Classic Marlett check cell (classic-theme.ts)
-            case SM_CYMENUCHECK:    return 13;
-            case SM_SLOWMACHINE:    return 0;
-            case SM_MIDEASTENABLED: return 0;    // No bidi user32
-            // The wheel is real: the host publishes deltas (INPUT_INDEX.mouseWheel), we
-            // dispatch WM_MOUSEWHEEL (message.ts) and DirectInput reports the Z axis with
-            // a 120 granularity. Answering 0 makes an engine that gates its wheel handler
-            // on this metric fall back to keys and ignore the messages we do deliver.
-            case SM_MOUSEWHEELPRESENT: return 1;
-            case SM_XVIRTUALSCREEN: return 0;    // Single monitor, origin 0
-            case SM_YVIRTUALSCREEN: return 0;
-            case SM_CXVIRTUALSCREEN: return screenW;
-            case SM_CYVIRTUALSCREEN: return screenH;
-            case SM_CMONITORS:      return 1;    // Single monitor
-            case SM_SAMEDISPLAYFORMAT: return 1; // One monitor, so trivially the same format
-            case SM_IMMENABLED:     return 0;    // No IME
-            case SM_CXFOCUSBORDER:  return 1;    // Focus border width
-            case SM_CYFOCUSBORDER:  return 1;
-            case SM_TABLETPC:       return 0;
-            case SM_MEDIACENTER:    return 0;
-            case SM_STARTER:        return 0;
-            case SM_SERVERR2:       return 0;
-            // Nothing publishes a horizontal wheel and no WM_MOUSEHWHEEL is dispatched.
-            case SM_MOUSEHORIZONTALWHEELPRESENT: return 0;
-            case SM_CXPADDEDBORDER: return 0;    // Classic frame has no padded border
-            // No touch or pen digitizer: RegisterTouchWindow succeeds, but no WM_TOUCH comes.
-            case SM_DIGITIZER:      return 0;
-            case SM_MAXIMUMTOUCHES: return 0;
-            case SM_REMOTESESSION:  return 0;
-            case SM_SHUTTINGDOWN:   return 0;
-            case SM_REMOTECONTROL:  return 0;
-            default:
-                Logger.warn(LogCategory.USER32, `GetSystemMetrics: unknown index ${nIndex}`);
-                return 0;
-        }
+    exports['GetSystemMetrics'] = (_ctx, _mem, args) => {
+        const index = args[0]! | 0;
+        return index === SM_SWAPBUTTON ? +mouseButtonsSwapped : systemMetric(index);
     };
 
     // BOOL AttachThreadInput(DWORD idAttach, DWORD idAttachTo, BOOL fAttach)
@@ -2456,125 +2237,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         return { value: writeLen, stackCleanup: 16 };
     };
 
-    exports['OpenClipboard'] = (ctx, mem, args) => {
-        const hWndNewOwner = args[0] >>> 0;
-        const ok = openClipboardState(hWndNewOwner);
-        if (!ok) {
-            System.getInstance().scheduler.setLastError(5); // ERROR_ACCESS_DENIED
-            return 0;
-        }
-        System.getInstance().scheduler.setLastError(0);
-        return 1;
-    };
-
-    exports['CloseClipboard'] = (ctx, mem, args) => {
-        const ok = closeClipboardState();
-        if (!ok) {
-            System.getInstance().scheduler.setLastError(1418); // ERROR_CLIPBOARD_NOT_OPEN
-            return 0;
-        }
-        System.getInstance().scheduler.setLastError(0);
-        return 1;
-    };
-
-    exports['EmptyClipboard'] = (ctx, mem, args) => {
-        if (!isClipboardOpen()) {
-            System.getInstance().scheduler.setLastError(1418); // ERROR_CLIPBOARD_NOT_OPEN
-            return 0;
-        }
-        emptyClipboardState();
-        System.getInstance().scheduler.setLastError(0);
-        return 1;
-    };
-
-    exports['SetClipboardData'] = (ctx, mem, args) => {
-        const uFormat = args[0] >>> 0;
-        const hMem = args[1] >>> 0;
-
-        if (!isClipboardOpen()) {
-            System.getInstance().scheduler.setLastError(1418); // ERROR_CLIPBOARD_NOT_OPEN
-            return 0;
-        }
-
-        setClipboardFormatData(uFormat, hMem);
-        System.getInstance().scheduler.setLastError(0);
-        return hMem;
-    };
-
-    exports['GetClipboardSequenceNumber'] = () => getClipboardSequenceNumber();
-
-    exports['GetClipboardData'] = (ctx, mem, args) => {
-        const uFormat = args[0] >>> 0;
-
-        if (!isClipboardOpen()) {
-            System.getInstance().scheduler.setLastError(1418); // ERROR_CLIPBOARD_NOT_OPEN
-            return 0;
-        }
-
-        const value = clipboardDataByFormat.get(uFormat) ?? 0;
-        if (!value) {
-            System.getInstance().scheduler.setLastError(0);
-            return 0;
-        }
-
-        System.getInstance().scheduler.setLastError(0);
-        return value >>> 0;
-    };
-
-    exports['IsClipboardFormatAvailable'] = (ctx, mem, args) => {
-        const uFormat = args[0] >>> 0;
-        return clipboardDataByFormat.has(uFormat) ? 1 : 0;
-    };
-
-    exports['CountClipboardFormats'] = (ctx, mem, args) => {
-        const count = clipboardDataByFormat.size;
-        Logger.verbose(LogCategory.USER32, `CountClipboardFormats() -> ${count}`);
-        return count;
-    };
-
-    // RegisterWindowMessage and RegisterClipboardFormat allocate from the same USER atom table.
-    // Keep the serialized map name for compatibility with existing savestates.
-    const registerUserAtomByName = (name: string): number => {
-        const normalized = name.toLowerCase();
-        if (!normalized) return 0;
-        if (name.length > 255) {
-            System.getInstance().scheduler.setLastError(234); // ERROR_MORE_DATA
-            return 0;
-        }
-
-        const existing = registeredClipboardFormats.get(normalized);
-        if (existing) {
-            System.getInstance().scheduler.setLastError(0);
-            return existing >>> 0;
-        }
-
-        if (nextRegisteredClipboardFormat > 0xFFFF) {
-            System.getInstance().scheduler.setLastError(8); // ERROR_NOT_ENOUGH_MEMORY
-            return 0;
-        }
-
-        const id = nextRegisteredClipboardFormat++ >>> 0;
-        registeredClipboardFormats.set(normalized, id);
-        System.getInstance().scheduler.setLastError(0);
-        return id;
-    };
-
-    exports['RegisterClipboardFormatA'] = (ctx, mem, args) => {
-        const lpszFormat = args[0] >>> 0;
-        const formatName = lpszFormat ? Marshaler.readString(mem, lpszFormat) : '';
-        const id = registerUserAtomByName(formatName);
-        Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatA("${formatName}") -> 0x${id.toString(16)}`);
-        return id;
-    };
-
-    exports['RegisterClipboardFormatW'] = (ctx, mem, args) => {
-        const lpszFormat = args[0] >>> 0;
-        const formatName = lpszFormat ? Marshaler.readWideString(mem, lpszFormat) : '';
-        const id = registerUserAtomByName(formatName);
-        Logger.verbose(LogCategory.USER32, `RegisterClipboardFormatW("${formatName}") -> 0x${id.toString(16)}`);
-        return id;
-    };
-
     exports['GetSysColor'] = (ctx, mem, args) => {
         const nIndex = args[0];
         const color = getSystemColorRef(nIndex);
@@ -2980,22 +2642,6 @@ export function createSystemExports(): Record<string, ThunkImplementation> {
         const pos = system.windowManager.getLastMessagePos();
         Logger.verbose(LogCategory.USER32, `GetMessagePos() -> x=${pos & 0xFFFF}, y=${(pos >>> 16) & 0xFFFF}`);
         return pos;
-    };
-
-    exports['RegisterWindowMessageA'] = (ctx, mem, args) => {
-        const lpString = args[0];
-        const msgName = lpString ? Marshaler.readString(mem, lpString) : '';
-        const id = registerUserAtomByName(msgName);
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageA("${msgName}") -> 0x${id.toString(16)}`);
-        return id;
-    };
-
-    exports['RegisterWindowMessageW'] = (ctx, mem, args) => {
-        const lpString = args[0];
-        const msgName = lpString ? Marshaler.readWideString(mem, lpString) : '';
-        const id = registerUserAtomByName(msgName);
-        Logger.verbose(LogCategory.USER32, `RegisterWindowMessageW("${msgName}") -> 0x${id.toString(16)}`);
-        return id;
     };
 
     exports['CharNextA'] = (_ctx, _mem, args) => {

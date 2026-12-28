@@ -28,7 +28,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
         const window = system.windowManager.getWindow(Number(hwnd));
         return window && { width: window.rect.w, height: window.rect.h };
     }, work => machine.suspendAsync(work));
-    const desktop = installWin64Desktop(machine, system, heap);
+    const desktop = installWin64Desktop(machine, system, threads.guest, heap);
     let disposed = false;
     function dispose() {
         if (disposed) return;
