@@ -1,5 +1,5 @@
 import { IModule } from "../../core/module";
-import { StalledOutput } from "./stalled-output";
+import { StalledOutput } from "../../core/audio/stalled-output";
 import { Process } from "../../core/process";
 import { ThunkImplementation, ThunkResult, X86Context } from "../../core/thunking/thunk-dispatcher";
 import { Logger, LogCategory } from "../../core/logger";
