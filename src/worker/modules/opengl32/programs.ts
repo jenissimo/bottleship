@@ -1,6 +1,7 @@
 /** Shader and program objects over the GLSL translator. */
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
+import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { extensionsOf } from "./capabilities";
 import { GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE } from "./constants";
@@ -83,6 +84,10 @@ function relink(ctx: OpenGLContext, program: GLProgram): void {
     program.log = log;
     program.linked = executable !== null;
     if (!executable) return;
+    if (!shaders.some(({ stage }) => stage === "fragment")) {
+        // The compatibility profile runs the fixed-function texturing here, the core profile leaves the colour open.
+        Logger.warn(LogCategory.SYSTEM, `opengl32: program ${program.name} has no fragment shader and draws only depth and stencil`);
+    }
     if (program.executable) ctx.frame.dropProgram(program.executable);
     program.executable = executable;
 }

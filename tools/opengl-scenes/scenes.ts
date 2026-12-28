@@ -106,6 +106,51 @@ function drawOctagon(gl: SceneGL, indices: Uint8Array | Uint16Array | Uint32Arra
     gl.drawElements(gl.TRIANGLES, indices.length - at, type, at * indices.BYTES_PER_ELEMENT);
 }
 
+/** Volumes counted in the stencil buffer and a depth-only draw, both without a fragment shader; `state` is what may be on besides. */
+function depthAndStencilOnly(gl: SceneGL, state: () => void): void {
+    clear(gl);
+    const plane = "in vec2 position; uniform vec4 plane; void main() { gl_Position = vec4(position, dot(plane.xyz, vec3(position, 1.0)), 1.0); }";
+    const shaded = gl.program(plane, FLAT, POSITION), silent = gl.program(plane, null, POSITION);
+    const use = (program: WebGLProgram, a: number, b: number, c: number): void => {
+        gl.useProgram(program);
+        gl.uniform4f(gl.getUniformLocation(program, "plane"), a, b, c, 0);
+    };
+    const shade = (r: number, g: number, b: number): void => gl.uniform4f(gl.getUniformLocation(shaded, "shade"), r, g, b, 1);
+    positions(gl, [...FULL, ...rectangle(-0.8, -0.7, 0.3, 0.6), ...rectangle(-0.2, -0.4, 0.9, 0.8)]);
+    gl.enable(gl.DEPTH_TEST);
+    use(shaded, 0.707, 0.113, 0.017);
+    shade(0.2, 0.4, 0.6);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    gl.enable(gl.STENCIL_TEST);
+    gl.colorMask(false, false, false, false);
+    gl.depthMask(false);
+    gl.stencilFunc(gl.ALWAYS, 0, 0xFF);
+    gl.stencilOp(gl.KEEP, gl.INCR_WRAP, gl.KEEP);
+    use(silent, -0.571, 0.203, 0.031);
+    gl.drawArrays(gl.TRIANGLES, 6, 12);
+    gl.disable(gl.STENCIL_TEST);
+    gl.depthMask(true);
+    state();
+    use(silent, 0.1, -0.3, -0.45);
+    gl.drawArrays(gl.TRIANGLES, 12, 6);
+
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.BLEND);
+    gl.depthMask(false);
+    use(shaded, 0.311, 0.207, 0.137);
+    shade(0.9, 0.8, 0.1);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    [[1, 0.7, 0, 0], [2, 0, 0.7, 0]].forEach(([count, r, g, b]) => {
+        gl.stencilFunc(gl.EQUAL, count, 0xFF);
+        shade(r, g, b);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+    });
+}
+
 export const SCENES: readonly Scene[] = [
     { name: "interleaved buffer, 16-bit indices", draw: gl => drawOctagon(gl, Uint16Array.from(octagon().indices), gl.UNSIGNED_SHORT) },
     { name: "8-bit indices from the middle of their buffer", draw: gl => drawOctagon(gl, Uint8Array.from(octagon().indices), gl.UNSIGNED_BYTE, 3) },
@@ -513,6 +558,17 @@ export const SCENES: readonly Scene[] = [
                 gl.drawArrays(gl.TRIANGLES, 0, 12);
             });
         },
+    },
+    {
+        name: "depth and stencil from a program without a fragment shader",
+        draw: gl => depthAndStencilOnly(gl, () => {}),
+        // The colour of such a draw is open: ours leaves the target alone, whatever is switched on.
+        guest: ({ gl }) => depthAndStencilOnly(gl, () => {
+            gl.colorMask(true, true, true, true);
+            gl.enable(gl.BLEND);
+            gl.enable(GL_ALPHA_TEST);
+            (gl as unknown as { alphaFunc(func: number, reference: number): void }).alphaFunc(gl.GREATER, 0.5);
+        }),
     },
     {
         name: "stencil: references that differ need two draws",

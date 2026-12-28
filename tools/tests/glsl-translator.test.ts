@@ -272,7 +272,17 @@ describe("what a linked program reports", () => {
             .toContain('uniform "u" is vec4 in one shader and vec3 in another');
         expect(linkLog(VERTEX, mainBody("color = vec4(f());", "float f();"))).toContain('function "f" has no body');
         expect(linkLog(VERTEX, mainBody("color = vec4(f(1.0));", "float f(float x) { return x > 9.0 ? x : f(x); }"))).toContain('"f" calls itself');
-        expect(linkProgram([unitOf("vertex", VERTEX)]).log).toBe("error: the program has no fragment shader\n");
+        expect(linkProgram([unitOf("fragment", mainBody("color = vec4(1);"))]).log).toBe("error: the program has no vertex shader\n");
+    });
+
+    test("a program without a fragment shader has a fragment stage without outputs", () => {
+        const { program, log } = linkProgram([unitOf("vertex", "#version 150\nin vec4 at; uniform mat4 m; out vec4 unread; void main() { gl_Position = m * at; unread = at; }")]);
+        expect(log).toBe("");
+        expect(program!.outputs).toEqual([]);
+        expect(program!.fragment.overrides).toEqual([]);
+        expect(program!.fragment.text).toMatch(/@fragment fn fragmentMain\(\) \{\}\s*$/);
+        expect(program!.vertex.text).not.toContain("l0");
+        expect(program!.uniforms.map(({ name }) => name)).toEqual(["m"]);
     });
 
     test("an input without an output reads zero and is reported", () => {

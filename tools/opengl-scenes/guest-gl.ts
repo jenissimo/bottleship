@@ -20,8 +20,9 @@ type Data = Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array |
 
 /** What a scene can do beyond plain WebGL2 calls. */
 interface SceneExtras {
-    /** Links two shaders written in what GLSL 1.50 and GLSL ES 3.00 share; `attributes` gives locations. */
-    program(vertex: string, fragment: string, attributes?: Readonly<Record<string, number>>): WebGLProgram;
+    /** Links two shaders written in what GLSL 1.50 and GLSL ES 3.00 share; `attributes` gives locations. Without a
+     *  fragment shader the reference gets one that writes black: WebGL2 insists on it. */
+    program(vertex: string, fragment: string | null, attributes?: Readonly<Record<string, number>>): WebGLProgram;
     /** Writes to the bound buffer: through a mapping on our side. */
     write(target: number, offset: number, data: Data): void;
     /** An array in client memory, which WebGL2 gets as a buffer. */
@@ -30,6 +31,8 @@ interface SceneExtras {
     submit(): void;
 }
 export type SceneGL = WebGL2RenderingContext & SceneExtras;
+
+const NOTHING = "out vec4 nothing; void main() { nothing = vec4(0.0); }";
 
 export function referenceGL(): SceneGL {
     const gl = new OffscreenCanvas(SIZE, SIZE).getContext("webgl2", {
@@ -40,7 +43,7 @@ export function referenceGL(): SceneGL {
             const program = gl.createProgram()!;
             for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]] as const) {
                 const shader = gl.createShader(type)!;
-                gl.shaderSource(shader, `#version 300 es\nprecision highp float; precision highp int;\n${text}`);
+                gl.shaderSource(shader, `#version 300 es\nprecision highp float; precision highp int;\n${text ?? NOTHING}`);
                 gl.compileShader(shader);
                 if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(`WebGL2: ${gl.getShaderInfoLog(shader)}`);
                 gl.attachShader(program, shader);
@@ -148,9 +151,10 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
     };
 
     const special: Record<string, unknown> = {
-        program(vertex: string, fragment: string, attributes: Record<string, number> = {}) {
+        program(vertex: string, fragment: string | null, attributes: Record<string, number> = {}) {
             const program = call("glCreateProgram");
             for (const [type, text] of [[0x8B31, vertex], [0x8B30, fragment]] as const) {
+                if (text === null) continue;
                 const shader = call("glCreateShader", type);
                 writeText(`#version 150\n${text}`, SCRATCH + 16);
                 view.setUint32(SCRATCH, SCRATCH + 16, true);
