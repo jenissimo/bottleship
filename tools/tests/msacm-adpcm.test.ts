@@ -1,17 +1,9 @@
 /**
- * msacm32's ADPCM decoders, against an INDEPENDENT decode.
+ * msacm32's ADPCM streams against the codecs of Windows.
  *
- * Each fixture is a real ADPCM WAV (mono and stereo) and its `.ref` is an INDEPENDENT
- * decoder's output as raw s16le:
- *   - ms_*  : encoded AND decoded by ffmpeg's adpcm_ms.
- *   - ima_* : encoded and decoded by CPython's audioop, which implements the canonical
- *             IMA/DVI reference formula (diff = step>>3, then the code's bits) — the one
- *             imaadp32.acm uses. ffmpeg's IMA decoder uses the ((2*delta+1)*step)>>3
- *             form instead and lands 1-2 LSB away, so it is NOT ground truth here.
- * Both codecs are exactly specified, so a correct decoder is bit-identical to another
- * correct one — which makes this the one assertion worth making: a decoder that is
- * merely "plausible" produces audio, and audio nobody can tell is wrong is the failure
- * mode this whole area is about.
+ * Each fixture is a real ADPCM WAV (mono and stereo) and its `.ref` is what msadp32.acm or imaadp32.acm makes
+ * of it, as raw s16le (fixtures/adpcm-native.ts writes them). Both codecs are exactly specified, so the samples
+ * have to be the same ones: a decoder that is merely plausible makes audio nobody can tell is wrong.
  *
  * The conversion is driven through the real acmStreamOpen/acmStreamSize/acmStreamConvert
  * exports, so the block arithmetic (cbSrcLengthUsed in whole blocks, cbDstLengthUsed in

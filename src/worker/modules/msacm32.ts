@@ -17,6 +17,10 @@
  */
 
 import { parseFrameHeader } from "@bottleship/formats/audio/mp3";
+import {
+    adpcmFramesIn, decodeImaAdpcmBlock, decodeMsAdpcmBlock, MS_ADPCM_COEFFICIENTS,
+    WAVE_FORMAT_IMA_ADPCM, WAVE_FORMAT_MS_ADPCM as WAVE_FORMAT_ADPCM,
+} from "@bottleship/formats/audio/adpcm";
 import { IModule } from "../core/module";
 import { loadMp3Decoder, type Mp3Decoder } from "../core/audio/mp3-decoder";
 import { CaptureRefusal } from "../savestate/object-codecs";
@@ -45,10 +49,6 @@ const ACMERR_UNPREPARED = 514;
 const ACMERR_CANCELED = 515;
 
 const WAVE_FORMAT_PCM = 1;
-/** msadp32.acm — Microsoft ADPCM. */
-const WAVE_FORMAT_ADPCM = 2;
-/** imaadp32.acm — IMA/DVI ADPCM. */
-const WAVE_FORMAT_IMA_ADPCM = 0x11;
 const WAVE_FORMAT_GSM610 = 0x31;
 const WAVE_FORMAT_MPEGLAYER3 = 0x55;
 const MPEGLAYER3_EXTRA_SIZE = 12;
@@ -170,186 +170,10 @@ interface Gsm610State {
     msr: number;
 }
 
-// ---------------------------------------------------------------------------
-// MS-ADPCM (msadp32.acm)
-// ---------------------------------------------------------------------------
-
-/** Step-size adaptation, indexed by the 4-bit code. */
-const MS_ADAPT_TABLE = [
-    230, 230, 230, 230, 307, 409, 512, 614,
-    768, 614, 512, 409, 307, 230, 230, 230,
-];
-/** The seven standard predictor coefficient pairs; a stream may carry its own. */
-const MS_ADAPT_COEF1 = [256, 512, 0, 192, 240, 460, 392];
-const MS_ADAPT_COEF2 = [0, -256, 0, 64, 0, -208, -232];
-export const MS_STANDARD_COEFS = (() => {
-    const c = new Int16Array(MS_ADAPT_COEF1.length * 2);
-    for (let i = 0; i < MS_ADAPT_COEF1.length; i++) {
-        c[i * 2] = MS_ADAPT_COEF1[i]!;
-        c[i * 2 + 1] = MS_ADAPT_COEF2[i]!;
-    }
-    return c;
-})();
-
-// ---------------------------------------------------------------------------
-// IMA/DVI ADPCM (imaadp32.acm)
-// ---------------------------------------------------------------------------
-
-const IMA_INDEX_TABLE = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
-const IMA_STEP_TABLE = [
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
-    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253,
-    279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166,
-    1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
-    4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289,
-    16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
-];
-
-const clampS16 = (v: number): number => (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
-
-/**
- * Per-channel decoder state, allocated once instead of per block.
- *
- * A 22 kHz stereo stream is ~40 blocks per acmStreamConvert and a game calls that on the
- * audio deadline; four fresh arrays per block put the codec's own garbage in front of the
- * mixer. Decoding is synchronous on the worker thread with no await inside it, so one
- * module-level set of buffers cannot be re-entered.
- *
- * @transient(decode scratch: every block reloads it from its own header before reading it)
- */
-const MAX_ADPCM_CHANNELS = 8;
-const st = {
-    predictor: new Int32Array(MAX_ADPCM_CHANNELS),
-    delta: new Int32Array(MAX_ADPCM_CHANNELS),
-    samp1: new Int32Array(MAX_ADPCM_CHANNELS),
-    samp2: new Int32Array(MAX_ADPCM_CHANNELS),
-    index: new Int32Array(MAX_ADPCM_CHANNELS),
-    group: new Int32Array(MAX_ADPCM_CHANNELS),
-};
-
 /** Samples per channel in one block, as each codec's block layout defines it. */
 function samplesPerBlock(f: WaveFormat): number {
     if (f.samplesPerBlock > 0) return f.samplesPerBlock;
-    if (f.formatTag === WAVE_FORMAT_ADPCM) {
-        // 7 header bytes per channel, then two samples per byte, plus the two the
-        // header itself carries.
-        return Math.floor(((f.blockAlign - 7 * f.channels) * 2) / f.channels) + 2;
-    }
-    // IMA: 4 header bytes per channel, then two samples per byte, plus the header's one.
-    return Math.floor(((f.blockAlign - 4 * f.channels) * 2) / f.channels) + 1;
-}
-
-/**
- * Decode ONE MS-ADPCM block into `out` (interleaved, one Int16 per sample).
- * Returns the samples-per-channel written, or 0 if the block is malformed —
- * a short or corrupt block must not be reported as decoded silence.
- */
-export function decodeMsAdpcmBlock(
-    src: Uint8Array, at: number, blockSize: number, channels: number,
-    coefs: Int16Array, samplesPerBlock: number, out: Int16Array, outAt: number,
-): number {
-    if (blockSize < 7 * channels || channels > MAX_ADPCM_CHANNELS) return 0;
-    const nCoefs = coefs.length >> 1;
-    const { predictor, delta, samp1, samp2 } = st;
-    let p = at;
-    for (let c = 0; c < channels; c++) {
-        const idx = src[p++]!;
-        if (idx >= nCoefs) return 0;
-        predictor[c] = idx;
-    }
-    const rd16 = (): number => {
-        const v = src[p]! | (src[p + 1]! << 8);
-        p += 2;
-        return v >= 0x8000 ? v - 0x10000 : v;
-    };
-    for (let c = 0; c < channels; c++) delta[c] = rd16();
-    for (let c = 0; c < channels; c++) samp1[c] = rd16();
-    for (let c = 0; c < channels; c++) samp2[c] = rd16();
-
-    // The block header carries the first two samples, oldest first.
-    let written = 0;
-    for (let c = 0; c < channels; c++) out[outAt + c] = samp2[c]!;
-    for (let c = 0; c < channels; c++) out[outAt + channels + c] = samp1[c]!;
-    written = 2;
-    let o = outAt + 2 * channels;
-
-    const end = at + blockSize;
-    let nibbleHigh = true;
-    while (written < samplesPerBlock && p < end) {
-        for (let c = 0; c < channels; c++) {
-            if (p >= end) return written;
-            const byte = src[p]!;
-            let code = nibbleHigh ? (byte >> 4) : (byte & 0x0f);
-            if (!nibbleHigh) p++;
-            nibbleHigh = !nibbleHigh;
-            const signed = code >= 8 ? code - 16 : code;
-            const ci = predictor[c]!;
-            // C integer division truncates toward zero; Math.floor would bias every
-            // negative predictor by one LSB and add a faint buzz to the decode.
-            let value = Math.trunc((samp1[c]! * coefs[ci * 2]! + samp2[c]! * coefs[ci * 2 + 1]!) / 256)
-                + signed * delta[c]!;
-            value = clampS16(value);
-            samp2[c] = samp1[c]!;
-            samp1[c] = value;
-            const d = Math.trunc((MS_ADAPT_TABLE[code]! * delta[c]!) / 256);
-            delta[c] = d < 16 ? 16 : d;
-            out[o + c] = value;
-        }
-        o += channels;
-        written++;
-    }
-    return written;
-}
-
-/** Decode ONE IMA-ADPCM block; same contract as decodeMsAdpcmBlock. */
-function decodeImaAdpcmBlock(
-    src: Uint8Array, at: number, blockSize: number, channels: number,
-    samplesPerBlock: number, out: Int16Array, outAt: number,
-): number {
-    if (blockSize < 4 * channels || channels > MAX_ADPCM_CHANNELS) return 0;
-    const { predictor, index } = st;
-    let p = at;
-    for (let c = 0; c < channels; c++) {
-        const raw = src[p]! | (src[p + 1]! << 8);
-        predictor[c] = raw >= 0x8000 ? raw - 0x10000 : raw;
-        const idx = src[p + 2]!;
-        if (idx > 88) return 0;
-        index[c] = idx;
-        p += 4; // the fourth byte is reserved
-    }
-    for (let c = 0; c < channels; c++) out[outAt + c] = predictor[c]!;
-    let written = 1;
-    let o = outAt + channels;
-
-    const decode = (c: number, code: number): number => {
-        const step = IMA_STEP_TABLE[index[c]!]!;
-        let diff = step >> 3;
-        if (code & 1) diff += step >> 2;
-        if (code & 2) diff += step >> 1;
-        if (code & 4) diff += step;
-        predictor[c] = clampS16(predictor[c]! + ((code & 8) ? -diff : diff));
-        let ni = index[c]! + IMA_INDEX_TABLE[code]!;
-        index[c] = ni < 0 ? 0 : ni > 88 ? 88 : ni;
-        return predictor[c]!;
-    };
-
-    // Data is grouped in 4-byte (8-sample) runs per channel, channels round-robin.
-    const end = at + blockSize;
-    const group = st.group;
-    while (written < samplesPerBlock && p + 4 * channels <= end) {
-        for (let c = 0; c < channels; c++) group[c] = p + c * 4;
-        p += 4 * channels;
-        for (let n = 0; n < 8 && written < samplesPerBlock; n++) {
-            for (let c = 0; c < channels; c++) {
-                const byte = src[group[c]! + (n >> 1)]!;
-                const code = (n & 1) ? (byte >> 4) : (byte & 0x0f);
-                out[o + c] = decode(c, code);
-            }
-            o += channels;
-            written++;
-        }
-    }
-    return written;
+    return adpcmFramesIn(f.formatTag === WAVE_FORMAT_ADPCM ? WAVE_FORMAT_ADPCM : WAVE_FORMAT_IMA_ADPCM, f.blockAlign, f.channels);
 }
 
 /**
@@ -569,7 +393,7 @@ export class Msacm32 implements IModule {
                     }
                     f.coefs = coefs;
                 } else {
-                    f.coefs = MS_STANDARD_COEFS;
+                    f.coefs = MS_ADPCM_COEFFICIENTS;
                 }
             }
         }
@@ -613,7 +437,7 @@ export class Msacm32 implements IModule {
             bitsPerSample: 4,
             blockAlign: entry.blockPerChannel * channels,
             samplesPerBlock: 0,
-            coefs: tag === WAVE_FORMAT_ADPCM ? MS_STANDARD_COEFS : null,
+            coefs: tag === WAVE_FORMAT_ADPCM ? MS_ADPCM_COEFFICIENTS : null,
         };
         f.samplesPerBlock = samplesPerBlock(f);
         return f;
@@ -625,7 +449,7 @@ export class Msacm32 implements IModule {
         const v = this.view(mem);
         const framesPerBlock = samplesPerBlock(f);
         const isMs = f.formatTag === WAVE_FORMAT_ADPCM;
-        const coefs = f.coefs ?? MS_STANDARD_COEFS;
+        const coefs = f.coefs ?? MS_ADPCM_COEFFICIENTS;
         const nCoef = coefs.length >> 1;
         const cbSize = isMs ? 2 + 2 + nCoef * 4 : 2;
         v.setUint16(ptr + WFX.wFormatTag, f.formatTag, true);
@@ -1422,7 +1246,7 @@ export class Msacm32 implements IModule {
             }
             const written = src.formatTag === WAVE_FORMAT_ADPCM
                 ? decodeMsAdpcmBlock(mem, at, src.blockAlign, src.channels,
-                    src.coefs ?? MS_STANDARD_COEFS, perBlock, pcm, frames * src.channels)
+                    src.coefs ?? MS_ADPCM_COEFFICIENTS, perBlock, pcm, frames * src.channels)
                 : decodeImaAdpcmBlock(mem, at, src.blockAlign, src.channels,
                     perBlock, pcm, frames * src.channels);
             if (written === 0) {
