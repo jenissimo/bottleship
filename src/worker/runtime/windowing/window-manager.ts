@@ -435,7 +435,8 @@ export class WindowManager {
         parent: number,
         menu: number,
         instance: number,
-        param: number
+        param: number,
+        creatorThreadId = System.getInstance().guests.active.currentThreadId()
     ): number {
         let wndClass = this.getClass(className);
         if (!wndClass) {
@@ -469,10 +470,6 @@ export class WindowManager {
             clientOffsetX = borderWidth;
             clientOffsetY = borderWidth + captionHeight;
         }
-
-        // Resolve owning thread — on Windows, PostMessage routes to the thread that created the window
-        const system = System.getInstance();
-        const creatorThreadId = system.scheduler?.getCurrentThreadId() ?? 0;
 
         // An owned top-level window inherits its owner's topmost status, otherwise
         // the owner would cover the popup and receive its mouse input (SetWindowPos contract).
@@ -953,7 +950,7 @@ export class WindowManager {
             targetThreadId = this.getWindowOwnerThread(hwnd);
         }
         const discrete = this.messageQueue.enqueue(hwnd, msg, wParam, lParam, ptX, ptY, targetThreadId, keyStatePacked, extraInfo, synthesizedTimer, timerEpoch, hardware);
-        if (discrete) {
+        if (discrete && !System.getInstance().guests.amd64) {
             // Eagerly update shared flag so WASM PeekMessage sees new messages immediately.
             // Coalesced WM_MOUSEMOVE does NOT set the flag (starvation / spin avoidance).
             // WM_PAINT sets the flag so guest launcher WM_PAINT is delivered under WASM fast path.

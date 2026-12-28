@@ -5,7 +5,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { createTickYield, postHostTask } from "../../src/worker/core/host-task";
+import { createTickYield, GuestTick, postHostTask } from "../../src/worker/core/host-task";
 
 const g = globalThis as { scheduler?: unknown; __noPostTaskYield?: boolean };
 const saved = g.scheduler;
@@ -82,6 +82,42 @@ function pump(queue: Array<() => void>, steps: number): number {
     }
     return maxQueued;
 }
+
+describe("GuestTick", () => {
+    test("coalesces wakes and invalidates already posted work on pause or dispose", () => {
+        const posted: Array<() => void> = [];
+        g.scheduler = { postTask: (cb: () => void) => { posted.push(cb); return Promise.resolve(); } };
+        let count = 0;
+        const tick = new GuestTick(() => ++count);
+        for (let i = 0; i < 100; ++i) tick.schedule(0, false);
+        expect(posted).toHaveLength(1);
+        tick.cancel();
+        posted.shift()!();
+        expect(count).toBe(0);
+        tick.schedule(0, false);
+        tick.schedule(2000, false);
+        posted.shift()!();
+        expect(count).toBe(0);
+        tick.schedule(0, false);
+        tick.schedule(-1, false);
+        posted.shift()!();
+        expect(count).toBe(1);
+        expect(posted).toHaveLength(0);
+    });
+
+    test("manual and infinite waits never poll the host for time", () => {
+        const posted: Array<() => void> = [];
+        g.scheduler = { postTask: (cb: () => void) => { posted.push(cb); return Promise.resolve(); } };
+        let count = 0;
+        const tick = new GuestTick(() => ++count);
+        tick.schedule(Infinity, false);
+        tick.schedule(16, true);
+        expect(posted).toHaveLength(0);
+        tick.schedule(0, true);
+        posted.shift()!();
+        expect(count).toBe(1);
+    });
+});
 
 describe("createTickYield", () => {
     test("a tick re-queued mid-tick never becomes a second tick chain", () => {

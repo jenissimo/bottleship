@@ -27,6 +27,9 @@ import { collectShaderCensus, censusComplete } from "./shader-census";
 import { EmulatorConfig } from "../core/emulator-config-manager";
 import { activeQualityBackend, computeQualityGaps } from "../backends/webgpu/shared/quality-capabilities";
 import type { CallbackForensicState } from "../core/thunking/callback-manager";
+import type { Win64Process } from "../wwt/win64/process";
+
+type Win64Status = ReturnType<Win64Process["status"]>;
 
 const hx = (v: number) => "0x" + (v >>> 0).toString(16);
 
@@ -132,6 +135,7 @@ function buildD3D9Report(): HarnessD3D9Report {
 }
 
 export interface HarnessReport {
+    win64?: Win64Status;
     cpu: SerializedCpuSnapshot | null;
     lastThunk: string | null;
     backtrace: Array<{ i: number; ret: string; sym: string | null; isThunk: boolean }>;
@@ -325,7 +329,8 @@ function buildAwaitingInput(threads: ReturnType<typeof serializeThreads>): Await
 
 /** Build the harness-grade incident report while guest state is still live. */
 export function buildHarnessReport(esp?: number): HarnessReport {
-    const d = proc()?.dispatcher as {
+    const win64 = sys().guests.amd64?.status();
+    const d = win64 ? undefined : proc()?.dispatcher as {
         getGuestCallStack?: (e?: number) => {
             esp: number; lastThunk: string; recent: string[];
             frames: Array<{ index: number; stackOffset: number; retAddr: number; moduleName: string | null; moduleOffset: number; isThunk: boolean }>;
@@ -336,7 +341,7 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         callbackManager?: { getForensicState(): CallbackForensicState };
     } | undefined;
     const bt = d?.getGuestCallStack?.(esp);
-    const cpuSnap = serializeCpu() as SerializedCpuSnapshot | null;
+    const cpuSnap = win64 ? null : serializeCpu() as SerializedCpuSnapshot | null;
     const espVal = esp ?? cpuSnap?.regs.esp ?? 0;
     const eipVal = cpuSnap?.eip ?? 0;
 
@@ -346,18 +351,19 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         thunkTrace = d?.getLastWinApiTrace?.(12) ?? [];
         lastHypercalls = d?.getLastHypercalls?.(48) ?? [];
     } catch { /* best-effort */ }
-    const threads = serializeThreads();
+    const threads = win64 ? [] : serializeThreads();
 
     return {
+        ...(win64 && { win64 }),
         cpu: cpuSnap,
-        lastThunk: bt?.lastThunk ?? null,
+        lastThunk: win64?.lastThunks.at(-1) ?? bt?.lastThunk ?? null,
         backtrace: (bt?.frames ?? []).map((f) => ({
             i: f.index,
             ret: hx(f.retAddr),
             sym: symbolize(f.retAddr) ?? (f.moduleName ? `${f.moduleName}+${hx(f.moduleOffset)}` : null),
             isThunk: f.isThunk,
         })),
-        lastThunks: bt?.recent ?? [],
+        lastThunks: win64?.lastThunks ?? bt?.recent ?? [],
         gpuErrors: getGpuErrorReport(),
         wasmGrowth: getWasmGrowthStats(),
         gpuDevice: gpuDeviceLifecycle.report(),
@@ -471,9 +477,9 @@ export function buildHarnessReport(esp?: number): HarnessReport {
         threads,
         thunkTrace,
         lastHypercalls,
-        stackAtEsp: readStackWords(espVal),
-        eipHex: readEipBytes(eipVal),
-        eipModule: moduleAtEip(eipVal),
+        stackAtEsp: win64 ? [] : readStackWords(espVal),
+        eipHex: win64 ? "" : readEipBytes(eipVal),
+        eipModule: win64 ? null : moduleAtEip(eipVal),
         slab: hypercallDataManager.getSlabStats(),
         stackGuardViolations: getStackGuardViolations(),
         callbacks: d?.callbackManager?.getForensicState() ?? null,

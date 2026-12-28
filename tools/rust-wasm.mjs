@@ -41,6 +41,7 @@ export function cargoWasm(crate, library) {
     const remap = [
         [run("rustc", ["--print", "sysroot"], TOOLS, {}, "pipe"), "rust"],
         [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "cargo"],
+        [join(TOOLS, "../vendor/webwindows"), "webwindows"],
         [cwd, crate],
     ].map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
     run("cargo", ["build", "--locked", "--release", "--lib", "--target", TARGET], cwd,

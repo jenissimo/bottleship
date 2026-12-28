@@ -9,8 +9,11 @@ in the issue or PR; `docs` contains maintained guides and reference material.
 Compare the same guest work and scene in interleaved, repeated runs. Record engine identity,
 build/settings, warmup, work count and uncertainty. A win in a synthetic fixture establishes
 its mechanism, not game FPS. Keep interpreter/JIT and counter-instrumented profiles separate
-from normal execution measurements. Retired instructions are the guest-work counter; their
-ratio is not a share of elapsed host time.
+from normal execution measurements. WWT Protected and legacy v86 count retired guest
+instructions. WWT Fast uses [wall-clock deadlines](architecture.md#scheduling-and-cpu-context)
+and has no complete retirement count. In Fast mode verify work with independent workload
+counts such as loop iterations, submitted draws and exact Present serials. Polls and worker
+slices can vary even when the guest does the same work.
 
 Render-worker accounting must name the active presenter and separate work that actually
 moves from CPU/HLE work that remains. `tools/census-presenter-kinds.ts` and harness
@@ -24,7 +27,8 @@ checks; individual experiment results stay with the local evidence.
 
 ## A second guest processor
 
-Many games from 2005 on have two busy threads, usually the game itself and its renderer. With
+The second processor is available to i386 guests in WWT Fast. Many games from 2005 on
+have two busy threads, usually the game itself and its renderer. With
 `emulator.processors: 2` one of them runs in a worker of its own. If you work on the speed of such
 a game, try this first: Half-Life 2 went from 24 to about 14 ms per frame.
 

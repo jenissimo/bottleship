@@ -35,24 +35,64 @@ export function expandMessage(
     flags: { ignoreInserts: boolean; maxWidth: number },
     source: MessageInsertSource | null,
 ): string | null {
-    let out = "";
-    const ignoreLineBreaks = flags.maxWidth === FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    return expandMessageTemplate(template, flags, source && ((index, spec) =>
+        formatCLazy(`%${spec}`, new SlotReader(source, index), source.readCString, {
+            wide: source.wide,
+            readWString: source.readWString,
+        })));
+}
+
+/** The template language is common to both ABIs. Only the insert reader knows the slot size. */
+export function expandMessageTemplate(
+    template: string,
+    flags: { ignoreInserts: boolean; maxWidth: number },
+    insert: ((index: number, spec: string) => string | null) | null,
+): string | null {
+    const width = flags.maxWidth === FORMAT_MESSAGE_MAX_WIDTH_MASK ? 0 : flags.maxWidth;
+    let out = "", line = "", columns = 0, space = -1, next = -1;
+
+    function hardBreak(ending: string) {
+        out += line + ending;
+        line = "";
+        columns = 0;
+        space = next = -1;
+    }
+
+    // Windows tests the boundary after each template token, including a whole insert.
+    // Only template whitespace supplies break points, even if an insert contains spaces.
+    function emit(token: string, breakable = false) {
+        if (!width) { out += token; return; }
+        if (breakable) {
+            if (next !== line.length) space = line.length;
+            next = line.length + token.length;
+        }
+        line += token;
+        columns += breakable && token === "\t" ? 8 - columns % 8 : token.length;
+        if (columns < width) return;
+        if (space < 0) return hardBreak("\r\n");
+        out += line.slice(0, space) + "\r\n";
+        line = line.slice(next);
+        columns = line.length;
+        space = next = -1;
+    }
+
     let i = 0;
     while (i < template.length) {
         const ch = template[i]!;
         if (ch !== "%") {
-            if (ignoreLineBreaks && (ch === "\r" || ch === "\n")) {
+            if (ch === "\r" || ch === "\n") {
                 if (ch === "\r" && template[i + 1] === "\n") i++;
-                out += " ";
+                if (flags.maxWidth) emit(" ", true);
+                else hardBreak("\r\n");
             } else {
-                out += ch;
+                emit(ch, ch === " ");
             }
             i++;
             continue;
         }
         const esc = template[i + 1];
         if (esc === undefined) {
-            out += "%";
+            emit("%");
             break;
         }
         if (esc >= "1" && esc <= "9") {
@@ -65,41 +105,38 @@ export function expandMessage(
                 if (close > j + 1) {
                     spec = template.slice(j + 1, close);
                     end = close + 1;
-                }
+                } else if (!flags.ignoreInserts) return null;
             }
             if (flags.ignoreInserts) {
-                out += template.slice(i, end);
+                emit(template.slice(i, end));
                 i = end;
                 continue;
             }
-            if (!source) return null;
+            if (!insert) return null;
             const n = Number(template.slice(i + 1, j));
-            // A `*` in the spec consumes insert n itself and the value moves on, as on Windows.
-            out += formatCLazy(`%${spec}`, new SlotReader(source, n - 1), source.readCString, {
-                wide: source.wide,
-                readWString: source.readWString,
-            });
+            const value = insert(n - 1, spec);
+            if (value === null) return null;
+            emit(value);
             i = end;
             continue;
         }
         switch (esc) {
             case "0":
-                return out;
+                return out + line;
             case "n":
-                out += "\r\n";
+                hardBreak("\r\n");
                 break;
             case "r":
-                out += "\r";
+                hardBreak("\r");
                 break;
             case "t":
-                out += "\t";
+                emit("\t", true);
                 break;
             default:
-                if (flags.ignoreInserts) out += "%";
-                out += esc;
+                emit(flags.ignoreInserts ? "%" + esc : esc);
                 break;
         }
         i += 2;
     }
-    return out;
+    return out + line;
 }

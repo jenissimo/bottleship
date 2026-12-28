@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0a0b20">
+    <title>Lumen Drift · BottleShip</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            --mint: #63f9d7;
+            --muted: #bcbdda;
+            --line: #47486d;
+            --mono: ui-monospace, Consolas, monospace;
+            font: 16px/1.4 "Segoe UI", system-ui, sans-serif;
+            color: #f6f6ff;
+            background: #0a0b20;
+        }
+        * { box-sizing: border-box }
+        body {
+            display: flex;
+            flex-direction: column;
+            min-height: 100vh;
+            min-height: 100svh;
+            margin: 0;
+            padding: 0 max(5vw, env(safe-area-inset-left)) env(safe-area-inset-bottom);
+            background:
+                radial-gradient(ellipse at 75% 48%, #44208066, transparent 56%),
+                radial-gradient(ellipse at 13% 42%, #16365b59, transparent 45%),
+                linear-gradient(#0a0b20, #10102e 70%, #201747);
+            isolation: isolate;
+        }
+        .space { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: -1 }
+        svg { display: block; flex-shrink: 0 }
+        [hidden] { display: none !important }
+        .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+        button {
+            font: inherit;
+            font-weight: 650;
+            color: inherit;
+            border: 0;
+            background: none;
+            cursor: pointer;
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+        }
+        button:focus-visible { outline: 3px solid #ffdc87; outline-offset: 4px }
+        button:disabled { cursor: default; opacity: .58 }
+        header, .brand, .api, .versions, .record, .tip, .controls, .key {
+            display: flex;
+            align-items: center;
+        }
+        header {
+            width: min(100%, 1140px);
+            margin: 0 auto;
+            padding: clamp(16px, 3vh, 32px) 0;
+            justify-content: space-between;
+            border-bottom: 1px solid #aaa8ff29;
+        }
+        .brand { gap: 10px; font-size: 21px; font-weight: 750; letter-spacing: -.8px }
+        .api { gap: 14px; font: 600 14px var(--mono); color: var(--muted) }
+        .versions { background: #0a0b20; padding: 4px; border: 1px solid #343657; border-radius: 12px }
+        .versions button { min-width: 52px; height: 34px; padding: 0 10px; border-radius: 8px }
+        .versions [aria-pressed="true"] { color: var(--mint); background: #193b47 }
+        main {
+            --size: min(48vw, clamp(350px, 69vh, 576px));
+            width: fit-content;
+            max-width: 100%;
+            margin: auto;
+            padding: clamp(32px, 5vh, 64px) 0;
+            display: grid;
+            grid-template-columns: min(33vw, 370px) var(--size);
+            grid-template-areas: "heading screen" "tips screen" "actions screen" "steer screen" "record screen";
+            gap: 16px clamp(30px, 8vw, 130px);
+            align-items: center;
+        }
+        h1 { grid-area: heading; margin: 0; padding: 0 4% 16px 2%; transform: skewX(-6deg) }
+        h1 svg { width: 100%; height: auto; filter: drop-shadow(0 4px #64539c) drop-shadow(0 4px #282453) }
+        h1 svg + svg { margin-top: 5%; filter: drop-shadow(0 4px #1b88a2) drop-shadow(0 4px #263162) }
+        .tips { grid-area: tips; display: grid; gap: 12px; margin-bottom: 14px }
+        .tip { color: #e6e5fa; gap: 14px; font-weight: 500; font-size: clamp(14px, 1.22vw, 17px) }
+        .tip b { margin-left: auto; color: #ffd267; font: 700 17px var(--mono) }
+        .tip + .tip b { color: #ff9184 }
+        .controls { gap: 12px }
+        .actions { grid-area: actions }
+        .steer { grid-area: steer }
+        .key {
+            flex: 1;
+            height: 54px;
+            padding: 0 17px;
+            justify-content: center;
+            gap: 12px;
+            background: #25274c;
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            box-shadow: 0 4px #0a0b20;
+            font-size: 17px;
+        }
+        #action { color: #072734; background: var(--mint); box-shadow: 0 4px #147b83; border-color: #98ffe6 }
+        #restart { flex: none; width: 60px }
+        kbd { padding: 3px 7px; font: bold 14px var(--mono); color: var(--muted); border: 1px solid #575980; border-radius: 5px }
+        #action kbd { margin-left: auto; font-size: 12px; color: #11545b; border-color: #20858888 }
+        .steer button { touch-action: none; -webkit-touch-callout: none }
+        @media (hover: hover) {
+            button:enabled:hover { filter: brightness(1.18) }
+            .versions button:hover { color: white }
+        }
+        .key:enabled:active, .key.held, #action:enabled:active {
+            transform: translateY(3px);
+            box-shadow: none;
+            border-color: var(--mint);
+        }
+        .key.held { background: #174550; color: var(--mint) }
+        .record { grid-area: record; gap: 10px; color: var(--muted); font-size: 15px; font-weight: 550 }
+        .record strong { color: #fff; font: bold 17px var(--mono); letter-spacing: .06em }
+        .screen {
+            grid-area: screen;
+            position: relative;
+            padding: 12px;
+            border-radius: 20px;
+            background: linear-gradient(135deg, #545186, #25234b 48%, #393458);
+            box-shadow: inset 0 0 0 1px #aaa5ff70, 0 8px #13122f, 0 24px 56px #03041599;
+        }
+        canvas { width: 100%; height: auto; display: block; image-rendering: pixelated; background: #0c1030; border-radius: 8px; box-shadow: 0 0 0 3px #0a0a21 }
+        #overlay {
+            display: grid;
+            align-content: center;
+            justify-items: center;
+            position: absolute;
+            inset: 12px;
+            background: #080922cf;
+            border-radius: 8px;
+            padding: 6%;
+            text-align: center;
+        }
+        #message { font-size: clamp(19px, 2vw, 25px); font-weight: 700 }
+        #error { margin-top: 14px; color: #ffd2ca; font-size: 14px; overflow-wrap: anywhere; max-height: 12em; overflow: auto }
+        @media (max-width: 990px), (max-height: 680px) {
+            main { gap: 12px 5vw; grid-template-columns: min(36vw, 320px) var(--size) }
+            .tips { gap: 7px; margin-bottom: 6px }
+            .tip { gap: 8px }
+            .key { height: 46px; gap: 8px; padding: 0 10px; font-size: 16px }
+            #action kbd { display: none }
+        }
+        @media (max-width: 760px) and (orientation: portrait), (max-width: 620px) {
+            body { padding-inline: 4vw }
+            header { padding: 12px 0 }
+            .brand { gap: 6px; font-size: 18px }
+            .brand svg { width: 26px }
+            .api { gap: 6px; font-size: 12px }
+            .versions button { min-width: 40px; padding: 0 6px }
+            main {
+                width: min(100%, 440px);
+                padding: 20px 0 28px;
+                grid-template-columns: 1fr auto;
+                grid-template-rows: auto;
+                grid-template-areas: "heading record" "screen screen" "actions actions" "steer steer" "tips tips";
+                gap: 14px 0;
+            }
+            h1 { display: flex; align-items: center; gap: 5%; width: min(59vw, 280px); padding: 0 0 4px }
+            h1 svg { width: 47%; filter: drop-shadow(0 2px #64539c) }
+            h1 svg + svg { margin: 0; filter: drop-shadow(0 2px #1b88a2) }
+            .record { gap: 6px }
+            .record span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+            kbd { display: none }
+            .screen { padding: 8px; border-radius: 15px; margin-bottom: 6px }
+            #overlay { inset: 8px }
+            .key { height: 52px }
+            .steer .key { height: 62px }
+            .tips { margin: 6px 0 0; padding: 0 6px }
+        }
+        @media (max-width: 365px) { .api > span { display: none } }
+        @media (orientation: landscape) and (max-height: 550px) and (min-width: 621px) {
+            header { padding: 4px 0 }
+            main { --size: min(47vw, 79svh); padding: 12px 0; row-gap: 9px; grid-template-columns: min(37vw, 310px) var(--size) }
+            h1 { display: flex; gap: 5%; padding: 0 0 5px }
+            h1 svg { width: 47%; filter: drop-shadow(0 2px #64539c) }
+            h1 svg + svg { margin: 0; filter: drop-shadow(0 2px #1b88a2) }
+            .tips { gap: 2px; margin: 0 }
+            .tip { font-size: 13px }
+            .tip svg { width: 22px }
+            .record { font-size: 13px }
+        }
+    </style>
+</head>
+<body>
+    <svg aria-hidden="true" class="space" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+            <pattern id="stars" width="379" height="293" patternUnits="userSpaceOnUse" fill="#b6b6ff">
+                <path opacity=".35" d="M28 61h2v2h-2zM89 147h1v1h-1zM65 264h2v2h-2zM117 206h1v1h-1zM340 103h2v2h-2zM361 40h1v1h-1zM231 142h2v2h-2zM313 246h2v2h-2zM280 8h2v2h-2zM17 183h1v1h-1zM174 73h2v2h-2z"/>
+                <path opacity=".6" d="M131 22h2v2h-2zM171 256h2v2h-2zM301 69h2v2h-2zM42 134h2v2h-2zM259 195h1v1h-1z"/>
+                <path opacity=".46" d="M185 169h2v3h3v2h-3v3h-2v-3h-3v-2h3z"/>
+            </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#stars)"/>
+    </svg>
+    <header>
+        <div class="brand">
+            <svg aria-hidden="true" width="34" height="32" viewBox="0 0 17 16" fill="#63f9d7">
+                <path d="M8 0h1v2h1v2h1v3h2v2h2v2h2v3h-3v-1h-3v-2H6v2H3v1H0v-3h2V9h2V7h2V4h1V2h1z"/>
+                <path fill="#f6ffff" d="M8 2h1v3h1v3H7V5h1zM8 12h1v4H8z"/>
+                <path fill="#090e26" d="M7 8h3v2H7z"/>
+            </svg>
+            BottleShip
+        </div>
+        <div class="api">
+            <span>Direct3D</span>
+            <div class="versions" role="group" aria-label="Версия Direct3D" aria-describedby="switch-note">
+                <button data-api="d3d10" aria-pressed="false">10</button>
+                <button data-api="d3d10_1" aria-pressed="false">10.1</button>
+                <button data-api="d3d11" aria-pressed="true">11</button>
+            </div>
+            <span id="switch-note" class="sr">Смена версии начинает игру заново.</span>
+        </div>
+    </header>
+    <main>
+        <h1>
+            <span class="sr">Lumen Drift</span>
+            <svg aria-hidden="true" viewBox="0 0 44 9" fill="#f6f7ff">
+                <path d="M0 0h2v7h5v2H0zM8 0h2v7h4V0h2v8h-1v1H9V8H8zM17 0h3v1h1v2h1V1h1V0h3v9h-2V3h-1v2h-1v1h-1V5h-1V3h-1v6h-2zM27 0h8v2h-6v2h5v1h-5v2h6v2h-8zM36 0h2v1h1v1h1v1h1v1h1V0h2v9h-2V7h-1V6h-1V5h-1V4h-1v5h-2z"/>
+            </svg>
+            <svg aria-hidden="true" viewBox="0 0 44 9" fill="#63f9d7">
+                <path fill-rule="evenodd" d="M0 0h6v1h1v1h1v5H7v1H6v1H0zM2 2v5h3V6h1V3H5V2zM9 0h7v1h1v4h-1v1h-1v1h1v1h1v1h-3V8h-1V7h-1V6h-1v3H9zM11 2v2h4V2zM18 0h7v2h-2v5h2v2h-7V7h2V2h-2zM26 0h8v2h-6v2h5v2h-5v3h-2zM35 0h9v2h-3v7h-3V2h-3z"/>
+            </svg>
+        </h1>
+        <div class="record">
+            <svg width="20" height="20" viewBox="0 0 10 10" aria-hidden="true" fill="#ffd267">
+                <path fill-rule="evenodd" d="M2 0h6v1h2v3H9v1H7v1H6v2h2v1H2V8h2V6H3V5H1V4H0V1h2zM1 2v1h1V2zM8 2v1h1V2z"/>
+            </svg>
+            <span>Рекорд</span><strong id="best">0000</strong>
+        </div>
+        <div class="screen">
+            <canvas width="64" height="64" id="screen" role="img" aria-label="Игровое поле" aria-describedby="stats tips"></canvas>
+            <div id="overlay">
+                <div id="message">Загрузка…</div>
+                <div id="error" role="alert" hidden></div>
+            </div>
+            <div id="stats" class="sr"></div>
+            <div id="status" class="sr" role="status"></div>
+        </div>
+        <div class="actions controls">
+            <button class="key" id="action" disabled aria-keyshortcuts="Space P">
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+                    <path id="action-icon" d="M4 2v16l14-8z"/>
+                </svg>
+                <span id="action-label">Загрузка…</span>
+                <kbd aria-hidden="true">Пробел</kbd>
+            </button>
+            <button class="key" id="restart" disabled aria-label="Начать заново" aria-keyshortcuts="R" title="Начать заново (R)">
+                <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/>
+                </svg>
+            </button>
+        </div>
+        <div class="steer controls">
+            <button class="key" id="left" aria-label="Влево" aria-keyshortcuts="ArrowLeft A" disabled>
+                <svg width="28" height="24" viewBox="0 0 28 24" fill="currentColor" aria-hidden="true"><path d="M13 2 3 12l10 10 2-2-6.5-6.5H26v-3H8.5L15 4z"/></svg>
+                <kbd aria-hidden="true">A</kbd>
+            </button>
+            <button class="key" id="right" aria-label="Вправо" aria-keyshortcuts="ArrowRight D" disabled>
+                <kbd aria-hidden="true">D</kbd>
+                <svg width="28" height="24" viewBox="0 0 28 24" fill="currentColor" aria-hidden="true"><path d="m15 2 10 10-10 10-2-2 6.5-6.5H2v-3h17.5L13 4z"/></svg>
+            </button>
+        </div>
+        <div class="tips" id="tips">
+            <div class="tip">
+                <svg width="28" height="28" viewBox="0 0 9 9" aria-hidden="true">
+                    <path fill="#ffd267" d="M4 1h1v1h1v1h1v1h1v1H7v1H6v1H5v1H4V7H3V6H2V5H1V4h1V3h1V2h1z"/>
+                    <path fill="#fff2b7" d="M4 1h1v7H4z"/><path fill="#fff" d="M3 3h2v2H3z"/>
+                </svg>
+                Собирай кристаллы <b>+5</b>
+            </div>
+            <div class="tip">
+                <svg width="28" height="28" viewBox="0 0 9 9" aria-hidden="true">
+                    <path fill="#ad2857" d="M1 4h7v3H1zM3 1h3v2H3z"/>
+                    <path fill="#ff574b" d="M2 3h5v5H2z"/><path fill="#ff9748" d="M3 4h3v3H3z"/><path fill="#ffe697" d="M4 5h1v2H4z"/>
+                </svg>
+                Уклоняйся от метеоров <b>+1</b>
+            </div>
+        </div>
+    </main>
+    <script type="module" src="./play.ts"></script>
+</body>
+</html>

@@ -220,6 +220,13 @@ export class TimerWheel {
         return Math.max(0, this.heap[0].fireAt - nowMs);
     }
 
+    /** Zero leaves the CPU's normal slice intact when no wake is pending. */
+    sliceBudgetMs(nowMs: number, resolutionMs: number): number {
+        const d = this.nextFireIn(nowMs);
+        if (!Number.isFinite(d)) return 0;
+        return Math.max(resolutionMs, Math.ceil(d / resolutionMs) * resolutionMs);
+    }
+
     /**
      * Number of active (non-cancelled) timers. O(n) — use sparingly.
      */

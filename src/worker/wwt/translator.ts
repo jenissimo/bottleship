@@ -3,6 +3,8 @@ import type { PeAotThreadStart } from "./pe-aot-thread-protocol";
 import { MAX_INLINE_EDGES } from "./pe-profile";
 // wwt_translate C ABI flags (crates/wwt-wasm/src/lib.rs).
 const FLAG_NO_SMC_CHECKS = 1 << 1;
+const FLAG_X64 = 1 << 2;
+const FLAG_MEM64 = 1 << 3;
 const FLAG_MEM_TRAPS = 1 << 4;
 const FLAG_SMC_DEOPT = 1 << 5;
 const FLAG_SOURCE_RANGES = 1 << 6;
@@ -48,6 +50,7 @@ interface TranslatorExports {
     wwt_alloc(length: number): number;
     wwt_free(address: number, length: number): void;
     wwt_kernel(): number;
+    wwt_kernel_code64(): number;
     wwt_abi(): number;
     wwt_abi_protected(): number;
     wwt_translate_pe: TranslatePe;
@@ -147,7 +150,32 @@ export class WwtCompiler {
         return this.take(this.wasm.wwt_kernel());
     }
 
+    kernelX64(memory64: boolean): Uint8Array<ArrayBuffer> {
+        this.x64Flags(memory64);
+        return memory64 ? this.take(this.wasm.wwt_kernel_code64()) : this.kernel();
+    }
+
+    private x64Flags(memory64: boolean): number {
+        if (this.target !== "fast" || !this.abi.cpu64 || this.abi.version !== 11) {
+            throw new Error("x64 requires the fast ABI 11 compiler");
+        }
+        // The kernel imports the memory bounds. A fixed MiB limit is an i386-only encoding.
+        return FLAG_X64 | (memory64 ? FLAG_MEM64 : 0);
+    }
+
     translate(memory: Uint8Array, address: number, known: number[], guestLimit: number, guestMmio = false, optLevel = 1, codeWrites: CodeWrites = "ignore"): Uint8Array<ArrayBuffer> {
+        const flags = this.flags(guestLimit, guestMmio, codeWrites) | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
+        return this.translateRegion(memory, address, known, optLevel, flags);
+    }
+
+    translateX64(memory: Uint8Array, address: bigint, memory64: boolean): Uint8Array<ArrayBuffer> {
+        if (address < 0n || address + BigInt(memory.length) > (memory64 ? 1n << 64n : 1n << 32n)) {
+            throw new RangeError("x64 region exceeds its address space");
+        }
+        return this.translateRegion(memory, address, [], 1, this.x64Flags(memory64));
+    }
+
+    private translateRegion(memory: Uint8Array, address: number | bigint, known: number[], optLevel: number, flags: number): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         // Wasm exposes wasm32 pointers as signed JS i32 values.
         const code = ex.wwt_alloc(memory.length) >>> 0;
@@ -158,7 +186,6 @@ export class WwtCompiler {
             const args = new DataView(ex.memory.buffer, entries, count * 8);
             args.setBigUint64(0, BigInt(address), true);
             known.forEach((value, index) => args.setBigUint64((index + 1) * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio, codeWrites) | (this.target === "fast" ? FLAG_SOURCE_RANGES : 0);
             const output = this.invokeTranslation(() => ex.wwt_translate(code, memory.length, BigInt(address), entries, 1,
                 entries + 8, known.length, optLevel, flags));
             if (output.length === 0) throw new Error(`WWT translation failed at 0x${address.toString(16)}`);
@@ -177,6 +204,17 @@ export class WwtCompiler {
 
     translatePe(file: Uint8Array, profile: number[], guestLimit: number, guestMmio: boolean, pageLocal = true,
         codeWrites: CodeWrites = "ignore", inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+        const flags = this.flags(guestLimit, guestMmio, codeWrites) |
+            (this.target !== "fast" && pageLocal ? FLAG_PAGE_LOCAL_PE : 0);
+        return this.translateImage(file, profile, flags, inlineProfile);
+    }
+
+    translatePe64(file: Uint8Array, memory64: boolean): Uint8Array<ArrayBuffer> {
+        return this.translateImage(file, [], this.x64Flags(memory64));
+    }
+
+    private translateImage(file: Uint8Array, profile: number[], flags: number,
+        inlineProfile?: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
         const ex = this.wasm;
         const input = ex.wwt_alloc(file.length) >>> 0;
         const withEdges = this.supportsInlineProfile && inlineProfile?.length && inlineProfile.length % 8 === 0 &&
@@ -190,8 +228,6 @@ export class WwtCompiler {
             const view = new DataView(ex.memory.buffer, seeds, seedBytes);
             if (withEdges) new Uint8Array(ex.memory.buffer, seeds + seedBytes, edgeBytes).set(inlineProfile!);
             profile.forEach((value, index) => view.setBigUint64(index * 8, BigInt(value), true));
-            const flags = this.flags(guestLimit, guestMmio, codeWrites) |
-                (this.target !== "fast" && pageLocal ? FLAG_PAGE_LOCAL_PE : 0);
             const translate = (this.peProgress && ex.wwt_translate_pe_with_progress) || ex.wwt_translate_pe;
             const wasm = this.invokeTranslation(() => withEdges
                 ? withEdges(input, file.length, seeds, profile.length, 1, flags, seeds + seedBytes, edgeBytes / 8, Number(!!this.peProgress))

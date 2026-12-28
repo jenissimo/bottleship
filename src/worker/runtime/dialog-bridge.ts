@@ -22,12 +22,12 @@ export function pendingMessageBoxes(): Array<{ id: number; text: string; caption
     }));
 }
 
-export function requestMessageBox(text: string, caption: string, uType: number): Promise<number> {
+export function requestMessageBox(text: string, caption: string, uType: number, interactive = false): Promise<number> {
     const id = ++nextId;
     return new Promise((resolve) => {
         pending.set(id, resolve);
         pendingText.set(id, { text, caption, uType, sinceMs: performance.now() });
-        self.postMessage({ type: "show_message_box", id, text, caption, uType });
+        self.postMessage({ type: "show_message_box", id, text, caption, uType, ...(interactive && { interactive }) });
         // Harness modalShown event — lets unattended runs auto-answer.
         harnessBus.emit("modalShown", { id, text, caption, uType });
     });

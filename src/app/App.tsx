@@ -4,6 +4,7 @@ import { PerformanceHud } from "./PerformanceHud";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SessionWorker } from './session-worker';
 import { LaunchOverlay } from "./LaunchOverlay";
+import { Win64FileDialog, type Win64FileDialogRequest } from "./Win64FileDialog";
 import { updatePeAotLoadingStatus } from "./pe-aot-loading";
 import type { LaunchProgress } from "./launch-progress";
 import type { PeAotProgress } from "../worker/wwt/pe-aot-progress";
@@ -389,6 +390,9 @@ export default function App() {
   const dismissPerfHint = useCallback(() => setPerfHint(null), []);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
+  const fileDialogSerial = useRef(0);
+  const [fileDialogs, setFileDialogs] = useState<(Win64FileDialogRequest & { id: number })[]>([]);
+  const fileDialog = fileDialogs[0] ?? null;
 
   // Publish a dismisser for the prompt that is on screen. The harness's auto-answer is
   // consulted once, BEFORE render, so a script that wants the prompt as a pause point
@@ -1005,13 +1009,13 @@ export default function App() {
   // (and with it Pointer Lock) waits while one is up. updatePointerLockIntent reads only
   // refs and the store, so whichever render's copy runs here does the same thing.
   useEffect(() => {
-    relativeIntent.setHostHold(messageBox !== null);
+    relativeIntent.setHostHold(messageBox !== null || fileDialog !== null);
     updatePointerLockIntent();
     return () => {
       relativeIntent.setHostHold(false);
       updatePointerLockIntent();
     };
-  }, [messageBox]);
+  }, [messageBox, fileDialog]);
 
   const sabAvailable = typeof SharedArrayBuffer !== "undefined";
   const isolated = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated === true;
@@ -2055,6 +2059,10 @@ export default function App() {
           ? null
           : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
       }
+      if (event.data?.type === "win64_file_dialog") {
+        const request = { ...event.data, id: ++fileDialogSerial.current };
+        setFileDialogs(queue => [...queue, request]);
+      }
       if (event.data?.type === "show_message_box") {
         const { id, text, caption, uType } = event.data;
         const targetWorker = worker instanceof SessionWorker ? worker.replyTarget(event) : event.target as Worker;
@@ -2066,7 +2074,7 @@ export default function App() {
         const autoReply = (window as any).__BS__?.harness?.autoModalReply?.({ text, caption });
         if (typeof autoReply === "number") {
           targetWorker.postMessage({ type: "message_box_result", id, result: autoReply });
-        } else if (isDevMode) {
+        } else if (isDevMode || event.data.interactive) {
           // Non-blocking in-page dialog (replaces window.alert/confirm, which froze
           // the page main thread → broke screenshots/CDP). Result is posted back to
           // the worker when the user picks a button (see the MessageBox dialog JSX).
@@ -3750,6 +3758,10 @@ export default function App() {
 
       {messageBox && (
         <MessageBoxModal messageBox={messageBox} onClose={() => setMessageBox(null)} />
+      )}
+      {fileDialog && (
+        <Win64FileDialog key={fileDialog.id} request={fileDialog}
+          onClose={() => setFileDialogs(queue => queue.filter(item => item.id !== fileDialog.id))} />
       )}
 
       {networkDialogOpen && (

@@ -366,7 +366,10 @@ describe("installing a cursor has one decision point outside SetCursor", () => {
         const callers = files.filter((f) =>
             !f.endsWith("user32/window.ts")
             && /defWindowProcSetCursor\s*\(/.test(readFileSync(f, "utf8")));
-        expect(new Set(callers)).toEqual(new Set(["src/worker/modules/user32/message.ts"]));
+        expect(new Set(callers)).toEqual(new Set([
+            "src/worker/modules/user32/message.ts",
+            "src/worker/wwt/win64/desktop.ts",
+        ]));
         for (const f of callers) {
             expect(readFileSync(f, "utf8")).toMatch(/plan\.forwardTo/);
             expect(readFileSync(f, "utf8")).toMatch(/plan\.onParentResult/);

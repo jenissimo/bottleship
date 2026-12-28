@@ -20,6 +20,8 @@ import { isValidAddress } from "../../core/memory/address-guard";
 import { getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
 import { clearPresentedClientRect, setPresentedClientRect } from "../../backends/webgpu/shared/present-geometry";
 import { activateTopLevelWindow } from "../../modules/user32/activation-messages";
+import type { WindowManager } from "./window-manager";
+import { managedClientOrigin } from "./client-origin";
 
 const WM_SIZE = 0x0005;
 const WM_SHOWWINDOW = 0x0018;
@@ -217,15 +219,7 @@ export function presentingDeviceWindow(): number {
  */
 export function publishPresentedClient(hwnd: number): void {
     const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
-    const deviceWindow = win ? hwnd >>> 0 : 0;
-    if (deviceWindow !== windowedDeviceWindow) {
-        windowedDeviceWindow = deviceWindow;
-        deviceWindowListener?.();
-    }
-    if (!win) {
-        clearPresentedClientRect();
-        return;
-    }
+    if (!win) return publishClientRect(0, 0, 0, 0, 0);
     let x = win.x, y = win.y;
     let cur = win;
     for (let depth = 0; depth < MAX_PARENT_DEPTH && (cur.style & WS_CHILD) !== 0 && cur.parent; depth++) {
@@ -234,13 +228,29 @@ export function publishPresentedClient(hwnd: number): void {
         x += parent.x; y += parent.y;
         cur = parent;
     }
-    setPresentedClientRect(x, y, win.width, win.height);
-    if (!loggedOffScreenClients.has(hwnd >>> 0)) {
+    publishClientRect(hwnd >>> 0, x, y, win.width, win.height);
+}
+
+export function publishManagedClient(windows: Pick<WindowManager, "getWindow">, hwnd: number, origin: { x: number; y: number }): void {
+    const win = hwnd ? windows.getWindow(hwnd) : undefined;
+    if (!win) return publishClientRect(0, 0, 0, 0, 0);
+    managedClientOrigin(windows, win, origin);
+    publishClientRect(hwnd, origin.x, origin.y, win.rect.w, win.rect.h);
+}
+
+function publishClientRect(hwnd: number, x: number, y: number, width: number, height: number): void {
+    if (hwnd !== windowedDeviceWindow) {
+        windowedDeviceWindow = hwnd;
+        deviceWindowListener?.();
+    }
+    if (!hwnd) return clearPresentedClientRect();
+    setPresentedClientRect(x, y, width, height);
+    if (!loggedOffScreenClients.has(hwnd)) {
         const screenW = virtualScreenWidth(), screenH = virtualScreenHeight();
-        if (x < 0 || y < 0 || x + win.width > screenW || y + win.height > screenH) {
-            loggedOffScreenClients.add(hwnd >>> 0);
+        if (x < 0 || y < 0 || x + width > screenW || y + height > screenH) {
+            loggedOffScreenClients.add(hwnd);
             Logger.log(LogCategory.SYSTEM,
-                `Present: the client area of hwnd=0x${(hwnd >>> 0).toString(16)} (${x},${y} ${win.width}x${win.height}) `
+                `Present: the client area of hwnd=0x${hwnd.toString(16)} (${x},${y} ${width}x${height}) `
                 + `reaches past the screen (0,0-${screenW},${screenH})`);
         }
     }

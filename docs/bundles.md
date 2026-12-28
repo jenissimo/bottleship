@@ -161,19 +161,19 @@ bun tools/wgb.ts replace game.wgb path/in/zip local-file
 bun tools/wgb.ts patch-manifest game.wgb …  # (alias: pm)
 ```
 
-To test a game in the protected CPU mode, open its usual game URL with `wwtMode=protected` in the query string. If that resolves a compatibility issue, set the choice in the game’s store-only bundle before publishing or compressing it. The command updates the specified file in place.
+To test a 32-bit game in WWT Protected mode, open its usual game URL with `wwtMode=protected` in the query string. If that resolves a compatibility issue, set the choice in the game’s store-only bundle before publishing or compressing it. The command updates the specified file in place.
 
 ```sh
 bun tools/wgb.ts patch-manifest game.wgb emulator.wwtMode protected
 ```
 
-An omitted `emulator.wwtMode` uses the fast WebWindows ABI 11 compiler. `wwtMode=fast` in the URL overrides a bundle’s protected setting for a comparison run.
+With no override, an omitted `emulator.wwtMode` selects WWT Fast (ABI 11). `wwtMode=fast` in the URL overrides a bundle’s Protected setting for a comparison run. [Win64](wwt64-d3d1x.md) always uses Fast.
 
 ### Two processors
 
 A game whose threads work at the same time, such as one with a render thread, can get a second
 processor. It then finds two of them, and one of its busy threads runs in a worker of its own.
-This works in the fast CPU mode only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
+This works in WWT Fast on i386 only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
 one processor, whatever the bundle says.
 
 Leave `emulator.processors` out unless you measured a gain: without it the emulator decides, today
