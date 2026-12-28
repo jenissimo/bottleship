@@ -9,6 +9,7 @@ import { D3D9Device } from "../../src/worker/backends/webgpu/d3d9/d3d9-device";
 import { compilePixelShader, compileVertexShader } from "../../src/worker/backends/webgpu/d3d9/shader/link";
 import { pipelineLibrary } from "../../src/worker/backends/webgpu/shared/pipeline-library";
 import { joinBytes, parseLibrary, serializeLibrary, type LibraryStore } from "../../src/worker/backends/webgpu/shared/pipeline-library-file";
+import { mergeShaderLists } from "../internal/bundle-shaders";
 import { D3DSTREAMSOURCE_INSTANCEDATA } from "../../src/worker/backends/webgpu/shared/vertex-streams";
 import { useWebGpuFlags } from "./helpers/scoped-globals";
 
@@ -170,6 +171,34 @@ test("draws that differ in what their shaders ignore are one entry, in every ses
         expect((await pipelineLibrary.exportSources())!.pipelines).toBe(1);
     }
     expect(pipelineLibrary.getStats()).toMatchObject({ known: 1, built: 1, ready: 1, fresh: 0 });
+});
+
+test("a list that names one pipeline twice leaves with one source for it", async () => {
+    const lists: Uint8Array[] = [];
+    for (const cube of [0, 5]) {
+        (await session("bgra8unorm")).draw(PS_CONSTANT, { cube });
+        lists.push((await pipelineLibrary.exportSources())!.log);
+    }
+    const both = mergeShaderLists(lists)!;
+    expect(both.pipelines).toBe(2);
+    const player = await session("bgra8unorm", both.log);
+    expect(player.stats()).toMatchObject({ known: 2, built: 1 });
+    expect((await pipelineLibrary.exportSources())!.pipelines).toBe(1);
+    player.draw(PS_CONSTANT, { cube: 5 });
+    player.draw(PS_TEXTURE);
+    expect(player.stats()).toMatchObject({ ready: 1, fresh: 1 });
+    expect((await pipelineLibrary.exportSources())!.pipelines).toBe(2);
+});
+
+test("a library that draws nothing has no list of its own", async () => {
+    (await session("bgra8unorm")).play();
+    const { log } = (await pipelineLibrary.exportSources())!;
+    await pipelineLibrary.open(null, "render");
+    await pipelineLibrary.open("title", "main", memoryStore());
+    await pipelineLibrary.bring(Promise.resolve(log));
+    await settle();
+    expect(pipelineLibrary.getStats()).toMatchObject({ known: PIPELINES, built: 0 });
+    expect(await pipelineLibrary.exportSources()).toBeNull();
 });
 
 test("a list with a damaged end still brings what precedes it", async () => {
