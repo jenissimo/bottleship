@@ -23,7 +23,8 @@ import { captureDpiAwareness, restoreDpiAwareness, type DpiAwarenessState } from
 import { captureTouchPointerState, restoreTouchPointerState } from './touch-pointer';
 import { captureOwnerDrawScratch, restoreOwnerDrawScratch } from './owner-draw';
 import { captureNotifyScratch, restoreNotifyScratch } from './control-notify';
-import { captureWindowPosState, restoreWindowPosState, type DeferredWindowPosEntry, type WindowPosState } from './window';
+import type { DeferredWindowPosEntry } from '../../winapi/user32/window-pos';
+import { captureWindowPosState, restoreWindowPosState, type WindowPosState } from './window';
 import { captureSystemCursorHandles, restoreSystemCursorHandles } from './system-cursors';
 import { controlGestureInProgress, getWheelScrollLines, setWheelScrollLines } from './control-interaction';
 import { pendingDialogCommandFor } from './dialog';

@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach } from "bun:test";
+import { afterAll, describe, expect, test, beforeEach } from "bun:test";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import type { WgbManifest } from "../../src/worker/runtime/filesystem/wgb-loader";
 
@@ -13,6 +13,9 @@ function minimalManifest(emulator: WgbManifest["emulator"]): WgbManifest {
 
 describe("EmulatorConfig manifest display modes", () => {
     beforeEach(() => {
+        EmulatorConfig.getInstance().reset();
+    });
+    afterAll(() => {
         EmulatorConfig.getInstance().reset();
     });
 

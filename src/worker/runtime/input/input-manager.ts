@@ -30,6 +30,8 @@ import {
 // Windows message constants
 const WM_SETCURSOR     = 0x0020;
 const HTCLIENT         = 1;
+const WM_SYSCOMMAND    = 0x0112;
+const SC_RESTORE       = 0xF120;
 const WM_MOUSEMOVE     = 0x0200;
 const WM_LBUTTONDOWN   = 0x0201;
 const WM_LBUTTONUP     = 0x0202;
@@ -707,7 +709,7 @@ export class InputManager {
         // click TWICE, and the copy its menu did not consume is read by whatever runs next
         // — in a Q3-lineage title that is the cinematic, which any key event skips.
         // A guest SetCursorPos warp is not device input and still posts its own move.
-        const deviceMouseMessages = !isExclusiveMouseAcquired();
+        let deviceMouseMessages = !isExclusiveMouseAcquired();
 
         // Flush buffered keyboard events now that we can enqueue
         if (enqueue && this.pendingKeyEvents.length > 0) {
@@ -803,6 +805,13 @@ export class InputManager {
         // WM_ACTIVATE synthesis here — dialog activation messages are delivered by
         // user32 (activation-messages.ts) when the dialog is created/shown.
         const anyButtonWentDown = (leftDown && !wasLeftDown) || (rightDown && !wasRightDown) || (middleDown && !wasMiddleDown);
+        // The host has no taskbar, so a click beside all windows opens what the program has minimized.
+        const minimized = anyButtonWentDown && !this.windowManager.getCaptureHwnd() && !this.windowManager.getMouseTargetWindow(screenX, screenY)
+            ? this.windowManager.topmostMinimized() : 0;
+        if (minimized) {
+            this.windowManager.postMessage(minimized, WM_SYSCOMMAND, SC_RESTORE, 0);
+            deviceMouseMessages = false;
+        }
         if (anyButtonWentDown && deviceMouseMessages) {
             // Activate the target's top-level ancestor rather than attempting
             // SetActiveWindow on a WS_CHILD button (a no-op on Win32).

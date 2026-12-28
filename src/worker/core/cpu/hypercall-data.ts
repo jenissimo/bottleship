@@ -99,7 +99,6 @@ const HANDLER_INTERLOCKED_XCHG = 9;
 const HANDLER_INTERLOCKED_CMP_XCHG = 10;
 const HANDLER_ENTER_CS = 11;
 const HANDLER_LEAVE_CS = 12;
-const HANDLER_IS_ICONIC = 13;
 const HANDLER_SCREEN_TO_CLIENT = 14;
 const HANDLER_GET_CURSOR_POS = 15;
 const HANDLER_PEEK_MESSAGE = 16;
@@ -285,7 +284,6 @@ const HANDLER_MAP: Record<string, number> = {
     'kernel32.queryperformancefrequency': HANDLER_QPF,
     'kernel32.entercriticalsection': HANDLER_ENTER_CS,
     'kernel32.leavecriticalsection': HANDLER_LEAVE_CS,
-    'user32.isiconic': HANDLER_IS_ICONIC,
     // NOTE: ScreenToClient is intentionally NOT hypercall-dispatched. The WASM
     // handler (handle_screen_to_client) subtracts a single global window offset
     // (OFF_HC_WINDOW_X/Y, only ever set to (0,0) — see emulator.worker.ts
