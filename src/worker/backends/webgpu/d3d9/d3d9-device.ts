@@ -312,6 +312,8 @@ function validateWebGpuVertexBufferStrides(
 
 /** A *UP draw binds only the inline vertex data — slot 0 and nothing else. */
 const UP_STREAM_SLOTS = 1;
+/** Two triangles; the vertex shader takes the corner from the vertex index. */
+const VERTICES_PER_POINT = 6;
 /** The arena cache is a secondary alias index; keep its long-lived readable keys bounded. */
 const ARENA_PIPELINE_CACHE_MAX_ENTRIES = 1024;
 const PROG_PIPELINE_CACHE_MAX_ENTRIES = 1024;
@@ -7900,52 +7902,50 @@ export class D3D9Device {
     }
 
     /**
-     * Lower a programmable/declaration point list to a triangle list without changing the
-     * guest vertex layout.  Each source vertex is copied six times; the linked VS receives
-     * `@builtin(vertex_index)` and applies the shader's oPts value to the six clip-space
-     * corners.  This keeps every declaration attribute and every VS/PS varying on the proven
-     * normal pipeline path, while avoiding a WebGPU point rasterizer (which is only 1px and
-     * has no programmable point-size output).
-     *
-     * The source span is checked before scratch/upload state is touched.  `startVertex` is
-     * retained for extra declaration streams, whose bytes must follow the same duplication
-     * order as stream 0.  A pre-transformed declaration is deliberately excluded: that path
-     * replaces the guest VS with the fixed-function POSITIONT linker and has no oPts value.
+     * Whether a point list goes through the title's vertex shader, which then draws every point
+     * as one instance of six vertices: all streams step per instance, and
+     * `@builtin(vertex_index)` selects the corner that oPts moves. WebGPU's own points are 1px
+     * wide and have no size output. A pre-transformed declaration has no oPts: there the
+     * fixed-function POSITIONT linker replaces the vertex shader.
      */
-    private tryDrawProgrammablePointList(
-        srcBytes: Uint8Array,
-        pointCount: number,
-        stride: number,
-        startVertex: number,
-        slotMask: number,
-    ): boolean {
-        if (!this.isProgrammable() || this.activeDeclIsPreTransformed()) return false;
-        if (pointCount <= 0 || stride <= 0 || srcBytes.byteLength < pointCount * stride) return false;
-        if (!Number.isSafeInteger(pointCount) || !Number.isSafeInteger(stride)
-            || !Number.isSafeInteger(startVertex) || startVertex < 0) return false;
-        const outputCount = pointCount * 6;
-        if (!Number.isSafeInteger(outputCount) || outputCount <= 0) return false;
-        const finalData = this.ensureConversionBuffer(outputCount * stride);
-        const order = this.ensureRewindOrder(outputCount);
-        for (let i = 0; i < pointCount; i++) {
-            const source = i * stride;
-            for (let corner = 0; corner < 6; corner++) {
-                const output = (i * 6 + corner) * stride;
-                finalData.set(srcBytes.subarray(source, source + stride), output);
-                order[i * 6 + corner] = i;
-            }
-        }
-        if (!this.expandStreamsByOrder(slotMask, order, outputCount, startVertex)) return false;
-        // recordConvertedDraw owns pipeline refusal logging and pooled-buffer lifetime.  It
-        // returns the API HRESULT (0 even when a draw is explicitly dropped), so this helper
-        // reports "handled" once the source was safely lowered and lets the caller return.
-        this.recordConvertedDraw(finalData, outputCount, stride, "triangle-list", slotMask, true);
+    private drawsPointInstances(): boolean {
+        return this.isProgrammable() && !this.activeDeclIsPreTransformed();
+    }
+
+    /** A point list out of the bound streams, which the GPU reads as the title filled them. */
+    private tryDrawPointStream(startVertex: number, pointCount: number, slotMask: number): boolean {
+        const device = this.backend.getDevice();
+        if (!device || !this.drawsPointInstances()) return false;
+        const pipelineId = this.resolveProgrammablePipeline("triangle-list", true, undefined, slotMask, true);
+        if (pipelineId < 0) return false;
+        const bindStateIndex = this.captureDrawState();
+        this.commandRecorder.recordDraw({
+            pipelineId,
+            streams: this.resolveDrawStreams(slotMask, device, 1, startVertex, pointCount, true),
+            vertexCount: VERTICES_PER_POINT,
+            startVertex: 0,
+            instanceCount: pointCount,
+            bindStateIndex,
+            ...this.resolveDrawRects(),
+            stencilReference: this.getRS(D3DRS_STENCILREF) & 0xff,
+            blendConstant: this.getRS(D3DRS_BLENDFACTOR) >>> 0,
+        });
+        this.drawCount += 1;
+        this.frameSnapshot.drawCalls++;
         return true;
     }
 
-    /** Indexed counterpart of tryDrawProgrammablePointList.  Indices are gathered first so
-     * the six copies of one point retain exactly the source vertex selected by D3D9's index
-     * buffer and the declaration's other streams use the same raw-index order. */
+    /** A point list out of app memory. `srcBytes` holds exactly its points. */
+    private tryDrawPointsUP(srcBytes: Uint8Array, pointCount: number, stride: number): boolean {
+        if (!this.drawsPointInstances() || pointCount <= 0 || stride <= 0 || (stride & 3) !== 0
+            || srcBytes.byteLength !== pointCount * stride) return false;
+        this.streamPlan.reset();
+        this.recordConvertedDraw(srcBytes, pointCount, stride, "triangle-list", UP_STREAM_SLOTS, true);
+        return true;
+    }
+
+    /** An indexed point list. WebGPU has no index per instance, so the points are gathered in
+     *  index order first. */
     private tryDrawIndexedProgrammablePointList(
         indexData: Uint8Array,
         indexByteOffset: number,
@@ -7959,18 +7959,14 @@ export class D3D9Device {
         stride: number,
         slotMask: number,
     ): boolean {
-        if (!this.isProgrammable() || this.activeDeclIsPreTransformed()) return false;
-        if (pointCount <= 0 || stride <= 0 || numVertices <= 0) return false;
+        if (!this.drawsPointInstances() || pointCount <= 0 || stride <= 0 || numVertices <= 0) return false;
         const indexSize = indexIs32 ? 4 : 2;
         const rangeEnd = minVertexIndex + numVertices;
         if (!Number.isSafeInteger(indexByteOffset) || indexByteOffset < 0
             || !Number.isSafeInteger(rangeEnd) || rangeEnd < minVertexIndex
             || indexByteOffset + pointCount * indexSize > indexData.byteLength
             || !Number.isSafeInteger(vertexBaseOffset) || vertexBaseOffset < 0) return false;
-        const outputCount = pointCount * 6;
-        if (!Number.isSafeInteger(outputCount) || outputCount <= 0) return false;
-        const finalData = this.ensureConversionBuffer(outputCount * stride);
-        const order = this.ensureRewindOrder(outputCount);
+        const order = this.ensureRewindOrder(pointCount);
         for (let i = 0; i < pointCount; i++) {
             const at = indexByteOffset + i * indexSize;
             const raw = indexIs32
@@ -7979,17 +7975,14 @@ export class D3D9Device {
                 : indexData[at]! | (indexData[at + 1]! << 8);
             if (raw >= rangeEnd) return false;
             const vertex = baseVertexIndex + raw;
-            const source = vertexBaseOffset + vertex * stride;
-            if (!Number.isSafeInteger(vertex) || vertex < 0 || !Number.isSafeInteger(source)
-                || source < 0 || source + stride > vertexData.byteLength) return false;
-            for (let corner = 0; corner < 6; corner++) {
-                const output = (i * 6 + corner) * stride;
-                finalData.set(vertexData.subarray(source, source + stride), output);
-                order[i * 6 + corner] = raw;
-            }
+            if (!Number.isSafeInteger(vertex) || vertex < 0
+                || vertexBaseOffset + (vertex + 1) * stride > vertexData.byteLength) return false;
+            order[i] = vertex;
         }
-        if (!this.expandStreamsByOrder(slotMask, order, outputCount, baseVertexIndex)) return false;
-        this.recordConvertedDraw(finalData, outputCount, stride, "triangle-list", slotMask, true);
+        const finalData = this.ensureConversionBuffer(pointCount * stride);
+        gatherVertices(finalData, vertexData, vertexBaseOffset, order, pointCount, stride);
+        if (!this.expandStreamsByOrder(slotMask, order, pointCount, 0)) return false;
+        this.recordConvertedDraw(finalData, pointCount, stride, "triangle-list", slotMask, true);
         return true;
     }
 
@@ -8338,12 +8331,13 @@ export class D3D9Device {
             if (ss && vb) {
                 const off = ss.offset + startVertex * ss.stride;
                 if (this.tryDrawPointSprites(vb.subarray(off), primitiveCount, ss.stride, this.stateTracker.getFVF())) return 0;
+                if (planInstancing(this.streams.freq, this.activeSlotMask()).instanced) {
+                    return d3d9DropDraw("drawPrimitive:instancingNonListTopology");
+                }
                 if (this.isProgrammable() && Number.isSafeInteger(off) && off >= 0
                     && Number.isSafeInteger(primitiveCount * ss.stride)
                     && off + primitiveCount * ss.stride <= vb.byteLength
-                    && this.tryDrawProgrammablePointList(
-                        vb.subarray(off, off + primitiveCount * ss.stride), primitiveCount, ss.stride,
-                        startVertex, this.activeSlotMask())) return 0;
+                    && this.tryDrawPointStream(startVertex, primitiveCount, this.activeSlotMask())) return 0;
             }
             // If the programmable/declaration lowering could not validate the complete source
             // span, refuse loudly instead of silently dropping the draw or binding a different
@@ -8693,7 +8687,7 @@ export class D3D9Device {
         /** The slots the plan already holds (slots 1+ rewound by expandStreamsByOrder); slot 0
          *  is this call's repacked buffer. 1 = slot 0 alone. */
         slotMask = 1,
-        /** True when each source point was duplicated six times and the VS lowers oPts. */
+        /** `finalData` holds points, each of them an instance of six vertices (drawsPointInstances). */
         pointExpansion = false,
     ): number {
         const device = this.backend.getDevice();
@@ -8732,8 +8726,9 @@ export class D3D9Device {
         this.commandRecorder.recordDraw({
             pipelineId,
             streams: this.streamPlan,
-            vertexCount: finalVertexCount,
+            vertexCount: pointExpansion ? VERTICES_PER_POINT : finalVertexCount,
             startVertex: 0,
+            instanceCount: pointExpansion ? finalVertexCount : 1,
             bindStateIndex,
             ffpStateIndex,
             ...this.resolveDrawRects(),
@@ -9003,9 +8998,7 @@ export class D3D9Device {
                 return d3d9DropDraw("drawPrimitiveUP:range");
             }
             const srcBytes = guestMem.subarray(vertexDataPtr, vertexDataPtr + primitiveCount * stride);
-            if (this.isProgrammable() && this.tryDrawProgrammablePointList(
-                srcBytes, primitiveCount, stride, 0, UP_STREAM_SLOTS,
-            )) return 0;
+            if (this.tryDrawPointsUP(srcBytes, primitiveCount, stride)) return 0;
             return this.tryDrawPointSprites(srcBytes, primitiveCount, stride, fvf)
                 ? 0 : d3d9DropDraw("drawPrimitiveUP:pointListUnsupported");
         }
@@ -10847,6 +10840,8 @@ export class D3D9Device {
      */
     private resolveDrawStreams(
         slotMask: number, device: GPUDevice, instanceCount: number, firstVertex: number, vertexCount: number,
+        /** Every stream steps per instance and starts at `firstVertex` (drawsPointInstances). */
+        points = false,
     ): StreamBindingPlan {
         const plan = this.streamPlan;
         plan.reset();
@@ -10886,18 +10881,19 @@ export class D3D9Device {
                 continue;
             }
             const gpu = this.slotGpuBuffer(slot, device);
-            const offset = this.streams.offsetBytes[slot]!;
+            const stride = this.streams.strideBytes[slot]!;
+            const offset = this.streams.offsetBytes[slot]! + (points ? firstVertex * stride : 0);
             const size = gpu ? bindingSize(this.vertexBuffers.getSize(sourceIndex), offset) : 0;
             if (!gpu || size <= 0) {
                 plan.add(slot, zeroStreamBuffer(device, ZERO_STREAM_MIN_BYTES), 0, ZERO_STREAM_MIN_BYTES);
                 continue;
             }
             plan.add(slot, gpu, offset, size);
-            const stride = this.streams.strideBytes[slot]!;
-            const perVertex = stride > 0 && !isInstanceStream(this.streams.freq[slot]!);
+            const perVertex = stride > 0 && (points || !isInstanceStream(this.streams.freq[slot]!));
+            const first = points ? 0 : firstVertex;
             this.vbPassReads.note(sourceIndex,
-                perVertex ? offset + firstVertex * stride : offset,
-                perVertex ? offset + (firstVertex + vertexCount) * stride : Infinity,
+                perVertex ? offset + first * stride : offset,
+                perVertex ? offset + (first + vertexCount) * stride : Infinity,
                 this.vertexBuffers.getSize(sourceIndex));
         }
         return plan;

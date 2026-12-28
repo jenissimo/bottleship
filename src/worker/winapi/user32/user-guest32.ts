@@ -8,7 +8,7 @@ import type { UserGuest } from "./user-guest";
 // @transient(empty, and nobody writes to it)
 const NO_REGISTERS = {} as X86Context;
 
-class UserGuest32 extends Guest32 implements UserGuest {
+export class UserGuest32 extends Guest32 implements UserGuest {
     get windows() { return System.getInstance().windowManager; }
     get input() { return System.getInstance().inputManager; }
 

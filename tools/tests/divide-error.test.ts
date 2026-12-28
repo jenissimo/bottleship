@@ -5,6 +5,8 @@
 import { describe, expect, test } from "bun:test";
 import { divideErrorStatus, STATUS_INTEGER_DIVIDE_BY_ZERO as ZERO, STATUS_INTEGER_OVERFLOW as OVERFLOW } from "../../src/worker/core/cpu/divide-error";
 
+import { unhandledFaultReason } from "../../src/worker/core/memory/fault-recorder";
+
 const EIP = 0x1000;
 function status(code: number[], regs: number[] = [], memory: Record<number, number[]> = {}, segmentBases = [0, 0, 0, 0, 0, 0]): number {
     const bytes = new Map<number, number>();
@@ -26,6 +28,15 @@ function status(code: number[], regs: number[] = [], memory: Record<number, numb
     }, EIP);
 }
 const le32 = (v: number) => [v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255];
+
+test("the crash reason names the exception that nothing handled", () => {
+    expect(unhandledFaultReason({ errorCode: ZERO })).toBe("Unhandled division by zero");
+    expect(unhandledFaultReason({ errorCode: OVERFLOW })).toBe("Unhandled integer overflow");
+    expect(unhandledFaultReason({ errorCode: 0xC000001D })).toBe("Unhandled illegal instruction");
+    expect(unhandledFaultReason({ errorCode: 0xC000001D, missingImport: "a:b" })).toContain("a:b");
+    for (const pageFault of [0, 4, 6, 7]) expect(unhandledFaultReason({ errorCode: pageFault })).toBe("Unhandled access violation");
+    expect(unhandledFaultReason(null)).toBe("Unhandled access violation");
+});
 
 describe("divide error status", () => {
     test("a register divisor: zero divides by zero, anything else overflows", () => {

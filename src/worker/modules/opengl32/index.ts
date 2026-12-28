@@ -13,61 +13,22 @@ import { createImmediateExports, registerWriteBufferGLFunctions } from "./immedi
 import { createTextureExports } from "./texture";
 import { createWglExports, createWglState, resetWglState, wglSwapInterval, type WglState } from "./wgl";
 import { createListExports } from "./lists";
+import { isProxyImage, listRecorder } from "./list-recorder";
 import { createArrayExports } from "./arrays";
 import { createMultitextureExports } from "./multitexture";
 import { createBufferExports } from "./buffers";
 import { createVertexArrayExports } from "./vertex-arrays";
 import { createProgramExports } from "./programs";
 import { registerWriteBufferGLStateFunctions } from "./wbuf-state";
-import { GL_COMPILE, GL_TEXTURE0 } from "./constants";
+import { GL_COMPILE } from "./constants";
 import { resetImmediateMaterials } from "./lighting";
 import { DRIVER_MODULE } from "./capabilities";
 import { savestateParticipants, savestatesEnabled } from "../../savestate/participant";
 import type { SaveValue } from "../../savestate/value-codec";
 import {
-    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
+    OPENGL32_SCHEMA, captureOpenGL, createRestoreDebt, migrateBakedLists, migrateWithoutObjects, migrateWithoutOffers, prepareOpenGL, restoreOpenGL, settleRestoreDebt,
     type OpenGLSavedState,
 } from "./savestate";
-
-/**
- * A display list owns vector attribute values from the compilation call, not
- * the guest address. Canonical scalar commands retain that ownership on raw
- * replay as well as on the prebaked path.
- */
-function snapshotAttributeVector(name: string, args: number[], ctx: OpenGLContext): { fn: string; args: number[] } | null {
-    const match = /^gl(Vertex|Normal|Color|TexCoord|MultiTexCoord|VertexAttrib)([1-4])(ub|ui|us|b|s|i|f|d)v(ARB)?$/.exec(name);
-    if (!match) return null;
-    const family = match[1], count = Number(match[2]), type = match[3];
-    const multi = family === "MultiTexCoord", attribute = family === "VertexAttrib";
-    // The other types have no scalar form.
-    if (attribute && !["s", "f", "d"].includes(type)) return null;
-    // Other MultiTexCoord vector exports are stubs; do not turn them into
-    // working scalar calls or read an address the original stub never used.
-    if (multi && (type !== "f" || (count !== 2 && count !== 4))) return null;
-    const unit = (args[0] >>> 0) - GL_TEXTURE0;
-    if (multi && (unit < 0 || unit >= ctx.currentTexCoord.length)) return null;
-    const memory = ctx.process.getCurrentMemory();
-    const ptr = args[multi || attribute ? 1 : 0] >>> 0;
-    const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
-    const values: number[] = multi || attribute ? [args[0]] : [];
-    const size = type === "d" ? 8 : type === "f" || type === "i" || type === "ui" ? 4
-        : type === "s" || type === "us" ? 2 : 1;
-    for (let i = 0; i < count; i++) {
-        const offset = ptr + i * size;
-        switch (type) {
-            // Scalar float thunks consume IEEE bits; doubles consume JS numbers.
-            case "f": values.push(view.getUint32(offset, true)); break;
-            case "d": values.push(view.getFloat64(offset, true)); break;
-            case "i": values.push(view.getInt32(offset, true)); break;
-            case "ui": values.push(view.getUint32(offset, true)); break;
-            case "s": values.push(view.getInt16(offset, true)); break;
-            case "us": values.push(view.getUint16(offset, true)); break;
-            case "b": values.push(view.getInt8(offset)); break;
-            case "ub": values.push(view.getUint8(offset)); break;
-        }
-    }
-    return { fn: name.replace(/v(ARB)?$/, "$1"), args: values };
-}
 
 export class OpenGL32 implements IModule {
     name = "opengl32";
@@ -79,11 +40,12 @@ export class OpenGL32 implements IModule {
 
     registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: 'opengl32', version: 7, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
+            id: 'opengl32', version: 8, order: 59, covers: ['opengl32', 'glu32'], schema: OPENGL32_SCHEMA as unknown as SaveValue,
             migrations: {
                 4: { schemaHash: 'd6f14fb250731270', migrate: migrateWithoutOffers },
                 5: { schemaHash: '2ca1f5508ce65350', migrate: migrateWithoutOffers },
                 6: { schemaHash: '7d0494a4dff2a740', migrate: migrateWithoutObjects },
+                7: { schemaHash: 'ee465be233d41992', migrate: migrateBakedLists },
             },
             prepare: () => prepareOpenGL(this.context),
             capture: (io) => {
@@ -120,43 +82,18 @@ export class OpenGL32 implements IModule {
         };
         Object.assign(this.exports, objectExports);
 
-        // Display-list recording wrapper:
-        // when glNewList(.., GL_COMPILE/GL_COMPILE_AND_EXECUTE) is active,
-        // capture all non-list-control calls into ctx.compilingCommands.
-        const listControl = new Set<string>([
-            "glNewList",
-            "glEndList",
-            "glCallList",
-            "glCallLists",
-            "glDeleteLists",
-            "glGenLists",
-            "glListBase",
-            "glIsList",
-            // Client selection/feedback state is executed even during GL_COMPILE.
-            "glSelectBuffer",
-            "glFeedbackBuffer",
-            "glRenderMode",
-            // Of the object calls only these go into a list; the rest runs at once.
-            ...Object.keys(objectExports).filter(name => !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d)/.test(name)),
-        ]);
-
+        // While glNewList is active, a call goes into the list; only GL_COMPILE keeps it from running too.
+        // Of the object calls a list takes only the ones that draw or feed a program.
+        const runsAtOnce = (name: string): boolean => name in objectExports && !/^gl(UseProgram|Uniform(Matrix)?\d|VertexAttribI?\d)/.test(name);
         for (const [name, impl] of Object.entries(this.exports)) {
+            const record = runsAtOnce(name) ? null : listRecorder(name, this.exports);
+            if (!record) continue;
             this.exports[name] = (sysCtx, mem, args) => {
                 const ctx = this.context;
-                if (!ctx || ctx.replayingList || listControl.has(name)) {
-                    return impl(sysCtx, mem, args);
+                if (ctx && ctx.compilingList !== null && !ctx.replayingList && !isProxyImage(name, args)) {
+                    record(ctx, args);
+                    if (ctx.compilingListMode === GL_COMPILE) return 0;
                 }
-
-                if (ctx.compilingList !== null) {
-                    const snapshot = snapshotAttributeVector(name, args, ctx);
-                    ctx.compilingCommands.push(snapshot ?? { fn: name, args: [...args] });
-
-                    // GL_COMPILE: record only, no execution side effects.
-                    if (ctx.compilingListMode === GL_COMPILE) {
-                        return 0;
-                    }
-                }
-
                 return impl(sysCtx, mem, args);
             };
         }

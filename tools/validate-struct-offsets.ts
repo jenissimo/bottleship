@@ -247,6 +247,30 @@ const STRUCT_SPECS: StructSpec[] = [
         sizes: { fFlags: 2 },
         lastField: { name: "lpszProgressTitle", size: 4 },
     },
+    // X3DAudio.h packs its structures to one byte; every field has four.
+    {
+        name: "X3DAUDIO_LISTENER",
+        expectedSize: 52,
+        packAlignment: 1,
+        source: { file: "worker/modules/x3daudio1_7.ts", table: "X3DAUDIO_LISTENER_OFFSETS" },
+        sizes: { OrientFront: 12, OrientTop: 12, Position: 12, Velocity: 12 },
+        lastField: { name: "pCone", size: 4 },
+    },
+    {
+        name: "X3DAUDIO_EMITTER",
+        expectedSize: 100,
+        packAlignment: 1,
+        source: { file: "worker/modules/x3daudio1_7.ts", table: "X3DAUDIO_EMITTER_OFFSETS" },
+        sizes: { OrientFront: 12, OrientTop: 12, Position: 12, Velocity: 12 },
+        lastField: { name: "DopplerScaler", size: 4 },
+    },
+    {
+        name: "X3DAUDIO_DSP_SETTINGS",
+        expectedSize: 48,
+        packAlignment: 1,
+        source: { file: "worker/modules/x3daudio1_7.ts", table: "X3DAUDIO_DSP_SETTINGS_OFFSETS" },
+        lastField: { name: "ListenerVelocityComponent", size: 4 },
+    },
     // XInput. XINPUT_GAMEPAD is embedded in both STATE and CAPABILITIES, so a drift in one
     // field moves every stick reading a title polls sixty times a second.
     {

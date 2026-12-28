@@ -5,7 +5,7 @@ import { WwtEmulator } from "./wwt/emulator";
 import type { PeAotProgress } from "./wwt/pe-aot-progress";
 import { bundlePeAot } from "./wwt/pe-aot-layer";
 import { offerDesktopMode } from "./core/desktop-mode";
-import { guestProcessorCount } from "./core/guest-cpu-identity";
+import { guestProcessorCount, setGuestCpuMhz, V86_CPU_MHZ } from "./core/guest-cpu-identity";
 import { ThunkGenerator } from "./core/thunking/thunk-generator";
 import { adoptFreshGuestMemory } from "./core/memory/guest-page-dirty";
 import { noteBootError, noteBootIdentity, restorePendingAtEntry, savestatesEnabled, type BundleEntryKey } from "./savestate/host";
@@ -157,6 +157,8 @@ import { Wtsapi32 } from "./modules/wtsapi32";
 import { Pdh } from "./modules/pdh";
 import { Powrprof } from "./modules/powrprof";
 import { Faultrep } from "./modules/faultrep";
+import { X3DAudio1_7 } from "./modules/x3daudio1_7";
+import { XAudio2_7 } from "./modules/xaudio2_7";
 import { Secur32 } from "./modules/secur32";
 import { Msacm32 } from "./modules/msacm32";
 import { Imm32 } from "./modules/imm32";
@@ -2735,6 +2737,7 @@ const createV86Runtime = async (canvas: OffscreenCanvas, ramSize: number) => {
   };
 
   const v86 = new V86(settings);
+  setGuestCpuMhz(V86_CPU_MHZ);
   // v86 sets `wasm_source` itself only on its own loading path; with a custom wasm_fn it
   // stays undefined. Restore it so the zstd helper-worker path keeps working.
   wasmLoader.sourceBytes.then(bytes => { if (bytes) (v86 as unknown as { wasm_source?: ArrayBuffer }).wasm_source = bytes; });
@@ -3045,6 +3048,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       const pdh = new Pdh();
       const powrprof = new Powrprof();
       const faultrep = new Faultrep();
+      const x3daudio1_7 = new X3DAudio1_7();
+      const xaudio2_7 = new XAudio2_7();
       const secur32 = new Secur32();
       const msacm32 = new Msacm32();
       const imm32 = new Imm32();
@@ -3134,6 +3139,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       pdh.initialize(process);
       powrprof.initialize(process);
       faultrep.initialize(process);
+      x3daudio1_7.initialize(process);
+      xaudio2_7.initialize(process);
       secur32.initialize(process);
       msacm32.initialize(process);
       imm32.initialize(process);
@@ -3220,6 +3227,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.registerModule(pdh.name, pdh);
       process.registerModule(powrprof.name, powrprof);
       process.registerModule(faultrep.name, faultrep);
+      process.registerModule(x3daudio1_7.name, x3daudio1_7);
+      process.registerModule(xaudio2_7.name, xaudio2_7);
       process.registerModule(secur32.name, secur32);
       process.registerModule(msacm32.name, msacm32);
       process.registerModule(imm32.name, imm32);
@@ -3309,6 +3318,8 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(pdh.name, pdh.exports);
       process.dispatcher.registerModule(powrprof.name, powrprof.exports);
       process.dispatcher.registerModule(faultrep.name, faultrep.exports);
+      process.dispatcher.registerModule(x3daudio1_7.name, x3daudio1_7.exports);
+      process.dispatcher.registerModule(xaudio2_7.name, xaudio2_7.exports);
       process.dispatcher.registerModule(secur32.name, secur32.exports);
       process.dispatcher.registerModule(msacm32.name, msacm32.exports);
       process.dispatcher.registerModule(imm32.name, imm32.exports);

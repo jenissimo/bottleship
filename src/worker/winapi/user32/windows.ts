@@ -1,12 +1,14 @@
 /** Where windows are, and which one is visible, active or has the keyboard. Programs ask this every frame. */
 import { ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS } from "../../core/thunking/thunk-errors";
 import { USER_DEFAULT_SCREEN_DPI } from "../../modules/user32/monitor";
-import { clientOrigin, isEffectivelyVisible, isWindow, virtualScreenHeight, virtualScreenWidth, windows } from "../../modules/user32/shared-state";
+import { clientOrigin, hasVisibleStyle, isWindow, virtualScreenHeight, virtualScreenWidth, windows } from "../../modules/user32/shared-state";
 import { getWindowFrameMetrics, windowFrame } from "../../modules/user32/window-geometry";
 import { DESKTOP_HWND } from "../../runtime/windowing/window-manager";
 import { fail, type GuestMemory, type SharedExports } from "../guest";
 import type { UserGuest } from "./user-guest";
+import { ICON } from "./window-pos";
 
+const WS_MINIMIZE = 0x20000000;
 const RECT_SIZE = 16, POINT_SIZE = 8;
 
 // The same on both ABIs.
@@ -38,6 +40,7 @@ function getClientRect(guest: UserGuest, hwnd: number, rect: number): number {
     if (hwnd === DESKTOP_HWND) return putRect(guest, rect, 0, 0, virtualScreenWidth(), virtualScreenHeight());
     const window = windows.get(hwnd);
     if (!window) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
+    if ((window.style & WS_MINIMIZE) !== 0) return putRect(guest, rect, 0, 0, 0, 0);
     return putRect(guest, rect, 0, 0, window.width, window.height);
 }
 
@@ -45,6 +48,7 @@ function getWindowRect(guest: UserGuest, hwnd: number, rect: number): number {
     if (hwnd === DESKTOP_HWND) return putRect(guest, rect, 0, 0, virtualScreenWidth(), virtualScreenHeight());
     const window = windows.get(hwnd);
     if (!window) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
+    if ((window.style & WS_MINIMIZE) !== 0) return putRect(guest, rect, ICON.x, ICON.y, ICON.x + ICON.cx, ICON.y + ICON.cy);
     const { x, y } = clientOrigin(window, from), { padSide, padTop, padBottom } = windowFrame(window);
     return putRect(guest, rect, x - padSide, y - padTop, x + window.width + padSide, y + window.height + padBottom);
 }
@@ -57,8 +61,13 @@ function getWindowInfo(guest: UserGuest, hwnd: number, info: number): number {
     if (!window) return fail(guest, ERROR_INVALID_WINDOW_HANDLE);
     const { x, y } = clientOrigin(window, from), { padSide, padTop, padBottom } = windowFrame(window);
     const right = x + window.width, bottom = y + window.height, view = memory.data();
-    writeRect(memory, info + RC_WINDOW, x - padSide, y - padTop, right + padSide, bottom + padBottom);
-    writeRect(memory, info + RC_CLIENT, x, y, right, bottom);
+    if ((window.style & WS_MINIMIZE) !== 0) {
+        writeRect(memory, info + RC_WINDOW, ICON.x, ICON.y, ICON.x + ICON.cx, ICON.y + ICON.cy);
+        writeRect(memory, info + RC_CLIENT, ICON.x, ICON.y, ICON.x, ICON.y);
+    } else {
+        writeRect(memory, info + RC_WINDOW, x - padSide, y - padTop, right + padSide, bottom + padBottom);
+        writeRect(memory, info + RC_CLIENT, x, y, right, bottom);
+    }
     view.setUint32(info + STYLE, window.style, true);
     view.setUint32(info + EX_STYLE, window.exStyle ?? 0, true);
     view.setUint32(info + STATUS, guest.windows.getActiveHwnd() === hwnd ? WS_ACTIVECAPTION : 0, true);
@@ -118,7 +127,7 @@ function adjustWindowRect(guest: UserGuest, rect: number, style: number, menu: n
 
 export const WINDOW_EXPORTS: SharedExports<UserGuest> = {
     IsWindow: ["h:u", (_guest, hwnd) => +isWindow(hwnd)],
-    IsWindowVisible: ["h:u", (_guest, hwnd) => +(windows.has(hwnd) && isEffectivelyVisible(windows.get(hwnd)))],
+    IsWindowVisible: ["h:u", (_guest, hwnd) => +(windows.has(hwnd) && hasVisibleStyle(windows.get(hwnd)))],
     GetClientRect: ["hp:u", getClientRect],
     GetWindowRect: ["hp:u", getWindowRect],
     GetWindowInfo: ["hp:u", getWindowInfo],

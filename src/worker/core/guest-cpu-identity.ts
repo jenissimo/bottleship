@@ -29,8 +29,15 @@ export function setGuestProcessorCount(count: number): void { processors = count
 export function guestProcessorCount(): number { return processors; }
 export function guestProcessorMask(): number { return (1 << processors) - 1; }
 
-/** Clock rate in MHz, the rate RDTSC counts at (2^32 per second), so a measured and a reported speed agree. */
-export const GUEST_CPU_MHZ = 4295;
+/** What RDTSC counts in a microsecond, in WWT and in v86 (2^32 a second). */
+export const WWT_CPU_MHZ = 3000;
+export const V86_CPU_MHZ = 4295;
+
+// @transient(set with the CPU, before the guest's process exists)
+let mhz = WWT_CPU_MHZ;
+export function setGuestCpuMhz(rate: number): void { mhz = rate; }
+/** Clock rate in MHz. A program divides RDTSC by it, so it has to be the rate RDTSC counts at. */
+export function guestCpuMhz(): number { return mhz; }
 
 export const GUEST_PROCESSOR_ARCHITECTURE = "x86";
 /** The exact string NT composes for %PROCESSOR_IDENTIFIER%. */

@@ -55,14 +55,16 @@ export function linkTitleProgram(program: ProgramLink, vs: CompiledVs, ps: Compi
 
 /** One layout per stream the declaration spans. A declaration addresses its elements as (stream,
  *  offset) and each stream steps by ITS OWN stride, so folding them into a single slot-0 layout
- *  reads every non-zero stream's attributes out of stream 0. */
+ *  reads every non-zero stream's attributes out of stream 0. With `pointExpansion` an instance
+ *  is a point, and all streams step from point to point. */
 export function programVertexBuffers(
-    { streamStrides, streamStride }: ProgramLink, link: LinkResult, frequencies: ArrayLike<number> | null,
+    { streamStrides, streamStride, pointExpansion }: ProgramLink, link: LinkResult, frequencies: ArrayLike<number> | null,
 ): (GPUVertexBufferLayout | null)[] {
-    return applyStepModes(streamStrides
+    const layouts = streamStrides
         ? link.vertexBuffers
-        : [{ arrayStride: streamStride && streamStride > 0 ? streamStride : link.arrayStride, attributes: link.vertexAttributes }],
-    frequencies);
+        : [{ arrayStride: streamStride && streamStride > 0 ? streamStride : link.arrayStride, attributes: link.vertexAttributes }];
+    if (pointExpansion) return layouts.map((layout) => layout && { ...layout, stepMode: "instance" });
+    return applyStepModes(layouts, frequencies);
 }
 
 export function programRecipe(layout: GPUPipelineLayout, buffers: (GPUVertexBufferLayout | null)[], state: TitleState): PipelineRecipe {

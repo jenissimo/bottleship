@@ -33,8 +33,9 @@ export const VERT_FOG_DIST = 8;
 // ---- Pre-baked display list types ----
 
 export type GLPrebakedItem =
-    | { kind: 'cmd'; fn: string; args: number[] }
-    | { kind: 'verts'; mode: number; flatVerts: Float32Array; count: number };
+    | ({ kind: 'cmd' } & GLListCommand)
+    /** `inherited` has the attributes (InheritedAttribute) that the list had not set at this primitive. */
+    | { kind: 'verts'; mode: number; flatVerts: Float32Array; count: number; inherited: number };
 
 export const enum GLDrawCommandType {
     CLEAR = 0,
@@ -473,8 +474,21 @@ export interface GLTexGenState {
 
 // ---- Display list ----
 
+export interface GLListCommand {
+    fn: string;
+    args: number[];
+    /** A copy of what the pointers among `args` led to. */
+    data?: Uint8Array;
+    /** Pairs of an index in `args` and an offset in `data`. */
+    pointers?: number[];
+    /** `data` is an image without the gaps of the unpack state it was recorded with. */
+    packed?: boolean;
+    /** The vertices of a draw from arrays; its `args` are mode, 0, count and the attributes that no array gave. */
+    vertices?: Float32Array;
+}
+
 export interface GLDisplayList {
-    commands: Array<{ fn: string; args: number[] }>;
+    commands: GLListCommand[];
     prebaked: GLPrebakedItem[] | null;
 }
 
@@ -659,7 +673,9 @@ export interface OpenGLContext {
     listBase: number;
     compilingList: number | null;
     compilingListMode: number;
-    compilingCommands: Array<{ fn: string; args: number[] }>;
+    compilingCommands: GLListCommand[];
+    /** Guest memory that lends the data of list commands to their handlers. */
+    listScratch: { address: number; size: number };
     replayingList: boolean;
 
     // Command stream for backend + the vertex arena its DRAW records point into
@@ -954,6 +970,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
         compilingList: null,
         compilingListMode: 0,
         compilingCommands: [],
+        listScratch: { address: 0, size: 0 },
         replayingList: false,
 
         commands: new GLCommandStream(),
