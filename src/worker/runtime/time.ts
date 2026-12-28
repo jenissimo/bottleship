@@ -235,6 +235,9 @@ export class TimeService {
                 // Sync virtual time to clamped value so we don't accumulate a gap
                 if (this.virtualTimeActive) {
                     this.virtualTimeMs = currentMs;
+                } else {
+                    this.settings++;
+                    this.wallOffsetMs -= delta - TimeService.CLAMP_DELTA_MS;
                 }
             }
         }

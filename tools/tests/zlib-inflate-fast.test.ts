@@ -120,8 +120,43 @@ test("one call takes 256 KB at most", () => {
     expect(Buffer.compare(incompressible.output, long)).toBe(0);
 });
 
+/** One block with the fixed codes, written by hand: literals, then what `bad` writes, then more literals. */
+function fixedBlock(before: number, bad: (code: (value: number, bits: number) => void) => void): Uint8Array {
+    const bits: number[] = [1, 1, 0], code = (value: number, n: number) => { while (n--) bits.push((value >> n) & 1); };
+    const literals = (n: number) => { while (n--) code(0x30 + random(144), 8); };
+    literals(before);
+    bad(code);
+    literals(400);
+    code(0, 7);
+    const bytes = new Uint8Array((bits.length + 7) >> 3);
+    bits.forEach((bit, i) => { bytes[i >> 3]! |= bit << (i & 7); });
+    return bytes;
+}
+
+test("each error that a symbol can be is found where it stands", () => {
+    const LENGTH_3 = 0b0000001;
+    const cases: Array<[string, (code: (value: number, bits: number) => void) => void]> = [
+        ["invalid literal/length code", code => code(0xc6, 8)],
+        ["invalid literal/length code", code => code(0xc7, 8)],
+        ["invalid distance code", code => { code(LENGTH_3, 7); code(30, 5); }],
+        ["invalid distance code", code => { code(LENGTH_3, 7); code(31, 5); }],
+        // 24577 and more, while a few hundred bytes are out.
+        ["invalid distance too far back", code => { code(LENGTH_3, 7); code(29, 5); code(0, 13); }],
+    ];
+    for (const [error, bad] of cases) {
+        for (const layout of LAYOUTS) {
+            const before = 300 + random(300), deflated = fixedBlock(before, bad), options = { outputStep: 2000, layout };
+            const expected = run(deflated, options, null), result = run(deflated, options);
+            expect([error, expected.error, result.error]).toEqual([error, error, error]);
+            expect([expected.output.length, result.output.length]).toEqual([before, before]);
+            expect(Buffer.compare(result.output, expected.output)).toBe(0);
+            expect(result.fastBytes).toBe(before);
+        }
+    }
+});
+
+// Which errors come up here depends on the streams that the runtime's zlib writes: the test above has each of them.
 test("a damaged stream stops where zlib's own steps stop, with the same bytes before", () => {
-    const errors = new Set<string | null>();
     for (let i = 0; i < 160; i++) {
         const deflated = Uint8Array.from(deflateRawSync(sample(6000, 80), { level: 6, strategy: i % 3 ? Z_DEFAULT_STRATEGY : Z_FIXED }));
         for (let n = 0; n < 1 + random(3); n++) deflated[random(deflated.length)]! ^= 1 << random(8);
@@ -129,9 +164,7 @@ test("a damaged stream stops where zlib's own steps stop, with the same bytes be
         const expected = run(deflated, options, null), result = run(deflated, options);
         expect(result.error).toBe(expected.error);
         expect(Buffer.compare(result.output, expected.output)).toBe(0);
-        errors.add(result.error);
     }
-    expect([...errors]).toEqual(expect.arrayContaining([null, "invalid distance too far back", "invalid literal/length code", "invalid distance code"]));
 });
 
 test("tables, a window and a state that make no sense are left to the original", () => {

@@ -14,6 +14,8 @@ export interface SavestateTarget {
     guestMemory(): Uint8Array;
     compatibilityKey(): CompatibilityKey;
     overlayState(): string;
+    currentDirectory?(): string;
+    restoreCurrentDirectory?(directory: string): void;
     gameId(): string;
     touchedModules(): Iterable<string>;
 }
@@ -95,7 +97,11 @@ export async function captureSession(
     const copy = copyRam(target.guestMemory(), known, run.ramPatches);
     const t1 = performance.now();
     stillReady();
-    const header = { key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId() };
+    const currentDirectory = target.currentDirectory?.();
+    const header = {
+        key: target.compatibilityKey(), overlay: target.overlayState(), createdAt: Date.now(), gameId: target.gameId(),
+        ...(currentDirectory ? { currentDirectory } : {}),
+    };
     captured();
     const snap = await hashRamCopy(copy, known);
     const ramHashMs = performance.now() - t1;
@@ -174,6 +180,7 @@ async function restoreWritten(
     target: SavestateTarget, state: Savestate, store: ChunkStore, participants: ParticipantRegistry, blobs: ReadonlyMap<string, Uint8Array>,
 ): Promise<void> {
     await restoreRam(target.guestMemory(), state.header.ram, store);
+    if (state.header.currentDirectory !== undefined) target.restoreCurrentDirectory?.(state.header.currentDirectory);
     const ctx = restoreObjectGraph((state.sections.get(OBJECTS) ?? []) as unknown as Array<[string, SaveValue]>, blobs);
     for (const p of participants.all()) {
         const value = state.sections.get(p.id);
