@@ -624,6 +624,32 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
+    test("a version 8 save has doubles as numbers in its lists where they came from memory", () => {
+        const r = makeRig();
+        const view = new DataView(r.mem.buffer);
+        view.setFloat64(PIX, 1.5, true);
+        view.setFloat64(PIX + 8, -2, true);
+        r.call("glNewList", 1, GL_COMPILE);
+        r.call("glTexCoord2dv", PIX);
+        r.call("glMultiTexCoord1dv", 0x84C1, PIX);
+        r.call("glTexCoord1d", 0, 0x40080000);
+        r.call("glEndList");
+        r.call("glNewList", 2, GL_COMPILE);
+        r.call("glTexCoord1dv", PIX);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as unknown as { context: { displayLists: [number, { commands: { args: number[] }[] }][]; compilingCommands: { args: number[] }[] } };
+        const [vector, indexed, scalar] = old.context.displayLists[0]![1].commands;
+        expect(scalar!.args).toEqual([0, 0x40080000]);
+        vector!.args = [1.5, -2];
+        indexed!.args = [0x84C1, 1.5];
+        old.context.compilingCommands[0]!.args = [1.5];
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 8, schemaHash: "db466857e009e4d3" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.displayLists.get(1)!.commands).toEqual(r.ctx.displayLists.get(1)!.commands);
+        expect(restored.ctx.compilingCommands).toEqual(r.ctx.compilingCommands);
+    });
+
     test("the schema is version 9 with a pinned hash", () => {
         const r = makeRig();
         expect(r.participant.version).toBe(9);

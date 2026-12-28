@@ -20,20 +20,12 @@ import {
     GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
     GL_OBJECT_LINEAR, GL_EYE_LINEAR, GL_SPHERE_MAP, GL_STENCIL_TEST, GL_RENDER, GL_SELECT, GL_FOG,
 } from "./constants";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { selectDraw } from "./selection";
 import { Logger, LogCategory } from "../../core/logger";
 import { fillInherited, guestViews } from "./client-arrays";
 import { captureGLDrawEmissionIfArmed, type GLDrawEmissionCapture } from "./frame-capture";
 import { applyLightingFlat, immediateMaterialIndex, resetImmediateMaterials } from "./lighting";
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-export function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
 
 // Module-level scratch buffers — zero allocations on hot paths
 /** @transient(matrix product scratch, written before every read) */
@@ -512,15 +504,15 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glVertex2d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, 0, 1);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), 0, 1);
         return 0;
     };
     exports['glVertex3d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, args[2] as number, 1);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), bitsToF64(args[4], args[5]), 1);
         return 0;
     };
     exports['glVertex4d'] = (_c, _m, args): number => {
-        pushVertex(ctx, args[0] as number, args[1] as number, args[2] as number, args[3] as number);
+        pushVertex(ctx, bitsToF64(args[0], args[1]), bitsToF64(args[2], args[3]), bitsToF64(args[4], args[5]), bitsToF64(args[6], args[7]));
         return 0;
     };
     exports['glVertex2i'] = (_c, _m, args): number => {
@@ -535,9 +527,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         pushVertex(ctx, args[0] | 0, args[1] | 0, args[2] | 0, args[3] | 0);
         return 0;
     };
-    exports['glVertex2s'] = exports['glVertex2i'];
-    exports['glVertex3s'] = exports['glVertex3i'];
-    exports['glVertex4s'] = exports['glVertex4i'];
+    exports['glVertex2s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, 0, 1);
+        return 0;
+    };
+    exports['glVertex3s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, (args[2] << 16) >> 16, 1);
+        return 0;
+    };
+    exports['glVertex4s'] = (_c, _m, args): number => {
+        pushVertex(ctx, (args[0] << 16) >> 16, (args[1] << 16) >> 16, (args[2] << 16) >> 16, (args[3] << 16) >> 16);
+        return 0;
+    };
 
     // Vector variants - read from guest ptr using cached DataView
     exports['glVertex2fv'] = (_c, _m, args): number => {
@@ -647,18 +648,18 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glColor3d'] = (_c, _m, args): number => {
-        ctx.currentColor[0] = args[0] as number;
-        ctx.currentColor[1] = args[1] as number;
-        ctx.currentColor[2] = args[2] as number;
+        ctx.currentColor[0] = bitsToF64(args[0], args[1]);
+        ctx.currentColor[1] = bitsToF64(args[2], args[3]);
+        ctx.currentColor[2] = bitsToF64(args[4], args[5]);
         ctx.currentColor[3] = 1;
         applyColorMaterial(ctx);
         return 0;
     };
     exports['glColor4d'] = (_c, _m, args): number => {
-        ctx.currentColor[0] = args[0] as number;
-        ctx.currentColor[1] = args[1] as number;
-        ctx.currentColor[2] = args[2] as number;
-        ctx.currentColor[3] = args[3] as number;
+        ctx.currentColor[0] = bitsToF64(args[0], args[1]);
+        ctx.currentColor[1] = bitsToF64(args[2], args[3]);
+        ctx.currentColor[2] = bitsToF64(args[4], args[5]);
+        ctx.currentColor[3] = bitsToF64(args[6], args[7]);
         applyColorMaterial(ctx);
         return 0;
     };
@@ -917,9 +918,9 @@ export function createImmediateExports(ctx: OpenGLContext): Record<string, Thunk
         return 0;
     };
     exports['glNormal3d'] = (_c, _m, args): number => {
-        ctx.currentNormal[0] = args[0] as number;
-        ctx.currentNormal[1] = args[1] as number;
-        ctx.currentNormal[2] = args[2] as number;
+        ctx.currentNormal[0] = bitsToF64(args[0], args[1]);
+        ctx.currentNormal[1] = bitsToF64(args[2], args[3]);
+        ctx.currentNormal[2] = bitsToF64(args[4], args[5]);
         return 0;
     };
     exports['glNormal3dv'] = (_c, _m, args): number => {
