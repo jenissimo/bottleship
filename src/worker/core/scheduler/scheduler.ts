@@ -62,7 +62,7 @@ import {
     ThunkBoundaryKind, TimerKind, ApcKind, PendingApc, ApcCallbackLifetime,
     CriticalRuntimeSection, TransientExecRangeKind,
     isValidTransition,
-    KernelThreadObject,
+    KernelThreadObject, KernelSyncObject,
     SchedulerConfig, DEFAULT_SCHEDULER_CONFIG,
     WAIT_OBJECT_0, WAIT_IO_COMPLETION, WAIT_TIMEOUT, WAIT_FAILED, WAIT_ABANDONED, type KernelObject,
     WAIT_BLOCKED_NO_SWITCH, INFINITE, CREATE_SUSPENDED, threadStackReserve,
@@ -4228,7 +4228,7 @@ export class Scheduler {
     setEvent(handle: number): boolean {
         this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
-        const waiters = ok ? this.syncObjects.getEventAliases(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
+        const waiters = ok ? this.syncObjects.aliasesOf(handle).flatMap(alias => this.waitEngine.getHandleWaiters(alias)) : [];
         recordSyncEvent("setBy", handle, this.currentThreadId ?? 0, `ok=${ok} waiters=${waiters.length}`);
         if (ok && waiters.length > 0) {
             this.wakeWaitingThreadsForHandle(handle);
@@ -4246,12 +4246,21 @@ export class Scheduler {
         if (this.waitEngine.getHandleWaiters(handle >>> 0).length > 0) this.wakeWaitingThreadsForHandle(handle >>> 0);
     }
 
+    /** Another process changed an object that threads here may wait for. */
+    signalShared(object: KernelSyncObject): void {
+        const [handle] = this.syncObjects.handlesOf(object);
+        if (handle === undefined || !this.hasWaitersForHandle(handle)) return;
+        const wake = (): void => this.wakeWaitingThreadsForHandle(handle);
+        if (object.kind === 'event' && object.manualReset) this.syncObjects.whileReleased(object, wake);
+        else wake();
+    }
+
     /** PulseEvent: signal, wake waiters while signaled, then reset — single JS orchestration. */
     pulseEvent(handle: number): boolean {
         this.takeSignals();
         const ok = this.syncObjects.setEvent(handle);
         if (!ok) return false;
-        if (this.syncObjects.getEventAliases(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
+        if (this.syncObjects.aliasesOf(handle).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0)) {
             this.wakeWaitingThreadsForHandle(handle);
         }
         // It was waiting at the pulse, so what is left of that is for it.
@@ -4275,7 +4284,7 @@ export class Scheduler {
 
     /** Check if any threads are currently waiting on the given handle. */
     hasWaitersForHandle(handle: number): boolean {
-        const aliases = this.syncObjects.getEventAliases(handle);
+        const aliases = this.syncObjects.aliasesOf(handle);
         return (aliases.length ? aliases : [handle]).some(alias => this.waitEngine.getHandleWaiters(alias).length > 0);
     }
 
@@ -6167,7 +6176,7 @@ export class Scheduler {
     }
 
     private wakeWaitingThreadsForHandle(triggerHandle: number): void {
-        const aliases = this.syncObjects.getEventAliases(triggerHandle);
+        const aliases = this.syncObjects.aliasesOf(triggerHandle);
         const waiterIds = aliases.length > 1
             ? [...new Set(aliases.flatMap(handle => this.waitEngine.getHandleWaiters(handle)))]
             : this.waitEngine.getHandleWaiters(triggerHandle);

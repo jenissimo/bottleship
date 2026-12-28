@@ -462,6 +462,9 @@ export class SystemResourceProvider {
         return this.kernelObjects.getByHandle(handle);
     }
 
+    /** Told about an object that has no handle in this process any more. */
+    onLastHandleClosed: ((object: object) => void) | null = null;
+
     /**
      * Unregister a kernel object
      */
@@ -471,7 +474,10 @@ export class SystemResourceProvider {
         if (obj !== null && (typeof obj === 'object' || typeof obj === 'function')) {
             const remaining = (this.kernelObjectReferences.get(obj) ?? 1) - 1;
             if (remaining > 0) this.kernelObjectReferences.set(obj, remaining);
-            else this.kernelObjectReferences.delete(obj);
+            else {
+                this.kernelObjectReferences.delete(obj);
+                this.onLastHandleClosed?.(obj);
+            }
         }
         return obj;
     }

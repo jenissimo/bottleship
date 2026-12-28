@@ -201,7 +201,7 @@ describe("WaitForMultipleObjects", () => {
         expect(wfmo([e, e], false)).toBe(WAIT_OBJECT_0);   // wait-any tolerates it
         expect(wfmo([e, e], true)).toBe(WAIT_FAILED);
         expect(sched.getLastError()).toBe(ERROR_INVALID_PARAMETER);
-        const alias = (sched as any).syncObjects.duplicateEvent(e);
+        const alias = (sched as any).syncObjects.duplicate(e);
         sched.setLastError(0);
         expect(wfmo([e, alias], true)).toBe(WAIT_FAILED);
         expect(sched.getLastError()).toBe(ERROR_INVALID_PARAMETER);
