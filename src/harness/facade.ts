@@ -432,6 +432,13 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         return `/apps/${idOrUrl}.wgb`;
     }
 
+    /** Why the program ended, if this worker message says that it crashed. */
+    function crashReason(m: any): string | null {
+        const fault = m?.type === HARNESS_EVENT && m.event === "fault" && m.data?.fatal ? m.data
+            : m?.type === "process_exit" && m.crashed ? m.fault ?? {} : null;
+        return fault && String(fault.reason ?? "the program crashed");
+    }
+
     async function openWgb(idOrUrl: string, opts?: { hle?: boolean; logOnly?: boolean; reload?: boolean; args?: string; preload?: boolean; io?: import("@bottleship/formats/wgb/io-profile").WgbIoPolicy }): Promise<unknown> {
         const path = await resolveBundlePath(idOrUrl);
         const w = window as any;
@@ -449,15 +456,14 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
                 HarnessErrorCode.UNSUPPORTED,
             );
         }
-        // The worker reports a failed load as {type:"error"}, never as a "done" phase, so
-        // waiting only for "done" turns every load failure into a 120s stall that still
-        // reports ok — the run then fails later, somewhere unrelated, with the real reason
-        // only in the log. Watch for both and let the error be the answer.
+        // The worker reports a failed load as {type:"error"}, and a PE that cannot be mapped or
+        // a program that crashes in its start-up code through the crash funnel; "done" follows
+        // neither. Watch for all of them and let the reason be the answer.
         // 120s of SILENCE, not 120s total: a cold 2.2 GB bundle load takes longer than any
         // constant worth hardcoding, but it reports load and AOT progress throughout, so a stall
         // bound is both safer and stricter than the total bound this used to have.
         const loadDone = waitForWorkerMessage(
-            (m) => (m?.type === "loading_progress" && m.phase === "done") || m?.type === "error",
+            (m) => (m?.type === "loading_progress" && m.phase === "done") || m?.type === "error" || crashReason(m) !== null,
             120_000,
             (m) => m?.type === "loading_progress" || m?.type === "pe_aot_progress",
         );
@@ -472,6 +478,8 @@ export function installHarnessFacade(worker: Worker, getInputView?: () => Int32A
         }
         const done = await loadDone;
         if (done?.type === "error") throw new Error(`openWgb("${path}"): ${done.message}`);
+        const crash = crashReason(done);
+        if (crash !== null) throw new HarnessError(`openWgb("${path}"): ${crash}`, HarnessErrorCode.CRASHED);
         if (!done) {
             // A modal that went up DURING the load is the likeliest reason nothing
             // progressed; naming it beats reporting a bare stall.

@@ -84,8 +84,18 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
     cpu.enterProtectedMode({ eip: done, esp: top, gdtBase: 0, idtBase: 0 });
     cpu.segment_offsets[4] = teb;
 
-    const module = await process.loader.loadDll("test.dll", false);
-    if (!module) throw new Error("the DLL of the test did not load");
+    const dispose = async (): Promise<void> => {
+        // A callback that wakes a thread starts the clock of the emulator.
+        emulator.dispose();
+        await vfs.flushAll();
+        Object.assign(system, saved);
+        (globalThis as { navigator: unknown }).navigator = savedNavigator;
+    };
+    const module = await process.loader.loadDll("test.dll", false).catch(async (error: unknown) => { await dispose(); throw error; });
+    if (!module) {
+        await dispose();
+        throw new Error("the DLL of the test did not load");
+    }
 
     return {
         cpu, process, vfs, msvcp140, memory, view,
@@ -110,12 +120,6 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
             }
             return answer;
         },
-        async dispose() {
-            // A callback that wakes a thread starts the clock of the emulator.
-            emulator.dispose();
-            await vfs.flushAll();
-            Object.assign(system, saved);
-            (globalThis as { navigator: unknown }).navigator = savedNavigator;
-        },
+        dispose,
     };
 }

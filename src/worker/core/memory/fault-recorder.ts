@@ -70,9 +70,14 @@ export interface FaultRecord {
      *  `slotAddr` is -1 for the register form (`call reg`), where the target came from a
      *  register rather than a memory slot. */
     badCall?: { callSite: number; slotAddr: number; slotValue: number; operand: string };
+    /** The fault is a call to an import nothing answers: "dll:name". */
+    missingImport?: string;
     /** HOW control reached a wild EIP — see classifyWildTransfer. */
     transfer?: WildTransfer;
 }
+
+/** What the user is told when a call to an import nothing answers ends the program. */
+export const missingImportReason = (name: string): string => `The program called ${name}, which BottleShip does not implement`;
 
 const REG_NAMES = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"];
 

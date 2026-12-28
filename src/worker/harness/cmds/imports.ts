@@ -162,11 +162,8 @@ export function registerTrapImportCommand(svc: HarnessService): void {
     /**
      * trapImports() — which imports resolved to NOTHING?
      *
-     * The loader binds an import it could not resolve to one shared UD2 stub, so the
-     * failure is silent until the guest calls the slot — and then it is an illegal
-     * instruction in whatever ran first, typically a static constructor, with the
-     * unresolved name nowhere in the crash. XIII bound every `Xiii.dll` import that way
-     * (the EXE owned its registry key) and died in xidpawn.dll's ctors.
+     * The loader binds an import it could not resolve to a UD2 trap, so the failure is
+     * silent until the guest calls the slot, typically from a static constructor.
      *
      * Bundle-agnostic, and cheap: one walk of every loaded image's import table. A
      * shipped title should read 0 — a real export the game imports and never gets is a
@@ -179,10 +176,9 @@ export function registerTrapImportCommand(svc: HarnessService): void {
         const registry = process?.moduleRegistry;
         if (!mem || !registry) return { error: "no process" };
         const generator = (process!.dispatcher as any)?.thunkGenerator;
-        const trap = generator?.getTrapStubAddress?.() >>> 0;
-        // Without the trap address every slot compares unequal and the audit reads clean
-        // for the one reason it cannot see anything.
-        if (!trap) return { error: "no trap stub address — the audit would report 0 either way" };
+        // Without a generator no slot is a trap and the audit reads clean for the one
+        // reason it cannot see anything.
+        if (!generator) return { error: "no thunk generator — the audit would report 0 either way" };
 
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         const images = (registry.getAllModules?.() ?? [])
@@ -194,7 +190,7 @@ export function registerTrapImportCommand(svc: HarnessService): void {
         for (const image of images) {
             const ok = walkImports(view, image.base, (dll, name, iatAddr) => {
                 imports++;
-                if ((view.getUint32(iatAddr, true) >>> 0) !== trap) return;
+                if (!generator.getUnboundImport(view.getUint32(iatAddr, true) >>> 0)) return;
                 trapped++;
                 byDll.set(dll, (byDll.get(dll) ?? 0) + 1);
                 if (rows.length < limit) rows.push({ module: image.name, dll, name });
@@ -203,7 +199,6 @@ export function registerTrapImportCommand(svc: HarnessService): void {
         }
 
         return {
-            trapStub: "0x" + trap.toString(16),
             modules: images.length,
             unreadable,
             imports,
@@ -212,8 +207,7 @@ export function registerTrapImportCommand(svc: HarnessService): void {
             rows,
             note: trapped === 0
                 ? "every import is bound to something — no slot answers with an illegal instruction"
-                : "these slots hold the shared UD2 trap: calling one is an illegal instruction in the caller, "
-                    + "with the unresolved name nowhere in the crash",
+                : "these slots hold a UD2 trap: calling one ends the program, and report().faults names it in missingImport",
         };
     });
 }

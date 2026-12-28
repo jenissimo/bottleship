@@ -31,8 +31,19 @@ export function isD3dx9VersionedDll(dllNameLower: string): boolean {
 
 export interface ImportFn { name?: string; ordinal?: number }
 
+/** The decorated name of a C++ variable. A function's name ends in Z, its empty exception specification. */
+export function isDecoratedVariable(name: string): boolean {
+    return name.startsWith('?') && !name.endsWith('Z');
+}
+
+/**
+ * An import nothing answers gets a trap: Windows starts the program when the DLL has the export,
+ * so the program starts here too and ends under the name of the function it calls. A trap never
+ * returns, so the unknown stack cleanup does not matter. A variable is read and not called, and
+ * no trap catches that: there the load stops.
+ */
 export function trapsUnknownImport(f: ImportFn, aliased: boolean): boolean {
-    return aliased || (f.name === undefined && f.ordinal !== undefined);
+    return aliased || f.name === undefined || !isDecoratedVariable(f.name);
 }
 
 /** What the API registry knows about one export of the thunked module. */
