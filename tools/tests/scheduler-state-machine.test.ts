@@ -2459,6 +2459,108 @@ describe("scheduler/timer dispatch pre-guard", () => {
     });
 });
 
+// ─── The timer thread is idle only at the park ────────────────────────────────
+// The write-buffer trampolines share the page of the spin loop. A switch at a trampoline's OUT
+// leaves EIP at its RET, so an EIP in that page does not say that the incoming thread is idle.
+
+describe("scheduler/timer thread switched in at a write-buffer trampoline", () => {
+    const SPIN = 0x21040000, TRAMPOLINE_RET = SPIN + 0x43b, CLEANUP = 0x1c;
+    const MID_CALLBACK = 0x00402000, NEXT_CALLBACK = 0x00403000;
+
+    function setup(timerEip: number, queued: number[]) {
+        const s = new Scheduler();
+        const mem = new Uint8Array(0x4000);
+        const view = new DataView(mem.buffer);
+        Mem.bind(() => mem);
+        const wake = s.createEvent(false, false);
+        const invoked: Array<{ callback: number; eip: number; esp: number }> = [];
+        const cpu = fakeCpu({ eip: TRAMPOLINE_RET, esp: 0x2000 });
+        const winmm = {
+            timerThreadId: 3, timerWakeEvent: wake,
+            shiftPendingCallback: () => {
+                const callbackAddr = queued.shift();
+                return callbackAddr === undefined ? null : { callbackAddr, timerId: 1, dwUser: 0 };
+            },
+            peekPendingCallback: () => (queued.length ? { callbackAddr: queued[0] } : null),
+        };
+        const callbackManager = {
+            getWinmmInFlight: () => (timerEip === SPIN ? 0 : 1),
+            hasInFlightCallbacksForThread: () => timerEip !== SPIN,
+            invokeCallback: (callback: number) => {
+                invoked.push({ callback, eip: cpu.instruction_pointer[0] >>> 0, esp: cpu.reg32[4] >>> 0 });
+            },
+        };
+        (s as any).process = {
+            id: 1, getCurrentMemory: () => mem, v86: { cpu }, dispatcher: { callbackManager },
+            getModule: (name: string) => (name === "winmm" ? winmm : undefined),
+        };
+        (s as any).spinLoopBase = SPIN;
+        (s as any).spinLoopEnd = SPIN + 0x1000;
+        (s as any).lastDeadlockCheckMs = Number.MAX_SAFE_INTEGER;
+        s.notifyWinmmTimerThread(3, wake);
+        inject(s, mkThread(1, ThreadState.RUNNING), { current: true });
+        const timer = mkThread(3, ThreadState.READY);
+        timer.context = createInitialContext(timerEip, 0x1000);
+        inject(s, timer, { runnable: true });
+        view.setUint32(0x2000, 0x00401000, true);
+        s.requestSwitchAny();
+        /** What the trampoline does after the trap. */
+        const ret = () => {
+            cpu.instruction_pointer[0] = view.getUint32(cpu.reg32[4] >>> 0, true);
+            cpu.reg32[4] += 4 + CLEANUP;
+        };
+        return { s, cpu, timer, invoked, ret };
+    }
+
+    for (const queued of [[], [NEXT_CALLBACK]]) {
+        test(`goes on with its callback, with ${queued.length} more waiting`, () => {
+            const { s, cpu, timer, invoked, ret } = setup(MID_CALLBACK, [...queued]);
+
+            s.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, CLEANUP);
+
+            expect(s.getCurrentThreadId()).toBe(3);
+            expect(timer.state).toBe(ThreadState.RUNNING);
+            expect(timer.context).toBeNull();
+            expect(invoked).toEqual([]);
+            ret();
+            expect(cpu.instruction_pointer[0] >>> 0).toBe(MID_CALLBACK);
+            expect(cpu.reg32[4] >>> 0).toBe(0x1000);
+        });
+    }
+
+    test("stays in its callback when a tick ends inside a trampoline of its own", () => {
+        const { s, cpu, timer, invoked } = setup(MID_CALLBACK, [NEXT_CALLBACK]);
+        s.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, CLEANUP);
+        cpu.instruction_pointer[0] = SPIN + 0x410;
+
+        s.preemptAtTickBoundary(cpu);
+
+        expect(invoked).toEqual([]);
+        expect(timer.state).toBe(ThreadState.RUNNING);
+    });
+
+    test("starts the next callback once it is back at the park", () => {
+        const { s, cpu, invoked, ret } = setup(SPIN, [NEXT_CALLBACK]);
+        s.onThunkBoundary(cpu, ThunkBoundaryKind.THUNK_STUB, CLEANUP);
+        expect(invoked).toEqual([]);
+        ret();
+
+        s.preemptAtTickBoundary(cpu);
+
+        expect(invoked).toEqual([{ callback: NEXT_CALLBACK, eip: SPIN, esp: 0x1000 }]);
+    });
+
+    test("keeps its FPU state unless it is idle", () => {
+        for (const [eip, skips] of [[TRAMPOLINE_RET, false], [SPIN, true]] as const) {
+            const { s, timer } = setup(eip, [NEXT_CALLBACK]);
+            (s as any).fpuLiveOwnerThreadId = 1;
+            (s as any).isTimerNoFpuEligible = () => true;
+            (s as any).tryArmTimerNoFpuRestoreSkip(fakeCpuWithWasm(), timer, timer.context);
+            expect((s as any).timerFpuRestoreSkipPending !== null).toBe(skips);
+        }
+    });
+});
+
 // ─── Urgent exit vs. the thread switched in behind it ─────────────────────────
 // requestImmediateExit() zeroes the live cycle limit for the thread LEAVING the CPU. v86's
 // cycle loop keeps the budget it read at slice entry, so when a switch loads another context

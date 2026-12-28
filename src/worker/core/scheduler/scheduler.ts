@@ -1884,7 +1884,7 @@ export class Scheduler {
         if (this.timerFpuBorrowActive) return;
         if (this.fpuLiveOwnerThreadId === null || this.fpuLiveOwnerThreadId === thread.id) return;
         if (!hasFpuSimdDirtyFlag({ cpu }) || isFpuSimdDirty({ cpu })) return;
-        if (this.spinLoopBase <= 0 || ctx.eip < this.spinLoopBase || ctx.eip >= this.spinLoopEnd) return;
+        if (this.spinLoopBase <= 0 || ctx.eip >>> 0 !== this.spinLoopBase) return;
 
         const winmm = this.process?.getModule('winmm') as import('../../modules/winmm').WinMM | undefined;
         if (!winmm || thread.id !== winmm.timerThreadId) return;
@@ -3757,8 +3757,10 @@ export class Scheduler {
         // Without this guard, tick boundaries fire timerWheel.poll() → onTimerFire
         // → dispatchTimerThreadCallbacks while a previous callback is still executing,
         // causing nested callbacks that defer the counter-incrementing epilogue.
+        // Its page is not enough: the write-buffer trampolines are there too, and a switch at
+        // the trap of one leaves EIP at its RET, whatever the incoming thread was doing.
         const eip = readEip(cpu);
-        if (this.spinLoopBase > 0 && (eip < this.spinLoopBase || eip >= this.spinLoopEnd)) {
+        if (this.spinLoopBase > 0 && eip !== this.spinLoopBase) {
             this.timerDispatchStats.eipGuard++;
             return false;
         }
