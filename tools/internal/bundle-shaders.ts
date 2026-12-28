@@ -31,8 +31,8 @@ export function mergeShaderLists(lists: readonly Uint8Array[]): ShaderList | nul
     return merged;
 }
 
-/** `wgb.ts shaders`: say what the bundle carries, or `write` that with `files` added to it. */
-export async function bundleShaders(bundle: string, files: readonly string[], write: (entry: string, log: Uint8Array) => void): Promise<void> {
+/** `wgb.ts shaders`: say what the bundle carries, or `write` that with `files` added to it, or, to `replace` it, `files` alone. */
+export async function bundleShaders(bundle: string, files: readonly string[], replace: boolean, write: (entry: string, log: Uint8Array) => void): Promise<void> {
     const own = await bundledList(bundle), before = own ? mergeShaderLists([own]) : null;
     if (files.length === 0) {
         console.log(before ? `  ${describeShaderList(before)}` : "  no shader list");
@@ -43,7 +43,12 @@ export async function bundleShaders(bundle: string, files: readonly string[], wr
         if (!mergeShaderLists([list])) throw new Error(`${file} is not a shader list, or an empty one`);
         return list;
     }));
-    const merged = mergeShaderLists([...own ? [own] : [], ...added])!;
+    const merged = mergeShaderLists([...own && !replace ? [own] : [], ...added])!;
+    if (replace) {
+        write(WGB_SHADERS_ENTRY, merged.log);
+        console.log(`  ${describeShaderList(merged)}, before: ${before ? describeShaderList(before) : "none"}`);
+        return;
+    }
     if (merged.pipelines === before?.pipelines) {
         console.log(`  nothing new: ${describeShaderList(before)}`);
         return;

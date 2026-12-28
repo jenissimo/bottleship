@@ -217,6 +217,32 @@ test("every bound object and every argument leads to the pipeline its key names"
     expect(resolve()).toBe(fvfs[0]!);
 });
 
+test("a texture left in a stage that the shaders do not sample makes no pipeline of its own", async () => {
+    for (const variants of [true, false]) {
+        flags.__d3d9PipelineVariants = variants;
+        const { call, resolve, setShaders, shaders, textures } = await scene();
+        const everywhere = async (stages: number[], sampled: number) => {
+            await call("SetTexture", sampled, 0);
+            const plain = resolve();
+            for (const stage of stages) {
+                for (const texture of textures) { await call("SetTexture", stage, texture); expect(resolve()).toBe(plain); }
+                await call("SetTexture", stage, textures[2]!);
+            }
+            await call("SetTexture", sampled, textures[2]!);
+            expect(resolve()).not.toBe(plain);
+        };
+        await setShaders(1);
+        await everywhere([1, 7, 15, 257], 0);
+        await setShaders(3);
+        await everywhere([0, 1, 3, 15], 2);
+        // The fixed function samples the stages of its cascade: here the first one.
+        await call("SetVertexShader", shaders[1]![0]);
+        await call("SetPixelShader", 0);
+        await everywhere([1, 7, 15], 0);
+        rig?.off(); rig = null;
+    }
+});
+
 for (const variants of [true, false]) {
     test(`random materials in random order never take another pipeline (variants ${variants ? "on" : "off"})`, async () => {
         flags.__d3d9PipelineVariants = variants;

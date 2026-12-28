@@ -129,6 +129,20 @@ export function computeVertexVolumeMask(vs: CompiledVs | null): number {
     return vs ? samplerTypeMasks(vs.analysis.samplerTexType).vertexVolume : 0;
 }
 
+/** Bitmasks of the texture stages that a linked pair samples. Without a pixel shader those are the
+ *  first `ffpStages` of the fixed function. */
+export function sampledStages(vs: CompiledVs, ps: CompiledPs | null, ffpStages = 1): { pixel: number; vertex: number } {
+    const bits = (stages: Iterable<number>, count: number) => {
+        let mask = 0;
+        for (const stage of stages) if (stage >= 0 && stage < count) mask |= 1 << stage;
+        return mask;
+    };
+    return {
+        pixel: ps ? bits(ps.analysis.samplers, PROG_BIND.MAX_TEX) : (1 << Math.max(1, ffpStages)) - 1,
+        vertex: bits(vs.prog.samplersUsed, 4),
+    };
+}
+
 interface SamplerTypeMasks { cube: number; volume: number; vertexVolume: number }
 const NO_SAMPLER_TYPES: SamplerTypeMasks = { cube: 0, volume: 0, vertexVolume: 0 };
 /** A program's declared sampler types never change after analysis, and the three masks are

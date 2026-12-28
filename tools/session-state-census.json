@@ -26,7 +26,6 @@
     "vertexShaderComObjects"
   ],
   "src/worker/backends/webgpu/d3d9/d3d9-device.ts": [
-    "EMPTY_COMPARISON_SAMPLERS",
     "FFP_CONSUMED_USAGES",
     "FFP_IDENTITY_MATRIX",
     "NO_GUEST_MEMORY",
