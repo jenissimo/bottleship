@@ -328,12 +328,12 @@ describe("generic attributes", () => {
 
 const VERTEX = `#version 150
 in vec4 position; in vec2 st; in ivec2 bones;
-uniform mat4 mvp; uniform mat2x3 skew; uniform vec4 offsets[3]; uniform bool flip;
+uniform mat4 mvp; uniform mat2x3 skew; uniform vec4 offsets[3]; uniform vec4 last; uniform bool flip;
 layout(std140) uniform Matrices { vec4 rows[4]; float scale; };
 out vec2 uv;
 void main() {
     uv = st * scale + (skew * st).xy;
-    gl_Position = mvp * (flip ? position.wzyx : position) + offsets[bones.x] + rows[bones.y];
+    gl_Position = mvp * (flip ? position.wzyx : position) + offsets[bones.x] + last + rows[bones.y];
 }`;
 const FRAGMENT = `#version 150
 in vec2 uv; uniform sampler2D diffuse; uniform sampler2D light; uniform int mode; uniform uint mask; uniform float gain = 1.5;
@@ -412,7 +412,7 @@ describe("programs", () => {
         expect(back("offsets[0]", 4)).toEqual([0, 0, 0, 0]);
         expect(back("offsets[2]", 4)).toEqual([5, 6, 7, 8]);
         // The next one in memory.
-        expect(back("skew", 6)).toEqual([1, 3, 5, 2, 4, 6]);
+        expect(back("last", 4)).toEqual([0, 0, 0, 0]);
 
         for (const [setter, value, expected] of [["glUniform1f", bits(-0), 0], ["glUniform1f", bits(0.5), 1], ["glUniform1i", 0, 0], ["glUniform1ui", 4, 1]] as const) {
             r.call(setter, r.location(name, "flip"), value);

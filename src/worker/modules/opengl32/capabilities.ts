@@ -171,7 +171,7 @@ export function requestedContextOffer(request: ContextRequest): GLContextOffer |
  *  the driver, and only wglGetProcAddress knows them. */
 export const DRIVER_MODULE = "openglicd";
 
-/** Version that brought each function newer than OpenGL 1.3. */
+/** Version that brought each function newer than OpenGL 1.3. @transient(constant, derived from the descriptor table) */
 const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OPENGL_FUNCTIONS).flatMap(([version, functions]) =>
     Object.values(functions).flatMap(names => names.split(" ").map(name => [name, Number(version)] as const))));
 
