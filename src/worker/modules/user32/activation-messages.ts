@@ -27,7 +27,7 @@ export interface ActivationStep {
 // @transient(which queued WM_ACTIVATE messages USER posted itself; after a load the queue is restored without them and they are simply delivered)
 const postedActivations = new Map<number, { wParam: number; lParam: number }>();
 
-function postActivation(hwnd: number, wParam: number, lParam: number): void {
+export function postActivation(hwnd: number, wParam: number, lParam: number): void {
     const wm = System.getInstance().windowManager;
     wm.removePostedMessages((m) => {
         if (m.message !== WM_ACTIVATE || (m.wParam & 0xffff) === WA_INACTIVE || m.hwnd === hwnd) return false;
@@ -296,59 +296,6 @@ export function postInitialActivationMessages(hwnd: number): void {
  * Returns previous active hwnd (Win32 SetActiveWindow contract).
  */
 const WS_CHILD = 0x40000000;
-
-/** Resolve SetForegroundWindow targets: foreground is always top-level; focus may be a child. */
-export function resolveForegroundTargets(hwnd: number): { topLevel: number; focusHwnd: number } {
-    if (!hwnd) return { topLevel: 0, focusHwnd: 0 };
-    const wm = System.getInstance().windowManager;
-    let cur = wm.getWindow(hwnd);
-    if (!cur) return { topLevel: hwnd, focusHwnd: hwnd };
-    if ((cur.style & WS_CHILD) === 0) return { topLevel: hwnd, focusHwnd: hwnd };
-    let top = hwnd;
-    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent) {
-        top = cur.parent;
-        cur = wm.getWindow(top);
-    }
-    return { topLevel: top, focusHwnd: hwnd };
-}
-
-/**
- * Set foreground to a top-level window and deliver focus/activation to focusHwnd
- * (may equal topLevel or be a child that receives WM_SETFOCUS / WM_ACTIVATE).
- */
-export function setForegroundWithFocus(topLevel: number, focusHwnd: number): number {
-    const wm = System.getInstance().windowManager;
-    const prevActive = wm.getActiveHwnd();
-    if (!topLevel) return prevActive;
-
-    const topWin = wm.getWindow(topLevel);
-    if (!topWin || (topWin.style & WS_CHILD) !== 0) return prevActive;
-
-    const focus = focusHwnd || topLevel;
-    const focusProc = resolveWndProc(focus);
-
-    // A child that takes the focus gets WM_SETFOCUS only — WM_ACTIVATE belongs to the
-    // top-level window (Wine set_focus_window, input.c:1975).
-    const focusChild = (): void => {
-        if (!focusProc) return;
-        wm.postMessage(focus, WM_SETFOCUS, prevActive >>> 0, 0);
-        markActivationDelivered(focus); // queued counts as delivered
-    };
-
-    if (topLevel === prevActive) {
-        if (!needsActivationDelivery(focus)) return prevActive;
-        if (focus === topLevel) postInitialActivationMessages(topLevel);
-        else focusChild();
-        return prevActive;
-    }
-
-    wm.setActiveWindow(topLevel);
-    postActivationTransition(topLevel, prevActive);
-    if (focus !== topLevel) focusChild();
-    Logger.verbose(LogCategory.USER32,
-        `setForegroundWithFocus: top=0x${topLevel.toString(16)} focus=0x${focus.toString(16)} prev=0x${prevActive.toString(16)}`);
-    return prevActive;
-}
 
 /**
  * Activate an owned (in-process) dialog — e.g. one created visible over a DDraw flip

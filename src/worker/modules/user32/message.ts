@@ -19,6 +19,7 @@ import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
+import { guestWndProcOf } from './window-guest';
 import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
 import { WM_DISPLAYCHANGE } from '../../runtime/windowing/window-manager';
@@ -178,14 +179,6 @@ function suspendCaller(
 ): number {
     if (reusedFrame) return callbackManager.getActiveSuspendedFrameId();
     return callbackManager.saveSuspendedThunkContext({ ...ctx, returnAddr: thunkReturnAddr }, stackCleanup, tag);
-}
-
-/** The guest WndProc a sent message would run for hwnd, or 0 when only our own handling would. */
-function guestWndProcOf(hwnd: number): number {
-    const win = windows.get(hwnd);
-    if (!win?.wndProc || isSentinelWndProc(win.wndProc)) return 0;
-    if (win.isSystemControl && !win.wndProcSubclassed) return 0;
-    return win.wndProc;
 }
 
 /**

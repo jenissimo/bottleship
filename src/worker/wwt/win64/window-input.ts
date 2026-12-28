@@ -21,9 +21,6 @@ export function installWindowInput(machine: Win64Machine, desktop: Desktop) {
     const packets = new Map<number, MousePacket>();
     const stats = { posted: 0, read: 0, dx: 0, dy: 0 };
 
-    user("SetCapture", c => windows.getWindow(c.u32(0)) ? windows.setCapture(c.u32(0)) : fail(c, 1400));
-    user("ReleaseCapture", () => { windows.releaseCapture(); return 1; });
-
     user("RegisterRawInputDevices", c => {
         const count = c.u32(1);
         if (!count || c.u32(2) !== DEVICE_SIZE || !memory.valid(c.arg(0), count * DEVICE_SIZE)) return fail(c, 87);

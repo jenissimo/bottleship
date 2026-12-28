@@ -14,7 +14,7 @@ import { Mem } from '../../src/worker/core/memory/mem-accessor';
 import { windows } from '../../src/worker/modules/user32/shared-state';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { createClassExports } from '../../src/worker/modules/user32/class';
-import { resetPostedActivations } from '../../src/worker/modules/user32/activation-messages';
+import { activateTopLevelWindow, resetPostedActivations } from '../../src/worker/modules/user32/activation-messages';
 
 const WM_DESTROY = 0x0002;
 const WM_ACTIVATE = 0x0006;
@@ -263,9 +263,8 @@ test('the queued activation path also notifies hidden windows exactly once', () 
     show(main, SW_SHOWNA);
     expect(System.getInstance().windowManager.getActiveHwnd()).toBe(0);
     const mark = log.length;
-    const api = createWindowExports();
-    api.SetActiveWindow!({ esp: ESP } as never, mem, [main]);
-    api.SetActiveWindow!({ esp: ESP } as never, mem, [main]);
+    activateTopLevelWindow(main);
+    activateTopLevelWindow(main);
     expect(trace(mark)).toEqual([
         ['posted', main, WM_ACTIVATEAPP, 1, 0],
         ['posted', hidden, WM_ACTIVATEAPP, 1, 0],
