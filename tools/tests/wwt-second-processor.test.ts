@@ -549,7 +549,13 @@ describe("two processors", () => {
         const [first, second] = [true, false].map(signaled => scheduler.createEvent(false, signaled));
         writeTurns(1000, scheduler.createMutex(false), [[MAIN, first, second], [SECOND, second, first]]);
         start([MAIN, SECOND]);
-        await runUntil(() => view.getUint32(LOCKED, true) > 100 && cpu.second!.waitsFor(second), "it waits");
+        // The other thread stands still while this looks, so the wait lasts, unless it is for the mutex.
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        await runUntil(() => {
+            if (view.getUint32(LOCKED, true) <= 100) return false;
+            for (let i = 0; i < 20 && !cpu.second!.waitsFor(second); i++) Atomics.wait(pause, 0, 0, 1);
+            return cpu.second!.waitsFor(second);
+        }, "it waits");
         expect(scheduler.setProcessAffinity(1)).toBe(true);
         expect([scheduler.away, cpu.second!.busy, cpu.second!.waitsFor(second)]).toEqual([null, false, false]);
         await runUntilFinished(2);
