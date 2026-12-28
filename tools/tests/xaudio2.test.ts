@@ -596,6 +596,25 @@ describe("settings", () => {
         expect(play(8)[0].at(-1)).toBe(1);
     });
 
+    test("a voice that others send to outlives DestroyVoice", () => {
+        const { voice, master, submix, source, sends, waveFormat, bytes, floats, submit, play } = setup();
+        const out = master(), room = submix(1), from = source(waveFormat(3, 1, RATE, 32), { sends: sends(room) }), ones = new Float32Array(100000).fill(1);
+        submit(from, bytes(ones), ones.byteLength);
+        voice("Start", from, 0, 0);
+        voice("DestroyVoice", room);
+        voice("DestroyVoice", out);
+        expect(play(8)[0].at(-1)).toBe(1);
+        expect(voice("SetOutputMatrix", from, room, 1, 1, floats(0.5), 0)).toBe(0);
+        expect(play(8)[0].at(-1)).toBe(0.5);
+        expect(voice("SetOutputVoices", from, 0)).toBe(0);
+        voice("DestroyVoice", room);
+        expect(voice("SetVolume", room, word(1), 0)).toBe(INVALID_CALL);
+        expect(play(8)[0].at(-1)).toBe(1);
+        voice("DestroyVoice", from);
+        voice("DestroyVoice", out);
+        expect(voice("SetVolume", out, word(1), 0)).toBe(INVALID_CALL);
+    });
+
     test("a filter is there only for a voice made with one, and the first on the way is heard", () => {
         const { voice, master, submix, source, sends, waveFormat, words, bytes, submit, play } = setup();
         master();
@@ -654,6 +673,7 @@ describe("the volume meter", () => {
         expect(Mem.readUint32(OUT)).toBe(0);
         expect(read()).toEqual([0, 0, 0, 0]);
         expect(voice("EnableEffect", room, 1, 0)).toBe(INVALID_CALL);
+        voice("DestroyVoice", from);
         voice("DestroyVoice", room);
         expect(resources.getComObjectByAddress(meter)).toBeNull();
     });

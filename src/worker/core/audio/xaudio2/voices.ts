@@ -186,10 +186,12 @@ export class VoiceGraph {
         this.voices.delete(voice);
         this.deferred = this.deferred.filter(change => change.voice !== voice);
         if (voice instanceof SourceVoice) voice.queue.dispose();
-        else for (const other of this.voices) if (other.sends.some(send => send.to === voice)) {
-            other.sends = other.sends.filter(send => send.to !== voice);
-            this.update(other);
-        }
+    }
+
+    /** Some voice sends to `voice`. */
+    isUsed(voice: Voice): boolean {
+        for (const other of this.voices) if (other.sends.some(send => send.to === voice)) return true;
+        return false;
     }
 
     /** A volume, a matrix, a filter or a way of `voice` has changed. */
