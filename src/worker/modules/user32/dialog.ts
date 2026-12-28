@@ -48,6 +48,7 @@ import {
 import { getSystemColorRef, COLOR_BTNFACE_INDEX } from './system';
 // Active-dialog registry + modal-pump lifetime binding.
 import { activeDialogs, createPumpScheduler } from './modal-dialog-state';
+import { converseInside, dialogDefault } from './window-guest';
 
 const SS_TYPEMASK = 0x001F;
 const SS_BITMAP = 0x000E;
@@ -1067,6 +1068,11 @@ function runModalDialog(
             return;
         }
         pumpIterations++;
+        if (!windows.has(dialogHwnd)) {
+            // No callback is under way that could hand the result over: its thread has ended.
+            abandonPump('the window is gone');
+            return;
+        }
         const dialog = activeDialogs.get(dialogHwnd);
         if (!dialog || dialog.closed) {
             // EndDialog while the pump was idle (no in-flight guest callback): still
@@ -1224,7 +1230,8 @@ function runModalDialog(
                     targetWndProc,
                     dispatchArgs,
                     0,
-                    pumpCompleteThunk,
+                    targetWndProc !== lpDialogFunc || hwnd !== dialogHwnd ? pumpCompleteThunk
+                        : handled => handled !== 0 ? pumpCompleteThunk(handled) : dialogDeclined(message, wParam, lParam),
                     false,
                     `${label}:pump`,
                     frameId,
@@ -1265,6 +1272,11 @@ function runModalDialog(
     // -------------------------------------------------------------------------
     pumpCompleteThunk = (_ret: number): number | null => {
         const dialog = activeDialogs.get(dialogHwnd);
+        if (dialog && !dialog.closed && !windows.has(dialogHwnd)) {
+            // DestroyWindow instead of EndDialog.
+            dialog.result = 0;
+            dialog.closed = true;
+        }
         if (!dialog || dialog.closed) {
             return completeClosedDialog(dialog ? 'EndDialog' : 'missing-dialog');
         }
@@ -1274,6 +1286,13 @@ function runModalDialog(
             `${label}: pumpCompleteThunk - callback returned 0x${_ret.toString(16)}, scheduling next pump`);
         schedulePump(0);
         return null;
+    };
+
+    /** The rest of DefDlgProc, for a message that the dialog procedure has answered with FALSE. */
+    const dialogDeclined = (message: number, wParam: number, lParam: number): number | null => {
+        if (activeDialogs.get(dialogHwnd)?.closed || !windows.has(dialogHwnd)) return pumpCompleteThunk(0);
+        const answer = dialogDefault(dialogHwnd, message, wParam, lParam);
+        return typeof answer === 'number' ? pumpCompleteThunk(answer) : converseInside(ctx, answer, `${label}:default`, frameId, pumpCompleteThunk);
     };
 
     // -------------------------------------------------------------------------
@@ -2047,11 +2066,7 @@ export function createDialogExports(): Record<string, ThunkImplementation> {
             return 0;
         }
         if (Msg === WM_CLOSE) {
-            // Wine: PostMessage(WM_COMMAND, IDCANCEL, GetDlgItem(IDCANCEL))
-            const cancel = findChildByControlId(hDlg, IDCANCEL);
-            System.getInstance().windowManager.postMessage(
-                hDlg, WM_COMMAND, IDCANCEL | (BN_CLICKED << 16), cancel?.handle ?? 0);
-            System.getInstance().scheduler.wakeMessageWaiters();
+            cancelDialog(hDlg);
             return 0;
         }
         if (Msg === WM_SETFONT) {
@@ -2311,6 +2326,13 @@ export function runModalDialogFromTemplate(
         ctx, mem, hInstance, hWndParent, lpDialogFunc, dwInitParam,
         label, lpTemplate, callerStackCleanup,
     );
+}
+
+/** What DefDlgProc does about WM_CLOSE: it presses Cancel, whether there is such a button or not. */
+export function cancelDialog(hDlg: number): void {
+    const system = System.getInstance();
+    system.windowManager.postMessage(hDlg, WM_COMMAND, IDCANCEL | (BN_CLICKED << 16), findChildByControlId(hDlg, IDCANCEL)?.handle ?? 0);
+    system.scheduler.wakeMessageWaiters();
 }
 
 export function isSentinelWndProc(wndProc: number): boolean {

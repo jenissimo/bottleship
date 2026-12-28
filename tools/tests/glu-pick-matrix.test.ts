@@ -6,6 +6,7 @@ import {createStateExports} from "../../src/worker/modules/opengl32/state";
 import {createImmediateExports} from "../../src/worker/modules/opengl32/immediate";
 import {glu32Module} from "../../src/worker/api/glu32.api";
 import * as G from "../../src/worker/modules/opengl32/constants";
+import {doubleWords} from "./helpers/stack-words";
 function setup(){
  const mem=new Uint8Array(4096),ctx=createOpenGLContext({getCurrentMemory:()=>mem} as never),glu=new Glu32();
  glu.initialize({getCurrentMemory:()=>mem,getModule:()=>({getContext:()=>ctx})} as never);
@@ -33,8 +34,8 @@ test("selection sees only the requested window region",()=>{
  const api={...createStateExports(ctx),...createImmediateExports(ctx)};
  const call=(n:string,...a:number[])=>api[n]!(null as never,mem,a);
  call('glSelectBuffer',16,256);call('glRenderMode',G.GL_SELECT);call('glPushName',11);
- call('glBegin',G.GL_POINTS);call('glVertex3d',-.5,0,0);call('glEnd');call('glLoadName',22);
- call('glBegin',G.GL_POINTS);call('glVertex3d',.5,0,0);call('glEnd');
+ call('glBegin',G.GL_POINTS);call('glVertex3d',...doubleWords(-.5,0,0));call('glEnd');call('glLoadName',22);
+ call('glBegin',G.GL_POINTS);call('glVertex3d',...doubleWords(.5,0,0));call('glEnd');
  expect(call('glRenderMode',G.GL_RENDER)).toBe(1);
  expect(Array.from(new Uint32Array(mem.buffer,256,4))).toEqual([1,2147483648,2147483648,11]);
 });

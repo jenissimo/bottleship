@@ -3,6 +3,7 @@
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
 import { freeIfUnused, letGoOf } from "./buffers";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { GL_CONTEXT_CORE_PROFILE_BIT } from "./capabilities";
 import { elemSize, guestViews, normScale } from "./client-arrays";
 import {
@@ -10,7 +11,6 @@ import {
     GL_UNSIGNED_INT, GL_UNSIGNED_SHORT,
 } from "./constants";
 import type { OpenGLContext } from "./context";
-import { bitsToF32 } from "./immediate";
 import {
     ARRAY_BUFFER_SLOT, AttributeClass, createVertexArray, fail, MAX_VERTEX_ATTRIBS, useVertexArray, writeInts, type GLVertexArray,
 } from "./objects";
@@ -53,10 +53,12 @@ function component(view: DataView, address: number, type: number): number {
     }
 }
 
-/** A component passed by value: a float comes as its bits, a double as a number. */
-function argument(value: number, type: number): number {
+/** A component passed by value, behind the index of the attribute. */
+function argument(args: readonly number[], component: number, type: number): number {
+    const value = args[1 + component];
     switch (type) {
         case GL_FLOAT: return bitsToF32(value);
+        case GL_DOUBLE: return bitsToF64(args[1 + 2 * component], args[2 + 2 * component]);
         case GL_SHORT: return value << 16 >> 16;
         case GL_UNSIGNED_BYTE: return value & 0xFF;
         default: return value;
@@ -78,7 +80,7 @@ function valueExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
             const view = vector ? guestViews(ctx).dv : null;
             for (let k = 0; k < 4; k++) {
                 const value = k >= count ? (k === 3 ? 1 : 0)
-                    : (view ? component(view, (args[1] >>> 0) + k * size, type) : argument(args[k + 1], type)) * scale;
+                    : (view ? component(view, (args[1] >>> 0) + k * size, type) : argument(args, k, type)) * scale;
                 if (integer) ctx.objects.attributeBits[at + k] = value;
                 else ctx.objects.attributeFloats[at + k] = value;
             }

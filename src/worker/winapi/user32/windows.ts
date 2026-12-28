@@ -1,7 +1,7 @@
 /** Where windows are, and which one is visible, active or has the keyboard. Programs ask this every frame. */
 import { ERROR_INVALID_PARAMETER, ERROR_INVALID_WINDOW_HANDLE, ERROR_NOACCESS } from "../../core/thunking/thunk-errors";
 import { USER_DEFAULT_SCREEN_DPI } from "../../modules/user32/monitor";
-import { clientOrigin, hasVisibleStyle, isWindow, virtualScreenHeight, virtualScreenWidth, windows } from "../../modules/user32/shared-state";
+import { clientOrigin, hasVisibleStyle, virtualScreenHeight, virtualScreenWidth, windows } from "../../modules/user32/shared-state";
 import { getWindowFrameMetrics, windowFrame } from "../../modules/user32/window-geometry";
 import { DESKTOP_HWND } from "../../runtime/windowing/window-manager";
 import { fail, type GuestMemory, type SharedExports } from "../guest";
@@ -126,7 +126,7 @@ function adjustWindowRect(guest: UserGuest, rect: number, style: number, menu: n
 }
 
 export const WINDOW_EXPORTS: SharedExports<UserGuest> = {
-    IsWindow: ["h:u", (_guest, hwnd) => +isWindow(hwnd)],
+    IsWindow: ["h:u", (_guest, hwnd) => +windows.has(hwnd)],
     IsWindowVisible: ["h:u", (_guest, hwnd) => +(windows.has(hwnd) && hasVisibleStyle(windows.get(hwnd)))],
     GetClientRect: ["hp:u", getClientRect],
     GetWindowRect: ["hp:u", getWindowRect],

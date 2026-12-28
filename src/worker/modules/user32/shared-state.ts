@@ -86,9 +86,8 @@ export interface WindowInfo {
     dialogInitInProgress?: boolean | 'modeless' | 'activate';
     /** True while CreateWindowEx WM_NCCREATE/WM_CREATE callbacks are in flight. */
     createInProgress?: boolean;
-    /** DestroyWindow posted WM_DESTROY/WM_NCDESTROY; the window stays in the maps until
-     *  WM_NCDESTROY is dispatched to its wndProc (so MFC's OnNcDestroy detaches the CWnd
-     *  from afxMapHWND), then it is finalized/removed. See window.ts DestroyWindow. */
+    /** DestroyWindow runs for it. It exists until its procedure has answered WM_NCDESTROY,
+     *  but is neither painted nor activated any more. */
     pendingDestroy?: boolean;
     /** Native dialog shown while the DDraw flip chain owns the screen (exclusive
      *  fullscreen). The presenter composites these windows' rects from the GDI overlay
@@ -112,8 +111,7 @@ export function markWindowPaintCycleRan(hwnd: number): void {
 }
 
 // Win32: destroying a window destroys all timers it owns. The timer map lives in
-// message.ts (createMessageExports closure), so it registers this killer and
-// DestroyWindow (window.ts) calls killWindowTimers(hwnd). Without it, a SetTimer'd
+// message.ts (createMessageExports closure), so it registers this killer. Without it, a SetTimer'd
 // window that's destroyed (e.g. HL's owner-draw skill button with an active hover
 // timer, destroyed by EndDialog) leaves an orphan timer posting WM_TIMER to
 // the dead hwnd → MFC FromHandlePermanent returns its freed CWnd → garbage vtable
@@ -140,10 +138,8 @@ export function noteTimerMessageRemoved(msg: RemovedTimerMessage): void {
     removedTimerHook?.(msg);
 }
 
-// Deferred-destroy finalizer: window.ts registers the real teardown (remove from the
-// user32 + WindowManager maps); message.ts DispatchMessageW calls it once WM_NCDESTROY
-// has been delivered to the window's wndProc. Cross-module hook (same pattern as the
-// timer killer). See window.ts DestroyWindow.
+// window.ts registers how a window leaves the user32 and WindowManager maps, which happens
+// once its procedure has answered WM_NCDESTROY. Cross-module hook, as the timer killer.
 // @transient(wiring set at module init)
 let windowDestroyFinalizer: ((hwnd: number) => void) | null = null;
 export function registerWindowDestroyFinalizer(fn: (hwnd: number) => void): void {
@@ -189,12 +185,6 @@ export const windows: Map<number, WindowInfo> = new Map();
 
 export function getWindowByHandle(handle: number): WindowInfo | undefined {
     return windows.get(handle);
-}
-
-/** DestroyWindow is done with a window before the last messages reach it, and from then on it does not exist. */
-export function isWindow(hwnd: number): boolean {
-    const window = windows.get(hwnd);
-    return window !== undefined && !window.pendingDestroy;
 }
 
 /**

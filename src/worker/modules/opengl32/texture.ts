@@ -23,6 +23,7 @@ import {
     GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT,
     GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
 } from "./constants";
+import { bitsToF32 } from "./by-value";
 import { capabilitiesOf } from "./capabilities";
 import { GL_MAX_TEXTURE_MAX_ANISOTROPY, GL_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { fail } from "./objects";
@@ -32,15 +33,6 @@ import {
     decodeOpenGLPixelsToRgba8,
     isOpenGLCompressedTextureFormat,
 } from "../../backends/webgpu/shared/texture-formats";
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
 
 export function convertPixelsToRGBA8(
     mem: Uint8Array,

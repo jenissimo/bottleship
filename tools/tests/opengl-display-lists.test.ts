@@ -7,6 +7,7 @@ import { captureOpenGL, createRestoreDebt, OPENGL32_SCHEMA, restoreOpenGL } from
 import { createWglState } from "../../src/worker/modules/opengl32/wgl";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
 
@@ -342,7 +343,7 @@ describe("baked lists", () => {
         const value = (): number => bits(random(9) / 8);
         const attribute = (): [string, ...number[]] => [
             ["glColor3f", value(), value(), value()], ["glColor4ub", random(256), random(256), random(256), random(256)], ["glColor3s", random(32768), -random(32768), 0],
-            ["glNormal3f", value(), value(), value()], ["glNormal3b", random(128), -random(128), 0], ["glTexCoord2f", value(), value()], ["glTexCoord1d", random(9) / 8],
+            ["glNormal3f", value(), value(), value()], ["glNormal3b", random(128), -random(128), 0], ["glTexCoord2f", value(), value()], ["glTexCoord1d", ...doubleWords(random(9) / 8)],
             ["glMultiTexCoord2f", GL_TEXTURE0 + random(3), value(), value()], ["glMultiTexCoord1i", GL_TEXTURE0 + 1, random(9)],
         ][random(9)] as [string, ...number[]];
         const calls: [string, ...number[]][] = seed % 2 ? []
@@ -421,7 +422,7 @@ test("texture coordinates: glTexCoord is unit 0 whatever unit is active, and eve
         const expected = values.map((value, at) => at < count ? value : at === 3 ? 1 : 0);
         write[type](values);
         currentTexCoord[1].fill(9);
-        r.call(`glMultiTexCoord${count}${type}`, GL_TEXTURE0 + 1, ...values.slice(0, count).map(value => type === "f" ? bits(value) : value));
+        r.call(`glMultiTexCoord${count}${type}`, GL_TEXTURE0 + 1, ...values.slice(0, count).flatMap(value => type === "f" ? bits(value) : type === "d" ? doubleWords(value) : value));
         expect([type, count, ...currentTexCoord[1]]).toEqual([type, count, ...expected]);
         currentTexCoord[1].fill(9);
         r.call(`glMultiTexCoord${count}${type}v`, GL_TEXTURE0 + 1, DATA);
