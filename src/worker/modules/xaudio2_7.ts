@@ -314,6 +314,11 @@ export class XAudio2_7 implements IModule {
 
     /** Comes back when no callback of the voice is due or running any more: the program frees what they use. */
     private destroyVoice(guest: GuestVoice): number | Promise<number> {
+        // The function has no result: the DLL leaves the voice as it is, with all that goes through it.
+        if (guest.engine.graph.isUsed(guest.voice)) {
+            Logger.warn(LogCategory.SYSTEM, `xaudio2: DestroyVoice of a ${guest.voice.kind} voice that others send to does nothing`);
+            return S_OK;
+        }
         const scheduler = System.getInstance().scheduler, ofVoice = (call: { args?: number[] }): boolean => call.args !== undefined && guest.posted.has(call.args);
         scheduler?.cancelTimerCallbacks(ofVoice);
         this.removeVoice(guest);
