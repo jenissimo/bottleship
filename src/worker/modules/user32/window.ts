@@ -42,6 +42,7 @@ import { SHOW_WINDOW_EXPORTS } from '../../winapi/user32/show-window';
 import { userGuest32 } from '../../winapi/user32/user-guest32';
 import { captureDeferredPositions, restoreDeferredPositions, WINDOW_POS_EXPORTS } from '../../winapi/user32/window-pos';
 import { WINDOW_EXPORTS } from '../../winapi/user32/windows';
+import { defaultText } from '../../winapi/user32/window-text';
 import { registerWindowPropExports } from './window-props';
 import { GDIContext } from '../gdi32/context';
 import { makeClipRegion, normalizeClipRegion, clipRegionType } from '../gdi32/dc-clip';
@@ -65,11 +66,10 @@ import {
 import { isSentinelWndProc } from './dialog';
 import { converse, sendingExports32, trySuspendForSyncWindowMessage } from './window-guest';
 import { windowGuest32 } from './window-screen';
-import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
-import { encodeAnsi, readAnsiOrWideFromGuest } from '../codepage-utils';
+import { handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 
 import { noteDialogOverlayCandidate, isWindowFullyCoveredByHigherTopLevel } from './dialog-overlay';
-import { eraseControlOverlayRect, repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
+import { repaintDialogOverlayIfVisible, repaintDialogAfterContentChange, requestGuestDialogPaint } from './dialog-paint';
 import {
     handleSystemControlClassMouse,
     handleSystemControlKey,
@@ -299,38 +299,6 @@ const WM_ERASEBKGND_PAINT = 0x0014;
  */
 // @refuse(a WM_ERASEBKGND is in flight)
 const pendingEraseRects = new Map<number, ClientRect>();
-
-/**
- * DefWindowProc's WM_SETTEXT / WM_GETTEXT / WM_GETTEXTLENGTH (Wine defwnd.c). This is
- * the ONLY place a plain window's caption is stored or read on Win32: the API entry
- * points just send the message, so a procedure that forwards what it does not handle
- * has to land here or its window has no text at all.
- */
-function defaultWindowText(
-    win: WindowInfo, msg: number, wParam: number, lParam: number, mem: Uint8Array, wide: boolean,
-): number {
-    const WM_SETTEXT = 0x000C;
-    const WM_GETTEXTLENGTH = 0x000E;
-    if (msg === WM_SETTEXT) {
-        if (lParam) {
-            applyDefaultSetText(win, wide
-                ? Marshaler.readWideString(mem, lParam)
-                : readAnsiOrWideFromGuest(mem, lParam, 'ansi'));
-        }
-        return 1;
-    }
-    if (msg === WM_GETTEXTLENGTH) return win.title.length;
-    if (!lParam || wParam <= 0) return 0;
-    if (wide) {
-        Marshaler.writeWideString(mem, lParam, win.title, wParam);
-        return Math.min(win.title.length, wParam - 1);
-    }
-    const encoded = encodeAnsi(win.title);
-    const writeLen = Math.min(encoded.length, wParam - 1);
-    if (writeLen > 0) Mem.writeBytes(lParam, encoded.subarray(0, writeLen));
-    Mem.writeBytes(lParam + writeLen, new Uint8Array([0]));
-    return writeLen;
-}
 
 function windowClientRect(window: WindowInfo): ClientRect {
     return { left: 0, top: 0, right: window.width, bottom: window.height };
@@ -911,6 +879,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             visible: (dwStyle & 0x10000000) !== 0,  // WS_VISIBLE
             wndProc: classInfo?.lpfnWndProc ?? 0,
             userData: 0,
+            hInstance: hInstance >>> 0,
+            unicode: classInfo?.appRegistered ? undefined : wide,
             createParam: lpParam >>> 0,
             cbWndExtra: classInfo?.cbWndExtra ?? 0,
             extraBytes: classInfo?.cbWndExtra ? new Uint32Array(Math.ceil(classInfo.cbWndExtra / 4)) : undefined,
@@ -1286,9 +1256,6 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
 
         Logger.verbose(LogCategory.USER32, `DefWindowProc${textWidth === 'wide' ? 'W' : 'A'}(0x${hWnd.toString(16)}, ${Msg}, 0x${wParam.toString(16)}, 0x${lParam.toString(16)})`);
 
-        const WM_SETTEXT_DEF = 0x000C;
-        const WM_GETTEXT_DEF = 0x000D;
-        const WM_GETTEXTLENGTH_DEF = 0x000E;
         const WM_SETCURSOR = 0x0020;
         const WM_NCHITTEST = 0x0084;
 
@@ -1334,6 +1301,9 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
             };
         }
 
+        const text = defaultText(windowGuest32, hWnd, Msg, wParam, lParam, textWidth === 'wide');
+        if (text !== undefined) return text;
+
         if (win?.isSystemControl) {
             // A system control's wndProc IS this thunk (createDialogChildren), so a guest
             // that subclasses the control and forwards what it doesn't handle lands here —
@@ -1366,24 +1336,8 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
                 return 0;
             }
             const result = handleSystemControlMessage(win, Msg, wParam, lParam, mem, textWidth);
-            if (isContentChangingMessage(win, Msg)) {
-                // A CAPTION alone needs the old pixels dropped: on a guest-painted parent
-                // a repaint can only STAMP the control, so the new text would land on top
-                // of the previous one and both stay readable. The other content messages
-                // restamp in place, and erasing for those widens the damage a control's
-                // own repaint is allowed to touch.
-                if (Msg === WM_SETTEXT_DEF) eraseControlOverlayRect(win);
-                repaintDialogAfterContentChange(win.parent ?? hWnd);
-            }
+            if (isContentChangingMessage(win, Msg)) repaintDialogAfterContentChange(win.parent ?? hWnd);
             return result;
-        }
-
-        // The class procedure is what stores a window's text on Win32 — Set/GetWindowText
-        // only send these — so a guest procedure that forwards what it does not handle has
-        // to find the caption here. Without it a subclasser's forwarded WM_SETTEXT is
-        // dropped and WM_GETTEXT answers an empty string.
-        if (win && (Msg === WM_SETTEXT_DEF || Msg === WM_GETTEXT_DEF || Msg === WM_GETTEXTLENGTH_DEF)) {
-            return defaultWindowText(win, Msg, wParam, lParam, mem, false);
         }
 
         if (Msg === WM_PAINT) {
@@ -1409,20 +1363,13 @@ export function createWindowExports(): Record<string, ThunkImplementation> {
     // The A and W procedures differ only in the charset of the text messages — a Unicode
     // app that forwards WM_GETTEXT expects wide characters in its buffer, and answering
     // ANSI there is a silent corruption rather than a visible failure.
-    exports['DefWindowProcW'] = (ctx, mem, args) => {
-        const win = windows.get(args[0]);
-        const Msg = args[1];
-        if (win && !win.isSystemControl
-            && (Msg === 0x000C || Msg === 0x000D || Msg === 0x000E)) {
-            return defaultWindowText(win, Msg, args[2], args[3], mem, true);
-        }
-        return defWindowProc(ctx, mem, args, 'wide');
-    };
+    exports['DefWindowProcW'] = (ctx, mem, args) => defWindowProc(ctx, mem, args, 'wide');
     exports['DefMDIChildProcA'] = exports['DefWindowProcA'];
-    exports['DefMDIChildProcW'] = exports['DefWindowProcA'];
+    exports['DefMDIChildProcW'] = exports['DefWindowProcW'];
     exports['DefFrameProcA'] = (ctx, mem, args) =>
         defWindowProc(ctx, mem, [args[0], args[2], args[3], args[4]], undefined, 20);
-    exports['DefFrameProcW'] = exports['DefFrameProcA'];
+    exports['DefFrameProcW'] = (ctx, mem, args) =>
+        defWindowProc(ctx, mem, [args[0], args[2], args[3], args[4]], 'wide', 20);
 
     exports['UpdateWindow'] = (ctx, mem, args) => {
         const hWnd = args[0];

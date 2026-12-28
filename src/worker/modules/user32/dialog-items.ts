@@ -1,130 +1,23 @@
 /**
- * User32 dialog-item accessors (Get/SetDlgItemText, CheckDlgButton, GetDlgItemInt,
+ * User32 dialog-item accessors (CheckDlgButton, GetDlgItemInt,
  * SendDlgItemMessage, …). Find a dialog's child control by id and read/write its
  * state.
  */
 import { ThunkImplementation, ThunkResult, X86Context } from '../../core/thunking/thunk-dispatcher';
 import { Logger, LogCategory } from '../../core/logger';
-import { Marshaler } from '../../core/memory/marshaler';
 import { Mem } from '../../core/memory/mem-accessor';
 import { System } from '../../core/system';
-import { encodeAnsi } from '../codepage-utils';
 import { windows, buttonCheckStates, findChildByControlId } from './shared-state';
-import { applyControlSetText, applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
-import { invokeGuestWndProcSync, sendWindowGetText, sendWindowSetText } from './message';
+import { applyControlSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
+import { invokeGuestWndProcSync } from './message';
+import { converse } from './window-guest';
+import { windowGuest32 } from './window-screen';
+import { sendText, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT } from '../../winapi/user32/window-text';
 import { isSentinelWndProc } from './dialog';
 import { eraseControlOverlayRect, repaintDialogAfterContentChange } from './dialog-paint';
 import { tryRichEditStreamMessage } from './rich-edit-stream';
 
 export function registerDialogItemExports(exports: Record<string, ThunkImplementation>): void {
-    exports['GetDlgItem'] = (ctx, mem, args) => {
-        const hDlg = args[0];
-        const nIDDlgItem = args[1];
-
-        Logger.verbose(LogCategory.USER32, `GetDlgItem(0x${hDlg.toString(16)}, ${nIDDlgItem})`);
-
-        // Search children for matching controlId
-        const child = findChildByControlId(hDlg, nIDDlgItem);
-        if (child) {
-            Logger.verbose(LogCategory.USER32,
-                `GetDlgItem: found child hwnd=0x${child.handle.toString(16)} for id=${nIDDlgItem}`);
-            return child.handle;
-        }
-
-        // Win32/Wine: missing control → NULL (never a synthetic HWND).
-        return 0;
-    };
-
-    /**
-     * SetDlgItemTextA - Sets the title or text of a control in a dialog box
-     */
-    // SetDlgItemText is SendMessage(hCtl, WM_SETTEXT) — same delivery rule as
-    // SetWindowText, so a subclassed control hears its own text change.
-    const setDlgItemTextImpl = (
-        ctx: X86Context, mem: Uint8Array, args: number[], tag: string,
-        decode: (ptr: number) => string,
-    ): number | ThunkResult => {
-        const hDlg = args[0];
-        const nIDDlgItem = args[1];
-        const lpString = args[2];
-
-        const child = findChildByControlId(hDlg, nIDDlgItem);
-        if (!child) {
-            Logger.warn(LogCategory.USER32, `${tag}: control id=${nIDDlgItem} not found in dialog 0x${hDlg.toString(16)}`);
-            return 0; // FALSE — Win32 fails on a missing control
-        }
-
-        const sent = sendWindowSetText(ctx, mem, child.handle, lpString, 12, tag);
-        if (sent) return sent;
-
-        const text = lpString ? decode(lpString) : '';
-        Logger.log(LogCategory.USER32, `${tag}(0x${hDlg.toString(16)}, id=${nIDDlgItem}, "${text}")`);
-        applyDefaultSetText(child, text);
-        return 1; // TRUE
-    };
-
-    exports['SetDlgItemTextA'] = (ctx, mem, args) =>
-        setDlgItemTextImpl(ctx, mem, args, 'SetDlgItemTextA', (ptr) => Marshaler.readString(mem, ptr));
-
-    exports['SetDlgItemTextW'] = (ctx, mem, args) =>
-        setDlgItemTextImpl(ctx, mem, args, 'SetDlgItemTextW', (ptr) => Marshaler.readWideString(mem, ptr));
-
-    /**
-     * GetDlgItemTextA - Retrieves the title or text of a control
-     */
-    exports['GetDlgItemTextA'] = (ctx, mem, args) => {
-        const hDlg = args[0];
-        const nIDDlgItem = args[1];
-        const lpString = args[2];
-        const cchMax = args[3];
-
-        Logger.verbose(LogCategory.USER32, `GetDlgItemTextA(0x${hDlg.toString(16)}, ${nIDDlgItem}, buf, ${cchMax})`);
-
-        const child = findChildByControlId(hDlg, nIDDlgItem);
-        // GetDlgItemText is GetWindowText of the child — same delivery rule.
-        if (child && lpString && cchMax > 0) {
-            const sent = sendWindowGetText(ctx, mem, child.handle, cchMax, lpString, 16, 'GetDlgItemTextA');
-            if (sent) return sent;
-        }
-        const text = child?.title ?? '';
-
-        if (lpString && cchMax > 0) {
-            const encoded = encodeAnsi(text);
-            const writeLen = Math.min(encoded.length, cchMax - 1);
-            mem.set(encoded.subarray(0, writeLen), lpString);
-            mem[lpString + writeLen] = 0;
-            return writeLen;
-        }
-        return 0;
-    };
-
-    exports['GetDlgItemTextW'] = (ctx, mem, args) => {
-        const hDlg = args[0];
-        const nIDDlgItem = args[1];
-        const lpString = args[2];
-        const cchMax = args[3];
-
-        Logger.verbose(LogCategory.USER32, `GetDlgItemTextW(0x${hDlg.toString(16)}, ${nIDDlgItem}, buf, ${cchMax})`);
-
-        const child = findChildByControlId(hDlg, nIDDlgItem);
-        if (child && lpString && cchMax > 0) {
-            const sent = sendWindowGetText(ctx, mem, child.handle, cchMax, lpString, 16, 'GetDlgItemTextW');
-            if (sent) return sent;
-        }
-        const text = child?.title ?? '';
-
-        if (lpString && cchMax > 0) {
-            const toWrite = text.substring(0, cchMax - 1);
-            for (let i = 0; i < toWrite.length; i++) {
-                const charCode = toWrite.charCodeAt(i);
-                Mem.writeUint16(lpString + i * 2, charCode);
-            }
-            Mem.writeUint16(lpString + toWrite.length * 2, 0);
-            return toWrite.length;
-        }
-        return 0;
-    };
-
     /**
      * CheckDlgButton - Changes the check state of a button control
      */
@@ -274,6 +167,10 @@ export function registerDialogItemExports(exports: Record<string, ThunkImplement
         if (!child) return 0;
 
         const api = encoding === 'wide' ? 'SendDlgItemMessageW' : 'SendDlgItemMessageA';
+        if (Msg === WM_SETTEXT || Msg === WM_GETTEXT || Msg === WM_GETTEXTLENGTH) {
+            const answer = sendText(windowGuest32, child.handle, Msg, wParam, lParam, encoding === 'wide');
+            return typeof answer === 'number' ? answer : converse(ctx, answer, api, 20);
+        }
         if (child.isSystemControl) {
             if (child.wndProcSubclassed && child.wndProc && !isSentinelWndProc(child.wndProc)) {
                 const dispatched = invokeGuestWndProcSync(
@@ -293,19 +190,6 @@ export function registerDialogItemExports(exports: Record<string, ThunkImplement
 
         // Guest-owned child: post for async delivery (sync re-enter would need a suspended thunk).
         // Wine SendDlgItemMessage is synchronous; posting covers the common fire-and-forget path.
-        const WM_SETTEXT = 0x000C;
-        const WM_GETTEXT = 0x000D;
-        if (Msg === WM_SETTEXT && lParam) {
-            // Prefer updating title immediately so subsequent GetDlgItemText sees it.
-            child.title = encoding === 'wide' ? Marshaler.readWideString(mem, lParam) : Marshaler.readString(mem, lParam);
-            repaintDialogAfterContentChange(hDlg);
-            return 1;
-        }
-        if (Msg === WM_GETTEXT) {
-            const getText = encoding === 'wide' ? exports['GetDlgItemTextW'] : exports['GetDlgItemTextA'];
-            return getText(ctx, mem, [hDlg, nIDDlgItem, lParam, wParam]) as number;
-        }
-
         System.getInstance().windowManager.postMessage(child.handle, Msg, wParam, lParam);
         return 0;
     };

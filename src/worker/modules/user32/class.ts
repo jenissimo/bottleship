@@ -206,10 +206,20 @@ export function windowClassOf(window: ClassedWindow): User32ClassInfo | undefine
     return name ? getWindowClassByName(name) : undefined;
 }
 
-/** A window can have a class that we do not know. Its name is what CreateWindowEx got. */
+/**
+ * Whether its procedure takes UTF-16. A window of a system class has the kind of the function that created
+ * it. Undefined after a savestate.
+ */
+export function takesWideText(window: ClassedWindow & { unicode?: boolean }): boolean | undefined {
+    if (window.unicode !== undefined) return window.unicode;
+    const info = windowClassOf(window);
+    return info?.appRegistered ? info.wide : undefined;
+}
+
+/** Of a class that we do not know it is what CreateWindowEx got. Empty for a window without either. */
 export function windowClassName(window: ClassedWindow): string {
     return (window.classId === undefined ? undefined : getWindowClass(window.classId)?.className)
-        ?? (window.nativeClassName || window.systemControlClass || 'Static');
+        ?? (window.nativeClassName || window.systemControlClass || '');
 }
 
 export const USER32_CLASS_FIELDS = {
