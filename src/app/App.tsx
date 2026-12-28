@@ -82,6 +82,7 @@ import {
 import {
   DEFAULT_UI_SETTINGS,
   UI_SETTINGS_STORAGE_KEY,
+  fullscreenAspectSize,
   loadUiSettings,
 } from "../ui-settings";
 import type {
@@ -1135,17 +1136,10 @@ export default function App() {
     globalWorker?.postMessage({ type: "set_quality", quality });
   }, [quality, workerStatus]);
 
-  const fullscreenAspect = useMemo(() => {
-    switch (uiSettings.fullscreenAspectPreset) {
-      case "16:9":
-        return { w: 16, h: 9 };
-      case "16:10":
-        return { w: 16, h: 10 };
-      case "4:3":
-      default:
-        return { w: 4, h: 3 };
-    }
-  }, [uiSettings.fullscreenAspectPreset]);
+  const fullscreenAspect = useMemo(
+    () => fullscreenAspectSize(uiSettings.fullscreenAspect, guestResolution),
+    [uiSettings.fullscreenAspect, guestResolution.width, guestResolution.height],
+  );
 
   const integerScaleSize = useMemo(() => {
     const guestW = Math.max(1, guestResolution.width);
