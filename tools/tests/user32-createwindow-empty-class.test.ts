@@ -12,6 +12,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { createWindowExports } from '../../src/worker/modules/user32/window';
 import { finalizeWindowDestroy, windows } from '../../src/worker/modules/user32/shared-state';
 import { System } from '../../src/worker/core/system';
+import { Mem } from '../../src/worker/core/memory/mem-accessor';
+import { preserveMemBinding } from './helpers/scoped-process-state';
 
 // Above 0xFFFF: lower values are MAKEINTATOM class atoms, not string pointers.
 const CLASS_PTR = 0x10100;
@@ -21,8 +23,10 @@ let api: Record<string, any>;
 let lastError: number | undefined;
 let savedSetLastError: unknown;
 
+preserveMemBinding();
 beforeEach(() => {
     mem = new Uint8Array(0x11000);
+    Mem.bind(() => mem);
     api = createWindowExports();
     const scheduler = System.getInstance().scheduler as unknown as Record<string, unknown>;
     savedSetLastError = scheduler.setLastError;

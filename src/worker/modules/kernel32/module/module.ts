@@ -31,7 +31,7 @@ export const exports: Record<string, ThunkImplementation> = {};
 
 const DEFAULT_EXE_BASE = 0x00400000;
 
-function getMainExeHandle(): number {
+export function getMainExeHandle(): number {
     return System.getInstance().process?.moduleRegistry?.getMainExecutableBase() ?? DEFAULT_EXE_BASE;
 }
 

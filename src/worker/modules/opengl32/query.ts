@@ -5,7 +5,18 @@ import { OpenGLContext, boundTextureStorageId } from "./context";
 import {
     GL_NO_ERROR, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS,
     GL_VIEWPORT, GL_DEPTH_BITS, GL_STENCIL_BITS,
-    GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE,
+    GL_DEPTH_RANGE, GL_DEPTH_TEST, GL_BLEND, GL_ALPHA_TEST, GL_CULL_FACE, GL_STENCIL_TEST, GL_DITHER, GL_COLOR_LOGIC_OP,
+    GL_COLOR_MATERIAL, GL_NORMALIZE, GL_RESCALE_NORMAL, GL_POINT_SMOOTH, GL_LINE_SMOOTH, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE, GL_POLYGON_STIPPLE,
+    GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_UNITS,
+    GL_TEXTURE_1D, GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q,
+    GL_MULTISAMPLE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_CLIP_PLANE0, GL_CLIP_PLANE5, GL_LIGHT0,
+    GL_VERTEX_ARRAY, GL_NORMAL_ARRAY, GL_COLOR_ARRAY, GL_TEXTURE_COORD_ARRAY,
+    GL_CURRENT_COLOR, GL_CURRENT_NORMAL, GL_CURRENT_TEXTURE_COORDS, GL_DEPTH_CLEAR_VALUE, GL_STENCIL_CLEAR_VALUE,
+    GL_LINE_STIPPLE_PATTERN, GL_LINE_STIPPLE_REPEAT, GL_COLOR_MATERIAL_FACE, GL_COLOR_MATERIAL_PARAMETER,
+    GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_TWO_SIDE, GL_LIGHT_MODEL_LOCAL_VIEWER, GL_LIGHT_MODEL_COLOR_CONTROL, GL_SINGLE_COLOR,
+    GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT_SMOOTH_HINT, GL_LINE_SMOOTH_HINT, GL_POLYGON_SMOOTH_HINT, GL_FOG_HINT, GL_TEXTURE_COMPRESSION_HINT, GL_DONT_CARE,
+    GL_LIST_BASE, GL_LIST_INDEX, GL_LIST_MODE, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS,
+    GL_TRANSPOSE_MODELVIEW_MATRIX, GL_TRANSPOSE_PROJECTION_MATRIX, GL_TRANSPOSE_TEXTURE_MATRIX,
     GL_DEPTH_FUNC, GL_DEPTH_WRITEMASK, GL_ALPHA_TEST_FUNC,
     GL_ALPHA_TEST_REF, GL_CULL_FACE_MODE, GL_FRONT_FACE, GL_SHADE_MODEL,
     GL_MODELVIEW_MATRIX, GL_PROJECTION_MATRIX, GL_TEXTURE_MATRIX,
@@ -60,6 +71,15 @@ const GL_ACCUM_BLUE_BITS = 0x0D5A;
 const GL_ACCUM_ALPHA_BITS = 0x0D5B;
 const GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 const GL_BLEND_COLOR = 0x8005;
+const GL_INDEX_LOGIC_OP = 0x0BF1;
+const GL_LOGIC_OP_MODE = 0x0BF0;
+const GL_AUTO_NORMAL = 0x0D80;
+const GL_SAMPLE_ALPHA_TO_ONE = 0x809F;
+const GL_CURRENT_RASTER_POSITION = 0x0B07;
+const GL_CURRENT_RASTER_POSITION_VALID = 0x0B08;
+const GL_ZOOM_X = 0x0D16;
+const GL_ZOOM_Y = 0x0D17;
+const LARGEST_INTEGER = 0x7FFFFFFF;
 const GL_MAJOR_VERSION = 0x821B;
 const GL_MINOR_VERSION = 0x821C;
 const GL_NUM_EXTENSIONS = 0x821D;
@@ -140,12 +160,39 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
+    const top = ({ stack, top }: OpenGLContext["modelviewStack"]): Float32Array => stack[top];
+    const transposed = (matrix: Float32Array): Float32Array => matrix.map((_, i) => matrix[(i & 3) * 4 + (i >> 2)]);
+
+    /** What glEnable or glEnableClientState switches; null for any other name. */
+    function enabled(cap: number): boolean | null {
+        switch (cap) {
+            case GL_TEXTURE_2D: return ctx.textureUnits[ctx.activeTextureUnit].enabled2d;
+            case GL_VERTEX_ARRAY: return ctx.vertexArray.enabled;
+            case GL_NORMAL_ARRAY: return ctx.normalArray.enabled;
+            case GL_COLOR_ARRAY: return ctx.colorArray.enabled;
+            case GL_TEXTURE_COORD_ARRAY: return ctx.texCoordArrays[ctx.clientActiveTextureUnit]?.enabled ?? false;
+            case GL_FOG: case GL_LIGHTING: case GL_COLOR_MATERIAL: case GL_NORMALIZE: case GL_RESCALE_NORMAL:
+            case GL_CULL_FACE: case GL_DEPTH_TEST: case GL_STENCIL_TEST: case GL_ALPHA_TEST: case GL_SCISSOR_TEST:
+            case GL_BLEND: case GL_DITHER: case GL_INDEX_LOGIC_OP: case GL_COLOR_LOGIC_OP: case GL_AUTO_NORMAL:
+            case GL_POINT_SMOOTH: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE: case GL_POLYGON_STIPPLE:
+            case GL_POLYGON_OFFSET_POINT: case GL_POLYGON_OFFSET_LINE: case GL_POLYGON_OFFSET_FILL:
+            case GL_TEXTURE_1D: case GL_TEXTURE_3D: case GL_TEXTURE_CUBE_MAP:
+            case GL_TEXTURE_GEN_S: case GL_TEXTURE_GEN_T: case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
+            case GL_MULTISAMPLE: case GL_SAMPLE_ALPHA_TO_COVERAGE: case GL_SAMPLE_ALPHA_TO_ONE: case GL_SAMPLE_COVERAGE:
+                return ctx.enableFlags.has(cap);
+        }
+        const counted = (cap >= GL_CLIP_PLANE0 && cap <= GL_CLIP_PLANE5) || (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + 8);
+        return counted ? ctx.enableFlags.has(cap) : null;
+    }
+
     /** State that GL keeps as integers; null for a name that this context does not know. */
     function integerState(pname: number): number | readonly number[] | null {
         const { version, limits } = capabilitiesOf(ctx.offer);
         if (limits[pname]) return limits[pname];
         const known = boundObject(ctx, pname) ?? blendStencilState(ctx, pname);
         if (known !== null) return known;
+        const on = enabled(pname);
+        if (on !== null) return on ? 1 : 0;
         if (version >= 30) switch (pname) {
             case GL_MAJOR_VERSION: return Math.floor(version / 10);
             case GL_MINOR_VERSION: return version % 10;
@@ -187,12 +234,30 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
             case GL_TEXTURE_STACK_DEPTH: return ctx.textureStack.top + 1;
             case GL_COLOR_WRITEMASK: return [ctx.colorMaskR ? 1 : 0, ctx.colorMaskG ? 1 : 0, ctx.colorMaskB ? 1 : 0, ctx.colorMaskA ? 1 : 0];
             case GL_UNPACK_ALIGNMENT: return ctx.unpackAlignment;
+            case GL_UNPACK_ROW_LENGTH: return ctx.unpackRowLength;
+            case GL_UNPACK_SKIP_PIXELS: return ctx.unpackSkipPixels;
+            case GL_UNPACK_SKIP_ROWS: return ctx.unpackSkipRows;
             case GL_PACK_ALIGNMENT: return ctx.packAlignment;
             case GL_PACK_ROW_LENGTH: return ctx.packRowLength;
             case GL_PACK_SKIP_PIXELS: return ctx.packSkipPixels;
             case GL_PACK_SKIP_ROWS: return ctx.packSkipRows;
             case GL_FOG_MODE: return ctx.fogMode;
             case GL_POLYGON_MODE: return [ctx.polygonModeFront, ctx.polygonModeBack];
+            case GL_STENCIL_CLEAR_VALUE: return ctx.clearStencil;
+            case GL_LOGIC_OP_MODE: return ctx.logicOp;
+            case GL_LINE_STIPPLE_PATTERN: return ctx.lineStipplePattern;
+            case GL_LINE_STIPPLE_REPEAT: return ctx.lineStippleFactor;
+            case GL_COLOR_MATERIAL_FACE: return ctx.colorMaterialFace;
+            case GL_COLOR_MATERIAL_PARAMETER: return ctx.colorMaterialParam;
+            case GL_LIGHT_MODEL_TWO_SIDE: case GL_LIGHT_MODEL_LOCAL_VIEWER: return ctx.hints.get(pname) ?? 0;
+            case GL_LIGHT_MODEL_COLOR_CONTROL: return ctx.hints.get(pname) ?? GL_SINGLE_COLOR;
+            case GL_PERSPECTIVE_CORRECTION_HINT: case GL_POINT_SMOOTH_HINT: case GL_LINE_SMOOTH_HINT:
+            case GL_POLYGON_SMOOTH_HINT: case GL_FOG_HINT: case GL_TEXTURE_COMPRESSION_HINT:
+                return ctx.hints.get(pname) ?? GL_DONT_CARE;
+            case GL_LIST_BASE: return ctx.listBase;
+            case GL_LIST_INDEX: return ctx.compilingList ?? 0;
+            case GL_LIST_MODE: return ctx.compilingList === null ? 0 : ctx.compilingListMode;
+            case GL_CURRENT_RASTER_POSITION_VALID: return ctx.rasterPosValid ? 1 : 0;
             case GL_RGBA_MODE: return 1;
             case GL_DOUBLEBUFFER: return 1;
             case GL_NUM_COMPRESSED_TEXTURE_FORMATS: return COMPRESSED_TEXTURE_FORMATS.length;
@@ -203,24 +268,56 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         }
     }
 
-    /** State that GL keeps as floats; null for any other name. */
-    function floatState(pname: number): number | ArrayLike<number> | null {
+    /** Colours, normals and depths, of which an integer query makes 1.0 the largest integer; null for any other name. */
+    function normalizedState(pname: number): number | ArrayLike<number> | null {
         switch (pname) {
-            case GL_MODELVIEW_MATRIX: return ctx.modelviewStack.stack[ctx.modelviewStack.top];
-            case GL_PROJECTION_MATRIX: return ctx.projectionStack.stack[ctx.projectionStack.top];
-            case GL_TEXTURE_MATRIX: return ctx.textureStack.stack[ctx.textureStack.top];
+            case GL_CURRENT_COLOR: return ctx.currentColor;
+            case GL_CURRENT_NORMAL: return ctx.currentNormal;
             case GL_DEPTH_RANGE: return [ctx.depthRangeNear, ctx.depthRangeFar];
+            case GL_DEPTH_CLEAR_VALUE: return ctx.clearDepth;
             case GL_COLOR_CLEAR_VALUE: return [ctx.clearR, ctx.clearG, ctx.clearB, ctx.clearA];
             case GL_ALPHA_TEST_REF: return ctx.alphaRef;
-            case GL_FOG_DENSITY: return ctx.fogDensity;
-            case GL_FOG_START: return ctx.fogStart;
-            case GL_FOG_END: return ctx.fogEnd;
             case GL_FOG_COLOR: return ctx.fogColor;
-            case GL_LINE_WIDTH: return ctx.lineWidth;
-            case GL_POINT_SIZE: return ctx.pointSize;
+            case GL_LIGHT_MODEL_AMBIENT: return ctx.lightModelAmbient;
             case GL_BLEND_COLOR: return ctx.blendColor;
             default: return null;
         }
+    }
+
+    /** The other state that GL keeps as floats, which an integer query rounds; null for any other name. */
+    function floatState(pname: number): number | ArrayLike<number> | null {
+        switch (pname) {
+            case GL_MODELVIEW_MATRIX: return top(ctx.modelviewStack);
+            case GL_PROJECTION_MATRIX: return top(ctx.projectionStack);
+            case GL_TEXTURE_MATRIX: return top(ctx.textureStack);
+            case GL_TRANSPOSE_MODELVIEW_MATRIX: return transposed(top(ctx.modelviewStack));
+            case GL_TRANSPOSE_PROJECTION_MATRIX: return transposed(top(ctx.projectionStack));
+            case GL_TRANSPOSE_TEXTURE_MATRIX: return transposed(top(ctx.textureStack));
+            case GL_CURRENT_TEXTURE_COORDS: return ctx.currentTexCoord[ctx.activeTextureUnit] ?? null;
+            case GL_CURRENT_RASTER_POSITION: return [ctx.rasterPosX, ctx.rasterPosY, ctx.rasterPosZ, ctx.rasterPosW];
+            case GL_FOG_DENSITY: return ctx.fogDensity;
+            case GL_FOG_START: return ctx.fogStart;
+            case GL_FOG_END: return ctx.fogEnd;
+            case GL_LINE_WIDTH: return ctx.lineWidth;
+            case GL_POINT_SIZE: return ctx.pointSize;
+            case GL_POLYGON_OFFSET_FACTOR: return ctx.polygonOffsetFactor;
+            case GL_POLYGON_OFFSET_UNITS: return ctx.polygonOffsetUnits;
+            case GL_ZOOM_X: return ctx.pixelZoomX;
+            case GL_ZOOM_Y: return ctx.pixelZoomY;
+            default: return null;
+        }
+    }
+
+    const asNumbers = (pname: number): number | ArrayLike<number> | null => normalizedState(pname) ?? floatState(pname) ?? integerState(pname);
+
+    function asIntegers(pname: number): number | ArrayLike<number> | null {
+        const normalized = normalizedState(pname);
+        const values = normalized ?? floatState(pname);
+        if (values === null) return integerState(pname);
+        // What does not fit becomes the nearest value that does.
+        const convert = (value: number): number =>
+            Math.min(Math.max(Math.round(normalized === null ? value : value * LARGEST_INTEGER), -LARGEST_INTEGER - 1), LARGEST_INTEGER);
+        return typeof values === "number" ? convert(values) : Array.from(values, convert);
     }
 
     /** Hands every value to `write`; the caller of a glGet* cannot tell a wrong 0 from a real one, so an unknown name is logged. */
@@ -234,13 +331,13 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetIntegerv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0, address = args[1] >>> 0;
         if (!address) return 0;
-        return answer(integerState(pname), "glGetIntegerv", pname, (i, value) => { Mem.writeUint32(address + i * 4, value); });
+        return answer(asIntegers(pname), "glGetIntegerv", pname, (i, value) => { Mem.writeUint32(address + i * 4, value); });
     };
 
     exports['glGetInteger64v'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0, address = args[1] >>> 0;
         if (!address) return 0;
-        return answer(integerState(pname), "glGetInteger64v", pname, (i, value) => {
+        return answer(asIntegers(pname), "glGetInteger64v", pname, (i, value) => {
             Mem.writeUint32(address + i * 8, value);
             Mem.writeUint32(address + i * 8 + 4, Math.floor(value / 2 ** 32));
         });
@@ -249,35 +346,19 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     exports['glGetFloatv'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0, address = args[1] >>> 0;
         if (!address) return 0;
-        return answer(floatState(pname) ?? integerState(pname), "glGetFloatv", pname, (i, value) => { Mem.writeFloat32(address + i * 4, value); });
+        return answer(asNumbers(pname), "glGetFloatv", pname, (i, value) => { Mem.writeFloat32(address + i * 4, value); });
     };
 
     exports['glGetDoublev'] = (_ctx, _mem, args): number => {
         const pname = args[0] >>> 0, address = args[1] >>> 0;
         if (!address) return 0;
-        return answer(floatState(pname) ?? integerState(pname), "glGetDoublev", pname, (i, value) => { Mem.writeFloat64(address + i * 8, value); });
+        return answer(asNumbers(pname), "glGetDoublev", pname, (i, value) => { Mem.writeFloat64(address + i * 8, value); });
     };
-    exports['glGetBooleanv'] = (_ctx, _mem, args): number => {
-        const pname = args[0] >>> 0;
-        const ptr = args[1] >>> 0;
-        if (!ptr) return 0;
 
-        let val = 0;
-        switch (pname) {
-            case GL_DEPTH_TEST: val = ctx.enableFlags.has(GL_DEPTH_TEST) ? 1 : 0; break;
-            case GL_BLEND: val = ctx.enableFlags.has(GL_BLEND) ? 1 : 0; break;
-            case GL_ALPHA_TEST: val = ctx.enableFlags.has(GL_ALPHA_TEST) ? 1 : 0; break;
-            case GL_CULL_FACE: val = ctx.enableFlags.has(GL_CULL_FACE) ? 1 : 0; break;
-            case GL_SCISSOR_TEST: val = ctx.enableFlags.has(GL_SCISSOR_TEST) ? 1 : 0; break;
-            case GL_FOG: val = ctx.enableFlags.has(GL_FOG) ? 1 : 0; break;
-            case GL_LIGHTING: val = ctx.enableFlags.has(GL_LIGHTING) ? 1 : 0; break;
-            case GL_DEPTH_WRITEMASK: val = ctx.depthMask ? 1 : 0; break;
-            case GL_DOUBLEBUFFER: val = 1; break;
-            case GL_RGBA_MODE: val = 1; break;
-        }
-        const mem = ctx.process.getCurrentMemory();
-        mem[ptr] = val;
-        return 0;
+    exports['glGetBooleanv'] = (_ctx, _mem, args): number => {
+        const pname = args[0] >>> 0, address = args[1] >>> 0;
+        if (!address) return 0;
+        return answer(asNumbers(pname), "glGetBooleanv", pname, (i, value) => { Mem.writeUint8(address + i, value !== 0 ? GL_TRUE : GL_FALSE); });
     };
 
     exports['glFinish'] = (): number => 0;
@@ -288,7 +369,7 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
 
     exports['glIsEnabled'] = (_ctx, _mem, args): number => {
-        return ctx.enableFlags.has(args[0] >>> 0) ? GL_TRUE : GL_FALSE;
+        return enabled(args[0] >>> 0) ? GL_TRUE : GL_FALSE;
     };
 
     // ---- Getters ----

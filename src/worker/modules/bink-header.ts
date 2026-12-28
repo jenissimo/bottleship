@@ -83,6 +83,11 @@ export function findBinkKeyFrame(index: Uint32Array, frames: number, frame: numb
 }
 
 /** bink.h open flags. */
+export const BINK_OPEN_FILE_OFFSET = 0x00000020;
+export const BINK_OPEN_WILL_LOOP = 0x00000080;
+const BINK_OPEN_FRAME_RATE = 0x00001000;
+const BINK_OPEN_IO_PROCESSOR = 0x02000000;
+const BINK_OPEN_IO_SIZE = 0x01000000;
 export const BINK_OPEN_NO_FRAME_BUFFERS = 0x00000400;
 /** Decode the alpha plane; in a file header, the stream has one. */
 export const BINK_OPEN_ALPHA = 0x00100000;
@@ -97,6 +102,29 @@ export function binkOpenFlags(flags: number, videoFlags: number): number {
     const scale = flags & BINK_OPEN_SCALE_MASK;
     if (scale !== BINK_OPEN_SCALE_MASK) out |= scale || (videoFlags & BINK_OPEN_SCALE_MASK);
     return out >>> 0;
+}
+
+/** bink.h BINK_OPEN_OPTIONS: what the BinkSet... calls before BinkOpen say, in one struct. An open flag switches each on. */
+export const BOO = { FileOffset: 0, FrameRate: 8, FrameRateDiv: 12, IOBufferSize: 16, Simulate: 20, TotTracks: 24, TrackNums: 28, UserOpen: 32 } as const;
+const NOT_SET = 0xffffffff;
+
+export interface BinkOpenOptions {
+    /** Where the stream begins in its file; null: at the start, or where the file handle stands. */
+    fileOffset: number | null;
+    /** In place of the rate in the file. */
+    frameRate: { rate: number; div: number } | null;
+    ioSize: number;
+}
+
+/** `read` gives a dword of the struct. The program's own file functions are not used: `ownIo` says that it has some. */
+export function readBinkOpenOptions(flags: number, read: (offset: number) => number): BinkOpenOptions & { ownIo: boolean } {
+    const rate = flags & BINK_OPEN_FRAME_RATE ? read(BOO.FrameRate) : NOT_SET, ioSize = flags & BINK_OPEN_IO_SIZE ? read(BOO.IOBufferSize) : NOT_SET;
+    return {
+        fileOffset: flags & BINK_OPEN_FILE_OFFSET ? read(BOO.FileOffset) + read(BOO.FileOffset + 4) * 2 ** 32 : null,
+        frameRate: rate !== NOT_SET ? { rate, div: read(BOO.FrameRateDiv) || 1 } : null,
+        ioSize: ioSize !== NOT_SET ? ioSize : 0,
+        ownIo: (flags & BINK_OPEN_IO_PROCESSOR) !== 0 && read(BOO.UserOpen) !== 0,
+    };
 }
 
 /** bink.h BINKREALTIME, 14 dwords. */

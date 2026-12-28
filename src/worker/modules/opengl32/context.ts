@@ -18,7 +18,7 @@ import { GL_MODELVIEW, GL_LESS, GL_ONE, GL_ZERO, GL_FUNC_ADD, GL_ALWAYS, GL_BACK
          GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
          GL_COMBINE, GL_RENDER, NAME_STACK_MAX_DEPTH,
          GL_COLOR_MATERIAL, GL_FRONT, GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR,
-         GL_EMISSION, GL_AMBIENT_AND_DIFFUSE,
+         GL_EMISSION, GL_AMBIENT_AND_DIFFUSE, GL_DITHER, GL_MULTISAMPLE,
        } from "./constants";
 
 // ---- Draw command types ----
@@ -884,7 +884,7 @@ export function createOpenGLContext(process: Process): OpenGLContext {
             return s.stack[s.top];
         },
 
-        enableFlags: new Set(),
+        enableFlags: new Set([GL_DITHER, GL_MULTISAMPLE]),
 
         viewportX: 0, viewportY: 0, viewportW: 640, viewportH: 480,
         viewportFromGuest: false, scissorFromGuest: false,

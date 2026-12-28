@@ -7,6 +7,8 @@ import type { Guest } from "../guest";
 export interface UserGuest extends Guest {
     readonly windows: WindowManager;
     readonly input: InputManager;
+    /** The module of the program itself. */
+    mainModule(): number;
     /** GlobalFree of the program's own heap. */
     freeGlobal(handle: number): void;
 }
