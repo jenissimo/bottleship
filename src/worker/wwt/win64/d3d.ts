@@ -3,8 +3,10 @@ import type {
 } from "../../backends/d3d1x/commands";
 import { DxbcError, parseDxbc, parseDxbcShader } from "../../backends/d3d1x/dxbc";
 import { dxgiIndexSize, dxgiTargetFormat, dxgiVertexSize, indexedVertexCount } from "../../backends/d3d1x/formats";
+import { recordGpuError } from "../../core/gpu-error-log";
+import { Logger, LogCategory } from "../../core/logger";
 import type { Win64Call, Win64Imports } from "./abi";
-import { type ComMethods, type ComObject, type ComType, E_INVALIDARG, E_POINTER, IUnknown, Win64Com } from "./com";
+import { type ComMethods, type ComObject, type ComType, E_INVALIDARG, E_NOTIMPL, E_POINTER, IUnknown, Win64Com } from "./com";
 import {
     CONSTANT_BUFFER, DEFAULT, DYNAMIC, INDEX_BUFFER, readBuffer, readSampler, readTexture, UNSUPPORTED, updateTexture,
     VERTEX_BUFFER, viewDescriptor,
@@ -188,11 +190,14 @@ function featureLevel(call: Win64Call, api: Api): number {
 
 export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source: D3D1xSink | D3D1xDeviceSource, clientSize?: ClientSize,
     park?: (work: Promise<number | bigint | void>) => void) {
+    const drawDropReasons: Record<string, number> = {};
     const stats = {
         get liveObjects(): number { return com.liveObjects; },
         get created(): number { return com.created; },
         get released(): number { return com.released; },
-        draws: 0, indexedDraws: 0, clears: 0, depthClears: 0, presents: 0, resizes: 0, resizeFailures: 0,
+        draws: 0, indexedDraws: 0, droppedDraws: 0, emptyDraws: 0,
+        get drawDropReasons() { return { ...drawDropReasons }; },
+        clears: 0, depthClears: 0, presents: 0, resizes: 0, resizeFailures: 0,
         maps: 0, unmaps: 0, bufferUpdates: 0, textureUpdates: 0, readbacks: 0,
         invalidCalls: 0, lastError: "",
     };
@@ -567,23 +572,48 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source:
             };
         }
 
+        // Fixed reasons only. Cache the keys per method and keep details out of the census.
+        function dropReporter(method: string) {
+            const name = (d11 ? "D3D11" : api === 101 ? "D3D10.1" : "D3D10") + "." + method;
+            const keys: Record<string, string> = {};
+            return (reason: string, invalidCall = true, detail?: unknown) => {
+                const key = keys[reason] ??= `${name}: ${reason}`;
+                if (invalidCall) invalid(key);
+                ++stats.droppedDraws;
+                const seen = drawDropReasons[key] = (drawDropReasons[key] ?? 0) + 1;
+                if (seen === 1) Logger.warn(LogCategory.COM, `Draw dropped: ${key}` + (detail === undefined ? "" : ` (${detail})`));
+            };
+        }
+        function unsupportedDraw(method: string) {
+            const drop = dropReporter(method);
+            return () => {
+                drop("Unsupported method");
+                return E_NOTIMPL;
+            };
+        }
         function draw(indexed: boolean) {
+            const drop = dropReporter(indexed ? "DrawIndexed" : "Draw");
             return (c: Win64Call, self: ObjectRef) => {
                 const count = c.u32(1), first = c.u32(2);
                 const { sink } = self.data.state;
-                if (!count || sink.removed) return;
+                if (!count) { ++stats.emptyDraws; return; }
+                if (sink.removed) return drop("Device removed", false);
                 const { bindings: b, stride, offset, topology, viewport: vp, inputs, indexFormat, indexOffset } = self.data.state;
                 const target = b.view?.data.target;
                 const depth = b.depthView?.data.texture?.data.depth;
                 const vertices = b.buffer?.data.bytes, layout = b.layout?.data.elements;
                 const vertexShader = b.vs?.data.bytes, pixelShader = b.ps?.data.bytes;
-                if (!target || !vertexShader || !pixelShader || !vertices || !layout || !vp || !topology) {
-                    return invalid("Incomplete Draw state");
-                }
-                if (!vp[2] || !vp[3]) return;
+                if (!target) return drop("Missing render target");
+                if (!vertexShader) return drop("Missing vertex shader");
+                if (!pixelShader) return drop("Missing pixel shader");
+                if (!vertices) return drop("Missing vertex buffer");
+                if (!layout) return drop("Missing input layout");
+                if (!vp) return drop("Missing viewport");
+                if (!topology) return drop("Missing primitive topology");
+                if (!vp[2] || !vp[3]) { ++stats.emptyDraws; return; }
                 const { vsConstants, psConstants } = self.data.state.slots;
                 if (isMapped(b.buffer) || indexed && isMapped(b.index) || vsConstants?.some(isMapped) || psConstants?.some(isMapped)) {
-                    return invalid("Draw from mapped buffer");
+                    return drop("Draw from mapped buffer");
                 }
                 // Only attributes consumed by this VS participate in the fetch. A shared layout may have extra fields.
                 const { signature, layouts } = b.vs!.data;
@@ -597,24 +627,30 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source:
                 let endVertex = count + first;
                 if (indexed) {
                     const bytes = b.index?.data.bytes;
-                    if (!bytes) return invalid("DrawIndexed without index buffer");
+                    if (!bytes) return drop("DrawIndexed without index buffer");
                     index = { bytes, format: indexFormat, offset: indexOffset, firstIndex: first,
                         indexCount: count, baseVertex: c.i32(3) };
                     endVertex = indexedVertexCount(index, topology);
-                    if (endVertex < 0) return invalid("Invalid index fetch or base vertex");
+                    if (endVertex < 0) return drop("Invalid index fetch or base vertex");
                 }
-                if (vp[0] + vp[2] > target.width || vp[1] + vp[3] > target.height) return invalid("Unsupported viewport");
+                if (vp[0] + vp[2] > target.width || vp[1] + vp[3] > target.height) return drop("Unsupported viewport");
                 for (const element of elements) {
                     const end = element.offset + dxgiVertexSize(element.format);
                     if (end > stride || endVertex && offset + (endVertex - 1) * stride + end > vertices.length) {
-                        return invalid("Invalid vertex fetch range");
+                        return drop("Invalid vertex fetch range");
                     }
                 }
                 const { scissor, blendFactor, sampleMask } = self.data.state;
-                sink.draw(target, { vertexShader, pixelShader, vertices, elements, viewport: vp, stride, offset,
-                    raster: b.raster?.data.raster, depthState: b.depthState?.data.depthState, blend: b.blend?.data.blend,
-                    scissor, blendFactor, sampleMask,
-                    topology, firstVertex: indexed ? 0 : first, vertexCount: indexed ? 0 : count, index, depth, ...inputs });
+                try {
+                    sink.draw(target, { vertexShader, pixelShader, vertices, elements, viewport: vp, stride, offset,
+                        raster: b.raster?.data.raster, depthState: b.depthState?.data.depthState, blend: b.blend?.data.blend,
+                        scissor, blendFactor, sampleMask,
+                        topology, firstVertex: indexed ? 0 : first, vertexCount: indexed ? 0 : count, index, depth, ...inputs });
+                } catch (error) {
+                    drop("Backend failure", false, error);
+                    recordGpuError("throw", "d3d1x.draw", String(error));
+                    throw error;
+                }
                 ++stats.draws;
                 if (indexed) ++stats.indexedDraws;
             };
@@ -766,6 +802,8 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source:
                 state.indexFormat = format;
                 state.indexOffset = offset;
             },
+            [d11 ? 20 : 14]: unsupportedDraw("DrawIndexedInstanced"),
+            [d11 ? 21 : 15]: unsupportedDraw("DrawInstanced"),
             [d11 ? 24 : 18]: (c, self) => {
                 const topology = c.u32(1);
                 if (topology > 5) return invalid("Unsupported primitive topology");
@@ -783,6 +821,7 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source:
                 bind(state, "view", colorObj);
                 bind(state, "depthView", depthObj);
             },
+            [d11 ? 38 : 28]: unsupportedDraw("DrawAuto"),
             [d11 ? 44 : 30]: (c, self) => {
                 const count = c.u32(1);
                 if (count > 1) return invalid("Multiple viewports are unsupported");
@@ -845,6 +884,8 @@ export function installD3D1x(imports: Win64Imports, memory: Win64Memory, source:
                 set(state, "blend", c.arg(1));
             };
             commands[36] = (c, self) => set(self.data.state, "depthState", c.arg(1));
+            commands[39] = unsupportedDraw("DrawIndexedInstancedIndirect");
+            commands[40] = unsupportedDraw("DrawInstancedIndirect");
             commands[43] = (c, self) => set(self.data.state, "raster", c.arg(1));
             commands[45] = (c, self) => {
                 const count = c.u32(1);

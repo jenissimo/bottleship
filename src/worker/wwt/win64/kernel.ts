@@ -6,7 +6,8 @@ import { Win64Heap } from "./heap";
 import { readString } from "./modules";
 import type { Win64Handles } from "./handles";
 import type { Win64Call, Win64Handler } from "./abi";
-import { WRITE, EXECUTE } from "./memory";
+import { WRITE, EXECUTE, Win64AccessViolation } from "./memory";
+import { expandWin64Message, MAX_MESSAGE_BYTES } from "./format-message";
 
 function fail(c: Win64Call, code: number) {
     c.memory.set32(c.teb + 0x68n, code);
@@ -25,6 +26,45 @@ const messages: Readonly<Record<number, string>> = {
     10050: "A socket operation encountered a dead network.", 10051: "A socket operation was attempted to an unreachable network.",
     11001: "No such host is known.",
 };
+
+const ALLOCATE_BUFFER = 0x100, FROM_STRING = 0x400, FROM_HMODULE = 0x800, FROM_SYSTEM = 0x1000;
+
+function formatMessage(c: Win64Call, wide: boolean, heap: Win64Heap) {
+    const { memory } = c;
+    const flags = c.u32(0), size = c.u32(5), unit = wide ? 2 : 1;
+    let dst = c.arg(4);
+    if (!dst) return fail(c, 87);
+    try {
+        if (flags & ALLOCATE_BUFFER) memory.set64(dst, 0n);
+        let template: string | undefined;
+        if (flags & FROM_STRING) {
+            if (flags & (FROM_HMODULE | FROM_SYSTEM)) return fail(c, 87);
+            template = readString(memory, c.arg(1), wide);
+            if (template === undefined) return fail(c, 87);
+        } else if (flags & FROM_SYSTEM) {
+            template = messages[c.u32(2)];
+            if (template === undefined) return fail(c, 317);
+            if ((flags & 255) !== 255) template += "%n";
+        } else return fail(c, flags & FROM_HMODULE ? 1813 : 87);
+
+        const text = expandWin64Message(c, template, flags, wide);
+        if (typeof text === "number") return fail(c, text);
+        const data = encodeText(text + "\0", wide);
+        if (data.length > MAX_MESSAGE_BYTES) return fail(c, 234);
+        const count = data.length / unit;
+        if (flags & ALLOCATE_BUFFER) {
+            const ptr = heap.alloc(Math.max(data.length, size * unit));
+            if (!ptr) return fail(c, 8);
+            memory.set64(dst, ptr);
+            dst = ptr;
+        } else if (count > size) return fail(c, 122);
+        memory.bytes(dst, data.length, WRITE).set(data);
+        return count - 1;
+    } catch (error) {
+        if (error instanceof Win64AccessViolation) return fail(c, 998);
+        throw error;
+    }
+}
 
 export function encodeText(s: string, wide: boolean) {
     if (!wide) return encodeAnsiString(s, EmulatorConfig.getInstance().ansiCodePage);
@@ -86,22 +126,7 @@ export function installWin64Kernel(machine: Win64Machine, system: System, handle
             return 1;
         });
         kernel("OutputDebugString" + suffix, c => { debugOutputRing.push(readString(memory, c.arg(0), wide) ?? ""); });
-        kernel("FormatMessage" + suffix, c => {
-            const flags = c.u32(0);
-            const source = flags & 0x400 ? readString(memory, c.arg(1), wide) : flags & 0x1000 ? messages[c.u32(2)] : undefined;
-            if (!source) return fail(c, 317);
-            const data = encodeText(source + (flags & 0x400 || (flags & 255) === 255 ? "" : "\r\n") + "\0", wide);
-            const count = data.length / (wide ? 2 : 1);
-            let dst = c.arg(4);
-            if (flags & 0x100) {
-                const ptr = heap.alloc(Math.max(data.length, c.u32(5) * (wide ? 2 : 1)));
-                memory.set64(dst, ptr);
-                if (!ptr) return fail(c, 8);
-                dst = ptr;
-            } else if (count > c.u32(5)) return fail(c, 122);
-            memory.bytes(dst, data.length, WRITE).set(data);
-            return count - 1;
-        });
+        kernel("FormatMessage" + suffix, c => formatMessage(c, wide, heap));
         kernel("CreateProcess" + suffix, c => {
             const out = c.arg(9), startup = c.arg(8);
             if (!memory.valid(out, 24, WRITE) || !memory.valid(startup, 104) || memory.u32(startup) < 104) return fail(c, 87);

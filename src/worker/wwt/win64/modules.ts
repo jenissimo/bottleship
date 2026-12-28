@@ -41,10 +41,12 @@ function libraryName(path: string): string {
     return name.includes(".") ? name : name + ".dll";
 }
 
-export function readString(memory: Win64Memory, ptr: bigint, wide: boolean): string | undefined {
+/** A precision-limited string may end at a page boundary without a terminator. */
+export function readString(memory: Win64Memory, ptr: bigint, wide: boolean, precision: number | null = null): string | undefined {
     if (!ptr) return;
+    if (precision === 0) return "";
     let result = "";
-    for (let i = 0; i < 32768; ++i) {
+    for (let i = 0; i < (precision ?? 32768); ++i) {
         if (wide) {
             const ch = memory.view(ptr + BigInt(i * 2), 2).getUint16(0, true);
             if (!ch) return result;
@@ -52,6 +54,9 @@ export function readString(memory: Win64Memory, ptr: bigint, wide: boolean): str
         } else if (!memory.view(ptr + BigInt(i), 1).getUint8(0)) {
             return decodeAnsiString(memory.bytes(ptr, i), 0, i, EmulatorConfig.getInstance().ansiCodePage);
         }
+    }
+    if (precision !== null) {
+        return wide ? result : decodeAnsiString(memory.bytes(ptr, precision), 0, precision, EmulatorConfig.getInstance().ansiCodePage);
     }
 }
 

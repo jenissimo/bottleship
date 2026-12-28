@@ -35,6 +35,19 @@ export function expandMessage(
     flags: { ignoreInserts: boolean; maxWidth: number },
     source: MessageInsertSource | null,
 ): string | null {
+    return expandMessageTemplate(template, flags, source && ((index, spec) =>
+        formatCLazy(`%${spec}`, new SlotReader(source, index), source.readCString, {
+            wide: source.wide,
+            readWString: source.readWString,
+        })));
+}
+
+/** The template language is common to both ABIs. Only the insert reader knows the slot size. */
+export function expandMessageTemplate(
+    template: string,
+    flags: { ignoreInserts: boolean; maxWidth: number },
+    insert: ((index: number, spec: string) => string | null) | null,
+): string | null {
     let out = "";
     const ignoreLineBreaks = flags.maxWidth === FORMAT_MESSAGE_MAX_WIDTH_MASK;
     let i = 0;
@@ -65,20 +78,18 @@ export function expandMessage(
                 if (close > j + 1) {
                     spec = template.slice(j + 1, close);
                     end = close + 1;
-                }
+                } else if (!flags.ignoreInserts) return null;
             }
             if (flags.ignoreInserts) {
                 out += template.slice(i, end);
                 i = end;
                 continue;
             }
-            if (!source) return null;
+            if (!insert) return null;
             const n = Number(template.slice(i + 1, j));
-            // A `*` in the spec consumes insert n itself and the value moves on, as on Windows.
-            out += formatCLazy(`%${spec}`, new SlotReader(source, n - 1), source.readCString, {
-                wide: source.wide,
-                readWString: source.readWString,
-            });
+            const value = insert(n - 1, spec);
+            if (value === null) return null;
+            out += value;
             i = end;
             continue;
         }

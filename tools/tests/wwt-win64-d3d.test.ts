@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { D3D1xDepth, D3D1xDraw, D3D1xTarget } from "../../src/worker/backends/d3d1x/commands";
+import { getGpuErrorReport, resetGpuErrors } from "../../src/worker/core/gpu-error-log";
+import { Logger, LogCategory } from "../../src/worker/core/logger";
 import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
-import { E_INVALIDARG, E_NOINTERFACE, E_POINTER } from "../../src/worker/wwt/win64/com";
+import { E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER } from "../../src/worker/wwt/win64/com";
 import { installD3D1x } from "../../src/worker/wwt/win64/d3d";
 import { Win64Memory } from "../../src/worker/wwt/win64/memory";
 
@@ -22,10 +24,15 @@ function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
     const depthClears: [D3D1xDepth, number, number, number][] = [];
     const released: D3D1xDepth[] = [];
     const resize = { hr: 0, calls: [] as [D3D1xTarget, D3D1xTarget][] };
+    const gpu = { removed: false, failure: undefined as Error | undefined };
     const stats = installD3D1x(imports, memory, {
+        get removed() { return gpu.removed; },
         present(target) { frames.push(target); return 0; },
         clear(_, color) { clears.push([...color]); },
-        draw(_, draw) { draws.push(draw); },
+        draw(_, draw) {
+            if (gpu.failure) throw gpu.failure;
+            draws.push(draw);
+        },
         clearDepthStencil(depth, flags, value, stencil) { depthClears.push([depth, flags, value, stencil]); },
         releaseResource(resource) { released.push(resource); },
         resizeBuffers(old, next) { resize.calls.push([old, next]); return resize.hr; },
@@ -60,7 +67,7 @@ function harness(clientSize?: Parameters<typeof installD3D1x>[3]) {
         new DataView(memory.wasm.buffer, call.cpu + 160 + 3 * 16, 4).setFloat32(0, value, true);
     }
     return { memory, imports, method, invoke, stats, frames, clears, data, desc, out, iid, setIid,
-        draws, depthClears, released, setXmm3, resize,
+        draws, depthClears, released, setXmm3, resize, gpu,
         swap, device, level, context, create11, create };
 }
 
@@ -76,6 +83,54 @@ function shader(vertex: boolean) {
 }
 
 describe("Win64 indexed drawing and resources", () => {
+    test("warns once per dropped draw reason and method, counting every rejection in the session", () => {
+        const warn = spyOn(Logger, "warn").mockImplementation(() => {});
+        try {
+            const h = harness();
+            expect(h.create(110)).toBe(0);
+            const ctx = h.memory.u64(h.context);
+            h.method(ctx, 13, 0n, 0n);
+            expect(warn).not.toHaveBeenCalled();
+            for (let i = 0; i < 64; ++i) h.method(ctx, 13, 3n, BigInt(i));
+            h.method(ctx, 12, 3n, 0n, 0n);
+            const snapshot = h.stats.drawDropReasons;
+            h.gpu.removed = true;
+            h.method(ctx, 13, 3n, 0n);
+            expect(warn.mock.calls).toEqual([
+                [LogCategory.COM, "Draw dropped: D3D11.Draw: Missing render target"],
+                [LogCategory.COM, "Draw dropped: D3D11.DrawIndexed: Missing render target"],
+                [LogCategory.COM, "Draw dropped: D3D11.Draw: Device removed"],
+            ]);
+            expect(snapshot).toEqual({ "D3D11.Draw: Missing render target": 64, "D3D11.DrawIndexed: Missing render target": 1 });
+            expect(h.stats.drawDropReasons).toEqual({ ...snapshot, "D3D11.Draw: Device removed": 1 });
+            expect(h.stats).toMatchObject({ draws: 0, indexedDraws: 0, emptyDraws: 1, droppedDraws: 66, invalidCalls: 65 });
+            expect(h.draws).toHaveLength(0);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    test("identifies unsupported D3D10, 10.1 and 11 draw methods while preserving E_NOTIMPL", () => {
+        const warn = spyOn(Logger, "warn").mockImplementation(() => {});
+        try {
+            for (const api of [100, 101, 110]) {
+                const h = harness();
+                expect(h.create(api)).toBe(0);
+                const d11 = api === 110, ctx = h.memory.u64(d11 ? h.context : h.device);
+                const slots = d11 ? [20, 21, 38, 39, 40] : [14, 15, 28];
+                const names = ["DrawIndexedInstanced", "DrawInstanced", "DrawAuto", "DrawIndexedInstancedIndirect", "DrawInstancedIndirect"];
+                const label = d11 ? "D3D11" : api === 101 ? "D3D10.1" : "D3D10";
+                for (const [index, slot] of slots.entries()) {
+                    expect(h.method(ctx, slot)).toBe(E_NOTIMPL);
+                    expect(warn).toHaveBeenLastCalledWith(LogCategory.COM, `Draw dropped: ${label}.${names[index]}: Unsupported method`);
+                }
+                expect(h.stats).toMatchObject({ invalidCalls: slots.length, droppedDraws: slots.length, draws: 0 });
+            }
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
     test("rejects malformed textures, buffer bindings and sampler requests before publishing objects", () => {
         const h = harness();
         expect(h.create(110)).toBe(0);
@@ -221,6 +276,24 @@ describe("Win64 indexed drawing and resources", () => {
         method(context, d11 ? 12 : 8, 3n, 1n, -2n);
         method(context, d11 ? 12 : 8, 3n, 1n, 0n);
         expect(h.stats.invalidCalls).toBe(3);
+        expect(h.stats.droppedDraws).toBe(3);
+        expect(Object.values(h.stats.drawDropReasons)).toEqual([2, 1]);
+        if (d11) {
+            resetGpuErrors();
+            try {
+                h.gpu.failure = new Error("GPU rejected draw");
+                expect(() => method(context, 12, 3n, 1n, -1n)).toThrow(h.gpu.failure);
+                expect(getGpuErrorReport().bySite).toEqual({ "d3d1x.draw": 1 });
+                expect(h.stats.drawDropReasons["D3D11.DrawIndexed: Backend failure"]).toBe(1);
+                expect(h.stats).toMatchObject({ invalidCalls: 3, draws: 1, indexedDraws: 1, droppedDraws: 4 });
+            } finally {
+                resetGpuErrors();
+            }
+        }
+        words(at, 0, 0, 0, 0, 0, 0x3f800000);
+        method(context, d11 ? 44 : 30, 1n, at);
+        method(context, d11 ? 12 : 8, 3n, 1n, -1n);
+        expect(h.stats.emptyDraws).toBe(1);
         expect(h.draws.length).toBe(1);
         if (!d11) release();
         else method(context, 110);
