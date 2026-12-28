@@ -38,13 +38,13 @@ export class Msvcp140 implements IModule {
         const handlers: Handlers = {
             ...exceptionHandlers(runtime), ...locales.handlers(), ...buffers.handlers(), ...numbers.handlers(), ...this.streams.handlers(),
         };
+        for (const [key, handler] of Object.entries(handlers)) runtime.handlers.set(key, handler);
         for (const { name, handler, bytes, cdecl } of MSVCP140_EXPORTS) {
             runtime.handlers.set(name, handlers[handler]!);
             this.exports[name] = runtime.thunk(handler, handlers[handler]!, bytes, cdecl);
         }
         // The vtables lead to these. A program has no name for them.
         for (const { name, bytes, cdecl } of runtime.internalFunctions()) {
-            runtime.handlers.set(name, handlers[name]!);
             this.exports[name] = runtime.thunk(name, handlers[name]!, bytes, cdecl);
         }
         this.publish(process);

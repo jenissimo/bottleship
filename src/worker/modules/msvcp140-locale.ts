@@ -480,16 +480,15 @@ export class Locales {
         const unshift = (answer: number): Handler => (_f, _self, [, first, , middle]) => { set32(middle!, first!); return answer; };
         /** Between bytes and wide characters of the same value. */
         const convert = (from: CharKind, to: CharKind): Handler => (_f, _self, [, first, last, middle, toFirst, toLast, toMiddle]) => {
-            let at = first!, out = toFirst!, answer = at === last! ? OK : PARTIAL;
+            let at = first!, out = toFirst!, failed = false;
             for (; at < last! && out < toLast!; at += from.size, out += to.size) {
                 const c = from.read(at);
-                if (c > 0xff) { answer = ERROR; break; }
+                if (c > 0xff) { failed = true; break; }
                 to.write(out, c);
-                answer = OK;
             }
             set32(middle!, at);
             set32(toMiddle!, out);
-            return answer;
+            return failed ? ERROR : at < last! ? PARTIAL : OK;
         };
         return {
             ...this.facetClass("facet", "facet"), ...this.facetClass("ctype_base", "ctype_base"), ...this.facetClass("codecvt_base", "codecvt_base"),

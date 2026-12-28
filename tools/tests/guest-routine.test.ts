@@ -26,7 +26,7 @@ beforeEach(() => {
         getThreadStackBounds: () => ({base: 0xa000, top: 0xd000}),
     } as any;
     manager = new CallbackManager({cpu}, {} as any, () => mem);
-    process = {resetGeneration: 0, dispatcher: {callbackManager: manager}, addressSpace: {
+    process = {resetGeneration: 0, v86: {cpu}, dispatcher: {callbackManager: manager}, addressSpace: {
         validateRange: (p: number, n: number, perms: string) => p > 0 && p + n <= mem.length
             && !(denyStack && p >= 0xa000) && (!perms.includes("x") || (p >= RETURN && p < 0x2000)),
     }};
@@ -74,7 +74,7 @@ describe("guest routines over the real callback manager", () => {
             cachedDataView: new DataView(mem.buffer), _callbackManager: manager,
             thunkGenerator: {getStubByAddress: (a: number) => a === TARGET ? {functionId: API_ID} : undefined},
         };
-        const entry = (id: number) => (ThunkDispatcher.prototype as any).isDirectCallEntry.call(dispatcher, id, cpu.reg32[4] >>> 0);
+        const entry = (id: number) => (ThunkDispatcher.prototype as any).isCallbackEntry.call(dispatcher, id, cpu.reg32[4] >>> 0);
         const r = runGuestRoutine(ctx(), mem, (function* (): GuestRoutine {
             return yield {fn: TARGET, args: [1], tag: "LoadLibraryA"};
         })(), 4, "routine") as any;
@@ -82,11 +82,25 @@ describe("guest routines over the real callback manager", () => {
         expect(entry(API_ID + 1)).toBe(false);            // another API on the same stub
         const stub = new DataView(mem.buffer).getUint32(cpu.reg32[4], true);
         finish(r.callbackId, 5);
-        expect(manager.getDirectCallTarget(stub)).toBe(0);
+        expect(manager.getCallbackEntered(stub, ENTRY - 8)).toBe(0);
         // The same API reached later with a stale stub address at [ESP] is a desync again.
         cpu.reg32[4] = ENTRY - 0x100;
         new DataView(mem.buffer).setUint32(cpu.reg32[4], stub, true);
         expect(entry(API_ID)).toBe(false);
+    });
+
+    test("a guest callback may end with a jump to an API, whose stub then has the callback's ESP", () => {
+        const dispatcher = {
+            callbackStubPoolBase: 0x4000, callbackStubPoolEnd: 0x8000, memLength: mem.length,
+            cachedDataView: new DataView(mem.buffer), _callbackManager: manager, thunkGenerator: {getStubByAddress: () => undefined},
+        };
+        const entry = (esp: number) => (ThunkDispatcher.prototype as any).isCallbackEntry.call(dispatcher, 0x42, esp);
+        const {callbackId} = manager.invokeCallback(TARGET, [1, 2]);
+        const start = cpu.reg32[4] >>> 0, stub = dispatcher.cachedDataView.getUint32(start, true);
+        expect(entry(start)).toBe(true);
+        dispatcher.cachedDataView.setUint32(start - 16, stub, true);
+        expect(entry(start - 16)).toBe(false);
+        expect(manager.getPendingCallback(callbackId)).toBeDefined();
     });
 
     test("a rejected callback frame returns its stub slot to the pool", () => {
@@ -132,6 +146,44 @@ describe("guest routines over the real callback manager", () => {
         expect(cpu.reg32[4]).toBe(ENTRY + 12);
         expect(cpu.instruction_pointer[0]).toBe(RETURN);
         expect(manager.getPendingCount()).toBe(0);
+    });
+
+    test("a member function gets `this` in ECX and leaves the routine's own data on the stack alone", () => {
+        const SCRATCH = 24, view = () => new DataView(mem.buffer);
+        const r = runGuestRoutine(ctx(), mem, (function* (): GuestRoutine {
+            view().setUint32(ENTRY - SCRATCH, 0x1234, true);
+            const answer = yield {fn: TARGET, args: [5], tag: "member", thisPtr: 0x7700, scratch: SCRATCH};
+            return answer + view().getUint32(ENTRY - SCRATCH, true);
+        })(), 4, "member") as any;
+        expect(cpu.reg32[1]).toBe(0x7700);
+        expect(cpu.reg32[4]).toBe(ENTRY - SCRATCH - 8);
+        expect(view().getUint32(ENTRY - SCRATCH - 4, true)).toBe(5);
+        finish(r.callbackId, 1);
+        expect(cpu.reg32[0]).toBe(0x1235);
+        expect(cpu.reg32[4]).toBe(ENTRY + 8);
+        expect(cpu.instruction_pointer[0]).toBe(RETURN);
+    });
+
+    test("a call that never returns is entered as from the caller, at once and after another call", () => {
+        for (const calls of [0, 1]) {
+            let closed = 0, resumed = 0;
+            cpu.reg32[4] = ENTRY;
+            const r = runGuestRoutine(ctx(), mem, (function* (): GuestRoutine {
+                try {
+                    for (let i = 0; i < calls; i++) yield {fn: TARGET, args: [], tag: "before"};
+                    yield {fn: TARGET + 16, args: [7, 8], tag: "throw", scratch: 16, noReturn: true};
+                    resumed++;
+                } finally { closed++; }
+                return 0;
+            })(), 8, "throwing") as any;
+            expect(r.suspendedForCallback).toBe(true);
+            if (calls) finish(r.callbackId, 0);
+            const view = new DataView(mem.buffer), esp = ENTRY - 16 - 12;
+            expect(cpu.reg32[4]).toBe(esp);
+            expect(cpu.instruction_pointer[0]).toBe(TARGET + 16);
+            expect([0, 4, 8].map(at => view.getUint32(esp + at, true))).toEqual([RETURN, 7, 8]);
+            expect([closed, resumed, manager.getPendingCount()]).toEqual([1, 0, 0]);
+        }
     });
 
     test("a nested routine completes independently of the outer guest call", () => {

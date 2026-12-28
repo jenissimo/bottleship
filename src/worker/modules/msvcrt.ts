@@ -94,6 +94,17 @@ interface MsvcrtFileStream {
     bufPtr?: number;
 }
 
+/** What a text file holds for these bytes. */
+function lineFeedsToCrLf(data: Uint8Array): Uint8Array {
+    let lines = 0;
+    for (const b of data) if (b === 0x0a) lines++;
+    if (!lines) return data;
+    const out = new Uint8Array(data.length + lines);
+    let at = 0;
+    for (const b of data) { if (b === 0x0a) out[at++] = 0x0d; out[at++] = b; }
+    return out;
+}
+
 export const MSVCRT_BOOT_ADDRESSES = [
     'errnoAddr', 'pctypeVarAddr', 'pctypeTableAddr', 'caseLowerTableAddr', 'caseUpperTableAddr', 'mbCurMaxAddr', 'fmodeAddr',
     'commodeAddr', 'acmdlnAddr', 'arg0Addr', 'argvVectorAddr', 'argcAddr', 'argvPtrVarAddr', 'dosErrnoAddr', 'mbctypeAddr',
@@ -3631,20 +3642,29 @@ export class Msvcrt implements IModule {
             else new DataView(bytes.buffer).setInt32(0, returned, true);
         }
         if (!bytes) { stream.err = true; this.setErrno(42); return failure; }
-        if (stream.text && bytes.includes(10)) {
-            bytes = Uint8Array.from(Array.from(bytes).flatMap(b => b === 10 ? [13, 10] : [b]));
-        }
-        const vfs = System.getInstance().fileSystem;
-        const data = bytes;
+        return this.writeStream(stream, bytes, taken => {
+            if (taken === bytes.length) return returned;
+            this.setErrno(5);
+            return failure;
+        });
+    }
+
+    /**
+     * Writes to a FILE, to a text one with a CR before every LF. `answer` gets the number of
+     * bytes of `data` that were written, or -1, and gives what the function returns.
+     */
+    private writeStream(stream: MsvcrtFileStream, data: Uint8Array, answer: (taken: number) => number): number | Promise<ThunkResult> {
+        const vfs = System.getInstance().fileSystem, bytes = stream.text ? lineFeedsToCrLf(data) : data;
         const finish = (written: number): number => {
-            if (written === data.length) return returned;
-            stream.err = true; this.setErrno(5); return failure;
+            if (written < bytes.length) stream.err = true;
+            return answer(written === bytes.length ? data.length : Math.min(written, data.length));
         };
         try {
-            const written = vfs.writeSync(stream.handle, data);
+            const written = vfs.writeSync(stream.handle, bytes);
             if (written >= 0) return finish(written);
+            // The overlay is not ready for a sync write.
             return (async (): Promise<ThunkResult> => {
-                try { return { value: finish(await vfs.write(stream.handle, data)), stackCleanup: 0 }; }
+                try { return { value: finish(await vfs.write(stream.handle, bytes)), stackCleanup: 0 }; }
                 catch { return { value: finish(-1), stackCleanup: 0 }; }
             })();
         } catch { return finish(-1); }
@@ -3759,25 +3779,7 @@ export class Msvcrt implements IModule {
         if (totalBytes === 0 || elemSize === 0) return 0;
         const data = Mem.readBytes(bufPtr, totalBytes);
         if (!data) { stream.err = true; return 0; }
-        // Note: bytes go out verbatim even in text mode (no LF→CRLF expansion),
-        // mirroring the read side which only strips CRLF, never synthesizes it.
-        const vfs = System.getInstance().fileSystem;
-        const syncWritten = vfs.writeSync(stream.handle, data);
-        if (syncWritten >= 0) {
-            if (syncWritten < totalBytes) stream.err = true;
-            return Math.floor(syncWritten / elemSize);
-        }
-        // Overlay not ready for a sync write — async thunk fallback (same split as fread).
-        return (async (): Promise<ThunkResult> => {
-            try {
-                const written = await vfs.write(stream.handle, data);
-                if (written < totalBytes) stream.err = true;
-                return { value: Math.floor(written / elemSize) };
-            } catch {
-                stream.err = true;
-                return { value: 0 };
-            }
-        })();
+        return this.writeStream(stream, data, taken => Math.floor(Math.max(0, taken) / elemSize));
     }
 
     private *readLine(stream: MsvcrtFileStream, bufPtr: number, max: number): Generator<number, number, Uint8Array> {
@@ -3856,7 +3858,7 @@ export class Msvcrt implements IModule {
         return text.length + 1;
     }
 
-    private fputs(strPtr: number, filePtr: number): number {
+    private fputs(strPtr: number, filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !strPtr) return -1; // EOF
         this.flushGetcBuffer(filePtr, stream);
@@ -3867,9 +3869,7 @@ export class Msvcrt implements IModule {
             bytes.push(b);
         }
         if (bytes.length === 0) return 0;
-        const written = System.getInstance().fileSystem.writeSync(stream.handle, new Uint8Array(bytes));
-        if (written < 0) { stream.err = true; return -1; }
-        return written; // any non-negative value is success
+        return this.writeStream(stream, new Uint8Array(bytes), taken => taken); // any non-negative value is success
     }
 
     private fseek(filePtr: number, offset: number, origin: number): number {
@@ -4038,7 +4038,7 @@ export class Msvcrt implements IModule {
     }
 
     /** _flsbuf(int c, FILE*) — MSVC's putc-macro slow path. */
-    private flsbuf(ch: number, filePtr: number): number {
+    private flsbuf(ch: number, filePtr: number): number | Promise<ThunkResult> {
         this.resetFileCnt(filePtr);
         return this.fputc(ch, filePtr);
     }
@@ -4101,14 +4101,11 @@ export class Msvcrt implements IModule {
 
         return this.runRead(stream, this.nextByte(stream), -1);
     }
-    private fputc(ch: number, filePtr: number): number {
+    private fputc(ch: number, filePtr: number): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream) return -1;
         this.flushGetcBuffer(filePtr, stream);
-        const written = System.getInstance().fileSystem.writeSync(
-            stream.handle, new Uint8Array([ch & 0xff]));
-        if (written < 1) { stream.err = true; return -1; } // EOF
-        return ch & 0xff;
+        return this.writeStream(stream, new Uint8Array([ch & 0xff]), taken => taken === 1 ? ch & 0xff : -1);
     }
 
     /**
@@ -4141,14 +4138,12 @@ export class Msvcrt implements IModule {
         return offset % Msvcrt.MSVC_FILE_SIZE === 0 ? offset / Msvcrt.MSVC_FILE_SIZE : -1;
     }
 
-    private fprintfCore(filePtr: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader, dialect?: PrintfDialect): number {
+    private fprintfCore(filePtr: number, fmtPtr: number, reader: VaListReader | ArrayVaListReader, dialect?: PrintfDialect): number | Promise<ThunkResult> {
         const stream = this.fileStreams.get(filePtr);
         if (!stream || !fmtPtr) return -1;
         const text = this.formatNarrow(this.readCString(fmtPtr, 0x100000), reader, dialect);
         this.flushGetcBuffer(filePtr, stream);
-        const written = System.getInstance().fileSystem.writeSync(stream.handle, encodeAnsi(text));
-        if (written < 0) { stream.err = true; return -1; }
-        return text.length;
+        return this.writeStream(stream, encodeAnsi(text), taken => taken < 0 ? -1 : text.length);
     }
 
     // ==================== Character classification ====================

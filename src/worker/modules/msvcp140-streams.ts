@@ -23,7 +23,7 @@ const OPEN = { in: 1, out: 2, atEnd: 4, append: 8, noCreate: 0x40, noReplace: 0x
 const FROM_CURRENT = 1;
 /** The flags of a new stream and its precision. */
 const FRESH_FLAGS = FLAG.skipws | FLAG.dec, FRESH_PRECISION = 6;
-const NEWLINE = 0x0a;
+const NEWLINE = 0x0a, NO_DELIMITER = -1;
 /** A count of this size means no limit. */
 const UNLIMITED = 0x7fffffffffffffffn;
 const STATE_ERRORS: Array<[bit: number, text: string]> = [
@@ -560,7 +560,7 @@ export class Streams {
         const text = (line: boolean, delimited: boolean): Handler => {
             const read = input(function* (f, sb, [to, low, high, given], stream) {
                 const room = wide(low!, high!);
-                const delimiter = delimited ? given! & kind.mask : yield* self.locales.widen(f, self.locales.ofStream(iosOf(stream)), kind, NEWLINE);
+                const delimiter = delimited ? given! & kind.mask : yield* newline(f, stream);
                 let count = 0, stored = 0, added = 0;
                 if (room > 0n) {
                     for (let c = yield* buffers.sgetc(f, kind, sb), left = room; ; c = yield* buffers.snextc(f, kind, sb)) {
@@ -584,12 +584,14 @@ export class Streams {
                 return yield* read(f, stream, a) as Routine;
             };
         };
-        const into = (delimited: boolean): Handler => input(function* (f, sb, [target, given], stream) {
-            const delimiter = delimited ? given! & kind.mask : yield* self.locales.widen(f, self.locales.ofStream(iosOf(stream)), kind, NEWLINE);
-            let count = 0, added = 0;
-            for (let c = yield* buffers.sgetc(f, kind, sb); ; c = yield* buffers.snextc(f, kind, sb)) {
+        const newline = (f: Frame, stream: number): Routine<number> => self.locales.widen(f, self.locales.ofStream(iosOf(stream)), kind, NEWLINE);
+        /** get and `>>` into another buffer. */
+        const into = (delimiterOf: (given: number, f: Frame, stream: number) => number | Routine<number>): Handler => input(function* (f, sb, [target, given], stream) {
+            const wanted = delimiterOf(given!, f, stream), delimiter = typeof wanted === "number" ? wanted : yield* wanted;
+            let count = 0, added = target ? 0 : STATE.bad;
+            if (target) for (let c = yield* buffers.sgetc(f, kind, sb); ; c = yield* buffers.snextc(f, kind, sb)) {
                 if (c === kind.eof) { added = STATE.eof; break; }
-                if (c === delimiter || (yield* buffers.sputc(f, kind, target!, c)) === kind.eof) break;
+                if (c === delimiter || (yield* buffers.sputc(f, kind, target, c)) === kind.eof) break;
                 count++;
             }
             return [count, count === 0 ? added | STATE.fail : added];
@@ -630,18 +632,8 @@ export class Streams {
             getBool: number("Bool"), getPointer: number("Pointer"),
             manipulate: (f, stream, [fn]) => f.call(fn!, 0, [stream]),
             *manipulateIos(f, stream, [fn]) { yield* f.call(fn!, 0, [iosOf(stream)]); return stream; },
-            *getBuffer(f, stream, [target]) {
-                const ok = yield* self.openInput(f, kind, stream, false), sb = bufferOf(iosOf(stream));
-                let added = 0, copied = false;
-                if (ok && target) {
-                    for (let c = yield* buffers.sgetc(f, kind, sb); ; c = yield* buffers.snextc(f, kind, sb)) {
-                        if (c === kind.eof) { added = STATE.eof; break; }
-                        if ((yield* buffers.sputc(f, kind, target, c)) === kind.eof) break;
-                        copied = true;
-                    }
-                }
-                return yield* self.closeInput(f, stream, copied ? added : added | STATE.fail);
-            },
+            getBuffer: into(() => NO_DELIMITER),
+
             _Ipfx: function* (f, stream, [keepSpace]) { return +(yield* self.readyToRead(f, kind, stream, (keepSpace! & 0xff) !== 0)); },
             isfx: () => 0,
             gcount: (_f, stream) => i64(stream + ISTREAM_COUNT),
@@ -660,7 +652,7 @@ export class Streams {
                 return [1, 0];
             }),
             getText: text(false, false), getTextDelimited: text(false, true), getline: text(true, false), getlineDelimited: text(true, true),
-            getInto: into(false), getIntoDelimited: into(true),
+            getInto: into((_given, f, stream) => newline(f, stream)), getIntoDelimited: into(given => given & kind.mask),
             ignore: input(function* (f, sb, [low, high, delimiter]) {
                 const limit = wide(low!, high!), stop = (delimiter! & kind.intMask) >>> 0;
                 let count = 0, left = limit;

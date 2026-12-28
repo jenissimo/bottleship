@@ -209,6 +209,7 @@ export type ManipulatorKey = `manipulator.${typeof MANIPULATORS[number]}`;
 const MANIPULATOR_KEYS = MANIPULATORS.map((name): ManipulatorKey => `manipulator.${name}`);
 
 export class Runtime {
+    /** By the name of the export and by the key of the handler. */
     readonly handlers = new Map<string, Handler>();
     private data: Statics | null = null;
     /** Where the next block comes from while the module starts. The heap of the program stays as Windows leaves it. */
@@ -256,7 +257,7 @@ export class Runtime {
 
     wideCall(argumentWords: number): number { return u32(this.statics.wideCalls + (argumentWords ? 4 : 0)); }
 
-    throwAddress(): number { return resolveHleExportAddress(this.process.dispatcher, "vcruntime140", "_CxxThrowException"); }
+    throwAddress(): number { return resolveHleExportAddress(this.process.dispatcher, "msvcrt", "_CxxThrowException"); }
 
     handlerAt(address: number): Handler | undefined {
         const stub = this.process.thunkGenerator.getStubByAddress(address);

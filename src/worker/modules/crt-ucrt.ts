@@ -49,7 +49,7 @@ export interface UcrtHost {
     fileLock(filePtr: number): number;
     /** Where a FILE keeps the start of its buffer, the next byte and the count of bytes left. */
     bufferFields: { base: number; next: number; count: number };
-    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number, dialect: PrintfDialect): number;
+    vfprintf(filePtr: number, fmtPtr: number, vaListPtr: number, dialect: PrintfDialect): number | Promise<ThunkResult>;
     /** Guest address of the CRT's `int _fmode`. */
     fmodeAddr(): number;
     /** Guest address of the CRT's copy of the command line (`_acmdln`). */
