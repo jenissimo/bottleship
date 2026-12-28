@@ -50,9 +50,10 @@ function makeRig() {
         else r.call("glBufferData", target, data.byteLength, put(data), STATIC_DRAW);
         return name;
     };
-    const program = (vertex: string, fragment = PLAIN_FRAGMENT): number => {
+    const program = (vertex: string, fragment: string | null = PLAIN_FRAGMENT): number => {
         const name = r.call("glCreateProgram");
         for (const [type, text] of [[0x8B31, vertex], [0x8B30, fragment]] as const) {
+            if (text === null) continue;
             const shader = r.call("glCreateShader", type);
             r.writeText(`#version 150\n${text}`, SCRATCH + 16);
             r.view.setUint32(SCRATCH, SCRATCH + 16, true);
@@ -740,6 +741,14 @@ describe("what the renderer has", () => {
         r.call("glDrawArrays", TRIANGLES, 0, 3);
         r.take();
         expect(r.reader.programs.size).toBe(1);
+    });
+
+    test("is told once that a program has no fragment shader", () => {
+        const r = makeRig(), warn = Logger.warn as ReturnType<typeof spyOn>;
+        warn.mockClear();
+        for (let i = 0; i < 3; i++) r.program("void main() { gl_Position = vec4(1.0); }", null);
+        r.program("void main() { gl_Position = vec4(1.0); }");
+        expect(warn.mock.calls.filter(([, text]) => String(text).includes("no fragment shader"))).toHaveLength(1);
     });
 
     test("is not touched by draws without a program", () => {

@@ -84,15 +84,19 @@ function relink(ctx: OpenGLContext, program: GLProgram): void {
     program.log = log;
     program.linked = executable !== null;
     if (!executable) return;
-    if (!shaders.some(({ stage }) => stage === "fragment")) {
-        // The compatibility profile runs the fixed-function texturing here, the core profile leaves the colour open.
-        Logger.warn(LogCategory.SYSTEM, `opengl32: program ${program.name} has no fragment shader and draws only depth and stencil`);
-    }
     if (program.executable) ctx.frame.dropProgram(program.executable);
     program.executable = executable;
 }
 
 export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
+    /** @transient(log once, not guest state) */
+    let missingStageNamed = false;
+    /** The compatibility profile runs the fixed-function texturing here, the core profile leaves the colour open. */
+    const nameMissingStage = (program: GLProgram): void => {
+        if (missingStageNamed || !program.linked || program.shaders.some(({ type }) => SHADER_STAGES[type] === "fragment")) return;
+        missingStageNamed = true;
+        Logger.warn(LogCategory.SYSTEM, `opengl32: program ${program.name} has no fragment shader and draws only depth and stencil, like any later one without`);
+    };
     type Kinds = { shader: GLShader; program: GLProgram };
     /** The shader or program of a name; otherwise the error is set and the answer null. */
     const find = <K extends keyof Kinds>(name: number, kind: K): Kinds[K] | null => {
@@ -209,7 +213,9 @@ export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkIm
         },
         glLinkProgram: (_c, _m, args) => {
             const program = find(args[0], "program");
-            if (program) relink(ctx, program);
+            if (!program) return 0;
+            relink(ctx, program);
+            nameMissingStage(program);
             return 0;
         },
         glUseProgram: (_c, _m, args) => {
