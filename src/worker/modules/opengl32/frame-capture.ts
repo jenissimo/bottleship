@@ -3,6 +3,7 @@
  * state before later UI calls change it and normals before fog reuses their slot.
  */
 import { type OpenGLContext, CMD_I32, CMD_F32, VERT_FLOATS } from "./context";
+import { isPatch } from "./texture-changes";
 import { GL_RENDER, GL_LIGHTING, GL_LIGHT0, GL_COLOR_MATERIAL, GL_NORMALIZE } from "./constants";
 
 export interface GLComponentRange {
@@ -71,6 +72,8 @@ export interface GLFrameCapture {
     /** Descriptions of the pipelines by number (pipeline-key.ts), and what the program draws link to. */
     pipelines: Map<number, Int32Array>;
     links: Int32Array;
+    /** Where a texture changed, and whether only a rectangle of it did. */
+    textureChanges: { at: number; id: number; rectangle: boolean }[];
     drawEmissions: GLDrawEmissionCapture[];
     emissionCoverage: { enabled: boolean; limit: number; dropped: number; commandsBeforeArm: number | null };
 }
@@ -132,6 +135,7 @@ export function captureGLFrameIfArmed(ctx: OpenGLContext, drawableW: number, dra
         verts: new Float32Array(ctx.vertArena.data.subarray(0, ctx.vertArena.used)),
         pipelines: ctx.frame.pipelineKeys(),
         links: ctx.frame.links.slice(0, ctx.frame.linkCount),
+        textureChanges: ctx.commands.textureChanges.list.map(change => ({ at: change.at, id: change.id, rectangle: isPatch(change) })),
         drawEmissions: emissions ?? [],
         emissionCoverage: { enabled: emissions !== null, limit: emissionLimit, dropped, commandsBeforeArm },
     };

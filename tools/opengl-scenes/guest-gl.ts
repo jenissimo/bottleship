@@ -115,6 +115,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
         const executor = kind === "packet" ? new OpenGLRemoteExecutor(backend, Promise.resolve(null), () => true) : new OpenGLBackendExecutor(backend);
         executor.setDrawableSize(SIZE, SIZE);
         executor.onObjectsLost = () => { lost++; ctx.frame.forget(); };
+        ctx.executor = executor;
         return executor;
     };
     let executor = createExecutor();
