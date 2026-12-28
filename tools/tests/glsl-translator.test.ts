@@ -281,6 +281,13 @@ describe("what a linked program reports", () => {
         expect(log).toBe('warning: the vertex shader does not write "n"\n');
     });
 
+    test("a name without its effect is reported", () => {
+        const vertex = unitOf("vertex", "void main() { gl_Position = gl_Vertex; gl_ClipVertex = gl_Vertex; }");
+        const { program, log } = linkProgram([vertex, unitOf("fragment", mainBody("color = vec4(1);"))]);
+        expect(program).not.toBeNull();
+        expect(log).toBe("warning: gl_ClipVertex has no effect\n");
+    });
+
     test("functions of a second shader object of the stage are found", () => {
         const helper = unitOf("fragment", "#version 150\nuniform float scale; float helper(float x) { return x * scale; }");
         const main = unitOf("fragment", mainBody("color = vec4(helper(2.0)) * scale;", "uniform float scale; float helper(float x);"));

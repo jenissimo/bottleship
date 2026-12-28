@@ -129,7 +129,7 @@ export const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
     both("uniforms of every shape", `
         int i = int(uv.x * 1.99);
         color = v4 + vec4(f, v2, v3.z) + vec4(list[i], pairs[i], list[2]) + vec4(m2 * uv, m3[1].z, m43[3][2]) + vec4(m2s[i][1], m24[1].zw);
-        S copy = things[i]; color += vec4(copy.a, copy.b[1], copy.c.y, copy.on ? 1.0 : 2.0) + vec4(flags[i], mask) + vec4(whole(list), n, counts[1], 0);`, `
+        S copy = things[i]; color += vec4(copy.a, copy.b[1].x, copy.c.y, copy.on ? 1.0 : 2.0) + vec4(flags[i], mask) + vec4(whole(list), n, counts[1], 0);`, `
         struct S { float a; vec2 b[2]; vec3 c; bool on; };
         uniform float f; uniform vec2 v2; uniform vec3 v3; uniform vec4 v4; uniform float list[3]; uniform vec2 pairs[2]; uniform mat2 m2; uniform mat3 m3;
         uniform mat4x3 m43; uniform mat2 m2s[2]; uniform mat2x4 m24; uniform S things[2]; uniform bool flags[2]; uniform bvec3 mask; uniform int n; uniform uint counts[2];
@@ -183,14 +183,14 @@ export const DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
         void main() { color = vec4(0); for (int i = 0; i < 3; i++) color += texture(stack[i], uv) * float(i + 1); }`,
     "color = texture(stack[0], uv) + texture(stack[1], uv) * 2.0 + texture(stack[2], uv) * 3.0;", "uniform sampler2D stack[3];", { tolerance: 0.02 }),
     desktop("state: border colour while magnifying", `#version 150
-        in vec2 uv; out vec4 color; uniform sampler2D image; void main() { color = texture(image, uv * 1.5 - 0.25); }`,
-    `vec2 p = (uv * 1.5 - 0.25) * 8.0 - 0.5; vec2 f = fract(p); ivec2 i = ivec2(floor(p));
+        in vec2 uv; out vec4 color; uniform sampler2D image; void main() { color = texture(image, uv * 0.9 + vec2(-0.4, 0.5)); }`,
+    `vec2 p = (uv * 0.9 + vec2(-0.4, 0.5)) * 8.0 - 0.5; vec2 f = fract(p); ivec2 i = ivec2(floor(p));
         color = mix(mix(at(i), at(i + ivec2(1, 0)), f.x), mix(at(i + ivec2(0, 1)), at(i + 1), f.x), f.y);`,
     "uniform sampler2D image; vec4 at(ivec2 p) { return any(lessThan(p, ivec2(0))) || any(greaterThan(p, ivec2(7))) ? vec4(0.25, 0.5, 1.0, 0.75) : texelFetch(image, p, 0); }",
     { flags: { image: 1 | 2 }, border: [0.25, 0.5, 1, 0.75], tolerance: 0.02 }),
     desktop("state: border colour with the nearest filter", `#version 150
-        in vec2 uv; out vec4 color; uniform sampler2D image; void main() { color = texture(image, uv * 1.5 - 0.25); }`,
-    "ivec2 p = ivec2(floor((uv * 1.5 - 0.25) * 8.0)); color = any(lessThan(p, ivec2(0))) || any(greaterThan(p, ivec2(7))) ? vec4(0.25, 0.5, 1.0, 0.75) : texelFetch(image, p, 0);",
+        in vec2 uv; out vec4 color; uniform sampler2D image; void main() { color = texture(image, uv * 0.9 + vec2(-0.4, 0.5)); }`,
+    "ivec2 p = ivec2(floor((uv * 0.9 + vec2(-0.4, 0.5)) * 8.0)); color = any(lessThan(p, ivec2(0))) || any(greaterThan(p, ivec2(7))) ? vec4(0.25, 0.5, 1.0, 0.75) : texelFetch(image, p, 0);",
     "uniform sampler2D image;", { flags: { image: 1 | 2 | 16 }, border: [0.25, 0.5, 1, 0.75], nearest: true }),
     desktop("state: swizzle and LOD bias", `#version 150
         in vec2 uv; out vec4 color; uniform sampler2D image; void main() { color = texture(image, uv); }`,

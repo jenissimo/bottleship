@@ -129,6 +129,7 @@ class Linker {
         const fragmentEntry = this.fragmentEntry(fragmentMain, fragmentStart);
         const vertexEntry = this.vertexEntry(vertexMain, vertexStart, attributes);
         this.checkTextures();
+        this.reportUnsupported();
 
         const uniforms = [...this.shared.uniforms.values()].map(({ variable }) => variable);
         const block: StructType = { kind: "struct", name: "BsUniforms", fields: uniforms.map(({ name, type }) => ({ name, type })) };
@@ -188,7 +189,7 @@ class Linker {
                 this.warnings.push(`warning: the vertex shader does not write "${input.name}"`);
                 continue;
             }
-            if (!input.builtin && !this.sameShape(input.type, output.type)) {
+            if (!input.builtin && !sameType(input.type, output.type)) {
                 throw new GlslError(0, `"${input.name}" is ${typeName(output.type)} in the vertex shader and ${typeName(input.type)} in the fragment shader`);
             }
             const back = counterpart?.back ? this.usedBuiltin(this.vertex, counterpart.back) : null;
@@ -216,11 +217,6 @@ class Linker {
         }
         const limit = this.options.maxVaryings ?? 16;
         if (this.varyings.length > limit) throw new GlslError(0, `the program needs ${this.varyings.length} varyings, the limit is ${limit}`);
-    }
-
-    /** Interface blocks may differ in nothing but their instance name. */
-    private sameShape(a: GlslType, b: GlslType): boolean {
-        return sameType(a, b);
     }
 
     // ---- attributes
@@ -359,6 +355,15 @@ class Linker {
         const doubled = outputs.find((output, i) => outputs.findIndex(other => other.location === output.location) !== i);
         if (doubled) throw new GlslError(0, `two outputs share location ${doubled.location}`);
         return outputs.sort((a, b) => a.location - b.location);
+    }
+
+    /** Translated, but without the effect the name promises. */
+    private reportUnsupported(): void {
+        for (const [emitter, name] of [
+            [this.vertex, "gl_ClipVertex"], [this.vertex, "gl_ClipDistance"], [this.fragment, "gl_PointCoord"],
+        ] as const) {
+            if (this.usedBuiltin(emitter, name)) this.warnings.push(`warning: ${name} has no effect`);
+        }
     }
 
     // ---- modules
