@@ -61,7 +61,7 @@ import {
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
-import { convertPixelsToRGBA8 } from "./texture";
+import { convertPixelsToRGBA8, setTextureImage } from "./texture";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
@@ -860,11 +860,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
                 };
                 ctx.textures.set(DRAWPIXELS_TEX_ID, tex);
             }
-            tex.width = width;
-            tex.height = height;
-            tex.data = rgba;
-            tex.dirty = true;
-            tex.gpuVersion++;
+            setTextureImage(ctx, tex, width, height, GL_RGBA, rgba);
 
             // Build a screen-space quad at raster position.
             // glDrawPixels renders from raster pos rightward and upward.

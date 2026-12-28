@@ -384,7 +384,7 @@ function pushGLDrawCommand(ctx: OpenGLContext, mode: number, vertOffset: number,
 
     // Fold into the previous draw when it is state-identical and its vertices end
     // exactly where ours begin — the concatenated range is the same draw.
-    if (idx > 0 && isMergeableMode(mode) && stream.typeAt(idx - 1) === GLDrawCommandType.DRAW) {
+    if (idx > 0 && isMergeableMode(mode) && stream.typeAt(idx - 1) === GLDrawCommandType.DRAW && !stream.textureChanges.changedAt(idx)) {
         const p = (idx - 1) * CMD_I32;
         if (I[p + CI_VERT_OFFSET] + I[p + CI_VERT_COUNT] * VERT_FLOATS === vertOffset &&
             I[p + CI_VERT_COUNT] % mergePrimStride(mode) === 0 &&

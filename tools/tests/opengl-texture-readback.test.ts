@@ -19,7 +19,7 @@ function fixture() {
     const mem = new Uint8Array(0x8000);
     Mem.bind(() => mem);
     const ctx = {
-        process: {getCurrentMemory: () => mem}, textures: new Map(),
+        process: {getCurrentMemory: () => mem}, textures: new Map(), commands: new GLCommandStream(),
         textureUnits: [createTextureUnit(), createTextureUnit()], activeTextureUnit: 0,
         unpackAlignment: 4, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0,
         packAlignment: 4, packRowLength: 0, packSkipPixels: 0, packSkipRows: 0,
@@ -390,7 +390,7 @@ test('GPU encoder clips the source before offsetting the destination and preserv
     expect(Array.from(uv.slice(64, 68))).toEqual([0, 0.25, 0.75, 0]);
 });
 
-test('same-size redefinition retains the copy generation until the upload boundary', () => {
+test('a new image after a draw leaves the copied one to the commands before it', () => {
     const {ctx, call, upload} = fixture();
     ctx.commands = new GLCommandStream();
     ctx.executor = {gpuCopies: new WeakSet()} as never;
@@ -399,8 +399,10 @@ test('same-size redefinition retains the copy generation until the upload bounda
     const version = ctx.textures.get(11)!.gpuVersion;
     ctx.commands.alloc(GLDrawCommandType.DRAW);
     upload(11, 2, 2, new Array(16).fill(42));
-    expect(ctx.commands.redefinitions).toMatchObject([{at: 2, previous: {id: 11, data: null, gpuVersion: version}}]);
+    const { list, bases } = ctx.commands.textureChanges;
+    expect(list).toMatchObject([{at: 2, id: 11, image: true, object: {data: new Uint8Array(16).fill(42), gpuVersion: version + 1}}]);
+    expect(bases.get(11)).toMatchObject({data: null, gpuVersion: version});
     expect(ctx.textures.get(11)).toMatchObject({dirty: true, gpuVersion: version + 1});
     ctx.commands.reset();
-    expect(ctx.commands.redefinitions).toHaveLength(0);
+    expect(list).toHaveLength(0);
 });

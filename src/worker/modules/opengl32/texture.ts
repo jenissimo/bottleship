@@ -173,6 +173,17 @@ export function applyInternalFormatComponents(data: Uint8Array, internalFormat: 
     }
 }
 
+/** Gives a texture a new image, RGBA8; null is for one that the renderer copies from the framebuffer. */
+export function setTextureImage(
+    ctx: OpenGLContext, tex: GLTextureObject, width: number, height: number, internalFormat: number, data: Uint8Array | null,
+): void {
+    ctx.executor?.gpuCopies?.delete(tex);
+    ctx.commands.textureChanges.define(tex, true, () => {
+        Object.assign(tex, { width, height, internalFormat, data, dirty: data !== null });
+        tex.gpuVersion++;
+    });
+}
+
 export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
     /** @transient(diagnostic counter that limits log output) */
@@ -192,11 +203,20 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         return tex;
     }
 
-    function replaceStorage(tex: GLTextureObject, fromFramebuffer = false): void {
-        const copied = ctx.executor?.gpuCopies?.delete(tex);
-        if (ctx.commands?.count && (copied || (fromFramebuffer && tex.data) || ctx.commands.redefinitions.some(r => r.previous.id === tex.id))) {
-            ctx.commands.redefinitions.push({ at: ctx.commands.count, previous: { ...tex } });
-        }
+    /** The bound texture, if it has an image here and the rectangle has texels, all of them inside of it. */
+    function textureAround(x: number, y: number, width: number, height: number): (GLTextureObject & { data: Uint8Array }) | null {
+        const tex = ctx.textures.get(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+        if (!tex?.data) return null;
+        if (width < 0 || height < 0 || x < 0 || y < 0 || x + width > tex.width || y + height > tex.height) fail(ctx, GL_INVALID_VALUE);
+        else if (width && height) return tex as GLTextureObject & { data: Uint8Array };
+        return null;
+    }
+
+    /** Writes texels that are already reduced to what the format of the texture keeps. */
+    function setTexels(tex: GLTextureObject & { data: Uint8Array }, x: number, y: number, width: number, height: number, rgba: Uint8Array): void {
+        if (width === tex.width && height === tex.height) setTextureImage(ctx, tex, width, height, tex.internalFormat, rgba);
+        else ctx.commands.textureChanges.patch(tex, x, y, width, height, rgba);
+        ctx.frameSnapshot.texUploads++;
     }
 
     function isSupportedTextureTarget(target: number): boolean {
@@ -227,23 +247,16 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         }
 
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
-        const tex = ensureTexture(texId);
-        replaceStorage(tex);
-        tex.width = width;
-        tex.height = texHeight;
-        tex.internalFormat = internalFormat;
-
+        let rgba: Uint8Array;
         if (data !== 0 && imageSize > 0) {
             const mem = ctx.process.getCurrentMemory();
             const end = Math.min(mem.length, data + imageSize);
             const compressed = mem.subarray(data, end);
-            tex.data = decodeOpenGLCompressedTextureToRgba8(compressed, 0, width, texHeight, internalFormat);
+            rgba = decodeOpenGLCompressedTextureToRgba8(compressed, 0, width, texHeight, internalFormat);
         } else {
-            tex.data = new Uint8Array(width * texHeight * 4);
+            rgba = new Uint8Array(width * texHeight * 4);
         }
-
-        tex.dirty = true;
-        tex.gpuVersion++;
+        setTextureImage(ctx, ensureTexture(texId), width, texHeight, internalFormat, rgba);
         ctx.frameSnapshot.texUploads++;
         return 0;
     }
@@ -265,40 +278,20 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const subHeight = target === GL_TEXTURE_1D ? 1 : height;
         const subDepth = target === GL_TEXTURE_3D ? Math.max(1, depth | 0) : 1;
         if (zoffset !== 0 && target === GL_TEXTURE_3D) return 0;
-        if (width <= 0 || subHeight <= 0 || subDepth <= 0) return 0;
+        if (subDepth <= 0) return 0;
         if (!isOpenGLCompressedTextureFormat(format)) {
             ctx.error = GL_INVALID_ENUM;
             return 0;
         }
 
-        const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
         if (data === 0 || imageSize <= 0) return 0;
-        const tex = ctx.textures.get(texId);
-        if (!tex || !tex.data) return 0;
+        const tex = textureAround(xoffset, yoffset, width, subHeight);
+        if (!tex) return 0;
 
         const mem = ctx.process.getCurrentMemory();
         const end = Math.min(mem.length, data + imageSize);
         const compressed = mem.subarray(data, end);
-        const sub = decodeOpenGLCompressedTextureToRgba8(compressed, 0, width, subHeight, format);
-
-        for (let y = 0; y < subHeight; y++) {
-            const dstY = yoffset + y;
-            if (dstY < 0 || dstY >= tex.height) continue;
-            for (let x = 0; x < width; x++) {
-                const dstX = xoffset + x;
-                if (dstX < 0 || dstX >= tex.width) continue;
-                const si = (y * width + x) * 4;
-                const di = (dstY * tex.width + dstX) * 4;
-                tex.data[di] = sub[si];
-                tex.data[di + 1] = sub[si + 1];
-                tex.data[di + 2] = sub[si + 2];
-                tex.data[di + 3] = sub[si + 3];
-            }
-        }
-
-        tex.dirty = true;
-        tex.gpuVersion++;
-        ctx.frameSnapshot.texUploads++;
+        setTexels(tex, xoffset, yoffset, width, subHeight, decodeOpenGLCompressedTextureToRgba8(compressed, 0, width, subHeight, format));
         return 0;
     }
 
@@ -319,6 +312,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         for (let j = 0; j < n; j++) {
             const id = Mem.readUint32(ptr + j * 4)! >>> 0;
             if (id === 0) continue; // the default object is not deletable
+            const tex = ctx.textures.get(id);
+            if (tex) ctx.commands.textureChanges.remove(tex);
             ctx.textures.delete(id);
             for (const unit of ctx.textureUnits) {
                 if (unit.boundTexture === id) unit.boundTexture = 0;
@@ -367,18 +362,14 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
         const tex = ensureTexture(texId);
 
-        replaceStorage(tex);
-        tex.width = width;
-        tex.height = height;
-        tex.internalFormat = internalformat;
-
+        let rgba: Uint8Array;
         if (pixels !== 0 && width > 0 && height > 0) {
             const mem = ctx.process.getCurrentMemory();
-            tex.data = convertPixelsToRGBA8(
+            rgba = convertPixelsToRGBA8(
                 mem, pixels, width, height, format, type,
                 ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
             );
-            applyInternalFormatComponents(tex.data, internalformat);
+            applyInternalFormatComponents(rgba, internalformat);
             ctx.frameSnapshot.texUploads++;
             if (texUploadDiagCount < 8) {
                 const cX = Math.max(0, (width >> 1) - 1);
@@ -389,17 +380,16 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                     LogCategory.SYSTEM,
                     `glTexImage2D tex=${texId} ${width}x${height} fmt=0x${format.toString(16)} type=0x${type.toString(16)} ` +
                     `ptr=0x${pixels.toString(16)} unpack(al=${ctx.unpackAlignment},row=${ctx.unpackRowLength},sx=${ctx.unpackSkipPixels},sy=${ctx.unpackSkipRows}) ` +
-                    `rgba0=[${tex.data[p0]},${tex.data[p0 + 1]},${tex.data[p0 + 2]},${tex.data[p0 + 3]}] ` +
-                    `center=[${tex.data[pc]},${tex.data[pc + 1]},${tex.data[pc + 2]},${tex.data[pc + 3]}]`
+                    `rgba0=[${rgba[p0]},${rgba[p0 + 1]},${rgba[p0 + 2]},${rgba[p0 + 3]}] ` +
+                    `center=[${rgba[pc]},${rgba[pc + 1]},${rgba[pc + 2]},${rgba[pc + 3]}]`
                 );
                 texUploadDiagCount++;
             }
         } else {
-            tex.data = new Uint8Array(width * height * 4);
-            applyInternalFormatComponents(tex.data, internalformat);
+            rgba = new Uint8Array(width * height * 4);
+            applyInternalFormatComponents(rgba, internalformat);
         }
-        tex.dirty = true;
-        tex.gpuVersion++;
+        setTextureImage(ctx, tex, width, height, internalformat, rgba);
         return 0;
     };
 
@@ -416,8 +406,8 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
 
         if (target !== GL_TEXTURE_2D || level !== 0) return 0;
         const texId = boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]);
-        const tex = ctx.textures.get(texId);
-        if (!tex || !tex.data || pixels === 0) return 0;
+        const tex = pixels === 0 ? null : textureAround(xoffset, yoffset, width, height);
+        if (!tex) return 0;
 
         const mem = ctx.process.getCurrentMemory();
         const sub = convertPixelsToRGBA8(
@@ -425,19 +415,7 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
             ctx.unpackAlignment, ctx.unpackRowLength, ctx.unpackSkipPixels, ctx.unpackSkipRows
         );
         applyInternalFormatComponents(sub, tex.internalFormat);
-
-        for (let y = 0; y < height; y++) {
-            for (let x = 0; x < width; x++) {
-                const si = (y * width + x) * 4;
-                const di = ((yoffset + y) * tex.width + (xoffset + x)) * 4;
-                tex.data[di] = sub[si];
-                tex.data[di + 1] = sub[si + 1];
-                tex.data[di + 2] = sub[si + 2];
-                tex.data[di + 3] = sub[si + 3];
-            }
-        }
-        tex.dirty = true;
-        tex.gpuVersion++;
+        setTexels(tex, xoffset, yoffset, width, height, sub);
         if (texUploadDiagCount < 8) {
             const cX = Math.max(0, (width >> 1) - 1);
             const cY = Math.max(0, (height >> 1) - 1);
@@ -529,15 +507,18 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
     function setTextureParameter(target: number, pname: number, value: number | null): 0 {
         if (!isSupportedTextureTarget(target) || value === null) return 0;
         const tex = ensureTexture(boundTextureStorageId(ctx.textureUnits[ctx.activeTextureUnit]));
+        const set = (key: "wrapS" | "wrapT" | "magFilter" | "minFilter" | "maxAnisotropy", value: number): void => {
+            if (tex[key] !== value) ctx.commands.textureChanges.define(tex, false, () => { tex[key] = value; });
+        };
         switch (pname) {
-            case GL_TEXTURE_WRAP_S: tex.wrapS = value | 0; break;
-            case GL_TEXTURE_WRAP_T: tex.wrapT = value | 0; break;
-            case GL_TEXTURE_MAG_FILTER: tex.magFilter = value | 0; break;
-            case GL_TEXTURE_MIN_FILTER: tex.minFilter = value | 0; break;
+            case GL_TEXTURE_WRAP_S: set("wrapS", value | 0); break;
+            case GL_TEXTURE_WRAP_T: set("wrapT", value | 0); break;
+            case GL_TEXTURE_MAG_FILTER: set("magFilter", value | 0); break;
+            case GL_TEXTURE_MIN_FILTER: set("minFilter", value | 0); break;
             case GL_TEXTURE_MAX_ANISOTROPY:
                 if (!(GL_MAX_TEXTURE_MAX_ANISOTROPY in capabilitiesOf(ctx.offer).limits)) break;
                 if (!(value >= 1)) return fail(ctx, GL_INVALID_VALUE);
-                tex.maxAnisotropy = value;
+                set("maxAnisotropy", value);
                 break;
         }
         return 0;
@@ -602,33 +583,19 @@ export function createTextureExports(ctx: OpenGLContext): Record<string, ThunkIm
                 data.set(rgba.subarray(row * cw * 4, (row + 1) * cw * 4), ((row + dy) * width + dx) * 4);
             }
             applyInternalFormatComponents(data, internalFormat);
-            texture.width = width;
-            texture.height = height;
-            texture.internalFormat = internalFormat;
-            texture.data = data;
-            texture.dirty = true;
-            texture.gpuVersion++;
+            setTextureImage(ctx, texture, width, height, internalFormat, data);
         };
         if (replacing && (width === 0 || height === 0)) {
-            replaceStorage(texture);
-            texture.width = width;
-            texture.height = height;
-            texture.internalFormat = internalFormat;
-            texture.data = new Uint8Array(0);
-            texture.dirty = true;
-            texture.gpuVersion++;
+            setTextureImage(ctx, texture, width, height, internalFormat, new Uint8Array(0));
             return 0;
         }
         if (width === 0 || height === 0) return 0;
         if (executor?.gpuCopies && ctx.commands) {
             if (replacing) {
-                if (texture.data || texture.width !== width || texture.height !== height) replaceStorage(texture, true);
-                texture.width = width;
-                texture.height = height;
-                texture.internalFormat = internalFormat;
-                texture.data = null;
-                texture.dirty = false;
-                texture.gpuVersion++;
+                // The copy keeps its own place in the command stream and can go into the same storage.
+                if (texture.data || texture.width !== width || texture.height !== height || texture.internalFormat !== internalFormat) {
+                    setTextureImage(ctx, texture, width, height, internalFormat, null);
+                } else texture.gpuVersion++;
             }
             executor.gpuCopies.add(texture);
             const cmdIdx = ctx.commands.alloc(GLDrawCommandType.COPY_TEX_IMAGE);

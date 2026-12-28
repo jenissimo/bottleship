@@ -2,6 +2,7 @@ import type { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { OpenGLFrameInput } from "../../backends/webgpu/opengl/opengl-types";
 import type { GLWorkExecutorAudit } from "./work-digest";
 import { CMD_I32, CMD_F32, type GLTextureObject, type OpenGLContext } from "./context";
+import { isPatch } from "./texture-changes";
 import { repaintLocalOpenGLSlot, replayOpenGLPacket, type OpenGLPacket, type OpenGLFrameReply } from "./render-packets";
 import { OpenGLBackendExecutor } from "../../backends/webgpu/opengl/opengl-backend-executor";
 import { acquireSplitRenderClient, type SplitRenderClient } from "../../render/split/render-client";
@@ -88,6 +89,12 @@ export class OpenGLRemoteExecutor {
         const vertices = vertArena.slice(0, input.usedVertices);
         const transfer: Transferable[] = [i32.buffer, f32.buffer, vertices.buffer];
         const changed: GLTextureObject[] = [], removed: number[] = [];
+        const { list, bases } = commands.textureChanges;
+        const own = (data: Uint8Array | null, tex: GLTextureObject | undefined): Uint8Array | null => {
+            const mine = data && data === tex?.data ? data.slice() : data;
+            if (mine) transfer.push(mine.buffer);
+            return mine;
+        };
         for (const id of this.textures.keys()) {
             if (!input.textures.has(id)) { this.textures.delete(id); removed.push(id); }
         }
@@ -98,17 +105,25 @@ export class OpenGLRemoteExecutor {
                 old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
                 old.minFilter === tex.minFilter && old.magFilter === tex.magFilter && old.maxAnisotropy === tex.maxAnisotropy) continue;
             this.textures.set(id, { ...tex, dirty: false });
-            const data = tex.data?.slice() ?? null;
-            if (data) transfer.push(data.buffer);
-            changed.push({ ...tex, data });
+            // Every image between the draws goes with the changes, if the worker has or gets the first one.
+            const base = bases.get(id);
+            changed.push({ ...tex, data: base && (base.data || old) ? null : own(tex.data, tex) });
             tex.dirty = false;
         }
+        const textureChanges = list.length ? {
+            bases: new Map([...bases].map(([id, base]) => [id, { ...base, data: own(base.data, input.textures.get(id)) }])),
+            list: list.map(change => {
+                if (isPatch(change)) return { ...change, rgba: own(change.rgba, undefined)! };
+                const { object } = change;
+                return { ...change, object: object && { ...object, data: own(object.data, input.textures.get(change.id)) } };
+            }),
+        } : undefined;
         this.pendingPresentation = !present;
         const resetTextures = this.resetTextures;
         this.resetTextures = false;
         return this.enqueue({ type: "frame", width, height, present, audit: !!audit,
             count: commands.count, i32, f32, vertices, changed, removed, resetTextures,
-            redefinitions: commands.redefinitions.slice() }, transfer).then(raw => {
+            textureChanges }, transfer).then(raw => {
             const reply = raw as OpenGLFrameReply;
             this.renderSpace = reply.space;
             if (audit && reply.audit) Object.assign(audit, reply.audit);

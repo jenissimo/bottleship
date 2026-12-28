@@ -140,7 +140,7 @@ function executorProbe(dropDraw = false) {
     const queue = { submit() { submits++; } };
     const backend = { getDevice: () => device, getQueue: () => queue, getContext: () => ({ canvas: { width: 640, height: 480 }, getCurrentTexture: () => ({ createView: () => ({}) }) }), getFormat: () => 'bgra8unorm' };
     const e = Object.assign(Object.create(OpenGLBackendExecutor.prototype), {
-        backend, offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
+        backend, replacedTextures: [], offscreenView: {}, depthView: {}, uniformBuffer: {}, vertexBuffer: {},
         depthRangeMin: 0, depthRangeMax: 1, getDrawableSize: () => [640, 480], resolveRenderScale: () => 1,
         ensureStaticResources() {}, ensureTargets() {}, pruneTextureCache() {}, ensureUniformCapacity() {}, ensureVertexBufferCapacity() {},
         applyColorSeed() {}, prepareDrawData: () => dropDraw ? null : ({ data: new Float32Array(48), byteLength: 192, vertexCount: 3, topology: 'triangle-list' }),
