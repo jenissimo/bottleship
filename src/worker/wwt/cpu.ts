@@ -12,7 +12,8 @@ import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
-import { hostLearnsCalls, peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
+import { peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
+import { hostImprovesPeAot } from "./pe-aot-thread-count";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -669,7 +670,7 @@ export class WwtCpu {
             // out of the cache key for the current image.
             const profile = defaultFast ? saved.filter(executable) : saved;
             if (this.peAotGeneration !== generation) return;
-            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostLearnsCalls());
+            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostImprovesPeAot());
             this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
             this.callRecorder?.watch(digest, base, base + size);
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
