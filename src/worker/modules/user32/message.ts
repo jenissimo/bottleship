@@ -19,7 +19,7 @@ import type { SaveValue } from '../../savestate/value-codec';
 import { hypercallDataManager } from '../../core/cpu/hypercall-data';
 import { installHook, uninstallHook, getHooksOfType, getNextHookInChain, hasHooksOfType, pushActiveHook, popActiveHook, currentActiveHook, WH_KEYBOARD, WH_GETMESSAGE, WH_CBT, HC_ACTION, HC_NOREMOVE } from './hooks';
 import { isSentinelWndProc } from './dialog';
-import { guestWndProcOf } from './window-guest';
+import { guestWndProcOf, sendToPlainDialog } from './window-guest';
 import { applyDefaultSetText, handleSystemControlMessage, isContentChangingMessage } from './dialog-control-messages';
 import type { Message } from '../../runtime/windowing/message-queue';
 import { WM_DISPLAYCHANGE } from '../../runtime/windowing/window-manager';
@@ -28,7 +28,7 @@ import { tryRichEditStreamMessage } from './rich-edit-stream';
 import { eraseControlOverlayRect, repaintDialogAfterContentChange } from './dialog-paint';
 import { handleAnimateMessage } from './animate-control';
 import { handleMciWndMessage } from '../msvfw32-mciwnd';
-import { windows, buttonCheckStates, registerWindowTimerKiller, registerRemovedTimerHook, finalizeWindowDestroy, getAbsoluteWindowPosition, getWindowByHandle, isEffectivelyVisible } from './shared-state';
+import { windows, buttonCheckStates, registerWindowTimerKiller, registerRemovedTimerHook, getAbsoluteWindowPosition, getWindowByHandle, isEffectivelyVisible } from './shared-state';
 import { clearWindowUpdate, hasPendingUpdate, validateWindow } from './paint-region';
 import { translateKeyMessage } from './translate-message';
 import { repaintChildControls, isButtonSystemControl, hitTestSystemControlAtClient } from './controls';
@@ -1917,12 +1917,6 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                 }
             }
 
-            // WM_NCDESTROY is the last message a window receives; once it has been
-            // delivered to the wndProc (so MFC's OnNcDestroy detaches the CWnd), the
-            // window is finalized (removed from the maps). See window.ts DestroyWindow
-            // (deferred-destroy).
-            const WM_NCDESTROY = 0x0082;
-
             const window = getWindowByHandle(hwnd);
             // The BUTTON class proc's WM_PAINT: a BS_OWNERDRAW button is drawn by ONE
             // WM_DRAWITEM to its parent (Wine button.c OB_Paint), which is a guest
@@ -1962,15 +1956,14 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                 if (isContentChangingMessage(window, message)) {
                     repaintDialogAfterContentChange(window.parent ?? hwnd);
                 }
-                if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
                 return { value: result >>> 0, stackCleanup: 4 };
             }
             if (window && window.wndProc) {
                 // Sentinel WndProc: system control, handle in JS — do NOT call into x86
-                if (isSentinelWndProc(window.wndProc)) {
-                    if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
-                    return { value: 0, stackCleanup: 4 };
-                }
+                if (isSentinelWndProc(window.wndProc)) return { value: 0, stackCleanup: 4 };
+
+                const dialog = sendToPlainDialog(ctx, window, message, wParam, lParam, 'DispatchMessage', 4);
+                if (dialog !== undefined) return dialog;
 
                 // Win32 contract: DispatchMessage returns the LRESULT produced by WndProc.
                 // Re-enter the guest WndProc via the shared suspended-thunk mechanism so
@@ -1982,20 +1975,12 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
                     ctx, mem, window.wndProc, hwnd, message, wParam, lParam,
                     4, 'DispatchMessageW',
                     (wndRet: number): number | null => {
-                        // Finalize a deferred-destroy window only after its wndProc has
-                        // processed WM_NCDESTROY (MFC OnNcDestroy → detach).
-                        if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
                         if (subclassedPaint) finishSubclassedControlPaint(hwnd, mem);
                         return wndRet >>> 0;
                     },
                 );
                 if (dispatchResult) return dispatchResult;
             }
-
-            // Window has no wndProc (or was already gone) — no guest delivery happens, so
-            // finalize a deferred-destroy window here instead of waiting for a wndProc that
-            // will never run.
-            if (message === WM_NCDESTROY) finalizeWindowDestroy(hwnd);
         }
 
         maybeLogTimerDiag();
@@ -2233,6 +2218,8 @@ export function createMessageExports(): Record<string, ThunkImplementation> {
             // with 4 args → 16 bytes of stack cleanup. The WndProc's return value becomes the
             // SendMessage LRESULT.
             if (allowGuestDispatch && targetWindow.wndProc && !isSentinelWndProc(targetWindow.wndProc)) {
+                const dialog = sendToPlainDialog(ctx, targetWindow, msg, wParam, lParam, 'SendMessage', 16);
+                if (dialog !== undefined) return dialog;
                 const dispatchResult = invokeGuestWndProcSync(
                     ctx, mem, targetWindow.wndProc, hWnd, msg, wParam, lParam,
                     16, 'SendMessageW',
