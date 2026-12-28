@@ -334,7 +334,7 @@ describe("Win64 DXGI ResizeBuffers", () => {
         resize.hr = 0;
         expect(method(swap, 13, 1n, 88n, 0n, 87n, 0n)).toBe(0);
         expect(resize.calls[0][0]).toBe(resize.calls[1][0]);
-        expect(resize.calls[1][1]).toEqual({ api: 110, width: 88, height: 66, format: 87 });
+        expect(resize.calls[1][1]).toEqual({ api: 110, hwnd: 0x1_12345678n, width: 88, height: 66, format: 87 });
         expect(h.stats.liveObjects).toBe(before - 1);
         method(context, 89, 1n, h.out, 0n);
         expect(m.u64(h.out)).toBe(0n);
@@ -384,7 +384,7 @@ describe("Win64 DXGI and D3D COM calls", () => {
         expect(method(swap, 8, 5n, 0n)).toBe(0x887a0001);
         expect(h.frames.length).toBe(0);
         expect(method(swap, 8, 1n, 0n)).toBe(0);
-        expect(h.frames).toEqual([{ api, width: 80, height: 56, format: 28 }]);
+        expect(h.frames).toEqual([{ api, hwnd: 0x1_12345678n, width: 80, height: 56, format: 28 }]);
         method(swap, 2);
         method(device, 2);
         method(view, 7, out);

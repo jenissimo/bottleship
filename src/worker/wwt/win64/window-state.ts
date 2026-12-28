@@ -3,6 +3,7 @@ import { EmulatorConfig, encodeAnsiString } from "../../core/emulator-config-man
 import { getVirtualScreenRect } from "../../modules/user32/shared-state";
 import { getWindowFrameMetrics } from "../../modules/user32/window-geometry";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
+import { managedClientOrigin } from "../../runtime/windowing/client-origin";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Desktop } from "./desktop";
 import type { Win64Machine } from "./machine";
@@ -39,6 +40,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         if (menu) menus.add(hwnd);
         const win = windows.getWindow(hwnd)!;
         layout(win, box);
+        desktop.refreshHostView?.();
         if (win.title && !(win.style & WS_CHILD)) desktop.notifyWindowTitle?.(win.title, "CreateWindowEx", win.visible);
     }
     function drop(hwnd: number) { menus.delete(hwnd); normal.delete(hwnd); outer.delete(hwnd); }
@@ -72,6 +74,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         }
     }
     function changed(win: WindowObject, before: Box, force: boolean, events: Event[], paint = true) {
+        desktop.refreshHostView?.();
         const { x, y, w, h } = win.rect;
         const resized = before.w !== w || before.h !== h;
         if (resized || force) {
@@ -86,16 +89,8 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         view.setInt32(0, box.x, true); view.setInt32(4, box.y, true);
         view.setInt32(8, box.x + box.w, true); view.setInt32(12, box.y + box.h, true);
     }
-    function origin(win: WindowObject) {
-        let { x, y } = win.rect;
-        while (win.style & WS_CHILD) {
-            const parent = windows.getWindow(win.parent);
-            if (!parent) break;
-            x += parent.rect.x; y += parent.rect.y;
-            win = parent;
-        }
-        return { x, y };
-    }
+    const pointOrigin = { x: 0, y: 0 };
+    const origin = (win: WindowObject) => managedClientOrigin(windows, win, pointOrigin);
     user("GetSystemMetrics", c => {
         const index = c.i32(0);
         const metric = systemMetricForDpi(index, 96);
@@ -181,6 +176,7 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
         win.style >>>= 0;
         if (cmd && cmd !== 4 && cmd !== 6 && cmd !== 7 && cmd !== 8 && cmd !== 11) activate(win, events);
         if (cmd) changed(win, before, !visible || oldStyle !== win.style, events);
+        else desktop.refreshHostView?.();
         return notify(events, +visible);
     });
     user("SetWindowPos", c => {
@@ -240,7 +236,10 @@ export function installWindowState(machine: Win64Machine, desktop: Desktop, send
             const previous = win[field];
             if (set) {
                 win[field] = c.u32(2);
-                if (index === -16) win.visible = !!(win.style & WS_VISIBLE);
+                if (index === -16) {
+                    win.visible = !!(win.style & WS_VISIBLE);
+                    desktop.refreshHostView?.();
+                }
             }
             return previous;
         });

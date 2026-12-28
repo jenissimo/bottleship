@@ -30,7 +30,6 @@ import type { CallbackForensicState } from "../core/thunking/callback-manager";
 import type { Win64Process } from "../wwt/win64/process";
 
 type Win64Status = ReturnType<Win64Process["status"]>;
-export const win64Report: { read?: () => Win64Status | null } = {};
 
 const hx = (v: number) => "0x" + (v >>> 0).toString(16);
 
@@ -330,7 +329,7 @@ function buildAwaitingInput(threads: ReturnType<typeof serializeThreads>): Await
 
 /** Build the harness-grade incident report while guest state is still live. */
 export function buildHarnessReport(esp?: number): HarnessReport {
-    const win64 = win64Report.read?.();
+    const win64 = sys().guests.amd64?.status();
     const d = win64 ? undefined : proc()?.dispatcher as {
         getGuestCallStack?: (e?: number) => {
             esp: number; lastThunk: string; recent: string[];

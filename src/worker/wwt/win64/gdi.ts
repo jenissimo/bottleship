@@ -1,4 +1,5 @@
 import { getCurrentScreenMode } from "../../modules/user32/system";
+import { managedClientOrigin } from "../../runtime/windowing/client-origin";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Desktop } from "./desktop";
 import type { Win64Machine } from "./machine";
@@ -18,7 +19,8 @@ export function installWindowGdi(machine: Win64Machine, desktop: Desktop) {
     const dcs = new Map<number, DC>(), bitmaps = new Map<number, Bitmap>();
     const owned = new Map<number, number>();
     let next = 0x01000000;
-    let screen: OffscreenCanvas | undefined, image: ImageData | undefined;
+    const origin = { x: 0, y: 0 };
+    let image: ImageData | undefined;
 
     imports.define("user32.dll", "GetDC", c => {
         const hwnd = c.u32(0);
@@ -127,10 +129,8 @@ export function installWindowGdi(machine: Win64Machine, desktop: Desktop) {
         x += left; y += top; sx += left; sy += top;
         const input = memory.bytes(src.bits, src.stride * src.height);
         if (!dst) {
-            if (typeof OffscreenCanvas === "undefined") return false;
-            if (!screen || screen.width !== display!.width || screen.height !== display!.height) {
-                screen = new OffscreenCanvas(display!.width, display!.height);
-            }
+            if (win && !win.visible) return true;
+            if (!desktop.gdiContext || typeof ImageData === "undefined") return false;
             if (!image || image.width !== width || image.height !== height) image = new ImageData(width, height);
         }
         const output = dst ? memory.bytes(dst.bits, dst.stride * dst.height, WRITE) : image!.data;
@@ -153,13 +153,17 @@ export function installWindowGdi(machine: Win64Machine, desktop: Desktop) {
             }
         }
         if (dst) return true;
-        const context = screen!.getContext("2d"), render = desktop.services?.render, backend = render?.getBackend();
-        if (!context || !backend || !render) return false;
-        context.putImageData(image!, x + (win?.rect.x ?? 0), y + (win?.rect.y ?? 0));
-        if (!win || win.visible) {
-            backend.composite(screen!, !render.getActive());
-            render.notifyPresent("gdi");
+        const overlay = desktop.gdiContext!;
+        if (!overlay.getOverlayCtx()) overlay.resizeOverlay(display!.width, display!.height);
+        const context = overlay.getOverlayCtx();
+        if (!context) return false;
+        if (win) {
+            managedClientOrigin(desktop.windowManager, win, origin);
+            x += origin.x;
+            y += origin.y;
         }
+        context.putImageData(image!, x, y);
+        overlay.setOverlayDirty(true);
         return true;
     }
     gdi("BitBlt", c => {
@@ -190,7 +194,7 @@ export function installWindowGdi(machine: Win64Machine, desktop: Desktop) {
     function dispose() {
         for (const bitmap of bitmaps.values()) memory.free(bitmap.bits);
         owned.clear(); dcs.clear(); bitmaps.clear();
-        screen = undefined; image = undefined;
+        image = undefined;
     }
     return { drop, dispose };
 }

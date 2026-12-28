@@ -41,6 +41,7 @@ import {
     simdSnapshot,
 } from '../fpu-helper';
 import { TimerWheel } from './timer-wheel';
+import { ReadyQueue } from './ready-queue';
 import { completeWait } from './wait-completion';
 import { dispatchThreadApcs } from './apc-dispatch';
 import { SyncObjectManager, recordSyncEvent } from './sync-objects';
@@ -260,7 +261,12 @@ export class Scheduler {
     private stackSpanIndex: Array<{ base: number; top: number }> | null = null;
     private currentThreadId: number | null = null;
     private nextThreadId = 1;
-    private runQueue: number[] = [];
+    private readonly ready = new ReadyQueue<Thread>(id => {
+        const thread = this.threads.get(id);
+        return this.isRunnable(thread) ? thread : undefined;
+    }, thread => this.effectivePriority(thread));
+    private get runQueue(): number[] { return this.ready.ids; }
+    private set runQueue(ids: number[]) { this.ready.ids = ids; }
 
     // TLS
     private tlsSlots = new Set<number>();
@@ -1264,13 +1270,7 @@ export class Scheduler {
 
     /** True when a READY thread other than `excludeId` has a current priority >= `floor`. */
     private hasReadyAtOrAbove(floor: number, excludeId: number): boolean {
-        for (let i = 0; i < this.runQueue.length; i++) {
-            const id = this.runQueue[i];
-            if (id === excludeId) continue;
-            const t = this.threads.get(id);
-            if (this.isRunnable(t) && this.effectivePriority(t) >= floor) return true;
-        }
-        return false;
+        return this.ready.hasPeer(floor, excludeId);
     }
 
     /** KiQuantumEnd: the starvation boost ends with its quantum, a wait boost decays by one,
@@ -6405,36 +6405,12 @@ export class Scheduler {
             }
         }
 
-        // Prefer a different thread than excludeId: the highest priority, FIFO among equals.
-        // NT dispatches a readied TIME_CRITICAL audio thread ahead of the normal-priority
-        // threads queued before it; a latency-sensitive pump depends on exactly that.
         const byPriority = !(globalThis as { __noPriorityPick?: boolean }).__noPriorityPick;
-        let best: Thread | null = null;
-        for (let i = 0; i < this.runQueue.length; i++) {
-            const id = this.runQueue[i];
-            if (id !== excludeId) {
-                const t = this.threads.get(id);
-                if (!this.isRunnable(t) || this.effectivePriority(t) < floor) continue;
-                if (!byPriority) return t;
-                if (!best || this.effectivePriority(t) > this.effectivePriority(best)) best = t;
-            }
-        }
-        if (best) return best;
-
-        // No different thread — return any ready thread
-        for (let i = 0; i < this.runQueue.length; i++) {
-            const t = this.threads.get(this.runQueue[i]);
-            if (this.isRunnable(t)) return t;
-        }
-
-        return null;
+        return this.ready.pick(excludeId, floor, byPriority);
     }
 
     private removeFromRunQueue(threadId: number): void {
-        const idx = this.runQueue.indexOf(threadId);
-        if (idx < 0) return;
-        this.runQueue.splice(idx, 1);
-        this.publishRunnablePeers();
+        if (this.ready.remove(threadId)) this.publishRunnablePeers();
     }
 
     /** Queues a READY thread once; `first` moves it to the head. */
@@ -6444,10 +6420,7 @@ export class Scheduler {
     }
 
     private queueReady(threadId: number, first: boolean): void {
-        if (first) this.removeFromRunQueue(threadId);
-        else if (this.runQueue.includes(threadId)) return;
-        if (first) this.runQueue.unshift(threadId); else this.runQueue.push(threadId);
-        this.publishRunnablePeers();
+        if (this.ready.enqueue(threadId, first)) this.publishRunnablePeers();
     }
 
     /** The WASM Sleep(0) handler answers without a yield while this says nobody is ready. */

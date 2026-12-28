@@ -28,7 +28,9 @@ export default function ExitOverlay({ exitInfo, errorMessage, gameName, onDismis
             <div id="game-exit-title" className={s["app__exit-title"]}>{exitInfo.crashed ? "The game crashed" : "Game exited"}</div>
             <div className={s["app__exit-sub"]}>
               {exitInfo.crashed
-                ? `${exitInfo.fault?.reason || "Unhandled access violation"}${exitInfo.fault ? ` — EIP 0x${(exitInfo.fault.eip >>> 0).toString(16)}, address 0x${(exitInfo.fault.faultAddr >>> 0).toString(16)}` : ""}.`
+                ? exitInfo.fault?.win64
+                  ? `${exitInfo.fault.reason} — RIP ${exitInfo.fault.win64.rip}, thread T${exitInfo.fault.win64.tid}.`
+                  : `${exitInfo.fault?.reason || "Unhandled access violation"}${exitInfo.fault ? ` — EIP 0x${(exitInfo.fault.eip >>> 0).toString(16)}, address 0x${(exitInfo.fault.faultAddr >>> 0).toString(16)}` : ""}.`
                 : exitInfo.code === 0
                   ? "The process called ExitProcess (code 0)."
                   : `The process exited with code ${exitInfo.code}.`}

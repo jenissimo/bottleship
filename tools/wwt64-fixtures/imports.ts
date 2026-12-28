@@ -4,6 +4,7 @@ import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Runtime } from "../../src/worker/wwt/win64/runtime";
 import type { System } from "../../src/worker/core/system";
+import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { mapPe64 } from "../../src/worker/wwt/win64/pe64";
 
 // Resolve the real export tables without executing the guest or touching host services.
@@ -17,7 +18,8 @@ for (const path of process.argv.slice(2)) {
     const file = await Bun.file(path).bytes();
     const mapped = mapPe64(file);
     const machine = new Win64Machine(compiler, { memory64: false, guestMiB: 16 });
-    const system = new Proxy({} as System, { get: () => unavailable() });
+    const fileSystem = new VirtualFileSystem();
+    const system = new Proxy({} as System, { get: (_, key) => key === "fileSystem" ? fileSystem : unavailable() });
     const runtime = installWin64Runtime(machine, system, unavailable(), file, path, () => {});
     const missing = new Map<string, (string | number)[]>();
     let resolved = 0;

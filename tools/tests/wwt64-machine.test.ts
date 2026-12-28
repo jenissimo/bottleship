@@ -180,6 +180,35 @@ for (const memory64 of hasMemory64() ? [false, true] : [false]) {
             expect(m.invoke()).toBe(0x23060n);
         });
 
+        test("scheduled TLS attach may park in an import before the first instruction of main", async () => {
+            const m = machine();
+            let attached = 0;
+            m.imports.define("d3d11.dll", "D3D11CreateDevice", call => {
+                expect(call.arg(0)).toBe(low);
+                expect(call.arg(1)).toBe(1n);
+                ++attached;
+                m.suspendAsync(Promise.resolve(0));
+            });
+            const file = program([0xb8, 37, 0, 0, 0, 0xc3]);
+            const v = new DataView(file.buffer, file.byteOffset);
+            v.setUint32(DIR + 9 * 8, 0x3100, true);
+            v.setUint32(DIR + 9 * 8 + 4, 40, true);
+            for (const [i, rva] of [0x3140, 0x3144, 0x3148, 0x3150].entries()) {
+                v.setBigUint64(0x500 + 8 * i, low + BigInt(rva), true);
+            }
+            v.setBigUint64(0x550, low + 0x1060n, true);
+            file.set([0xff, 0x25, 0xfa, 0x1f, 0, 0], TEXT + 0x60); // jmp [IAT]
+            m.load(file, undefined, "scheduled");
+            expect(attached).toBe(0);
+            const edge = m.runSlice();
+            if (edge.kind !== "async") throw new Error(edge.kind);
+            expect(await edge.work).toBe(0);
+            m.call.setReg(0, 0n);
+            expect(m.runSlice()).toEqual({ kind: "exit", exitCode: 37 });
+            expect(m.call.frames).toHaveLength(0);
+            expect(attached).toBe(1);
+        });
+
         test("initializes a static TLS template before calling its process attach callback", () => {
             const m = machine();
             m.imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);

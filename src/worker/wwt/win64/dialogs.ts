@@ -68,7 +68,8 @@ export function installWindowDialogs(machine: Win64Machine, desktop: Desktop, te
         const { port1: port, port2 } = new MessageChannel();
         machine.suspendAsync(new Promise<number>(resolve => {
             function finish(result: number) {
-                pending.delete(cancel);
+                if (!pending.delete(cancel)) return;
+                port.onmessage = null;
                 port.postMessage({ close: true });
                 port.close();
                 resolve(result);

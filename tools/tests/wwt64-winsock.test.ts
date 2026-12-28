@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { System } from "../../src/worker/core/system";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
 import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Heap } from "../../src/worker/wwt/win64/heap";
@@ -15,7 +14,13 @@ function harness() {
     const { memory, call, imports } = machine;
     const heap = new Win64Heap(machine);
     const handles = new Win64Handles();
-    installWin64Winsock(machine, {} as System, handles, heap);
+    const deadlines = new Map<number, () => void>();
+    const network = installWin64Winsock(machine, {
+        deadline(ms, expire) {
+            deadlines.set(ms, expire);
+            return () => { deadlines.delete(ms); };
+        },
+    }, handles, heap);
     const stack = memory.allocate(65536) + 65536n;
     call.setGs(memory.allocate(4096));
     const startup = memory.allocate(4096), addr = startup + 512n, len = addr + 64n, output = addr + 128n;
@@ -36,7 +41,7 @@ function harness() {
         if (!work) return Promise.resolve(call.reg(0));
         return work.then(value => typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt((value ?? 0) >>> 0));
     }
-    return { api, memory, startup, addr, len, output, string, handles, heap };
+    return { api, memory, startup, addr, len, output, string, handles, heap, deadlines, network };
 }
 
 describe("WWT Win64 Winsock", () => {
@@ -104,7 +109,7 @@ describe("WWT Win64 Winsock", () => {
     });
 
     test("a real virtual TCP connection wakes select and recv, handles EOF and nonblocking polling", async () => {
-        const { api, memory, startup, addr, len, output, string } = harness();
+        const { api, memory, startup, addr, len, output, string, deadlines } = harness();
         await api("WSAStartup", 0x202n, startup);
         memory.set32(len, 16);
         expect(await api("WSAStringToAddressA", string("127.0.0.1:31234"), 2n, 0n, addr, len)).toBe(0n);
@@ -123,9 +128,16 @@ describe("WWT Win64 Winsock", () => {
         expect(memory.u32(readset)).toBe(0);
         memory.set32(readset, 1);
         memory.set32(timeout, 1);
+        const expires = api("select", 0n, readset, 0n, 0n, timeout);
+        expect(deadlines.has(1000)).toBe(true);
+        deadlines.get(1000)!();
+        expect(await expires).toBe(0n);
+        expect(memory.u32(readset)).toBe(0);
+        memory.set32(readset, 1);
         const waiting = api("select", 0n, readset, 0n, 0n, timeout);
         expect(await api("send", client, string("hello"), 5n, 0n)).toBe(5n);
         expect(await waiting).toBe(1n);
+        expect(deadlines.size).toBe(0);
         expect(memory.u32(readset + 4n)).toBe(0xabcd);
         expect(memory.u64(readset + 8n)).toBe(other);
         expect(await api("ioctlsocket", other, 0x4004667fn, len)).toBe(0n);

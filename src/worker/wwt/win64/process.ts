@@ -1,94 +1,22 @@
-import type { D3D1xTarget } from "../../backends/d3d1x/commands";
-import { DxbcTranslator } from "../../backends/d3d1x/translator";
-import { D3D1xWebGpu } from "../../backends/d3d1x/webgpu";
-import { WebGPUBackend } from "../../backends/webgpu/webgpu-backend";
 import type { System } from "../../core/system";
-import type { RenderActive, RenderService } from "../../runtime/runtime-services";
+import { GuestTick } from "../../core/host-task";
+import { TimeService } from "../../runtime/time";
+import { Win64Presenter } from "./presenter";
+import { Win64AccessViolation } from "./memory";
 import { WWT_ABI11_SHA256 } from "../cpu-provider";
 import { WwtCompiler } from "../translator";
 import { debugOutputRing } from "../../core/diagnostics/debug-output-ring";
 import { Win64Machine } from "./machine";
 import { installWin64Runtime } from "./runtime";
 
-const DXGI_ERROR_DEVICE_REMOVED = 0x887a0005;
 const hex = (n: bigint) => "0x" + n.toString(16);
 
-class Win64Presenter extends D3D1xWebGpu implements RenderActive {
-    readonly suppressGdiOverlay = true;
-    private lastDraws = 0;
-    private submitted = 0;
-    onPresented?: (interval: number) => void;
-    api = 0;
-    constructor(private readonly backend: WebGPUBackend, private readonly render: RenderService,
-        private readonly gpu: GPUDevice, compiler: DxbcTranslator) {
-        super(gpu, compiler);
-    }
-
-    override present(target: D3D1xTarget, interval: number, flags: number) {
-        if (this.gpu !== this.backend.getDevice() || !this.backend.isDeviceUsable()) return DXGI_ERROR_DEVICE_REMOVED;
-        const result = super.present(target, interval, flags);
-        if (result || (flags & 1)) return result;
-        if (!this.presented) return DXGI_ERROR_DEVICE_REMOVED;
-        this.api = target.api;
-        this.lastDraws = this.stats.submittedDraws - this.submitted;
-        this.submitted = this.stats.submittedDraws;
-        this.render.setActive(this);
-        if (!this.blit()) return DXGI_ERROR_DEVICE_REMOVED;
-        this.render.notifyPresent(target.api === 110 ? "d3d11" : target.api === 101 ? "d3d10_1" : "d3d10");
-        this.onPresented?.(interval);
-        return 0;
-    }
-
-    private blit(): boolean {
-        if (!this.presented || !this.backend.isDeviceUsable()) return false;
-        const { texture, view } = this.presented;
-        this.backend.ensureCanvasConfigured();
-        const context = this.backend.getContext();
-        if (!context) return false;
-        const target = context.getCurrentTexture();
-        const { width, height } = target;
-        const encoder = this.gpu.createCommandEncoder();
-        this.backend.drawTexture(view, target.createView(), encoder, true, width, height,
-            { r: 0, g: 0, b: 0, a: 1 }, undefined,
-            { srcW: texture.width, srcH: texture.height, outW: width, outH: height, toCanvas: true, clientPlane: true });
-        this.gpu.queue.submit([encoder.finish()]);
-        return true;
-    }
-
-    getCounters() { return { ...this.stats, api: this.api }; }
-    getLastPresentDrawCount(): number { return this.lastDraws; }
-    repaintLastFrame(): void {
-        if (this.blit()) this.backend.mirrorPresentedFrame();
-    }
-
-    async captureFrame() {
-        const blob = await this.render.captureScreen();
-        if (!blob) throw new Error("No Win64 frame on the canvas");
-        return blob;
-    }
-
-    async capturePresentedLayer() {
-        const texture = this.presented?.texture;
-        if (!texture) return null;
-        const { width, height } = texture;
-        const data = await this.readback();
-        const canvas = new OffscreenCanvas(width, height);
-        const ctx = canvas.getContext("2d")!;
-        const image = ctx.createImageData(width, height);
-        image.data.set(data);
-        ctx.putImageData(image, 0, 0);
-        return canvas.convertToBlob();
-    }
-
-    override dispose() {
-        if (this.render.getActive() === this) this.render.setActive(null);
-        super.dispose();
-    }
-}
-
-/** The outer worker owns full game switching. Only this process schedules the live AMD64 register file. */
 export class Win64Process {
-    private timer?: ReturnType<typeof setTimeout>;
+    private readonly clock = TimeService.getInstance();
+    private readonly tick = new GuestTick(() => { void this.run(); });
+    private detachClock?: () => void;
+    private restoreVirtual = false;
+    private faultAddress?: string;
     private paused = true;
     private exiting = false;
     private ended = false;
@@ -99,32 +27,24 @@ export class Win64Process {
     private faultResources?: { threads: ReturnType<Win64Process["runtime"]["threads"]["snapshot"]>; handles: number };
     private trace?: { frames: { rip: string; rsp: string }[]; reason?: string };
     private readonly runtime: ReturnType<typeof installWin64Runtime>;
-    private readonly entry: bigint;
+    private entry = 0n;
     private slices = 0;
 
     static async load(system: System, file: Uint8Array, guestMiB: number): Promise<Win64Process> {
-        const backend = system.services.render.getBackend();
-        if (!(backend instanceof WebGPUBackend) || backend.kind !== "webgpu" || !await backend.whenDeviceReady()) {
-            throw new Error("Win64 Direct3D requires WebGPU");
-        }
-        const [compiler, shader] = await Promise.all([
-            WwtCompiler.load("/wwt-provider/wwt_abi11.wasm", "fast"),
-            fetch("/wwt-dxbc.wasm").then(async r => {
-                if (!r.ok) throw new Error(`DXBC compiler HTTP ${r.status}`);
-                return WebAssembly.compile(await r.arrayBuffer());
-            }),
-        ]);
+        const compiler = await WwtCompiler.load("/wwt-provider/wwt_abi11.wasm", "fast");
         if (compiler.cacheId !== WWT_ABI11_SHA256) throw new Error("Unexpected Win64 WWT provider");
-        const device = backend.getDevice();
-        if (!device) throw new Error("Win64 WebGPU device lost during load");
         const machine = new Win64Machine(compiler, { guestMiB, maxPolls: 4096 });
-        const screen = new Win64Presenter(backend, system.services.render, device, new DxbcTranslator(shader));
+        const screen = new Win64Presenter(system);
+        let process: Win64Process | undefined;
         try {
-            const process = new Win64Process(system, machine, screen, file);
-            screen.onFailure = error => process.fail(error);
+            process = new Win64Process(system, machine, screen, file);
+            system.guests.enter(process);
+            process.start(file);
             return process;
         } catch (error) {
-            screen.dispose();
+            if (process && system.guests.amd64 === process) await system.guests.close();
+            else if (process) process.dispose();
+            else screen.dispose();
             throw error;
         }
     }
@@ -132,25 +52,33 @@ export class Win64Process {
     private constructor(private readonly system: System, private readonly machine: Win64Machine,
         private readonly screen: Win64Presenter, file: Uint8Array) {
         this.runtime = installWin64Runtime(machine, system, screen, file, system.executablePath, this.wake);
-        try {
-            this.entry = machine.load(file);
-            let last = 0;
-            screen.onPresented = interval => {
-                const now = performance.now();
-                last = interval ? Math.max(now, last + interval * 1000 / 60) : now;
-                machine.suspend({ kind: "sleep", milliseconds: last - now });
-            };
-        } catch (error) {
-            this.runtime.dispose();
-            throw error;
-        }
+        screen.onFailure = error => this.fail(error);
     }
+
+    private start(file: Uint8Array): void {
+        // TLS callbacks already see this session's TID, GS and time source.
+        this.restoreVirtual = this.clock.isVirtualTimeActive();
+        this.clock.useWallTime();
+        this.detachClock = this.clock.onClockChange(this.wake);
+        this.entry = this.machine.load(file, undefined, "scheduled");
+        let last = 0;
+        this.screen.onPresented = interval => {
+            const now = this.clock.nowMs();
+            last = interval ? Math.max(now, last + interval * 1000 / 60) : now;
+            this.machine.suspend({ kind: "sleep", milliseconds: last - now });
+        };
+    }
+
+    currentThreadId(): number { return this.machine.activeContext.tid; }
+    get quit() { return this.runtime.desktop.quit; }
+    drainFiles(): Promise<void> { return this.runtime.drainFiles(); }
 
     status() {
         const registers = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
             "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
         return {
             architecture: "amd64", memory64: this.machine.memory64, entry: hex(this.entry),
+            tid: this.currentThreadId(), rip: hex(this.machine.instructionPointer), faultAddress: this.faultAddress,
             resume: hex(this.machine.resumeAddress), rsp: hex(this.machine.call.rsp), slices: this.slices,
             paused: this.paused, ended: this.ended, exitCode: this.exitCode, fault: this.fault,
             cpu: { ...this.machine.stats }, desktop: { ...this.runtime.desktop.stats },
@@ -166,8 +94,7 @@ export class Win64Process {
 
     pause() {
         this.paused = true;
-        if (this.timer !== undefined) clearTimeout(this.timer);
-        this.timer = undefined;
+        this.tick.cancel();
     }
 
     resume() {
@@ -178,22 +105,18 @@ export class Win64Process {
 
     private readonly wake = () => {
         if (this.disposed || this.ended || this.exiting) return;
-        if (this.timer !== undefined) clearTimeout(this.timer);
-        this.timer = undefined;
         this.waitUntil = 0;
         this.schedule();
     };
 
     private schedule() {
-        if (this.paused || this.ended || this.disposed || this.waitUntil === Infinity) return;
-        const delay = Math.min(0x7fffffff, Math.max(0, Math.ceil(this.waitUntil - performance.now())));
-        this.timer = setTimeout(this.run, delay);
+        if (this.paused || this.ended || this.disposed) return;
+        this.tick.schedule(this.waitUntil - this.clock.nowMs(), this.clock.getMode() === "manual");
     }
 
     private readonly run = async () => {
-        this.timer = undefined;
         if (this.paused || this.ended || this.disposed) return;
-        if (this.waitUntil > performance.now()) return this.schedule();
+        if (this.waitUntil > this.clock.nowMs()) return this.schedule();
         try {
             ++this.slices;
             const edge = this.screen.withValidation(() => this.runtime.threads.run());
@@ -209,7 +132,7 @@ export class Win64Process {
                 this.system.postProcessExitWhenDurable({ exitCode: edge.exitCode, crashed: false });
                 return;
             }
-            this.waitUntil = edge.milliseconds === 0xffffffff ? Infinity : performance.now() + edge.milliseconds;
+            this.waitUntil = edge.milliseconds === 0xffffffff ? Infinity : this.clock.nowMs() + edge.milliseconds;
             this.schedule();
         } catch (error) {
             this.fail(error);
@@ -220,6 +143,7 @@ export class Win64Process {
         if (this.disposed || this.ended) return;
         this.ended = true;
         this.pause();
+        if (error instanceof Win64AccessViolation) this.faultAddress = hex(error.address);
         this.fault = error instanceof Error ? error.message : String(error);
         try {
             const stack = this.machine.faultStack();
@@ -231,12 +155,14 @@ export class Win64Process {
         }
         const trace = this.trace?.frames.map(f => f.rip).join(" ← ");
         this.faultResources = { threads: this.runtime.threads.snapshot(), handles: this.runtime.handles.count };
-        this.runtime.dispose();
         this.system.reportGuestCrash({ reason: `Win64: ${this.fault}${trace ? " at " + trace : ""}`, eip: 0, threadId: this.machine.activeContext.tid });
     }
 
     dispose() {
+        if (this.disposed) return;
         this.disposed = true;
+        this.detachClock?.();
+        if (this.restoreVirtual) this.clock.enableVirtualTime();
         this.pause();
         this.runtime.dispose();
         this.screen.dispose();

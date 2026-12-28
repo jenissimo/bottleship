@@ -16,11 +16,14 @@ const STYLE = 0xcf0000n;
 function harness(cursorReply = 0n) {
     const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64: false });
     const { call, memory, imports } = machine;
-    const windows = new WindowManager(), input = new InputManager(windows), fs = new VirtualFileSystem();
+    const windows = new WindowManager(), input = new InputManager(windows, () => machine.activeContext.tid);
+    windows.setKeyStateCallback((packed, tid) => input.applyMessageKeyState(packed, tid || machine.activeContext.tid));
+    const fs = new VirtualFileSystem();
     const heap = new Win64Heap(machine);
     const resourceProvider = SystemResourceProvider.getInstance();
     const desktop = installWin64Desktop(machine, { windowManager: windows, inputManager: input, fileSystem: fs,
         resourceProvider }, heap);
+    windows.setQuitSource(desktop.quit);
     const { file, u64 } = fixture();
     u64(OPT + 72, 0x100000n);
     imports.define("d3d11.dll", "D3D11CreateDevice", () => 0);
@@ -94,6 +97,19 @@ describe("WWT Win64 desktop", () => {
             }
         });
     }
+
+    test("PostQuitMessage belongs to its thread, bypasses filters and survives PM_NOREMOVE", () => {
+        const { api, data, memory, windows, machine } = harness();
+        api("PostQuitMessage", 11n);
+        api("PostQuitMessage", 12n);
+        expect(windows.peekMessage(true, 0, 0, machine.activeContext.tid + 4)).toBeFalsy();
+        for (const remove of [0n, 1n]) {
+            expect(api("PeekMessageW", data, 0n, 0x100n, 0x101n, remove)).toBe(1n);
+            expect(memory.u32(data + 8n)).toBe(0x12);
+            expect(memory.u64(data + 16n)).toBe(12n);
+        }
+        expect(api("PeekMessageW", data, 0n, 0n, 0n, 1n)).toBe(0n);
+    });
 
     test("window, client and screen coordinates round-trip, activation and resizing invoke the guest procedure", () => {
         const { api, create, memory, data, events, desktop } = harness();

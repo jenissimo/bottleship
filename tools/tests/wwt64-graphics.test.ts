@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { D3D1xDraw, D3D1xSink, D3D1xTarget } from "../../src/worker/backends/d3d1x/commands";
+import type { D3D1xDeviceSource, D3D1xDraw, D3D1xSink, D3D1xTarget } from "../../src/worker/backends/d3d1x/commands";
 import type { DxbcTranslator } from "../../src/worker/backends/d3d1x/translator";
 import { D3D1xWebGpu } from "../../src/worker/backends/d3d1x/webgpu";
 import { Win64Call, Win64Imports } from "../../src/worker/wwt/win64/abi";
@@ -14,7 +14,7 @@ const IID = {
     texture: "f2aa156f08d2894e9ab4489535d34f9c",
 };
 
-function setup(extra?: Partial<D3D1xSink>, sink?: D3D1xSink) {
+function setup(extra?: Partial<D3D1xSink>, sink?: D3D1xSink | D3D1xDeviceSource) {
     const m = new Win64Memory(new WebAssembly.Memory({ initial: 17 }), 16 << 16);
     const imports = new Win64Imports(m);
     const call = new Win64Call(m, m.limit, {
@@ -110,6 +110,45 @@ function pipeline(h: Harness) {
 }
 
 describe("Win64 DXGI and D3D11 context", () => {
+    test("removed devices stay removed across a parked CreateDevice and a new swap chain", async () => {
+        let removed = false;
+        const old = {
+            get removed() { return removed; },
+            clear() { throw new Error("cleared the retired device"); },
+            draw() { throw new Error("drew on the retired device"); },
+            present() { throw new Error("presented on the retired device"); },
+        };
+        const presented: D3D1xTarget[] = [];
+        const next: D3D1xSink = {
+            clear() {}, draw() {}, present(target) { presented.push(target); return 0; },
+        };
+        const h = setup(undefined, { acquireDevice: () => removed ? Promise.resolve(next) : old });
+        const { method, invoke, imports, device, context, swap, m, out, desc, parked } = h;
+        const rtv = h.get(device, 9, h.back, 0n);
+        expect(method(device, 39)).toBe(0);
+        removed = true;
+        method(context, 50, rtv, desc);
+        expect(h.stats.clears).toBe(0);
+        expect(method(device, 39)).toBe(0x887a0005);
+        expect(method(swap, 8, 0n, 1n)).toBe(0x887a0005);
+        expect(method(swap, 13, 1n, 8n, 4n, 87n, 0n)).toBe(0x887a0005);
+        const create = imports.resolve("d3d11.dll", "D3D11CreateDeviceAndSwapChain")!;
+        invoke(create, 0n, 1n, 0n, 0n, 0n, 0n, 7n, desc, out, out + 8n, 0n, 0n);
+        expect(parked).toHaveLength(1);
+        expect(m.u64(out)).toBe(0n);
+        m.set64(desc + 48n, 0n);
+        expect(await parked[0]).toBe(0);
+        const chain = m.u64(out), replacement = m.u64(out + 8n);
+        expect(method(replacement, 39)).toBe(0);
+        expect(method(chain, 8, 1n, 0n)).toBe(0);
+        expect(method(swap, 8, 1n, 0n)).toBe(0x887a0005);
+        expect(presented).toEqual([{ api: 110, hwnd: 0x1_12345678n, width: 8, height: 4, format: 87 }]);
+        expect(h.stats.presents).toBe(1);
+        method(chain, 2);
+        method(replacement, 2);
+        h.finish();
+    });
+
     test("keeps canonical IUnknown, adapter and factory identities across interface transitions", () => {
         const h = setup();
         const { m, out, method, get, guid, device, dxgi, adapter, factory, swap, desc } = h;
@@ -125,7 +164,7 @@ describe("Win64 DXGI and D3D11 context", () => {
         expect(method(swap, 12, desc)).toBe(0);
         expect([m.u32(desc), m.u32(desc + 4n)]).toEqual([8, 4]);
         expect(method(swap, 8, 1n, 0n)).toBe(0);
-        expect(h.frames).toEqual([{ api: 110, width: 8, height: 4, format: 87 }]);
+        expect(h.frames).toEqual([{ api: 110, hwnd: 0x1_12345678n, width: 8, height: 4, format: 87 }]);
         h.finish();
     });
 

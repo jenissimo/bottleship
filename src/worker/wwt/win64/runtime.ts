@@ -1,4 +1,4 @@
-import type { D3D1xSink } from "../../backends/d3d1x/commands";
+import type { D3D1xDeviceSource, D3D1xSink } from "../../backends/d3d1x/commands";
 import type { System } from "../../core/system";
 import { installWin64Audio } from "./audio";
 import { installWin64Crypt32 } from "./crypt32";
@@ -14,14 +14,14 @@ import { Win64Threads } from "./threads";
 import { installWin64Time } from "./time";
 import { installWin64Winsock } from "./winsock";
 
-export function installWin64Runtime(machine: Win64Machine, system: System, screen: D3D1xSink,
+export function installWin64Runtime(machine: Win64Machine, system: System, screen: D3D1xSink | D3D1xDeviceSource,
     file: Uint8Array, path: string, wake: () => void) {
     const handles = new Win64Handles();
     const heap = installWin64Kernel(machine, system, handles);
     const threads = new Win64Threads(machine, handles, wake);
-    installWin64Files(machine, system, handles);
+    const files = installWin64Files(machine, system, handles);
     installWin64Time(machine);
-    installWin64Winsock(machine, system, handles, heap);
+    const network = installWin64Winsock(machine, threads, handles, heap);
     installWin64Crypt32(machine, system, handles, heap);
     const audio = installWin64Audio(machine, threads);
     const com = installD3D1x(machine.imports, machine.memory, screen, hwnd => {
@@ -33,6 +33,8 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
     function dispose() {
         if (disposed) return;
         disposed = true;
+        files.dispose();
+        network.dispose();
         threads.dispose();
         audio.dispose();
         desktop.dispose();
@@ -42,7 +44,7 @@ export function installWin64Runtime(machine: Win64Machine, system: System, scree
         installWin64Imagehlp(machine, file, path, () => modules.loaded());
         // The synthetic PE export directories must see every module, including runtime-only imports.
         const modules = installWin64Modules(machine, file, path);
-        return { handles, heap, threads, audio, com, desktop, modules, dispose };
+        return { handles, heap, threads, audio, com, desktop, modules, dispose, drainFiles: files.drain };
     } catch (error) {
         dispose();
         throw error;

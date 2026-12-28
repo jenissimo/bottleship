@@ -7,12 +7,6 @@ const UNIX_EPOCH_MS = 11_644_473_600_000n;
 const TICKS_PER_MS = 10_000n;
 const INVALID_PARAMETER = 87;
 
-function elapsedMs(): number {
-    const clock = TimeService.getInstance();
-    // The i386 instruction clock does not advance while its CPU is parked.
-    return clock.getMode() === "manual" ? clock.nowMs() : clock.wallMs();
-}
-
 export function win64FileTime(): bigint {
     return (BigInt(Math.trunc(TimeService.getInstance().nowUnixMs())) + UNIX_EPOCH_MS) * TICKS_PER_MS;
 }
@@ -58,14 +52,15 @@ function fileTimeToSystemTime(call: Win64Call): number {
 export function installWin64Time(machine: Win64Machine): void {
     const kernel = (name: string, fn: Win64Handler) => machine.imports.define("kernel32.dll", name, fn);
     const now = () => new Date(TimeService.getInstance().nowUnixMs());
-    const uptime = () => Math.floor(elapsedMs() + TimeService.GUEST_BOOT_UPTIME_MS);
+    const clock = TimeService.getInstance();
+    const uptime = () => Math.floor(clock.nowMs() + TimeService.GUEST_BOOT_UPTIME_MS);
     kernel("GetSystemTime", c => writeSystemTime(c, c.arg(0), now(), false));
     kernel("GetLocalTime", c => writeSystemTime(c, c.arg(0), now(), true));
     kernel("GetSystemTimeAsFileTime", c => c.memory.set64(c.arg(0), win64FileTime()));
     kernel("SystemTimeToFileTime", systemTimeToFileTime);
     kernel("FileTimeToSystemTime", fileTimeToSystemTime);
     kernel("QueryPerformanceCounter", c => {
-        c.memory.set64(c.arg(0), BigInt(Math.floor(elapsedMs() * 1000)));
+        c.memory.set64(c.arg(0), BigInt(clock.nowMicros()));
         return 1;
     });
     kernel("QueryPerformanceFrequency", c => {

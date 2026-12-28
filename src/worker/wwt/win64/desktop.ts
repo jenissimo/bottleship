@@ -2,7 +2,7 @@ import type { System } from "../../core/system";
 import { CONTROL_NONE, controlChar, keyDownChar, vkToChar } from "../../modules/user32/translate-message";
 import { defWindowProcSetCursor, type WindowCursorSource } from "../../modules/user32/window";
 import { clientSizeFromWindowSize } from "../../modules/user32/window-geometry";
-import type { Message } from "../../runtime/windowing/message-queue";
+import type { Message, QuitSource } from "../../runtime/windowing/message-queue";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 import type { Win64Call, Win64Handler, Win64Result } from "./abi";
 import type { Win64Machine } from "./machine";
@@ -15,13 +15,13 @@ import { installWindowResources } from "./window-resources";
 import { readString } from "./modules";
 
 const MSG_SIZE = 48;
-const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16, WM_QUIT = 18;
+const WM_CREATE = 1, WM_DESTROY = 2, WM_PAINT = 15, WM_CLOSE = 16;
 const WM_SETCURSOR = 0x20;
 const WM_NCCREATE = 0x81, WM_NCDESTROY = 0x82, WM_KEYDOWN = 0x100, WM_CHAR = 0x102;
 const ERROR_INVALID_WINDOW_HANDLE = 1400, ERROR_CANNOT_FIND_WND_CLASS = 1407;
 const CW_USEDEFAULT = -2147483648;
 export type Desktop = Pick<System, "windowManager" | "inputManager"> &
-    Partial<Pick<System, "services" | "fileSystem" | "requestReExec" | "isSelfImage" | "notifyWindowTitle" | "resourceProvider">>;
+    Partial<Pick<System, "services" | "gdiContext" | "refreshHostView" | "fileSystem" | "requestReExec" | "isSelfImage" | "notifyWindowTitle" | "resourceProvider">>;
 type Procedure = (result: bigint) => Win64Result;
 
 function writeMessage(memory: Win64Memory, address: bigint, msg: Message): void {
@@ -45,7 +45,6 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
     const atoms = new Map<number, string>();
     const procedures = new Map<number, bigint>();
     const handles = new Set<number>();
-    const keyboard = new Map<number, Uint8Array>();
     const creating: bigint[] = [];
     const readText = (ptr: bigint, wide: boolean) => readString(memory, ptr, wide) ?? "";
     const windowClass = (hwnd: number) => classes.get(windows.getWindow(hwnd)?.wndClass.name.toLowerCase() ?? "");
@@ -85,7 +84,9 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
         procedures.delete(hwnd);
         state.drop(hwnd);
         gdi.drop(hwnd);
-        return +windows.destroyWindow(hwnd);
+        const result = +windows.destroyWindow(hwnd);
+        desktop.refreshHostView?.();
+        return result;
     }
     function send(hwnd: number, message: number, wp: bigint, lp: bigint, complete: Procedure): Win64Result {
         const address = procedures.get(hwnd);
@@ -130,7 +131,14 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
         return 1;
     });
     user("DestroyWindow", c => handles.has(c.u32(0)) ? destroy(c.u32(0)) : fail(c, ERROR_INVALID_WINDOW_HANDLE));
-    user("PostQuitMessage", c => windows.postMessage(0, WM_QUIT, c.u32(0), 0, 0, 0, memory.u32(c.teb + 0x48n)));
+    const exits = new Map<number, { exitCode: number }>();
+    const quit: QuitSource = {
+        pending: tid => exits.get(tid) ?? null,
+        consume: tid => { exits.delete(tid); },
+    };
+    user("PostQuitMessage", c => {
+        exits.set(memory.u32(c.teb + 0x48n), { exitCode: c.u32(0) });
+    });
     const clipboard = new Map<number, bigint>();
     let opener = 0n, openingWindow = 0, clipboardOwner = 0;
     function empty() {
@@ -165,20 +173,14 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
         if (old && old !== c.arg(1) && ![...clipboard.values()].includes(old)) global?.freeGlobal(old);
         return c.arg(1);
     });
-    function keyState(tid: number, vk: number): number {
-        const bits = keyboard.get(tid)?.[vk & 0xff];
-        // GetKeyState follows the last input message removed by THIS Win64 thread.
-        return bits === undefined ? input.getKeyState(vk) : ((bits & 0x80) << 8) | (bits & 1);
-    }
-    user("GetKeyState", c => keyState(memory.u32(c.teb + 0x48n), c.u32(0)));
+    user("GetKeyState", c => input.getKeyState(c.u32(0)));
     user("TranslateMessage", c => {
         const m = memory.view(c.arg(0), MSG_SIZE);
         const id = m.getUint32(8, true);
         if (id === WM_KEYDOWN || id === 0x104) {
             const hwnd = m.getUint32(0, true), vk = m.getUint32(16, true) & 0xff;
-            const tid = memory.u32(c.teb + 0x48n);
-            const shift = !!(keyState(tid, 16) & 0x8000), caps = !!(keyState(tid, 20) & 1);
-            const ctrl = !!(keyState(tid, 17) & 0x8000) && !(keyState(tid, 18) & 0x8000);
+            const shift = !!(input.getKeyState(16) & 0x8000), caps = !!(input.getKeyState(20) & 1);
+            const ctrl = !!(input.getKeyState(17) & 0x8000) && !(input.getKeyState(18) & 0x8000);
             const unit = input.getKeyDownText(vk);
             const ch = ctrl ? controlChar(vk, shift) : windowClass(hwnd)?.wide === false
                 ? keyDownChar(unit, vk, shift, caps) : unit || vkToChar(vk, shift, caps);
@@ -211,7 +213,6 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
                 case 0x202: case 0x205: case 0x208: case 0x20c:
                     ++stats.mouseUps; break;
             }
-            if (message.keyStatePacked) keyboard.set(tid, message.keyStatePacked);
         }
         const cursor = message.sentSetCursor;
         if (cursor) {
@@ -254,9 +255,8 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
             const size = c.u32(3) & 0x40000000 ? { width, height }
                 : clientSizeFromWindowSize(c.u32(3), c.u32(0), !!c.arg(9), width, height);
             const hwnd = windows.createWindow(name, title, c.u32(3), c.u32(0), x, y, size.width, size.height,
-                c.u32(8), c.u32(9), Number(c.arg(10)), 0);
+                c.u32(8), c.u32(9), Number(c.arg(10)), 0, memory.u32(c.teb + 0x48n));
             if (!hwnd) return 0;
-            windows.getWindow(hwnd)!.creatorThreadId = memory.u32(c.teb + 0x48n);
             state.create(hwnd, { x, y, w: width, h: height }, !!c.arg(9) && !(c.u32(3) & 0x40000000));
             handles.add(hwnd);
             ++stats.windowsCreated;
@@ -298,7 +298,9 @@ export function installWin64Desktop(machine: Win64Machine, desktop: Desktop,
     }
     return {
         stats,
+        quit,
         dispose() {
+            exits.clear();
             dialogs.dispose();
             empty();
             for (const hwnd of handles) drop(hwnd);

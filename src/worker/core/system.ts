@@ -2,6 +2,7 @@ import { disconnectApartment, hasApartmentCalls } from "./com/apartment-dispatch
 import { comApartments } from "./com/apartment";
 
 import { Process } from "./process";
+import { GuestSessions } from "./guest-session";
 import { stopChildProcesses, hasChildSession } from "./child-process";
 import { settleWhileMoving, settleWithin } from "./child-vfs";
 import { finishProcessNetworkLifetime } from "./process-network";
@@ -52,6 +53,7 @@ import type { PointerClipRect } from "./pointer-policy";
  * host-side `CrashFault` in App.tsx.
  */
 export interface CrashFaultPayload {
+    win64?: HarnessReport["win64"];
     /** Human label for the crash class, e.g. "Unhandled access violation". */
     reason: string;
     eip: number;
@@ -145,6 +147,13 @@ export interface HostView { x: number; y: number; width: number; height: number 
 export class System {
     private static instance: System;
     public process: Process | null = null;
+    /** @refuse(AMD64 CPU and GPU state have no i386 savestate representation) */
+    readonly guests = new GuestSessions<NonNullable<HarnessReport["win64"]>>({
+        currentThreadId: () => this.scheduler?.getCurrentThreadId() ?? 0,
+        pause: () => this.i386Controls?.pause(),
+        resume: () => this.i386Controls?.resume(),
+    });
+    i386Controls?: { pause(): void; resume(): void };
 
     // Subsystems
     public windowManager: WindowManager;
@@ -405,9 +414,9 @@ export class System {
     private constructor() {
         this.windowManager = new WindowManager();
         this.gdiContext = new GDIContext();
-        this.inputManager = new InputManager(this.windowManager, () => this.scheduler.getCurrentThreadId());
+        this.inputManager = new InputManager(this.windowManager, () => this.guests.active.currentThreadId());
         this.windowManager.setKeyStateCallback((packed, threadId) => {
-            this.inputManager.applyMessageKeyState(packed, threadId || this.scheduler.getCurrentThreadId());
+            this.inputManager.applyMessageKeyState(packed, threadId || this.guests.active.currentThreadId());
         });
         this.services = new RuntimeServices();
         this.videoRouting = new VideoRoutingService(this.services.render);
@@ -419,11 +428,15 @@ export class System {
         this.scheduler = new Scheduler({ enabled: true });
         this.windowManager.setQuitSource({
             pending: (threadId) => {
+                if (this.guests.amd64) return this.guests.amd64.quit.pending(threadId);
                 // Optional call: test fixtures install a partial scheduler without getQuitState.
                 const quit = this.scheduler.getQuitState?.(threadId);
                 return quit?.posted ? { exitCode: quit.exitCode } : null;
             },
-            consume: (threadId) => this.scheduler.clearQuitFlag(threadId),
+            consume: (threadId) => {
+                if (this.guests.amd64) this.guests.amd64.quit.consume(threadId);
+                else this.scheduler.clearQuitFlag(threadId);
+            },
         });
         this.registerSessionState();
     }
@@ -617,7 +630,10 @@ export class System {
         // to this one reads it from GetExitCodeProcess without asking anybody.
         finishProcessIpcLifetime(typeof payload.exitCode === 'number' ? payload.exitCode : undefined);
         const exitingProcess = this.process, generation = exitingProcess?.resetGeneration;
-        const currentLifetime = () => this.process === exitingProcess && this.process?.resetGeneration === generation;
+        const session = this.guests.generation;
+        const currentLifetime = () => this.guests.generation === session &&
+            this.process === exitingProcess && this.process?.resetGeneration === generation;
+        const cleanFiles = () => currentLifetime() ? this.cleanupProcessFilesQuietly() : undefined;
         const networkFinished = Promise.resolve().then(() => {
             if (currentLifetime()) return finishProcessNetworkLifetime();
         }).catch(error => Logger.warn(LogCategory.SYSTEM, `process exit: network drain failed: ${error}`));
@@ -626,8 +642,8 @@ export class System {
             // Guest threads have exited; this worker still owns the live child's VFS.
             // The child reports its own final exit over the page's foreground port.
             const notifyParent = this.onProcessExit;
-            void Promise.all([stopChildProcesses(true).then(() => this.cleanupProcessFilesQuietly()), networkFinished])
-                .then(() => this.drainDurableState())
+            void Promise.all([stopChildProcesses(true).then(cleanFiles), networkFinished])
+                .then(() => currentLifetime() ? this.drainDurableState() : undefined)
                 .then(() => { if (currentLifetime()) notifyParent?.({ ...payload, broker: true }); })
                 .catch(error => Logger.warn(LogCategory.SYSTEM, `parent exit flush failed: ${error}`));
             return;
@@ -635,7 +651,7 @@ export class System {
         const childrenStopped = stopChildProcesses();
         if (this.onProcessExit) {
             const onExit = this.onProcessExit;
-            void Promise.all([childrenStopped.then(() => this.cleanupProcessFilesQuietly()), networkFinished])
+            void Promise.all([childrenStopped.then(cleanFiles), networkFinished])
                 .then(() => { if (currentLifetime()) onExit(payload); });
             return;
         }
@@ -651,19 +667,21 @@ export class System {
             } catch { /* not in a worker context (tests) — ignore */ }
         };
         void Promise.all([
-            this.settleDurableState('process exit', childrenStopped.then(() => this.cleanupProcessFilesQuietly())),
+            this.settleDurableState('process exit', childrenStopped.then(cleanFiles), currentLifetime),
             settleWithin(networkFinished, System.EXIT_NETWORK_BUDGET_MS),
         ]).then(([loss]) => post(loss));
     }
 
-    async settleDurableState(what: string, before: Promise<unknown>): Promise<{ unsavedFiles?: string[]; flushStalled?: boolean }> {
+    async settleDurableState(what: string, before: Promise<unknown>, current?: () => boolean): Promise<{ unsavedFiles?: string[]; flushStalled?: boolean }> {
         const fs = this.fileSystem;
         const progress = () => fs.overlayWriteProgress();
         if (await settleWhileMoving(before, progress))
             Logger.warn(LogCategory.SYSTEM, `${what}: process cleanup stopped making progress — saving what is here`);
+        if (current && !current()) return {};
         const drained = this.drainDurableState()
             .catch(e => Logger.warn(LogCategory.SYSTEM, `${what}: flushAll failed: ${e}`));
         const flushStalled = await settleWhileMoving(drained, progress);
+        if (current && !current()) return {};
         const unsavedFiles = fs.unsavedOverlayFiles();
         if (!flushStalled && !unsavedFiles.length) return {};
         Logger.error(LogCategory.SYSTEM, `${what}: ${flushStalled ? 'flushAll stopped making progress' : 'OPFS refused writes'} — ` +
@@ -688,6 +706,7 @@ export class System {
     }
 
     async cleanupProcessFiles(): Promise<void> {
+        if (this.guests.amd64) return this.guests.amd64.drainFiles();
         const modules = this.process?.modules;
         if (!modules) return;
         // DLL aliases may refer to one module object. Invoke its lifecycle once.
@@ -717,7 +736,7 @@ export class System {
         if (this._crashReported) return;
         this._crashReported = true;
 
-        const rec = faultRecorder.last();
+        const rec = this.guests.amd64 ? null : faultRecorder.last();
         const ov = opts.fault ?? {};
         const fault: CrashFaultPayload = {
             reason: opts.reason,
@@ -745,14 +764,18 @@ export class System {
             lastThunk: fault.lastThunk,
         });
 
+        const location = fault.win64 ? `RIP=${fault.win64.rip} addr=${fault.win64.faultAddress ?? "?"}`
+            : `EIP=0x${fault.eip.toString(16)} addr=0x${fault.faultAddr.toString(16)}`;
         Logger.error(LogCategory.SYSTEM,
-            `Process crash: ${fault.reason} — EIP=0x${fault.eip.toString(16)} ` +
-            `addr=0x${fault.faultAddr.toString(16)} thread=T${fault.threadId ?? "?"} ` +
+            `Process crash: ${fault.reason} — ${location} thread=T${fault.threadId ?? "?"} ` +
             `lastThunk=${fault.lastThunk || "unknown"}`);
 
         this.isExiting = true;
-        this.scheduler.terminateAllThreads(0xC0000005); // STATUS_ACCESS_VIOLATION
-        try { this.process?.v86?.stop?.(); } catch { /* best-effort */ }
+        if (this.guests.amd64) this.guests.amd64.dispose();
+        else {
+            this.scheduler.terminateAllThreads(0xC0000005); // STATUS_ACCESS_VIOLATION
+            try { this.process?.v86?.stop?.(); } catch { /* best-effort */ }
+        }
 
         // Host UI: full fault record → "The game crashed" dialog + copyable report.
         // Gated on the durability barrier: a game that crashes after writing its save
@@ -804,6 +827,13 @@ export class System {
     private enrichFaultReport(fault: CrashFaultPayload): void {
         try {
             const report = buildHarnessReport(fault.gameEsp || undefined);
+            if (report.win64) {
+                fault.win64 = report.win64;
+                fault.threadId ??= report.win64.tid;
+                fault.lastThunks = fault.recentCalls = report.win64.lastThunks;
+                fault.lastThunk = report.win64.lastThunks.at(-1) ?? fault.lastThunk;
+                return;
+            }
 
             if (report.cpu) {
                 fault.cpu = report.cpu;
@@ -1083,6 +1113,7 @@ export class System {
      * reset threw (empty when the switch is clean); see resetSessionPhase().
      */
     async reset(): Promise<SessionResetFailure[]> {
+        await this.guests.close();
         const sessionResetFailures: SessionResetFailure[] = [];
         this.brokerExit = null;
         finishProcessIpcLifetime();

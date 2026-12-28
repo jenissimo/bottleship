@@ -1,5 +1,6 @@
 export interface D3D1xTarget {
     api: 100 | 101 | 110;
+    hwnd?: bigint;
     width: number;
     height: number;
     format: number;
@@ -97,7 +98,13 @@ export interface D3D1xDraw {
     viewport: readonly [number, number, number, number, number, number];
 }
 
+export interface D3D1xDeviceSource {
+    /** Each device keeps the sink it received, even after the host replaces its GPU. */
+    acquireDevice(): D3D1xSink | number | Promise<D3D1xSink | number>;
+}
+
 export interface D3D1xSink {
+    readonly removed?: boolean;
     /** Called once when DXGI has exclusive use of the sink for a new chain. */
     beginSwapChain?(target: D3D1xTarget): number;
     clear(target: D3D1xTarget, color: readonly [number, number, number, number]): void;

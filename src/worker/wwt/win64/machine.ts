@@ -241,7 +241,7 @@ export class Win64Machine {
         return slot;
     }
 
-    load(file: Uint8Array, base?: bigint): bigint {
+    load(file: Uint8Array, base?: bigint, startup: "invoke" | "scheduled" = "invoke"): bigint {
         if (this.entry) throw new Error("Win64 process already loaded");
         const h = parsePe64(file);
         if (!h.entryPointRva) throw new Error("Win64 executable has no entry point");
@@ -284,6 +284,15 @@ export class Win64Machine {
         const { callbacks, block: tlsBlock } = this.setupTls(image, tls);
         this.entry = image.entryPoint;
         this.context = { call: this.call, tid: 0x14, stack: bottom, tlsBlock, pc: this.entry, expected: 0n };
+        if (startup === "scheduled" && callbacks.length) {
+            // TLS imports may park, just like a secondary thread's attach callbacks.
+            let index = 0;
+            const attach = (): import("./abi").Win64Result => index < callbacks.length
+                ? { address: callbacks[index++], args: [image.baseAddress, 1n, 0n], complete: attach }
+                : { address: this.entry, args: [], complete: result => result };
+            this.context.pc = this.imports.thunk(attach, "process attach");
+            return this.entry;
+        }
         try {
             for (const callback of callbacks) this.invoke([image.baseAddress, 1n, 0n], callback);
         } catch (error) {
@@ -425,7 +434,7 @@ export class Win64Machine {
             this.expectedReturn = this.call.rsp + 8n;
             this.activeContext.expected = this.expectedReturn;
             this.started = true;
-            this.nextPc = this.entry;
+            this.nextPc = this.activeContext.pc;
         }
         this.boundary = undefined;
         try {
@@ -454,6 +463,7 @@ export class Win64Machine {
     }
 
     get resumeAddress(): bigint { return this.started ? this.nextPc : this.entry; }
+    get instructionPointer(): bigint { return this.faultPc ?? this.resumeAddress; }
 
     faultStack() {
         if (!this.image || this.faultPc === undefined) return;

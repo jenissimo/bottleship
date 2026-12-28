@@ -1,6 +1,7 @@
-import type { System } from "../../core/system";
+import type { Win64Threads } from "./threads";
 import { WSA, WsaFailure, WsaSocketTable, ipv4Address, ipv6Address, type WsaAddress } from "../../modules/wsa-network";
-import { LanNetwork } from "../../net/lan-network";
+import type { LanNetwork } from "../../net/lan-network";
+import { getProcessNetworkNamespace } from "../../core/process-network";
 import { parseIpv4, parseIpv6 } from "../../net/netplay-wire";
 import { virtualHostName } from "../../net/virtual-topology";
 import type { Win64Call, Win64Handler } from "./abi";
@@ -127,11 +128,12 @@ function localAddresses(network: LanNetwork, name: string | null, family: number
     return results;
 }
 
-export function installWin64Winsock(machine: Win64Machine, _system: System, handles: Win64Handles, heap: Win64Heap): void {
+export function installWin64Winsock(machine: Win64Machine, threads: Pick<Win64Threads, "deadline">, handles: Win64Handles, heap: Win64Heap) {
     const { memory } = machine;
     const encoder = new TextEncoder();
     const api = (name: string, fn: Win64Handler) => machine.imports.define("ws2_32.dll", name, fn);
     const open = new Set<bigint>();
+    const pending = new Set<() => void>();
     const hostData = new Map<bigint, bigint>();
     const resolutions = new Set<bigint>();
     let sockets: WsaSocketTable | undefined;
@@ -169,23 +171,28 @@ export function installWin64Winsock(machine: Win64Machine, _system: System, hand
     api("WSACleanup", c => {
         if (!starts) return fail(c.teb, WSA.NOTINITIALISED);
         if (--starts) return 0;
-        for (const h of open) handles.close(h);
-        sockets?.reset();
+        dispose();
+        return 0;
+    });
+
+    function dispose() {
+        starts = 0;
+        const table = sockets;
         sockets = undefined;
+        for (const cancel of pending) cancel();
+        for (const h of open) handles.close(h);
+        table?.reset();
         for (const p of hostData.values()) heap.free(p);
         for (const p of resolutions) heap.free(p);
         hostData.clear();
         resolutions.clear();
-        return 0;
-    });
+    }
 
     function checked(name: string, fn: SocketHandler, sentinel: SocketResult | "code" = SOCKET_ERROR): void {
         api(name, c => {
             try {
                 if (!starts) reject(WSA.NOTINITIALISED);
-                // No relay or native transport is attached to this process. Even a numeric
-                // endpoint must pass through the virtual network's routing boundary.
-                sockets ??= new WsaSocketTable(new LanNetwork());
+                sockets ??= new WsaSocketTable(getProcessNetworkNamespace().network);
                 return fn(c, sockets);
             } catch (e) {
                 const code = socketError(e);
@@ -213,7 +220,9 @@ export function installWin64Winsock(machine: Win64Machine, _system: System, hand
                   sentinel: SocketResult, timeout?: number, expire?: () => number): void {
         machine.suspendAsync(new Promise<SocketResult>(resolve => {
             let scheduled = false, done = false;
-            let timer: ReturnType<typeof setTimeout> | undefined;
+            const cancel = () => check(false);
+            pending.add(cancel);
+            let cancelDeadline: (() => void) | undefined;
             const unsubscribe = table.subscribe(() => {
                 if (scheduled || done) return;
                 scheduled = true;
@@ -232,11 +241,12 @@ export function installWin64Winsock(machine: Win64Machine, _system: System, hand
                 }
                 if (value === undefined) return;
                 done = true;
+                pending.delete(cancel);
                 unsubscribe();
-                if (timer !== undefined) clearTimeout(timer);
+                cancelDeadline?.();
                 resolve(value);
             }
-            if (timeout !== undefined) timer = setTimeout(() => check(true), timeout);
+            if (timeout !== undefined) cancelDeadline = threads.deadline(timeout, () => check(true));
         }));
     }
 
@@ -471,4 +481,5 @@ export function installWin64Winsock(machine: Win64Machine, _system: System, hand
         const p = c.arg(0);
         if (resolutions.delete(p)) heap.free(p);
     });
+    return { dispose };
 }

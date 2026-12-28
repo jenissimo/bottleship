@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import type { ZipArchive, ZipEntry } from "@bottleship/formats/zip";
 import { VirtualFileSystem } from "../../src/worker/runtime/filesystem/vfs";
 import { TimeService } from "../../src/worker/runtime/time";
 import { WwtCompiler } from "../../src/worker/wwt/translator";
@@ -25,7 +26,7 @@ async function harness(existing?: string) {
     const machine = new Win64Machine(compiler, { guestMiB: 8, nativeMiB: 8, memory64: false });
     const { memory, imports, call } = machine;
     const handles = new Win64Handles();
-    installWin64Files(machine, { fileSystem: fs }, handles);
+    const files = installWin64Files(machine, { fileSystem: fs }, handles);
     installWin64Time(machine);
     const stack = memory.allocate(65536) + 65536n;
     const teb = memory.allocate(4096);
@@ -55,8 +56,196 @@ async function harness(existing?: string) {
     const open = (path: string, access = READ | WRITE, share = 1n, mode = 2n) =>
         api("CreateFileW", string(path), access, share, 0n, mode, 0n, 0n);
     const error = () => memory.u32(teb + 0x68n);
-    return { gameId, fs, handles, memory, api, call, teb, output, count, data, string, wideAt, open, error };
+    return { gameId, fs, files, handles, memory, api, call, teb, output, count, data, string, wideAt, open, error };
 }
+
+function barrier() {
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    return { entered, release, hold() { enter(); return wait; } };
+}
+
+function pauseAfter<A extends unknown[], T>(fn: (...args: A) => Promise<T>, gate: ReturnType<typeof barrier>) {
+    return async (...args: A) => {
+        const result = await fn(...args);
+        await gate.hold();
+        return result;
+    };
+}
+
+async function contents(fs: VirtualFileSystem, name: string) {
+    const file = fs.openSync(name, Number(READ), 3);
+    if (!file) return null;
+    const bytes = new Uint8Array(fs.getFileSize(name));
+    expect(await fs.readInto(file, bytes, 0, bytes.length)).toBe(bytes.length);
+    return Array.from(bytes);
+}
+
+function mountRom(fs: VirtualFileSystem, name: string, readEntry: () => Promise<Uint8Array>) {
+    const entry: ZipEntry = { name, compressedSize: 1, uncompressedSize: 1, compression: 0,
+        localHeaderOffset: 0, isDirectory: false };
+    fs.mountRom({ readEntry, readEntryRangeSync: () => null } as unknown as ZipArchive, "rom", new Map([[name, entry]]));
+}
+
+describe("WWT Win64 file lifetime", () => {
+    test("shutdown rejects new calls and drains a move before the next mount", async () => {
+        const { gameId, fs, files, handles, open, api, string, error } = await harness();
+        expect(await fs.replaceFile("slot.dat", Uint8Array.of(1))).toBe(true);
+        const gate = barrier();
+        const read = fs.readInto.bind(fs);
+        fs.readInto = pauseAfter(read, gate);
+        const move = api("MoveFileW", string("slot.dat"), string("moved.dat"));
+        await gate.entered;
+        files.dispose();
+        handles.dispose();
+        let drained = false;
+        const closed = files.drain().then(() => { drained = true; });
+        expect(await open("late.dat")).toBe(BAD);
+        expect(error()).toBe(995);
+        expect(drained).toBe(false);
+        gate.release();
+        await closed;
+        expect(await move).toBe(1n);
+        fs.readInto = read;
+        fs.reset();
+        await fs.detachOverlay();
+        expect(fs.fileExists("moved.dat")).toBe(false);
+        await fs.initOverlay(gameId);
+        await fs.ensureOverlayIndex();
+        expect(await contents(fs, "moved.dat")).toEqual([1]);
+        expect(fs.fileExists("slot.dat")).toBe(false);
+        expect(fs.fileExists("late.dat")).toBe(false);
+    });
+
+    for (const edge of ["readInto", "replaceFile", "flushFile"] as const) {
+        test(`a forced remount after ${edge} cannot redirect the rest of a move to another container`, async () => {
+            const { gameId, fs, files, handles, api, string, error } = await harness();
+            expect(await fs.replaceFile("slot.dat", Uint8Array.of(1))).toBe(true);
+            const gate = barrier();
+            const { readInto, replaceFile, flushFile } = fs;
+            if (edge === "readInto") fs.readInto = pauseAfter(readInto.bind(fs), gate);
+            if (edge === "replaceFile") fs.replaceFile = pauseAfter(replaceFile.bind(fs), gate);
+            if (edge === "flushFile") fs.flushFile = pauseAfter(flushFile.bind(fs), gate);
+            const move = api("MoveFileExW", string("slot.dat"), string("moved.dat"), 1n | 8n);
+            await gate.entered;
+            Object.assign(fs, { readInto, replaceFile, flushFile });
+            files.dispose();
+            handles.dispose();
+            // Exercise the mount guard independently of the normal drain-before-switch order.
+            if (edge !== "replaceFile") fs.reset();
+            const next = gameId + "-next";
+            await fs.initOverlay(next);
+            await fs.ensureOverlayIndex();
+            expect(await fs.replaceFile("slot.dat", Uint8Array.of(2))).toBe(true);
+            expect(await fs.replaceFile("moved.dat", Uint8Array.of(3))).toBe(true);
+            gate.release();
+            expect(await move).toBe(0n);
+            expect(error()).toBe(995);
+            await files.drain();
+            await fs.initOverlay(gameId);
+            await fs.ensureOverlayIndex();
+            expect(await contents(fs, "slot.dat")).toEqual([1]);
+            if (edge === "readInto") expect(fs.fileExists("moved.dat")).toBe(false);
+            await fs.initOverlay(next);
+            await fs.ensureOverlayIndex();
+            expect(await contents(fs, "slot.dat")).toEqual([2]);
+            expect(await contents(fs, "moved.dat")).toEqual([3]);
+        });
+    }
+
+    test("a failed destination commit leaves the original file and settles shutdown", async () => {
+        const { fs, files, handles, api, string, error } = await harness();
+        expect(await fs.replaceFile("slot.dat", Uint8Array.of(1))).toBe(true);
+        fs.replaceFile = async () => { throw new DOMException("full", "QuotaExceededError"); };
+        const move = api("MoveFileW", string("slot.dat"), string("moved.dat"));
+        files.dispose();
+        handles.dispose();
+        await files.drain();
+        expect(await move).toBe(0n);
+        expect(error()).toBe(112);
+        expect(await contents(fs, "slot.dat")).toEqual([1]);
+        expect(fs.fileExists("moved.dat")).toBe(false);
+    });
+
+    for (const pin of [false, true]) {
+        test(`a delayed ROM ${pin ? "pin" : "read"} cannot populate the next game's cache`, async () => {
+            const fs = new VirtualFileSystem(), gate = barrier();
+            const name = "slot.dat";
+            mountRom(fs, name, pauseAfter(async () => Uint8Array.of(1), gate));
+            const target = new Uint8Array(1);
+            const pending = pin ? fs.pinRomFiles([name])
+                : fs.readInto(fs.openSync(name, Number(READ), 3)!, target, 0, 1);
+            await gate.entered;
+            fs.reset();
+            mountRom(fs, name, async () => Uint8Array.of(2));
+            gate.release();
+            if (pin) expect(await pending).toBe(0);
+            else await expect(pending).rejects.toThrow("filesystem changed");
+            expect(target[0]).toBe(0);
+            expect(await contents(fs, name)).toEqual([2]);
+        });
+    }
+
+    for (const remove of [false, true]) {
+        test(`a delayed overlay ${remove ? "delete" : "replacement"} cannot publish a ROM whiteout change in another session`, async () => {
+            const { fs, gameId } = await harness();
+            const gate = barrier(), name = "slot.dat";
+            mountRom(fs, name, async () => Uint8Array.of(1));
+            const { overlay } = fs as unknown as { overlay: Pick<VirtualFileSystem, "deleteFile" | "replaceFile"> };
+            if (remove) overlay.deleteFile = pauseAfter(overlay.deleteFile.bind(overlay), gate);
+            else overlay.replaceFile = pauseAfter(overlay.replaceFile.bind(overlay), gate);
+            const old = remove ? fs.deleteFile(name) : fs.replaceFile(name, Uint8Array.of(7));
+            await gate.entered;
+            fs.reset();
+            await fs.initOverlay(gameId + "-next");
+            await fs.ensureOverlayIndex();
+            mountRom(fs, name, async () => Uint8Array.of(2));
+            if (!remove) expect(await fs.deleteFile(name)).toBe(true);
+            gate.release();
+            await expect(old).rejects.toThrow("filesystem changed");
+            expect(await contents(fs, name)).toEqual(remove ? [2] : null);
+        });
+    }
+
+    for (const forceSwitch of [false, true]) {
+        test(`queued write and deferred CloseHandle flush ${forceSwitch ? "cannot run on the new mount" : "finish before drain"}`, async () => {
+            const { fs, files, handles, memory, open, api, count, data } = await harness();
+            const h = await open("slot.dat");
+            const flushing = barrier(), closing = barrier();
+            const flush = fs.flushFile.bind(fs);
+            let calls = 0;
+            fs.flushFile = async name => {
+                await flush(name);
+                await (++calls === 1 ? flushing : closing).hold();
+            };
+            const first = api("FlushFileBuffers", h);
+            await flushing.entered;
+            memory.set32(data, 0x01020304);
+            const write = api("WriteFile", h, data, 4n, count, 0n);
+            files.dispose();
+            handles.dispose();
+            let drained = false;
+            const closed = files.drain().then(() => { drained = true; });
+            if (forceSwitch) {
+                await fs.initOverlay("test:switched");
+                await fs.ensureOverlayIndex();
+                expect(await fs.replaceFile("slot.dat", Uint8Array.of(9))).toBe(true);
+            }
+            flushing.release();
+            await first;
+            expect(await write).toBe(forceSwitch ? 0n : 1n);
+            if (!forceSwitch) {
+                await closing.entered;
+                expect(drained).toBe(false);
+            }
+            closing.release();
+            await closed;
+            expect(calls).toBe(forceSwitch ? 1 : 2);
+            expect(await contents(fs, "slot.dat")).toEqual(forceSwitch ? [9] : [4, 3, 2, 1]);
+        });
+    }
+});
 
 describe("WWT Win64 filesystem", () => {
     test("file objects retain separate cursors, sharing is checked in both directions and EOF is successful", async () => {

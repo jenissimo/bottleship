@@ -11,6 +11,14 @@ const CLASS_BASES = new Map([[IDLE_PRIORITY_CLASS, 4], [0x4000, 6], [0x20, 8], [
 export const NORMAL_PRIORITY_CLASS = 0x20;
 const REALTIME_PRIORITY_CLASS = 0x100;
 
+/** IDLE and TIME_CRITICAL are valid in every class. REALTIME has a wider adjustment range. */
+export function isValidThreadPriority(priorityClass: number, relative: number): boolean {
+    if (relative === -15 || relative === 15) return true;
+    return priorityClass === REALTIME_PRIORITY_CLASS
+        ? relative >= -7 && relative <= 6
+        : relative >= -2 && relative <= 2;
+}
+
 /** Lowest real-time priority; dynamic boosts cap one below it. */
 export const LOW_REALTIME_PRIORITY = 16;
 

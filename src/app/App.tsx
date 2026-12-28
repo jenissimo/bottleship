@@ -390,7 +390,9 @@ export default function App() {
   const dismissPerfHint = useCallback(() => setPerfHint(null), []);
   const [fpuStrictEnabled, setFpuStrictEnabled] = useState(false);
   const [messageBox, setMessageBox] = useState<MessageBoxRequest | null>(null);
-  const [fileDialog, setFileDialog] = useState<Win64FileDialogRequest | null>(null);
+  const fileDialogSerial = useRef(0);
+  const [fileDialogs, setFileDialogs] = useState<(Win64FileDialogRequest & { id: number })[]>([]);
+  const fileDialog = fileDialogs[0] ?? null;
 
   // Publish a dismisser for the prompt that is on screen. The harness's auto-answer is
   // consulted once, BEFORE render, so a script that wants the prompt as a pause point
@@ -2058,7 +2060,8 @@ export default function App() {
           : { x: Number(x) | 0, y: Number(event.data.y) | 0 };
       }
       if (event.data?.type === "win64_file_dialog") {
-        setFileDialog(event.data);
+        const request = { ...event.data, id: ++fileDialogSerial.current };
+        setFileDialogs(queue => [...queue, request]);
       }
       if (event.data?.type === "show_message_box") {
         const { id, text, caption, uType } = event.data;
@@ -3757,7 +3760,8 @@ export default function App() {
         <MessageBoxModal messageBox={messageBox} onClose={() => setMessageBox(null)} />
       )}
       {fileDialog && (
-        <Win64FileDialog request={fileDialog} onClose={() => setFileDialog(null)} />
+        <Win64FileDialog key={fileDialog.id} request={fileDialog}
+          onClose={() => setFileDialogs(queue => queue.filter(item => item.id !== fileDialog.id))} />
       )}
 
       {networkDialogOpen && (

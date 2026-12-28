@@ -1,9 +1,16 @@
+import { EmulatorConfig } from "../../core/emulator-config-manager";
+import { ReadyQueue } from "../../core/scheduler/ready-queue";
+import { basePriority, isValidThreadPriority, NORMAL_PRIORITY_CLASS } from "../../core/scheduler/thread-priority";
+import { TimerWheel } from "../../core/scheduler/timer-wheel";
+import { INFINITE, ThreadState, TimerKind, WAIT_FAILED, WAIT_TIMEOUT } from "../../core/scheduler/types";
+import { TimeService } from "../../runtime/time";
 import type { Win64Call, Win64Handler } from "./abi";
 import type { Win64Handles } from "./handles";
 import type { Win64Context, Win64Machine } from "./machine";
 import { WRITE } from "./memory";
 
-const INFINITE = 0xffffffff, TIMEOUT = 258, INVALID_HANDLE = 6;
+const INVALID_HANDLE = 6, INVALID_PARAMETER = 87, CURRENT_THREAD = 0xfffffffffffffffen;
+const BACKGROUND_BEGIN = 0x10000, BACKGROUND_END = 0x20000;
 const error = (c: Win64Call, code: number, result = 0) => {
     c.memory.set32(c.teb + 0x68n, code);
     return result;
@@ -19,32 +26,38 @@ class Signal {
             if (!this.manual) { this.signaled = false; break; }
         }
     }
-    wait(machine: Win64Machine, ms: number) {
+    wait(machine: Win64Machine, ms: number, thread: Thread, timers: TimerWheel, clock: TimeService) {
         if (this.signaled) {
             if (!this.manual) this.signaled = false;
             return 0;
         }
-        if (!ms) return TIMEOUT;
+        if (!ms) return WAIT_TIMEOUT;
         machine.suspendAsync(new Promise<number>(resolve => {
-            let timer: ReturnType<typeof setTimeout> | undefined;
             const notify = (result: number) => {
-                if (timer !== undefined) clearTimeout(timer);
+                if (thread.timer !== undefined) timers.cancel(thread.timer);
+                thread.timer = undefined;
+                thread.notify = undefined;
                 this.waiters.delete(notify);
                 resolve(result);
             };
             this.waiters.add(notify);
-            if (ms !== INFINITE) timer = setTimeout(notify, Math.min(ms, 0x7fffffff), TIMEOUT);
+            thread.notify = notify;
+            if (ms !== INFINITE) thread.timer = timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, thread.context.tid, clock.nowMs());
         }));
     }
     cancel() {
-        for (const wake of this.waiters) wake(INFINITE);
+        for (const wake of this.waiters) wake(WAIT_FAILED);
     }
 }
 
 interface Thread {
     context: Win64Context;
     suspended: number;
-    wakeAt: number;
+    state: ThreadState;
+    priority: number;
+    background?: boolean;
+    timer?: number;
+    notify?: (result: number) => void;
     done: Signal;
     code?: number;
 }
@@ -56,11 +69,18 @@ interface Critical {
 
 /** All native register blocks live in the same WWT memory. Switch only after Wasm has unwound. */
 export class Win64Threads {
-    private readonly threads: Thread[] = [];
+    private readonly threads = new Map<number, Thread>();
+    private readonly ready = new ReadyQueue<Thread>(id => {
+        const t = this.threads.get(id);
+        return t?.state === ThreadState.READY && !t.suspended ? t : undefined;
+    }, t => basePriority(NORMAL_PRIORITY_CLASS, t.priority)!);
+    private readonly clock = TimeService.getInstance();
+    private readonly timers = new TimerWheel();
     private readonly events = new Set<Signal>();
     private readonly critical = new Map<bigint, Critical>();
     private readonly named = new Map<string, { signal: Signal; refs: number }>();
-    private index = -1;
+    private started = false;
+    private expiredWait = false;
     private tid = 0x18;
     private disposed = false;
     private asyncError?: Error;
@@ -69,12 +89,22 @@ export class Win64Threads {
     constructor(private readonly machine: Win64Machine, private readonly handles: Win64Handles,
         private readonly wake: () => void) {
         const { imports, memory } = machine;
+        this.timers.bind(TimerKind.SLEEP_TIMEOUT, (tid, _arg, id) => {
+            const t = this.threads.get(tid);
+            if (!t || t.timer !== id) return;
+            t.timer = undefined;
+            if (t.notify) {
+                this.expiredWait = true;
+                t.notify(WAIT_TIMEOUT);
+            } else this.makeReady(t);
+        });
         const api = (name: string, fn: Win64Handler) => imports.define("kernel32.dll", name, fn);
-        const getThread = (c: Win64Call) => handles.get<Thread>(c.arg(0), "thread");
+        const getThread = (c: Win64Call) => c.arg(0) === CURRENT_THREAD
+            ? this.current() : handles.get<Thread>(c.arg(0), "thread");
         const event = (c: Win64Call) => handles.get<Signal>(c.arg(0), "event");
         api("CloseHandle", c => handles.close(c.arg(0)) ? 1 : error(c, INVALID_HANDLE));
         api("CreateThread", c => {
-            this.ensurePrimary();
+            this.current();
             const out = c.arg(5);
             if (out && !memory.valid(out, 4, WRITE)) return error(c, 998);
             if (c.u32(4) & ~0x10004) return error(c, 87);
@@ -83,9 +113,7 @@ export class Win64Threads {
             try { context = machine.createThread(tid, c.arg(2), c.arg(3), Number(c.arg(1)), !!(c.u32(4) & 0x10000)); }
             catch (e) { if (e instanceof RangeError) return error(c, 8); throw e; }
             this.tid += 4;
-            const thread: Thread = { context, suspended: (c.u32(4) >> 2) & 1, wakeAt: 0, done: new Signal(true) };
-            this.threads.push(thread);
-            ++this.stats.created;
+            const thread = this.add(context, (c.u32(4) >> 2) & 1);
             if (out) memory.set32(out, tid);
             return handles.create("thread", thread);
         });
@@ -94,7 +122,26 @@ export class Win64Threads {
             if (!t) return error(c, INVALID_HANDLE, INFINITE);
             const previous = t.suspended;
             if (previous) --t.suspended;
+            if (!t.suspended && t.state === ThreadState.SUSPENDED) this.makeReady(t);
             return previous;
+        });
+        api("GetThreadPriority", c => getThread(c)?.priority ?? error(c, INVALID_HANDLE, 0x7fffffff));
+        api("SetThreadPriority", c => {
+            const priority = c.i32(1);
+            if ((priority === BACKGROUND_BEGIN || priority === BACKGROUND_END) && EmulatorConfig.getInstance().osAtLeast(6, 0)) {
+                const t = getThread(c);
+                if (!t) return error(c, INVALID_HANDLE);
+                if (t.context !== machine.activeContext) return error(c, INVALID_PARAMETER);
+                const begin = priority === BACKGROUND_BEGIN;
+                if (!!t.background === begin) return error(c, begin ? 400 : 401);
+                t.background = begin;
+                return 1;
+            }
+            if (!isValidThreadPriority(NORMAL_PRIORITY_CLASS, priority)) return error(c, INVALID_PARAMETER);
+            const t = getThread(c);
+            if (!t) return error(c, INVALID_HANDLE);
+            t.priority = priority;
+            return 1;
         });
         api("GetExitCodeThread", c => {
             const t = getThread(c);
@@ -127,12 +174,7 @@ export class Win64Threads {
                 }
             });
         });
-        api("SetEvent", c => {
-            const e = event(c);
-            if (!e) return error(c, INVALID_HANDLE);
-            e.set();
-            return 1;
-        });
+        api("SetEvent", c => this.signal(c.arg(0)) ? 1 : error(c, INVALID_HANDLE));
         api("ResetEvent", c => {
             const e = event(c);
             if (!e) return error(c, INVALID_HANDLE);
@@ -143,7 +185,7 @@ export class Win64Threads {
             const signal = event(c) ?? getThread(c)?.done;
             if (!signal) return error(c, INVALID_HANDLE, INFINITE);
             ++this.stats.eventWaits;
-            return signal.wait(machine, c.u32(1));
+            return signal.wait(machine, c.u32(1), this.current(), this.timers, this.clock);
         });
         const update = (ptr: bigint, cs: Critical) => {
             memory.set32(ptr + 8n, cs.recursion + cs.waiters.length - 1);
@@ -186,71 +228,131 @@ export class Win64Threads {
 
     signal(handle: bigint): boolean {
         const event = this.handles.get<Signal>(handle, "event");
-        event?.set();
-        return !!event;
+        if (!event || this.disposed) return false;
+        // An external producer (waveOut) can signal before a delayed host tick.
+        this.timers.poll(this.clock.nowMs());
+        event.set();
+        return true;
+    }
+
+    /** An async import may finish from external I/O or from this thread's guest deadline. */
+    deadline(ms: number, expire: () => void): () => void {
+        const t = this.current();
+        if (t.timer !== undefined || t.notify) throw new Error("Thread already waiting");
+        const timer = this.timers.add(ms, false, TimerKind.SLEEP_TIMEOUT, t.context.tid, this.clock.nowMs());
+        t.timer = timer;
+        t.notify = result => {
+            t.notify = undefined;
+            if (result === WAIT_TIMEOUT) expire();
+        };
+        return () => {
+            if (t.timer !== timer) return;
+            this.timers.cancel(timer);
+            t.timer = t.notify = undefined;
+        };
     }
 
     snapshot() {
-        return { ...this.stats, active: this.threads.map(t => ({
-            tid: t.context.tid, suspended: t.suspended, blocked: t.wakeAt === Infinity,
+        return { ...this.stats, active: Array.from(this.threads.values(), t => ({
+            tid: t.context.tid, suspended: t.suspended, blocked: t.state === ThreadState.WAITING,
             pc: "0x" + (t.context === this.machine.activeContext ? this.machine.resumeAddress : t.context.pc).toString(16),
         })) };
     }
 
-    private ensurePrimary() {
-        if (this.stats.created) return;
-        this.threads.push({ context: this.machine.activeContext, wakeAt: 0, suspended: 0, done: new Signal(true) });
+    private add(context: Win64Context, suspended: number): Thread {
+        const t: Thread = { context, suspended, priority: 0, state: ThreadState.SUSPENDED, done: new Signal(true) };
+        this.threads.set(context.tid, t);
+        if (!suspended) this.makeReady(t);
         ++this.stats.created;
+        return t;
+    }
+
+    private current(): Thread {
+        const context = this.machine.activeContext;
+        if (!this.stats.created) return this.add(context, 0);
+        return this.threads.get(context.tid)!;
+    }
+
+    private makeReady(t: Thread): void {
+        t.state = ThreadState.READY;
+        this.ready.enqueue(t.context.tid);
     }
 
     run() {
+        if (this.disposed) return { kind: "sleep", milliseconds: INFINITE } as const;
         if (this.asyncError) throw this.asyncError;
         const machine = this.machine;
-        this.ensurePrimary();
-        const now = performance.now();
-        for (let i = 0; i < this.threads.length; ++i) {
-            this.index = (this.index + 1) % this.threads.length;
-            const t = this.threads[this.index];
-            if (t.suspended || t.wakeAt > now) continue;
+        this.expiredWait = false;
+        this.timers.poll(this.clock.nowMs());
+        // A timed-out import publishes its return register in a microtask. Let it
+        // compete with all other ready threads before picking a lower-priority peer.
+        if (this.expiredWait) return this.nextDelay();
+        // The initial slice sets up the image entry frame, even if a TLS callback
+        // created a higher-priority worker before the first runSlice.
+        const t = this.started ? this.ready.pick() : this.current();
+        if (t) {
+            this.started = true;
+            this.ready.remove(t.context.tid);
+            t.state = ThreadState.RUNNING;
             if (t.context !== machine.activeContext) ++this.stats.switches;
             const edge = machine.runSlice(t.context);
             if (edge.kind === "exit") return edge;
             if (edge.kind === "thread-exit") {
                 ++this.stats.exited;
                 t.code = edge.exitCode;
+                t.state = ThreadState.TERMINATED;
+                this.timers.poll(this.clock.nowMs());
                 t.done.set();
-                this.threads.splice(this.index--, 1);
+                this.threads.delete(t.context.tid);
                 machine.releaseThread(t.context);
-                if (!this.threads.length) return { kind: "exit", exitCode: t.code } as const;
+                if (!this.threads.size) return { kind: "exit", exitCode: t.code } as const;
             } else if (edge.kind === "async") {
                 ++this.stats.asyncCalls;
-                t.wakeAt = Infinity;
+                t.state = ThreadState.WAITING;
                 const complete = (result: number | bigint | void) => {
                     if (this.disposed) return;
                     if (result !== undefined) t.context.call.setReg(0, typeof result === "bigint" ? result : BigInt(result >>> 0));
-                    t.wakeAt = 0;
+                    this.makeReady(t);
                     this.wake();
                 };
                 void edge.work.then(complete, e => {
+                    if (this.disposed) return;
                     this.asyncError = e instanceof Error ? e : new Error(String(e));
                     complete();
                 });
             } else if (edge.kind === "sleep") {
                 ++this.stats.sleeps;
-                t.wakeAt = edge.milliseconds === INFINITE ? Infinity : performance.now() + edge.milliseconds;
-            } else ++this.stats.preemptions;
-            break;
+                if (edge.milliseconds === 0) this.makeReady(t);
+                else {
+                    t.state = ThreadState.WAITING;
+                    if (edge.milliseconds !== INFINITE) {
+                        t.timer = this.timers.add(edge.milliseconds, false, TimerKind.SLEEP_TIMEOUT, t.context.tid, this.clock.nowMs());
+                    }
+                }
+            } else {
+                // A WWT poll is a dispatch boundary. Its count is not a retired-instruction clock.
+                ++this.stats.preemptions;
+                this.makeReady(t);
+            }
         }
-        let earliest = Infinity;
-        for (const t of this.threads) if (!t.suspended && t.wakeAt < earliest) earliest = t.wakeAt;
-        return { kind: "sleep", milliseconds: earliest === Infinity ? INFINITE : Math.max(0, earliest - performance.now()) } as const;
+        return this.nextDelay();
+    }
+
+    private nextDelay() {
+        const delay = this.ready.ids.length ? 0 : this.timers.nextFireIn(this.clock.nowMs());
+        return { kind: "sleep", milliseconds: delay === Infinity ? INFINITE : delay } as const;
     }
 
     dispose() {
         this.disposed = true;
-        for (const t of this.threads) t.done.cancel();
+        for (const t of this.threads.values()) {
+            t.notify?.(WAIT_FAILED);
+            t.done.cancel();
+        }
         for (const e of this.events) e.cancel();
-        this.threads.length = 0;
+        this.timers.reset();
+        this.ready.ids.length = 0;
+        this.threads.clear();
         this.critical.clear();
         this.events.clear();
         this.named.clear();

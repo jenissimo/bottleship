@@ -80,12 +80,16 @@ function stageGroup(pipeline: GPURenderPipeline, bindings: DxbcBinding[]): Stage
     return { layout, bindings, entries: [], resources: [] };
 }
 
-/** One offscreen swap chain. All commands between presents share an encoder where possible. */
-export class D3D1xWebGpu implements D3D1xSink {
-    private readonly counters = {
+export function createD3D1xCounters() {
+    return {
         draws: 0, vertices: 0, presents: 0, pipelines: 0, submittedDraws: 0, indexedDraws: 0, indices: 0,
     };
-    readonly stats: Readonly<typeof this.counters> = this.counters;
+}
+
+/** One offscreen swap chain. All commands between presents share an encoder where possible. */
+export class D3D1xWebGpu implements D3D1xSink {
+    get stats(): Readonly<typeof this.counters> { return this.counters; }
+    get removed(): boolean { return this.disposed; }
     private readonly pipelines: Pipeline[] = [];
     private readonly uploads = new Map<Uint8Array, GPUBuffer>();
     private readonly buffers: GPUBuffer[] = [];
@@ -112,7 +116,9 @@ export class D3D1xWebGpu implements D3D1xSink {
     private readonly readbacks = new Set<GPUBuffer>();
     onFailure?: (error: Error) => void;
 
-    constructor(private readonly device: GPUDevice, private readonly translator: DxbcTranslator) {
+    constructor(private readonly device: GPUDevice, private readonly translator: DxbcTranslator,
+        lifecycle: "standalone" | "shared" = "standalone", private readonly counters = createD3D1xCounters()) {
+        if (lifecycle === "shared") return;
         // The worker can reuse its device for many titles. A lost promise can outlive every sink.
         const weak = new WeakRef(this);
         void device.lost?.then(info => {

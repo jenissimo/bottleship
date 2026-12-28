@@ -21,7 +21,7 @@ import { System, type HostView } from "../../core/system";
 import { EmulatorConfig } from "../../core/emulator-config-manager";
 import { getVirtualScreenRect, windows, type WindowInfo } from "../../modules/user32/shared-state";
 import { MENU_BAR_HEIGHT } from "../../modules/user32/menu";
-import type { WindowManager } from "./window-manager";
+import type { WindowManager, WindowObject } from "./window-manager";
 import { presentingDeviceWindow, setPresentingDeviceWindowListener } from "./fullscreen-window";
 
 const WS_POPUP = 0x80000000;
@@ -29,16 +29,23 @@ const WS_CHILD = 0x40000000;
 const WS_MINIMIZE = 0x20000000;
 const MAX_CHAIN = 32;
 
-function isTopLevel(win: WindowInfo): boolean {
+type ViewWindow = WindowInfo | WindowObject;
+type Source = Pick<WindowManager, "getWindow" | "getAllWindows"> | undefined;
+
+function findWindow(source: Source, hwnd: number): ViewWindow | undefined {
+    return source ? source.getWindow(hwnd) : windows.get(hwnd);
+}
+
+function isTopLevel(win: ViewWindow): boolean {
     return (win.style & WS_CHILD) === 0;
 }
 
 /** The foreground window's root: up through WS_CHILD parents, then through popup owners. */
-function foregroundRoot(hwnd: number): WindowInfo | undefined {
-    let win = hwnd ? windows.get(hwnd >>> 0) : undefined;
-    for (let i = 0; win && i < MAX_CHAIN && !isTopLevel(win) && win.parent; i++) win = windows.get(win.parent);
+function foregroundRoot(source: Source, hwnd: number): ViewWindow | undefined {
+    let win = hwnd ? findWindow(source, hwnd >>> 0) : undefined;
+    for (let i = 0; win && i < MAX_CHAIN && !isTopLevel(win) && win.parent; i++) win = findWindow(source, win.parent);
     for (let i = 0; win && i < MAX_CHAIN && (win.style & WS_POPUP) !== 0 && win.parent; i++) {
-        const owner = windows.get(win.parent);
+        const owner = findWindow(source, win.parent);
         if (!owner || !isTopLevel(owner)) break;
         win = owner;
     }
@@ -46,17 +53,17 @@ function foregroundRoot(hwnd: number): WindowInfo | undefined {
 }
 
 /** A windowed device presents into `root` or into one of its WS_CHILD descendants. */
-function presentsIntoRoot(root: WindowInfo): boolean {
-    let win = windows.get(presentingDeviceWindow());
-    for (let i = 0; win && i < MAX_CHAIN && !isTopLevel(win) && win.parent; i++) win = windows.get(win.parent);
+function presentsIntoRoot(source: Source, root: ViewWindow): boolean {
+    let win = findWindow(source, presentingDeviceWindow());
+    for (let i = 0; win && i < MAX_CHAIN && !isTopLevel(win) && win.parent; i++) win = findWindow(source, win.parent);
     return win === root;
 }
 
-function inOwnerChain(root: WindowInfo, win: WindowInfo): boolean {
-    let cur: WindowInfo | undefined = root;
+function inOwnerChain(source: Source, root: ViewWindow, win: ViewWindow): boolean {
+    let cur: ViewWindow | undefined = root;
     for (let i = 0; cur && i < MAX_CHAIN; i++) {
         if (cur === win) return true;
-        cur = cur.parent ? windows.get(cur.parent) : undefined;
+        cur = cur.parent ? findWindow(source, cur.parent) : undefined;
     }
     return false;
 }
@@ -73,23 +80,32 @@ export function selectHostView(out: HostView): void {
     const system = System.getInstance();
     if (system.ddrawContext?.cooperative?.exclusive) return;
 
-    const root = foregroundRoot(system.windowManager?.getForegroundHwnd?.() ?? 0);
+    // Win64 WNDPROCs do not fit the i386 user32 window table.
+    const source = system.guests.amd64 ? system.windowManager : undefined;
+    const root = foregroundRoot(source, system.windowManager?.getForegroundHwnd?.() ?? 0);
     if (!root || !root.visible || (root.style & WS_MINIMIZE) !== 0) return;
-    if ((root.style & WS_POPUP) !== 0 && !presentsIntoRoot(root)) return;
+    if ((root.style & WS_POPUP) !== 0 && !presentsIntoRoot(source, root)) return;
 
     // Include the GDI menu on the same screen plane used for rendering and input.
-    const menuHeight = root.hMenu && !presentingDeviceWindow() ? MENU_BAR_HEIGHT : 0;
-    const x0 = Math.max(screen.left, root.x), y0 = Math.max(screen.top, root.y - menuHeight);
-    const fullClient = root.x === screen.left && root.y === screen.top && presentingDeviceWindow() === root.handle;
-    const x1 = fullClient ? root.x + root.width : Math.min(screen.right, root.x + root.width);
-    const y1 = fullClient ? root.y + root.height : Math.min(screen.bottom, root.y + root.height);
+    const menuHeight = "hMenu" in root && root.hMenu && !presentingDeviceWindow() ? MENU_BAR_HEIGHT : 0;
+    const rect = "rect" in root ? root.rect : root;
+    const right = rect.x + ("w" in rect ? rect.w : rect.width);
+    const bottom = rect.y + ("h" in rect ? rect.h : rect.height);
+    const x0 = Math.max(screen.left, rect.x), y0 = Math.max(screen.top, rect.y - menuHeight);
+    const fullClient = rect.x === screen.left && rect.y === screen.top &&
+        presentingDeviceWindow() === ("hwnd" in root ? root.hwnd : root.handle);
+    const x1 = fullClient ? right : Math.min(screen.right, right);
+    const y1 = fullClient ? bottom : Math.min(screen.bottom, bottom);
     if (x1 <= x0 || y1 <= y0) return;
     if (!fullClient && x0 <= screen.left && y0 <= screen.top && x1 >= screen.right && y1 >= screen.bottom) return;
 
-    for (const win of windows.values()) {
-        if (!win.visible || !isTopLevel(win) || win.width <= 0 || win.height <= 0) continue;
-        if (win.x >= x0 && win.y >= y0 && win.x + win.width <= x1 && win.y + win.height <= y1) continue;
-        if (inOwnerChain(root, win)) continue;
+    for (const win of source ? source.getAllWindows() : windows.values()) {
+        if (!win.visible || !isTopLevel(win)) continue;
+        const r = "rect" in win ? win.rect : win;
+        const width = "w" in r ? r.w : r.width, height = "h" in r ? r.h : r.height;
+        if (width <= 0 || height <= 0) continue;
+        if (r.x >= x0 && r.y >= y0 && r.x + width <= x1 && r.y + height <= y1) continue;
+        if (inOwnerChain(source, root, win)) continue;
         return;
     }
 

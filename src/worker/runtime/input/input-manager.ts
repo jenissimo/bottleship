@@ -5,6 +5,7 @@
 
 import { WindowManager } from '../windowing/window-manager';
 import type { WindowObject } from '../windowing/window-manager';
+import { managedClientOrigin } from '../windowing/client-origin';
 import { Logger, LogCategory } from '../../core/logger';
 import { getAbsoluteWindowPosition, clampToCursorClip, getVirtualScreenRect, getWindowByHandle, getDoubleClickTimeMs } from '../../modules/user32/shared-state';
 import { vkToDik } from '../../modules/dinput/dinput-vk-dik';
@@ -315,6 +316,7 @@ export class InputManager {
     private inputView: Int32Array | null = null;
     private keyTextView: Uint16Array | null = null;
     private windowManager: WindowManager;
+    private readonly clientOrigin = { x: 0, y: 0 };
     public readonly keyStates = new Uint8Array(256);
     private readonly toggleStates = new Uint8Array(KEY_STATE_BYTES);
     private readonly queuedKeyState = new Uint8Array(KEY_STATE_BYTES);
@@ -955,7 +957,7 @@ export class InputManager {
      */
     private clientPointFor(win: WindowObject, screenX: number, screenY: number): { x: number; y: number } {
         const info = getWindowByHandle(win.hwnd);
-        const abs = info ? getAbsoluteWindowPosition(info) : { x: win.rect.x, y: win.rect.y };
+        const abs = info ? getAbsoluteWindowPosition(info) : managedClientOrigin(this.windowManager, win, this.clientOrigin);
         return { x: clampScreenCoord(screenX - abs.x), y: clampScreenCoord(screenY - abs.y) };
     }
 

@@ -2,7 +2,8 @@
 
 The project lives in the BottleShip worktree `codex/astra-wwt64-dx11`, starting at
 `cc5bf758e`. Keep the default i386 machine and its saved-state format usable independently.
-Use the pinned WebWindows compiler `821e6deb` and its shared memory ABI 11.
+The current WebWindows submodule is `ecf57280` with shared memory ABI 11.
+The [provider](../src/worker/wwt/cpu-provider.ts) pins the matching WASM digest.
 
 ## Executable path
 
@@ -24,13 +25,31 @@ staging texture and captures just before Present. Only a successful call emits a
 Use trusted executables. The flat fast kernel
 checks guest bounds. HLE accessors additionally check region permissions, which the
 kernel cannot enforce as Windows page tables. Writable executable sections are declined.
-The [Win64 scheduler](../src/worker/wwt/win64/threads.ts) runs one guest thread at
-a time. Each thread keeps its WWT register block, GS base, stack, TLS and callback
-chain. A parked import has already popped its return address when the scheduler
-receives control. Async completion updates the owning register block and wakes
-the worker. The fast ABI can also yield at an emitted poll.
-Poll counts vary with the translated code and cannot measure retired instructions.
-The i386 scheduler keeps its instruction-based quantum unchanged.
+
+## Thread dispatch and time
+
+The [guest session](../src/worker/core/guest-session.ts) selects one CPU owner for
+the worker. Both architectures use the [ready queue](../src/worker/core/scheduler/ready-queue.ts)
+for priority and FIFO order, the [priority tables](../src/worker/core/scheduler/thread-priority.ts)
+and the [timer wheel](../src/worker/core/scheduler/timer-wheel.ts). Each scheduler
+owns its thread table, deadlines and register switching. The i386 adapter also
+owns bootstrap selection, priority boosts, the second processor and FS restoration.
+The [Win64 adapter](../src/worker/wwt/win64/threads.ts) keeps a WWT register block,
+GS base, stack, TLS and callback chain per thread. A parked import has already
+popped its return address. Completion updates only the owning register block.
+Scheduled process attach runs on the main thread and can itself park in an import.
+
+The v86 budget is based on retired instructions. WWT i386 ABI 11 supplies a
+wall-clock quantum to the i386 scheduler. The fast AMD64 translator has no
+retired instruction counter. It can yield at a translated poll and check for
+ready peers. Poll counts vary with the translated code. They do not designate
+a guest duration. A yield need not change the guest thread.
+
+The [worker queue](../src/worker/core/host-task.ts) coalesces immediate wakes and
+discards stale callbacks after pause, disposal or a superseding deadline.
+Only a positive finite wait needs a host timer. Sleep, event waits, blocking
+socket calls and QPC share the session clock. Manual time advances wake the
+guest explicitly. The audio device retains its own real-time buffer pump.
 
 ## Worker and WGB
 
@@ -39,6 +58,18 @@ and PE32+ header after the existing bundle, overlay and registry setup. It stops
 i386 CPU before starting a [Win64 process](../src/worker/wwt/win64/process.ts).
 Pause, resume, first present, durable exit and game switching use the regular worker
 interface. Switching cancels the previous process timer and retires its GPU resources.
+The outgoing process stops accepting file requests and drains admitted operations
+before the worker closes the WGB reader or replaces the writable overlay. The VFS
+checks the mount generation across asynchronous operations. Direct PE loading
+detaches the previous game's overlay and discards its restart parameters.
+Input, message retrieval, quit flags and fault snapshots follow the active session.
+
+WebGPU and DXBC are acquired on first D3D device creation. A lost GPU retires
+the associated surfaces. Calls on the removed device report removal and the
+guest can request a new device after the common GPU lifecycle restores it.
+The presenter resolves the swap chain's client rectangle by HWND. GDI writes
+dirty the shared window plane for the regular compositor.
+
 The normal i386 boot and savestate paths are separate. AMD64 savestates and
 independent child processes are unsupported. A request to launch the same
 image can use the host's re-execution path. There is no ABI switch based on
@@ -95,6 +126,9 @@ failure cannot retroactively change an HRESULT. Recreating guest objects on a
 replacement GPU device, full feature-level coverage and arbitrary games remain open.
 
 ## Windows and Chrome comparison
+
+The recorded reference run below used compiler `821e6deb`. Its counts and hashes
+belong to that run.
 
 Windows SDK 10.0.26100, LLVM x64, FXC, Rust 1.99.0, Bun 1.5.0, Node 22.14 and
 Chrome WebGPU. The scripted workload in the [fixture instructions](../tools/wwt64-fixtures/README.md)

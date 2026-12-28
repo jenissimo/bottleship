@@ -15,7 +15,7 @@ const INVALID_DWORD = 0xffffffff;
 const NO_FILE = 2, NO_PATH = 3, DENIED = 5, BAD_HANDLE = 6, NOT_ENOUGH_MEMORY = 8;
 const NOT_SAME_DEVICE = 17, NO_MORE_FILES = 18, SHARING_VIOLATION = 32, NOT_SUPPORTED = 50;
 const FILE_EXISTS = 80, INVALID_PARAMETER = 87, DISK_FULL = 112, INVALID_NAME = 123, NEGATIVE_SEEK = 131;
-const ALREADY_EXISTS = 183, NAME_TOO_LONG = 206, NOACCESS = 998, IO_ERROR = 1117;
+const ALREADY_EXISTS = 183, NAME_TOO_LONG = 206, OPERATION_ABORTED = 995, NOACCESS = 998, IO_ERROR = 1117;
 const GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, GENERIC_ALL = 0x10000000;
 const READ_DATA = 1, WRITE_DATA = 2, APPEND_DATA = 4, WRITE_ATTRIBUTES = 0x100, DELETE = 0x10000;
 const SHARE_READ = 1, SHARE_WRITE = 2, SHARE_DELETE = 4;
@@ -147,6 +147,7 @@ function errorCode(error: unknown) {
     if (error instanceof Win64AccessViolation) return NOACCESS;
     if (error instanceof RangeError) return NOT_ENOUGH_MEMORY;
     switch ((error as { name?: string })?.name) {
+        case "AbortError": return OPERATION_ABORTED;
         case "QuotaExceededError": return DISK_FULL;
         case "NotFoundError": return NO_FILE;
         case "NotAllowedError": return DENIED;
@@ -155,16 +156,30 @@ function errorCode(error: unknown) {
     }
 }
 
-export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles): void {
+export function installWin64Files(machine: Win64Machine, system: Pick<System, "fileSystem">, handles: Win64Handles) {
     const { memory } = machine;
+    const fs = system.fileSystem, generation = fs.mountGeneration;
+    const mounted = () => fs.mountGeneration === generation;
     const opens = new Map<string, Set<OpenFile>>();
     const timestamps = new Map<string, FileTimes>();
     const standard = new Map<number, bigint>();
     const mutations = new Set<string>();
+    const inFlight = new Set<Promise<unknown>>();
+    let disposed = false;
+
+    // Already accepted requests can finish after the guest stops, including a
+    // CloseHandle commit chained behind a pending read on the same file object.
+    function track<T>(work: Promise<T>): Promise<T> {
+        inFlight.add(work);
+        const settled = () => { inFlight.delete(work); };
+        void work.then(settled, settled);
+        return work;
+    }
 
     function kernel(name: string, fn: Win64Handler, onFailure: Result = 0) {
         machine.imports.define("kernel32.dll", name, c => {
             try {
+                if (disposed || !mounted()) return failure(memory, c.teb, OPERATION_ABORTED, onFailure);
                 return fn(c);
             } catch (e) {
                 if (!(e instanceof Win64AccessViolation)) throw e;
@@ -180,19 +195,19 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     // An async read owns its file object's cursor until it completes. Other handles,
     // even ones to the same path, have independent queues and file positions.
     function operate(file: OpenFile, teb: bigint, action: Operation, onFailure: Result = 0) {
-        const work = file.pending ? file.pending.then(action) : action();
+        const work = file.pending ? file.pending.then(() => mounted() ? action()
+            : failure(memory, teb, OPERATION_ABORTED, onFailure)) : action();
         if (!(work instanceof Promise)) return work;
         const pending: Promise<Result> = work.catch(e => failure(memory, teb, errorCode(e), onFailure)).finally(() => {
             if (file.pending === pending) file.pending = undefined;
         });
         file.pending = pending;
-        machine.suspendAsync(pending);
+        machine.suspendAsync(track(pending));
     }
 
     function open(c: Win64Call, wide: boolean) {
         const path = pathOf(c, wide);
         if (!path) return fail(c, INVALID_NAME, INVALID_HANDLE);
-        const fs = system.fileSystem;
         const full = fs.resolvePath(path), key = full.toLowerCase();
         const access = c.u32(1), share = c.u32(2), mode = c.u32(4), flags = c.u32(5);
         if (mode < CREATE_NEW || mode > TRUNCATE_EXISTING || (share & ~7) ||
@@ -222,14 +237,14 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
             function release() {
                 active.delete(file);
                 if (!active.size) opens.delete(key);
-                if (rights & SHARE_WRITE) {
-                    void fs.flushFile(full).catch(error => {
+                if ((rights & SHARE_WRITE) && mounted()) {
+                    return fs.flushFile(full).catch(error => {
                         Logger.warn(LogCategory.SYSTEM, `Win64: flushFile("${full}") failed: ${error}`);
                     });
                 }
             }
-            if (file.pending) void file.pending.then(release);
-            else release();
+            const commit = file.pending ? file.pending.then(release, release) : release();
+            if (commit) track(commit);
         });
         if (mode === OPEN_ALWAYS || mode === CREATE_ALWAYS) memory.set32(c.teb + 0x68n, existing ? ALREADY_EXISTS : 0);
         return h;
@@ -255,8 +270,8 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         if (!length) return 1;
         const access = write ? READ : WRITE;
         if (!memory.valid(buffer, length, access)) return fail(c, NOACCESS);
-        const fs = system.fileSystem;
         function done(size: number): Result {
+            if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
             if (size < 0 || (write && size !== length)) return failure(memory, teb, write ? DISK_FULL : IO_ERROR);
             if (size && write && !file!.freezeWrite) file!.times.write = win64FileTime();
             if (size && !write && !file!.freezeAccess) file!.times.access = win64FileTime();
@@ -283,7 +298,6 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         if (out && !memory.valid(out, extended ? 8 : 4, WRITE)) return fail(c, NOACCESS, rejected);
         const offset = extended ? BigInt.asIntN(64, c.arg(1)) : out
             ? BigInt.asIntN(64, (BigInt(memory.u32(out)) << 32n) | BigInt(c.u32(1))) : BigInt(c.i32(1));
-        const fs = system.fileSystem;
         return operate(file, teb, () => {
             const base = origin === 0 ? 0 : origin === 1 ? fs.tell(file.handle) : fs.getFileSize(file.handle.path);
             const next = BigInt(base) + offset;
@@ -323,7 +337,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
 
     // Keep paths stable across the copy + delete required by a CoW overlay.
     function changePath(c: Win64Call, wide: boolean, move: boolean, flags: number) {
-        const teb = c.teb, fs = system.fileSystem;
+        const teb = c.teb;
         const path = pathOf(c, wide), to = move ? pathOf(c, wide, 1) : "";
         if (flags & ~(MOVE_REPLACE | MOVE_COPY_ALLOWED | MOVE_WRITE_THROUGH)) return fail(c, NOT_SUPPORTED);
         if (!path || (move && !to)) return fail(c, INVALID_NAME);
@@ -349,42 +363,45 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
                 if (!input) return failure(memory, teb, fs.classifyOpenFailure(src, OPEN_EXISTING));
                 const bytes = new Uint8Array(fs.getFileSize(src));
                 if (await fs.readInto(input, bytes, 0, bytes.length) !== bytes.length) return failure(memory, teb, IO_ERROR);
+                if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
                 if (!await fs.replaceFile(dest, bytes, !!(flags & MOVE_REPLACE))) return failure(memory, teb, DENIED);
+                if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
                 timestamps.set(target, timestamps.get(key) ?? initialTimes(entry));
                 if (flags & MOVE_WRITE_THROUGH) await fs.flushFile(dest);
             }
+            if (!mounted()) return failure(memory, teb, OPERATION_ABORTED);
             if (!await fs.deleteFile(src)) return failure(memory, teb, DENIED);
             timestamps.delete(key);
             return 1;
         }
         mutations.add(key);
         if (move) mutations.add(target);
-        machine.suspendAsync(change().catch(e => failure(memory, teb, errorCode(e))).finally(() => {
+        machine.suspendAsync(track(change().catch(e => failure(memory, teb, errorCode(e))).finally(() => {
             mutations.delete(key);
             if (move) mutations.delete(target);
-        }));
+        })));
     }
 
     for (const wide of [false, true]) {
         const suffix = wide ? "W" : "A";
         kernel("CreateFile" + suffix, c => open(c, wide), INVALID_HANDLE);
         kernel("CreateDirectory" + suffix, c => {
-            const fs = system.fileSystem, path = pathOf(c, wide);
+            const path = pathOf(c, wide);
             if (!path) return fail(c, NO_PATH);
             if (fs.statEntry(path)) return fail(c, ALREADY_EXISTS);
-            const result = fs.createDirectorySync(path);
+            const result = fs.createDirectorySync(path, track);
             return result.ok ? 1 : fail(c, result.error);
         });
         kernel("GetCurrentDirectory" + suffix, c => {
-            const cwd = system.fileSystem.currentDir;
+            const cwd = fs.currentDir;
             return putName(memory, c.arg(1), c.u32(0), wide, cwd.length > 3 ? cwd.replace(/\\$/, "") : cwd);
         });
         kernel("SetCurrentDirectory" + suffix, c => {
             const path = pathOf(c, wide);
-            return path && system.fileSystem.setCurrentDirectory(path) ? 1 : fail(c, NO_PATH);
+            return path && fs.setCurrentDirectory(path) ? 1 : fail(c, NO_PATH);
         });
         kernel("GetFileAttributes" + suffix, c => {
-            const fs = system.fileSystem, path = pathOf(c, wide);
+            const path = pathOf(c, wide);
             if (!path) return fail(c, INVALID_NAME, INVALID_DWORD);
             const entry = fs.statEntry(path);
             if (entry) return entry.kind === "dir" ? DIRECTORY : ARCHIVE;
@@ -392,7 +409,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
             return fail(c, fs.classifyOpenFailure(path, OPEN_EXISTING), INVALID_DWORD);
         }, INVALID_DWORD);
         kernel("FindFirstFile" + suffix, c => {
-            const entries = findEntries(system.fileSystem, pathOf(c, wide));
+            const entries = findEntries(fs, pathOf(c, wide));
             if (typeof entries === "number") return fail(c, entries, INVALID_HANDLE);
             if (!fillFind(c, c.arg(1), entries[0], wide)) return INVALID_HANDLE;
             return handles.create("find", { entries, next: 1 });
@@ -421,7 +438,7 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     kernel("GetFileSize", c => {
         const file = fileOf(c.arg(0)), high = c.arg(1);
         if (!file) return fail(c, BAD_HANDLE, INVALID_DWORD);
-        const size = system.fileSystem.getFileSize(file.handle.path);
+        const size = fs.getFileSize(file.handle.path);
         if (high) memory.set32(high, Math.floor(size / 0x100000000));
         if ((size >>> 0) === INVALID_DWORD) memory.set32(c.teb + 0x68n, 0);
         return size >>> 0;
@@ -429,14 +446,14 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
     kernel("GetFileSizeEx", c => {
         const file = fileOf(c.arg(0));
         if (!file) return fail(c, BAD_HANDLE);
-        memory.set64(c.arg(1), BigInt(system.fileSystem.getFileSize(file.handle.path)));
+        memory.set64(c.arg(1), BigInt(fs.getFileSize(file.handle.path)));
         return 1;
     });
     kernel("FlushFileBuffers", c => {
         const file = fileOf(c.arg(0));
         if (!file) return fail(c, BAD_HANDLE);
         if (!(file.rights & SHARE_WRITE)) return fail(c, DENIED);
-        return operate(file, c.teb, () => system.fileSystem.flushFile(file.handle.path).then(() => 1));
+        return operate(file, c.teb, () => fs.flushFile(file.handle.path).then(() => 1));
     });
     kernel("GetFileTime", c => {
         const file = fileOf(c.arg(0));
@@ -482,4 +499,10 @@ export function installWin64Files(machine: Win64Machine, system: Pick<System, "f
         if (handles.get<number>(h, "output")) return 2;
         return fail(c, BAD_HANDLE);
     });
+    return {
+        dispose() { disposed = true; },
+        async drain() {
+            while (inFlight.size) await Promise.allSettled(inFlight);
+        },
+    };
 }

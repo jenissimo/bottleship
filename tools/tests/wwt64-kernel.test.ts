@@ -4,6 +4,7 @@ import { Win64Handles } from "../../src/worker/wwt/win64/handles";
 import { Win64Machine } from "../../src/worker/wwt/win64/machine";
 import { installWin64Kernel } from "../../src/worker/wwt/win64/kernel";
 import { Win64Threads } from "../../src/worker/wwt/win64/threads";
+import { TimeService } from "../../src/worker/runtime/time";
 import type { System } from "../../src/worker/core/system";
 import { DIR, OPT, TEXT, fixture } from "./fixtures/amd64-pe";
 
@@ -36,7 +37,123 @@ function setup() {
     return { machine, heap, threads, handles, memory, call, api, load, wakes: () => wakes };
 }
 
+// Return the result of fn(handle from .data, timeout) through the real AMD64 import boundary.
+function entryCalling(fn: bigint, timeout: number) {
+    const address = new Uint8Array(new BigUint64Array([fn]).buffer);
+    return [0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x0d, 0xe5, 0x1f, 0, 0,
+        0xba, ...new Uint8Array(new Uint32Array([timeout]).buffer), 0x48, 0xb8, ...address,
+        0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+}
+
+async function withManualClock(run: (clock: TimeService) => Promise<void>) {
+    const clock = TimeService.getInstance();
+    const mode = clock.getMode(), saved = clock.nowMs(), unix = clock.nowUnixMs();
+    clock.setManualTime(100);
+    try { await run(clock); }
+    finally {
+        clock.setManualTime(saved, unix);
+        clock.nowMs();
+        clock.setMode(mode, saved, unix);
+    }
+}
+
 describe("AMD64 process services", () => {
+    test("Sleep(0) dispatches higher priorities first, then equal-priority peers in FIFO order", () => {
+        const { load, api, threads, machine, memory, call } = setup();
+        const yieldOnce = machine.imports.thunk(() => {
+            machine.suspend({ kind: "sleep", milliseconds: 0 });
+            return 37;
+        });
+        const entry = entryCalling(yieldOnce, 0);
+        const worker = base + 0x1010n + BigInt(entry.length);
+        load([...entry, 0x89, 0xc8, 0xc3]); // Worker returns the parameter in ECX.
+        const tid = memory.allocate(16);
+        const current = -2n;
+        expect(api("SetThreadPriority", current, -2n)).toBe(1n);
+        expect(api("GetThreadPriority", current)).toBe(0xfffffffen);
+        expect(api("GetThreadPriority", 0xfffffffen)).toBe(0x7fffffffn);
+        expect(memory.u32(call.teb + 0x68n)).toBe(6);
+        expect(api("SetThreadPriority", current, 3n)).toBe(0n);
+        expect(memory.u32(call.teb + 0x68n)).toBe(87);
+        expect(api("SetThreadPriority", current, 0n)).toBe(1n);
+        for (const [i, priority] of [-1n, 0n, 0n, 15n].entries()) {
+            const h = api("CreateThread", 0n, 0n, worker, BigInt(i), 0n, tid + BigInt(i * 4));
+            expect(api("SetThreadPriority", h, priority)).toBe(1n);
+        }
+        expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0 });
+        expect(threads.stats.switches).toBe(0);
+        for (const index of [3, 1, 2]) {
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0 });
+            expect(machine.activeContext.tid).toBe(memory.u32(tid + BigInt(index * 4)));
+        }
+        expect(threads.run()).toEqual({ kind: "exit", exitCode: 37 });
+        expect(threads.stats.switches).toBe(4);
+        expect(threads.stats.exited).toBe(3);
+        threads.dispose();
+    });
+
+    test("sleep deadlines follow the guest clock and leave infinite waits unarmed", () => withManualClock(async clock => {
+        for (const ms of [12, 0xffffffff]) {
+            const { machine, load, threads } = setup();
+            const sleep = machine.imports.thunk(c => {
+                machine.suspend({ kind: "sleep", milliseconds: c.u32(1) });
+                return 29;
+            });
+            load(entryCalling(sleep, ms));
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: ms });
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: ms });
+            clock.advanceByMs(11);
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: ms === 12 ? 1 : ms });
+            clock.advanceByMs(1);
+            expect(threads.run()).toEqual(ms === 12 ? { kind: "exit", exitCode: 29 } : { kind: "sleep", milliseconds: ms });
+            threads.dispose();
+        }
+    }));
+
+    test("a finite event wait completes once across signal, timeout and disposal", () => withManualClock(async clock => {
+        for (const mode of ["signal", "timeout", "dispose"]) {
+            const { machine, load, api, memory, threads, wakes } = setup();
+            load(entryCalling(machine.imports.resolve("kernel32.dll", "WaitForSingleObject")!, 12));
+            const event = api("CreateEventW", 0n, 0n, 0n, 0n);
+            memory.set64(base + 0x3000n, event);
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 12 });
+            clock.advanceByMs(11);
+            expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 1 });
+            if (mode === "dispose") {
+                threads.dispose();
+                expect(threads.signal(event)).toBe(false);
+                await Promise.resolve();
+                expect(wakes()).toBe(0);
+                continue;
+            }
+            if (mode === "signal") expect(threads.signal(event)).toBe(true);
+            clock.advanceByMs(1);
+            if (mode === "timeout") expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0xffffffff });
+            expect(threads.signal(event)).toBe(true);
+            await Promise.resolve();
+            expect(wakes()).toBe(1);
+            expect(threads.run()).toEqual({ kind: "exit", exitCode: mode === "signal" ? 0 : 258 });
+            threads.dispose();
+        }
+    }));
+
+    test("an expired high-priority waiter competes before the next ready peer", () => withManualClock(async clock => {
+        const { machine, load, api, memory, threads, wakes } = setup();
+        const entry = entryCalling(machine.imports.resolve("kernel32.dll", "WaitForSingleObject")!, 12);
+        load([...entry, 0xc3]);
+        memory.set64(base + 0x3000n, api("CreateEventW", 0n, 0n, 0n, 0n));
+        expect(api("SetThreadPriority", -2n, 15n)).toBe(1n);
+        expect(api("CreateThread", 0n, 0n, base + 0x1010n + BigInt(entry.length), 0n, 0n, 0n)).not.toBe(0n);
+        expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0 });
+        clock.advanceByMs(12);
+        expect(threads.run()).toEqual({ kind: "sleep", milliseconds: 0 });
+        await Promise.resolve();
+        expect(wakes()).toBe(1);
+        expect(threads.run()).toEqual({ kind: "exit", exitCode: 258 });
+        expect(threads.stats.switches).toBe(0);
+        threads.dispose();
+    }));
+
     test("aligned heap coalesces adjacent spans and zeroes only the extension on growth", () => {
         const { api, load, memory, call, heap } = setup();
         load();

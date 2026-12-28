@@ -119,10 +119,35 @@ forwarding and a parent result with only bit 32 set. The
 submission after Clear leaves the last presented image available to host
 capture and repaint. Guest CopyResource reads the current back buffer.
 
+## Worker scheduling regression
+
+Use one harness tab and a fresh copy of the original 640 × 480 test world.
+The second bundle needs its own container ID and the same files with
+`fpslimit=LimitNone` in options.txt. Keep both outside the checkout.
+
+```powershell
+$uncapped = "G:/playable/astra64/cc14-unlimited"
+Copy-Item -LiteralPath $root -Destination $uncapped -Recurse
+$options = Get-Content -LiteralPath "$uncapped/options.txt" -Raw
+$options.Replace("fpslimit=LimitVSync", "fpslimit=LimitNone") | Set-Content -LiteralPath "$uncapped/options.txt" -Encoding utf8NoBOM -NoNewline
+bun tools/make-wgb.ts $uncapped "$uncapped.wgb" --name "ClassiCube 1.4 unlimited" --game-id app:astra64-classicube-unlimited --exe cc-w64-d3d11.exe --os winxp --width 640 --height 480 --bpp 32 --args 'maps\astra.cw'
+bun tools/wwt64-fixtures/classicube-queue.harness.ts vsync "$root.wgb"
+bun tools/wwt64-fixtures/classicube-queue.harness.ts open "$uncapped.wgb"
+```
+
+The [comparison](../tools/wwt64-fixtures/classicube-queue.harness.ts) resets
+worker flags before every fresh load. It runs the timer control, two host-task
+runs and the timer control again. The control sets `__win64TimerYield`.
+Each run samples the worker's own presentation timestamps after 240 warmup
+frames and checks GPU and COM counts against the fixed scene's 25 draws and
+3,066 indices per frame. Results include the raw intervals and boundary
+snapshots under the session's `queue` directory. This measures the game's
+Present rate. It cannot determine display scanout or GPU execution time.
+
 ## Limits
 
-* The test targets local play. The isolated Winsock network supports
-  loopback. The optional remote skin request fails offline. Certificate
+* The test targets local play. Winsock uses the process network namespace.
+  Loopback is covered. The optional remote skin request fails offline. Certificate
   stores have no trusted roots and return an untrusted or incomplete chain.
   Local protected data uses a container-scoped Web Crypto key. Windows DPAPI
   blob interchange is outside this implementation.
