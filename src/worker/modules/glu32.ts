@@ -14,19 +14,13 @@ import { Logger, LogCategory } from "../core/logger";
 import { Mem } from "../core/memory/mem-accessor";
 import { System } from "../core/system";
 import type { OpenGL32 } from "./opengl32";
+import { bitsToF64, pushF64 } from "./opengl32/by-value";
 import { mat4Multiply } from "./opengl32/context";
 
 // ---- f64 argument reader (each double = 2 DWORD slots in stdcall) ----
 
-/** @transient(scratch for one float64 conversion, written before every read) */
-const _dvBuf = new ArrayBuffer(8);
-/** @transient(view over the float64 scratch above) */
-const _dv = new DataView(_dvBuf);
-
 function readF64(args: number[], slot: number): number {
-    _dv.setUint32(0, args[slot] >>> 0, true);
-    _dv.setUint32(4, args[slot + 1] >>> 0, true);
-    return _dv.getFloat64(0, true);
+    return bitsToF64(args[slot], args[slot + 1]);
 }
 
 // ---- Matrix helpers (column-major) ----
@@ -182,10 +176,7 @@ export class Glu32 implements IModule {
                 // never retain the caller's viewport pointer in the display list.
                 const words = (x: number, y: number, z: number): number[] => {
                     const out: number[] = [];
-                    for (const value of [x, y, z]) {
-                        _dv.setFloat64(0, value, true);
-                        out.push(_dv.getUint32(0, true), _dv.getUint32(4, true));
-                    }
+                    for (const value of [x, y, z]) pushF64(out, value);
                     return out;
                 };
                 gl.exports["glTranslated"]!(_ctx, mem, words((vw + 2 * (vx - x)) / width, (vh + 2 * (vy - y)) / height, 0));

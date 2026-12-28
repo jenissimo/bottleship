@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { OpenGL32 } from "../../src/worker/modules/opengl32";
 import { VERT_FLOATS } from "../../src/worker/modules/opengl32/context";
+import { doubleWords } from "./helpers/stack-words";
 
 function rig() {
     const mem = new Uint8Array(4096);
@@ -99,7 +100,7 @@ describe("display-list attribute vector snapshots", () => {
             const expected = type==="f" ? values.map(v => {
                 const b = new ArrayBuffer(4),d = new DataView(b);
                 d.setFloat32(0,v,true); return d.getUint32(0,true);
-            }) : values;
+            }) : type==="d" ? doubleWords(...values) : values;
             expect(command.args).toEqual([...prefix,...expected]);
         }
     });

@@ -6,6 +6,7 @@
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { arrayDrawCalls, elementIndices } from "./arrays";
+import { pushF64 } from "./by-value";
 import {
     attributesWithoutArray, elemSize, gatherVertices, InheritedAttribute, lastIndexMax, lastIndexMin, sequentialIndices, validateClientArrayRange,
 } from "./client-arrays";
@@ -115,7 +116,7 @@ function recordData(name: string, extents: readonly Extent[]): ListRecorder {
     };
 }
 
-/** The by-value call takes float bits, doubles as numbers and the rest as integers. */
+/** The call by value takes floats and doubles as their bits, and the rest as integers. */
 function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray, scalar: string): ListRecorder {
     const prefix = indexed ? 1 : 0, size = TYPE_SIZE[type], n = Number(count || 1);
     return (ctx, args) => {
@@ -131,7 +132,7 @@ function recordAttribute(name: string, [, indexed, count, type]: RegExpExecArray
             const at = i * size;
             switch (type) {
                 case "f": case "ui": values.push(view.getUint32(at, true)); break;
-                case "d": values.push(view.getFloat64(at, true)); break;
+                case "d": pushF64(values, view.getFloat64(at, true)); break;
                 case "i": values.push(view.getInt32(at, true)); break;
                 case "s": values.push(view.getInt16(at, true)); break;
                 case "us": values.push(view.getUint16(at, true)); break;

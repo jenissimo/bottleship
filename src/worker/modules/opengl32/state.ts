@@ -61,33 +61,13 @@ import {
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
+import { bitsToF32, bitsToF64 } from "./by-value";
 import { convertPixelsToRGBA8 } from "./texture";
 import { createSelectionExports, setClipPlane, insideUserClipPlanes, selectionDepth } from "./selection";
 import { arenaReserve } from "./immediate";
 import { beforeImmediateMaterialChange, afterImmediateMaterialChange } from "./lighting";
 
 // ---- Helpers ----
-
-/** @transient(float bit-conversion scratch, written before every read) */
-const _f32ab = new ArrayBuffer(4);
-/** @transient(view over the float bit-conversion scratch) */
-const _f32dv = new DataView(_f32ab);
-
-function bitsToF32(bits: number): number {
-    _f32dv.setUint32(0, bits >>> 0, true);
-    return _f32dv.getFloat32(0, true);
-}
-
-/** @transient(double bit-conversion scratch, written before every read) */
-const _f64ab = new ArrayBuffer(8);
-/** @transient(view over the double bit-conversion scratch) */
-const _f64dv = new DataView(_f64ab);
-
-function bitsToF64(lo: number, hi: number): number {
-    _f64dv.setUint32(0, lo >>> 0, true);
-    _f64dv.setUint32(4, hi >>> 0, true);
-    return _f64dv.getFloat64(0, true);
-}
 
 /** @transient(log-once memo, not guest state) */
 const warned = new Set<string>();
@@ -163,6 +143,13 @@ function getTexGenState(ctx: OpenGLContext, coord: number): GLTexGenState | null
         case GL_Q: return ctx.texGenQ;
         default: return null;
     }
+}
+
+/** GL_TEXTURE_GEN_MODE, which the functions for floats and doubles take as a number of their type. */
+function setTexGenMode(ctx: OpenGLContext, state: GLTexGenState, mode: number): void {
+    if (mode === GL_OBJECT_LINEAR || mode === GL_EYE_LINEAR || mode === GL_SPHERE_MAP || mode === GL_NORMAL_MAP || mode === GL_REFLECTION_MAP) {
+        state.mode = mode;
+    } else ctx.error = GL_INVALID_ENUM;
 }
 
 // ---- Known enable caps ----
@@ -1187,15 +1174,15 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             };
 
             return {
-                glRasterPos2d: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] as number, a[1] as number, 0, 1); return 0; },
+                glRasterPos2d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), 0, 1); return 0; },
                 glRasterPos2f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), 0, 1); return 0; },
                 glRasterPos2i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, 0, 1); return 0; },
                 glRasterPos2s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, 0, 1); return 0; },
-                glRasterPos3d: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] as number, a[1] as number, a[2] as number, 1); return 0; },
+                glRasterPos3d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), bitsToF64(a[4], a[5]), 1); return 0; },
                 glRasterPos3f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), bitsToF32(a[2]), 1); return 0; },
                 glRasterPos3i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, a[2] | 0, 1); return 0; },
                 glRasterPos3s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, (a[2] << 16) >> 16, 1); return 0; },
-                glRasterPos4d: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] as number, a[1] as number, a[2] as number, a[3] as number); return 0; },
+                glRasterPos4d: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF64(a[0], a[1]), bitsToF64(a[2], a[3]), bitsToF64(a[4], a[5]), bitsToF64(a[6], a[7])); return 0; },
                 glRasterPos4f: (_c: any, _m: any, a: number[]) => { setRasterPos(bitsToF32(a[0]), bitsToF32(a[1]), bitsToF32(a[2]), bitsToF32(a[3])); return 0; },
                 glRasterPos4i: (_c: any, _m: any, a: number[]) => { setRasterPos(a[0] | 0, a[1] | 0, a[2] | 0, a[3] | 0); return 0; },
                 glRasterPos4s: (_c: any, _m: any, a: number[]) => { setRasterPos((a[0] << 16) >> 16, (a[1] << 16) >> 16, (a[2] << 16) >> 16, (a[3] << 16) >> 16); return 0; },
@@ -1225,14 +1212,8 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
         glTexGeni: (_c, _m, args) => {
             const tg = getTexGenState(ctx, args[0] >>> 0);
             if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
-            const pname = args[1] >>> 0;
-            if (pname === GL_TEXTURE_GEN_MODE) {
-                const mode = args[2] >>> 0;
-                if (mode !== GL_OBJECT_LINEAR && mode !== GL_EYE_LINEAR && mode !== GL_SPHERE_MAP &&
-                    mode !== GL_NORMAL_MAP && mode !== GL_REFLECTION_MAP) {
-                    ctx.error = GL_INVALID_ENUM; return 0;
-                }
-                tg.mode = mode;
+            if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
+                setTexGenMode(ctx, tg, args[2] >>> 0);
             } else { ctx.error = GL_INVALID_ENUM; }
             return 0;
         },
@@ -1240,7 +1221,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const tg = getTexGenState(ctx, args[0] >>> 0);
             if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
             if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
+                setTexGenMode(ctx, tg, bitsToF32(args[2]));
             } else { ctx.error = GL_INVALID_ENUM; }
             return 0;
         },
@@ -1248,7 +1229,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const tg = getTexGenState(ctx, args[0] >>> 0);
             if (!tg) { ctx.error = GL_INVALID_ENUM; return 0; }
             if ((args[1] >>> 0) === GL_TEXTURE_GEN_MODE) {
-                tg.mode = args[2] >>> 0;
+                setTexGenMode(ctx, tg, bitsToF64(args[2], args[3]));
             } else { ctx.error = GL_INVALID_ENUM; }
             return 0;
         },
@@ -1259,7 +1240,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const ptr = args[2] >>> 0;
             const mem = getMem();
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = readU32(mem, ptr);
+                setTexGenMode(ctx, tg, readF32(mem, ptr));
             } else if (pname === GL_OBJECT_PLANE) {
                 readF32x4(mem, ptr, tg.objectPlane);
             } else if (pname === GL_EYE_PLANE) {
@@ -1275,7 +1256,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getInt32(ptr, true);
+                setTexGenMode(ctx, tg, view.getInt32(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getInt32(ptr + i * 4, true);
             } else if (pname === GL_EYE_PLANE) {
@@ -1291,7 +1272,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const mem = getMem();
             const view = new DataView(mem.buffer, mem.byteOffset);
             if (pname === GL_TEXTURE_GEN_MODE) {
-                tg.mode = view.getFloat64(ptr, true) | 0;
+                setTexGenMode(ctx, tg, view.getFloat64(ptr, true));
             } else if (pname === GL_OBJECT_PLANE) {
                 for (let i = 0; i < 4; i++) tg.objectPlane[i] = view.getFloat64(ptr + i * 8, true);
             } else if (pname === GL_EYE_PLANE) {

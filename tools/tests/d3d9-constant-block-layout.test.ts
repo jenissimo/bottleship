@@ -56,8 +56,8 @@ function capture(vs: object, ps: object) {
         commandRecorder: { getCurrentFrame: () => frame }, getActiveVsShader: () => vs, getActivePsShader: () => ps,
         activeRenderScale: () => 1, activeDeclIsPreTransformed: () => false, getCurrentTargetSize: () => ({ w: 640, h: 480 }),
         getRS: (k: number) => rs.get(k) ?? 0, stateTracker: { getRenderState: (k: number) => rs.get(k) ?? 0, getTexture: () => null },
-        boundComparisonSamplers: () => new Map(), boundComparisonMask: () => 0, boundCubeMask: () => 0, boundVolumeMask: () => 0,
-        boundVertexVolumeMask: () => 0, resolveFragmentStageView: () => null, resolveStageSampler: () => null,
+        sampled: { cube: 0, volume: 0, vertexVolume: 0, comparison: 0, clampDref: 0 }, isVolumeIndex: () => false,
+        resolveFragmentStageView: () => null, resolveStageSampler: () => null,
         backend: { getDevice: () => null },
         fragmentStageInputsUnchanged: () => false, bankHashCacheFor: () => null, integerHashCacheFor: () => null,
     });

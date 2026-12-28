@@ -150,6 +150,7 @@ export class WindowManager {
     private activationObservers: ((hwnd: number) => void)[] = [];
     private foregroundQueueObservers: ForegroundQueueObserver[] = [];
     private foregroundWindowObservers: (() => void)[] = [];
+    private threadEndObservers: ((tid: number) => void)[] = [];
 
     constructor() { }
 
@@ -251,6 +252,15 @@ export class WindowManager {
     /** Called after the foreground WINDOW changed, also between windows of one thread. */
     registerForegroundWindowObserver(observer: () => void): void {
         if (!this.foregroundWindowObservers.includes(observer)) this.foregroundWindowObservers.push(observer);
+    }
+
+    /** user32 takes the windows of a finished thread away. */
+    registerThreadEndObserver(observer: (tid: number) => void): void {
+        if (!this.threadEndObservers.includes(observer)) this.threadEndObservers.push(observer);
+    }
+
+    threadEnded(tid: number): void {
+        for (const observer of this.threadEndObservers) observer(tid);
     }
 
     registerForegroundQueueObserver(observer: ForegroundQueueObserver): void {
