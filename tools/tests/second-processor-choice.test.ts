@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { SecondProcessorChoice, type AwayLoad, type ThreadLoad } from "../../src/worker/core/scheduler/second-processor";
-import { hostKeepsX86Order, resolveWwtProcessors } from "../../src/worker/wwt/processors/processor-count";
+import { hostKeepsX86Order, processorsAreLeftToHost, resolveWwtProcessors, type ProcessorConditions } from "../../src/worker/wwt/processors/processor-count";
 
 const WINDOW = 250;
 const GAME = 1, RENDERER = 10, LOADER = 7;
@@ -131,15 +131,31 @@ describe("the number of processors", () => {
     const flags = globalThis as { __guestProcessors?: unknown };
     afterEach(() => { delete flags.__guestProcessors; });
 
-    const ordered = async () => true, unordered = async () => false;
+    const large: ProcessorConditions = { keepsX86Order: async () => true, hostProcessors: 8, isSuspect: async () => false };
+    const unordered = { ...large, keepsX86Order: async () => false };
+    const resolve = (wanted: unknown, conditions = large) => resolveWwtProcessors("fast", wanted, "app:game", conditions);
 
-    test("is one unless the bundle asks for two in the Fast mode", async () => {
-        expect(await Promise.all([undefined, 1, 2, 3, "2"].map(wanted => resolveWwtProcessors("fast", wanted, ordered)))).toEqual([1, 1, 2, 1, 1]);
-        expect(await resolveWwtProcessors("protected", 2, ordered)).toBe(1);
+    test("is two in the Fast mode unless the bundle asks for one", async () => {
+        expect(await Promise.all([undefined, null, 1, 2, 3, "1"].map(wanted => resolve(wanted)))).toEqual([2, 2, 1, 2, 2, 2]);
+        expect(await resolveWwtProcessors("protected", 2, "app:game", large)).toBe(1);
+        expect(await resolveWwtProcessors("fast", undefined, undefined, large)).toBe(2);
+    });
+
+    test("is one on a small host, unless the bundle asks for two", async () => {
+        const hosts = [1, 4, 5, 6, undefined].map(hostProcessors => ({ ...large, hostProcessors }));
+        expect(await Promise.all(hosts.map(host => resolve(undefined, host)))).toEqual([1, 1, 1, 2, 1]);
+        expect(await Promise.all(hosts.map(host => resolve(2, host)))).toEqual([2, 2, 2, 2, 2]);
+    });
+
+    test("is one for a game that crashed with two, unless the bundle asks for two", async () => {
+        const suspect = { ...large, isSuspect: async (gameId: string) => gameId === "app:game" };
+        expect(await resolve(undefined, suspect)).toBe(1);
+        expect(await resolve(2, suspect)).toBe(2);
+        expect(await resolveWwtProcessors("fast", undefined, "app:other", suspect)).toBe(2);
     });
 
     test("is one where the host does not keep the order of memory accesses", async () => {
-        expect(await resolveWwtProcessors("fast", 2, unordered)).toBe(1);
+        expect(await Promise.all([undefined, 2].map(wanted => resolve(wanted, unordered)))).toEqual([1, 1]);
         const told = (architecture?: string) => hostKeepsX86Order({ userAgentData: { getHighEntropyValues: async () => ({ architecture }) } });
         expect(await Promise.all([told("x86"), told("arm"), told(""), told()])).toEqual([true, false, false, false]);
         const refused = { userAgentData: { getHighEntropyValues: () => Promise.reject(new Error("NotAllowedError")) } };
@@ -147,9 +163,11 @@ describe("the number of processors", () => {
     });
 
     test("the worker flag wins over the bundle and the host", async () => {
+        expect([undefined, 3, 1, 2].map(processorsAreLeftToHost)).toEqual([true, true, false, false]);
         flags.__guestProcessors = 1;
-        expect(await resolveWwtProcessors("fast", 2, ordered)).toBe(1);
+        expect(await resolve(2)).toBe(1);
         flags.__guestProcessors = 2;
-        expect(await resolveWwtProcessors("fast", undefined, unordered)).toBe(2);
+        expect(await resolve(1, unordered)).toBe(2);
+        expect(processorsAreLeftToHost(undefined)).toBe(false);
     });
 });

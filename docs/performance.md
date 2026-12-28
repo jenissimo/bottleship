@@ -27,13 +27,14 @@ checks; individual experiment results stay with the local evidence.
 
 ## A second guest processor
 
-The second processor is available to i386 guests in WWT Fast. Many games from 2005 on
-have two busy threads, usually the game itself and its renderer. With
-`emulator.processors: 2` one of them runs in a worker of its own. If you work on the speed of such
-a game, try this first: Half-Life 2 went from 24 to about 14 ms per frame.
+Many games from 2005 on have two busy threads, usually the game itself and its renderer. An i386
+guest in WWT Fast has two processors, and one of these threads runs in a worker of its own:
+Half-Life 2 went from 24 to about 14 ms per frame. The worker starts when the scheduler first finds
+a thread for it, so a game with one busy thread does not pay for it. A host with fewer than six
+processors gives the guest one, unless the bundle says `emulator.processors: 2`.
 
-**Is it worth a try?** `bun tools/wgb.ts processors game.wgb` looks for programs and libraries that
-place their threads on processors. Games without that sign rarely gain, and may rely on their
+**Was the game made for it?** `bun tools/wgb.ts processors game.wgb` looks for programs and libraries
+that place their threads on processors. Games without that sign rarely gain, and may rely on their
 threads never running at once. A program with `IMAGE_FILE_UP_SYSTEM_ONLY` in its PE header stays on one
 processor, as on Windows.
 
@@ -59,12 +60,13 @@ with the usual load, not a menu.
 **Try it by hand** without changing the bundle:
 
 ```ts
-await harness().setWorkerFlag("__guestProcessors", 2).openWgb("game.wgb").run();
+await harness().setWorkerFlag("__guestProcessors", 1).openWgb("game.wgb").run(); // or 2
 await harness().guestProcessors().run(); // { count: 2, secondRuns: [<thread ids>] }
 ```
 
-`count: 1` means that the bundle does not run in the fast CPU mode. The flag also overrides the look at
-the host: `emulator.processors: 2` counts only in Chrome, Edge and other Chromium browsers on an x86 PC.
+`count: 1` with the flag at 2 means that the bundle does not run in the fast CPU mode. The flag overrides
+the bundle, earlier crashes and the look at the host: without it a guest gets two processors only in
+Chrome, Edge and other Chromium browsers on an x86 PC.
 An x86 program expects its threads to see each other's stores in order. ARM processors and Safari
 reorder the plain memory accesses that translated code makes. `secondRuns` has one thread if
 several are busy, and all worthwhile small ones, which then take turns, if one thread has most of the
@@ -82,5 +84,5 @@ the time.
   a lock there.
 - A hang: `report().threads` names what each thread waits for.
 
-Fix what is wrong in our code for every game. If the game itself cannot stand two processors, leave
-the setting out.
+Fix what is wrong in our code for every game. If the game itself cannot stand two processors, its
+bundle gets `emulator.processors: 1`.

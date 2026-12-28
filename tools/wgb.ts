@@ -14,7 +14,7 @@
  *   bun tools/wgb.ts export-aot <archive.wgb> <layer.zip>         — export a signed AOT layer
  *   bun tools/wgb.ts bake-aot <archive.wgb> <layer.zip> <out.wgb>  — attach a signed AOT layer
  *   bun tools/wgb.ts patch-manifest <archive.wgb> <json-path> <value> — set a single JSON path
- *   bun tools/wgb.ts processors <archive.wgb>                      — is a second guest processor worth a try?
+ *   bun tools/wgb.ts processors <archive.wgb>                      — was the game made for several processors?
  *   bun tools/wgb.ts shaders  <archive.wgb> [list.bin...]          — what shaders it brings; add lists from `harness.ts shaders`
  *
  * WGB files are uncompressed (Store-only) ZIP archives.
@@ -539,7 +539,7 @@ Usage:
   bun tools/wgb.ts manifest      <archive.wgb>
   bun tools/wgb.ts set-manifest  <archive.wgb> <manifest.json>
   bun tools/wgb.ts patch-manifest <archive.wgb> <json.path> <value>
-  bun tools/wgb.ts processors    <archive.wgb>                    — is a second guest processor worth a try?
+  bun tools/wgb.ts processors    <archive.wgb>                    — was the game made for several processors?
   bun tools/wgb.ts shaders       <archive.wgb> [list.bin...]      — what shaders it brings; add recorded lists`;
 
 const cmd = process.argv[2];

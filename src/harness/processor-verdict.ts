@@ -9,12 +9,12 @@ export interface ProcessorRun {
     second?: "off" | "unused" | "used";
 }
 
-/** A second processor also costs a worker, memory and some certainty, so it has to gain at least this much. */
-const WORTH_IT = 0.05;
+/** Smaller differences are not worth a word. */
+const NOTABLE = 0.05;
 
-/** `sameScene`: all runs showed the same picture. */
-export function processorVerdict(runs: readonly ProcessorRun[], sameScene: boolean): { worthIt: boolean; text: string } {
-    const no = (text: string) => ({ worthIt: false, text });
+/** `sameScene`: all runs showed the same picture. `needsOne`: the bundle has to ask for one processor. */
+export function processorVerdict(runs: readonly ProcessorRun[], sameScene: boolean): { needsOne: boolean; text: string } {
+    const no = (text: string) => ({ needsOne: false, text });
     const of = (count: 1 | 2) => runs.filter(run => run.processors === count);
     const failure = (count: 1 | 2) => {
         const run = of(count).find(({ failed, frameMs }) => failed !== undefined || frameMs === null);
@@ -22,7 +22,7 @@ export function processorVerdict(runs: readonly ProcessorRun[], sameScene: boole
     };
     const one = failure(1), two = failure(2);
     if (one) return no(`No answer: the game failed with one processor too (${one}).`);
-    if (two) return no(`Keep the default: with two processors the game failed (${two}).`);
+    if (two) return { needsOne: true, text: `With two processors the game failed (${two}), with one it runs. Report it: a fault of ours gets a fix for every game. Until then the bundle can ask for one.` };
     if (of(1).length === 0 || of(2).length === 0) return no("No answer: both settings have to be measured.");
     if (of(2).some(run => run.second === "off")) return no("No answer: the guest had one processor only. A second one needs the Fast compatibility mode.");
     if (!sameScene) return no("No answer: the runs did not show the same scene. Bring the game to a fixed one with --args or --play.");
@@ -30,8 +30,9 @@ export function processorVerdict(runs: readonly ProcessorRun[], sameScene: boole
     const mean = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
     const before = times(1), after = times(2);
     const numbers = `${mean(before).toFixed(1)} -> ${mean(after).toFixed(1)} ms per frame`;
-    if (of(2).every(run => run.second === "unused")) return no(`Keep the default: the game has no second busy thread in this scene (${numbers}).`);
-    if (Math.max(...after) >= Math.min(...before)) return no(`Keep the default: the gain is not larger than the spread of the runs (${numbers}).`);
-    if (1 - mean(after) / mean(before) < WORTH_IT) return no(`Keep the default: two processors gain too little (${numbers}).`);
-    return { worthIt: true, text: `Two processors are faster (${numbers}). Play the game with them for a while before you set it.` };
+    if (of(2).every(run => run.second === "unused")) return no(`Keep the default: the game has no second busy thread in this scene, so two change nothing (${numbers}).`);
+    const change = mean(after) / mean(before) - 1;
+    if (Math.max(...after) < Math.min(...before) && change < -NOTABLE) return no(`Keep the default: two processors are faster (${numbers}).`);
+    if (Math.min(...after) > Math.max(...before) && change > NOTABLE) return no(`Two processors are slower (${numbers}). Report it: the emulator should have kept the threads together.`);
+    return no(`Keep the default: two processors are as fast as one here (${numbers}).`);
 }

@@ -1,11 +1,10 @@
 /**
- * Whether a second guest processor (`emulator.processors: 2`) is worth trying for a game, read from
- * its files. A game that puts single threads on processors of its choice was written for several of
- * them. One that only creates threads says nothing: a sound library does that too, and a game that
- * binds the whole process to one processor asks for the opposite.
+ * Whether a game was written for several processors, read from its files: one that puts single threads
+ * on processors of its choice was. One that only creates threads says nothing: a sound library does
+ * that too, and a game that binds the whole process to one processor asks for the opposite.
  *
- * The answer is never written into a bundle. Only a measurement shows that the game runs faster and
- * does not crash.
+ * The answer is never written into a bundle. A large host gives every game two processors, and only
+ * playing shows whether a game cannot stand them.
  */
 
 import { parsePeImports, readPeHeaders } from "@bottleship/formats/pe";
@@ -47,7 +46,7 @@ export async function bundleProcessorAdvice(archive: ZipArchive): Promise<{ imag
 }
 
 export function processorAdvice(images: readonly string[]): string {
-    if (images.length === 0) return "No file of the game places its threads on processors: keep the default.";
+    if (images.length === 0) return "No file of the game places its threads on processors. On a large PC it gets two all the same: if it crashes or hangs there, try it with 1.";
     const shown = images.slice(0, 3).join(", ") + (images.length > 3 ? ` and ${images.length - 3} more` : "");
-    return `${shown} ${images.length === 1 ? "places its" : "place their"} threads on processors: two may be faster. Measure before you set it.`;
+    return `${shown} ${images.length === 1 ? "places its" : "place their"} threads on processors: made for several. Keep the default.`;
 }

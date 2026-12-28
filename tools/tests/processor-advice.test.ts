@@ -34,8 +34,8 @@ describe("the sign that a game is made for several processors", () => {
         expect((await bundleProcessorAdvice(archive)).images).toEqual(["game.exe"]);
     });
 
-    it("never says more than that a try is worth it", () => {
-        expect(processorAdvice([])).toContain("keep the default");
-        expect(processorAdvice(["a.dll", "b.dll", "c.dll", "d.dll"])).toBe("a.dll, b.dll, c.dll and 1 more place their threads on processors: two may be faster. Measure before you set it.");
+    it("never asks for a setting on its own", () => {
+        expect(processorAdvice([])).toContain("if it crashes or hangs there, try it with 1");
+        expect(processorAdvice(["a.dll", "b.dll", "c.dll", "d.dll"])).toBe("a.dll, b.dll, c.dll and 1 more place their threads on processors: made for several. Keep the default.");
     });
 });

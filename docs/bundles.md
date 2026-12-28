@@ -171,32 +171,35 @@ With no override, an omitted `emulator.wwtMode` selects WWT Fast (ABI 11). `wwtM
 
 ### Two processors
 
-A game whose threads work at the same time, such as one with a render thread, can get a second
-processor. It then finds two of them, and one of its busy threads runs in a worker of its own.
-This works in WWT Fast on i386 only, and in Chromium browsers on an x86 PC. Elsewhere the game gets
-one processor, whatever the bundle says.
+A 32-bit game finds two processors, and one of its busy threads runs in a worker of its own. That
+helps games whose threads work at the same time, such as those with a render thread. It needs WWT
+Fast, a Chromium browser on an x86 PC, and at least six processors in that PC. Elsewhere the game
+gets one, and so do Win64 programs.
 
-Leave `emulator.processors` out unless you measured a gain: without it the emulator decides, today
-for one processor. The packers never write it. They print what the game's files say, and so does
+Leave `emulator.processors` out: the emulator decides. The packers never write it. They print
+whether the game's files show that it was made for several processors, and so does
 
 ```sh
 bun tools/wgb.ts processors game.wgb
 ```
 
-"Keep the default" means that no file of the game places its threads on processors. "Two may be
-faster" is a reason to measure, not to set it:
+This command runs the game with one and with two processors in turns, in the same scene, and
+compares them:
 
 ```sh
 bun tools/harness.ts processors game.wgb --args "+map d2_coast_03" --warmup 150
 ```
 
-The command runs the game with one and with two processors in turns, in the same scene, and says
-whether two are worth it. If they are, play for a while with two and look for crashes and hangs,
-then set it:
+If the game crashes or hangs with two processors and runs with one, please report it: the cause is
+usually ours, and its fix helps other games. Until then ask for one:
 
 ```sh
-bun tools/wgb.ts patch-manifest game.wgb emulator.processors 2
+bun tools/wgb.ts patch-manifest game.wgb emulator.processors 1
 ```
+
+After a crash with two processors the emulator tries one at the next start by itself. It goes back to
+two if the game crashes with one as well, and with every new version. `2` in the bundle asks for two
+on smaller PCs too, and after a crash.
 
 [Performance measurement](performance.md#a-second-guest-processor) has the details, and what to do
 if the game breaks. In the browser the same setting is **Processors** in the import wizard and in

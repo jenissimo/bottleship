@@ -31,7 +31,7 @@ function parse(args: string[]) {
     };
 }
 
-/** Runs a bundle with one and with two guest processors in turns, and says whether it should ask for two. */
+/** Runs a bundle with one and with two guest processors in turns, and says whether it has to ask for one. */
 export async function compareProcessors(argv: string[], harness: () => HarnessChain): Promise<void> {
     const options = parse(argv);
     if (!options.bundle) throw new Error(USAGE);
@@ -70,7 +70,7 @@ export async function compareProcessors(argv: string[], harness: () => HarnessCh
     } finally {
         await harness().setWorkerFlag("__guestProcessors", null).run();
     }
-    const { worthIt, text } = processorVerdict(runs, sceneHeld);
+    const { needsOne, text } = processorVerdict(runs, sceneHeld);
     console.log(text);
-    if (worthIt) console.log(`  bun tools/wgb.ts patch-manifest "${options.bundle}" emulator.processors 2`);
+    if (needsOne) console.log(`  bun tools/wgb.ts patch-manifest "${options.bundle}" emulator.processors 1`);
 }
