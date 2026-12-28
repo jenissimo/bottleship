@@ -111,6 +111,21 @@ describe('CRT binary integers and wide stdio', () => {
         expect(errno).toBe(42);
         expect(crt.ferror_fn(fp)).toBe(1);
     });
+    test('a text file gets a CR before every LF from every narrow writer, and the count of what was given', async () => {
+        const fp = await open([], 'w+t'), text = 0x9000;
+        const put = (s: string) => mem.set(new TextEncoder().encode(`${s}\0`), text);
+        put('a\n\nb');
+        expect(await result(crt.fwrite(text, 2, 2, fp))).toBe(2);
+        expect(await result(crt.fputc(10, fp))).toBe(10);
+        expect(await result(crt.fputs(text, fp))).toBeGreaterThanOrEqual(0);
+        put('%d\n');
+        expect(await result(crt.fprintfCore(fp, text, { nextUint32: () => 7 }))).toBe(2);
+        expect(new TextDecoder().decode(Uint8Array.from(contents(fp)))).toBe('a\r\n\r\nb\r\na\r\n\r\nb7\r\n');
+        const binary = await open([], 'w+b');
+        put('a\nb');
+        expect(await result(crt.fwrite(text, 1, 3, binary))).toBe(3);
+        expect(contents(binary)).toEqual([97, 10, 98]);
+    });
     test('named CP932 wide text reads and writes a multibyte character', async () => {
         const fp = await open([0x82, 0xa0], 'r+t');
         crt.currentLocale = 'Japanese_Japan.932';

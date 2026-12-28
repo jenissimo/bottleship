@@ -3226,7 +3226,7 @@ export class ThunkDispatcher {
         this.fillStackArgs(espAtEntry, argCount);
 
         const allowStubPoolRet = this.wndProcThunkFlags[functionId] !== 0
-            || this.isDefaultWndProcId(functionId, thunkName) || this.isDirectCallEntry(functionId, espAtEntry);
+            || this.isDefaultWndProcId(functionId, thunkName) || this.isCallbackEntry(functionId, espAtEntry);
         if (!this.validateReturnAddrFast(espAtEntry, allowStubPoolRet)) {
             this._slowPathInvalidReturnPreCall(functionId, thunkName, espAtEntry, cpu);
             if (profileThunk) profiler.endAsync(thunkName);
@@ -3447,18 +3447,20 @@ export class ThunkDispatcher {
     }
 
     /**
-     * An API stub called directly by a guest routine (LoadLibraryA, an HLE COM method) is
-     * entered with that invocation's callback return stub at [ESP]. Allowed only while that
-     * invocation is in flight and targets this very stub, so a desync check for the same
-     * API from ordinary guest code stays strict.
+     * An API stub is entered with a callback return stub at [ESP] when the callback is that
+     * stub (LoadLibraryA in a guest routine, an HLE COM method), or when a guest callback ends
+     * with a jump to it (`return DefWindowProc(...)`, an override that forwards to its base).
+     * Both have ESP where the callback started, so any other ESP is still a desync.
      */
-    private isDirectCallEntry(functionId: number, esp: number): boolean {
+    private isCallbackEntry(functionId: number, esp: number): boolean {
         if (this.callbackStubPoolBase === 0 || esp < 0 || esp + 4 > this.memLength || !this.cachedDataView) return false;
         let retAddr: number;
         try { retAddr = this.cachedDataView.getUint32(esp, true); } catch { return false; }
         if (retAddr < this.callbackStubPoolBase || retAddr >= this.callbackStubPoolEnd) return false;
-        const target = this._callbackManager?.getDirectCallTarget(retAddr) ?? 0;
-        return target !== 0 && this.thunkGenerator.getStubByAddress(target)?.functionId === functionId;
+        const target = this._callbackManager?.getCallbackEntered(retAddr, esp) ?? 0;
+        if (target === 0) return false;
+        const stub = this.thunkGenerator.getStubByAddress(target);
+        return !stub || stub.functionId === functionId;
     }
 
     private validateReturnAddrFast(esp: number, allowStubPoolRet = false): boolean {
@@ -3792,7 +3794,7 @@ export class ThunkDispatcher {
             reg32[0] = result >>> 0;
             this.recordReturnValue(result >>> 0); // crash-diagnosis ring
             const allowStub = this.wndProcThunkFlags[id] !== 0 || this.isDefaultWndProcId(id, name)
-                || this.isDirectCallEntry(id, espAtEntry);
+                || this.isCallbackEntry(id, espAtEntry);
             if (!this.validateReturnAddrFast(espAtEntry, allowStub)) {
                 this._slowPathInvalidReturn(id, name, espAtEntry, result, cpu);
                 this.boundaryKind = ThunkBoundaryKind.THUNK_STUB;
@@ -3845,7 +3847,7 @@ export class ThunkDispatcher {
 
         const mem8 = this.cachedMem8;
         const allowStubSync = this.wndProcThunkFlags[id] !== 0 || this.isDefaultWndProcId(id, name)
-            || this.isDirectCallEntry(id, espAtEntry);
+            || this.isCallbackEntry(id, espAtEntry);
         // Skip return address validation for SEH/callback thunks � ESP was moved to catch frame
         if (mem8 && !skipStackCheck && !this.validateReturnAddr(mem8, espAtEntry, `Sync thunk ${name}`, allowStubSync)) {
             Logger.error(LogCategory.THUNK,

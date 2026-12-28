@@ -1,0 +1,192 @@
+offsets: ostream->ios 80 istream->ios 96 iostream->ios 104
+sizes: ios 72 ostream 80 istream 96 iostream 104 streambuf 56 locale 8 ctype 24 codecvt 52
+fresh: flags 201 precision 6 width 0 fill ' ' state 0 good 1 tie 0
+no buffer: state 4 fail 1 bad 1
+int [-42] width after 0 state 0
+int hex [ffffffd6] width after 0 state 0
+int hex base [0XBEEF] width after 0 state 0
+int oct base [0777] width after 0 state 0
+int pos [+7] width after 0 state 0
+int right [     -42] width after 0 state 0
+int left [-42.....] width after 0 state 0
+int internal [-0000042] width after 0 state 0
+hex internal [0x000000ff] width after 0 state 0
+zero hex base [0] width after 0 state 0
+short hex [ffff] width after 0 state 0
+ushort [65535] width after 0 state 0
+uint [4000000000] width after 0 state 0
+long [-2147483648] width after 0 state 0
+ulong [4294967295] width after 0 state 0
+int64 [-9223372036854775808] width after 0 state 0
+uint64 [18446744073709551615] width after 0 state 0
+uint64 hex [123456789abcdef] width after 0 state 0
+bool [1] width after 0 state 0
+boolalpha [   false] width after 0 state 0
+boolalpha left [true****] width after 0 state 0
+pointer [1234ABCD] width after 0 state 0
+char [   x] width after 0 state 0
+text [abc---] width after 0 state 0
+general [0] width after 0 state 0
+fixed [0.000] width after 0 state 0
+scientific [0.00e+00] width after 0 state 0
+general [1] width after 0 state 0
+fixed [1.000] width after 0 state 0
+scientific [1.00e+00] width after 0 state 0
+general [-1.5] width after 0 state 0
+fixed [-1.500] width after 0 state 0
+scientific [-1.50e+00] width after 0 state 0
+general [3.14159] width after 0 state 0
+fixed [3.142] width after 0 state 0
+scientific [3.14e+00] width after 0 state 0
+general [1e+10] width after 0 state 0
+fixed [10000000000.000] width after 0 state 0
+scientific [1.00e+10] width after 0 state 0
+general [1.23457e+08] width after 0 state 0
+fixed [123456789.000] width after 0 state 0
+scientific [1.23e+08] width after 0 state 0
+general [1e-05] width after 0 state 0
+fixed [0.000] width after 0 state 0
+scientific [1.00e-05] width after 0 state 0
+general [0.0001] width after 0 state 0
+fixed [0.000] width after 0 state 0
+scientific [1.00e-04] width after 0 state 0
+general [1.5e+300] width after 0 state 0
+fixed [1500000000000000078757140382806630373056702871662238732373781173267703686983362293679557062620671796065556665749325817265413784853040645863467188277180060474272580801389863705606745350692182135089053429852456199917621678558451461320111979114170213741868888183230085264257173504208294580298189100810240.000] width after 0 state 0
+scientific [1.50e+300] width after 0 state 0
+general [2.5] width after 0 state 0
+fixed [2.500] width after 0 state 0
+scientific [2.50e+00] width after 0 state 0
+general [0.1] width after 0 state 0
+fixed [0.100] width after 0 state 0
+scientific [1.00e-01] width after 0 state 0
+precision 0 general [1e+04] width after 0 state 0
+precision 0 fixed [2] width after 0 state 0
+precision 15 [0.1] width after 0 state 0
+precision 17 [0.10000000000000001] width after 0 state 0
+showpoint [3.00000] width after 0 state 0
+showpos [#######+3.00] width after 0 state 0
+internal [-000003.25] width after 0 state 0
+upper [1.234E+03] width after 0 state 0
+hexfloat [0x1.8000000000000p+0] width after 0 state 0
+float [0.100000001] width after 0 state 0
+infinity [inf] width after 0 state 0
+minus infinity [    -inf] width after 0 state 0
+int '  123 rest' -> 123 state 0 rest ' rest'
+int '-17' -> -17 state 1 rest ''
+int '+8,1' -> 8 state 0 rest ',1'
+int 'abc' -> 0 state 2 rest 'abc'
+int '' -> 77 state 3 rest ''
+int '-' -> 0 state 3 rest ''
+int '99999999999' -> 2147483647 state 3 rest ''
+int '-99999999999 x' -> -2147483648 state 2 rest ' x'
+int '0x1F' -> 0 state 0 rest 'x1F'
+int any base '0x1F' -> 31 state 1 rest ''
+int any base '017' -> 15 state 1 rest ''
+int any base '0x' -> 0 state 3 rest ''
+int hex 'ffz' -> 255 state 0 rest 'z'
+int no skip ' 5' -> 0 state 2 rest ' 5'
+short '40000' -> 32767 state 3 rest ''
+short '-40000' -> -32768 state 3 rest ''
+ushort '70000' -> 65535 state 3 rest ''
+ushort '-1' -> 65535 state 1 rest ''
+uint '4294967295' -> 4294967295 state 1 rest ''
+uint '-1' -> 4294967295 state 1 rest ''
+uint '4294967296' -> 4294967295 state 3 rest ''
+long '2147483647' -> 2147483647 state 1 rest ''
+int64 '-9223372036854775808' -> -9223372036854775808 state 1 rest ''
+int64 '9223372036854775808' -> 9223372036854775807 state 3 rest ''
+uint64 '18446744073709551615' -> 18446744073709551615 state 1 rest ''
+uint64 '18446744073709551616' -> 18446744073709551615 state 3 rest ''
+bool '1' -> 1 state 1 rest ''
+bool '2' -> 1 state 3 rest ''
+boolalpha 'true!' -> 1 state 0 rest '!'
+boolalpha 'false' -> 0 state 1 rest ''
+boolalpha 'trap' -> 0 state 2 rest 'ap'
+double '3.25e2x' -> 325 state 0 rest 'x'
+double '-.5' -> -0.5 state 1 rest ''
+double '1e' -> 0 state 3 rest ''
+double '.' -> 0 state 3 rest ''
+double '0' -> 0 state 1 rest ''
+double '0.1' -> 0.10000000000000001 state 1 rest ''
+double '1e400' -> inf state 3 rest ''
+double '0x1.8p1' -> 3 state 1 rest ''
+double '123456789012345678901234567890' -> 1.2345678901234568e+29 state 1 rest ''
+double '00012.500' -> 12.5 state 1 rest ''
+float '0.1' -> 0.100000001 state 1 rest ''
+float '1e39' -> inf state 3 rest ''
+pointer '1234abcd' -> 1234ABCD state 1 rest ''
+char '  q!' -> q state 0 rest '!'
+word 'alpha' state 0
+get ' beta' count 5 state 0
+get at the delimiter '' count 0 state 2
+empty line '' count 1 state 0
+getline ';' '  gamma' count 8 state 0
+getline too long 'de' count 2 state 2
+peek 'l' state 0
+unget and putback state 0 then 'e'
+ignored 4 state 0
+readsome 2 'la' state 0
+read 2 'st' state 3
+after the end get -1 state 3
+seekg(6) 'beta' tellg 10
+seekg(-4, end) 'last' state 3 tellg -1
+ws to the end state 1
+get into a buffer 'copy me' count 7 state 0
+extract into a buffer 'copy me
+rest' count 5 state 1
+insert a buffer 'inserted buffer' state 0
+insert no buffer state 4
+both ways 12 3.5 'text' state 1
+manipulators '000042|0xff|0.667|100|ABC' length 27 last 0
+copyfmt '1F' flags 2805 fill '0'
+iword 5 pword 1 other slot 0
+moved '000042' iword 5
+swapped 'right10' 'left16'
+callbacks imbue 10 copyfmt 10 width 1
+callbacks erase 20
+classic 'C' equal 1
+named '*' equal 0 has 1
+grouped '1.234.567 -999 12.345,8 a rather long word for true nein 123.456'
+grouped input '1.234.567 x' -> 1234567 state 0 bool 0 state 2
+grouped input '12.34' -> 1234 state 3 bool 0 state 2
+grouped input '1234567' -> 1234567 state 1 bool 0 state 2
+grouped input '.5' -> 5 state 3 bool 0 state 2
+grouped input '1..2' -> 12 state 3 bool 0 state 2
+grouped input 'nein' -> 0 state 2 bool 0 state 1
+grouped input 'a rather long word for true' -> 0 state 2 bool 1 state 1
+grouped real 1234.5 state 1
+tolower 'mixed 42!' toupper Z is(alpha) 10 is(space) 10 scan 6
+own ctype 1B widen '_' narrow 'x'
+wide widen 41 e9 narrow B? upper 51 is 10
+codecvt in 1 read 2 wrote 2: 61 62
+codecvt out 2 read 2 wrote 2 'xy'
+codecvt noconv 0 encoding 1 max 1 length 2
+codecvt char noconv 1 in 3 unshift 3
+global '12.345' before 'C'
+no such locale: bad locale name
+open 1 state 0
+tellp 22 state 0
+line 'First line' number 12345 at 16
+bytes 10 0 1 2 3 'Z' count 6
+tail 'end' count 3 state 3
+tellg 22 peek 'e'
+putback before the start state 0
+size 30 word 'Fi@@t' state 0
+missing file open 0 state 2 value 5
+closed state 4
+text mode 4 characters, 6 bytes
+wide file state 4
+wide read 'wide' 42 state 1
+wide 'n=***42 1.5 narrow true'
+wide input 12 3.5 'w<00e9>x' state 3 get ffff
+failure 'ios_base::failbit set: iostream stream error' code 1 state 2
+exception 'ios_base::failbit set: iostream stream error'
+out_of_range 'invalid string position'
+length_error 'string too long'
+uncaught 0 0
+own buffer '42ab' locks 2 2
+sync 1 state 0 again 2 state 4
+refused at '#': '42abcd' state 4
+unitbuf syncs 1
+tied syncs 2 in state 1 locks 9 9
+rdbuf 1 cout 1 1 tie 1 cerr unitbuf 1
