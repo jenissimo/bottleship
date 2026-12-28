@@ -424,10 +424,8 @@ export class WindowManager {
         return false;
     }
 
-    registerClass(wndClass: WindowClass): number {
-        const atom = 0xC000 + this.classes.size; // Fake atom
+    registerClass(wndClass: WindowClass): void {
         this.classes.set(wndClass.name.toLowerCase(), wndClass);
-        return atom;
     }
 
     getClass(name: string): WindowClass | undefined {

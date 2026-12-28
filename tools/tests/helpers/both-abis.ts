@@ -12,7 +12,7 @@ import type { ThunkImplementation } from "../../../src/worker/core/thunking/thun
 import { exports as heap32 } from "../../../src/worker/modules/kernel32/memory";
 import { exports as sync } from "../../../src/worker/modules/kernel32/sync";
 import { resetDpiAwareness } from "../../../src/worker/modules/user32/dpi-awareness";
-import { createClassExports } from "../../../src/worker/modules/user32/class";
+import { resetUser32Classes } from "../../../src/worker/modules/user32/class";
 import { createMessageExports } from "../../../src/worker/modules/user32/message";
 import { resetUser32SharedState } from "../../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../../src/worker/modules/user32/window";
@@ -59,6 +59,8 @@ export interface GuestRig {
     readonly windows: WindowManager;
     /** A kernel32 or user32 call of the first thread. Negative arguments are sign-extended. */
     call(name: string, ...args: number[]): number;
+    /** `call` for a function that returns a pointer: `call` tells only the lower half. */
+    pointer(name: string, ...args: number[]): number;
     lastError(): number;
     /** Zeroed memory, or a copy of `bytes`. */
     data(bytes: number | ArrayLike<number>): number;
@@ -157,7 +159,7 @@ function i386(): GuestRig {
     const { windowManager: windows } = Object.assign(system, desktop(() => (sched as any).currentThreadId));
     installUser32WindowObservers(windows);
     sched.onThreadTerminated = tid => windows.threadEnded(tid);
-    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createClassExports(), ...createWindowExports() };
+    const handlers = { ...HANDLERS32, ...createMessageExports(), ...createWindowExports() };
     const procedures = new Procedures(0x00405000, 4);
     const espOf = (id: number) => 0x1000 + id * 0x100 - depth * 0x10;
     const add = (id: number, state: ThreadState) => {
@@ -200,6 +202,7 @@ function i386(): GuestRig {
             if (result === undefined) throw new Error(`${name} parked the first thread`);
             return result;
         },
+        pointer(name, ...args) { return this.call(name, ...args); },
         lastError: () => threads.get(1)!.lastError,
         data(bytes) {
             const at = next, length = typeof bytes === "number" ? bytes : bytes.length;
@@ -295,6 +298,7 @@ function amd64(): GuestRig {
     return {
         memory, kernel: threads, me: main.tid, windows,
         call(name, ...args) { return Number(BigInt.asUintN(32, invoke(this, name, args.map(word)))); },
+        pointer(name, ...args) { return Number(invoke(this, name, args.map(word))); },
         lastError: () => memory.u32(call.teb + 0x68n),
         data(bytes) {
             const at = memory.allocate(typeof bytes === "number" ? bytes : bytes.length);
@@ -331,6 +335,7 @@ export function guestRigs(): readonly (readonly [string, () => GuestRig])[] {
         // One worker runs one program, so these are the state of the module.
         resetUser32SharedState();
         resetUserAtoms();
+        resetUser32Classes();
         resetDpiAwareness();
         const rig = create();
         live.push(rig);

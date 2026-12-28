@@ -1,3 +1,4 @@
+import type { User32ClassInfo } from "../../modules/user32/class";
 import { getWindowFrameMetrics, type FramedWindow, type WindowFrame } from "../../modules/user32/window-geometry";
 import type { WindowObject } from "../../runtime/windowing/window-manager";
 
@@ -9,8 +10,9 @@ const WS_CHILD = 0x40000000;
  */
 export class WindowView implements FramedWindow {
     readonly children: number[] = [];
-    /** Guest procedures are called by their 64-bit address, which only the desktop knows. */
-    readonly wndProc = 0;
+    /** 0 when no code of the program answers for the window. */
+    wndProc: number;
+    readonly classId: number;
     lastActivePopupHwnd?: number;
     activationDelivered?: boolean;
     createInProgress?: boolean;
@@ -21,7 +23,9 @@ export class WindowView implements FramedWindow {
     private layout: WindowFrame;
 
     /** `menu` is what CreateWindowEx gets as hMenu: the id of a child, the menu of any other window. */
-    constructor(private readonly window: WindowObject, readonly classId: number, menu: number) {
+    constructor(private readonly window: WindowObject, windowClass: User32ClassInfo, menu: number) {
+        this.classId = windowClass.atom;
+        this.wndProc = windowClass.appRegistered ? windowClass.lpfnWndProc : 0;
         if ((window.style & WS_CHILD) !== 0) this.controlId = menu;
         else this.hMenu = menu || undefined;
         this.layout = this.frame = getWindowFrameMetrics(window.style, window.exStyle, !!this.hMenu);

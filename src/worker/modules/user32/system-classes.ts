@@ -32,6 +32,7 @@ export interface BuiltinSystemClass {
     idcCursor: number;
     /** systemControlClass for the JS control machinery; undefined = plain window. */
     controlClass?: string;
+    atom: number;
     /** Class window procedure; DefWindowProc unless this names another. */
     classProc?: 'DefDlgProcA';
 }
@@ -39,24 +40,28 @@ export interface BuiltinSystemClass {
 // @transient(constant table)
 const BUILTIN_SYSTEM_CLASSES: ReadonlyMap<string, BuiltinSystemClass> = new Map(
     ([
-        { name: 'Button', style: CS_DBLCLKS | CS_VREDRAW | CS_HREDRAW | CS_PARENTDC, cbWndExtra: 12, idcCursor: IDC_ARROW, controlClass: 'Button' },
-        { name: 'Static', style: CS_DBLCLKS | CS_PARENTDC, cbWndExtra: 8, idcCursor: IDC_ARROW, controlClass: 'Static' },
-        { name: 'Edit', style: CS_DBLCLKS | CS_PARENTDC, cbWndExtra: 8, idcCursor: IDC_IBEAM, controlClass: 'Edit' },
-        { name: 'ListBox', style: CS_DBLCLKS, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ListBox' },
-        { name: 'ComboBox', style: CS_PARENTDC | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ComboBox' },
+        { name: 'Button', style: CS_DBLCLKS | CS_VREDRAW | CS_HREDRAW | CS_PARENTDC, cbWndExtra: 12, idcCursor: IDC_ARROW, controlClass: 'Button', atom: 0xC017 },
+        { name: 'Static', style: CS_DBLCLKS | CS_PARENTDC, cbWndExtra: 8, idcCursor: IDC_ARROW, controlClass: 'Static', atom: 0xC019 },
+        { name: 'Edit', style: CS_DBLCLKS | CS_PARENTDC, cbWndExtra: 8, idcCursor: IDC_IBEAM, controlClass: 'Edit', atom: 0xC018 },
+        { name: 'ListBox', style: CS_DBLCLKS, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ListBox', atom: 0xC01A },
+        { name: 'ComboBox', style: CS_PARENTDC | CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ComboBox', atom: 0xC01C },
         // The combo's drop-down list is a listbox under a different class name.
-        { name: 'ComboLBox', style: CS_DBLCLKS | CS_SAVEBITS, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ListBox' },
-        { name: 'ScrollBar', style: CS_DBLCLKS | CS_VREDRAW | CS_HREDRAW | CS_PARENTDC, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ScrollBar' },
-        { name: 'MDIClient', style: 0, cbWndExtra: 8, idcCursor: IDC_ARROW },
+        { name: 'ComboLBox', style: CS_DBLCLKS | CS_SAVEBITS, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ListBox', atom: 1000 },
+        { name: 'ScrollBar', style: CS_DBLCLKS | CS_VREDRAW | CS_HREDRAW | CS_PARENTDC, cbWndExtra: 4, idcCursor: IDC_ARROW, controlClass: 'ScrollBar', atom: 0xC01B },
+        { name: 'MDIClient', style: 0, cbWndExtra: 8, idcCursor: IDC_ARROW, atom: 0xC01D },
         // The DIALOG class. Its windows are built by the dialog manager rather than by
         // CreateWindowEx, but it is a pre-registered class like any other: GetClassInfo
         // answers for it, and DefWindowProc's WM_SETCURSOR reads its cursor.
         {
             name: '#32770', style: CS_SAVEBITS | CS_DBLCLKS, cbWndExtra: DLGWINDOWEXTRA,
-            idcCursor: IDC_ARROW, classProc: 'DefDlgProcA',
+            idcCursor: IDC_ARROW, classProc: 'DefDlgProcA', atom: 0x8002,
         },
     ] satisfies BuiltinSystemClass[]).map((d) => [d.name.toLowerCase(), d]),
 );
+
+export function builtinSystemClasses(): Iterable<BuiltinSystemClass> {
+    return BUILTIN_SYSTEM_CLASSES.values();
+}
 
 /** Descriptor for a built-in user32 class, or undefined. Case-insensitive. */
 export function getBuiltinSystemClass(className: string): BuiltinSystemClass | undefined {
