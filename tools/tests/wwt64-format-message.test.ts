@@ -72,12 +72,16 @@ describe("Win64 FormatMessage", () => {
     });
 
     test("ignored inserts and plain text never dereference Arguments, hard breaks survive wrapping", () => {
-        const { format, memory, out } = setup();
+        const { format, str, slots, memory, out } = setup();
         const ignored = "%1!d! %2\r\n";
         expect(format(true, "%1!d! %2%n", 1n, IGNORE)).toBe(BigInt(ignored.length));
         expect(readString(memory, out, true)).toBe(ignored);
-        expect(format(false, "one\r\ntwo three%nfour", 1n, 7n)).toBe(20n);
+        expect(format(false, "one\r\ntwo three%nfour", 1n, 7n)).toBe(21n);
+        expect(readString(memory, out, false)).toBe("one\r\ntwo\r\nthree\r\nfour");
+        expect(format(false, "one\r\ntwo three%nfour", 1n, 8n)).toBe(20n);
         expect(readString(memory, out, false)).toBe("one two\r\nthree\r\nfour");
+        expect(format(true, "%1", slots(str("abc defghij", true)), ARRAY | 7n)).toBe(13n);
+        expect(readString(memory, out, true)).toBe("abc defghij\r\n");
     });
 
     test("invalid inserts and addresses fail without a partial write or a 32-bit pointer alias", () => {

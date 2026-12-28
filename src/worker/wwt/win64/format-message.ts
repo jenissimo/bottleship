@@ -11,19 +11,6 @@ const INVALID_PARAMETER = 87, MORE_DATA = 234;
 // FormatMessage accepts one conversion per insert, without the leading percent.
 const conversion = /^([-+ #0]*)([1-9]\d*|\*)?(?:\.(\d*|\*))?(I64|I32|I|ll|l|hh|h|w|z|t|j)?([diouxXcCsSp])$/;
 
-function wrapLine(line: string, width: number): string {
-    let start = 0, end = 0, result = "";
-    for (const word of line.matchAll(/[^ \t]+/g)) {
-        const next = word.index + word[0].length;
-        if (end > start && next - start > width) {
-            result += line.slice(start, end) + "\r\n";
-            start = word.index;
-        }
-        end = next;
-    }
-    return result + line.slice(start);
-}
-
 /** Return the formatted text or a Win32 error code. Guest access faults are handled by the caller. */
 export function expandWin64Message(c: Win64Call, template: string, flags: number, wide: boolean): string | number {
     const array = !!(flags & ARGUMENT_ARRAY);
@@ -89,10 +76,5 @@ export function expandWin64Message(c: Win64Call, template: string, flags: number
         return text;
     }
 
-    const text = expandMessageTemplate(template, {
-        ignoreInserts: !!(flags & IGNORE_INSERTS), maxWidth: maxWidth ? FORMAT_MESSAGE_MAX_WIDTH_MASK : 0,
-    }, insert);
-    if (text === null) return error;
-    if (!maxWidth || maxWidth === FORMAT_MESSAGE_MAX_WIDTH_MASK) return text;
-    return text.split("\r\n").map(line => wrapLine(line, maxWidth)).join("\r\n");
+    return expandMessageTemplate(template, { ignoreInserts: !!(flags & IGNORE_INSERTS), maxWidth }, insert) ?? error;
 }

@@ -76,5 +76,15 @@ describe("FormatMessage escapes", () => {
         expect(expandMessage("one\r\ntwo\nthree%nfour", { ignoreInserts: false, maxWidth: 0xff }, null))
             .toBe("one two three\r\nfour");
         expect(expandMessage("one\r\ntwo", plain, null)).toBe("one\r\ntwo");
+        expect(expandMessage("one\ntwo\rthree", plain, null)).toBe("one\r\ntwo\r\nthree");
+    });
+
+    test("a width boundary wraps template words and preserves whole inserts", () => {
+        const flags = { ...plain, maxWidth: 7 };
+        expect(expandMessage("123456789abc", flags, null)).toBe("1234567\r\n89abc");
+        expect(expandMessage("one two%0tail", flags, null)).toBe("one\r\ntwo");
+        expect(expandMessage("abc    def", flags, null)).toBe("abc\r\ndef");
+        expect(expandMessage("foo%tbar", flags, null)).toBe("foo\r\nbar");
+        expect(expandMessage("x %1", flags, source([1000], ["abc defghij"]))).toBe("x\r\nabc defghij");
     });
 });
