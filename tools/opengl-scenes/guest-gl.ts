@@ -86,6 +86,8 @@ export interface Guest {
     store(data: Data): number;
     /** The renderer loses every object, as after a lost device. `told` false: the front learns it only from a failed frame. */
     lose(told: boolean): void;
+    /** Bytes that the batch so far takes along. */
+    batchBytes(): number;
     /** Waits for the renderer's answers to every batch so far. */
     answered(): Promise<unknown>;
     finish(): Promise<{ pixels: Uint8Array; lost: number; draws: number; encoded: number }>;
@@ -209,6 +211,7 @@ export function guestGL(backend: WebGPUBackend, kind: ExecutorKind): Guest {
             executor = createExecutor();
             if (told) ctx.frame.forget();
         },
+        batchBytes: () => ctx.frame.used,
         answered: () => Promise.all(pending),
         async finish() {
             if (ctx.commands.count) submit();

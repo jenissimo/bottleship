@@ -83,6 +83,15 @@ test("the second of two equal draws sets nothing again", () => {
     expect([g.made.pipelines.length, g.made.groups, g.made.modules]).toEqual([1, 2, 2]);
 });
 
+test("one buffer can hold indices of both sizes", () => {
+    const g = makeRenderer();
+    g.call("glGenBuffers", 1, SCRATCH);
+    g.call("glBindBuffer", 0x8893, g.view.getUint32(SCRATCH, true));
+    g.call("glBufferData", 0x8893, 12, g.put(Uint32Array.of(0, 1, 2)), STATIC_DRAW);
+    for (const type of [0x1403, 0x1405, 0x1405]) g.call("glDrawElements", TRIANGLES, 3, type, 0);
+    expect(g.frame(["setIndexBuffer"]).map(call => call[2])).toEqual(["uint16", "uint32"]);
+});
+
 test("new uniforms are another offset, not another bind group", () => {
     const g = makeRenderer();
     const shade = g.call("glGetUniformLocation", g.ctx.objects.program!.name, g.writeText("shade")) | 0;

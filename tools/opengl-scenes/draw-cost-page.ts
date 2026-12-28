@@ -40,11 +40,15 @@ async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, poi
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(i * 20));
         return texture as unknown as number;
     });
-    const buffer = (target: number, size: number): void => { gl.bindBuffer(target, gl.createBuffer()); gl.bufferData(target, size, gl.STATIC_DRAW); };
+    const buffer = (target: number, size: number): number => {
+        const name = gl.createBuffer();
+        gl.bindBuffer(target, name);
+        gl.bufferData(target, size, gl.STATIC_DRAW);
+        return name as unknown as number;
+    };
     buffer(ARRAY, MESHES * MESH_VERTICES * VERTEX_BYTES);
     buffer(ELEMENT, MESHES * INDICES * 2);
-    buffer(UNIFORM, 4 * BLOCK_STEP);
-    const uniforms = call("glGetError") || 3;
+    const uniforms = buffer(UNIFORM, 4 * BLOCK_STEP);
     const vertices = new Float32Array(MESH_VERTICES * VERTEX_BYTES / 4).fill(0.01), indices = Uint16Array.from({ length: INDICES }, (_, i) => i * 7 % MESH_VERTICES);
     const write = (): void => {
         for (let mesh = 0; mesh < MESHES; mesh++) {
@@ -60,7 +64,8 @@ async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, poi
     };
     arrays();
     for (let i = 0; i < 6; i++) call("glEnableVertexAttribArray", i);
-    const parameters = store(new Float32Array(20 * 4).fill(0.5));
+    // Values that differ from draw to draw, as those of a game do.
+    const parameters = Array.from({ length: 16 }, (_, i) => store(new Float32Array(20 * 4).fill(0.5 + i / 64)));
 
     const calls: number[] = [], renderer: number[] = [];
     let bytes = 0;
@@ -71,8 +76,8 @@ async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, poi
         for (let i = 0; i < DRAWS; i++) {
             const program = (i >> 5) % PROGRAMS, mesh = i % MESHES;
             if (!(i & 31)) call("glUseProgram", programs[program]);
-            call("glUniform4fv", locations[program][0], 20, parameters);
-            call("glUniform4fv", locations[program][1], 8, parameters);
+            call("glUniform4fv", locations[program][0], 20, parameters[i & 15]);
+            call("glUniform4fv", locations[program][1], 8, parameters[i & 15]);
             if (!(i & 7)) call("glBindBufferRange", UNIFORM, 0, uniforms, (i >> 3 & 3) * BLOCK_STEP, BLOCK_BYTES);
             for (let unit = 0; unit < 3; unit++) { call("glActiveTexture", 0x84C0 + unit); call("glBindTexture", 0xDE1, textures[(mesh + unit * 4) % 12]); }
             if (pointers) arrays();
@@ -97,9 +102,10 @@ async function measure(device: GPUDevice, backend: WebGPUBackend, { dynamic, poi
 function compileTimes(): string {
     const once = (i: number): number => {
         const start = performance.now();
-        const vertex = compileShader("vertex", `#version 150\n${VERTEX}// ${i}`, new Set());
-        const fragment = compileShader("fragment", `#version 150\n${FRAGMENT(i)}`, new Set());
-        linkProgram({ vertex: vertex as never, fragment: fragment as never, bindings: new Map() } as never);
+        const vertex = compileShader("vertex", `#version 150\n${VERTEX}// ${i}`);
+        const fragment = compileShader("fragment", `#version 150\n${FRAGMENT(i)}`);
+        const { program, log } = linkProgram([vertex.unit!, fragment.unit!]);
+        if (!program) throw new Error(log);
         return performance.now() - start;
     };
     const times = Array.from({ length: 200 }, (_, i) => once(i));

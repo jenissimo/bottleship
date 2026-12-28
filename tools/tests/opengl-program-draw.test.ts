@@ -454,7 +454,7 @@ describe("a buffer", () => {
             r.call("glDrawArrays", TRIANGLES, count - 3, 3);
             expect(r.take().map(numbersOf)).toEqual([[value, value, value]]);
         };
-        fill(200, 1);
+        r.call("glBufferData", ARRAY, 1600, 0, STATIC_DRAW);
         const { address } = r.context().objects.boundBuffers[0]!;
         fill(190, 2);
         fill(200, 3);
