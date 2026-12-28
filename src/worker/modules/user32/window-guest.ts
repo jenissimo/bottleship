@@ -9,6 +9,7 @@ import type { Sending, SendingExport, SendingExports } from '../../winapi/user32
 import type { UserGuest } from '../../winapi/user32/user-guest';
 import { isWindowInitInProgress, postActivation, WM_ACTIVATE } from './activation-messages';
 import { cancelDialog, isSentinelWndProc } from './dialog';
+import { paintDeclinedDialog } from './dialog-paint';
 import type { DirectThunkReturn } from './owner-draw';
 import { windows, type WindowInfo } from './shared-state';
 import { windowGuest32 } from './window-screen';
@@ -131,6 +132,10 @@ export function dialogDefault(hwnd: number, message: number, wParam: number, lPa
         cancelDialog(hwnd);
         return 0;
     }
+    if (message === WM_PAINT) {
+        paintDeclinedDialog(hwnd);
+        return 0;
+    }
     return defaultProcedure(windowGuest32, hwnd, message, wParam, lParam) ?? 0;
 }
 
@@ -210,7 +215,9 @@ function* one(hwnd: number, message: number, wParam: number, lParam: number): Se
 /** SendMessage and DispatchMessage of what a dialog that answers FALSE leaves to DefDlgProc. Undefined for anything else. */
 export function sendToPlainDialog(ctx: X86Context, window: WindowInfo, message: number, wParam: number, lParam: number,
     label: string, stackCleanup: number): number | ThunkResult | undefined {
-    if ((message !== WM_CLOSE && message !== WM_SYSCOMMAND) || !isPlainDialog(window)) return undefined;
+    if ((message !== WM_CLOSE && message !== WM_SYSCOMMAND && message !== WM_PAINT) || !isPlainDialog(window)) return undefined;
+    // The procedure still gets a WM_PAINT that it dispatches during WM_INITDIALOG.
+    if (message === WM_PAINT && isWindowInitInProgress(window.handle)) return undefined;
     return converse(ctx, one(window.handle, message, wParam, lParam), label, stackCleanup);
 }
 

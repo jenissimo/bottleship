@@ -7,8 +7,11 @@ import { Mem } from "../../src/worker/core/memory/mem-accessor";
 import { System } from "../../src/worker/core/system";
 import { resetPostedActivations } from "../../src/worker/modules/user32/activation-messages";
 import { createDialogExports } from "../../src/worker/modules/user32/dialog";
+import { dialogNeedsPointMouseRouting, getWindowVisualBounds } from "../../src/worker/modules/user32/dialog-overlay";
 import { createMessageExports } from "../../src/worker/modules/user32/message";
 import { activeDialogs, resetDialogPumps } from "../../src/worker/modules/user32/modal-dialog-state";
+import { armPaintTrace, clearPaintTrace, readPaintTrace } from "../../src/worker/modules/user32/paint-trace";
+import { hasPendingUpdate, invalidateWindow } from "../../src/worker/modules/user32/paint-region";
 import { windows } from "../../src/worker/modules/user32/shared-state";
 import { createWindowExports } from "../../src/worker/modules/user32/window";
 import { windowGuest32 } from "../../src/worker/modules/user32/window-screen";
@@ -16,7 +19,7 @@ import { WindowManager } from "../../src/worker/runtime/windowing/window-manager
 import { endThreadWindows } from "../../src/worker/winapi/user32/destroy";
 import { progress, waitOn } from "./helpers/progress-wait";
 
-const WM_SIZE = 5, WM_CLOSE = 0x10, WM_QUERYOPEN = 0x13, WM_INITDIALOG = 0x110, WM_COMMAND = 0x111, WM_SYSCOMMAND = 0x112;
+const WM_SIZE = 5, WM_PAINT = 0xf, WM_CLOSE = 0x10, WM_QUERYOPEN = 0x13, WM_INITDIALOG = 0x110, WM_COMMAND = 0x111, WM_SYSCOMMAND = 0x112;
 const SC_MINIMIZE = 0xf020, SC_CLOSE = 0xf060, SC_RESTORE = 0xf120;
 const WS_POPUP = 0x80000000, WS_VISIBLE = 0x10000000, WS_MINIMIZE = 0x20000000, WS_DISABLED = 0x08000000;
 const IDCANCEL = 2, DWLP_MSGRESULT = 0, DLGPROC = 0x401000, TEMPLATE = 0x100, MSG = 0x200, FRAME = 7, THREAD = 1;
@@ -67,6 +70,12 @@ function open(name: "DialogBoxIndirectParamA" | "CreateDialogIndirectParamA", ow
 }
 const post = (hwnd: number, message: number, wParam = 0) => { system.windowManager.postMessage(hwnd, message, wParam, 0); };
 const minimized = (hwnd: number) => (windows.get(hwnd)!.style & WS_MINIMIZE) !== 0;
+const painted = () => readPaintTrace().entries.filter(({ detail }) => detail.startsWith("paintDialogToOverlay")).length;
+function dispatch(hwnd: number, message: number, wParam = 0): void {
+    const view = new DataView(mem.buffer);
+    [hwnd, message, wParam, 0].forEach((value, i) => view.setUint32(MSG + 4 * i, value, true));
+    call("DispatchMessageA", MSG);
+}
 
 beforeEach(() => {
     mem = new Uint8Array(0x1000);
@@ -97,6 +106,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    armPaintTrace(false);
+    clearPaintTrace();
     resetDialogPumps();
     resetPostedActivations();
     for (const { hwnd } of system.windowManager.getAllWindows()) {
@@ -127,6 +138,48 @@ test("the modal loop minimizes, opens and cancels a dialog whose procedure decli
     await reached("DialogBox returns", () => returned !== undefined);
     expect(heard).toContainEqual([WM_CLOSE, 0]);
     expect(returned).toBe(5);
+});
+
+test("the modal loop paints a dialog that comes back to the screen", async () => {
+    const dialog = open("DialogBoxIndirectParamA");
+    post(dialog, WM_SYSCOMMAND, SC_MINIMIZE);
+    await reached("the dialog is minimized", () => minimized(dialog));
+    armPaintTrace(true, [dialog]);
+    post(dialog, WM_SYSCOMMAND, SC_RESTORE);
+    await reached("the dialog is painted", () => painted() > 0);
+    expect(minimized(dialog)).toBe(false);
+    expect(hasPendingUpdate(dialog)).toBe(false);
+});
+
+test("a modeless dialog is painted when its procedure declines WM_PAINT, unless the program paints it", () => {
+    const dialog = open("CreateDialogIndirectParamA"), window = windows.get(dialog)!;
+    armPaintTrace(true, [dialog]);
+    const paint = (invalid = true) => {
+        clearPaintTrace();
+        if (invalid) invalidateWindow(dialog, null, true);
+        heard = [];
+        dispatch(dialog, WM_PAINT);
+        expect(heard).toEqual([[WM_PAINT, 0]]);
+        return painted();
+    };
+    expect(paint()).toBe(1);
+    expect(paint(false)).toBe(0);
+    window.guestCustomPaint = true;
+    expect(paint()).toBe(0);
+    window.guestCustomPaint = false;
+    procedure = () => 1;
+    expect(paint()).toBe(0);
+});
+
+test("a minimized dialog takes no room on the screen and no mouse", () => {
+    const owner = open("CreateDialogIndirectParamA");
+    const dialog = open("CreateDialogIndirectParamA", owner), window = windows.get(dialog)!;
+    windows.get(owner)!.width = 20;
+    expect(getWindowVisualBounds(owner)!.w).toBe(window.width);
+    expect(dialogNeedsPointMouseRouting(window)).toBe(true);
+    call("ShowWindow", dialog, 6);
+    expect(getWindowVisualBounds(owner)!.w).toBe(20);
+    expect(dialogNeedsPointMouseRouting(window)).toBe(false);
 });
 
 test("nothing happens to a message that the dialog procedure takes", async () => {
@@ -164,9 +217,8 @@ test("the modal loop ends with the thread that runs it", async () => {
 });
 
 test("a modeless dialog gets the default from DispatchMessage and SendMessage", () => {
-    const dialog = open("CreateDialogIndirectParamA"), view = new DataView(mem.buffer);
-    [dialog, WM_SYSCOMMAND, SC_MINIMIZE, 0].forEach((value, i) => view.setUint32(MSG + 4 * i, value, true));
-    call("DispatchMessageA", MSG);
+    const dialog = open("CreateDialogIndirectParamA");
+    dispatch(dialog, WM_SYSCOMMAND, SC_MINIMIZE);
     expect(minimized(dialog)).toBe(true);
     call("SendMessageA", dialog, WM_SYSCOMMAND, SC_RESTORE, 0);
     expect(minimized(dialog)).toBe(false);
