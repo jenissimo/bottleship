@@ -111,6 +111,25 @@ describe("SetWaitableTimer due time", () => {
         expect(signaled(timer)).toBe(false);
     });
 
+    test("a cancelled timer does not fire, keeps its state and can be armed again", () => {
+        const timer = call("CreateWaitableTimerW", 0, 1, 0), at = (ms: number): void => { sched.timerWheel.poll(TimeService.getInstance().nowMs() + ms); };
+        setDue(-150000n);
+        call("SetWaitableTimer", timer, DUE, 10, 0, 0, 0);
+        expect(call("CancelWaitableTimer", timer)).toBe(1);
+        at(100);
+        expect(signaled(timer)).toBe(false);
+        call("SetWaitableTimer", timer, DUE, 10, 0, 0, 0);
+        at(15);
+        expect(signaled(timer)).toBe(true);
+        expect([call("CancelWaitableTimer", timer), call("CancelWaitableTimer", timer)]).toEqual([1, 1]);
+        expect(signaled(timer)).toBe(true);
+        sched.resetEvent(timer);
+        at(100);
+        expect(signaled(timer)).toBe(false);
+        expect(call("CancelWaitableTimer", 0xdead)).toBe(0);
+        expect(sched.getLastError()).toBe(6);       // ERROR_INVALID_HANDLE
+    });
+
     test("an unknown handle and a negative period fail with their error codes", () => {
         setDue(-10000n);
         expect(call("SetWaitableTimer", 0xdead, DUE, 0, 0, 0, 0)).toBe(0);

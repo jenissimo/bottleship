@@ -342,6 +342,9 @@ export class Setupapi implements IModule {
 
         this.exports["CM_Get_Device_IDW"] = (_ctx, _mem, args) => getDeviceId(args, true);
 
+        // WAIT_OBJECT_0: no driver is being installed.
+        this.exports["CMP_WaitNoPendingInstallEvents"] = () => 0;
+
         this.exports["CM_Get_Parent"] = (_ctx, _mem, args) => {
             const pdnDevInst = args[0] >>> 0;
             const dnDevInst = args[1] >>> 0;

@@ -546,6 +546,7 @@ export const kernel32Module: ModuleDescriptor = {
         makeFunc("CreateWaitableTimerA", 3),
         makeFunc("CreateWaitableTimerW", 3),
         makeFunc("SetWaitableTimer", 6),
+        makeFunc("CancelWaitableTimer", 1),
         makeFunc("FlushInstructionCache", 3),
         makeFunc("OpenMutexW", 3),
         makeFunc("SetConsoleCtrlHandler", 2),
