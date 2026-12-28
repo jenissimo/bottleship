@@ -5,9 +5,8 @@
 
 import { WindowManager } from '../windowing/window-manager';
 import type { WindowObject } from '../windowing/window-manager';
-import { managedClientOrigin } from '../windowing/client-origin';
 import { Logger, LogCategory } from '../../core/logger';
-import { getAbsoluteWindowPosition, clampToCursorClip, getVirtualScreenRect, getWindowByHandle, getDoubleClickTimeMs } from '../../modules/user32/shared-state';
+import { clientOrigin, clampToCursorClip, getVirtualScreenRect, getWindowByHandle, getDoubleClickTimeMs } from '../../modules/user32/shared-state';
 import { vkToDik } from '../../modules/dinput/dinput-vk-dik';
 import { gamepadPovAngle } from '../../modules/dinput/emulated-gamepad';
 import { TimeService } from '../time';
@@ -957,7 +956,7 @@ export class InputManager {
      */
     private clientPointFor(win: WindowObject, screenX: number, screenY: number): { x: number; y: number } {
         const info = getWindowByHandle(win.hwnd);
-        const abs = info ? getAbsoluteWindowPosition(info) : managedClientOrigin(this.windowManager, win, this.clientOrigin);
+        const abs = info ? clientOrigin(info, this.clientOrigin) : win.rect;
         return { x: clampScreenCoord(screenX - abs.x), y: clampScreenCoord(screenY - abs.y) };
     }
 

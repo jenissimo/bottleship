@@ -1,0 +1,38 @@
+import type { FramedWindow, WindowFrame } from "../../modules/user32/window-geometry";
+import type { WindowObject } from "../../runtime/windowing/window-manager";
+
+/**
+ * A window of an AMD64 program in the window table of user32. All of it that both have lives in the
+ * object of the window manager, so there is nothing to keep in step.
+ */
+export class WindowView implements FramedWindow {
+    readonly children: number[] = [];
+    /** Guest procedures are called by their 64-bit address, which only the desktop knows. */
+    readonly wndProc = 0;
+    /** The frame of the last layout. Another style changes it only with SWP_FRAMECHANGED. */
+    frame?: WindowFrame;
+
+    constructor(private readonly window: WindowObject, readonly classId: number, readonly hMenu?: number) {}
+
+    get handle() { return this.window.hwnd; }
+    get nativeClassName() { return this.window.wndClass.name; }
+    get parent() { return this.window.parent || undefined; }
+    get title() { return this.window.title; }
+    set title(value) { this.window.title = value; }
+    get style() { return this.window.style; }
+    set style(value) { this.window.style = value; }
+    get exStyle() { return this.window.exStyle; }
+    set exStyle(value) { this.window.exStyle = value; }
+    get userData() { return this.window.userData; }
+    set userData(value) { this.window.userData = value; }
+    get visible() { return this.window.visible; }
+    set visible(value) { this.window.visible = value; }
+    get x() { return this.window.rect.x; }
+    set x(value) { this.window.rect.x = value; }
+    get y() { return this.window.rect.y; }
+    set y(value) { this.window.rect.y = value; }
+    get width() { return this.window.rect.w; }
+    set width(value) { this.window.rect.w = value; }
+    get height() { return this.window.rect.h; }
+    set height(value) { this.window.rect.h = value; }
+}

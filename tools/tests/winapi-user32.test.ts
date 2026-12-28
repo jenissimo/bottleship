@@ -3,13 +3,15 @@ import { describe, expect, test } from "bun:test";
 import type { Process } from "../../src/worker/core/process";
 import type { X86Context } from "../../src/worker/core/thunking/thunk-dispatcher";
 import { Imm32 } from "../../src/worker/modules/imm32";
+import { getSystemCursorHandle } from "../../src/worker/modules/user32/system-cursors";
 import { getVirtualScreenRect, windows as windowInfos } from "../../src/worker/modules/user32/shared-state";
 import { DESKTOP_HWND } from "../../src/worker/runtime/windowing/window-manager";
+import { CURSORINFO } from "../../src/worker/winapi/user32/cursor";
 import { MSG } from "../../src/worker/winapi/user32/messages";
 import { guestRigs, type GuestRig } from "./helpers/both-abis";
 
 const CF_TEXT = 1, CF_BITMAP = 2, CF_UNICODETEXT = 13, CF_PRIVATEFIRST = 0x200, GMEM_MOVEABLE = 2;
-const ACCESS_DENIED = 5, MORE_DATA = 234, NOT_FOUND = 1168, INVALID_WINDOW = 1400, NOT_OPEN = 1418, INVALID_THREAD = 1444;
+const ACCESS_DENIED = 5, INVALID_PARAMETER = 87, MORE_DATA = 234, NO_ACCESS = 998, NOT_FOUND = 1168, INVALID_WINDOW = 1400, NOT_OPEN = 1418, INVALID_THREAD = 1444;
 const WM_USER = 0x400;
 const ansi = (text: string) => [...new TextEncoder().encode(text), 0];
 const wide = (text: string) => [...new Uint8Array(Uint16Array.from([...text, "\0"], c => c.charCodeAt(0)).buffer)];
@@ -102,6 +104,153 @@ describe.each(guestRigs())("%s", (abi, create) => {
             windowInfos.get(hwnd)!.pendingDestroy = true;
             expect(post(rig, hwnd, WM_USER, 3, 4)).toBe(1);
             expect(next(rig)).toEqual(message(rig, hwnd, WM_USER, 3, 4));
+        });
+    });
+
+    describe("windows", () => {
+        const WS_VISIBLE = 0x10000000, WS_CHILD = 0x40000000, WS_OVERLAPPEDWINDOW = 0xcf0000, SWP_NOZORDER_NOACTIVATE = 0x14;
+        const words = (rig: GuestRig, address: number, count: number) => Array.from({ length: count }, (_, i) => rig.memory.i32(address + 4 * i));
+        const longs = (rig: GuestRig, ...values: number[]) => rig.data(new Uint8Array(Int32Array.from(values).buffer));
+        const rect = (rig: GuestRig, name: string, hwnd: number) => {
+            const at = rig.data(16);
+            expect(rig.call(name, hwnd, at)).toBe(1);
+            return words(rig, at, 4);
+        };
+        const point = (rig: GuestRig, name: string, hwnd: number, x: number, y: number) => {
+            const at = longs(rig, x, y);
+            expect(rig.call(name, hwnd, at)).toBe(1);
+            return words(rig, at, 2);
+        };
+        /** 300 by 200 at (100, 50) on the screen, with a caption of 23 and a frame of 4. */
+        const framed = (rig: GuestRig) => {
+            const hwnd = rig.window({ style: WS_OVERLAPPEDWINDOW });
+            expect(rig.call("SetWindowPos", hwnd, 0, 100, 50, 300, 200, SWP_NOZORDER_NOACTIVATE)).toBe(1);
+            return hwnd;
+        };
+
+        test("a frame lies around the client area", () => {
+            const rig = create(), hwnd = framed(rig);
+            expect(rect(rig, "GetWindowRect", hwnd)).toEqual([100, 50, 400, 250]);
+            expect(rect(rig, "GetClientRect", hwnd)).toEqual([0, 0, 292, 173]);
+            expect(point(rig, "ClientToScreen", hwnd, 1, 2)).toEqual([105, 75]);
+            expect(point(rig, "ScreenToClient", hwnd, 0, 0)).toEqual([-104, -73]);
+            const area = longs(rig, 104, 73, 396, 246);
+            expect(rig.call("AdjustWindowRectEx", area, WS_OVERLAPPEDWINDOW, 0, 0)).toBe(1);
+            expect(words(rig, area, 4)).toEqual([100, 50, 400, 250]);
+        });
+
+        test("GetWindowInfo has both rectangles and the borders", () => {
+            const rig = create(), hwnd = framed(rig), info = longs(rig, 60, ...Array(14).fill(-1));
+            expect(rig.call("GetWindowInfo", hwnd, info)).toBe(1);
+            expect(words(rig, info, 9)).toEqual([60, 100, 50, 400, 250, 104, 73, 396, 246]);
+            expect(rig.memory.u32(info + 36) & WS_OVERLAPPEDWINDOW).toBe(WS_OVERLAPPEDWINDOW);
+            expect(words(rig, info + 48, 2)).toEqual([4, 4]);
+            expect(rig.memory.u16(info + 58)).toBe(0x400);
+            refused(rig, INVALID_PARAMETER, "GetWindowInfo", hwnd, longs(rig, 59, ...Array(14).fill(0)));
+            refused(rig, INVALID_WINDOW, "GetWindowInfo", 0x7777, info);
+        });
+
+        test("a child is placed in the client area of its parent, at any depth", () => {
+            const rig = create(), top = framed(rig);
+            const child = rig.window({ style: WS_CHILD, parent: top, x: 10, y: 20, width: 100, height: 80 });
+            const inner = rig.window({ style: WS_CHILD, parent: child, x: 5, y: 6, width: 30, height: 40 });
+            expect(rect(rig, "GetWindowRect", inner)).toEqual([119, 99, 149, 139]);
+            expect(rect(rig, "GetClientRect", inner)).toEqual([0, 0, 30, 40]);
+            expect(point(rig, "ClientToScreen", inner, -1, 1)).toEqual([118, 100]);
+            expect(point(rig, "ScreenToClient", inner, 118, 100)).toEqual([-1, 1]);
+            const points = longs(rig, 0, 0, 30, 40);
+            expect(rig.call("MapWindowPoints", inner, top, points, 2)).toBe(26 << 16 | 15);
+            expect(words(rig, points, 4)).toEqual([15, 26, 45, 66]);
+            // Back to the child: both distances are negative.
+            expect(rig.call("MapWindowPoints", top, inner, points, 2)).toBe(((-26 << 16) | (-15 & 0xffff)) >>> 0);
+            expect(words(rig, points, 4)).toEqual([0, 0, 30, 40]);
+            expect(rig.call("MapWindowPoints", inner, 0, 0, 0)).toBe(99 << 16 | 119);
+        });
+
+        test("the desktop is as large as the screen", () => {
+            const rig = create(), { right, bottom } = getVirtualScreenRect();
+            for (const name of ["GetClientRect", "GetWindowRect"]) expect(rect(rig, name, DESKTOP_HWND)).toEqual([0, 0, right, bottom]);
+            for (const name of ["ClientToScreen", "ScreenToClient"]) expect(point(rig, name, DESKTOP_HWND, 3, 4)).toEqual([3, 4]);
+        });
+
+        test("what is wrong with a call", () => {
+            const rig = create(), hwnd = rig.window(), buffer = longs(rig, 1, 2, 3, 4);
+            for (const name of ["GetClientRect", "GetWindowRect", "ClientToScreen", "ScreenToClient"]) {
+                refused(rig, INVALID_WINDOW, name, 0x7777, buffer);
+                refused(rig, INVALID_WINDOW, name, 0, buffer);
+                refused(rig, NO_ACCESS, name, hwnd, 0);
+            }
+            refused(rig, INVALID_WINDOW, "MapWindowPoints", 0x7777, hwnd, buffer, 2);
+            refused(rig, INVALID_WINDOW, "MapWindowPoints", hwnd, 0x7777, buffer, 2);
+            refused(rig, NO_ACCESS, "AdjustWindowRect", 0, 0, 0);
+            expect(words(rig, buffer, 4)).toEqual([1, 2, 3, 4]);
+        });
+
+        test("a window is visible together with its parents", () => {
+            const rig = create(), top = rig.window(), child = rig.window({ style: WS_CHILD | WS_VISIBLE, parent: top });
+            const visible = () => [top, child].map(hwnd => rig.call("IsWindowVisible", hwnd));
+            expect(visible()).toEqual([0, 0]);
+            rig.call("ShowWindow", top, 5);
+            expect(visible()).toEqual([1, 1]);
+            expect([rig.call("IsWindowVisible", 0x7777), rig.call("IsWindow", 0x7777), rig.call("IsWindow", 0)]).toEqual([0, 0, 0]);
+            expect(rig.call("IsWindow", child)).toBe(1);
+            rig.closeWindow(child);
+            expect(rig.call("IsWindow", child)).toBe(0);
+        });
+
+        test("the window that is active, and the one with the mouse", () => {
+            const rig = create(), hwnd = rig.window(), names = ["GetForegroundWindow", "GetActiveWindow", "GetFocus", "GetCapture"];
+            rig.windows.setActiveWindow(hwnd);
+            rig.windows.setCapture(hwnd);
+            expect(names.map(name => rig.call(name))).toEqual([hwnd, hwnd, hwnd, hwnd]);
+        });
+    });
+
+    describe("mouse pointer", () => {
+        const position = (rig: GuestRig) => {
+            const at = rig.data(8);
+            expect(rig.call("GetCursorPos", at)).toBe(1);
+            return [rig.memory.i32(at), rig.memory.i32(at + 4)];
+        };
+        const rect = (rig: GuestRig, ...values: number[]) => rig.data(new Uint8Array(Int32Array.from(values).buffer));
+
+        test("ClipCursor keeps it inside, and moves it only from outside", () => {
+            const rig = create(), { right, bottom } = getVirtualScreenRect(), at = rig.data(16);
+            const clip = () => {
+                expect(rig.call("GetClipCursor", at)).toBe(1);
+                return [0, 4, 8, 12].map(offset => rig.memory.i32(at + offset));
+            };
+            expect(rig.call("SetCursorPos", 30, 40)).toBe(1);
+            expect(position(rig)).toEqual([30, 40]);
+            expect(clip()).toEqual([0, 0, right, bottom]);
+            expect(rig.call("ClipCursor", rect(rig, 20, 20, 60, 60))).toBe(1);
+            expect(position(rig)).toEqual([30, 40]);
+            expect(rig.call("ClipCursor", rect(rig, 100, -5, 120, 20))).toBe(1);
+            expect([position(rig), clip()]).toEqual([[100, 19], [100, 0, 120, 20]]);
+            rig.call("SetCursorPos", 500, 10);
+            expect(position(rig)).toEqual([119, 10]);
+            refused(rig, INVALID_PARAMETER, "ClipCursor", rect(rig, 10, 10, 9, 20));
+            expect(clip()).toEqual([100, 0, 120, 20]);
+            expect(rig.call("ClipCursor", 0)).toBe(1);
+            expect(clip()).toEqual([0, 0, right, bottom]);
+        });
+
+        test("the picture and the display counter", () => {
+            const rig = create(), at = CURSORINFO[rig.memory.pointerSize], info = rig.data(at.size), arrow = rig.call("GetCursor"), beam = getSystemCursorHandle(32513);
+            const seen = () => {
+                rig.memory.setU32(info, at.size);
+                expect(rig.call("GetCursorInfo", info)).toBe(1);
+                return [rig.memory.u32(info + at.flags), rig.memory.pointer(info + at.cursor), rig.memory.i32(info + at.x), rig.memory.i32(info + at.y)];
+            };
+            rig.call("SetCursorPos", 7, 8);
+            expect(rig.call("SetCursor", beam)).toBe(arrow);
+            expect(rig.call("GetCursor")).toBe(beam);
+            expect(seen()).toEqual([1, beam, 7, 8]);
+            expect([rig.call("ShowCursor", 0), rig.call("ShowCursor", 0), rig.call("ShowCursor", 1)]).toEqual([0xffffffff, 0xfffffffe, 0xffffffff]);
+            expect(seen()[0]).toBe(0);
+            expect(rig.call("ShowCursor", 1)).toBe(0);
+            expect(seen()[0]).toBe(1);
+            for (const name of ["GetCursorPos", "GetClipCursor", "GetCursorInfo"]) refused(rig, NO_ACCESS, name, 0);
         });
     });
 

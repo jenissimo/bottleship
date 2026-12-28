@@ -191,6 +191,12 @@ export function getWindowByHandle(handle: number): WindowInfo | undefined {
     return windows.get(handle);
 }
 
+/** DestroyWindow is done with a window before the last messages reach it, and from then on it does not exist. */
+export function isWindow(hwnd: number): boolean {
+    const window = windows.get(hwnd);
+    return window !== undefined && !window.pendingDestroy;
+}
+
 /**
  * A subclassed STATIC commonly paints transparent text over its parent's pixels.
  * Its temporary paint DC must therefore start from the parent's retained client,
@@ -442,36 +448,28 @@ export function isWindowUpdateLocked(hwnd: number): boolean {
     return false;
 }
 
-/** Sum parent chain offsets — canvas/screen space origin for a window. */
-export function getAbsoluteWindowPosition(win: WindowInfo): { x: number; y: number } {
-    const WS_CHILD = 0x40000000;
-    let x = win.x;
-    let y = win.y;
-    // Only a WS_CHILD window's (x,y) is relative to its parent's CLIENT area — so accumulate
-    // parent origins while walking up the child chain. A top-level window (WS_POPUP/overlapped,
-    // including a modal #32770 whose `parent` is its OWNER, not a positional parent) already
-    // stores SCREEN coordinates, so stop the instant we reach one. Blindly adding the owner's
-    // origin onto a DS_CENTER-centered popup pushed launcher dialogs off-screen to the
-    // bottom-right (Airfix Dogfighter setup: 372,298 + owner 440,361 = 812,659, clipped).
-    //
-    // Cycle guard: the window tree is a DAG in real Win32, so any cycle (a parent handle that
-    // resolves back into the chain — see the desktop-handle collision fixed in window-manager.ts)
-    // is our bug; without the guard it spins the worker forever (GetWindowRect → here → ∞).
-    // Built lazily: a top-level window never enters the loop, and GetWindowRect calls this
-    // per frame, so the common case must not allocate.
-    let visited: Set<number> | null = null;
-    let cur: WindowInfo | undefined = win;
-    while (cur && (cur.style & WS_CHILD) !== 0 && cur.parent) {
-        if (visited === null) visited = new Set<number>([win.handle]);
-        if (visited.has(cur.parent)) break;
-        visited.add(cur.parent);
-        const parent = windows.get(cur.parent);
+// A cycle of parents is a bug of ours, but it must not hang the worker.
+const MAX_PARENTS = 32;
+
+/**
+ * Where the client area of a window is on the screen. Only WS_CHILD windows stand relative to their
+ * parent. The parent of any other window is its owner, and its position is one on the screen already.
+ */
+export function clientOrigin(win: WindowInfo, out: { x: number; y: number }): { x: number; y: number } {
+    out.x = win.x;
+    out.y = win.y;
+    for (let depth = 0; depth < MAX_PARENTS && (win.style & 0x40000000) !== 0 && win.parent; ++depth) {
+        const parent = windows.get(win.parent);
         if (!parent) break;
-        x += parent.x;
-        y += parent.y;
-        cur = parent;
+        out.x += parent.x;
+        out.y += parent.y;
+        win = parent;
     }
-    return { x, y };
+    return out;
+}
+
+export function getAbsoluteWindowPosition(win: WindowInfo): { x: number; y: number } {
+    return clientOrigin(win, { x: 0, y: 0 });
 }
 
 /**
@@ -659,15 +657,10 @@ export function isFullyCoveredByGuestChild(hwnd: number): boolean {
  * away, which is why erasing a hidden window's pixels was unsafe without this.
  */
 export function isEffectivelyVisible(win: WindowInfo | undefined): boolean {
-    const WS_CHILD = 0x40000000;
-    let cur = win;
-    const visited = new Set<number>();
-    while (cur) {
-        if (!cur.visible) return false;
-        if ((cur.style & WS_CHILD) === 0 || cur.parent === undefined) return true;
-        if (visited.has(cur.parent)) return true; // cycle guard
-        visited.add(cur.parent);
-        cur = windows.get(cur.parent);
+    for (let depth = 0; win && depth < MAX_PARENTS; ++depth) {
+        if (!win.visible) return false;
+        if ((win.style & 0x40000000) === 0 || win.parent === undefined) return true;
+        win = windows.get(win.parent);
     }
     return true;
 }

@@ -23,7 +23,6 @@ import { MONITOR_DPI, SYSTEM_DPI, USER_DEFAULT_SCREEN_DPI, isMonitorHandle, mapT
 import { systemMetricForDpi } from './dpi-metrics';
 import { exports32 } from '../../winapi/guest32';
 import { DPI_AWARENESS_EXPORTS } from '../../winapi/user32/metrics';
-import { adjustWindowRectCore } from './window-geometry';
 
 export const DPI_AWARENESS_INVALID = -1;
 export const DPI_AWARENESS_UNAWARE = 0;
@@ -236,10 +235,6 @@ export function createDpiExports(base: Record<string, ThunkImplementation>): Rec
         }
         return 1;
     };
-
-    // BOOL AdjustWindowRectExForDpi(LPRECT, DWORD dwStyle, BOOL bMenu, DWORD dwExStyle, UINT dpi)
-    exports['AdjustWindowRectExForDpi'] = (_ctx, mem, args) =>
-        adjustWindowRectCore(mem, args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, args[3] >>> 0, args[4] >>> 0 || SYSTEM_DPI);
 
     // int GetSystemMetricsForDpi(int nIndex, UINT dpi)
     exports['GetSystemMetricsForDpi'] = (ctx, mem, args) => {

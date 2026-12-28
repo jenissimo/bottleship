@@ -10,6 +10,9 @@ import { invokeShared, PARKED, parametersOf, type Guest, type GuestMemory, type 
 // @transient(empty, and nobody writes to it)
 const NOTHING = new Uint8Array(0);
 
+// @transient(empty, and nobody writes to it)
+const NO_DATA: DataView = new DataView(NOTHING.buffer);
+
 /** Without a region map (unit tests) every address but NULL belongs to the program. */
 const admitted = (address: number, size: number, perms: "r" | "rw"): boolean =>
     System.getInstance().process?.addressSpace ? isValidUserAddress(address, size, perms) : address !== 0;
@@ -37,6 +40,7 @@ export const memory32: GuestMemory = {
     setU32: (address, value) => { Mem.writeUint32(address, value); },
     setPointer: (address, value) => { Mem.writeUint32(address, value); },
     bytes: (address, size) => Mem.readBytes(address, size) ?? NOTHING,
+    data: () => Mem.getDataView() ?? NO_DATA,
 };
 
 export class Guest32 implements Guest {

@@ -17,11 +17,10 @@ import { System } from "../../core/system";
 import { Logger, LogCategory } from "../../core/logger";
 import { Mem } from "../../core/memory/mem-accessor";
 import { isValidAddress } from "../../core/memory/address-guard";
-import { getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
+import { clientOrigin, getAbsoluteWindowPosition, virtualScreenHeight, virtualScreenWidth, windows as sharedWindows } from "../../modules/user32/shared-state";
 import { clearPresentedClientRect, setPresentedClientRect } from "../../backends/webgpu/shared/present-geometry";
 import { activateTopLevelWindow } from "../../modules/user32/activation-messages";
 import type { WindowManager } from "./window-manager";
-import { managedClientOrigin } from "./client-origin";
 
 const WM_SIZE = 0x0005;
 const WM_SHOWWINDOW = 0x0018;
@@ -186,8 +185,6 @@ export function resolveWindowedBackBufferExtent(
     return { width, height };
 }
 
-const MAX_PARENT_DEPTH = 32;
-
 // @transient(log-once marks for device windows whose client area reaches past the screen; diagnostics only)
 const loggedOffScreenClients = new Set<number>();
 
@@ -208,11 +205,9 @@ export function presentingDeviceWindow(): number {
 
 /**
  * A device presents into `hwnd`'s client area (0 = it owns the screen): the presenters show
- * its frame where that client area lies inside the host view. Called on every Present, so
- * it walks the parent chain without allocating; an unknown window is treated like a
- * fullscreen device, which is what every present was before. The child walk repeats
- * getAbsoluteWindowPosition's on purpose: that helper allocates a cycle-guard Set per
- * call, and this runs on every Present.
+ * its frame where that client area lies inside the host view. Called on every Present, so it
+ * builds nothing; an unknown window is treated like a fullscreen device, which is what every
+ * present was before.
  *
  * A client area that reaches past the screen is shown as far as the screen goes, as on
  * Windows; that is logged once per window, since such a package needs a larger desktop.
@@ -220,23 +215,12 @@ export function presentingDeviceWindow(): number {
 export function publishPresentedClient(hwnd: number): void {
     const win = hwnd ? sharedWindows.get(hwnd >>> 0) : undefined;
     if (!win) return publishClientRect(0, 0, 0, 0, 0);
-    let x = win.x, y = win.y;
-    let cur = win;
-    for (let depth = 0; depth < MAX_PARENT_DEPTH && (cur.style & WS_CHILD) !== 0 && cur.parent; depth++) {
-        const parent = sharedWindows.get(cur.parent);
-        if (!parent) break;
-        x += parent.x; y += parent.y;
-        cur = parent;
-    }
+    const { x, y } = clientOrigin(win, presentedOrigin);
     publishClientRect(hwnd >>> 0, x, y, win.width, win.height);
 }
 
-export function publishManagedClient(windows: Pick<WindowManager, "getWindow">, hwnd: number, origin: { x: number; y: number }): void {
-    const win = hwnd ? windows.getWindow(hwnd) : undefined;
-    if (!win) return publishClientRect(0, 0, 0, 0, 0);
-    managedClientOrigin(windows, win, origin);
-    publishClientRect(hwnd, origin.x, origin.y, win.rect.w, win.rect.h);
-}
+// @transient(only during one call)
+const presentedOrigin = { x: 0, y: 0 };
 
 function publishClientRect(hwnd: number, x: number, y: number, width: number, height: number): void {
     if (hwnd !== windowedDeviceWindow) {

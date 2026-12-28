@@ -23,6 +23,9 @@ import { createTouchPointerExports, resetTouchPointerState } from "../../src/wor
 import { createMessageFilterExports } from "../../src/worker/modules/user32/message-filter";
 import { createPowerNotifyExports, resetPowerNotifications } from "../../src/worker/modules/user32/power-notify";
 import { windows, getVirtualScreenRect, type WindowInfo } from "../../src/worker/modules/user32/shared-state";
+import { exports32 } from "../../src/worker/winapi/guest32";
+import { userGuest32 } from "../../src/worker/winapi/user32/user-guest32";
+import { WINDOW_EXPORTS } from "../../src/worker/winapi/user32/windows";
 import { Shcore } from "../../src/worker/modules/shcore";
 import { Shell32 } from "../../src/worker/modules/shell32";
 
@@ -31,7 +34,7 @@ const view = new DataView(mem.buffer);
 
 const system = createSystemExports();
 const user32: Record<string, any> = { ...system };
-Object.assign(user32, createDpiExports(user32), createDisplayConfigExports(), createTouchPointerExports(),
+Object.assign(user32, exports32(WINDOW_EXPORTS, userGuest32), createDpiExports(user32), createDisplayConfigExports(), createTouchPointerExports(),
     createMessageFilterExports(), createPowerNotifyExports());
 const shcore = new Shcore();
 shcore.initialize({} as never);
@@ -186,11 +189,7 @@ describe("the *ForDpi metrics", () => {
         return [0, 4, 8, 12].map(o => view.getInt32(0x200 + o, true));
     };
 
-    test("AdjustWindowRectExForDpi at 96 DPI is AdjustWindowRectEx", async () => {
-        const { registerWindowGeometryExports } = await import("../../src/worker/modules/user32/window-geometry");
-        const geo: Record<string, any> = {};
-        registerWindowGeometryExports(geo as never, {} as never);
-        user32["AdjustWindowRectEx"] = geo["AdjustWindowRectEx"];
+    test("AdjustWindowRectExForDpi at 96 DPI is AdjustWindowRectEx", () => {
         for (const menu of [0, 1]) {
             expect(adjust("AdjustWindowRectExForDpi", [WS_OVERLAPPEDWINDOW, menu, 0x200, 96]))
                 .toEqual(adjust("AdjustWindowRectEx", [WS_OVERLAPPEDWINDOW, menu, 0x200]));
