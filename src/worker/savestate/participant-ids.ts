@@ -43,6 +43,7 @@ export const PARTICIPANT_IDS = [
     'pdh',
     'dsound',
     'mss32',
+    'xaudio2_7',
     'dinput',
     'version',
     'comdlg32',

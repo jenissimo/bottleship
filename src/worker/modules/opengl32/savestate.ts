@@ -4,10 +4,11 @@ import { CaptureRefusal } from "../../savestate/object-codecs";
 import type { SaveValue } from "../../savestate/value-codec";
 import { System } from "../../core/system";
 import { gammaService } from "../../core/gamma-service";
+import { pushF64 } from "./by-value";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
-    type GLDisplayList, type GLLightState, type GLMatrixStack,
+    type GLDisplayList, type GLLightState, type GLListCommand, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
@@ -354,6 +355,18 @@ export function migrateBakedLists(state: SaveValue): SaveValue {
     return migrateSharedSides({ ...saved, context: { ...saved.context, listScratch: { address: 0, size: 0 } } } as unknown as SaveValue);
 }
 
+/** Lists used to keep doubles from memory as numbers and doubles passed by value as their dwords. */
+function withDoublesAsDwords(commands: SaveValue): SaveValue {
+    return (commands as unknown as GLListCommand[]).map(command => {
+        const [, indexed, count] = /^gl(MultiTexCoord|VertexAttrib)?[A-Za-z]*([1-4])d$/.exec(command.fn) ?? [];
+        const before = indexed ? 1 : 0;
+        if (!count || command.args.length !== before + Number(count)) return command;
+        const args = command.args.slice(0, before);
+        for (const value of command.args.slice(before)) pushF64(args, value);
+        return { ...command, args };
+    }) as unknown as SaveValue;
+}
+
 /** Version 8 had one blending for colour and alpha, one stencil for both faces, two texture units, and
  *  neither fences nor anisotropic textures. */
 export function migrateSharedSides(state: SaveValue): SaveValue {
@@ -366,6 +379,9 @@ export function migrateSharedSides(state: SaveValue): SaveValue {
         context: {
             ...context,
             objects: { ...objects, reserved: [...objects.reserved as SaveValue[], []] },
+            displayLists: (context.displayLists as [number, Record<string, SaveValue>][])
+                .map(([id, list]) => [id, { ...list, commands: withDoublesAsDwords(list.commands) }]),
+            compilingCommands: withDoublesAsDwords(context.compilingCommands),
             textures: (context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, maxAnisotropy: 1 }]),
             textureUnits: [...units, ...Array.from({ length: TEXTURE_UNITS - units.length }, createTextureUnit)],
             blendSrcAlpha: context.blendSrc, blendDstAlpha: context.blendDst,

@@ -9,6 +9,7 @@ import {
 } from "../../src/worker/modules/opengl32/savestate-objects";
 import { openGLRig } from "./helpers/opengl-rig";
 import { preserveMemBinding } from "./helpers/scoped-process-state";
+import { doubleWords } from "./helpers/stack-words";
 
 preserveMemBinding();
 
@@ -290,7 +291,7 @@ describe("generic attributes", () => {
         expect(current(r, 3)).toEqual([0, 0, 0, 1]);
         r.call("glVertexAttrib2f", 3, bits(0.5), bits(-2));
         expect(current(r, 3)).toEqual([0.5, -2, 0, 1]);
-        r.call("glVertexAttrib3d", 3, 0.25, 4, 8);
+        r.call("glVertexAttrib3d", 3, ...doubleWords(0.25, 4, 8));
         expect(current(r, 3)).toEqual([0.25, 4, 8, 1]);
         r.call("glVertexAttrib1s", 3, 0xFFFF_FFFE);
         expect(current(r, 3)).toEqual([-2, 0, 0, 1]);
