@@ -26,6 +26,7 @@ const OK = 0, PARTIAL = 1, ERROR = 2, NOCONV = 3;
 const SPACE = 0x08;
 const LOCALE_LOCK = 0;
 
+/** Languages that setlocale knows by name. @transient(a constant table, never written) */
 const LANGUAGES = new Set(("afrikaans albanian american arabic armenian australian azeri basque belarusian belgian bulgarian canadian catalan "
     + "chinese chinese-simplified chinese-traditional croatian czech danish dutch english english-american english-uk english-us estonian "
     + "faroese farsi finnish french french-canadian georgian german german-austrian german-swiss greek hebrew hindi hungarian icelandic "

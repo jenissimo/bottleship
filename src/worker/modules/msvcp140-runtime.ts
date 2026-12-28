@@ -243,12 +243,13 @@ export class Runtime {
         const generator = this.process.thunkGenerator;
         const stubs = generator.generateStubDll(this.name, this.internalFunctions().map(({ name, bytes, cdecl }) =>
             ({ name, argCount: bytes / 4, stackCleanupBytes: cdecl ? 0 : bytes, callingConvention: cdecl ? "cdecl" : "stdcall" })));
-        const memory = this.process.getCurrentMemory();
-        if (!writeGuestCode(memory, stubs.stubCode, stubs.baseAddress)) throw new Error("msvcp140: no memory for the code of the vtables");
+        if (!writeGuestCode(this.process.getCurrentMemory(), stubs.stubCode, stubs.baseAddress)) {
+            throw new Error("msvcp140: no memory for the code of the vtables");
+        }
         writeStatics(this.statics, key => stubs.exportTable.get(key.toLowerCase())!);
         [0, 3].forEach((count, i) => {
             const code = Uint8Array.from(wideCallCode(count)), at = generator.allocateRawCodeArea(code.length);
-            writeGuestCode(memory, code, at);
+            writeGuestCode(this.process.getCurrentMemory(), code, at);
             set32(this.statics.wideCalls + i * 4, at);
         });
         this.arena = this.statics.arena;

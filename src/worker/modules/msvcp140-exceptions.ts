@@ -129,7 +129,7 @@ export function exceptionHandlers(rt: Runtime): Handlers {
     return handlers;
 }
 
-/** The texts of the generic error category by errno. */
+/** The texts of the generic error category by errno. @transient(a constant table, never written) */
 export const ERROR_MESSAGES = new Map(`
 1 operation not permitted
 2 no such file or directory

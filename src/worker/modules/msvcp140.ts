@@ -64,7 +64,7 @@ export class Msvcp140 implements IModule {
 
     private registerSavestate(): () => void {
         return savestateParticipants.add({
-            id: "msvcp140",
+            id: 'msvcp140',
             version: 1,
             order: 6,
             covers: ["msvcp140"],

@@ -111,8 +111,9 @@ export async function loadGuestDll(image: Uint8Array): Promise<GuestDll> {
             return answer;
         },
         async dispose() {
+            // A callback that wakes a thread starts the clock of the emulator.
+            emulator.dispose();
             await vfs.flushAll();
-            machine.dispose();
             Object.assign(system, saved);
             (globalThis as { navigator: unknown }).navigator = savedNavigator;
         },
