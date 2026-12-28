@@ -59,6 +59,15 @@ describe('a child truncating a file that has contents', () => {
         expect((await invoke('tell', child)).value).toBe(3);
     });
 
+    test('what the child moves over the file replaces it whole, and the truncation is not repeated', async () => {
+        await invoke('openSync', INI, WRITE, CREATE_ALWAYS);
+        expect((await invoke('replaceFile', INI, Uint8Array.of(1, 2), true)).value).toBe(true);
+        expect(await parentReads()).toEqual([1, 2]);
+        expect((await invoke('unsavedOverlayFiles')).value).toEqual([]);
+        await serve.close();
+        expect(await parentReads()).toEqual([1, 2]);
+    });
+
     test('the child itself sees an empty file all along', async () => {
         const child = (await invoke('openSync', INI, READ | WRITE, CREATE_ALWAYS)).value;
         expect((await invoke('getFileSize', INI)).value).toBe(0);

@@ -5,6 +5,7 @@
  */
 import { decodeAnsi } from "../core/memory/ansi-text";
 import type { Scheduler } from "../core/scheduler/scheduler";
+import { decodeAnsiString, encodeAnsiString } from "../core/emulator-config-manager";
 import { encodeAnsi } from "../modules/codepage-utils";
 import type { PointerSize } from "./struct";
 
@@ -122,8 +123,8 @@ export function readHandle(memory: GuestMemory, address: number): number {
 
 const PAGE = 0x1000;
 
-/** Zero-terminated text. Undefined when no terminator comes within `limit` characters. */
-export function readText(memory: GuestMemory, address: number, wide: boolean, limit = 0x8000): string | undefined {
+/** Zero-terminated text, ANSI in the code page of the program unless another one is given. Undefined when no terminator comes within `limit` characters. */
+export function readText(memory: GuestMemory, address: number, wide: boolean, limit = 0x8000, codePage?: number): string | undefined {
     const unit = wide ? 2 : 1, stop = address + limit * unit;
     let end = address;
     // Page by page, because the page after the terminator need not exist.
@@ -142,15 +143,16 @@ export function readText(memory: GuestMemory, address: number, wide: boolean, li
     }
     if (end === address) return "";
     const bytes = memory.bytes(address, end - address);
-    if (!wide) return decodeAnsi(bytes);
+    if (!wide) return codePage === undefined ? decodeAnsi(bytes) : decodeAnsiString(bytes, 0, bytes.length, codePage);
     let text = "";
     for (let i = 0; i < bytes.length; i += 2) text += String.fromCharCode(bytes[i]! | bytes[i + 1]! << 8);
     return text;
 }
 
 /** Zero-terminated text, cut where the buffer of `capacity` characters ends. Returns how many there are before the zero. */
-export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean): number {
-    const ansi = wide ? undefined : encodeAnsi(text), length = Math.min((ansi ?? text).length, capacity - 1);
+export function writeText(memory: GuestMemory, address: number, capacity: number, text: string, wide: boolean, codePage?: number): number {
+    const ansi = wide ? undefined : codePage === undefined ? encodeAnsi(text) : encodeAnsiString(text, codePage);
+    const length = Math.min((ansi ?? text).length, capacity - 1);
     if (length < 0 || !memory.usable(address, (length + 1) * (wide ? 2 : 1))) return 0;
     const to = memory.data();
     for (let i = 0; i <= length; ++i) {

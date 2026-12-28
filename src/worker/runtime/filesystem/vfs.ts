@@ -787,7 +787,7 @@ export class VirtualFileSystem {
      * Synchronous CreateDirectory — registers the directory in overlay index immediately
      * (Windows-visible before the call returns). OPFS persistence is scheduled async.
      */
-    createDirectorySync(path: string, track?: (work: Promise<void>) => void): { ok: true } | { ok: false; error: number } {
+    createDirectorySync(path: string): { ok: true } | { ok: false; error: number } {
         const full = normalizePath(this.resolvePath(path));
         if (/^[A-Za-z]:\\$/.test(full)) {
             return { ok: false, error: 183 }; // ERROR_ALREADY_EXISTS
@@ -795,7 +795,7 @@ export class VirtualFileSystem {
         if (!this.parentDirectoryExists(full)) {
             return { ok: false, error: 3 }; // ERROR_PATH_NOT_FOUND
         }
-        if (this.overlay?.hasFile(full)) {
+        if (this.overlay?.hasFile(full) || this.hasRomFile(full)) {
             return { ok: false, error: 183 }; // path is a file
         }
         if (this.directoryExists(full)) {
@@ -805,10 +805,9 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED
         }
         this.overlay.registerDirectorySync(full);
-        const commit = this.overlay.ensureDirectory(full).catch((e) => {
+        this.overlay.ensureDirectory(full).catch((e) => {
             Logger.error(LogCategory.SYSTEM, `VFS: ensureDirectory("${full}") failed: ${e}`);
         });
-        track?.(commit);
         publishFsChange(full, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_ACTION_ADDED);
         return { ok: true };
     }
@@ -1585,7 +1584,8 @@ export class VirtualFileSystem {
             return { ok: false, error: 5 }; // ERROR_ACCESS_DENIED — drive root
         }
         if (!this.directoryExists(full)) {
-            return { ok: false, error: 2 }; // ERROR_FILE_NOT_FOUND
+            if (this.fileExists(full)) return { ok: false, error: 267 }; // ERROR_DIRECTORY
+            return { ok: false, error: this.parentDirectoryExists(full) ? 2 : 3 };
         }
         if ((this.listDirectory(full) ?? []).length > 0) {
             return { ok: false, error: 145 }; // ERROR_DIR_NOT_EMPTY

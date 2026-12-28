@@ -4,13 +4,16 @@
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { System } from "../../src/worker/core/system";
-import { registerFileIoPathExports } from "../../src/worker/modules/kernel32/file-io-path";
+import { Mem } from "../../src/worker/core/memory/mem-accessor";
+import { exports } from "../../src/worker/modules/kernel32/file-io";
 import { EmulatorConfig } from "../../src/worker/core/emulator-config-manager";
 import { setFileApisAnsi, areFileApisAnsi } from "../../src/worker/modules/kernel32/file-io-strings";
+import { preserveMemBinding } from "./helpers/scoped-process-state";
+
+preserveMemBinding();
 
 const system = System.getInstance() as any;
-const api: any = {};
-registerFileIoPathExports(api);
+const api = exports as any;
 let savedFs: any, priorAnsi: boolean, priorCp: number;
 const memory = new Uint8Array(512);
 
@@ -19,6 +22,7 @@ beforeEach(() => {
     priorAnsi = areFileApisAnsi(); priorCp = EmulatorConfig.getInstance().ansiCodePage;
     EmulatorConfig.getInstance().ansiCodePage = 1252; setFileApisAnsi(true);
     memory.fill(0);
+    Mem.bind(() => memory);
 });
 afterEach(() => {
     system.fileSystem = savedFs;
