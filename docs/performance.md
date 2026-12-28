@@ -97,6 +97,7 @@ program in `%LOCALAPPDATA%\NVIDIA\DXCache`, or in `%USERPROFILE%\AppData\LocalLo
 GPU process of a browser. It searches what is there for every new shader, so the fuller it is, the longer
 each one takes: the smallest pipeline took 20 ms with an almost empty cache, 80 ms after a first start of
 Crysis, and 500 ms, no two at once, with a full one. Crysis then stood still for 38 seconds at the start of
-a level. The library's `width` stays at 2 on such a machine. Another browser has a cache of its own and
-shows the difference at once. The remedy is the user's: close the browser and empty its cache there, or in
-the settings of the driver.
+a level. The library's `width` stays at 2 on such a machine, and `widths` tells what a new shader took at
+each width that was tried. To make sure, copy the browser's folder and give its program another name: the
+driver keeps the caches by that name, so the copy starts with an empty one. The remedy is the user's: close
+the browser and empty its cache there, or in the settings of the driver.
