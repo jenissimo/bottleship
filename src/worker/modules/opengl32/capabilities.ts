@@ -6,7 +6,7 @@
  * asks what is bound, never what kind of context it runs in.
  */
 
-import { OPENGL_FUNCTIONS } from "../../api/openglicd.api";
+import { driverFunctionOf, extensionsOfVersion, GL_MAX_TEXTURE_MAX_ANISOTROPY } from "./extensions";
 import { DEFAULT_LIMITS } from "./glsl/builtins";
 import {
     GL_IMPL_MAX_TEXTURE_SIZE, GL_MAX_ATTRIB_STACK_DEPTH, GL_MAX_CLIENT_ATTRIB_STACK_DEPTH, GL_MAX_CLIP_PLANES,
@@ -84,9 +84,18 @@ const LEGACY_EXTENSIONS = [
     "GL_EXT_texture_compression_latc",
 ] as const;
 
+const NEWER_LIMITS: GLCapabilities["limits"] = {
+    ...LEGACY_LIMITS, ...SHADER_LIMITS,
+    [GL_MAX_TEXTURE_MAX_ANISOTROPY]: [16],
+    0x9111: [0x7FFFFFFF], // GL_MAX_SERVER_WAIT_TIMEOUT, in nanoseconds
+};
+
 const CAPABILITIES = {
     "1.3": { version: 13, versionString: "1.3.0", shadingLanguage: null, extensions: LEGACY_EXTENSIONS, limits: LEGACY_LIMITS },
-    "3.2": { version: 32, versionString: "3.2.0", shadingLanguage: "1.50", extensions: LEGACY_EXTENSIONS, limits: { ...LEGACY_LIMITS, ...SHADER_LIMITS } },
+    "3.2": {
+        version: 32, versionString: "3.2.0", shadingLanguage: "1.50",
+        extensions: [...LEGACY_EXTENSIONS, ...extensionsOfVersion(32, NEWER_LIMITS)], limits: NEWER_LIMITS,
+    },
 } as const satisfies Record<string, GLCapabilities>;
 
 export const GL_CONTEXT_CORE_PROFILE_BIT = 1;
@@ -105,6 +114,12 @@ export interface GLContextOffer {
 
 export function capabilitiesOf(offer: GLContextOffer): GLCapabilities {
     return CAPABILITIES[offer.set];
+}
+
+/** Texture units that glActiveTexture reaches. */
+export function textureUnitsOf(offer: GLContextOffer): number {
+    const { limits, shadingLanguage } = capabilitiesOf(offer);
+    return shadingLanguage ? MaxCombinedTextureImageUnits : limits[GL_MAX_TEXTURE_UNITS][0];
 }
 
 export function extensionsOf(offer: GLContextOffer): readonly string[] {
@@ -171,21 +186,19 @@ export function requestedContextOffer(request: ContextRequest): GLContextOffer |
  *  the driver, and only wglGetProcAddress knows them. */
 export const DRIVER_MODULE = "openglicd";
 
-/** Version that brought each function newer than OpenGL 1.3. @transient(constant, derived from the descriptor table) */
-const FUNCTION_VERSIONS: ReadonlyMap<string, number> = new Map(Object.entries(OPENGL_FUNCTIONS).flatMap(([version, functions]) =>
-    Object.values(functions).flatMap(names => names.split(" ").map(name => [name, Number(version)] as const))));
-
 const NEWER_CONTEXT_FUNCTIONS: readonly string[] = [
     "wglChoosePixelFormatARB", "wglGetPixelFormatAttribivARB", "wglGetPixelFormatAttribfvARB", "wglCreateContextAttribsARB",
 ];
 
 /**
- * Whether a context hands out this function of the driver. Programs that test the pointer and not
- * the version choose their renderer by it, so a context gives only what its version promises.
+ * The function of the driver that a context hands out for a name, null for none. Programs that test
+ * the pointer and not the version choose their renderer by it, so a context gives only what its
+ * version and its extensions promise.
  */
-export function offersEntryPoint(offer: GLContextOffer, name: string): boolean {
-    if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled();
-    return capabilitiesOf(offer).version >= (FUNCTION_VERSIONS.get(name) ?? Infinity);
+export function driverFunction(offer: GLContextOffer, name: string): string | null {
+    if (NEWER_CONTEXT_FUNCTIONS.includes(name)) return newerContextsEnabled() ? name : null;
+    const { version, extensions } = capabilitiesOf(offer);
+    return driverFunctionOf(version, extensions, name);
 }
 
 export function wglExtensionsString(): string {
