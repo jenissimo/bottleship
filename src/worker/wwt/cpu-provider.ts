@@ -1,14 +1,15 @@
 import { BottleShipMachine } from "./machine";
 import type { PeAotStatus } from "./pe-aot-progress";
+import type { PeCallRecorder } from "./pe-call-targets";
 import type { BundlePeAot } from "./pe-aot-layer";
 import { WwtCompiler, type CodeWrites } from "./translator";
 import type { WwtMode } from "./mode";
 import type { WwtWallClock } from "./wall-clock";
 import { sha256Hex } from "../savestate/chunk-store";
 
-export const WWT_ABI11_SHA256 = "878fe4aa3fb310aca55ecdb7a6443f7a5d5870a0b1da62b35912b9ea976e7d2e";
+export const WWT_ABI11_SHA256 = "8901d35758bed307cc417e7e980ea4431f4783785114ec3cd3f9574278517ef8";
 /** The same compiler source built with threads (wwt_abi11_threads.wasm). Empty: there is no such build, translate on one thread. */
-export const WWT_ABI11_THREADS_SHA256: string = "79a208e3eba94fb59aa3e929f69c40fa2eb51175b309ae06e3e7955c93fb25d3";
+export const WWT_ABI11_THREADS_SHA256: string = "edcc507a55ee7ab93ad25f4d6dbb0aa239d878cc53f8a5db7dc57d2757e006f7";
 
 export interface WwtAbi {
     version: number;
@@ -81,7 +82,8 @@ export interface WwtMachine {
     loadPeAot(file: Uint8Array<ArrayBuffer>, name: string, executable: (address: number) => boolean,
         verifyCurrent: () => boolean, profile?: number[], fullImage?: WwtPeImageBounds,
         onStatus?: (status: PeAotStatus) => void, bundle?: BundlePeAot, allowCompile?: boolean | "background",
-        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>): Promise<void>;
+        skipSignal?: AbortSignal, inlineProfile?: Uint8Array<ArrayBuffer>, usualTargets?: Uint8Array<ArrayBuffer>): Promise<void>;
+    recordCalls?(on: boolean): PeCallRecorder | undefined;
     eflags(cpu: number): number;
     run(cpu: number, eip: number): number;
 }

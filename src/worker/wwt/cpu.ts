@@ -12,6 +12,7 @@ import { packMappedPe, readOnlyCodePrefix } from "./pe-aot";
 import { PeAotCompileSkippedError, PeAotCompileTimeoutError } from "./pe-aot-compiler";
 import type { PeAotStatus } from "./pe-aot-progress";
 import type { BundlePeAot } from "./pe-aot-layer";
+import { hostLearnsCalls, peUsualTargets, type PeCallRecorder } from "./pe-call-targets";
 import { PeProfileRecorder, peProfileEntries, peInlineProfile } from "./pe-profile";
 import { peAotCacheStats } from "./pe-aot-cache";
 import { sha256Hex } from "../savestate/chunk-store";
@@ -177,6 +178,7 @@ export class WwtCpu {
     private readonly pageTlb: Uint32Array;
     private managedPageDirectory = 0;
     private profileRecorder?: PeProfileRecorder;
+    private callRecorder?: PeCallRecorder;
     private readonly moduleRanges: Array<{ start: number; end: number; writable: boolean }> = [];
     private readonly peImages: Array<{ name: string; base: number; end: number; digest?: string }> = [];
     private readonly untranslatable = new Set<number>();
@@ -379,6 +381,7 @@ export class WwtCpu {
         this.machine.wallClock?.setRunning(running || !!this.second?.busy);
     }
     dispose(): void {
+        void this.callRecorder?.flush();
         this.second?.dispose();
         this.machine.dispose?.();
     }
@@ -424,6 +427,8 @@ export class WwtCpu {
         this.bundlePeAot = undefined;
         this.profileRecorder?.reset();
         this.profileRecorder = undefined;
+        void this.callRecorder?.flush();
+        this.callRecorder = undefined;
         this.bytes.fill(0, this.cpuStateBase, this.cpuStateBase + PAGE);
         this.invalidatePaging();
         this.managedPageDirectory = 0;
@@ -574,6 +579,7 @@ export class WwtCpu {
 
     stop(): void { this.requestYield(); }
 
+    /** Runs whenever the emulator yields to the host, too often to write down calls. */
     flushPeProfile(): Promise<void> | undefined { return this.profileRecorder?.flush(); }
 
     main_loop(): number {
@@ -594,6 +600,7 @@ export class WwtCpu {
             this.sliceCapped = duration < WWT_SLICE_MS;
             if (this.sliceCapped) this.yieldCauses.timerCappedSlices++;
             this.yieldCauses.slices++;
+            this.callRecorder?.poll(performance.now());
         } else {
             this.sliceDeadline = performance.now() + WWT_SLICE_MS;
         }
@@ -634,6 +641,12 @@ export class WwtCpu {
             __wwtPeAot?: boolean | "learn" | "auto" | string[];
             __wwtPeAotLinkage?: "page-local" | "full";
             __wwtBackgroundDllAot?: boolean;
+            /**
+             * Whether to learn where indirect calls go, whatever the host. false also keeps what was
+             * learned out of new translations, but not those in the cache.
+             */
+            __wwtRecordCalls?: boolean;
+            __wwtPeUsualTargets?: unknown;
         };
         const fast = this.machine.wallClock !== undefined;
         const defaultFast = fast && options.__wwtPeAot === undefined;
@@ -656,6 +669,9 @@ export class WwtCpu {
             // out of the cache key for the current image.
             const profile = defaultFast ? saved.filter(executable) : saved;
             if (this.peAotGeneration !== generation) return;
+            const learnCalls = fast && hasOpfs && (options.__wwtRecordCalls ?? hostLearnsCalls());
+            this.callRecorder ??= this.machine.recordCalls?.(learnCalls);
+            this.callRecorder?.watch(digest, base, base + size);
             const learnOnly = selector === "learn" || (selector === "auto" && !profile.length);
             if (!learnOnly && fast && options.__wwtPeAotLinkage === "page-local") return;
             if (learnOnly || (defaultFast && hasOpfs)) {
@@ -680,6 +696,9 @@ export class WwtCpu {
             } : undefined;
             const canInstall = prefix ? (pc: number) => pc < prefix.end && executable(pc) : executable;
             const inlineProfile = fast ? peInlineProfile(digest, base, size, canInstall) : undefined;
+            const callsKnown = options.__wwtPeUsualTargets || (hasOpfs && options.__wwtRecordCalls !== false);
+            const usualTargets = fast && callsKnown ? await peUsualTargets(digest, base, size, canInstall) : undefined;
+            if (this.peAotGeneration !== generation) return;
             // A busy background compiler can decline a DLL on every launch. Link
             // before LoadLibrary returns unless explicitly testing deferred compilation.
             const build = defaultFast && runtime && options.__wwtBackgroundDllAot === true
@@ -688,7 +707,7 @@ export class WwtCpu {
                 if (this.peAotGeneration !== generation) return false;
                 const fresh = packMappedPe(this.mem8.subarray(base, base + size), file, base);
                 return fresh.length === packed.length && fresh.every((byte, index) => byte === packed[index]);
-            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, build, skipSignal, inlineProfile);
+            }, prefix ? profile.filter(canInstall) : profile, imageBounds, onStatus, bundle, build, skipSignal, inlineProfile, usualTargets);
         } catch (error) {
             if (error instanceof PeAotCompileSkippedError) {
                 onStatus?.({ phase: "fallback", reason: "skipped" });
