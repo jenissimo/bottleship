@@ -590,10 +590,24 @@ describe("opengl32 savestate participant", () => {
         expect(bytes(capture(restored).saved)).toBe(bytes(saved));
     });
 
-    test("the schema is version 7 with a pinned hash", () => {
+    test("a version 7 save bakes its lists again", () => {
         const r = makeRig();
-        expect(r.participant.version).toBe(7);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 7, schemaHash: "ee465be233d41992" });
+        buildScene(r);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as unknown as { context: { displayLists: [number, Record<string, SaveValue>][]; listScratch?: SaveValue } };
+        delete old.context.listScratch;
+        for (const [, list] of old.context.displayLists) list.prebaked = [{ kind: "verts", mode: GL_TRIANGLES, count: 3, flatVerts: "a blob" }];
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 7, schemaHash: "ee465be233d41992" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.displayLists.get(1)).toEqual(r.ctx.displayLists.get(1)!);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 8 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(8);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 8, schemaHash: "db466857e009e4d3" });
     });
 });
 

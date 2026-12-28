@@ -449,6 +449,23 @@ function fillConst4(dst: Float32Array, dstBase: number, count: number, slot: num
     }
 }
 
+/** Attributes that a primitive of a display list takes from the context it runs in. */
+export const enum InheritedAttribute { COLOR = 1, NORMAL = 2, TEXTURE0 = 4, TEXTURE1 = 8, ALL = 15 }
+
+export function attributesWithoutArray(ctx: OpenGLContext): number {
+    const given = (array: GLArrayPointer, bit: number): number => array.enabled && array.address ? 0 : bit;
+    return given(ctx.colorArray, InheritedAttribute.COLOR) | given(ctx.normalArray, InheritedAttribute.NORMAL)
+        | given(ctx.texCoordArrays[0], InheritedAttribute.TEXTURE0) | given(ctx.texCoordArrays[1], InheritedAttribute.TEXTURE1);
+}
+
+export function fillInherited(ctx: OpenGLContext, dst: Float32Array, dstBase: number, count: number, attributes: number): void {
+    const { currentColor: c, currentNormal, currentTexCoord: [t0, t1] } = ctx;
+    if (attributes & InheritedAttribute.COLOR) fillConst4(dst, dstBase, count, SLOT_COLOR, c[0], c[1], c[2], c[3]);
+    if (attributes & InheritedAttribute.NORMAL) fillConst3(dst, dstBase, count, SLOT_NORMAL, currentNormal);
+    if (attributes & InheritedAttribute.TEXTURE0) fillConst2(dst, dstBase, count, SLOT_TC0, t0[0], t0[1]);
+    if (attributes & InheritedAttribute.TEXTURE1) fillConst2(dst, dstBase, count, SLOT_TC1, t1[0], t1[1]);
+}
+
 // ---------------------------------------------------------------------------
 // EXT_compiled_vertex_array
 // ---------------------------------------------------------------------------
@@ -786,6 +803,7 @@ function gatherUnit(
             gatherTexCoord(v, arr, idx, count, dst, dstBase, dstSlot);
         }
     } else {
-        fillConst2(dst, dstBase, count, dstSlot, 0, 0);
+        const current = ctx.currentTexCoord[unit];
+        fillConst2(dst, dstBase, count, dstSlot, current[0], current[1]);
     }
 }

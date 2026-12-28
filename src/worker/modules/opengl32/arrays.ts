@@ -92,6 +92,17 @@ function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, co
     emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
 }
 
+/** The indices of a draw in the index scratch; the pointer is an offset while an element buffer is
+ *  bound. Null when there is nothing to draw. */
+export function elementIndices(ctx: OpenGLContext, count: number, type: number, pointer: number): Uint32Array | null {
+    const buffer = ctx.objects.vertexArray.elementBuffer;
+    const address = buffer ? buffer.address && buffer.address + pointer : pointer;
+    if (count <= 0 || !address) return null;
+    const indices = decodeIndices(guestViews(ctx), address, type, count);
+    if (!indices) ctx.error = GL_INVALID_ENUM;
+    return indices;
+}
+
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
@@ -101,11 +112,6 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         array.pointer = pointer;
         array.buffer = ctx.objects.boundBuffers[ARRAY_BUFFER_SLOT];
         if (previous && previous !== array.buffer) freeIfUnused(ctx, previous);
-    };
-    /** Guest address of the indices: glDrawElements takes an offset while an element buffer is bound. */
-    const indexAddress = (pointer: number): number => {
-        const buffer = ctx.objects.vertexArray.elementBuffer;
-        return buffer ? buffer.address && buffer.address + pointer : pointer;
     };
 
     exports['glVertexPointer'] = (_c, _m, args): number => {
@@ -194,14 +200,9 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
     };
 
     exports['glDrawElements'] = (_c, _m, args): number => {
-        const mode = args[0] >>> 0;
         const count = args[1] | 0;
-        const type = args[2] >>> 0;
-        const indicesPtr = indexAddress(args[3] >>> 0);
-        if (count <= 0 || !indicesPtr) return 0;
-        const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
-        if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        drawClientArrays(ctx, mode, idx, count);
+        const idx = elementIndices(ctx, count, args[2] >>> 0, args[3] >>> 0);
+        if (idx) drawClientArrays(ctx, args[0] >>> 0, idx, count);
         return 0;
     };
 
@@ -212,17 +213,12 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
      * wrong — so the declared range is only validated, never used to bound anything.
      */
     exports['glDrawRangeElements'] = (_c, _m, args): number => {
-        const mode = args[0] >>> 0;
         const start = args[1] >>> 0;
         const end = args[2] >>> 0;
         const count = args[3] | 0;
-        const type = args[4] >>> 0;
-        const indicesPtr = indexAddress(args[5] >>> 0);
         if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
-        if (count <= 0 || !indicesPtr) return 0;
-        const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
-        if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
-        drawClientArrays(ctx, mode, idx, count);
+        const idx = elementIndices(ctx, count, args[4] >>> 0, args[5] >>> 0);
+        if (idx) drawClientArrays(ctx, args[0] >>> 0, idx, count);
         return 0;
     };
 
