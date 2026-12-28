@@ -962,31 +962,20 @@ export class WwtCpu {
         return opcode === 0xc2 ? this.mem8[at + 1] | (this.mem8[at + 2] << 8) : -1;
     }
 
-    /** Exact OUT DX,EAX used by the BottleShip thunk stubs. Leaves that only
-     *  consume integer state can stay in the native WWT register file.
+    /** Exact OUT DX,EAX used by the BottleShip thunk stubs. A handler that needs nothing
+     *  of the host works on the registers of the CPU that called, which may be the second one.
      *  Returns the next guest address, false when declined, null when not a stub. */
     private dispatchIntegerPort(cpu: number, eip: number): number | false | null {
         if (this.mem8[eip] !== 0xef || !this.io.ports[0xb077]?.write32) return null;
         const A = this.machine.abi.cpu;
         const regs = (cpu + A.GPR) >>> 2;
         if ((this.words[regs + 2] & 0xffff) !== 0xb077) return null;
-        const functionId = this.words[regs] >>> 0;
-        if (functionId === 0 || functionId >= 65536) return null;
-        const oldCounter = this.instruction_counter[0];
+        const native = this.wwtHypercall.directInteger;
+        const dispatched = native?.dispatch(native.configAddress, cpu) ?? 0;
+        if (dispatched <= 0) return dispatched < 0 ? false : null;
         const retired = A.RETIRED_INSNS;
-        const nextCounter = ((retired === undefined ? oldCounter : this.cpuWord(cpu, retired)) + 1) >>> 0;
-        this.reg32[0] = functionId;
-        this.reg32[1] = this.words[regs + 1];
-        this.reg32[4] = this.words[regs + 4];
-        this.instruction_counter[0] = nextCounter;
-        const dispatched = this.wwtHypercall.dispatchInteger(functionId);
-        if (!dispatched) {
-            this.instruction_counter[0] = oldCounter;
-            return dispatched;
-        }
-        this.words[regs] = this.reg32[0];
         let next = eip + 1;
-        let counter = nextCounter;
+        let counter = retired === undefined ? this.instruction_counter[0] : this.cpuWord(cpu, retired) >>> 0;
         const pop = this.inlineReturn ? this.returnPop(next) : -1;
         const esp = this.words[regs + 4] >>> 0;
         if (pop >= 0 && esp + 4 <= this.mem8.length) {
