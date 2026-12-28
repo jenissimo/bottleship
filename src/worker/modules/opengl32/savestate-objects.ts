@@ -1,0 +1,266 @@
+/**
+ * Saved form of the objects of a context. References become numbers: a buffer its place in the list,
+ * everything else its GL name. Shaders are saved as text and translated again.
+ */
+
+import type { FieldPolicy } from "../../savestate/participant";
+import type { SaveValue } from "../../savestate/value-codec";
+import type { GLArrayPointer, OpenGLContext } from "./context";
+import type { ShaderStage } from "./glsl";
+import {
+    createVertexArray, useVertexArray, type GLBuffer, type GLFixedArrays, type GLNames, type GLObjects, type GLProgram, type GLShader,
+    type GLVertexArray,
+} from "./objects";
+import { compile, compileUnit, createProgram, link } from "./programs";
+import { restoreUniforms, savedUniforms, type GLExecutable } from "./uniforms";
+
+export const GL_OBJECTS_FIELDS = {
+    buffers: "save",
+    boundBuffers: "save",
+    uniformBuffers: "save",
+    vertexArrays: "save",
+    defaultVertexArray: "save",
+    vertexArray: "save",
+    attributeBits: "save",
+    attributeFloats: "derive",
+    attributeClasses: "save",
+    shaders: "save",
+    program: "save",
+} as const satisfies Record<keyof GLObjects, FieldPolicy>;
+
+/** The bytes are guest memory, which is saved anyway. */
+export const GL_BUFFER_FIELDS = {
+    name: "save",
+    usage: "save",
+    address: "save",
+    size: "save",
+    capacity: "save",
+    version: "derive",
+    mapAccess: "save",
+    mapOffset: "save",
+    mapLength: "save",
+    deleted: "save",
+} as const satisfies Record<keyof GLBuffer, FieldPolicy>;
+
+export const GL_VERTEX_ARRAY_FIELDS = {
+    name: "save",
+    elementBuffer: "save",
+    enabled: "save",
+    normalized: "save",
+    integer: "save",
+    bgra: "save",
+    size: "save",
+    type: "save",
+    stride: "save",
+    pointer: "save",
+    buffers: "save",
+    fixed: "save",
+} as const satisfies Record<keyof GLVertexArray, FieldPolicy>;
+
+export const GL_ARRAY_POINTER_FIELDS = {
+    size: "save",
+    type: "save",
+    stride: "save",
+    pointer: "save",
+    buffer: "save",
+    address: "derive",
+    enabled: "save",
+} as const satisfies Record<keyof GLArrayPointer, FieldPolicy>;
+
+export const GL_SHADER_FIELDS = {
+    kind: "save",
+    name: "save",
+    type: "save",
+    source: "save",
+    unit: "derive",
+    compiledSource: "save",
+    log: "derive",
+    deleted: "save",
+} as const satisfies Record<keyof GLShader, FieldPolicy>;
+
+export const GL_PROGRAM_FIELDS = {
+    kind: "save",
+    name: "save",
+    shaders: "save",
+    attributeLocations: "save",
+    outputLocations: "save",
+    linked: "save",
+    validated: "save",
+    log: "save",
+    executable: "save",
+    deleted: "save",
+} as const satisfies Record<keyof GLProgram, FieldPolicy>;
+
+export const GL_EXECUTABLE_FIELDS = {
+    id: "derive",
+    program: "derive",
+    sources: "save",
+    attributeLocations: "save",
+    outputLocations: "save",
+    uniforms: "derive",
+    locations: "derive",
+    byName: "derive",
+    words: "save",
+    floats: "derive",
+    units: "save",
+    blockBindings: "save",
+    version: "derive",
+    bindingVersion: "derive",
+} as const satisfies Record<keyof GLExecutable, FieldPolicy>;
+
+const fixedList = ({ vertex, normal, color, texCoords }: GLFixedArrays): GLArrayPointer[] => [vertex, normal, color, ...texCoords];
+
+type SavedFixedArray = Pick<GLArrayPointer, "size" | "type" | "stride" | "pointer" | "enabled"> & { buffer: number };
+type SavedBuffer = Pick<GLBuffer, "name" | "usage" | "address" | "size" | "capacity" | "mapAccess" | "mapOffset" | "mapLength" | "deleted">;
+type SavedLocations = [string, number][];
+
+interface SavedVertexArray extends Pick<GLVertexArray, "name" | "enabled" | "normalized" | "integer" | "bgra" | "size" | "type" | "stride" | "pointer"> {
+    elementBuffer: number;
+    buffers: number[];
+    fixed: SavedFixedArray[];
+}
+
+interface SavedProgram extends Pick<GLProgram, "name" | "linked" | "validated" | "log" | "deleted"> {
+    shaders: number[];
+    attributeLocations: SavedLocations;
+    outputLocations: SavedLocations;
+    executable: null | {
+        sources: [ShaderStage, string][];
+        attributeLocations: SavedLocations;
+        outputLocations: SavedLocations;
+        uniforms: [string, Uint32Array][];
+        blockBindings: Int32Array;
+    };
+}
+
+interface SavedObjects {
+    /** Names without an object: of buffers, vertex arrays and shaders. */
+    reserved: [number[], number[], number[]];
+    buffers: SavedBuffer[];
+    boundBuffers: number[];
+    uniformBuffers: [buffer: number, offset: number, size: number][];
+    /** The default one first. */
+    vertexArrays: SavedVertexArray[];
+    vertexArray: number;
+    attributeBits: Uint32Array;
+    attributeClasses: Uint8Array;
+    shaders: (Pick<GLShader, "name" | "type" | "source" | "compiledSource" | "deleted">)[];
+    programs: SavedProgram[];
+    program: number;
+}
+
+export function saveObjects(objects: GLObjects): SaveValue {
+    const vertexArrays = [objects.defaultVertexArray, ...objects.vertexArrays];
+    // A deleted buffer lives on in the vertex arrays that hold it.
+    const buffers = [...new Set([
+        ...objects.buffers,
+        ...vertexArrays.flatMap(({ elementBuffer, buffers, fixed }) => [elementBuffer, ...buffers, ...fixedList(fixed).map(({ buffer }) => buffer)]),
+    ])].filter(buffer => buffer !== null);
+    const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
+    const saved: SavedObjects = {
+        reserved: [objects.buffers.reserved(), objects.vertexArrays.reserved(), objects.shaders.reserved()],
+        buffers: buffers.map(({ version: _, ...buffer }) => buffer),
+        boundBuffers: objects.boundBuffers.map(place),
+        uniformBuffers: objects.uniformBuffers.map(({ buffer, offset, size }) => [place(buffer), offset, size]),
+        vertexArrays: vertexArrays.map(array => ({
+            ...array, elementBuffer: place(array.elementBuffer), buffers: array.buffers.map(place),
+            size: array.size.slice(), type: array.type.slice(), stride: array.stride.slice(), pointer: array.pointer.slice(),
+            fixed: fixedList(array.fixed).map(({ address: _, ...pointer }) => ({ ...pointer, buffer: place(pointer.buffer) })),
+        })),
+        vertexArray: objects.vertexArray.name,
+        attributeBits: objects.attributeBits.slice(),
+        attributeClasses: objects.attributeClasses.slice(),
+        shaders: [...objects.shaders].filter(object => object.kind === "shader")
+            .map(({ name, type, source, compiledSource, deleted }) => ({ name, type, source, compiledSource, deleted })),
+        programs: [...objects.shaders].filter(object => object.kind === "program").map(program => ({
+            name: program.name, linked: program.linked, validated: program.validated, log: program.log, deleted: program.deleted,
+            shaders: program.shaders.map(({ name }) => name),
+            attributeLocations: [...program.attributeLocations], outputLocations: [...program.outputLocations],
+            executable: program.executable && saveExecutable(program.executable),
+        })),
+        program: objects.program?.name ?? 0,
+    };
+    return saved as unknown as SaveValue;
+}
+
+const saveExecutable = (executable: GLExecutable): SavedProgram["executable"] => ({
+    sources: executable.sources.map(([stage, source]) => [stage, source]),
+    attributeLocations: executable.attributeLocations.map(([name, location]) => [name, location]),
+    outputLocations: executable.outputLocations.map(([name, location]) => [name, location]),
+    uniforms: savedUniforms(executable),
+    blockBindings: executable.blockBindings.slice(),
+});
+
+function restoreExecutable(ctx: OpenGLContext, { name }: GLProgram, saved: NonNullable<SavedProgram["executable"]>): GLExecutable {
+    const shaders = saved.sources.map(([stage, source]) => {
+        const { unit, log } = compileUnit(ctx, stage, source);
+        if (!unit) throw new Error(`opengl32: a shader of saved program ${name} does not compile: ${log}`);
+        return { stage, source, unit };
+    });
+    const { executable, log } = link(shaders, new Map(saved.attributeLocations), new Map(saved.outputLocations));
+    if (!executable) throw new Error(`opengl32: saved program ${name} does not link: ${log}`);
+    restoreUniforms(executable, saved.uniforms);
+    executable.blockBindings.set(saved.blockBindings.subarray(0, executable.blockBindings.length));
+    return executable;
+}
+
+/** Into the fresh objects of a reset context, whose offer is already the saved one. */
+export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
+    const saved = value as unknown as SavedObjects;
+    const { objects } = ctx;
+    const buffers = saved.buffers.map((buffer): GLBuffer => ({ ...buffer, version: 1 }));
+    const bufferAt = (place: number): GLBuffer | null => place < 0 ? null : buffers[place];
+    for (const buffer of buffers) if (!buffer.deleted) objects.buffers.set(buffer.name, buffer);
+    saved.boundBuffers.forEach((place, slot) => { objects.boundBuffers[slot] = bufferAt(place); });
+    saved.uniformBuffers.forEach(([place, offset, size], i) => { Object.assign(objects.uniformBuffers[i], { buffer: bufferAt(place), offset, size }); });
+
+    for (const entry of saved.vertexArrays) {
+        const array = entry.name ? createVertexArray(entry.name) : objects.defaultVertexArray;
+        if (entry.name) objects.vertexArrays.set(entry.name, array);
+        array.elementBuffer = bufferAt(entry.elementBuffer);
+        array.enabled = entry.enabled;
+        array.normalized = entry.normalized;
+        array.integer = entry.integer;
+        array.bgra = entry.bgra;
+        array.size.set(entry.size);
+        array.type.set(entry.type);
+        array.stride.set(entry.stride);
+        array.pointer.set(entry.pointer);
+        entry.buffers.forEach((place, i) => { array.buffers[i] = bufferAt(place); });
+        fixedList(array.fixed).forEach((pointer, i) => { Object.assign(pointer, entry.fixed[i], { buffer: bufferAt(entry.fixed[i].buffer) }); });
+    }
+    useVertexArray(ctx, objects.vertexArrays.get(saved.vertexArray) ?? objects.defaultVertexArray);
+    objects.attributeBits.set(saved.attributeBits);
+    objects.attributeClasses.set(saved.attributeClasses);
+
+    for (const { name, type, source, compiledSource, deleted } of saved.shaders) {
+        const shader: GLShader = { kind: "shader", name, type, source: compiledSource, unit: null, compiledSource: "", log: "", deleted };
+        if (compiledSource) compile(ctx, shader);
+        shader.source = source;
+        objects.shaders.set(name, shader);
+    }
+    for (const entry of saved.programs) {
+        const program = createProgram(entry.name);
+        program.shaders = entry.shaders.map(name => objects.shaders.get(name) as GLShader);
+        for (const [name, location] of entry.attributeLocations) program.attributeLocations.set(name, location);
+        for (const [name, location] of entry.outputLocations) program.outputLocations.set(name, location);
+        if (entry.executable) program.executable = restoreExecutable(ctx, program, entry.executable);
+        program.linked = entry.linked;
+        program.validated = entry.validated;
+        program.log = entry.log;
+        program.deleted = entry.deleted;
+        objects.shaders.set(entry.name, program);
+    }
+    const current = objects.shaders.get(saved.program);
+    objects.program = current?.kind === "program" ? current : null;
+    ([objects.buffers, objects.vertexArrays, objects.shaders] as GLNames<unknown>[])
+        .forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
+}
+
+/** Before version 7 there were no objects: the fixed-function arrays were fields of the context. */
+export function objectsOfOldState(objects: GLObjects, context: Readonly<Record<string, SaveValue>>): SaveValue {
+    const saved = saveObjects(objects) as unknown as SavedObjects;
+    const arrays = [context.vertexArray, context.normalArray, context.colorArray, ...context.texCoordArrays as SaveValue[]];
+    saved.vertexArrays[0].fixed = arrays.map(array => ({ ...array as unknown as SavedFixedArray, buffer: -1 }));
+    return saved as unknown as SaveValue;
+}

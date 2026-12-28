@@ -7,7 +7,7 @@ import { gammaService } from "../../core/gamma-service";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
     CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, resetOpenGLContext,
-    type GLArrayPointer, type GLDisplayList, type GLLightState, type GLMatrixStack, type GLPrebakedItem,
+    type GLDisplayList, type GLLightState, type GLMatrixStack, type GLPrebakedItem,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
 import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
@@ -15,6 +15,11 @@ import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMat
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
+import { createGLObjects, type GLObjects } from "./objects";
+import {
+    GL_ARRAY_POINTER_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
+    GL_VERTEX_ARRAY_FIELDS, objectsOfOldState, restoreObjects, saveObjects,
+} from "./savestate-objects";
 
 export const OPENGL_CONTEXT_FIELDS = {
     process: "host",
@@ -23,6 +28,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     presenter: "host",
     drawableDC: "save",
     offer: "save",
+    objects: "save",
     error: "save",
     matrixMode: "save",
     modelviewStack: "save",
@@ -122,10 +128,11 @@ export const OPENGL_CONTEXT_FIELDS = {
     currentColor: "save",
     currentNormal: "save",
     currentTexCoord: "save",
-    vertexArray: "save",
-    normalArray: "save",
-    colorArray: "save",
-    texCoordArrays: "save",
+    // Those of the current vertex array object.
+    vertexArray: "derive",
+    normalArray: "derive",
+    colorArray: "derive",
+    texCoordArrays: "derive",
     cva: "save",
     displayLists: "save",
     nextListId: "save",
@@ -220,14 +227,6 @@ export const GL_MATRIX_STACK_FIELDS = {
     maxDepth: "save",
 } as const satisfies Record<keyof GLMatrixStack, FieldPolicy>;
 
-export const GL_ARRAY_POINTER_FIELDS = {
-    size: "save",
-    type: "save",
-    stride: "save",
-    pointer: "save",
-    enabled: "save",
-} as const satisfies Record<keyof GLArrayPointer, FieldPolicy>;
-
 export const GL_TEXGEN_FIELDS = {
     mode: "save",
     objectPlane: "save",
@@ -303,7 +302,13 @@ export const OPENGL32_SCHEMA = {
     displayList: GL_DISPLAY_LIST_FIELDS,
     light: GL_LIGHT_FIELDS,
     matrixStack: GL_MATRIX_STACK_FIELDS,
+    objects: GL_OBJECTS_FIELDS,
+    buffer: GL_BUFFER_FIELDS,
+    vertexArray: GL_VERTEX_ARRAY_FIELDS,
     arrayPointer: GL_ARRAY_POINTER_FIELDS,
+    shader: GL_SHADER_FIELDS,
+    program: GL_PROGRAM_FIELDS,
+    executable: GL_EXECUTABLE_FIELDS,
     texGen: GL_TEXGEN_FIELDS,
     cva: GL_CVA_FIELDS,
     cvaAttrib: GL_CVA_ATTRIB_FIELDS,
@@ -323,7 +328,13 @@ export function migrateWithoutOffers(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
     const offer = { ...plainContextOffer() } as unknown as SaveValue;
     const contexts = (saved.wgl.contexts as [number, Record<string, SaveValue>][]).map(([hglrc, entry]) => [hglrc, { ...entry, offer }]);
-    return { ...saved, context: { ...saved.context, offer, stringCache: [] }, wgl: { ...saved.wgl, contexts } } as unknown as SaveValue;
+    return migrateWithoutObjects({ ...saved, context: { ...saved.context, offer, stringCache: [] }, wgl: { ...saved.wgl, contexts } } as unknown as SaveValue);
+}
+
+/** Version 6 had nothing but the fixed-function arrays. */
+export function migrateWithoutObjects(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    return { ...saved, context: { ...saved.context, objects: objectsOfOldState(createGLObjects(), saved.context) } } as unknown as SaveValue;
 }
 
 export interface OpenGLRestoreDebt {
@@ -466,10 +477,7 @@ const CONTEXT_ENCODERS: Readonly<Record<string, Encoder>> = {
     textureStack: record(GL_MATRIX_STACK_FIELDS),
     lights: listOf(record(GL_LIGHT_FIELDS)),
     textureUnits: listOf(record(GL_TEXTURE_UNIT_FIELDS)),
-    vertexArray: record(GL_ARRAY_POINTER_FIELDS),
-    normalArray: record(GL_ARRAY_POINTER_FIELDS),
-    colorArray: record(GL_ARRAY_POINTER_FIELDS),
-    texCoordArrays: listOf(record(GL_ARRAY_POINTER_FIELDS)),
+    objects: value => saveObjects(value as GLObjects),
     texGenS: record(GL_TEXGEN_FIELDS),
     texGenT: record(GL_TEXGEN_FIELDS),
     texGenR: record(GL_TEXGEN_FIELDS),
@@ -638,6 +646,7 @@ export function restoreOpenGL(
             case "textures": target[key] = restoreMap(saved, v => restoreTexture(v, blob)); break;
             case "displayLists": target[key] = restoreMap(saved, v => restoreDisplayList(v, blob)); break;
             case "cva": ctx.cva = restoreCva(saved); break;
+            case "objects": restoreObjects(ctx, saved); break;
             case "commands": {
                 const s = saved as Record<string, SaveValue>;
                 const count = s.count as number;

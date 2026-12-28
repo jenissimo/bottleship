@@ -12,6 +12,7 @@ import {
 } from "../../src/worker/modules/opengl32/client-arrays";
 import { VERT_FLOATS, mat4Identity, type OpenGLContext } from "../../src/worker/modules/opengl32/context";
 import { createArrayExports } from "../../src/worker/modules/opengl32/arrays";
+import { createGLObjects } from "../../src/worker/modules/opengl32/objects";
 
 const GL_BYTE = 0x1400;
 const GL_FLOAT = 0x1406;
@@ -37,6 +38,7 @@ function makeCtx(memBytes = 1 << 16) {
     const ident2 = new Float32Array(16); mat4Identity(ident2);
     const ctx = {
         process: { getCurrentMemory: () => mem },
+        objects: createGLObjects(),
         vertexArray: { ...GL_VERTEX_ARRAY_SLOT },
         colorArray: { size: 4, type: GL_UNSIGNED_BYTE, stride: 0, pointer: 0, enabled: false },
         normalArray: { size: 3, type: GL_FLOAT, stride: 0, pointer: 0, enabled: false },

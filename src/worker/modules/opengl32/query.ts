@@ -39,6 +39,7 @@ import {
     GL_TEXTURE_COMPRESSED, GL_TEXTURE_COMPRESSED_IMAGE_SIZE,
 } from "./constants";
 import { GL_CONTEXT_CORE_PROFILE_BIT, capabilitiesOf, extensionsOf } from "./capabilities";
+import { boundObject } from "./objects";
 import { Logger, LogCategory } from "../../core/logger";
 import { GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS } from "./constants";
 
@@ -148,6 +149,11 @@ export function createQueryExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const limit = limits[pname];
         if (limit) {
             writeInts(limit);
+            return 0;
+        }
+        const bound = boundObject(ctx, pname);
+        if (bound !== null) {
+            writeInt(bound);
             return 0;
         }
         if (version >= 30) switch (pname) {

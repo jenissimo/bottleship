@@ -1,5 +1,7 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext } from "./context";
+import { GLArrayPointer, OpenGLContext } from "./context";
+import { ARRAY_BUFFER_SLOT } from "./objects";
+import { freeIfUnused } from "./buffers";
 import { immediateMaterialIndex } from "./lighting";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
@@ -93,18 +95,31 @@ function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, co
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
 
+    /** An array takes the buffer that is bound while its pointer is set. */
+    const point = (array: GLArrayPointer, pointer: number): void => {
+        const previous = array.buffer;
+        array.pointer = pointer;
+        array.buffer = ctx.objects.boundBuffers[ARRAY_BUFFER_SLOT];
+        if (previous && previous !== array.buffer) freeIfUnused(ctx, previous);
+    };
+    /** Guest address of the indices: glDrawElements takes an offset while an element buffer is bound. */
+    const indexAddress = (pointer: number): number => {
+        const buffer = ctx.objects.vertexArray.elementBuffer;
+        return buffer ? buffer.address && buffer.address + pointer : pointer;
+    };
+
     exports['glVertexPointer'] = (_c, _m, args): number => {
         ctx.vertexArray.size = args[0] | 0;
         ctx.vertexArray.type = args[1] >>> 0;
         ctx.vertexArray.stride = args[2] | 0;
-        ctx.vertexArray.pointer = args[3] >>> 0;
+        point(ctx.vertexArray, args[3] >>> 0);
         return 0;
     };
 
     exports['glNormalPointer'] = (_c, _m, args): number => {
         ctx.normalArray.type = args[0] >>> 0;
         ctx.normalArray.stride = args[1] | 0;
-        ctx.normalArray.pointer = args[2] >>> 0;
+        point(ctx.normalArray, args[2] >>> 0);
         ctx.normalArray.size = 3;
         return 0;
     };
@@ -113,7 +128,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         ctx.colorArray.size = args[0] | 0;
         ctx.colorArray.type = args[1] >>> 0;
         ctx.colorArray.stride = args[2] | 0;
-        ctx.colorArray.pointer = args[3] >>> 0;
+        point(ctx.colorArray, args[3] >>> 0);
         return 0;
     };
 
@@ -123,7 +138,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.texCoordArrays[unit].size = args[0] | 0;
             ctx.texCoordArrays[unit].type = args[1] >>> 0;
             ctx.texCoordArrays[unit].stride = args[2] | 0;
-            ctx.texCoordArrays[unit].pointer = args[3] >>> 0;
+            point(ctx.texCoordArrays[unit], args[3] >>> 0);
         }
         return 0;
     };
@@ -182,7 +197,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const mode = args[0] >>> 0;
         const count = args[1] | 0;
         const type = args[2] >>> 0;
-        const indicesPtr = args[3] >>> 0;
+        const indicesPtr = indexAddress(args[3] >>> 0);
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
         if (!idx) { ctx.error = GL_INVALID_ENUM; return 0; }
@@ -202,7 +217,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         const end = args[2] >>> 0;
         const count = args[3] | 0;
         const type = args[4] >>> 0;
-        const indicesPtr = args[5] >>> 0;
+        const indicesPtr = indexAddress(args[5] >>> 0);
         if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
         if (count <= 0 || !indicesPtr) return 0;
         const idx = decodeIndices(guestViews(ctx), indicesPtr, type, count);
@@ -230,7 +245,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         if (tc) {
             tc.enabled = fmt.st > 0;
             if (fmt.st > 0) {
-                tc.size = fmt.st; tc.type = GL_FLOAT; tc.stride = stride; tc.pointer = pointer;
+                tc.size = fmt.st; tc.type = GL_FLOAT; tc.stride = stride; point(tc, pointer);
             }
         }
 
@@ -239,7 +254,7 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.colorArray.size = fmt.sc;
             ctx.colorArray.type = fmt.colorType;
             ctx.colorArray.stride = stride;
-            ctx.colorArray.pointer = pointer + fmt.pc;
+            point(ctx.colorArray, pointer + fmt.pc);
         }
 
         ctx.normalArray.enabled = fmt.hasNormal;
@@ -247,14 +262,14 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
             ctx.normalArray.size = 3;
             ctx.normalArray.type = GL_FLOAT;
             ctx.normalArray.stride = stride;
-            ctx.normalArray.pointer = pointer + fmt.pn;
+            point(ctx.normalArray, pointer + fmt.pn);
         }
 
         ctx.vertexArray.enabled = true;
         ctx.vertexArray.size = fmt.sv;
         ctx.vertexArray.type = GL_FLOAT;
         ctx.vertexArray.stride = stride;
-        ctx.vertexArray.pointer = pointer + fmt.pv;
+        point(ctx.vertexArray, pointer + fmt.pv);
         return 0;
     };
     exports['glEdgeFlagPointer'] = (): number => 0;
