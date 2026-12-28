@@ -527,10 +527,44 @@ describe("opengl32 savestate participant", () => {
         expect(capture(r).saved).toHaveProperty("immediateMaterials", null);
     });
 
-    test("the schema is version 5 with a pinned hash", () => {
+    test("each context keeps what it offers", () => {
+        const flags = globalThis as { __gl32Contexts?: boolean };
+        cleanups.push(() => { delete flags.__gl32Contexts; });
+        flags.__gl32Contexts = true;
         const r = makeRig();
-        expect(r.participant.version).toBe(5);
-        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 5, schemaHash: "2ca1f5508ce65350" });
+        [0x2091, 3, 0x2092, 2, 0].forEach((value, i) => new DataView(r.mem.buffer).setInt32(OUT + i * 4, value, true));
+        const plain = r.call("wglCreateContext", HDC);
+        const newer = r.call("wglCreateContextAttribsARB", HDC, 0, OUT);
+        r.call("wglMakeCurrent", HDC, newer);
+        const { saved, graph } = capture(r);
+        delete flags.__gl32Contexts;
+        const restored = makeRig();
+        restoreInto(restored, saved, graph);
+        expect(restored.ctx.offer).toEqual({ set: "3.2", profile: 1, flags: 0 });
+        restored.call("wglMakeCurrent", HDC, plain);
+        expect(restored.ctx.offer).toEqual({ set: "1.3", profile: 0, flags: 0 });
+    });
+
+    test("a version 5 save becomes a plain context with fresh strings", () => {
+        const r = makeRig();
+        buildScene(r);
+        const { saved, graph } = capture(r);
+        const old = structuredClone(saved) as { context: Record<string, SaveValue>; wgl: { contexts: [number, Record<string, SaveValue>][] } };
+        delete old.context.offer;
+        old.context.stringCache = [[0x1F02, 0x5000]];
+        for (const [, entry] of old.wgl.contexts) delete entry.offer;
+        const migration = savestateParticipants.migrationFor("opengl32", { version: 5, schemaHash: "2ca1f5508ce65350" })!;
+        const restored = makeRig();
+        restoreInto(restored, migration.migrate(old as unknown as SaveValue), graph);
+        expect(restored.ctx.offer).toEqual({ set: "1.3", profile: 0, flags: 0 });
+        expect(restored.ctx.stringCache.size).toBe(0);
+        expect(bytes(capture(restored).saved)).toBe(bytes(saved));
+    });
+
+    test("the schema is version 6 with a pinned hash", () => {
+        const r = makeRig();
+        expect(r.participant.version).toBe(6);
+        expect(savestateParticipants.schemas().opengl32).toEqual({ version: 6, schemaHash: "7d0494a4dff2a740" });
     });
 });
 

@@ -3270,7 +3270,7 @@ const initEmulator = async (canvas: OffscreenCanvas, previousWwt?: WwtEmulator) 
       process.dispatcher.registerModule(rpcrt4.name, rpcrt4.exports);
       process.dispatcher.registerModule(msvfw32.name, msvfw32.exports);
       process.dispatcher.registerModule(glide2x.name, glide2x.exports);
-      process.dispatcher.registerModule(opengl32.name, opengl32.exports);
+      for (const dll of [opengl32.name, ...opengl32.aliases]) process.dispatcher.registerModule(dll, opengl32.exports);
       process.dispatcher.registerModule(glu32.name, glu32.exports);
       process.dispatcher.registerModule(wsock32.name, wsock32.exports);
       process.dispatcher.registerModule(shell32.name, shell32.exports);

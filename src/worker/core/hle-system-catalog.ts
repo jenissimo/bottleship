@@ -160,6 +160,9 @@ export function isVirtualSystemDirectory(normalizedPath: string): boolean {
  */
 export const FORCE_NATIVE_PACKAGE_LOAD = new Set<string>(["galaxy"]);
 
+/** Tables of entry points that no DLL exports: a program gets them from another API only. */
+const MODULES_WITHOUT_DLL: readonly string[] = ["openglicd"];
+
 /**
  * May this module have a synthetic image, i.e. may an HMODULE for it ever exist?
  *
@@ -167,11 +170,11 @@ export const FORCE_NATIVE_PACKAGE_LOAD = new Set<string>(["galaxy"]);
  * VFS advertises the file, and answers no under disabledDlls or native-video mode so the
  * REAL DLL is found instead. Whether an image exists is separate from who is handed its
  * base — LoadLibrary and GetModuleHandle still apply those policies before returning one.
- * The only modules that must never have an image are the forced-native packages, because
- * for them an HLE presence at all is what suppresses the real load.
+ * The modules that must never have an image are the forced-native packages, because for them
+ * an HLE presence at all is what suppresses the real load, and those that are no DLL.
  */
 export function hleModuleMayHaveImage(canonicalName: string): boolean {
-    return !!canonicalName && !FORCE_NATIVE_PACKAGE_LOAD.has(canonicalName);
+    return !!canonicalName && !FORCE_NATIVE_PACKAGE_LOAD.has(canonicalName) && !MODULES_WITHOUT_DLL.includes(canonicalName);
 }
 
 /**

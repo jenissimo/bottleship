@@ -14,6 +14,7 @@ import type { GLCvaAttrib, GLCvaState } from "./client-arrays";
 import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMaterials, type ImmediateMaterialSnapshot } from "./lighting";
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
+import { plainContextOffer } from "./capabilities";
 
 export const OPENGL_CONTEXT_FIELDS = {
     process: "host",
@@ -21,6 +22,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     executor: "host",
     presenter: "host",
     drawableDC: "save",
+    offer: "save",
     error: "save",
     matrixMode: "save",
     modelviewStack: "save",
@@ -265,6 +267,7 @@ export const WGL_STATE_FIELDS = {
 export const WGL_CONTEXT_FIELDS = {
     hdc: "save",
     attached: "save",
+    offer: "save",
 } as const satisfies Record<keyof WglContextEntry, FieldPolicy>;
 
 export const WGL_BINDING_FIELDS = {
@@ -314,6 +317,14 @@ export const OPENGL32_SCHEMA = {
     gamma: stateKeys<OpenGLSavedGammaRamp>({ channels: true, isIdentity: true }),
     state: stateKeys<OpenGLSavedState>({ context: true, wgl: true, glu: true, presenterActive: true, color: true, immediateMaterials: true, gamma: true }),
 };
+
+/** Version 5 knew one kind of context, and kept guest strings by their GL name. */
+export function migrateWithoutOffers(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const offer = { ...plainContextOffer() } as unknown as SaveValue;
+    const contexts = (saved.wgl.contexts as [number, Record<string, SaveValue>][]).map(([hglrc, entry]) => [hglrc, { ...entry, offer }]);
+    return { ...saved, context: { ...saved.context, offer, stringCache: [] }, wgl: { ...saved.wgl, contexts } } as unknown as SaveValue;
+}
 
 export interface OpenGLRestoreDebt {
     executorOwed: boolean;

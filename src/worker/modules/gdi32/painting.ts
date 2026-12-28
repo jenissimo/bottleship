@@ -68,7 +68,7 @@ const PFD_STEREO_DONTCARE = 0x80000000;
 
 const PFD_TYPE_RGBA = 0;
 
-interface WglPixelFormat {
+export interface WglPixelFormat {
     colorBits: number;
     redBits: number; redShift: number;
     greenBits: number; greenShift: number;
@@ -118,6 +118,10 @@ function pixelFormatFlags(fmt: WglPixelFormat): number {
     let flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL;
     if (fmt.doubleBuffer) flags |= PFD_DOUBLEBUFFER | PFD_SWAP_COPY;
     return flags >>> 0;
+}
+
+export function wglPixelFormats(): readonly WglPixelFormat[] {
+    return WGL_PIXEL_FORMATS;
 }
 
 export function getWglPixelFormatCount(): number {
