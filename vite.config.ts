@@ -262,6 +262,45 @@ function copyPublicDirExceptApps(): Plugin {
   };
 }
 
+// Keep the i386 path self-contained for Safari workers. Only the AMD64 PE
+// branch in emulator.worker.ts may need to load a chunk at runtime.
+function splitWin64Worker(): Plugin {
+  const win64 = /[/\\]worker[/\\](?:wwt[/\\]win64|backends[/\\]d3d1x)[/\\]/;
+  let emulator = false;
+  return {
+    name: "split-win64-worker",
+    options(options) {
+      const { input } = options;
+      emulator = typeof input === "string" && /[/\\]src[/\\]worker[/\\]emulator\.worker\.ts$/.test(input);
+      if (emulator) return { ...options, checks: { ...options.checks, ineffectiveDynamicImport: false } };
+    },
+    outputOptions(options) {
+      if (!emulator) return;
+      return {
+        ...options,
+        codeSplitting: {
+          groups: [
+            { name: "win64", test: win64, includeDependenciesRecursively: false },
+            { name: "emulator.worker" },
+          ],
+        },
+      };
+    },
+    generateBundle(_, bundle) {
+      if (!emulator) return;
+      const entry = Object.values(bundle).find(chunk => chunk.type === "chunk" && chunk.isEntry);
+      if (entry?.type !== "chunk" || entry.imports.length || entry.dynamicImports.length !== 1 ||
+          entry.moduleIds.some(id => win64.test(id))) {
+        this.error("Expected a self-contained i386 worker with a single lazy Win64 import");
+      }
+      const lazy = bundle[entry.dynamicImports[0]];
+      if (lazy?.type !== "chunk" || !lazy.moduleIds.some(id => win64.test(id))) {
+        this.error("Missing Win64 worker chunk");
+      }
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __BUILD_SHA__: JSON.stringify(BUILD_SHA),
@@ -280,12 +319,7 @@ export default defineConfig({
   ],
   worker: {
     format: "es",
-    // Safari does not support dynamic import() / chunk-loading inside module
-    // workers — it rejects the first worker chunk load with a misleading
-    // "AbortError: Cross-origin script load denied by CORS policy". Inlining
-    // all dynamic imports collapses the worker into a single file with zero
-    // chunk loads, so there is nothing for Safari to choke on. Chrome is
-    // unaffected. See emulator.worker.ts (await import PageTableManager, etc.).
+    plugins: () => [splitWin64Worker()],
     rollupOptions: {
       output: { codeSplitting: false }
     }

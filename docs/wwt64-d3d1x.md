@@ -65,6 +65,9 @@ guest explicitly. The audio device retains its own real-time buffer pump.
 The [worker](../src/worker/emulator.worker.ts) selects AMD64 from the actual machine
 and PE32+ header after the existing bundle, overlay and registry setup. It stops the
 i386 CPU before starting a [Win64 process](../src/worker/wwt/win64/process.ts).
+The [production build](../vite.config.ts) keeps the i386 worker self-contained.
+Only an AMD64 launch imports the Win64 and D3D1x chunk, so this path requires
+dynamic import support in module workers.
 Pause, resume, first present, durable exit and game switching use the regular worker
 interface. Switching cancels the previous process timer and retires its GPU resources.
 The outgoing process stops accepting file requests and drains admitted operations
@@ -98,7 +101,10 @@ calls, two yields inside guest callbacks, full-width message values and dynamic 
 lookup and release. The implemented message path covers an unfiltered window queue
 and basic window creation. Full USER32 filtering, menus and controls remain open.
 Use `bun tools/harness.ts win64` for full-width registers, the resume address,
-recent imports, module state, COM counts, draws and presents. Fault reporting uses
+recent imports, module state, COM counts, draws and presents. The first rejected
+draw for each API, method and reason emits a COM warning. `com.drawDropReasons`
+counts all occurrences. `com.emptyDraws` counts zero-element draws and empty
+viewports separately. Fault reporting uses
 [AMD64 unwind records](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)
 and a private register copy. The walker reports where it stopped. It does not
 dispatch Windows exception handlers.
