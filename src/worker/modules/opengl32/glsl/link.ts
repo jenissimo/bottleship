@@ -455,7 +455,7 @@ const mark = (input: number, part: "type" | "open" | "close", standard: string):
  * The vertex module for the arrays that feed it. WebGPU converts normalized integers only, so an
  * attribute of plain integers read as float arrives as integers and is converted in the shader.
  */
-export function vertexModuleText(program: LinkedProgram, classes: readonly ComponentClass[]): string {
+export function vertexModuleText(program: Pick<LinkedProgram, "vertex" | "vertexInputs">, classes: readonly ComponentClass[]): string {
     return program.vertex.text.replace(/\/\*(type|open|close)(\d+)\*\/(.*?)\/\*end\*\//g, (_, part: string, at: string, standard: string) => {
         const { scalar, components } = program.vertexInputs[Number(at)];
         const given = classes[Number(at)] ?? scalar;

@@ -70,7 +70,7 @@ export function link(
     return { executable, log };
 }
 
-function relink(program: GLProgram): void {
+function relink(ctx: OpenGLContext, program: GLProgram): void {
     const shaders = program.shaders.flatMap(({ unit, type, compiledSource }) =>
         unit ? [{ unit, stage: SHADER_STAGES[type], source: compiledSource }] : []);
     program.validated = false;
@@ -82,7 +82,9 @@ function relink(program: GLProgram): void {
     const { executable, log } = link(shaders, program.attributeLocations, program.outputLocations);
     program.log = log;
     program.linked = executable !== null;
-    if (executable) program.executable = executable;
+    if (!executable) return;
+    if (program.executable) ctx.frame.dropProgram(program.executable);
+    program.executable = executable;
 }
 
 export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
@@ -105,6 +107,7 @@ export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkIm
     };
     const dropProgram = (program: GLProgram): void => {
         ctx.objects.shaders.delete(program.name);
+        if (program.executable) ctx.frame.dropProgram(program.executable);
         for (const shader of program.shaders.splice(0)) if (shader.deleted) dropShader(shader);
     };
     const parameterQuery = <K extends keyof Kinds>(kind: K, parameters: Readonly<Record<number, (object: Kinds[K]) => number>>): ThunkImplementation =>
@@ -201,7 +204,7 @@ export function createProgramExports(ctx: OpenGLContext): Record<string, ThunkIm
         },
         glLinkProgram: (_c, _m, args) => {
             const program = find(args[0], "program");
-            if (program) relink(program);
+            if (program) relink(ctx, program);
             return 0;
         },
         glUseProgram: (_c, _m, args) => {
