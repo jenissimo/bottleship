@@ -609,7 +609,7 @@ export class HarnessChain {
     hostReplay(samples: unknown, opts?: { deterministic?: boolean }): this { return this.pushTimed("hostReplay", [samples, opts], 0); }
 
     // ── filesystem / registry ──
-    fsRead(path: string): this { return this.push("fsRead", [path]); }
+    fsRead(path: string, opts?: { maxBytes?: number; encoding?: "base64" | "utf8" | "hex" }): this { return this.push("fsRead", [path, opts]); }
     fsWrite(path: string, content: string, opts?: { encoding?: "utf8" | "base64" }): this { return this.push("fsWrite", [path, content, opts]); }
     fsDelete(path: string): this { return this.push("fsDelete", [path]); }
     fsList(path: string): this { return this.push("fsList", [path]); }
