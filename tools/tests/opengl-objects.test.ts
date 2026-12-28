@@ -172,6 +172,15 @@ describe("buffer objects", () => {
         expect(r.readFloats(buffer.address, 4)).toEqual([1, 2, 3, 4]);
         r.call("glDeleteVertexArrays", 1, r.ints([array], NAMES));
         expect(r.freed.length).toBe(1);
+
+        const other = r.buffer(ARRAY, [1]);
+        r.call("glVertexPointer", 4, FLOAT, 0, 0);
+        r.call("glBindVertexArray", r.generate("VertexArrays"));
+        r.call("glDeleteBuffers", 1, r.ints([other], NAMES));
+        expect(r.freed.length).toBe(1);
+        r.call("glBindVertexArray", 0);
+        r.call("glVertexPointer", 4, FLOAT, 0, DATA);
+        expect(r.freed.length).toBe(2);
     });
 
     test("report the ranges bound for uniform blocks", () => {
@@ -398,11 +407,12 @@ describe("programs", () => {
         expect(back("skew", 6)).toEqual([1, 3, 5, 2, 4, 6]);
 
         // More elements than the array has left are ignored; an odd address is as good as any.
-        r.view.setFloat32(DATA + 1, 0, true);
         [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].forEach((value, i) => r.view.setFloat32(DATA + 1 + i * 4, value, true));
         r.call("glUniform4fv", r.location(name, "offsets[1]"), 3, DATA + 1);
         expect(back("offsets[0]", 4)).toEqual([0, 0, 0, 0]);
         expect(back("offsets[2]", 4)).toEqual([5, 6, 7, 8]);
+        // The next one in memory.
+        expect(back("skew", 6)).toEqual([1, 3, 5, 2, 4, 6]);
 
         for (const [setter, value, expected] of [["glUniform1f", bits(-0), 0], ["glUniform1f", bits(0.5), 1], ["glUniform1i", 0, 0], ["glUniform1ui", 4, 1]] as const) {
             r.call(setter, r.location(name, "flip"), value);
@@ -483,9 +493,14 @@ describe("programs", () => {
             r.call("glCompileShader", fragment);
             r.call("glLinkProgram", name);
         };
-        source("void main() { broken }");
-        expect(r.query("glGetProgramiv", name, 0x8B82)).toBe(0);
-        expect(r.context().objects.program!.executable).toBe(before);
+        // One that does not compile, and one that does not fit the vertex shader.
+        for (const text of ["void main() { broken }", FRAGMENT.replace("in vec2 uv", "in vec3 uv").replaceAll("uv)", "uv.xy)")]) {
+            source(text);
+            expect(r.query("glGetProgramiv", name, 0x8B82)).toBe(0);
+            expect(r.query("glGetProgramiv", name, 0x8B84)).toBeGreaterThan(1);
+            expect(r.context().objects.program!.executable).toBe(before);
+        }
+        expect(r.query("glGetShaderiv", fragment, 0x8B81)).toBe(1);
         r.call("glUniform1f", before.byName.get("gain")!.location, bits(3));
         expect(r.error()).toBe(NO_ERROR);
         source(FRAGMENT);
