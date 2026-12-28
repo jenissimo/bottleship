@@ -181,6 +181,35 @@ describe("buffer objects", () => {
         r.call("glBindVertexArray", 0);
         r.call("glVertexPointer", 4, FLOAT, 0, DATA);
         expect(r.freed.length).toBe(2);
+
+        const indices = r.buffer(ELEMENT, [1]);
+        const { address } = r.context().objects.buffers.get(indices)!;
+        r.call("glBindVertexArray", r.generate("VertexArrays"));
+        r.call("glDeleteBuffers", 1, r.ints([indices], NAMES));
+        r.call("glBindVertexArray", 0);
+        r.call("glBindBuffer", ELEMENT, 0);
+        expect(r.freed.slice(2)).toEqual([address]);
+    });
+
+    test("end with the last context, and their guest memory goes back", () => {
+        const r = makeRig();
+        const contexts = [r.call("wglCreateContext", 0xdc), r.call("wglCreateContext", 0xdc)];
+        expect(r.call("wglShareLists", contexts[0], contexts[1])).toBe(1);
+        expect(r.call("wglShareLists", contexts[0], 77)).toBe(0);
+        r.makeCurrent(contexts[0]);
+        r.call("glBindVertexArray", r.generate("VertexArrays"));
+        const addresses = [r.buffer(ARRAY, [1]), r.buffer(ELEMENT, [2])].map(name => r.context().objects.buffers.get(name)!.address);
+        // Held by the vertex array alone.
+        r.call("glVertexPointer", 4, FLOAT, 0, 0);
+        r.call("glBindVertexArray", 0);
+        r.call("glDeleteBuffers", 1, r.ints([1], NAMES));
+
+        r.call("wglDeleteContext", contexts[0]);
+        expect(r.freed).toEqual([]);
+        r.call("wglDeleteContext", contexts[1]);
+        expect(r.freed.toSorted()).toEqual(addresses);
+        expect([...r.context().objects.buffers, ...r.context().objects.vertexArrays]).toEqual([]);
+        expect(r.context().vertexArray).toBe(r.context().objects.defaultVertexArray.fixed.vertex);
     });
 
     test("report the ranges bound for uniform blocks", () => {

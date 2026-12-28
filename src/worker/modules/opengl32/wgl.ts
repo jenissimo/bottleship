@@ -9,6 +9,7 @@ import { guestDrawableSize } from "./drawable";
 import { adoptDrawableExtent } from "./state";
 import { DRIVER_MODULE, offersEntryPoint, plainContextOffer, wglExtensionsString, type GLContextOffer } from "./capabilities";
 import { createWglArbExports } from "./wgl-arb";
+import { releaseObjects } from "./buffers";
 import {
     chooseWglPixelFormat,
     describeWglPixelFormat,
@@ -129,6 +130,7 @@ export function createWglExports(
             // The next context is a new GL state as far as its default rectangles go.
             ctx.viewportFromGuest = false;
             ctx.scissorFromGuest = false;
+            releaseObjects(ctx);
         }
         Logger.log(LogCategory.GDI32, `wglDeleteContext(0x${hglrc.toString(16)}) -> TRUE`);
         return 1;
@@ -179,9 +181,12 @@ export function createWglExports(
     exports['wglGetCurrentContext'] = (): number => state.currentHglrc;
     exports['wglGetCurrentDC'] = (): number => state.currentHdc;
 
+    // All contexts have one state, so lists, textures, buffers and programs are shared anyway; vertex arrays
+    // are too, which WGL does not say.
     exports['wglShareLists'] = (_c, _m, args): number => {
-        Logger.verbose(LogCategory.GDI32, `wglShareLists(0x${(args[0] >>> 0).toString(16)}, 0x${(args[1] >>> 0).toString(16)}) -> TRUE (stub)`);
-        return 1;
+        if (state.contexts.has(args[0] >>> 0) && state.contexts.has(args[1] >>> 0)) return 1;
+        setLastError(6); // ERROR_INVALID_HANDLE
+        return 0;
     };
 
     exports['wglGetProcAddress'] = (_c, _m, args): number => {

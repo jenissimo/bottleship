@@ -2,7 +2,7 @@
 
 import type { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { Mem } from "../../core/memory/mem-accessor";
-import { freeIfUnused } from "./buffers";
+import { freeIfUnused, letGoOf } from "./buffers";
 import { GL_CONTEXT_CORE_PROFILE_BIT } from "./capabilities";
 import { elemSize, guestViews, normScale } from "./client-arrays";
 import {
@@ -167,10 +167,7 @@ export function createVertexArrayExports(ctx: OpenGLContext): Record<string, Thu
                 const array = ctx.objects.vertexArrays.delete(Mem.readUint32(args[1] + i * 4) ?? 0);
                 if (!array) continue;
                 if (ctx.objects.vertexArray === array) useVertexArray(ctx, ctx.objects.defaultVertexArray);
-                const { vertex, normal, color, texCoords } = array.fixed;
-                for (const buffer of [array.elementBuffer, ...array.buffers, ...[vertex, normal, color, ...texCoords].map(({ buffer }) => buffer)]) {
-                    freeIfUnused(ctx, buffer);
-                }
+                letGoOf(ctx, array);
             }
             return 0;
         },

@@ -10,7 +10,7 @@ import {
     GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_OUT_OF_MEMORY, MAX_UNIFORM_BUFFER_BINDINGS, UNIFORM_OFFSET_ALIGNMENT,
 } from "./constants";
 import {
-    BUFFER_TARGETS, fail, UNIFORM_BUFFER_SLOT, writeInts, type GLBuffer, type GLObjects, type GLVertexArray,
+    BUFFER_TARGETS, createGLObjects, fail, UNIFORM_BUFFER_SLOT, useVertexArray, writeInts, type GLBuffer, type GLObjects, type GLVertexArray,
 } from "./objects";
 
 const GL_ELEMENT_ARRAY_BUFFER = 0x8893;
@@ -75,10 +75,8 @@ function resize(ctx: OpenGLContext, buffer: GLBuffer, size: number): boolean {
     return true;
 }
 
-function holds(vertexArray: GLVertexArray, buffer: GLBuffer): boolean {
-    const { vertex, normal, color, texCoords } = vertexArray.fixed;
-    return vertexArray.elementBuffer === buffer || vertexArray.buffers.includes(buffer)
-        || [vertex, normal, color, ...texCoords].some(array => array.buffer === buffer);
+function heldBuffers({ elementBuffer, buffers, fixed: { vertex, normal, color, texCoords } }: GLVertexArray): GLBuffer[] {
+    return [elementBuffer, ...buffers, ...[vertex, normal, color, ...texCoords].map(({ buffer }) => buffer)].filter(buffer => buffer !== null);
 }
 
 function detach(vertexArray: GLVertexArray, buffer: GLBuffer): void {
@@ -92,9 +90,24 @@ function detach(vertexArray: GLVertexArray, buffer: GLBuffer): void {
 export function freeIfUnused(ctx: OpenGLContext, buffer: GLBuffer | null): void {
     if (!buffer?.deleted) return;
     const { vertexArrays, defaultVertexArray } = ctx.objects;
-    if (holds(defaultVertexArray, buffer)) return;
-    for (const vertexArray of vertexArrays) if (holds(vertexArray, buffer)) return;
+    if (heldBuffers(defaultVertexArray).includes(buffer)) return;
+    for (const vertexArray of vertexArrays) if (heldBuffers(vertexArray).includes(buffer)) return;
     freeStorage(ctx, buffer);
+}
+
+/** Frees the buffers that only a deleted vertex array held. */
+export function letGoOf(ctx: OpenGLContext, vertexArray: GLVertexArray): void {
+    for (const buffer of heldBuffers(vertexArray)) freeIfUnused(ctx, buffer);
+}
+
+/** What the last context leaves behind: no object survives it, and their guest memory goes back. */
+export function releaseObjects(ctx: OpenGLContext): void {
+    const { buffers, vertexArrays, defaultVertexArray } = ctx.objects;
+    for (const buffer of new Set([...buffers, ...[defaultVertexArray, ...vertexArrays].flatMap(heldBuffers)])) freeStorage(ctx, buffer);
+    if (ctx.listScratch.address) ctx.process.memory.free(ctx.listScratch.address);
+    ctx.listScratch = { address: 0, size: 0 };
+    ctx.objects = createGLObjects();
+    useVertexArray(ctx, ctx.objects.defaultVertexArray);
 }
 
 function deleteBuffer(ctx: OpenGLContext, name: number): void {
@@ -174,8 +187,13 @@ export function createBufferExports(ctx: OpenGLContext): Record<string, ThunkImp
             const slot = BUFFER_TARGETS.indexOf(target);
             if (slot < 0 && target !== GL_ELEMENT_ARRAY_BUFFER) return fail(ctx, GL_INVALID_ENUM);
             const buffer = named(ctx.objects, args[1] >>> 0);
-            if (slot < 0) ctx.objects.vertexArray.elementBuffer = buffer;
-            else ctx.objects.boundBuffers[slot] = buffer;
+            if (slot >= 0) {
+                ctx.objects.boundBuffers[slot] = buffer;
+                return 0;
+            }
+            const previous = ctx.objects.vertexArray.elementBuffer;
+            ctx.objects.vertexArray.elementBuffer = buffer;
+            if (previous !== buffer) freeIfUnused(ctx, previous);
             return 0;
         },
         glBindBufferBase: (_c, _m, args) => bindUniformBuffer(args[0] >>> 0, args[1] >>> 0, args[2] >>> 0, 0, 0),
