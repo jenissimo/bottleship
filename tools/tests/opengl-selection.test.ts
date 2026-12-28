@@ -123,7 +123,7 @@ describe("OpenGL selection records", () => {
         // This matches the recorded command representation, including cached geometry.
         s.ctx.displayLists.set(1,{commands:[{fn:"glLoadName",args:[23]},{fn:"glBegin",args:[G.GL_TRIANGLES]},
             ...[[-.5,-.5,0],[.5,-.5,0],[0,.5,0]].map(args=>({fn:"glVertex3d",args})),{fn:"glEnd",args:[]}],
-            prebaked:[{kind:"verts",mode:G.GL_TRIANGLES,flatVerts:new Float32Array(3*VERT_FLOATS),count:3}]});
+            prebaked:[{kind:"verts",mode:G.GL_TRIANGLES,flatVerts:new Float32Array(3*VERT_FLOATS),count:3,inherited:0}]});
         s.begin();s.call("glPushName",0);s.call("glCallList",1);expect(s.end()).toBe(1);expect(s.words(4)[3]).toBe(23);
     });
 });

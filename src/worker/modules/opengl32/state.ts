@@ -624,7 +624,7 @@ export function createStateExports(ctx: OpenGLContext): Record<string, ThunkImpl
             const ptr = args[1] >>> 0;
             const mem = getMem();
             switch (pname) {
-                case GL_FOG_MODE: ctx.fogMode = readU32(mem, ptr) | 0; break;
+                case GL_FOG_MODE: ctx.fogMode = readF32(mem, ptr) | 0; break;
                 case GL_FOG_DENSITY: ctx.fogDensity = readF32(mem, ptr); break;
                 case GL_FOG_START: ctx.fogStart = readF32(mem, ptr); break;
                 case GL_FOG_END: ctx.fogEnd = readF32(mem, ptr); break;

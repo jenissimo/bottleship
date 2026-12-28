@@ -1,176 +1,179 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
-import { OpenGLContext, GLDisplayList, GLPrebakedItem, VERT_FLOATS } from "./context";
-import { GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION,
+import { Mem } from "../../core/memory/mem-accessor";
+import { InheritedAttribute, ensureGatherScratch, fillInherited } from "./client-arrays";
+import { OpenGLContext, GLListCommand, GLPrebakedItem, VERT_FLOATS } from "./context";
+import { GL_COMPILE, GL_COMPILE_AND_EXECUTE, GL_INVALID_VALUE, GL_INVALID_OPERATION, GL_OUT_OF_MEMORY, GL_TEXTURE0,
          GL_2_BYTES, GL_3_BYTES, GL_4_BYTES, GL_UNSIGNED_BYTE, GL_SHORT, GL_UNSIGNED_SHORT,
          GL_INT, GL_UNSIGNED_INT, GL_BYTE, GL_FLOAT } from "./constants";
-import { bitsToF32, assembleFlatVerts, emitDrawCommandFromPrebaked } from "./immediate";
+import { assembledVertCount, assembleFlatVerts, bitsToF32, emitDrawCommandFlat, emitDrawCommandFromPrebaked } from "./immediate";
 
-function prebakeDisplayList(
-    ctx: OpenGLContext,
-    commands: Array<{ fn: string; args: number[] }>,
-): GLPrebakedItem[] | null {
-    // A nested list or an in-list enable may turn lighting on after replay starts.
-    // Preserve vertex-time inherited attributes/materials through ordinary replay.
-    if (commands.some(cmd => cmd.fn === 'glCallList' || cmd.fn === 'glCallLists' ||
-        (cmd.fn === 'glEnable' && cmd.args[0] === 0x0b50))) return null;
-    const seq: GLPrebakedItem[] = [];
+const GL_SELECT = 0x1C02;
+const GL_LIGHTING = 0x0B50;
 
-    // Vertex attribute simulation state for baking
-    const bakeColor = new Float32Array([1, 1, 1, 1]);
-    const bakeNormal = new Float32Array([0, 0, 1]);
-    const bakeTexCoord0 = new Float32Array(2);
-    const bakeTexCoord1 = new Float32Array(2);
+/** GL_MAX_LIST_NESTING; a list that calls itself ends here. */
+const MAX_LIST_NESTING = 64;
 
-    let inPrim = false;
-    let primMode = 0;
-    let finalColorCommand: { fn: string; args: number[] } | null = null;
-    const primBuf: number[] = [];
+const ATTRIBUTE = /^gl(Vertex|Color|Normal|TexCoord|MultiTexCoord)([1-4])(ub|us|ui|b|s|i|f|d)(?:ARB)?$/;
 
-    const mem = ctx.process.getCurrentMemory();
-    const dv = new DataView(mem.buffer, mem.byteOffset);
+/** What a normalized component of a type divides by. */
+const COMPONENT_MAX: Readonly<Record<string, number>> = { b: 127, ub: 255, s: 32767, us: 65535, i: 2147483647, ui: 4294967295 };
 
-    function pushVert(x: number, y: number, z: number, w: number): void {
-        primBuf.push(
-            x, y, z, w,
-            bakeColor[0], bakeColor[1], bakeColor[2], bakeColor[3],
-            bakeNormal[0], bakeNormal[1], bakeNormal[2],
-            bakeTexCoord0[0], bakeTexCoord0[1], bakeTexCoord1[0], bakeTexCoord1[1],
-            0, 0, 0, // secondary RGB, computed at replay
-        );
-    }
-
-    const _asmLocal = new Float32Array(65536 * VERT_FLOATS);
-
-    for (const cmd of commands) {
-        const fn = cmd.fn;
-        const args = cmd.args;
-        switch (fn) {
-            // --- Primitive assembly ---
-            case 'glBegin':
-                inPrim = true; primMode = args[0] >>> 0; primBuf.length = 0; break;
-            case 'glEnd': {
-                inPrim = false;
-                const srcCount = primBuf.length / VERT_FLOATS;
-                if (srcCount > 0) {
-                    const src = new Float32Array(primBuf);
-                    const asmCount = assembleFlatVerts(src, srcCount, primMode, _asmLocal);
-                    if (asmCount > 0) {
-                        const flatVerts = new Float32Array(asmCount * VERT_FLOATS);
-                        flatVerts.set(_asmLocal.subarray(0, asmCount * VERT_FLOATS));
-                        seq.push({ kind: 'verts', mode: primMode, flatVerts, count: asmCount });
-                    }
-                }
-                primBuf.length = 0;
-                if (finalColorCommand) {
-                    seq.push({ kind: 'cmd', fn: finalColorCommand.fn, args: finalColorCommand.args });
-                    finalColorCommand = null;
-                }
-                break;
-            }
-            // --- Vertex ---
-            case 'glVertex3f': pushVert(bitsToF32(args[0]), bitsToF32(args[1]), bitsToF32(args[2]), 1); break;
-            case 'glVertex2f': pushVert(bitsToF32(args[0]), bitsToF32(args[1]), 0, 1); break;
-            case 'glVertex4f': pushVert(bitsToF32(args[0]), bitsToF32(args[1]), bitsToF32(args[2]), bitsToF32(args[3])); break;
-            case 'glVertex3fv': { const p = args[0]>>>0; pushVert(dv.getFloat32(p,true), dv.getFloat32(p+4,true), dv.getFloat32(p+8,true), 1); break; }
-            case 'glVertex2fv': { const p = args[0]>>>0; pushVert(dv.getFloat32(p,true), dv.getFloat32(p+4,true), 0, 1); break; }
-            case 'glVertex4fv': { const p = args[0]>>>0; pushVert(dv.getFloat32(p,true), dv.getFloat32(p+4,true), dv.getFloat32(p+8,true), dv.getFloat32(p+12,true)); break; }
-            case 'glVertex3i': pushVert(args[0]|0, args[1]|0, args[2]|0, 1); break;
-            case 'glVertex2i': pushVert(args[0]|0, args[1]|0, 0, 1); break;
-            case 'glVertex4i': pushVert(args[0]|0, args[1]|0, args[2]|0, args[3]|0); break;
-            case 'glVertex3d': pushVert(args[0] as number, args[1] as number, args[2] as number, 1); break;
-            case 'glVertex2d': pushVert(args[0] as number, args[1] as number, 0, 1); break;
-            // --- Normal ---
-            case 'glNormal3f': bakeNormal[0]=bitsToF32(args[0]); bakeNormal[1]=bitsToF32(args[1]); bakeNormal[2]=bitsToF32(args[2]); break;
-            case 'glNormal3fv': { const p = args[0]>>>0; bakeNormal[0]=dv.getFloat32(p,true); bakeNormal[1]=dv.getFloat32(p+4,true); bakeNormal[2]=dv.getFloat32(p+8,true); break; }
-            case 'glNormal3i': bakeNormal[0]=(args[0]|0)/2147483647; bakeNormal[1]=(args[1]|0)/2147483647; bakeNormal[2]=(args[2]|0)/2147483647; break;
-            // --- Color ---
-            case 'glColor3f': bakeColor[0]=bitsToF32(args[0]); bakeColor[1]=bitsToF32(args[1]); bakeColor[2]=bitsToF32(args[2]); bakeColor[3]=1; break;
-            case 'glColor4f': bakeColor[0]=bitsToF32(args[0]); bakeColor[1]=bitsToF32(args[1]); bakeColor[2]=bitsToF32(args[2]); bakeColor[3]=bitsToF32(args[3]); break;
-            case 'glColor3ub': bakeColor[0]=(args[0]&0xFF)/255; bakeColor[1]=(args[1]&0xFF)/255; bakeColor[2]=(args[2]&0xFF)/255; bakeColor[3]=1; break;
-            case 'glColor4ub': bakeColor[0]=(args[0]&0xFF)/255; bakeColor[1]=(args[1]&0xFF)/255; bakeColor[2]=(args[2]&0xFF)/255; bakeColor[3]=(args[3]&0xFF)/255; break;
-            case 'glColor4fv': { const p=args[0]>>>0; bakeColor[0]=dv.getFloat32(p,true); bakeColor[1]=dv.getFloat32(p+4,true); bakeColor[2]=dv.getFloat32(p+8,true); bakeColor[3]=dv.getFloat32(p+12,true); break; }
-            case 'glColor3fv': { const p=args[0]>>>0; bakeColor[0]=dv.getFloat32(p,true); bakeColor[1]=dv.getFloat32(p+4,true); bakeColor[2]=dv.getFloat32(p+8,true); bakeColor[3]=1; break; }
-            case 'glColor4ubv': { const p=args[0]>>>0; const m2=ctx.process.getCurrentMemory(); bakeColor[0]=m2[p]/255; bakeColor[1]=m2[p+1]/255; bakeColor[2]=m2[p+2]/255; bakeColor[3]=m2[p+3]/255; break; }
-            case 'glColor3ubv': { const p=args[0]>>>0; const m2=ctx.process.getCurrentMemory(); bakeColor[0]=m2[p]/255; bakeColor[1]=m2[p+1]/255; bakeColor[2]=m2[p+2]/255; bakeColor[3]=1; break; }
-            // --- TexCoord ---
-            case 'glTexCoord1f': bakeTexCoord0[0]=bitsToF32(args[0]); bakeTexCoord0[1]=0; break;
-            case 'glTexCoord2f': bakeTexCoord0[0]=bitsToF32(args[0]); bakeTexCoord0[1]=bitsToF32(args[1]); break;
-            case 'glTexCoord3f': bakeTexCoord0[0]=bitsToF32(args[0]); bakeTexCoord0[1]=bitsToF32(args[1]); break;
-            case 'glTexCoord4f': bakeTexCoord0[0]=bitsToF32(args[0]); bakeTexCoord0[1]=bitsToF32(args[1]); break;
-            case 'glTexCoord2fv': { const p=args[0]>>>0; bakeTexCoord0[0]=dv.getFloat32(p,true); bakeTexCoord0[1]=dv.getFloat32(p+4,true); break; }
-            case 'glTexCoord2d': bakeTexCoord0[0]=args[0] as number; bakeTexCoord0[1]=args[1] as number; break;
-            // --- Non-vertex commands: emit as 'cmd' for normal replay ---
-            default:
-                if (inPrim) {
-                    // Unknown command inside primitive — can't safely bake
-                    return null;
-                }
-                seq.push({ kind: 'cmd', fn, args });
-                break;
-        }
-        // Preserve post-list current color/CM state without replaying every baked
-        // vertex. Canonical scalar bits also freeze vector arguments at compile time.
-        if (/^glColor[34](f|ub|fv|ubv)$/.test(fn)) {
-            const colorCommand = { fn: 'glColor4f', args: Array.from(new Uint32Array(bakeColor.buffer)) };
-            if (inPrim) finalColorCommand = colorCommand;
-            else seq.push({ kind: 'cmd', ...colorCommand });
-        }
-    }
-
-    return seq;
+function componentValue(arg: number, suffix: string, normalized: boolean): number {
+    if (suffix === "d") return arg;
+    if (suffix === "f") return bitsToF32(arg);
+    const value = suffix === "b" ? (arg << 24) >> 24 : suffix === "s" ? (arg << 16) >> 16
+        : suffix === "ub" ? arg & 0xff : suffix === "us" ? arg & 0xffff : suffix === "ui" ? arg >>> 0 : arg | 0;
+    return normalized ? value / COMPONENT_MAX[suffix] : value;
 }
+
+/**
+ * The primitives of a list as assembled vertices, with the rest of its commands between them.
+ * Null when that cannot give what the commands give one by one.
+ */
+export function prebakeDisplayList(commands: readonly GLListCommand[]): GLPrebakedItem[] | null {
+    // Lit vertices need the material of their own time, and either of these can turn lighting on.
+    if (commands.some(({ fn, args }) => fn === "glCallList" || fn === "glCallLists" || (fn === "glEnable" && args[0] === GL_LIGHTING))) return null;
+
+    const items: GLPrebakedItem[] = [];
+    /** One vertex with the attributes that the list has set so far. */
+    const vertex = new Float32Array(VERT_FLOATS);
+    let known = 0;
+    let mode = -1;
+    let vertices: number[] = [];
+    /** Attributes whose current value the list has changed, but not yet told the context. */
+    const pending = new Map<string, GLListCommand>();
+    const settle = (): void => {
+        for (const command of pending.values()) items.push({ kind: "cmd", ...command });
+        pending.clear();
+    };
+
+    for (const command of commands) {
+        const { fn, args } = command;
+        if (mode >= 0 && fn === "glEnd") {
+            const count = vertices.length / VERT_FLOATS;
+            const flatVerts = new Float32Array(assembledVertCount(mode, count) * VERT_FLOATS);
+            const assembled = assembleFlatVerts(new Float32Array(vertices), count, mode, flatVerts);
+            if (assembled > 0) items.push({ kind: "verts", mode, flatVerts, count: assembled, inherited: InheritedAttribute.ALL & ~known });
+            mode = -1;
+            vertices = [];
+            continue;
+        }
+        const attribute = ATTRIBUTE.exec(fn);
+        if (mode < 0 && (!attribute || attribute[1] === "Vertex")) {
+            if (fn === "glBegin") {
+                if (known !== InheritedAttribute.ALL) settle();
+                mode = args[0] >>> 0;
+                continue;
+            }
+            settle();
+            items.push({ kind: "cmd", ...command });
+            if (fn === "glPopAttrib") known = 0;
+            continue;
+        }
+        if (!attribute) return null;
+
+        const [, family, size, suffix] = attribute;
+        const multi = family === "MultiTexCoord", unit = multi ? args[0] - GL_TEXTURE0 : 0;
+        const normalized = family === "Color" || family === "Normal";
+        const value = (i: number, absent: number): number =>
+            i < Number(size) ? componentValue(args[multi ? i + 1 : i], suffix, normalized) : absent;
+        if (family === "Vertex") {
+            for (let i = 0; i < 4; i++) vertex[i] = value(i, i === 3 ? 1 : 0);
+            vertices.push(...vertex);
+            continue;
+        }
+        pending.set(normalized ? family : `TexCoord${unit}`, command);
+        const bit = family === "Color" ? InheritedAttribute.COLOR : family === "Normal" ? InheritedAttribute.NORMAL
+            : unit === 0 ? InheritedAttribute.TEXTURE0 : unit === 1 ? InheritedAttribute.TEXTURE1 : 0;
+        if (!bit) continue;
+        // The vertices before this one have the value from outside of the list.
+        if (vertices.length > 0 && !(known & bit)) return null;
+        known |= bit;
+        if (family === "Color") for (let i = 0; i < 4; i++) vertex[4 + i] = value(i, 1);
+        else if (family === "Normal") for (let i = 0; i < 3; i++) vertex[8 + i] = value(i, 0);
+        else for (let i = 0; i < 2; i++) vertex[11 + unit * 2 + i] = value(i, 0);
+    }
+    if (mode >= 0) return null;
+    settle();
+    return items;
+}
+
+/** The unpack state that the images of a list are kept in. */
+const PACKED = { unpackAlignment: 1, unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0 };
 
 export function createListExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
+    let depth = 0;
 
-    const replayList = (sysCtx: any, memArg: Uint8Array, list: number): void => {
-        const dl = ctx.displayLists.get(list >>> 0);
-        if (!dl) return;
-
-        // Lighting needs vertex-time materials and inherited current color. Raw replay
-        // preserves those semantics; baked object geometry remains the unlit fast path.
-        if (dl.prebaked && ctx.renderMode !== 0x1c02 /* GL_SELECT: retain original polygons */ && !ctx.enableFlags.has(0x0b50 /* GL_LIGHTING */) &&
-            !dl.commands.some(cmd => cmd.fn === 'glCallList' || cmd.fn === 'glCallLists' ||
-                (cmd.fn === 'glEnable' && cmd.args[0] === 0x0b50))) {
-            // Fast path: use pre-baked vertex data
-            const glModule = ctx.process.getModule("opengl32") as any;
-            const table = glModule?.exports as Record<string, ThunkImplementation> | undefined;
-            const prevReplay = ctx.replayingList;
-            ctx.replayingList = true;
+    /** Puts the data of a command where its handler, which takes guest addresses, finds it. */
+    const lend = (args: number[], data: Uint8Array, pointers: readonly number[]): boolean => {
+        const scratch = ctx.listScratch;
+        if (data.length > scratch.size) {
+            const { memory } = ctx.process;
+            if (scratch.address) memory.free(scratch.address);
+            scratch.address = 0;
+            scratch.size = Math.max(4096, 2 ** Math.ceil(Math.log2(data.length)));
             try {
-                for (const item of dl.prebaked) {
-                    if (item.kind === 'cmd') {
-                        const fn = table?.[item.fn];
-                        if (typeof fn === 'function') fn(sysCtx, memArg, item.args);
-                    } else {
-                        // Pre-baked flat vertex data; apply current transform + texgen at replay time
-                        emitDrawCommandFromPrebaked(ctx, item.mode, item.flatVerts, item.count);
-                    }
-                }
-            } finally {
-                ctx.replayingList = prevReplay;
+                scratch.address = memory.alloc(scratch.size, "HEAP", "rw", 16);
+            } catch { /* reported below, like a full heap */ }
+            if (!scratch.address) {
+                scratch.size = 0;
+                ctx.error = GL_OUT_OF_MEMORY;
+                return false;
             }
-            return;
         }
+        Mem.writeBytes(scratch.address, data);
+        for (let i = 0; i < pointers.length; i += 2) args[pointers[i]] = scratch.address + pointers[i + 1];
+        return true;
+    };
 
-        // Slow path: raw command replay (fallback for lists that couldn't be baked)
-        if (dl.commands.length === 0) return;
+    const drawKept = ([mode, , count, inherited]: number[], vertices: Float32Array): void => {
+        if (inherited) {
+            const scratch = ensureGatherScratch(count);
+            scratch.set(vertices);
+            fillInherited(ctx, scratch, 0, count, inherited);
+            vertices = scratch;
+        }
+        emitDrawCommandFlat(ctx, mode, vertices, count);
+    };
 
-        const glModule = ctx.process.getModule("opengl32") as any;
-        const table = glModule?.exports as Record<string, ThunkImplementation> | undefined;
+    const run = (sysCtx: any, mem: Uint8Array, table: Record<string, ThunkImplementation>, command: GLListCommand): void => {
+        const { args, data, pointers, vertices } = command;
+        if (vertices) { drawKept(args, vertices); return; }
+        const fn = table[command.fn];
+        if (!fn || (data && pointers && !lend(args, data, pointers))) return;
+        if (!command.packed) { fn(sysCtx, mem, args); return; }
+        const { unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows } = ctx;
+        Object.assign(ctx, PACKED);
+        try {
+            fn(sysCtx, mem, args);
+        } finally {
+            Object.assign(ctx, { unpackAlignment, unpackRowLength, unpackSkipPixels, unpackSkipRows });
+        }
+    };
+
+    const replayList = (sysCtx: any, mem: Uint8Array, name: number): void => {
+        const list = ctx.displayLists.get(name >>> 0);
+        if (!list || depth >= MAX_LIST_NESTING) return;
+        const table = (ctx.process.getModule("opengl32") as { exports?: Record<string, ThunkImplementation> } | undefined)?.exports;
         if (!table) return;
 
-        const prevReplay = ctx.replayingList;
+        const outer = ctx.replayingList;
         ctx.replayingList = true;
+        depth++;
         try {
-            for (const cmd of dl.commands) {
-                const fn = table[cmd.fn];
-                if (typeof fn === "function") {
-                    fn(sysCtx, memArg, cmd.args);
+            // Lighting needs the material of each vertex, and selection the primitives as they were given.
+            if (list.prebaked && ctx.renderMode !== GL_SELECT && !ctx.enableFlags.has(GL_LIGHTING)) {
+                for (const item of list.prebaked) {
+                    if (item.kind === "cmd") run(sysCtx, mem, table, item);
+                    else emitDrawCommandFromPrebaked(ctx, item.mode, item.flatVerts, item.count, item.inherited);
                 }
+            } else {
+                for (const command of list.commands) run(sysCtx, mem, table, command);
             }
         } finally {
-            ctx.replayingList = prevReplay;
+            depth--;
+            ctx.replayingList = outer;
         }
     };
 
@@ -205,17 +208,14 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
 
     exports['glEndList'] = (): number => {
         if (ctx.compilingList === null) { ctx.error = GL_INVALID_OPERATION; return 0; }
-        const prebaked = prebakeDisplayList(ctx, ctx.compilingCommands);
-        const dl: GLDisplayList = { commands: ctx.compilingCommands, prebaked };
-        ctx.displayLists.set(ctx.compilingList, dl);
+        ctx.displayLists.set(ctx.compilingList, { commands: ctx.compilingCommands, prebaked: prebakeDisplayList(ctx.compilingCommands) });
         ctx.compilingList = null;
         ctx.compilingCommands = [];
         return 0;
     };
 
     exports['glCallList'] = (_c, _m, args): number => {
-        const list = args[0] >>> 0;
-        replayList(_c, _m, list);
+        replayList(_c, _m, args[0]);
         return 0;
     };
 
@@ -229,6 +229,8 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
         const view = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
         let ptr = listsPtr;
 
+        // All names first: a list may take over the scratch that these names were lent in.
+        const names = new Int32Array(n);
         for (let i = 0; i < n; i++) {
             let name = 0;
             switch (type) {
@@ -276,11 +278,9 @@ export function createListExports(ctx: OpenGLContext): Record<string, ThunkImple
                 default:
                     return 0;
             }
-
-            const listName = (ctx.listBase + name) >>> 0;
-            replayList(_c, _m, listName);
+            names[i] = name;
         }
-
+        for (let i = 0; i < n; i++) replayList(_c, _m, ctx.listBase + names[i]);
         return 0;
     };
 
