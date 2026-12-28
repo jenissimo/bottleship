@@ -289,11 +289,13 @@ function splitWin64Worker(): Plugin {
     generateBundle(_, bundle) {
       if (!emulator) return;
       const entry = Object.values(bundle).find(chunk => chunk.type === "chunk" && chunk.isEntry);
-      if (entry?.type !== "chunk" || entry.imports.length || entry.dynamicImports.length !== 1 ||
-          entry.moduleIds.some(id => win64.test(id))) {
+      if (entry?.type !== "chunk") this.error("Missing emulator worker entry");
+      // Rolldown also lists imports inlined into the entry as self-references.
+      const external = entry.dynamicImports.filter(file => file !== entry.fileName);
+      if (entry.imports.length || external.length !== 1 || entry.moduleIds.some(id => win64.test(id))) {
         this.error("Expected a self-contained i386 worker with a single lazy Win64 import");
       }
-      const lazy = bundle[entry.dynamicImports[0]];
+      const lazy = bundle[external[0]];
       if (lazy?.type !== "chunk" || !lazy.moduleIds.some(id => win64.test(id))) {
         this.error("Missing Win64 worker chunk");
       }
@@ -330,7 +332,6 @@ export default defineConfig({
     // a desktop harness owns :5174). tools/remote-bridge.ts reads the same variable.
     port: Number(process.env.BS_DEV_PORT ?? 5174),
     strictPort: true,
-    ...useSsl ? { https: true } : {},
     hmr: false,
     ...tunnelHosts.length ? { allowedHosts: tunnelHosts } : {},
     proxy: {
@@ -352,7 +353,6 @@ export default defineConfig({
   },
   preview: {
     host: true,
-    ...useSsl ? { https: true } : {},
     headers: coopCoepHeaders
   },
   resolve: {
