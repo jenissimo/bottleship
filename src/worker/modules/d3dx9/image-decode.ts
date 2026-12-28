@@ -5,7 +5,7 @@
 import { System } from '../../core/system';
 import { Logger, LogCategory } from '../../core/logger';
 import type { SurfaceFormat } from '../ddraw/com-objects';
-import { asBlobPart, asArrayBufferView } from '../../../dom-buffer';
+import { asBlobPart } from '../../../dom-buffer';
 import {
     D3DFMT_A1R5G5B5,
     D3DFMT_A4R4G4B4,
@@ -542,11 +542,6 @@ function readTgaColor(data: Uint8Array, offset: number, bpp: number, alphaBits: 
     ];
 }
 
-async function imageBitmapFromRGBA(rgba: Uint8Array, width: number, height: number): Promise<ImageBitmap> {
-    const clamped = new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-    return createImageBitmap(new ImageData(asArrayBufferView(clamped), width, height));
-}
-
 async function rgbaFromImageBitmap(bitmap: ImageBitmap): Promise<Uint8Array> {
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
     const ctx = canvas.getContext('2d');
@@ -601,9 +596,7 @@ export async function decodeImageBytes(data: Uint8Array): Promise<DecodedImage |
             if (!tga) return null;
             width = tga.width;
             height = tga.height;
-            const bitmap = await imageBitmapFromRGBA(tga.rgba, width, height);
-            rgba = await rgbaFromImageBitmap(bitmap);
-            bitmap.close();
+            rgba = tga.rgba;
         }
 
         return {
@@ -618,7 +611,7 @@ export async function decodeImageBytes(data: Uint8Array): Promise<DecodedImage |
     }
 }
 
-export async function loadImageFromVfs(path: string): Promise<DecodedImage | null> {
+export async function readImageFile(path: string): Promise<Uint8Array | null> {
     const vfs = System.getInstance().fileSystem;
     const normalized = path.replace(/\\/g, '/');
     const fh = await vfs.open(normalized, 0x80000000, 3);
@@ -626,8 +619,6 @@ export async function loadImageFromVfs(path: string): Promise<DecodedImage | nul
         Logger.warn(LogCategory.SYSTEM, `d3dx9: file not found "${normalized}"`);
         return null;
     }
-    const size = vfs.getFileSize(normalized);
-    if (size <= 0) return null;
-    const data = await vfs.read(fh, size);
-    return decodeImageBytes(data);
+    const size = vfs.getFileSize(fh.path);
+    return size > 0 ? vfs.read(fh, size) : null;
 }
