@@ -32,6 +32,7 @@ const EXTENSIONS: Readonly<Record<string, Extension>> = {
     GL_ARB_half_float_vertex: { version: 30 },
     GL_ARB_map_buffer_range: { version: 30, functions: "glMapBufferRange glFlushMappedBufferRange" },
     GL_ARB_vertex_array_object: { version: 30, functions: "glBindVertexArray glDeleteVertexArrays glGenVertexArrays glIsVertexArray" },
+    GL_ARB_draw_instanced: { version: 31, functions: "glDrawArraysInstanced glDrawElementsInstanced", suffix: "ARB" },
     GL_ARB_copy_buffer: { version: 31, functions: "glCopyBufferSubData" },
     GL_ARB_uniform_buffer_object: {
         version: 31, limit: 0x8A2F, // GL_MAX_UNIFORM_BUFFER_BINDINGS
