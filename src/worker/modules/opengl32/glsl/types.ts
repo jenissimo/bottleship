@@ -137,6 +137,10 @@ export function containsSampler(type: GlslType): boolean {
     return type.kind === "sampler";
 }
 
+/** A sampler or an array of them: nothing but a name for a texture unit. */
+export const isPureSampler = (type: GlslType): boolean =>
+    type.kind === "sampler" || type.kind === "array" && isPureSampler(type.element);
+
 /** The type of `base[i]`, or null when `base` cannot be indexed. */
 export function elementType(type: GlslType): GlslType | null {
     switch (type.kind) {
