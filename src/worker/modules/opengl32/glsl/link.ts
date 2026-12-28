@@ -95,7 +95,9 @@ const VERTEX_COUNTERPARTS: Readonly<Record<string, { readonly front: string; rea
     gl_Color: { front: "gl_FrontColor", back: "gl_BackColor" },
     gl_SecondaryColor: { front: "gl_FrontSecondaryColor", back: "gl_BackSecondaryColor" },
 };
+/** @transient(a constant table, never written) */
 const FRAGMENT_SYSTEM_INPUTS = new Set(["gl_FragCoord", "gl_FrontFacing", "gl_PointCoord"]);
+/** @transient(a constant table, never written) */
 const VERTEX_SYSTEM_INPUTS = new Set(["gl_VertexID", "gl_InstanceID", "gl_InstanceIDARB"]);
 
 interface Varying { readonly location: number; readonly type: string; readonly attribute: string; readonly write: string; readonly read: string }

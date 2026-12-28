@@ -39,6 +39,7 @@ const NUMBER = /(?:0[xX][0-9a-fA-F]+|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)(?:
 const OPERATOR = /<<=|>>=|<<|>>|<=|>=|==|!=|&&|\|\||\^\^|\+\+|--|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|##|[-+*/%<>=!&|^~?:;,.(){}[\]#]/y;
 
 const DEFAULT_VERSION = 110;
+/** @transient(a constant table, never written) */
 const VERSIONS = new Set([100, 110, 120, 130, 140, 150, 300, 330]);
 
 const token = (

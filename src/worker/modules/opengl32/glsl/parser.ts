@@ -37,8 +37,11 @@ interface Qualifiers {
 const BINARY_LEVELS: readonly (readonly string[])[] = [
     ["||"], ["^^"], ["&&"], ["|"], ["^"], ["&"], ["==", "!="], ["<", ">", "<=", ">="], ["<<", ">>"], ["+", "-"], ["*", "/", "%"],
 ];
+/** @transient(a constant table, never written) */
 const ASSIGNMENTS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]);
+/** @transient(a constant table, never written) */
 const INTERPOLATIONS = new Set(["flat", "smooth", "noperspective"]);
+/** @transient(a constant table, never written) */
 const PRECISIONS = new Set(["highp", "mediump", "lowp"]);
 const SWIZZLE_SETS = ["xyzw", "rgba", "stpq"];
 
