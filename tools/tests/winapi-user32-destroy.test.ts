@@ -1,5 +1,5 @@
 /** The end of a window on both ABIs: DestroyWindow, WM_CLOSE and the end of its thread (src/worker/winapi/user32/destroy.ts). */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { hypercallDataManager } from "../../src/worker/core/cpu/hypercall-data";
 import { System } from "../../src/worker/core/system";
 import { windows as windowTable } from "../../src/worker/modules/user32/shared-state";
@@ -137,14 +137,21 @@ describe("the end of USER32 windows on both ABIs", () => {
 
         test("a popup that was made for a child belongs to the top-level window", () => {
             start();
-            const top = window("top"), child = window("child", { style: WS_CHILD, parent: top }), popup = window("popup", { parent: child });
+            const top = window("top"), popups: number[][] = [];
+            const child: number = window("child", { style: WS_CHILD, parent: top }, ({ message }) => { if (message === WM_DESTROY) popups.push([...windowTable.get(child)!.children]); });
+            const popup = window("popup", { parent: child });
             heard = [];
             destroy(child);
             expect(ends()).toEqual([["child", "DESTROY"], ["child", "NCDESTROY"]]);
+            expect(popups).toEqual([[]]);
             expect(windowTable.get(popup)!.parent).toBe(top);
             expect(windowTable.get(top)!.children).toEqual([popup]);
+            const other = window("other", { style: WS_CHILD, parent: top });
+            window("late", { parent: other });
+            heard = [];
             destroy(top);
-            expect(exists(popup)).toBe(false);
+            expect(ends()).toEqual([["popup", "DESTROY"], ["popup", "NCDESTROY"], ["late", "DESTROY"], ["late", "NCDESTROY"],
+                ["top", "DESTROY"], ["other", "DESTROY"], ["other", "NCDESTROY"], ["top", "NCDESTROY"]]);
         });
 
         test("only a window of the calling thread can be destroyed", async () => {
@@ -192,7 +199,10 @@ describe("the end of USER32 windows on both ABIs", () => {
             const thread = await ownedByAnother(its, child);
             heard = [];
 
+            const posted = spyOn(rig.windows, "postMessage");
             rig.endThread(thread);
+            expect(new Set(posted.mock.calls.map(([hwnd]) => hwnd))).toEqual(new Set([mine]));
+            posted.mockRestore();
             expect([its, child].filter(exists)).toEqual([]);
             expect(windowTable.has(child)).toBe(false);
             expect(heard).toEqual([]);
@@ -202,6 +212,30 @@ describe("the end of USER32 windows on both ABIs", () => {
             expect(heard).toEqual([["mine", "NCACTIVATE"], ["mine", "ACTIVATE"], ["mine", "SETFOCUS"]]);
             expect(exists(popup)).toBe(true);
             expect([windowTable.get(popup)!.parent, rig.windows.getWindow(popup)!.parent]).toEqual([undefined, 0]);
+        });
+
+        test("a hidden active window of a finished thread gives the activation to its owner", async () => {
+            start();
+            const owner = window("owner", { style: SHOWN });
+            window("above", { style: SHOWN });
+            const its = window("its", { parent: owner });
+            rig.call("SetActiveWindow", its);
+            expect([rig.call("GetActiveWindow"), rig.call("IsWindowVisible", its)]).toEqual([its, 0]);
+            rig.endThread(await ownedByAnother(its));
+            expect(rig.call("GetActiveWindow")).toBe(owner);
+        });
+
+        // An AMD64 program presents all of its pixels itself.
+        if (abi === "i386") test("what a window of a finished thread has covered is painted again", async () => {
+            start();
+            let paints = 0;
+            const parent = window("parent", { style: SHOWN }, ({ message }) => { if (message === WM_PAINT) paints++; return undefined; });
+            const its = window("its", { style: WS_CHILD | WS_VISIBLE, parent });
+            pump();
+            paints = 0;
+            rig.endThread(await ownedByAnother(its));
+            pump();
+            expect(paints).toBe(1);
         });
 
         test("nothing is active after the only thread with a window has finished", async () => {

@@ -69,12 +69,10 @@ function* destroy(guest: WindowGuest, window: WindowInfo): Sending {
     const hwnd = window.handle, child = isChild(window);
     if (child && window.parent && !((window.exStyle ?? 0) & WS_EX_NOPARENTNOTIFY)) {
         yield { hwnd: window.parent, message: WM_PARENTNOTIFY, wParam: (WM_DESTROY | (window.controlId ?? 0) << 16) >>> 0, lParam: hwnd };
-        if (!exists(window)) return 1;
     }
     if ((window.style & WS_VISIBLE) !== 0) {
         const hiding = child ? showWindow(guest, hwnd, SW_HIDE) : hide(guest, window);
         if (typeof hiding !== "number") yield* hiding;
-        if (!exists(window)) return 1;
     }
     for (const popup of popupsOf(window)) {
         if (!exists(popup)) continue;
@@ -83,6 +81,7 @@ function* destroy(guest: WindowGuest, window: WindowInfo): Sending {
         else if (popup.pendingDestroy || !isOurs(guest, popup)) give(guest, popup, 0);
         else yield* destroy(guest, popup);
     }
+    // One of the procedures may have done it.
     if (!exists(window)) return 1;
     retire(guest, window);
     yield* tell(guest, window);

@@ -179,10 +179,10 @@ test("a modeless dialog gets the default from DispatchMessage and SendMessage", 
 
 test("a dialog procedure answers through DWLP_MSGRESULT", () => {
     const dialog = open("CreateDialogIndirectParamA");
-    let answered = 0;
+    let answered: number | undefined = 0;
     procedure = (hwnd, message) => {
         if (message !== WM_QUERYOPEN) return 0;
-        call("SetWindowLongA", hwnd, DWLP_MSGRESULT, answered);
+        if (answered !== undefined) call("SetWindowLongA", hwnd, DWLP_MSGRESULT, answered);
         return 1;
     };
     call("ShowWindow", dialog, 2);
@@ -191,4 +191,9 @@ test("a dialog procedure answers through DWLP_MSGRESULT", () => {
     answered = 1;
     call("ShowWindow", dialog, 9);
     expect(minimized(dialog)).toBe(false);
+    // The answer to an earlier message does not count.
+    answered = undefined;
+    call("ShowWindow", dialog, 2);
+    call("ShowWindow", dialog, 9);
+    expect(minimized(dialog)).toBe(true);
 });
