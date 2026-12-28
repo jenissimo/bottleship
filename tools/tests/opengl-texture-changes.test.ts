@@ -11,6 +11,7 @@ import {
 } from "../../src/worker/modules/opengl32/context";
 import { countGLPasses } from "../../src/worker/harness/cmds/gl";
 import { createImmediateExports } from "../../src/worker/modules/opengl32/immediate";
+import { Glu32 } from "../../src/worker/modules/glu32";
 import { createStateExports } from "../../src/worker/modules/opengl32/state";
 import { createTextureExports } from "../../src/worker/modules/opengl32/texture";
 import { isPatch, latestImages } from "../../src/worker/modules/opengl32/texture-changes";
@@ -148,6 +149,18 @@ describe("the list of changes", () => {
         expect(changes.list.map(({ id, at }) => [id, at])).toEqual([[1, 1], [2, 1]]);
         expect(countGLPasses({ count: ctx.commands.count, i32: ctx.commands.i32, textureChanges: [{ at: 1, id: 1, rectangle: true }] }))
             .toEqual({ all: 2, afterRectangles: 1 });
+    });
+
+    test("holds the images of gluBuild2DMipmaps as well", () => {
+        const { bind, changes, ctx, draw, image } = guest(), glu = new Glu32();
+        glu.initialize({ getCurrentMemory: () => ctx.process.getCurrentMemory(), getModule: () => ({ getContext: () => ctx }) } as never);
+        bind(1);
+        image(1, 1, 1);
+        draw(1);
+        ctx.process.getCurrentMemory().fill(2, POINTER, POINTER + 4);
+        glu.exports["gluBuild2DMipmaps"]!(null as never, null as never, [GL.GL_TEXTURE_2D, GL.GL_RGBA, 1, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, POINTER]);
+        expect(changes.list).toMatchObject([{ at: 1, image: true, object: { data: new Uint8Array(4).fill(2) } }]);
+        expect(texels(changes.bases.get(1)!.data)).toEqual([1]);
     });
 
     test("separates draws that would otherwise become one", () => {
