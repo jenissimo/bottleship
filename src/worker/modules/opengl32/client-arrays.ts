@@ -14,10 +14,11 @@
 import {
     OpenGLContext, GLArrayPointer, VERT_FLOATS, mat4Multiply,
 } from "./context";
+import { halfToFloat } from "../../backends/webgpu/shared/gpu-readback";
 import { toPlainGuestMemory } from "../../core/memory/guest-memory";
 import { Logger, LogCategory } from "../../core/logger";
 import {
-    GL_FLOAT, GL_DOUBLE, GL_INT, GL_SHORT, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
+    GL_FLOAT, GL_DOUBLE, GL_HALF_FLOAT, GL_INT, GL_SHORT, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT,
     GL_UNSIGNED_INT, GL_BYTE, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_FOG,
 } from "./constants";
 
@@ -78,14 +79,14 @@ export function guestViews(ctx: OpenGLContext): GuestViews {
 export function elemSize(type: number): number {
     switch (type) {
         case GL_DOUBLE: return 8;
-        case GL_SHORT: case GL_UNSIGNED_SHORT: return 2;
+        case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: return 2;
         case GL_BYTE: case GL_UNSIGNED_BYTE: return 1;
         default: return 4; // GL_FLOAT, GL_INT, GL_UNSIGNED_INT and anything unrecognised
     }
 }
 
 /** One component at a guest address. `type` is loop-invariant at every call site. */
-function readComp(v: GuestViews, addr: number, type: number): number {
+export function readComp(v: GuestViews, addr: number, type: number): number {
     switch (type) {
         case GL_FLOAT: return (v.f32 !== null && (addr & 3) === 0) ? v.f32[addr >>> 2] : v.dv.getFloat32(addr, true);
         case GL_UNSIGNED_BYTE: return v.u8[addr];
@@ -95,6 +96,7 @@ function readComp(v: GuestViews, addr: number, type: number): number {
         case GL_UNSIGNED_INT: return v.dv.getUint32(addr, true);
         case GL_INT: return v.dv.getInt32(addr, true);
         case GL_DOUBLE: return v.dv.getFloat64(addr, true);
+        case GL_HALF_FLOAT: return halfToFloat(v.dv.getUint16(addr, true));
         default: return 0;
     }
 }
@@ -287,6 +289,13 @@ export function decodeIndices(v: GuestViews, ptr: number, type: number, count: n
     _idxMin = count > 0 ? lo : 0;
     _idxMax = count > 0 ? hi : 0;
     return out;
+}
+
+/** Moves the indices of the last decode by `base`, and their range with them. */
+export function moveIndices(count: number, base: number): void {
+    for (let i = 0; i < count; i++) _indexScratch[i] += base;
+    _idxMin += base;
+    _idxMax += base;
 }
 
 /** Indices `first .. first+count-1`, for glDrawArrays / glArrayElement. */

@@ -1,13 +1,14 @@
 import { ThunkImplementation } from "../../core/thunking/thunk-dispatcher";
 import { GLArrayPointer, OpenGLContext } from "./context";
-import { ARRAY_BUFFER_SLOT } from "./objects";
+import { isValidAddress } from "../../core/memory/address-guard";
+import { ARRAY_BUFFER_SLOT, fail } from "./objects";
 import { freeIfUnused } from "./buffers";
 import { immediateMaterialIndex } from "./lighting";
 import {
     emitDrawCommandFlat, arenaReserve, emitArenaDraw, immediateReserveVertex,
 } from "./immediate";
 import {
-    guestViews, decodeIndices, sequentialIndices, gatherVertices, ensureGatherScratch,
+    guestViews, decodeIndices, moveIndices, sequentialIndices, gatherVertices, ensureGatherScratch,
     cvaLock, cvaUnlock, VertexSpace, validateClientArrayRange,
     lastIndexMin, lastIndexMax,
 } from "./client-arrays";
@@ -92,16 +93,77 @@ function drawClientArrays(ctx: OpenGLContext, mode: number, idx: Uint32Array, co
     emitDrawCommandFlat(ctx, mode, scratch, count, space === VertexSpace.CLIP);
 }
 
-/** The indices of a draw in the index scratch; the pointer is an offset while an element buffer is
- *  bound. Null when there is nothing to draw. */
-export function elementIndices(ctx: OpenGLContext, count: number, type: number, pointer: number): Uint32Array | null {
+/** The indices of a draw in the index scratch, `baseVertex` added; the pointer is an offset while an
+ *  element buffer is bound. Null when there is nothing to draw. */
+export function elementIndices(ctx: OpenGLContext, count: number, type: number, pointer: number, baseVertex: number): Uint32Array | null {
     const buffer = ctx.objects.vertexArray.elementBuffer;
     const address = buffer ? buffer.address && buffer.address + pointer : pointer;
     if (count <= 0 || !address) return null;
     const indices = decodeIndices(guestViews(ctx), address, type, count);
     if (!indices) ctx.error = GL_INVALID_ENUM;
+    else if (baseVertex) moveIndices(count, baseVertex);
     return indices;
 }
+
+/** What every draw from arrays comes down to. A display list keeps the draw instead of making it. */
+export interface ArrayDraws {
+    vertices(ctx: OpenGLContext, mode: number, first: number, count: number): void;
+    elements(ctx: OpenGLContext, mode: number, count: number, type: number, pointer: number, baseVertex: number): void;
+}
+
+/** The calls that draw from arrays, without those for instances. */
+export function arrayDrawCalls({ vertices, elements }: ArrayDraws): Record<string, (ctx: OpenGLContext, args: number[]) => void> {
+    /** The declared range is only checked: decoding the indices gives the exact one. */
+    const rangeElements = (ctx: OpenGLContext, args: number[], baseVertex: number): void => {
+        if (args[2] >>> 0 < args[1] >>> 0) ctx.error = GL_INVALID_VALUE;
+        else elements(ctx, args[0] >>> 0, args[3] | 0, args[4] >>> 0, args[5] >>> 0, baseVertex);
+    };
+    /** Whether `draws` values can be read at each of the addresses. */
+    const readable = (ctx: OpenGLContext, draws: number, ...addresses: number[]): boolean => {
+        if (draws <= 0) {
+            if (draws < 0) fail(ctx, GL_INVALID_VALUE);
+            return false;
+        }
+        const { u8 } = guestViews(ctx);
+        if (addresses.every(address => isValidAddress(u8, address, draws * 4, "r"))) return true;
+        fail(ctx, GL_INVALID_OPERATION);
+        return false;
+    };
+    const multiElements = (ctx: OpenGLContext, args: number[], baseVertices: number | null): void => {
+        const mode = args[0] >>> 0, counts = args[1] >>> 0, type = args[2] >>> 0, pointers = args[3] >>> 0, draws = args[4] | 0;
+        if (!readable(ctx, draws, counts, pointers, baseVertices ?? counts)) return;
+        const { dv } = guestViews(ctx);
+        for (let i = 0; i < draws; i++) {
+            const baseVertex = baseVertices === null ? 0 : dv.getInt32(baseVertices + i * 4, true);
+            elements(ctx, mode, dv.getInt32(counts + i * 4, true), type, dv.getUint32(pointers + i * 4, true), baseVertex);
+        }
+    };
+    return {
+        glDrawArrays: (ctx, args) => vertices(ctx, args[0] >>> 0, args[1] | 0, args[2] | 0),
+        glDrawElements: (ctx, args) => elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, 0),
+        glDrawElementsBaseVertex: (ctx, args) => elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, args[4] | 0),
+        glDrawRangeElements: (ctx, args) => rangeElements(ctx, args, 0),
+        glDrawRangeElementsBaseVertex: (ctx, args) => rangeElements(ctx, args, args[6] | 0),
+        glMultiDrawArrays: (ctx, args) => {
+            const mode = args[0] >>> 0, firsts = args[1] >>> 0, counts = args[2] >>> 0, draws = args[3] | 0;
+            if (!readable(ctx, draws, firsts, counts)) return;
+            const { dv } = guestViews(ctx);
+            for (let i = 0; i < draws; i++) vertices(ctx, mode, dv.getInt32(firsts + i * 4, true), dv.getInt32(counts + i * 4, true));
+        },
+        glMultiDrawElements: (ctx, args) => multiElements(ctx, args, null),
+        glMultiDrawElementsBaseVertex: (ctx, args) => multiElements(ctx, args, args[5] >>> 0),
+    };
+}
+
+const DRAWS: ArrayDraws = {
+    vertices(ctx, mode, first, count) {
+        if (count > 0) drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
+    },
+    elements(ctx, mode, count, type, pointer, baseVertex) {
+        const indices = elementIndices(ctx, count, type, pointer, baseVertex);
+        if (indices) drawClientArrays(ctx, mode, indices, count);
+    },
+};
 
 export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImplementation> {
     const exports: Record<string, ThunkImplementation> = {};
@@ -190,35 +252,25 @@ export function createArrayExports(ctx: OpenGLContext): Record<string, ThunkImpl
         return 0;
     };
 
-    exports['glDrawArrays'] = (_c, _m, args): number => {
-        const mode = args[0] >>> 0;
-        const first = args[1] | 0;
-        const count = args[2] | 0;
-        if (count <= 0) return 0;
-        drawClientArrays(ctx, mode, sequentialIndices(first, count), count);
+    for (const [name, draw] of Object.entries(arrayDrawCalls(DRAWS))) {
+        exports[name] = (_c, _m, args): number => { draw(ctx, args); return 0; };
+    }
+
+    /** Draws to repeat; the fixed functions make every instance the same. A display list takes none of them. */
+    const instances = (count: number): number => {
+        if (ctx.compilingList !== null && !ctx.replayingList) return fail(ctx, GL_INVALID_OPERATION);
+        return count < 0 ? fail(ctx, GL_INVALID_VALUE) : count;
+    };
+    exports['glDrawArraysInstanced'] = (_c, _m, args): number => {
+        for (let left = instances(args[3] | 0); left > 0; left--) DRAWS.vertices(ctx, args[0] >>> 0, args[1] | 0, args[2] | 0);
         return 0;
     };
-
-    exports['glDrawElements'] = (_c, _m, args): number => {
-        const count = args[1] | 0;
-        const idx = elementIndices(ctx, count, args[2] >>> 0, args[3] >>> 0);
-        if (idx) drawClientArrays(ctx, args[0] >>> 0, idx, count);
+    exports['glDrawElementsInstanced'] = (_c, _m, args): number => {
+        for (let left = instances(args[4] | 0); left > 0; left--) DRAWS.elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, 0);
         return 0;
     };
-
-    /**
-     * start/end let a driver bound the range it touches without scanning the indices.
-     * We decode the indices into a scratch anyway and get the EXACT [min,max] out of
-     * that pass for free, which is a tighter bound than the declared one and cannot be
-     * wrong — so the declared range is only validated, never used to bound anything.
-     */
-    exports['glDrawRangeElements'] = (_c, _m, args): number => {
-        const start = args[1] >>> 0;
-        const end = args[2] >>> 0;
-        const count = args[3] | 0;
-        if (end < start) { ctx.error = GL_INVALID_VALUE; return 0; }
-        const idx = elementIndices(ctx, count, args[4] >>> 0, args[5] >>> 0);
-        if (idx) drawClientArrays(ctx, args[0] >>> 0, idx, count);
+    exports['glDrawElementsInstancedBaseVertex'] = (_c, _m, args): number => {
+        for (let left = instances(args[4] | 0); left > 0; left--) DRAWS.elements(ctx, args[0] >>> 0, args[1] | 0, args[2] >>> 0, args[3] >>> 0, args[5] | 0);
         return 0;
     };
 

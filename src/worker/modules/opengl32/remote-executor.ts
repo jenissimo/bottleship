@@ -96,7 +96,7 @@ export class OpenGLRemoteExecutor {
             if (old?.gpuVersion === tex.gpuVersion && old.data === tex.data &&
                 old.width === tex.width && old.height === tex.height && old.internalFormat === tex.internalFormat &&
                 old.wrapS === tex.wrapS && old.wrapT === tex.wrapT &&
-                old.minFilter === tex.minFilter && old.magFilter === tex.magFilter) continue;
+                old.minFilter === tex.minFilter && old.magFilter === tex.magFilter && old.maxAnisotropy === tex.maxAnisotropy) continue;
             this.textures.set(id, { ...tex, dirty: false });
             const data = tex.data?.slice() ?? null;
             if (data) transfer.push(data.buffer);

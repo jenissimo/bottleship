@@ -26,6 +26,7 @@ export const GL_OBJECTS_FIELDS = {
     attributeClasses: "save",
     shaders: "save",
     program: "save",
+    fences: "save",
 } as const satisfies Record<keyof GLObjects, FieldPolicy>;
 
 /** The bytes are guest memory, which is saved anyway. */
@@ -134,8 +135,8 @@ interface SavedProgram extends Pick<GLProgram, "name" | "linked" | "validated" |
 }
 
 interface SavedObjects {
-    /** Names without an object: of buffers, vertex arrays and shaders. */
-    reserved: [number[], number[], number[]];
+    /** Names without an object, in the order of `namesOf`. */
+    reserved: number[][];
     buffers: SavedBuffer[];
     boundBuffers: number[];
     uniformBuffers: [buffer: number, offset: number, size: number][];
@@ -149,6 +150,8 @@ interface SavedObjects {
     program: number;
 }
 
+const namesOf = ({ buffers, vertexArrays, shaders, fences }: GLObjects) => [buffers, vertexArrays, shaders, fences] as GLNames<unknown>[];
+
 export function saveObjects(objects: GLObjects): SaveValue {
     const vertexArrays = [objects.defaultVertexArray, ...objects.vertexArrays];
     // A deleted buffer lives on in the vertex arrays that hold it.
@@ -158,7 +161,7 @@ export function saveObjects(objects: GLObjects): SaveValue {
     ])].filter(buffer => buffer !== null);
     const place = (buffer: GLBuffer | null): number => buffer ? buffers.indexOf(buffer) : -1;
     const saved: SavedObjects = {
-        reserved: [objects.buffers.reserved(), objects.vertexArrays.reserved(), objects.shaders.reserved()],
+        reserved: namesOf(objects).map(names => names.reserved()),
         buffers: buffers.map(({ version: _, ...buffer }) => buffer),
         boundBuffers: objects.boundBuffers.map(place),
         uniformBuffers: objects.uniformBuffers.map(({ buffer, offset, size }) => [place(buffer), offset, size]),
@@ -253,8 +256,7 @@ export function restoreObjects(ctx: OpenGLContext, value: SaveValue): void {
     }
     const current = objects.shaders.get(saved.program);
     objects.program = current?.kind === "program" ? current : null;
-    ([objects.buffers, objects.vertexArrays, objects.shaders] as GLNames<unknown>[])
-        .forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
+    namesOf(objects).forEach((names, i) => { for (const name of saved.reserved[i]) names.reserve(name); });
 }
 
 /** Before version 7 there were no objects: the fixed-function arrays were fields of the context. */

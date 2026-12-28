@@ -6,7 +6,7 @@ import { System } from "../../core/system";
 import { gammaService } from "../../core/gamma-service";
 import { createOpenGLExecutor } from "./remote-executor";
 import {
-    CMD_F32, CMD_I32, LEGACY_CMD_F32, VERT_FLOATS, resetOpenGLContext,
+    CMD_F32, CMD_I32, LEGACY_CMD_F32, TEXTURE_UNITS, VERT_FLOATS, createTextureUnit, resetOpenGLContext,
     type GLDisplayList, type GLLightState, type GLMatrixStack,
     type GLTexGenState, type GLTextureObject, type GLTextureUnit, type OpenGLContext,
 } from "./context";
@@ -16,6 +16,7 @@ import { captureImmediateMaterials, restoreImmediateMaterials, resetImmediateMat
 import { resetWglState, type WGLContextBinding, type WglContextEntry, type WglState } from "./wgl";
 import { captureGluState, restoreGluState, type GluQuadric, type GluState } from "../glu32";
 import { plainContextOffer } from "./capabilities";
+import { GL_FUNC_ADD } from "./constants";
 import { createGLObjects, type GLObjects } from "./objects";
 import {
     GL_ARRAY_POINTER_FIELDS, GL_BUFFER_FIELDS, GL_EXECUTABLE_FIELDS, GL_OBJECTS_FIELDS, GL_PROGRAM_FIELDS, GL_SHADER_FIELDS,
@@ -56,6 +57,11 @@ export const OPENGL_CONTEXT_FIELDS = {
     depthMask: "save",
     blendSrc: "save",
     blendDst: "save",
+    blendSrcAlpha: "save",
+    blendDstAlpha: "save",
+    blendEquationRgb: "save",
+    blendEquationAlpha: "save",
+    blendColor: "save",
     alphaFunc: "save",
     alphaRef: "save",
     cullFace: "save",
@@ -158,6 +164,7 @@ export const OPENGL_CONTEXT_FIELDS = {
     stencilZFail: "save",
     stencilZPass: "save",
     stencilWriteMask: "save",
+    stencilBack: "save",
     rasterPosX: "save",
     rasterPosY: "save",
     rasterPosZ: "save",
@@ -186,6 +193,7 @@ export const GL_TEXTURE_FIELDS = {
     wrapT: "save",
     minFilter: "save",
     magFilter: "save",
+    maxAnisotropy: "save",
     dirty: "derive",
     gpuVersion: "save",
 } as const satisfies Record<keyof GLTextureObject, FieldPolicy>;
@@ -343,7 +351,31 @@ export function migrateWithoutObjects(state: SaveValue): SaveValue {
 /** Version 7 kept the baked vertices of the lists, and no data of what their commands point at. */
 export function migrateBakedLists(state: SaveValue): SaveValue {
     const saved = state as unknown as OpenGLSavedState;
-    return { ...saved, context: { ...saved.context, listScratch: { address: 0, size: 0 } } } as unknown as SaveValue;
+    return migrateSharedSides({ ...saved, context: { ...saved.context, listScratch: { address: 0, size: 0 } } } as unknown as SaveValue);
+}
+
+/** Version 8 had one blending for colour and alpha, one stencil for both faces, two texture units, and
+ *  neither fences nor anisotropic textures. */
+export function migrateSharedSides(state: SaveValue): SaveValue {
+    const saved = state as unknown as OpenGLSavedState;
+    const { context } = saved;
+    const units = context.textureUnits as SaveValue[];
+    const objects = context.objects as Record<string, SaveValue>;
+    return {
+        ...saved,
+        context: {
+            ...context,
+            objects: { ...objects, reserved: [...objects.reserved as SaveValue[], []] },
+            textures: (context.textures as [number, Record<string, SaveValue>][]).map(([id, texture]) => [id, { ...texture, maxAnisotropy: 1 }]),
+            textureUnits: [...units, ...Array.from({ length: TEXTURE_UNITS - units.length }, createTextureUnit)],
+            blendSrcAlpha: context.blendSrc, blendDstAlpha: context.blendDst,
+            blendEquationRgb: GL_FUNC_ADD, blendEquationAlpha: GL_FUNC_ADD, blendColor: new Float32Array(4),
+            stencilBack: {
+                func: context.stencilFunc, ref: context.stencilRef, mask: context.stencilMask, fail: context.stencilFail,
+                zFail: context.stencilZFail, zPass: context.stencilZPass, writeMask: context.stencilWriteMask,
+            },
+        },
+    } as unknown as SaveValue;
 }
 
 export interface OpenGLRestoreDebt {
@@ -589,6 +621,7 @@ function restoreTexture(saved: SaveValue, blob: RestoreContext["blob"]): GLTextu
         wrapT: s.wrapT as number,
         minFilter: s.minFilter as number,
         magFilter: s.magFilter as number,
+        maxAnisotropy: s.maxAnisotropy as number,
         dirty: true,
         gpuVersion: s.gpuVersion as number,
     };

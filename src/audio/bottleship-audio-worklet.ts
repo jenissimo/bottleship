@@ -17,7 +17,7 @@ import {
     CTRL_SAMPLE_RATE, CTRL_BITS_PER_SAMPLE, CTRL_BLOCK_ALIGN, CTRL_STATE,
     CTRL_LOOP_MODE, CTRL_VOLUME, CTRL_PAN, CTRL_FREQUENCY, CTRL_DATA_LENGTH,
     CTRL_STOP_REQUESTED, CTRL_FLAGS, CTRL_RESERVED, CTRL_BLOCK_BYTES, CTRL_SLOTS,
-    STATE_PLAYING, FLAG_CIRCULAR, FLAG_STREAMING, FLAG_HOST_HOLD, MIX_HISTORY_FRAMES,
+    STATE_PLAYING, FLAG_CIRCULAR, FLAG_STREAMING, FLAG_HOST_HOLD, FLAG_MATRIX, FLAG_FILTER, MATRIX_CHANNELS, MIX_HISTORY_FRAMES,
     CTRL_3D_POS_X, CTRL_3D_POS_Y, CTRL_3D_POS_Z,
     CTRL_3D_VEL_X, CTRL_3D_VEL_Y, CTRL_3D_VEL_Z,
     CTRL_3D_MIN_DIST, CTRL_3D_MAX_DIST, CTRL_3D_MODE,
@@ -38,6 +38,7 @@ import {
 } from "./audio-ring-buffer";
 import { OUTPUT_ROW, countHeardStart, countRun, countStart, meterBlock } from "./sound-ledger";
 import { spatialize, makeSpatialResult, type SpatialParams } from "./spatializer";
+import { makeSourceShape, mixSource, type SourceShape } from "./source-shape";
 
 /** CTRL_RESERVED under the name this file uses it for: a producer-set seek request. */
 const CTRL_RESET_POSITION = CTRL_RESERVED;
@@ -83,7 +84,7 @@ const LIMIT_K = 1 - LIMIT_T;
 // audio-engine.ts verifies the echo and logs loudly on a mismatch or timeout,
 // because a cache hit that silently skips this whole file is worse than a version
 // bump you forgot: the failure otherwise looks identical to "nothing is wrong".
-const WORKLET_MODULE_VERSION = 15;
+const WORKLET_MODULE_VERSION = 16;
 
 // Discontinuity detector threshold: |s[n]−s[n−1]| above this between adjacent
 // output samples counts as a click/splice candidate.
@@ -169,6 +170,7 @@ type RingBufferSource = {
   /** Frames of fade-in left after a starved stretch: data resumes mid-waveform, and a
    *  step from the silence the starve faded to is a click of its own. */
   fadeIn: number;
+  shape: SourceShape;
 } & MeteredSource;
 
 /** A source's place in the sound ledger; the flags cover the start it is in. */
@@ -177,6 +179,12 @@ type MeteredSource = {
   mixing: boolean;
   heard: boolean;
 };
+
+/** MATRIX_CHANNELS buffers. A literal: V8 gives an array from Array.from() another kind of elements. */
+function makeShapeInput(frames: number): readonly Float32Array[] {
+  const buffer = () => new Float32Array(frames);
+  return Object.freeze([buffer(), buffer(), buffer(), buffer(), buffer(), buffer(), buffer(), buffer()]);
+}
 
 class BottleShipAudioProcessor extends AudioWorkletProcessor {
   private static readonly POSITION_REPORT_FRAMES = 1024;
@@ -223,6 +231,10 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
     relative: false,
   };
   private spatialOut = makeSpatialResult();
+
+  // Where a source with a matrix or a filter is resampled to. Frozen, as the browser's list of
+  // output channels is, so that the mixer loop sees one kind of array.
+  private shapeInput = makeShapeInput(128);
 
   // Signal-stats SAB (global singleton; worklet is the only counter writer)
   private statsCtrl: Int32Array | null = null;
@@ -290,6 +302,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           position: 0,
           loopsCompleted: 0,
           fadeIn: 0,
+          shape: makeSourceShape(),
           ledgerRow: msg.row ?? 0,
           mixing: false,
           heard: false,
@@ -607,6 +620,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
       const state = Atomics.load(ctrl, CTRL_STATE);
       if (state !== STATE_PLAYING) {
         rb.mixing = false;
+        rb.shape.playing = false;
         continue;
       }
       activeRing++;
@@ -795,6 +809,22 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
 
       if (ledger) this.beginMeter(ledger, rb, output);
 
+      // A source with a matrix or a filter goes through the loop with a gain of 1 into buffers
+      // of its own, and from there to the output. Any other goes straight to the output.
+      const shaped = (flags & (FLAG_MATRIX | FLAG_FILTER)) !== 0;
+      const shapeLeft = leftGain, shapeRight = rightGain;
+      let target: readonly Float32Array[] = output, targetChannels = outChannels;
+      if (shaped) {
+        if (this.shapeInput[0].length < frames) {
+          this.shapeInput = makeShapeInput(frames);
+        }
+        target = this.shapeInput;
+        targetChannels = Math.min(channels, MATRIX_CHANNELS);
+        for (let ch = 0; ch < targetChannels; ch++) target[ch].fill(0);
+        leftGain = 1;
+        rightGain = 1;
+      }
+
       // A looping dsound buffer whose guest stopped refilling it keeps mixing the stale
       // ring — that is the documented looping behavior: DirectSound tracks only the play
       // and write cursors and has no notion of how far the app has written, so there is
@@ -854,12 +884,13 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
             // Concealment: ramp the last contributed sample to zero over a short
             // window instead of a hard step to silence (which clicks). When the
             // block is starved from frame 0, concealLast* is 0 → plain silence.
-            if (CONCEAL_FADE_FRAMES > 0 && (concealLast0 !== 0 || concealLast1 !== 0)) {
+            if (CONCEAL_FADE_FRAMES > 0 && (concealLast0 !== 0 || concealLast1 !== 0 || targetChannels > 2)) {
               const fade = Math.min(frames - i, CONCEAL_FADE_FRAMES);
               for (let f = 0; f < fade; f++) {
                 const g = 1 - (f + 1) / fade;
-                output[0][i + f] += concealLast0 * g;
-                if (outChannels > 1) output[1][i + f] += concealLast1 * g;
+                target[0][i + f] += concealLast0 * g;
+                if (targetChannels > 1) target[1][i + f] += concealLast1 * g;
+                for (let ch = 2; ch < targetChannels; ch++) target[ch][i + f] += i > 0 ? target[ch][i - 1] * g : 0;
               }
             }
             break;
@@ -887,7 +918,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           }
         }
 
-        for (let ch = 0; ch < outChannels; ch++) {
+        for (let ch = 0; ch < targetChannels; ch++) {
           const srcCh = Math.min(ch, channels - 1);
           let sample: number;
           if (sincMode === SINC_INTERIOR && (fastRead === 2 || fastRead === 3)) {
@@ -953,7 +984,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
             sample = s0 * (1 - frac) + s1 * frac;
           }
           let gain: number;
-          if (outChannels >= 2) {
+          if (targetChannels >= 2) {
             gain = ch === 0 ? leftGain : rightGain;
           } else {
             gain = (leftGain + rightGain) * 0.5;
@@ -961,7 +992,7 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
           const contrib = fadeIn > 0 ? sample * gain * (1 - fadeIn / CONCEAL_FADE_FRAMES) : sample * gain;
           const ca = contrib < 0 ? -contrib : contrib;
           if (ca > srcPeak) srcPeak = ca;
-          output[ch][i] += contrib;
+          target[ch][i] += contrib;
           if (ch === 0) concealLast0 = contrib; else if (ch === 1) concealLast1 = contrib;
         }
 
@@ -969,6 +1000,9 @@ class BottleShipAudioProcessor extends AudioWorkletProcessor {
         // A resampling step can cross WRITE_CURSOR without ever landing on it.
         pos += streamingHold ? Math.min(rate, availableFrames - frac) : rate;
       }
+
+      if (shaped) srcPeak = mixSource(ctrl, flags, rb.shape, target, targetChannels, shapeLeft, shapeRight, output, frames, sampleRate);
+      else rb.shape.playing = false;
 
       if (ledger) this.endMeter(ledger, rb, output);
       if (!alive) rb.mixing = false;
