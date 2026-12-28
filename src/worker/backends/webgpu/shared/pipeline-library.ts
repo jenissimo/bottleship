@@ -9,7 +9,7 @@
  *
  * Attached to a device, the library remembers the descriptor of every pipeline built on it (WGSL,
  * layouts, fixed state). In the next session it builds those pipelines with
- * createRenderPipelineAsync, a few at a time and in the order the title last needed them, and a
+ * createRenderPipelineAsync, several at a time and in the order the title last needed them, and a
  * synchronous request for one of them is answered with the finished object. A request it cannot
  * answer goes to the device unchanged, so the library decides only when a pipeline is compiled,
  * never which one. While the device builds one of those the library starts none of its own.
@@ -26,11 +26,11 @@ import {
     predatesSources, sessionFrame, textFrame, usedFrame, type DeviceRole, type LibraryImage, type LibraryPipeline, type LibraryStore,
     type PipelineSource, type PipelineSpec,
 } from "./pipeline-library-file";
+import { BuildWidth } from "./build-width";
 import { RecentModules } from "./shader-modules";
 
-/** Builds in flight. The driver takes them one by one, and a synchronous build waits for those
- *  ahead of it, so more would only make that wait longer. */
-const MAX_IN_FLIGHT = 2;
+/** How far the library looks past pipelines whose shaders are being built. */
+const MAX_PASSED_OVER = 64;
 const KEEP_SESSIONS = 16;
 const MAX_PIPELINES = 4096;
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
@@ -60,6 +60,9 @@ export interface SourceMaker {
     rest(): void;
 }
 
+/** A known pipeline whose turn it is. */
+interface Due { key: string; spec: PipelineSpec | PipelineSource; shaders: string }
+
 type DeviceCalls = Pick<GPUDevice, "createShaderModule" | "createBindGroupLayout" | "createPipelineLayout"
     | "createRenderPipeline" | "createRenderPipelineAsync" | "pushErrorScope" | "popErrorScope">;
 
@@ -69,6 +72,9 @@ export interface PipelineLibraryStats {
     known: number;
     /** Those only the bundle knew. */
     bundled: number;
+    /** How many are built at a time, and what a new shader took at the widths tried before. */
+    width: number;
+    widths: ReadonlyArray<readonly [width: number, ms: number]>;
     built: number;
     failed: number;
     waiting: number;
@@ -89,7 +95,7 @@ export interface PipelineLibraryStats {
 const NO_LOG: Promise<Uint8Array | null> = Promise.resolve(null);
 
 const emptyStats = (): PipelineLibraryStats => ({
-    title: null, known: 0, bundled: 0, built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
+    title: null, known: 0, bundled: 0, width: 0, widths: [], built: 0, failed: 0, waiting: 0, buildMs: 0, makeMs: 0, ready: 0, late: 0, fresh: 0, outdated: 0,
     logBytes: 0, writeErrors: 0,
 });
 
@@ -114,10 +120,16 @@ export class PipelineLibrary {
 
     private device: DeviceCalls | null = null;
     private next = 0;
-    private inFlight = 0;
+    private readonly width: BuildWidth;
+    /** The shaders of the builds in flight. The driver knows them only when a build has ended, so another
+     *  pipeline of the same ones, with other fixed state, waits here and then costs next to nothing. */
+    private building = new Set<string>();
+    private passedOver: Due[] = [];
     /** The title's own builds that the device is at. */
     private awaited = 0;
-    private specOf: (desc: GPURenderPipelineDescriptor) => string | null = () => null;
+    private textsOf: (desc: GPURenderPipelineDescriptor) => DescriptorTexts | null = () => null;
+    /** The shaders this device has compiled, by stage and text. */
+    private compiled = new Set<string>();
     /** By the key of the descriptor. */
     private built = new Map<string, GPURenderPipeline>();
     private requested = new Set<string>();
@@ -134,6 +146,10 @@ export class PipelineLibrary {
     private sessionWritten = false;
     private timer: ReturnType<typeof setTimeout> | undefined;
     private writes: Promise<void> = Promise.resolve();
+
+    constructor(processors = globalThis.navigator?.hardwareConcurrency ?? 0) {
+        this.width = new BuildWidth(processors);
+    }
 
     /** Route `device`'s pipeline creation through the library. A replacement device starts over. */
     attach(device: GPUDevice): void {
@@ -175,10 +191,7 @@ export class PipelineLibrary {
             const texts = this.title === null || this.device !== calls ? null : textsOf(desc);
             return texts && this.request(desc, texts);
         };
-        this.specOf = (desc) => {
-            const texts = textsOf(desc);
-            return texts && pipelineSpec(desc, texts);
-        };
+        this.textsOf = textsOf;
         device.createRenderPipeline = (desc) => request(desc) ?? calls.createRenderPipeline(desc);
         device.createRenderPipelineAsync = async (desc) => {
             const ready = request(desc);
@@ -193,6 +206,7 @@ export class PipelineLibrary {
         };
 
         this.device = calls;
+        this.compiled.clear();
         this.built.clear();
         this.requested.clear();
         this.sourceOf.clear();
@@ -202,6 +216,7 @@ export class PipelineLibrary {
         for (const maker of this.makers.values()) maker.rest();
         this.idle.clear();
         this.queue = [...this.pipelines.keys()];
+        this.passedOver = [];
         this.next = 0;
         this.pump();
     }
@@ -284,6 +299,7 @@ export class PipelineLibrary {
         this.sourceOf.clear();
         this.asked = 0;
         this.queue = [];
+        this.passedOver = [];
         this.next = 0;
         const from = this.store;
         const log = await from?.read().catch(() => null);
@@ -302,7 +318,8 @@ export class PipelineLibrary {
     }
 
     getStats(): PipelineLibraryStats {
-        return { ...this.stats, waiting: this.queue.length - this.next + this.inFlight };
+        const waiting = this.queue.length - this.next + this.passedOver.length + this.building.size;
+        return { ...this.stats, width: this.width.value, widths: this.width.tried, waiting };
     }
 
     /** Append what this session added. Runs by itself a few seconds after a new pipeline. */
@@ -337,6 +354,7 @@ export class PipelineLibrary {
         const name = first !== undefined && this.pipelines.has(first) ? first : source ? contentKey(named) : key;
         if (source) this.sourceOf.set(key, name);
         const ready = this.built.get(key) ?? null;
+        if (!ready) for (const stage of stagesOf(texts[1].key, texts[2]?.key)) this.compiled.add(stage);
         if (!this.requested.has(key)) {
             this.requested.add(key).add(name);
             this.asked++;
@@ -355,6 +373,7 @@ export class PipelineLibrary {
     private giveUpUnused(): void {
         this.gaveUp = true;
         this.queue = [];
+        this.passedOver = [];
         this.next = 0;
         this.idle.clear();
         for (const key of this.pipelines.keys()) {
@@ -392,7 +411,25 @@ export class PipelineLibrary {
     private pump(): void {
         const device = this.device;
         if (!device || this.title === null || this.awaited > 0) return;
-        while (this.inFlight < MAX_IN_FLIGHT && this.next < this.queue.length) {
+        while (this.building.size < this.width.value) {
+            const due = this.takeDue();
+            if (!due) break;
+            this.building.add(due.shaders);
+            void this.prebuild(device, due.key, due.spec, this.stats).finally(() => { this.building.delete(due.shaders); this.pump(); });
+        }
+        if (this.building.size === 0) {
+            this.modulesByKey.clear();
+            this.layoutsByKey.clear();
+            for (const maker of this.makers.values()) maker.rest();
+        }
+    }
+
+    /** The next pipeline whose shaders nobody is building. */
+    private takeDue(): Due | null {
+        this.passedOver = this.passedOver.filter(({ key }) => !this.requested.has(key));
+        const free = this.passedOver.findIndex(({ shaders }) => !this.building.has(shaders));
+        if (free >= 0) return this.passedOver.splice(free, 1)[0]!;
+        while (this.next < this.queue.length && this.passedOver.length < MAX_PASSED_OVER) {
             const key = this.queue[this.next++]!;
             if (this.requested.has(key)) continue;
             const spec = JSON.parse(this.pipelines.get(key)!.spec) as PipelineSpec | PipelineSource;
@@ -402,14 +439,11 @@ export class PipelineLibrary {
                 else this.idle.set(spec.api, [key]);
                 continue;
             }
-            this.inFlight++;
-            void this.prebuild(device, key, spec, this.stats).finally(() => { this.inFlight--; this.pump(); });
+            const shaders = `${"api" in spec ? spec.program : ""}/${spec.vertex}/${spec.fragment}`, due = { key, spec, shaders };
+            if (!this.building.has(due.shaders)) return due;
+            this.passedOver.push(due);
         }
-        if (this.inFlight === 0) {
-            this.modulesByKey.clear();
-            this.layoutsByKey.clear();
-            for (const maker of this.makers.values()) maker.rest();
-        }
+        return null;
     }
 
     private async prebuild(device: DeviceCalls, key: string, spec: PipelineSpec | PipelineSource, stats: PipelineLibraryStats): Promise<void> {
@@ -417,20 +451,27 @@ export class PipelineLibrary {
             const stale = (): boolean => this.device !== device || stats !== this.stats || this.requested.has(key);
             const desc = "api" in spec ? await this.fromSource(device, spec, stats, stale) : await this.fromSpec(device, spec);
             if (!desc || stale()) return;
+            let stages: string[];
             if ("api" in spec) {
-                const made = this.specOf(desc);
-                if (made === null) throw new Error("a source made a pipeline of foreign objects");
+                const texts = this.textsOf(desc);
+                if (!texts) throw new Error("a source made a pipeline of foreign objects");
+                stages = stagesOf(texts[1].key, texts[2]?.key);
                 const source = key;
-                key = contentKey(made);
+                key = contentKey(pipelineSpec(desc, texts));
                 if (!this.sourceOf.has(key)) this.sourceOf.set(key, source);
                 if (this.requested.has(key) || this.built.has(key)) return;
-            }
-            const started = performance.now();
+            } else stages = stagesOf(spec.vertex, spec.fragment);
+            const unknown = stages.filter((stage) => !this.compiled.has(stage)).length;
+            const started = performance.now(), width = this.width.value;
             const pipeline = await device.createRenderPipelineAsync(desc);
             if (this.device !== device || stats !== this.stats) return;
+            const ms = performance.now() - started;
             this.built.set(key, pipeline);
             stats.built++;
-            stats.buildMs += performance.now() - started;
+            stats.buildMs += ms;
+            for (const stage of stages) this.compiled.add(stage);
+            // The title's own builds would have held this one up.
+            if (this.awaited === 0) this.width.built(ms, unknown, width);
         } catch (error) {
             // Another adapter, or a pipeline that never was valid: the title's own request answers for it.
             if (stats.failed++ === 0) Logger.warn(LogCategory.SYSTEM, `[WEBGPU] a remembered pipeline did not build: ${error}`);
@@ -481,6 +522,11 @@ export class PipelineLibrary {
 
 /** Layout, vertex and fragment module of a descriptor. */
 type DescriptorTexts = readonly [layout: NamedText, vertex: NamedText, fragment: NamedText | null];
+
+/** What the driver compiles for a pipeline: a text once for each stage it is used in. */
+function stagesOf(vertex: string, fragment: string | null | undefined): string[] {
+    return fragment ? [`v${vertex}`, `f${fragment}`] : [`v${vertex}`];
+}
 
 function pipelineSpec(desc: GPURenderPipelineDescriptor, [layout, vertex, fragment]: DescriptorTexts): string {
     const { layout: _layout, label: _label, vertex: { module: _vs, ...vertexState }, fragment: fragmentDesc, ...fixed } = desc;

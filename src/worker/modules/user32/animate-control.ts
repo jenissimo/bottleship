@@ -9,7 +9,7 @@ import { System } from '../../core/system';
 import { TimeService } from '../../runtime/time';
 import { videoEngine } from '../../../video/video-engine';
 import { registerBuiltinClass } from './class';
-import { windows, getAbsoluteWindowPosition, type WindowInfo } from './shared-state';
+import { windows, getAbsoluteWindowPosition, isEffectivelyVisible, type WindowInfo } from './shared-state';
 
 // ACM_* messages (commctrl.h)
 const ACM_OPENA = 0x0400 + 100;   // 0x464
@@ -267,7 +267,7 @@ function scheduleStubPlayback(hwnd: number, win: WindowInfo, repeats: number): v
 
 function paintFrameToControl(hwnd: number, bgra: Uint8Array, width: number, height: number): void {
     const win = windows.get(hwnd);
-    if (!win?.visible) return;
+    if (!win || !isEffectivelyVisible(win)) return;
 
     const { x, y } = getAbsoluteWindowPosition(win);
     const destW = win.width > 0 ? win.width : width;

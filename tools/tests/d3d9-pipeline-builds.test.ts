@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 /** A build whose asynchronous half ends when the test says so. */
-function fakeBuild(name: string) {
+function fakeBuild(name: string, shaders?: string) {
     const calls = { ahead: 0, now: 0 };
     const pending: Array<{ resolve(p: Any): void; reject(e: Error): void }> = [];
     const build = {
@@ -34,7 +34,7 @@ function fakeBuild(name: string) {
                 return new Promise((resolve, reject) => pending.push({ resolve, reject }));
             },
         },
-        descriptor: { label: name },
+        descriptor: { label: name }, shaders,
         now: () => { calls.now++; return `${name}:now`; },
     } as unknown as PipelineBuild;
     return {
@@ -74,6 +74,22 @@ describe("PipelineBuilds", () => {
         r.builds.finish();
         expect([a.calls.now, b.calls.now]).toEqual([0, 0]);
         expect(r.builds.stats).toMatchObject({ sideBySide: 2, waits: 1, onTheSpot: 0 });
+    });
+
+    test("the driver learns shaders from one pipeline before the others that share them are built", async () => {
+        const r = builds(), a = fakeBuild("a", "grass"), b = fakeBuild("b", "grass"), c = fakeBuild("c", "water"), d = fakeBuild("d", "grass");
+        [a, b, c, d].forEach((x, i) => r.builds.note(i, x.build));
+        const asked = () => [a, b, c, d].map((x) => x.calls.ahead), settled = r.builds.sideBySide()!;
+        expect(asked()).toEqual([1, 0, 1, 0]);
+        // A refusal is about the pipeline, not about its shaders.
+        a.refuse();
+        await Bun.sleep(0);
+        expect(asked()).toEqual([1, 1, 1, 1]);
+        [b, c, d].forEach((x) => x.done());
+        await settled;
+        expect(r.delivered).toEqual([[1, "b:ahead"], [2, "c:ahead"], [3, "d:ahead"]]);
+        r.builds.finish();
+        expect(r.delivered.at(-1)).toEqual([0, "a:now"]);
     });
 
     test("a refused one is not asked for twice and is built on the spot", async () => {

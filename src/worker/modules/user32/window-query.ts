@@ -340,16 +340,4 @@ export function registerWindowQueryExports(exports: Record<string, ThunkImplemen
         Logger.verbose(LogCategory.USER32, `IsWindowUnicode(0x${hWnd.toString(16)})`);
         return 0; // FALSE - we use ANSI
     };
-
-    exports['IsIconic'] = (ctx, mem, args) => {
-        // const hWnd = args[0];
-        // Logger.verbose(LogCategory.USER32, `IsIconic(0x${hWnd.toString(16)})`);
-        return 0; // FALSE – we don't track minimized state
-    };
-
-    exports['IsZoomed'] = (ctx, mem, args) => {
-        // const hWnd = args[0];
-        // Logger.verbose(LogCategory.USER32, `IsZoomed(0x${hWnd.toString(16)})`);
-        return 0; // FALSE – fullscreen emulator; no WS_MAXIMIZE tracking
-    };
 }

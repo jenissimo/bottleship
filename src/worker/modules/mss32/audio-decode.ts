@@ -2,7 +2,7 @@ import { Logger, LogCategory } from "../../core/logger";
 import { MemoryGuard } from "../../core/memory/mem-guard";
 import { BufferSource } from "@bottleship/formats/unpack/source";
 import { probeAudio, probeAudioAt, type AudioProbe } from "@bottleship/formats/audio";
-import { decodeMsAdpcmBlock, MS_STANDARD_COEFS } from "../msacm32";
+import { adpcmFrames, decodeAdpcm, WAVE_FORMAT_IMA_ADPCM, WAVE_FORMAT_MS_ADPCM, type AdpcmTag } from "@bottleship/formats/audio/adpcm";
 import { MSSContext } from "./context";
 import { MSSSample, MSSStream } from "./types";
 import { applyEncodedPcmLength, getMemory, inspectEncodedAudio, isMp3, isOgg, makeView, refreshSampleLenDone, refreshStreamLenDone, syncStreamRate } from "./helpers";
@@ -353,43 +353,18 @@ export function ailBitsForWav(formatTag: number, bitsPerSample: number): number 
     return bitsPerSample || 16;
 }
 
+const isAdpcm = (formatTag: number): formatTag is AdpcmTag => formatTag === WAVE_FORMAT_MS_ADPCM || formatTag === WAVE_FORMAT_IMA_ADPCM;
+
 export function countWavSampleFrames(info: WavChunkInfo): number {
     const { formatTag, channels, bitsPerSample, blockAlign, dataChunkSize } = info;
-    if (formatTag === 17) {
-        return countImaAdpcmFrames(dataChunkSize, blockAlign, channels);
-    }
-    if (formatTag === 2) {
-        // MS ADPCM: 2 samples in 7-byte mono header, then 2 bits per sample in remainder
-        const header = channels >= 2 ? 14 : 7;
-        const samplesPerBlock = channels >= 2 ? 7 : 3;
-        const extra = Math.max(0, blockAlign - header);
-        const perBlock = samplesPerBlock + extra * 2;
-        return Math.floor(dataChunkSize / blockAlign) * perBlock;
-    }
+    if (isAdpcm(formatTag)) return adpcmFrames(formatTag, dataChunkSize, channels, blockAlign);
     const bytesPerFrame = channels * Math.max(1, (bitsPerSample || 16) >> 3);
     return bytesPerFrame > 0 ? Math.floor(dataChunkSize / bytesPerFrame) : 0;
 }
 
-function countImaAdpcmFrames(dataLen: number, blockAlign: number, channels: number): number {
-    if (blockAlign <= 0 || dataLen <= 0) return 0;
-    const blocks = Math.floor(dataLen / blockAlign);
-    if (channels > 1) {
-        const headerBytes = channels * 4;
-        const samplesPerBlock = 1 + Math.floor(((blockAlign - headerBytes) * 2) / channels);
-        return blocks * samplesPerBlock;
-    }
-    const samplesPerBlock = 1 + (blockAlign - 4) * 2;
-    return blocks * samplesPerBlock;
-}
-
 export function sourceBytesToFrames(bytes: number, formatTag: number, channels: number, blockAlign: number): number {
     if (bytes <= 0 || blockAlign <= 0) return 0;
-    const blocks = Math.floor(bytes / blockAlign);
-    if (formatTag !== 2 && formatTag !== 17) return blocks;
-    const header = (formatTag === 2 ? 7 : 4) * channels;
-    const headerFrames = formatTag === 2 ? 2 : 1;
-    const framesIn = (n: number) => n < header ? 0 : headerFrames + Math.floor(((n - header) * 2) / channels);
-    return blocks * framesIn(blockAlign) + framesIn(bytes % blockAlign);
+    return isAdpcm(formatTag) ? adpcmFrames(formatTag, bytes, channels, blockAlign) : Math.floor(bytes / blockAlign);
 }
 
 export function decodeAdpcmToS16(
@@ -398,42 +373,13 @@ export function decodeAdpcmToS16(
     channels: number,
     blockAlign: number,
 ): Int16Array {
-    if (formatTag === 17) {
-        return decodeImaAdpcmToS16(data, channels, blockAlign);
+    if (!isAdpcm(formatTag)) throw new Error(`Unsupported ADPCM format tag ${formatTag}`);
+    // Miles hands over no coefficient list, so Microsoft blocks take the standard one.
+    const pcm = channels > 2 ? new Int16Array(0) : decodeAdpcm(formatTag, data, channels, blockAlign);
+    if (pcm.length === 0) {
+        Logger.warn(LogCategory.SYSTEM, `MSS32: no samples in ${data.length} bytes of ADPCM (tag=${formatTag}, channels=${channels}, blockAlign=${blockAlign})`);
     }
-    if (formatTag === 2) {
-        return decodeMsAdpcmToS16(data, channels, blockAlign);
-    }
-    throw new Error(`Unsupported ADPCM format tag ${formatTag}`);
-}
-
-export function decodeImaAdpcmToS16(data: Uint8Array, channels: number, blockAlign: number): Int16Array {
-    const floats = decodeImaAdpcm(data, channels, blockAlign);
-    const out = new Int16Array(floats.length);
-    for (let i = 0; i < floats.length; i++) {
-        const sample = Math.round(floats[i] * 32768);
-        out[i] = sample < -32768 ? -32768 : sample > 32767 ? 32767 : sample;
-    }
-    return out;
-}
-
-/**
- * MS ADPCM, block by block, through msacm32's decoder. Miles hands us no coefficient table,
- * so the standard one every MS ADPCM encoder writes is used.
- */
-function decodeMsAdpcmToS16(data: Uint8Array, channels: number, blockAlign: number): Int16Array {
-    if ((channels !== 1 && channels !== 2) || !Number.isInteger(blockAlign) || blockAlign < 7 * channels) return new Int16Array(0);
-    // 7 header bytes per channel, two samples per remaining byte, plus the header's two.
-    const perBlock = Math.floor(((blockAlign - 7 * channels) * 2) / channels) + 2;
-    const out = new Int16Array(Math.ceil(data.length / blockAlign) * perBlock * channels);
-    let frames = 0;
-    for (let at = 0; at < data.length; at += blockAlign) {
-        const got = decodeMsAdpcmBlock(data, at, Math.min(blockAlign, data.length - at), channels,
-            MS_STANDARD_COEFS, perBlock, out, frames * channels);
-        if (got <= 0) break;
-        frames += got;
-    }
-    return out.slice(0, frames * channels);
+    return pcm;
 }
 
 export function writeAilSoundInfo(
@@ -531,12 +477,8 @@ export function parseWav(data: Uint8Array): { data: Uint8Array; channels: number
  * Convert audio data to Float32Array
  */
 export function convertToFloat(data: Uint8Array, channels: number, bitsPerSample: number, formatTag: number, blockAlign: number): Float32Array {
-    if (formatTag === 2) {
-        return Float32Array.from(decodeMsAdpcmToS16(data, channels, Math.min(blockAlign, data.length)), value => value / 32768);
-    }
-    // Format tag 17 = IMA ADPCM - decode to PCM first
-    if (formatTag === 17) {
-        return decodeImaAdpcm(data, channels, blockAlign);
+    if (isAdpcm(formatTag)) {
+        return Float32Array.from(decodeAdpcmToS16(data, formatTag, channels, Math.min(blockAlign, data.length)), value => value / 32768);
     }
 
     const bytesPerSample = Math.max(1, bitsPerSample >> 3);
@@ -673,217 +615,4 @@ export function convertToFloat(data: Uint8Array, channels: number, bitsPerSample
     }
 
     return out;
-}
-
-/**
- * Decode IMA ADPCM to Float32Array
- */
-function decodeImaAdpcm(data: Uint8Array, channels: number, blockAlign: number): Float32Array {
-    const stepTable = [
-        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
-        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
-        253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
-        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
-        3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
-        12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
-    ];
-
-    const indexTable = [-1, -1, -1, -1, 2, 4, 6, 8];
-
-    if (blockAlign <= 0 || channels <= 0 || data.length === 0) {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: Invalid IMA ADPCM parameters - blockAlign=${blockAlign}, channels=${channels}`);
-        return new Float32Array(0);
-    }
-
-    // Stereo/multichannel WAV IMA ADPCM stores one block for all channels with interleaved
-    // 4-byte payload chunks per channel. The mono path below assumes per-channel blocks.
-    if (channels > 1) {
-        return decodeImaAdpcmInterleaved(data, channels, blockAlign, stepTable);
-    }
-
-    const totalBlocks = Math.floor(data.length / blockAlign);
-    const samplesPerBlock = 1 + (blockAlign - 4) * 2;
-    const blocksPerChannel = Math.floor(totalBlocks / channels);
-    const totalSamples = blocksPerChannel * samplesPerBlock * channels;
-
-    if (totalSamples === 0) {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: IMA ADPCM would produce 0 samples - blockAlign=${blockAlign}, channels=${channels}, dataLen=${data.length}`);
-        return new Float32Array(0);
-    }
-
-    const output = new Float32Array(totalSamples);
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-
-    for (let block = 0; block < blocksPerChannel; block++) {
-        for (let ch = 0; ch < channels; ch++) {
-            const blockOffset = (block * channels + ch) * blockAlign;
-
-            if (blockOffset + blockAlign > data.length) {
-                Logger.warn(LogCategory.SYSTEM, `MSS32: IMA ADPCM block out of range - block=${block}, ch=${ch}, offset=${blockOffset}`);
-                break;
-            }
-
-            let predictor = view.getInt16(blockOffset, true);
-            let stepIndex = data[blockOffset + 2];
-
-            predictor = Math.max(-32768, Math.min(32767, predictor));
-            stepIndex = Math.max(0, Math.min(88, stepIndex));
-
-            const baseIdx = (block * samplesPerBlock) * channels + ch;
-            output[baseIdx] = predictor / 32768.0;
-
-            let dataOffset = blockOffset + 4;
-            const nibbleCount = (blockAlign - 4) * 2;
-
-            for (let i = 0; i < nibbleCount && dataOffset < blockOffset + blockAlign; i++) {
-                const byte = data[dataOffset];
-                const nibble = (i & 1) ? (byte >> 4) : (byte & 0x0F);
-                if (i & 1) dataOffset++;
-
-                const step = stepTable[stepIndex];
-                let diff = step >> 3;
-
-                if (nibble & 4) diff += step;
-                if (nibble & 2) diff += step >> 1;
-                if (nibble & 1) diff += step >> 2;
-                if (nibble & 8) diff = -diff;
-
-                predictor += diff;
-                predictor = Math.max(-32768, Math.min(32767, predictor));
-
-                stepIndex += indexTable[nibble & 7];
-                stepIndex = Math.max(0, Math.min(88, stepIndex));
-
-                const outIdx = baseIdx + ((i + 1) * channels);
-                if (outIdx < output.length) {
-                    output[outIdx] = predictor / 32768.0;
-                }
-            }
-        }
-    }
-
-    Logger.log(LogCategory.SYSTEM,
-        `MSS32: IMA ADPCM decoded ${data.length} bytes → ${totalSamples} samples (${channels} ch, blockAlign=${blockAlign})`);
-    return output;
-}
-
-function decodeImaAdpcmInterleaved(
-    data: Uint8Array,
-    channels: number,
-    blockAlign: number,
-    stepTable: number[],
-): Float32Array {
-    const headerBytesPerBlock = channels * 4;
-    if (blockAlign <= headerBytesPerBlock) {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: Invalid interleaved IMA ADPCM blockAlign=${blockAlign}, channels=${channels}`);
-        return new Float32Array(0);
-    }
-
-    const totalBlocks = Math.floor(data.length / blockAlign);
-    const samplesPerBlock = 1 + Math.floor(((blockAlign - headerBytesPerBlock) * 2) / channels);
-    const totalFrames = totalBlocks * samplesPerBlock;
-    const totalSamples = totalFrames * channels;
-    if (totalSamples <= 0) {
-        Logger.warn(LogCategory.SYSTEM, `MSS32: Interleaved IMA ADPCM would produce 0 samples - blockAlign=${blockAlign}, channels=${channels}, dataLen=${data.length}`);
-        return new Float32Array(0);
-    }
-
-    const indexTable = [
-        -1, -1, -1, -1, 2, 4, 6, 8,
-        -1, -1, -1, -1, 2, 4, 6, 8,
-    ];
-
-    const output = new Float32Array(totalSamples);
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-
-    for (let block = 0; block < totalBlocks; block++) {
-        const blockOffset = block * blockAlign;
-        const blockEnd = blockOffset + blockAlign;
-        if (blockEnd > data.length) break;
-
-        const frameBase = block * samplesPerBlock;
-        const predictors = new Int32Array(channels);
-        const stepIndices = new Int32Array(channels);
-        const framePos = new Int32Array(channels);
-
-        for (let ch = 0; ch < channels; ch++) {
-            const headerOffset = blockOffset + ch * 4;
-            let predictor = view.getInt16(headerOffset, true);
-            let stepIndex = data[headerOffset + 2];
-
-            predictor = Math.max(-32768, Math.min(32767, predictor));
-            stepIndex = Math.max(0, Math.min(88, stepIndex));
-
-            predictors[ch] = predictor;
-            stepIndices[ch] = stepIndex;
-            framePos[ch] = 1;
-
-            const firstSample = frameBase * channels + ch;
-            if (firstSample < output.length) {
-                output[firstSample] = predictor / 32768.0;
-            }
-        }
-
-        let payloadOffset = blockOffset + headerBytesPerBlock;
-        while (payloadOffset < blockEnd) {
-            const chunkBytes = channels * 4;
-            const chunkEnd = Math.min(blockEnd, payloadOffset + chunkBytes);
-
-            // Layout: 4-byte ADPCM packet per channel, interleaved by channel.
-            for (let ch = 0; ch < channels; ch++) {
-                let predictor = predictors[ch];
-                let stepIndex = stepIndices[ch];
-                const channelChunkStart = payloadOffset + ch * 4;
-                if (channelChunkStart >= chunkEnd) {
-                    continue;
-                }
-
-                for (let byteInChunk = 0; byteInChunk < 4; byteInChunk++) {
-                    const byteOffset = channelChunkStart + byteInChunk;
-                    if (byteOffset >= chunkEnd) {
-                        break;
-                    }
-
-                    const byte = data[byteOffset];
-                    const low = byte & 0x0F;
-                    const high = (byte >>> 4) & 0x0F;
-
-                    for (let nibblePass = 0; nibblePass < 2; nibblePass++) {
-                        const nibble = nibblePass === 0 ? low : high;
-                        const step = stepTable[stepIndex];
-                        let diff = step >> 3;
-
-                        if (nibble & 4) diff += step;
-                        if (nibble & 2) diff += step >> 1;
-                        if (nibble & 1) diff += step >> 2;
-                        if (nibble & 8) diff = -diff;
-
-                        predictor += diff;
-                        predictor = Math.max(-32768, Math.min(32767, predictor));
-
-                        stepIndex += indexTable[nibble];
-                        stepIndex = Math.max(0, Math.min(88, stepIndex));
-
-                        const frame = framePos[ch];
-                        if (frame < samplesPerBlock) {
-                            const outIdx = (frameBase + frame) * channels + ch;
-                            if (outIdx < output.length) {
-                                output[outIdx] = predictor / 32768.0;
-                            }
-                            framePos[ch] = frame + 1;
-                        }
-                    }
-                }
-
-                predictors[ch] = predictor;
-                stepIndices[ch] = stepIndex;
-            }
-
-            payloadOffset += chunkBytes;
-        }
-    }
-
-    Logger.log(LogCategory.SYSTEM,
-        `MSS32: IMA ADPCM decoded ${data.length} bytes -> ${totalSamples} samples (${channels} ch, blockAlign=${blockAlign}, interleaved)`);
-    return output;
 }
